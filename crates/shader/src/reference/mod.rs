@@ -1013,9 +1013,20 @@ pub fn f16_to_f32(h: u32) -> u32 {
 }
 
 fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
-    if i.ext != Ext::None {
+    // SDWA (guide 13.3.7 table 88, PDF page 274-275) on VOP1/VOP2: the real SRC0 (VGPR, or SGPR
+    // when S0), byte/word selects with sign or zero extension per source, and DST_SEL with
+    // DST_U (pad zeros, sign-extend, preserve). Refused: SDWAB (VOPC), clamp and omod, sub-dword
+    // selects on float operations, and DPP.
+    let sdwa = if i.ext == Ext::Sdwa {
+        if !matches!(i.enc, Enc::Vop1 | Enc::Vop2) || i.f(45, 45) == 1 || i.f(47, 46) != 0 {
+            return refuse("SDWA on a compare, or with clamp or omod");
+        }
+        Some(i.f(63, 32))
+    } else if i.ext != Ext::None {
         return refuse(format!("with {:?}", i.ext));
-    }
+    } else {
+        None
+    };
     // Operands: (dst, srcs, abs, neg, omod, clamp, sdst of the VOP3b and compare forms).
     let vop3b = matches!(name, "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32");
     let (dst, srcs, abs, neg, omod, clamp, sd) = match i.enc {
@@ -1030,6 +1041,28 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             (i.f(7, 0), vec![i.f(40, 32), i.f(49, 41), i.f(58, 50)], i.f(10, 8), i.f(63, 61), i.f(60, 59), i.f(15, 15) == 1, Some(i.f(7, 0)))
         }
         _ => unreachable!(),
+    };
+    let (srcs, abs, neg) = match sdwa {
+        Some(x) => {
+            let mut v = srcs;
+            v[0] = (x & 0xff) + if x >> 23 & 1 == 1 { 0 } else { 256 };
+            if v.len() > 1 && x >> 31 & 1 == 1 {
+                v[1] -= 256;
+            }
+            (v, (x >> 21 & 1) | (x >> 29 & 1) << 1, (x >> 20 & 1) | (x >> 28 & 1) << 1)
+        }
+        None => (srcs, abs, neg),
+    };
+    let sel = |x: u32, sel: u32, sext: bool| -> Result<u32, String> {
+        let (sh, bits) = match sel {
+            0..=3 => (8 * sel, 8),
+            4 => (0, 16),
+            5 => (16, 16),
+            6 => return Ok(x),
+            _ => return refuse("SDWA select 7"),
+        };
+        let v = x >> sh & ((1 << bits) - 1);
+        Ok(if sext { ((v << (32 - bits)) as i32 >> (32 - bits)) as u32 } else { v })
     };
     let is_cmp = i.enc == Enc::Vopc || i.enc == Enc::Vop3 && i.op < 256;
     let float = name.ends_with("_f32") && !name.starts_with("v_cvt_f32_") && name != "v_cvt_pkrtz_f16_f32" || name.starts_with("v_cvt_u32_f32") || name.starts_with("v_cvt_i32_f32") || name == "v_cvt_pkrtz_f16_f32";
@@ -1091,7 +1124,13 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         if exec >> lane & 1 == 0 {
             continue;
         }
-        let r = |k: usize| src(w, i, srcs[k], lane).map(|x| if sign_ok { (x & !((abs >> k & 1) << 31)) ^ ((neg >> k & 1) << 31) } else { x });
+        let r = |k: usize| -> Result<u32, String> {
+            let x = src(w, i, srcs[k], lane).map(|x| if sign_ok { (x & !((abs >> k & 1) << 31)) ^ ((neg >> k & 1) << 31) } else { x })?;
+            match sdwa {
+                Some(d) if k < 2 => sel(x, d >> (16 + 8 * k as u32) & 7, d >> (19 + 8 * k as u32) & 1 == 1),
+                _ => Ok(x),
+            }
+        };
         let fa = |k: usize| -> Result<f32, String> {
             let mut x = ftz(f32::from_bits(r(k)?));
             if abs >> k & 1 == 1 {
@@ -1297,9 +1336,42 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         }
         return Ok(());
     }
+    if let Some(d) = sdwa {
+        if float && (d >> 16 & 7 != 6 || d >> 24 & 7 != 6 || d >> 8 & 7 != 6) {
+            return refuse("SDWA sub-dword select on a float operation");
+        }
+    }
     for lane in 0..w.lanes as usize {
         if exec >> lane & 1 == 1 {
-            w.v[dst as usize][lane] = out[lane];
+            w.v[dst as usize][lane] = match sdwa {
+                None => out[lane],
+                Some(d) => {
+                    let (dsel, unused) = (d >> 8 & 7, d >> 11 & 3);
+                    let (sh, bits) = match dsel {
+                        0..=3 => (8 * dsel, 8),
+                        4 => (0, 16),
+                        5 => (16, 16),
+                        6 => (0, 32),
+                        _ => return refuse("SDWA DST_SEL 7"),
+                    };
+                    if bits == 32 {
+                        out[lane]
+                    } else {
+                        let m = ((1u64 << bits) - 1) as u32;
+                        let v = (out[lane] & m) << sh;
+                        match unused {
+                            0 => v,
+                            1 => {
+                                // Sign-extend upper, zero lower.
+                                let neg = out[lane] >> (bits - 1) & 1 == 1;
+                                v | if neg { !((m << sh) | ((1u32 << sh) - 1)) } else { 0 }
+                            }
+                            2 => (w.v[dst as usize][lane] & !(m << sh)) | v,
+                            _ => return refuse("SDWA DST_U 3"),
+                        }
+                    }
+                }
+            };
         }
     }
     if matches!(name, "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32") {

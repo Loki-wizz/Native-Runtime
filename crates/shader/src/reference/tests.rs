@@ -344,3 +344,16 @@ fn global_loads_through_a_vgpr_pair_or_an_sgpr_base() {
     assert_eq!((d.wave.v[4][0], d.wave.v[5][0]), (1, 2), "0x1_0000_0108 - 8");
     assert_eq!(d.wave.v[6][0], 0xffff_ff80, "byte 0x80 at 0x1_0000_010b, sign-extended");
 }
+
+#[test]
+fn sdwa_selects_sub_dword_sources_and_destinations() {
+    // v_mul_i32_i24 v3, sext(v1[31:16]), v2 ; v_mov_b32 v4 byte 1 <- v1 byte 0, preserving the rest
+    let sdwa = |dst_sel: u32, dst_u: u32, src0: u32, s0_sel: u32, s0_sext: u32, s1_sel: u32| src0 | dst_sel << 8 | dst_u << 11 | s0_sel << 16 | s0_sext << 19 | s1_sel << 24;
+    let p = [vop2("v_mul_i32_i24", 3, 249, 2), sdwa(6, 0, 1, 5, 1, 6), vop1("v_mov_b32", 4, 249), sdwa(1, 2, 1, 0, 0, 6), sopp("s_endpgm", 0)];
+    let mut w = Wave::new(32);
+    (w.v[1][0], w.v[2][0], w.v[4][0]) = (0xfffe_00ab, 7, 0x1122_3344);
+    w.set_mask(EXEC, 1);
+    let d = exec_prog(&p, w);
+    assert_eq!(d.wave.v[3][0], (-14i32) as u32, "sext(0xfffe) * 7");
+    assert_eq!(d.wave.v[4][0], 0x1122_ab44, "byte 1 written, the rest preserved");
+}
