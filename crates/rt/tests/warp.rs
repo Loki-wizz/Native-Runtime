@@ -543,11 +543,14 @@ fn build_refit_compact_rehydrate_and_query_agree_with_the_processor() {
     let vbs = [unsafe { ga[0].Anonymous.Triangles.VertexBuffer.StartAddress }, unsafe { gb[0].Anonymous.Triangles.VertexBuffer.StartAddress }];
     let want = reference(&[&qa, &tb], &place, &rays());
     agree(&q.run(&mut g, T), &want, &vbs);
+    eprintln!("step 1 ok: build, top-level instance pass, rays agree");
 
     // The card counted the instance whose structure we never built; it is read at the next call.
     game.build(&g, &[batched(T, 0, tl, &[])]);
     g.submit();
-    assert!(count("rt: instances naming a structure we never built") >= misses + 1, "the missing instance was counted");
+    let m = count("rt: instances naming a structure we never built") - misses;
+    eprintln!("step 2: missing instances counted by the card: {m}");
+    assert!(m >= 1, "the missing instance was counted");
 
     // Refit: move A's vertices by +1 in z, refit in place, rebuild the top level.
     for v in qa.v.iter_mut() {
@@ -564,15 +567,19 @@ fn build_refit_compact_rehydrate_and_query_agree_with_the_processor() {
     let after = q.run(&mut g, T);
     agree(&after, &want, &vbs);
     assert!(before.iter().zip(&after).any(|(b, a)| matches!((b, a), (Some(b), Some(a)) if (a.0 - b.0 - 1.).abs() < 1e-4)), "the refit moved the hits");
+    eprintln!("step 3 ok: refit moved the hits by 1");
 
     // Compaction: the game read the compacted size we emitted at its address, copies B to B2,
     // then builds a different structure over B's range. The top level now names B2.
     let compacted = unsafe { (post_ptr as *const u64).read_volatile() };
-    assert!(compacted > 0, "the compacted size reached the game's address");
+    eprintln!("step 4: compacted size at the game's address (custom heap, write-back, L0, as mem's coherent pools): {compacted}");
+    assert!(compacted > 0, "the card's postbuild write to a processor-visible custom heap did not arrive: a fact for mem's kind 3");
     let (copies, not_ready) = (count("rt: compaction copies"), count("rt: compacted size not ready (copy sized as source)"));
     unsafe { (game.copy)(game.this(), g.list.as_raw(), B2, B, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT) };
     g.submit();
-    assert_eq!((count("rt: compaction copies"), count("rt: compacted size not ready (copy sized as source)")), (copies + 1, not_ready), "copied at our own compacted size");
+    let c = (count("rt: compaction copies") - copies, count("rt: compacted size not ready (copy sized as source)") - not_ready);
+    eprintln!("step 5: copies {}, copies whose own compacted size (read-back memory) was not ready {}", c.0, c.1);
+    assert_eq!(c, (1, 0), "copied at our own compacted size");
     game.build(&g, &[batched(B, 0, blas_inputs(&ga, 0), &[])]);
     assert!(rt::structure(B2).is_some());
     inst[1].AccelerationStructure = B2;
@@ -605,6 +612,7 @@ fn build_refit_compact_rehydrate_and_query_agree_with_the_processor() {
     assert_eq!(count("rt: rehydrates whose geometry was found"), found + 2);
     // R's first geometry is not indexed, R + 256's is.
     assert_eq!(x87.map(|(n, c)| count(n) - c), [2, 2, 1]);
+    eprintln!("step 6 ok: rehydrates counted found 2, not found 1");
     assert_eq!(count("rt: rehydrates whose geometry was not found"), missing + 1);
     let bad = unsafe { (game.rehydrate)(game.this(), g.list.as_raw(), 1, rd.as_ptr(), [0u64].as_ptr()) };
     assert!(bad.is_err(), "a missing blob is refused as the console builder refuses it");
@@ -615,6 +623,7 @@ fn build_refit_compact_rehydrate_and_query_agree_with_the_processor() {
     g.submit();
     agree(&q.run(&mut g, T), &want, &vbs);
     assert_eq!(count("rt: structures evicted by a new one over their range"), evicted, "neighbours 256 bytes apart both kept");
+    eprintln!("step 7 ok: compacted and rehydrated structures hit; neighbours kept");
     no_destination_was_looked_up();
     drop(game);
 }

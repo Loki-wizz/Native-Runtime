@@ -114,8 +114,12 @@ pub struct Builder {
     keys: Mapped,
     keys_head: u64,
     keys_last: Option<(u64, u32)>,
-    /// Custom heap the card writes and the processor reads: [0] instance misses, then u64 slots.
-    post: Mapped,
+    /// What the card writes for us: [0] instance misses, then u64 slots of compacted sizes.
+    /// Written in a default-heap buffer, copied to read-back memory at the end of each call that
+    /// wrote it, read by the processor after the game's own fence (memory kind 3).
+    post_gpu: ID3D12Resource,
+    post_rb: Mapped,
+    post_cap: u32,
     post_used: u32,
     misses_seen: u32,
     root: ID3D12RootSignature,
@@ -130,14 +134,23 @@ fn heap(t: D3D12_HEAP_TYPE) -> D3D12_HEAP_PROPERTIES {
     D3D12_HEAP_PROPERTIES { Type: t, ..Default::default() }
 }
 
-fn cpu_visible_uav_heap() -> D3D12_HEAP_PROPERTIES {
-    D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_CUSTOM,
-        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-        ..Default::default()
-    }
+unsafe fn transition(list: &ID3D12GraphicsCommandList4, r: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
+    let b = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: std::mem::transmute_copy(r),
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    };
+    list.ResourceBarrier(&[b]);
 }
+
+const POST_SLOTS: u32 = 8192;
 
 unsafe fn buffer(dev: &ID3D12Device5, hp: &D3D12_HEAP_PROPERTIES, size: u64, uav: bool, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
     let desc = D3D12_RESOURCE_DESC {
@@ -264,6 +277,8 @@ struct Planned {
     /// The game's compacted-size request, emitted after the builds: a build may ask for each
     /// type once, and that one is ours.
     emit: Option<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC>,
+    /// Whether this build writes our compacted-size slot.
+    ours: bool,
     scratch: u64,
     /// Top level: (game instance descriptions' home, count, our descriptions, our table).
     patch: Option<(u64, u32, u64, u64)>,
@@ -314,7 +329,9 @@ impl Builder {
             Builder {
                 geo: mapped(&dev, &up, 64 << 10, false, D3D12_RESOURCE_STATE_GENERIC_READ),
                 keys: mapped(&dev, &up, 1 << 20, false, D3D12_RESOURCE_STATE_GENERIC_READ),
-                post: mapped(&dev, &cpu_visible_uav_heap(), 64 << 10, true, D3D12_RESOURCE_STATE_COMMON),
+                post_gpu: buffer(&dev, &heap(D3D12_HEAP_TYPE_DEFAULT), POST_SLOTS as u64 * 8, true, D3D12_RESOURCE_STATE_COMMON),
+                post_rb: mapped(&dev, &heap(D3D12_HEAP_TYPE_READBACK), POST_SLOTS as u64 * 8, false, D3D12_RESOURCE_STATE_COPY_DEST),
+                post_cap: POST_SLOTS,
                 dev,
                 map: BTreeMap::new(),
                 scratch: None,
@@ -389,7 +406,7 @@ impl Builder {
     }
 
     unsafe fn harvest_misses(&mut self) {
-        let now = std::ptr::read_volatile(self.post.ptr as *const u32);
+        let now = std::ptr::read_volatile(self.post_rb.ptr as *const u32);
         INST_NOT_FOUND.add(now.wrapping_sub(self.misses_seen) as u64);
         self.misses_seen = now;
     }
@@ -529,8 +546,7 @@ impl Builder {
                 None => self.post_alloc(),
             };
             self.map.get_mut(&key).unwrap().post_slot = Some(slot);
-            std::ptr::write_volatile((self.post.ptr as *mut u64).add(slot as usize), 0);
-            post.push(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC { DestBuffer: self.post.buf.GetGPUVirtualAddress() + slot as u64 * 8, InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE });
+            post.push(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC { DestBuffer: self.post_gpu.GetGPUVirtualAddress() + slot as u64 * 8, InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE });
         }
         if update { REFITS.hit() } else { BUILDS.hit() };
         Some(Planned {
@@ -538,6 +554,7 @@ impl Builder {
             _geoms: geoms,
             post,
             emit,
+            ours: want_compact,
             scratch,
             patch,
         })
@@ -588,12 +605,30 @@ impl Builder {
         base
     }
 
-    /// u64 slots after the miss counter (which takes slot 0).
+    /// u64 slots after the miss counter (which takes slot 0); room is made by `post_room`.
     unsafe fn post_alloc(&mut self) -> u32 {
         let slot = self.post_used;
         self.post_used += 1;
-        grow(&self.dev, &mut self.post, self.post_used as u64 * 8, &cpu_visible_uav_heap(), true, D3D12_RESOURCE_STATE_COMMON, &mut self.retired);
+        assert!(self.post_used <= self.post_cap);
         slot
+    }
+
+    /// Room for `more` slots, the card's values carried into the larger buffer on `list`.
+    unsafe fn post_room(&mut self, list: &ID3D12GraphicsCommandList4, more: u32) {
+        let need = self.post_used + more;
+        if need <= self.post_cap {
+            return;
+        }
+        GROWTH.hit();
+        let cap = need.max(self.post_cap * 2);
+        let gpu = buffer(&self.dev, &heap(D3D12_HEAP_TYPE_DEFAULT), cap as u64 * 8, true, D3D12_RESOURCE_STATE_COMMON);
+        let rb = mapped(&self.dev, &heap(D3D12_HEAP_TYPE_READBACK), cap as u64 * 8, false, D3D12_RESOURCE_STATE_COPY_DEST);
+        std::ptr::copy_nonoverlapping(self.post_rb.ptr, rb.ptr, self.post_cap as usize * 8);
+        list.CopyBufferRegion(&gpu, 0, &self.post_gpu, 0, self.post_cap as u64 * 8);
+        transition(list, &gpu, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        self.retired.push(std::mem::replace(&mut self.post_gpu, gpu));
+        self.retired.push(std::mem::replace(&mut self.post_rb, rb).buf);
+        self.post_cap = cap;
     }
 
     /// The sorted (game address, our address, geometry base) table of every bottom-level
@@ -632,6 +667,8 @@ impl Builder {
         if any_top && self.empty.is_none() {
             self.build_empty(list);
         }
+        let compactions = descs.iter().map(|d| slice(d.postbuild, d.num_postbuild).iter().filter(|p| p.InfoType == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE).count() as u32).sum();
+        self.post_room(list, compactions);
         let plans: Vec<Planned> = descs.iter().filter_map(|d| self.plan(d, home, span)).collect();
         if plans.is_empty() {
             return false;
@@ -652,7 +689,9 @@ impl Builder {
         let mut bottom_before = false;
         let mut patched = false;
         let mut emits = Vec::new();
+        let mut post_written = false;
         for mut p in plans {
+            post_written |= p.patch.is_some() || p.ours;
             let tlas = p.desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
             if tlas && bottom_before {
                 uav_barrier(list);
@@ -668,7 +707,7 @@ impl Builder {
                 list.SetComputeRootShaderResourceView(2, keys);
                 list.SetComputeRootUnorderedAccessView(3, ours);
                 list.SetComputeRootUnorderedAccessView(4, table);
-                list.SetComputeRootUnorderedAccessView(5, self.post.buf.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(5, self.post_gpu.GetGPUVirtualAddress());
                 list.Dispatch(n.div_ceil(64), 1, 1);
                 uav_barrier(list);
                 patched = true;
@@ -687,6 +726,12 @@ impl Builder {
                 list.EmitRaytracingAccelerationStructurePostbuildInfo(&e, &[va]);
             }
         }
+        if post_written {
+            // The card's values to read-back memory; the buffer back to common for the next call.
+            transition(list, &self.post_gpu, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list.CopyBufferRegion(&self.post_rb.buf, 0, &self.post_gpu, 0, self.post_used as u64 * 8);
+            transition(list, &self.post_gpu, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        }
         patched
     }
 
@@ -701,7 +746,7 @@ impl Builder {
             return;
         };
         let (va, mut size, span, tlas, geom, slot) = (s.va, s.size, s.span, s.tlas, s.geom, s.post_slot);
-        let compacted = slot.map_or(0, |i| std::ptr::read_volatile((self.post.ptr as *const u64).add(i as usize)));
+        let compacted = slot.map_or(0, |i| std::ptr::read_volatile((self.post_rb.ptr as *const u64).add(i as usize)));
         if compacted == 0 {
             COMPACT_NOT_READY.hit();
         } else {
