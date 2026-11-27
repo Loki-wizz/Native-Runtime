@@ -93,6 +93,12 @@ pub fn zlib(input: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Inflate raw DEFLATE data (no header, no checksum).
+// ponytail: kept until host::inflate (lane A, 15f483a) reaches main; then this file goes.
+pub fn raw(input: &[u8]) -> Result<Vec<u8>, String> {
+    deflate(&mut Bits { b: input, pos: 0, bit: 0, n: 0 })
+}
+
 fn adler32(d: &[u8]) -> u32 {
     let (mut a, mut s) = (1u32, 0u32);
     for c in d.chunks(5552) {

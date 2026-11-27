@@ -16,6 +16,7 @@ fn main() {
         Some("dis") if args.len() == 3 => dis(&args[2]),
         Some("lift") if args.len() == 3 => lift(&args[2]),
         Some("ps-inputs") if args.len() == 3 => ps_inputs(&args[2]),
+        Some("containers") if args.len() == 3 => containers(&args[2]),
         _ => Err("usage: shader-tool extract | census <out.md> | dis <key> | lift <out.md> | ps-inputs <out.md>".into()),
     };
     if let Err(e) = r {
@@ -70,6 +71,98 @@ fn extract() -> Result<(), String> {
     host::log!("programs: {} code blobs, {} distinct containers written to {}", list.len(), keys.len(), progs.display());
     host::log!("by stage slot 0..6 and compute: {by_stage:?}");
     host::log!("layouts without a 0x43 hash record: {no_hash}");
+    Ok(())
+}
+
+/// The game's shader containers in the pack's SGD5 entries: inflate each, join it to programs
+/// by HASH = layout hash, decode its root signature. Writes the containers (one per hash) and
+/// containers.tsv / rootsigs.tsv under cache_dir()\shader, and a report.
+fn containers(out: &str) -> Result<(), String> {
+    use shader::{container, rootsig};
+    let sites = Sites::load(&host::paths::sites_dir().join("shader.pack.txt"))?;
+    let wrap = container::Wrap::from_sites(&sites)?;
+    let tag = sites.get("priv_tag")? as u16;
+    let sgd = sites.get("sgd_magic")? as u32;
+    let cache = host::paths::cache_dir().join("shader");
+    let dir = cache.join("containers");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // layout hash -> program keys
+    let index = std::fs::read_to_string(cache.join("index.tsv")).map_err(|e| e.to_string())?;
+    let mut by_hash: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for l in index.lines().skip(1) {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f.len() > 6 && f[6] != "-" {
+            by_hash.entry(f[6].to_string()).or_default().push(f[0].to_string());
+        }
+    }
+    let mut tsv = String::from("entry\toffset\tkind\tname\thash\tprogram_keys\trootsig\n");
+    let mut rs_tsv = String::from("entry\toffset\trootsig\n");
+    let (mut n, mut joined, mut named, mut bad) = (0u64, 0u64, 0u64, Vec::new());
+    let mut kinds = std::collections::BTreeMap::<String, u64>::new();
+    let (mut tables, mut consts, mut srvs, mut uavs, mut samplers) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut seen = std::collections::HashSet::new();
+    let mut keys_with = std::collections::HashSet::new();
+    for e in [1usize, 2] {
+        let data = std::fs::read(cache.join(format!("entry{e}.bin"))).map_err(|x| x.to_string())?;
+        if data.get(..4).map(|m| u32::from_le_bytes(m.try_into().unwrap())) != Some(sgd) {
+            return Err(format!("entry {e} is not an SGD5 file"));
+        }
+        for (o, d) in container::scan(&data, &wrap) {
+            n += 1;
+            let h = container::hash(&d).map(|h| h.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap_or_else(|| "-".into());
+            let k = container::kind(&d).map(|(k, a, b)| format!("{k} {a}.{b}")).unwrap_or_else(|| "?".into());
+            *kinds.entry(k.clone()).or_default() += 1;
+            let name = container::name_before(&data, o).unwrap_or_default();
+            named += !name.is_empty() as u64;
+            let keys = by_hash.get(&h).cloned().unwrap_or_default();
+            joined += !keys.is_empty() as u64;
+            keys_with.extend(keys.iter().cloned());
+            let rs = match container::chunk(&d, b"PRIV").ok_or("no PRIV chunk".to_string()).and_then(|p| rootsig::decode(p, tag)) {
+                Ok(r) => {
+                    for p in &r.params {
+                        match p {
+                            rootsig::Param::Table { .. } => tables += 1,
+                            rootsig::Param::Constants { .. } => consts += 1,
+                            rootsig::Param::Srv { .. } => srvs += 1,
+                            rootsig::Param::Uav { .. } => uavs += 1,
+                        }
+                    }
+                    samplers += r.samplers.len() as u64;
+                    writeln!(rs_tsv, "{e}\t{o:#x}\t{}", r.canonical()).unwrap();
+                    "ok".to_string()
+                }
+                Err(x) => {
+                    bad.push(format!("entry {e} {o:#x}: {x}"));
+                    x
+                }
+            };
+            writeln!(tsv, "{e}\t{o:#x}\t{k}\t{name}\t{h}\t{}\t{rs}", keys.join(",")).unwrap();
+            if h != "-" && seen.insert(h.clone()) {
+                std::fs::write(dir.join(format!("{h}.dxbc")), &d).map_err(|x| x.to_string())?;
+            }
+        }
+    }
+    std::fs::write(cache.join("containers.tsv"), tsv).map_err(|e| e.to_string())?;
+    std::fs::write(cache.join("rootsigs.tsv"), rs_tsv).map_err(|e| e.to_string())?;
+    let programs = index.lines().count() - 1;
+    let mut o = format!(
+        "# Shader containers (lane D)\n\nMade by `shader-tool containers`. Regenerate, do not edit. Source: the SGD5 entries 1 and 2 of shaders.rpf (exe: X-280..X-287).\n\n- containers: {n} (distinct HASH values: {})\n- with a name record before them: {named}\n- joined to a program (HASH = layout hash): {joined}; programs with at least one container: {} of {programs}\n- root signatures decoded: {} (refused: {})\n- parameters: {tables} tables, {consts} root constants, {srvs} root SRVs, {uavs} root UAVs; {samplers} static samplers\n\nKinds (DXIL program version):\n\n| kind | containers |\n|---|---|\n",
+        seen.len(),
+        keys_with.len(),
+        n - bad.len() as u64,
+        bad.len()
+    );
+    for (k, c) in &kinds {
+        writeln!(o, "| {k} | {c} |").unwrap();
+    }
+    if !bad.is_empty() {
+        writeln!(o, "\nRefused root signatures:\n").unwrap();
+        for b in bad.iter().take(20) {
+            writeln!(o, "- {b}").unwrap();
+        }
+    }
+    std::fs::write(out, o).map_err(|e| format!("{out}: {e}"))?;
+    host::log!("containers: {n}, joined {joined}, report {out}");
     Ok(())
 }
 
