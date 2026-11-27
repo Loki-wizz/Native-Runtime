@@ -1,0 +1,151 @@
+//! The control-flow structurer (lane A, for lane D's lifter and lane F's walks): a decoded
+//! program's branches, loops and early exits, which the console compiler expressed through the
+//! exec mask and its saves and restores, as a tree of blocks, loops and ifs on lane or
+//! wave-uniform conditions, that prints as real HLSL (plan 7(b)).
+//!
+//! How (each step in its module):
+//! - `thread`: one thread's view of the program. exec is the thread's own `act` bit; where the
+//!   console asks the wave "is this mask empty?", a thread whose own bit is 1 knows the answer,
+//!   a thread whose bit is 0 takes the side it would have lived through inactive (checked
+//!   statically), and only when neither holds is the wave asked (`Test::Wave`). An exec write
+//!   whose result the thread cannot know splits the thread's path: a lane condition.
+//! - `tree`: that graph as blocks, loops and ifs (dominator tree; irreducible graphs refused).
+//! - `sim` and `check`: the proof. The console's wave runs on synthetic lanes (exec and masks
+//!   as N-bit values, every scalar instruction run whatever exec is, compares random per lane,
+//!   data hashed); the tree runs as threads of one wave on the PC; each lane must run the same
+//!   vector instructions in the same order and read the same mask bits.
+//!
+//! What the lifter does with the tree:
+//! - `Code` runs its instructions in order; each carries whether the thread is active there.
+//!   Inactive entries are scalar instructions (run them: scalar work runs whatever exec is on
+//!   the console) and vector instructions that write a lane mask (write this thread's bit 0).
+//!   Exec writers stay in `Code`: they update the thread's `act` bit (and their save register);
+//!   a lane mask register is the thread's own bit. Branch instructions never appear in `Code`.
+//! - `Test::Lane(c)`: this thread's bit of `c.reg` after instruction `c.at` (exec = `act`; vcc;
+//!   scc = whether the mask result of the instruction that set it has this thread's bit).
+//!   `Test::Uniform(k)`: `code[k]` (a branch on wave-uniform data) jumps. `Test::Wave(c)`:
+//!   `WaveActiveAnyTrue` of the thread's bit of `c.reg` over the threads present.
+//! - Whole-wave sections (`s_or_saveexec d, -1` .. the next exec write) leave `act` as it was
+//!   for every thread: the reductions in them become wave operations over the threads present.
+
+pub mod check;
+pub mod ops;
+pub mod sim;
+pub mod thread;
+pub mod tree;
+
+pub use thread::Cond;
+pub use tree::{Node, Test};
+
+use crate::isa::Inst;
+
+/// Why a program is not structured, by name, and where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub why: String,
+    pub at: u32,
+}
+
+/// The structured program, checked on synthetic lanes (`seeds` runs that ended).
+pub fn structure(code: &[Inst], w64: bool, seeds: u32) -> Result<Vec<Node>, Refusal> {
+    match check::check(code, w64, seeds) {
+        Ok((t, _)) => Ok(t),
+        Err(e) => {
+            let at = e.split("(at ").nth(1).and_then(|x| u32::from_str_radix(x.trim_start_matches("0x").trim_end_matches(')'), 16).ok()).unwrap_or(0);
+            Err(Refusal { why: e, at })
+        }
+    }
+}
+
+/// The first and last instruction offset a node covers.
+pub fn span(n: &Node, code: &[Inst]) -> Option<(u32, u32)> {
+    let mut lo = u32::MAX;
+    let mut hi = 0;
+    let mut walk = |k: usize| {
+        lo = lo.min(code[k].off);
+        hi = hi.max(code[k].off);
+    };
+    fn each(n: &Node, f: &mut dyn FnMut(usize)) {
+        match n {
+            Node::Code(v) => v.iter().for_each(|&(k, _)| f(k)),
+            Node::If { test, then, els } => {
+                if let Test::Uniform(k) = test {
+                    f(*k);
+                }
+                then.iter().chain(els).for_each(|c| each(c, f));
+            }
+            Node::Block(b) | Node::Loop(b) => b.iter().for_each(|c| each(c, f)),
+            _ => {}
+        }
+    }
+    each(n, &mut walk);
+    (lo <= hi).then_some((lo, hi))
+}
+
+/// The tree as HLSL control flow: blocks as `do { } while (false)`, loops as
+/// `[loop] for (;;) { ...; break; }`, a jump past the innermost frame through `uint jt`
+/// (declared first). `code` prints a run of instructions, `test` a condition.
+pub fn render(body: &[Node], code: &mut dyn FnMut(&[(usize, bool)]) -> String, test: &mut dyn FnMut(&Test) -> String) -> String {
+    let mut out = String::from("uint jt = 0;\n");
+    let mut frames: Vec<bool> = Vec::new(); // true = loop
+    emit(body, code, test, &mut frames, &mut out, 0);
+    out
+}
+
+fn emit(nodes: &[Node], code: &mut dyn FnMut(&[(usize, bool)]) -> String, test: &mut dyn FnMut(&Test) -> String, frames: &mut Vec<bool>, out: &mut String, ind: usize) {
+    let pad = "    ".repeat(ind);
+    let jump = |n: u32, cont: bool, frames: &[bool]| -> String {
+        if n == 0 {
+            return if cont { "continue;".into() } else { "break;".into() };
+        }
+        let level = frames.len() - 1 - n as usize;
+        format!("jt = {}; break;", level * 2 + 2 + cont as usize)
+    };
+    for n in nodes {
+        match n {
+            Node::Code(v) => {
+                for line in code(v).lines() {
+                    out.push_str(&format!("{pad}{line}\n"));
+                }
+            }
+            Node::If { test: t, then, els } => {
+                out.push_str(&format!("{pad}if ({}) {{\n", test(t)));
+                emit(then, code, test, frames, out, ind + 1);
+                if !els.is_empty() {
+                    out.push_str(&format!("{pad}}} else {{\n"));
+                    emit(els, code, test, frames, out, ind + 1);
+                }
+                out.push_str(&format!("{pad}}}\n"));
+            }
+            Node::Block(b) | Node::Loop(b) => {
+                let is_loop = matches!(n, Node::Loop(_));
+                out.push_str(&format!("{pad}{}\n", if is_loop { "[loop] for (;;) {" } else { "do {" }));
+                frames.push(is_loop);
+                emit(b, code, test, frames, out, ind + 1);
+                if is_loop {
+                    out.push_str(&format!("{pad}    break;\n"));
+                }
+                frames.pop();
+                out.push_str(&format!("{pad}{}\n", if is_loop { "}" } else { "} while (false);" }));
+                // A jump aimed further out: this frame's parent takes it or passes it on.
+                if let Some(&parent_loop) = frames.last() {
+                    let level = frames.len() - 1;
+                    let mut s = format!("{pad}if (jt != 0) {{ if (jt == {}) {{ jt = 0; break; }} ", level * 2 + 2);
+                    if parent_loop {
+                        s.push_str(&format!("if (jt == {}) {{ jt = 0; continue; }} ", level * 2 + 3));
+                    }
+                    s.push_str("break; }\n");
+                    out.push_str(&s);
+                }
+            }
+            Node::Break(n) => out.push_str(&format!("{pad}{}\n", jump(*n, false, frames))),
+            Node::Continue(n) => out.push_str(&format!("{pad}{}\n", jump(*n, true, frames))),
+            Node::End => out.push_str(&format!("{pad}return;\n")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod corpus;
+#[cfg(test)]
+mod tests;

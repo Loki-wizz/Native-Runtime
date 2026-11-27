@@ -23,10 +23,10 @@ const LINE: usize = 2 << 20;
 /// One processor-writable card allocation stays card memory up to about 2,150 MB on this card
 /// (PROBES C, size sweep): a real limit of the card, so the pool is split into heaps of at most 2 GiB.
 const MAX_HEAP: usize = 2 << 30;
-/// Free room kept beside each heap's hole while the fence is up. On WARP it changes nothing: the
-/// first CreateHeap under a fence waits 20-45 s whatever the hole, later ones take 1 ms, and the
-/// heap lands at the hole's low end (`warp_hole_times`). `card_hole_times` asks the same of the card.
-const SLACK: usize = LINE;
+/// Free room kept beside each heap's hole while the fence is up: none. A hole of exactly the
+/// heap's size leaves the driver one place for it (card and WARP: `card_small_heaps`, 32 MiB and
+/// up land there). With 2 MiB of slack WARP put heap 1 at the hole's high end in 2 of 7 game runs.
+const SLACK: usize = 0;
 
 static ON_CARD: host::Counter = host::Counter::new("mem: write-only pool moved onto GPU upload heaps (card memory)");
 static ON_UPLOAD: host::Counter = host::Counter::new("mem: write-only pool moved onto upload heaps in PC memory (no GPU upload heaps)");
@@ -50,6 +50,14 @@ static DEVICE: Mutex<Option<Dev>> = Mutex::new(None);
 /// Extra heap flags for the pool's heaps: the probes try D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.
 static POOL_HEAP_FLAGS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+
+/// The write-only pool's bytes on its heaps, and whether those are card memory (GPU upload).
+pub(crate) fn pool_bytes() -> (usize, bool) {
+    match POOL.lock().unwrap().as_ref() {
+        Some(p) if !p.heaps.0.is_empty() => (p.size, p.card),
+        _ => (0, false),
+    }
+}
 
 /// The game's write-only pool request: an address at the top of the window. With the device
 /// already handed down the pool goes straight onto the card; else PC memory stands there for now.
@@ -281,9 +289,17 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
         heap_ms.iter().map(|h| format!("{:.0}/{:.0}/{:.0}", h[0], h[1], h[2])).collect::<Vec<_>>().join(", ")
     );
     if let Some(why) = why {
-        // Back to PC memory at the same address. Everything not yet a heap is free or held.
+        // Back to PC memory at the same address. Everything not yet a heap is free or held; the
+        // driver gives a dropped heap's range back late, so wait for it (up to 10 s, load time).
         drop(heaps);
-        let back = unsafe { VirtualAlloc2(None, Some(base as _), size + SLACK, MEM_RESERVE, PAGE_NOACCESS.0, None) as usize };
+        let t = std::time::Instant::now();
+        let mut back = 0;
+        while back != base && t.elapsed().as_secs() < 10 {
+            back = unsafe { VirtualAlloc2(None, Some(base as _), size + SLACK, MEM_RESERVE, PAGE_NOACCESS.0, None) as usize };
+            if back != base {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
         let back = if back == base && !unsafe { VirtualAlloc(Some(base as _), size, MEM_COMMIT, PAGE_READWRITE) }.is_null() { back } else { 0 };
         if back != base {
             host::log!("mem: write-only pool: {why}; and its PC memory at {base:#x} could not be taken back");
@@ -382,6 +398,11 @@ pub(crate) mod probe {
             }
         }
         assert_eq!(crate::home(base as u64).map(|g| g.offset), Some(0), "the pool's home");
+        // The run's honesty check on the same heaps: none on the card reads fast; WARP's are PC
+        // memory and must be caught.
+        let fast = crate::honest::check();
+        println!("honesty check: {fast} MB of the pool's heaps read like PC memory");
+        assert_eq!(fast > 0, warp, "the timed-read check");
         if !warp {
             assert!(POOL.lock().unwrap().as_ref().unwrap().card, "not GPU upload heaps: {}", pool_line());
         }

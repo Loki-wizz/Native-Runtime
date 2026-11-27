@@ -137,7 +137,7 @@ fn xor_swaps(code: &[Inst]) -> HashMap<usize, Option<(u32, u32, u32)>> {
 }
 
 /// Does the instruction write scalar register r (as part of its destination)?
-fn writes(i: &Inst, r: u32) -> bool {
+pub fn writes(i: &Inst, r: u32) -> bool {
     let w = i.w[0];
     let hit = |d: u32| d == r || d + 1 == r || d == r + 1;
     match i.enc {

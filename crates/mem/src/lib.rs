@@ -13,18 +13,22 @@
 mod budget;
 mod card;
 mod homes;
+mod honest;
 mod pages;
+mod residue;
 mod resources;
 mod ring;
 mod streaming;
+mod watch;
 
 pub use budget::set_streamed;
 pub use card::{attach_device, write_only_heaps, WINDOW};
 pub use homes::{clear_home, gpu_address, home, set_home, GpuHome};
 pub use pages::{MapEvent, PAGE};
 pub use resources::{resource_made, resource_released, resource_spans, ResourceHome, Span};
+pub use residue::graphics_page_sent;
 pub use ring::{chunk_handed, ring_address, ring_flush, ring_home};
-pub use streaming::{on_pool, pool_page, pool_windows, PoolEvent, PoolView, PoolWindows};
+pub use streaming::{on_pool, pool_page, pool_page_number, pool_windows, PoolEvent, PoolView, PoolWindows};
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -163,6 +167,7 @@ fn fire(ev: Vec<MapEvent>) {
     drop(l);
     streaming::translate(&ev);
     resources::count(&ev);
+    watch::mapped(&ev);
 }
 
 impl State {
@@ -514,6 +519,34 @@ pub fn region_at(va: usize) -> Option<Region> {
 
 pub fn regions() -> Vec<Region> {
     state().regions.clone()
+}
+
+/// What memory holds now, by kind (plan 17.2, gate 4).
+pub(crate) struct Figures {
+    /// PC memory held by kind 1..=4: commits, and live pages by the region they show in.
+    pub pc: [usize; 4],
+    /// Live pages shown in no region (e.g. under a piece moved onto the card).
+    pub pages_nowhere: usize,
+    /// Kind 2 on GPU upload heaps: the write-only pool (and whether it is card memory), the
+    /// placeholder area's pieces, the ring's blocks.
+    pub pool: (usize, bool),
+    pub pieces: usize,
+    pub ring: usize,
+}
+
+pub(crate) fn figures() -> Figures {
+    let pool = card::pool_bytes();
+    let (pieces, ring) = (resources::piece_bytes(), ring::block_bytes());
+    let s = state();
+    let (mut pc, pages_nowhere) = s.pages.bytes_by_kind(|va| s.region(va, 1).map(|r| r.kind as usize));
+    for r in &s.regions {
+        match r.home {
+            Plain => pc[r.kind as usize - 1] += r.size,
+            WriteOnlyPool if pool.0 == 0 => pc[r.kind as usize - 1] += r.size,
+            _ => {}
+        }
+    }
+    Figures { pc, pages_nowhere, pool, pieces, ring }
 }
 
 /// The memory line (gate 4): reserved and held bytes by kind. Only the four kinds can appear.
