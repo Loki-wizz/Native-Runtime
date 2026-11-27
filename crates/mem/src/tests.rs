@@ -160,3 +160,76 @@ fn commits_and_sections_open_as_d3d12_heaps() {
     let h: ID3D12Heap = unsafe { dev.OpenExistingHeapFromFileMapping(handle) }.expect("page section as a heap");
     assert_eq!(unsafe { h.GetDesc() }.SizeInBytes, 16 * PAGE as u64);
 }
+
+/// The card reads a game address's bytes at the address `home` gives: a commit opened in place
+/// and a page in a placeholder, each copied on WARP into a read-back buffer and compared.
+#[test]
+fn the_card_reads_game_addresses_at_their_homes() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    attach_device(&dev);
+
+    let c = va(4 << 20, 0x20003000, 0x183, 0x22004);
+    let ph = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    let p = pages(4);
+    assert_eq!(map(ph + 2 * PAGE, &p[1..2]), ph + 2 * PAGE);
+    let cases = [c + 0x1230, ph + 2 * PAGE + 0x40];
+    for (i, &at) in cases.iter().enumerate() {
+        unsafe { *(at as *mut u64) = 0x1111_0000 + i as u64 };
+    }
+    assert_eq!(home((ph + PAGE) as u64).map(|h| h.gpu), None, "an unmapped page has no home");
+
+    unsafe {
+        let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let al: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let l: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &al, None).unwrap();
+        let rb_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut rb: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &rb_desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut rb,
+        )
+        .unwrap();
+        let rb = rb.unwrap();
+        for (i, &at) in cases.iter().enumerate() {
+            let h = home(at as u64).unwrap_or_else(|| panic!("no home for case {i}"));
+            assert_eq!(h.gpu, h.resource.GetGPUVirtualAddress() + h.offset);
+            assert_eq!(gpu_address(at as u64), Some(h.gpu));
+            assert!(h.contiguous >= 8);
+            l.CopyBufferRegion(&rb, (i * 8) as u64, &h.resource, h.offset, 8);
+        }
+        l.Close().unwrap();
+        q.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&l).unwrap())]);
+        let f: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        q.Signal(&f, 1).unwrap();
+        let e = CreateEventW(None, false, false, None).unwrap();
+        f.SetEventOnCompletion(1, e).unwrap();
+        WaitForSingleObject(e, INFINITE);
+        let mut out = std::ptr::null_mut();
+        rb.Map(0, None, Some(&mut out)).unwrap();
+        let got = std::slice::from_raw_parts(out as *const u64, 2);
+        assert_eq!(got, &[0x1111_0000, 0x1111_0001]);
+    }
+}

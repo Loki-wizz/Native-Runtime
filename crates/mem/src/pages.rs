@@ -176,6 +176,16 @@ impl Pages {
         (va < b + v.len).then(|| (v.section, v.offset + (va - b) as u64))
     }
 
+    /// Like `page_at`, with the bytes left in the view from `va` (contiguous in the section).
+    pub(crate) fn view_at(&self, va: usize) -> Option<(usize, u64, usize)> {
+        let (&b, v) = self.views.range(..=va).next_back()?;
+        (va < b + v.len).then(|| (v.section, v.offset + (va - b) as u64, b + v.len - va))
+    }
+
+    pub(crate) fn section_pages(&self, id: usize) -> Option<u64> {
+        self.sections.get(id)?.as_ref().map(|s| s.pages)
+    }
+
     pub(crate) fn mapped_bytes_in(&self, base: usize, size: usize) -> usize {
         self.views.range(base..base + size).map(|(_, v)| v.len).sum()
     }

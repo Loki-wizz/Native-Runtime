@@ -1,8 +1,9 @@
 //! The write-only pool's home (PLAN section 5, first bullet).
 //!
-//! The game takes its pool at boot and keeps whatever address it is given. Its boot calls
-//! D3D12ConfigureVirtualMemoryX before the pools (exe: X-74); that the device comes after them
-//! is inferred, not read. So the address is chosen
+//! The game takes its pool at boot and keeps whatever address it is given. That boot runs from
+//! the first C++ static initializer, long before the game creates its device (exe: X-77), and
+//! calls D3D12ConfigureVirtualMemoryX just before the pools (X-74). So unless `gfx` makes the real
+//! device at that call, a stand-in must hold the address first. So the address is chosen
 //! at the call, at the top of the window [4 GiB, 2^37) on the 2 MiB line, and PC memory stands
 //! there until `gfx` hands down the device. Then the pool moves onto processor-writable card
 //! heaps (GPU upload heaps) mapped end to end at that same address: every other free range large
@@ -78,6 +79,12 @@ pub fn attach_device(dev: &ID3D12Device) {
             place(dev, p);
         }
     }
+}
+
+/// The device `gfx` handed down, for opening PC memory as heaps.
+pub(crate) fn device() -> Option<ID3D12Device3> {
+    use windows::core::Interface;
+    DEVICE.lock().unwrap().as_ref().and_then(|d| d.0.cast().ok())
 }
 
 /// The card heaps behind the write-only pool: (address, heap, the buffer over the whole heap).
@@ -308,6 +315,7 @@ pub(crate) mod probe {
                 println!("read 64 MB at {at:#x}: {:.0} MB/s ({s:x})", 64.0 / t.elapsed().as_secs_f64());
             }
         }
+        assert_eq!(crate::home(base as u64).map(|g| g.offset), Some(0), "the pool's home");
         if !warp {
             assert!(POOL.lock().unwrap().as_ref().unwrap().card, "not GPU upload heaps: {}", pool_line());
         }

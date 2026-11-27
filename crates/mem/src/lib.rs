@@ -11,9 +11,11 @@
 //! Anything outside the table stops loudly.
 
 mod card;
+mod homes;
 mod pages;
 
 pub use card::{attach_device, write_only_heaps, WINDOW};
+pub use homes::{clear_home, gpu_address, home, set_home, GpuHome};
 pub use pages::{MapEvent, PAGE};
 
 use std::ffi::c_void;
