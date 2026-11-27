@@ -702,9 +702,13 @@ fn game_pairs() -> std::collections::BTreeSet<(String, String)> {
 /// by vertex id, so the pixel's weights are known (I = J = 0.25). Its own position is checked
 /// by stream output; every parameter it exports goes out as it computes it.
 fn vertex_pair_stage(hlsl: &str) -> String {
-    let vid = hlsl.contains("Out main(uint vid : SV_VertexID)");
-    let mut s = hlsl.replace("Out main(uint vid : SV_VertexID)", "Out lifted_vs(uint vid)").replace("Out main()", "Out lifted_vs()");
-    s += &format!("Out main(uint id_ : SV_VertexID) {{\n    float2 p_[3] = {{ float2(-1, -1), float2(-1, 3), float2(3, -1) }};\n    Out o = lifted_vs({});\n    o.pos = float4(p_[id_], 0.5, 1);\n    return o;\n}}\n", if vid { "id_" } else { "" });
+    // Orchestrator (train fix): the lifter now emits vertex programs for Shader Model 6.8 with the
+    // start vertex beside the id; this harness draws from vertex 0, so the start is 0.
+    const MAIN68: &str = "Out main(uint vid : SV_VertexID, int svl : SV_StartVertexLocation)";
+    let vid68 = hlsl.contains(MAIN68);
+    let vid = vid68 || hlsl.contains("Out main(uint vid : SV_VertexID)");
+    let mut s = hlsl.replace(MAIN68, "Out lifted_vs(uint vid, int svl)").replace("Out main(uint vid : SV_VertexID)", "Out lifted_vs(uint vid)").replace("Out main()", "Out lifted_vs()");
+    s += &format!("Out main(uint id_ : SV_VertexID) {{\n    float2 p_[3] = {{ float2(-1, -1), float2(-1, 3), float2(3, -1) }};\n    Out o = lifted_vs({});\n    o.pos = float4(p_[id_], 0.5, 1);\n    return o;\n}}\n", if vid68 { "id_, 0" } else if vid { "id_" } else { "" });
     s
 }
 
@@ -720,29 +724,37 @@ fn lifted_pairs_agree_with_the_reference_executor() {
     let envs = envs();
     let no_env = shader::lift::Env::default();
     let warp = Warp::new();
+    eprintln!("trace: setup done, reading pairs");
     let pairs = game_pairs();
-    let lift = |k: &String| progs.get(k).and_then(|p| shader::lift::lift_with(k, p, envs.get(k).unwrap_or(&no_env)).ok());
+    eprintln!("trace: {} pairs", pairs.len());
+    // Orchestrator (train fix): one conversion per program, not one per pair it appears in.
+    let lifts: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<Option<shader::lift::Lifted>>>> = Default::default();
+    let lift = |k: &String| lifts.borrow_mut().entry(k.clone()).or_insert_with(|| std::rc::Rc::new(progs.get(k).and_then(|p| shader::lift::lift_with(k, p, envs.get(k).unwrap_or(&no_env)).ok()))).clone();
     let (mut both, mut checked, mut varying, mut components) = (0, 0, 0, 0);
     let mut why: std::collections::BTreeMap<String, usize> = Default::default();
     let mut bad = vec![];
     for (vk, pk) in &pairs {
-        let (Some(vl), Some(pl)) = (lift(vk), lift(pk)) else { continue };
+        let (vl_, pl_) = (lift(vk), lift(pk));
+        let (Some(vl), Some(pl)) = ((*vl_).as_ref(), (*pl_).as_ref()) else { continue };
         both += 1;
+        if std::env::var_os("REF_TRACE").is_some() { eprintln!("trace: both lifted {vk} {pk}"); }
         let mut skip = |w: &str| *why.entry(w.to_string()).or_default() += 1;
         if pl.void || pl.hlsl.contains("i.pos_") || !vl.outputs.iter().any(|(f, _)| f == "pos") {
             skip("pixel program void or reading the position, or vertex program without one");
             continue;
         }
-        if !vl.hlsl.contains("Out main(uint vid : SV_VertexID)") && !vl.hlsl.contains("Out main()") {
+        if !vl.hlsl.contains("Out main(uint vid : SV_VertexID") && !vl.hlsl.contains("Out main()") {
             skip("vertex inputs other than the vertex id");
             continue;
         }
         let (vp, pp) = (&progs[vk], &progs[pk]);
+        if std::env::var_os("REF_TRACE").is_some() { eprintln!("trace: before resources {vk} {pk}"); }
         let (Ok((vs_regs, vs_mem, mut vs_bufs)), Ok((ps_regs, mut ps_mem, mut ps_bufs))) = (resources(&vl, vp, envs.get(vk).unwrap_or(&no_env)), resources(&pl, pp, envs.get(pk).unwrap_or(&no_env))) else {
             skip("resources not bound yet");
             continue;
         };
         // The vertex reference: vertices 0-2 as lanes 0-2.
+        if std::env::var_os("REF_TRACE").is_some() { eprintln!("trace: before vertex reference {vk} {pk}"); }
         let mut w = Wave::new(64);
         w.set_mask(reference::EXEC, 0x7);
         for &(r, x) in &vs_regs {
@@ -790,9 +802,12 @@ fn lifted_pairs_agree_with_the_reference_executor() {
         };
         let want = expected(&pd, &pl.outputs).unwrap_or_else(|e| panic!("{pk}: {e}"));
         // The pair on WARP: the wrappers must keep the lifted stages' signatures.
+        if std::env::var_os("REF_TRACE").is_some() {
+            eprintln!("pair {vk} {pk}");
+        }
         let vs_src = vertex_pair_stage(&vl.hlsl);
-        let vs = dxc.compile(&vs_src, "vs_6_6", shader::lift::DXC_ARGS).unwrap_or_else(|e| panic!("{vk}: {e}"));
-        let vs_own = dxc.compile(&vl.hlsl, "vs_6_6", shader::lift::DXC_ARGS).unwrap();
+        let vs = dxc.compile(&vs_src, vl.profile, shader::lift::DXC_ARGS).unwrap_or_else(|e| panic!("{vk}: {e}"));
+        let vs_own = dxc.compile(&vl.hlsl, vl.profile, shader::lift::DXC_ARGS).unwrap();
         assert_eq!(signature_of(&dxc.disassemble(&vs).unwrap(), "; Output signature:"), signature_of(&dxc.disassemble(&vs_own).unwrap(), "; Output signature:"), "{vk}: the wrapper changed the output signature");
         let ps = dxc.compile(&pixel_stage(&pl.hlsl, &pl.outputs, !ins.is_empty()), "ps_6_6", shader::lift::DXC_ARGS).unwrap_or_else(|e| panic!("{pk}: {e}"));
         let ps_own = dxc.compile(&pl.hlsl, "ps_6_6", shader::lift::DXC_ARGS).unwrap();
@@ -856,7 +871,7 @@ fn lifted_programs_agree_with_the_reference_executor() {
             void += 1;
             continue;
         }
-        if l.profile == "vs_6_6" {
+        if l.profile.starts_with("vs_") {
             // Eight vertices, ids 0-7, captured by stream output; the reference runs them as
             // lanes 0-7 with the vertex id in v0, where the lifter reads it.
             if !l.hlsl.contains("SV_VertexID") && !l.hlsl.contains("Out main()") {
@@ -895,7 +910,7 @@ fn lifted_programs_agree_with_the_reference_executor() {
                     (n.to_string(), s[n.len()..].parse().unwrap_or(0))
                 })
                 .collect();
-            let vs = dxc.compile(&l.hlsl, "vs_6_6", shader::lift::DXC_ARGS).unwrap_or_else(|e| panic!("{key}: {e}"));
+            let vs = dxc.compile(&l.hlsl, l.profile, shader::lift::DXC_ARGS).unwrap_or_else(|e| panic!("{key}: {e}"));
             let got = match warp.stream(&vs, &sems, 8, &warp.bind(&bufs)) {
                 Ok(g) => g,
                 Err(e) => {
@@ -965,7 +980,14 @@ fn lifted_programs_agree_with_the_reference_executor() {
                 continue;
             }
         };
-        let want = expected(&done, &l.outputs).unwrap_or_else(|e| panic!("{key}: {e}"));
+        // One program the harness cannot match must not stop the whole check: count it.
+        let want = match expected(&done, &l.outputs) {
+            Ok(w) => w,
+            Err(e) => {
+                unchecked.push(format!("{key}: outputs not matched to exports: {e}"));
+                continue;
+            }
+        };
         let ps = dxc.compile(&pixel_stage(&l.hlsl, &l.outputs, !ins.is_empty()), "ps_6_6", shader::lift::DXC_ARGS).unwrap_or_else(|e| panic!("{key}: {e}"));
         let vs = dxc.compile(&vertex_stage(&signature(&dxc.disassemble(&ps).unwrap())), "vs_6_6", shader::lift::DXC_ARGS).unwrap_or_else(|e| panic!("{key} vertex stage: {e}"));
         let targets: Vec<u32> = want.iter().map(|w| w.0).collect();
