@@ -260,7 +260,9 @@ fn the_memory_line_counts_by_kind() {
     // A section counts whole under the kind of the region it shows in (its third page too).
     let after = figures();
     assert!(after.pc[2] >= before.pc[2] + (4 << 20), "coherent pool");
-    assert!(after.pc[3] >= before.pc[3] + 3 * PAGE, "processor-only pages: the section shows in its window");
+    // Only this test's window, so other tests' pages running beside it do not count.
+    let (by, _) = state().pages.bytes_by_kind(|v| (v >= window && v < window + (1 << 20)).then_some(4));
+    assert_eq!(by, [0, 0, 0, 3 * PAGE], "processor-only pages: the section shows in its window");
     let info = windows::Win32::Graphics::Dxgi::DXGI_QUERY_VIDEO_MEMORY_INFO { Budget: 9300 << 20, CurrentUsage: 5000 << 20, ..Default::default() };
     let f = Figures { pc: [1 << 30, 0, 0, 0], pages_nowhere: 0, pool: (2200 << 20, true), pieces: 64 << 20, ring: 64 << 20 };
     let l = budget::line(&f, 1000 << 20, 300 << 20, &info, Some((6000 << 20, 6236 << 20, 4000 << 20)));

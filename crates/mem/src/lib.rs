@@ -13,6 +13,7 @@
 mod budget;
 mod card;
 mod homes;
+mod honest;
 mod pages;
 mod resources;
 mod ring;

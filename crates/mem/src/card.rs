@@ -398,6 +398,11 @@ pub(crate) mod probe {
             }
         }
         assert_eq!(crate::home(base as u64).map(|g| g.offset), Some(0), "the pool's home");
+        // The run's honesty check on the same heaps: none on the card reads fast; WARP's are PC
+        // memory and must be caught.
+        let fast = crate::honest::check();
+        println!("honesty check: {fast} MB of the pool's heaps read like PC memory");
+        assert_eq!(fast > 0, warp, "the timed-read check");
         if !warp {
             assert!(POOL.lock().unwrap().as_ref().unwrap().card, "not GPU upload heaps: {}", pool_line());
         }

@@ -153,6 +153,7 @@ fn run(sites: Option<(usize, usize)>, luid: LUID) {
         // The gauges reach the meter's line each second; the whole line goes to the log each minute.
         if minute.is_none_or(|m| m.elapsed().as_secs() >= 60) {
             minute = Some(std::time::Instant::now());
+            host::meter::gauge("mem: card heaps that read like PC memory MB", crate::honest::check() as f64);
             host::log!("{}", line(&f, streamed, SYSTEM.load(Ordering::Relaxed), &info, w));
         }
     }

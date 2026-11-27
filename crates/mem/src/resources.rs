@@ -110,6 +110,11 @@ pub(crate) fn piece_bytes() -> usize {
     PIECES.lock().unwrap().values().map(|p| p.len).sum()
 }
 
+/// The pieces' processor addresses and lengths (each is mapped at the game's own address).
+pub(crate) fn piece_ranges() -> Vec<(usize, usize)> {
+    PIECES.lock().unwrap().iter().map(|(&lo, p)| (lo, p.len)).collect()
+}
+
 static MADE: host::Counter = host::Counter::new("mem: placeholder-area resources made");
 static TO_CARD: host::Counter = host::Counter::new("mem: placeholder-area resources homed in a card heap (targets, shader-written)");
 static IN_PIECE: host::Counter = host::Counter::new("mem: placeholder-area resources homed in a piece on the card");

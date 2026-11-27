@@ -63,6 +63,11 @@ static RING: Mutex<Ring> = Mutex::new(Ring { blocks: Vec::new(), cur: None, chun
 pub(crate) fn block_bytes() -> usize {
     RING.lock().unwrap().blocks.iter().map(|b| b.len).sum()
 }
+
+/// The blocks' processor addresses and lengths.
+pub(crate) fn block_ranges() -> Vec<(usize, usize)> {
+    RING.lock().unwrap().blocks.iter().map(|b| (b.cpu, b.len)).collect()
+}
 static HANDED: host::Counter = host::Counter::new("mem: graphics heap chunks handed out");
 static COPIED: host::Counter = host::Counter::new("mem: ring bytes copied at submissions");
 static BLOCKS: host::Counter = host::Counter::new("mem: ring blocks made (growth)");
