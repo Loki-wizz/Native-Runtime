@@ -112,6 +112,22 @@ pub fn chunk_handed(va: usize, len: usize) {
     r.pending.push(va);
 }
 
+/// After each call of the game's chunk pool pop (two call-hook sites in `sites\mem.patches.txt`,
+/// exe: X-248): the pop returned a chunk record or 0; the chunk is at record + 0x10 and is
+/// [the chunk size word] bytes long (exe: X-249, X-250).
+pub(crate) unsafe extern "system" fn chunk_popped(record: usize, _rcx: usize, _rdx: usize, _r8: usize, _r9: usize) {
+    if record == 0 {
+        return;
+    }
+    static SIZE_AT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let Some(at) = *SIZE_AT.get_or_init(|| crate::budget::site("chunk_size_word")) else {
+        host::stub!("mem: no chunk_size_word in sites mem.sites.txt (chunks not placed in the ring)");
+        return;
+    };
+    let len = unsafe { *(at as *const u32) } as usize;
+    chunk_handed(record + 0x10, len);
+}
+
 /// The GPU address the card reads game address `va` of a handed-out chunk at.
 pub fn ring_address(va: usize) -> Option<u64> {
     let r = RING.lock().unwrap();

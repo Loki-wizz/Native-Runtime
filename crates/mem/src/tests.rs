@@ -131,11 +131,26 @@ fn the_memory_questions_get_this_pcs_figures() {
 }
 
 #[test]
-fn alloc_without_the_hooks_goes_to_default() {
+fn alloc_goes_to_default_then_through_the_hooks() {
     let p = unsafe { alloc(0x80, 0) };
     assert!(!p.is_null());
     unsafe { free(p, 0) };
-    assert_eq!(exports().len(), 12);
+    assert_eq!(exports().iter().filter(|e| e.dll == "xmem.dll").count(), 12);
+    // Handed down: the title's hooks answer, with the size and attributes as asked.
+    static SEEN: [AtomicUsize; 3] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
+    unsafe extern "system" fn hook_alloc(size: usize, attrs: u64) -> *mut c_void {
+        SEEN[0].store(size, Ordering::Relaxed);
+        SEEN[1].store(attrs as usize, Ordering::Relaxed);
+        0x5000_0000 as *mut c_void
+    }
+    unsafe extern "system" fn hook_free(p: *mut c_void, _: u64) {
+        SEEN[2].store(p as usize, Ordering::Relaxed);
+    }
+    set_allocation_hooks(hook_alloc as AllocFn as usize, hook_free as FreeFn as usize);
+    assert_eq!(xmem_alloc(0x4000, 0xf0814000) as usize, 0x5000_0000);
+    xmem_free(0x6000_0000 as *mut c_void, 0);
+    set_allocation_hooks(0, 0);
+    assert_eq!([SEEN[0].load(Ordering::Relaxed), SEEN[1].load(Ordering::Relaxed), SEEN[2].load(Ordering::Relaxed)], [0x4000, 0xf0814000, 0x6000_0000]);
 }
 
 /// Both PC homes open as Direct3D 12 heaps in place, on the software renderer.

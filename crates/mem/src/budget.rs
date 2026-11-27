@@ -36,7 +36,7 @@ pub fn set_streamed(system_bytes: u64, graphics_on_card_bytes: u64) {
 }
 
 /// An address from the sites file, if it is there.
-fn site(name: &str) -> Option<usize> {
+pub(crate) fn site(name: &str) -> Option<usize> {
     let text = std::fs::read_to_string(host::paths::sites_dir().join("mem.sites.txt")).ok()?;
     let line = text.lines().find(|l| l.split_whitespace().next() == Some(name))?;
     let a = line.split_whitespace().nth(1)?;

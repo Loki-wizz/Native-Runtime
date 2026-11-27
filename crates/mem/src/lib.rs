@@ -409,7 +409,12 @@ macro_rules! export {
     };
 }
 
-static EXPORTS: [host::Export; 12] = [
+type SiteFn = unsafe extern "system" fn(usize, usize, usize, usize, usize);
+
+static EXPORTS: [host::Export; 14] = [
+    // Patch sites of `sites\mem.patches.txt`, called by host after the original call.
+    host::Export { dll: "site", name: "mem_chunk_pop_a", addr: ring::chunk_popped as SiteFn as *const c_void },
+    host::Export { dll: "site", name: "mem_chunk_pop_b", addr: ring::chunk_popped as SiteFn as *const c_void },
     export!("XMemAlloc", alloc as AllocFn),
     export!("XMemAllocDefault", alloc_default as AllocFn),
     export!("XMemAllocatePhysicalPages", allocate_physical_pages as unsafe extern "system" fn(u64, *mut u64, *mut u64) -> i32),
@@ -424,7 +429,8 @@ static EXPORTS: [host::Export; 12] = [
     export!("XMemVirtualAlloc", virtual_alloc as extern "system" fn(usize, usize, u32, u64, u32) -> usize),
 ];
 
-/// The console-only imports this crate answers, for the binder in `host`.
+/// The console-only imports this crate answers (the 12 of xmem.dll), and its patch sites, for
+/// the binder in `host`.
 pub fn exports() -> host::Exports {
     &EXPORTS
 }
@@ -436,6 +442,18 @@ pub fn exports() -> host::Exports {
 pub fn set_allocation_hooks(alloc: usize, free: usize) {
     HOOKS[0].store(alloc, Ordering::Release);
     HOOKS[1].store(free, Ordering::Release);
+}
+
+/// XMemAlloc as the console's own runtime calls it: through the title's hook table, so the
+/// title's allocator (and any callback it pushed around the call) answers. For `gfx` making
+/// objects whose memory the console runtime takes this way (the view heap, lane C).
+pub fn xmem_alloc(size: usize, attrs: u64) -> *mut c_void {
+    unsafe { alloc(size, attrs) }
+}
+
+/// XMemFree as the console runtime calls it, through the title's hook table.
+pub fn xmem_free(p: *mut c_void, attrs: u64) {
+    unsafe { free(p, attrs) }
 }
 
 /// Call `f` after every map and unmap, outside our lock (lane E: the streaming pool's windows).
