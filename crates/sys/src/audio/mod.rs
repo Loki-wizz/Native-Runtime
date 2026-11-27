@@ -5,6 +5,7 @@
 //! handles, so its 256 voice ids come back. exe: X-260..X-266 (lane X, request A-06); the
 //! result for each command is inferred there. The AcpHal object's other slots stay loud stops.
 
+mod dsp;
 mod opus;
 
 use std::collections::VecDeque;
@@ -213,18 +214,16 @@ pub(crate) unsafe extern "system" fn dsp_connect(a: usize, b: u32, c: u32, limit
     0
 }
 
-static DSP_SUBMITS: host::Counter = host::Counter::new("sys: sound: DSP submits seen (the mix's output blocks, X-511)");
-
-// XDspSubmitCommand(stream, {f32 gain, f32 gain, u64 buffer, u64 token, u64 0}) -> 0 (X-502,
-// X-511). Silent; with sound on the first are logged (lane E's XAudio2 sink reads these).
-pub(crate) unsafe extern "system" fn dsp_submit(h: usize, cmd: *const u8) -> i32 {
+// XDspActivate(connection, desc, out status, out handle) (X-517) and XDspSubmitCommand(handle,
+// command, out ticket) (X-518): silent, they succeed and do nothing; with sound on, lane E's
+// round trip answers them (B = A, the ticket completes) so the game's effect streams flow.
+pub(crate) unsafe extern "system" fn dsp_activate(conn: usize, desc: *const u8, status: *mut usize, handle: *mut usize) -> i32 {
     DSP.hit();
-    if opus::on() && !cmd.is_null() && DSP_SUBMITS.hit() <= 8 {
-        let (g0, g1) = (*(cmd as *const f32), *(cmd.add(4) as *const f32));
-        let (buf, tok) = (std::ptr::read_unaligned(cmd.add(8) as *const u64), std::ptr::read_unaligned(cmd.add(16) as *const u64));
-        host::log!("sys: sound: DSP submit stream {h:#x}: gains {g0} {g1}, buffer {buf:#x}, token {tok:#x}");
-    }
-    0
+    if opus::on() { dsp::activate(conn, desc, status, handle) } else { 0 }
+}
+pub(crate) unsafe extern "system" fn dsp_submit(h: usize, cmd: *const u8, ticket: *mut u32) -> i32 {
+    DSP.hit();
+    if opus::on() { dsp::submit(h, cmd, ticket) } else { 0 }
 }
 pub(crate) unsafe extern "system" fn dsp_ok(_a: usize, _b: usize, _c: usize, _d: usize) -> i32 {
     DSP.hit();
