@@ -324,3 +324,23 @@ fn lane_reads_and_writes_bit_counts_and_wide_shifts() {
     assert_eq!((d.wave.v[8][6], d.wave.v[9][6]), (0, 6 << 4), "6 << 36");
     assert_eq!(d.wave.s[7], 0xabcd_0005);
 }
+
+#[test]
+fn global_loads_through_a_vgpr_pair_or_an_sgpr_base() {
+    let glob = |n: &str, vdst: u32, addr: u32, saddr: u32, off: i32| [0xdc00_0000 | op(Enc::Global, n) << 18 | 2 << 14 | (off as u32 & 0xfff), vdst << 24 | saddr << 16 | addr];
+    let mut p = vec![];
+    p.extend(glob("global_load_dwordx2", 4, 0, 125, -8)); // v[0:1] = address
+    p.extend(glob("global_load_sbyte", 6, 2, 10, 3)); // s[10:11] + v2 + 3
+    p.push(sopp("s_endpgm", 0));
+    let mut w = Wave::new(32);
+    (w.v[0][0], w.v[1][0], w.v[2][0], w.s[10], w.s[11]) = (0x108, 1, 8, 0x100, 1);
+    w.set_mask(EXEC, 1);
+    let mut mem = Memory::default();
+    mem.map(0x1_0000_0100, vec![1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0x80]);
+    let mut words = p.clone();
+    words.push(isa::S_CODE_END);
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let d = run(&code, w, &mem, 100).unwrap();
+    assert_eq!((d.wave.v[4][0], d.wave.v[5][0]), (1, 2), "0x1_0000_0108 - 8");
+    assert_eq!(d.wave.v[6][0], 0xffff_ff80, "byte 0x80 at 0x1_0000_010b, sign-extended");
+}

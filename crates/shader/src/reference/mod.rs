@@ -3,7 +3,7 @@
 //! vcc, branches and exports. Each converted program is checked against it: the same inputs
 //! through this and through the converted HLSL on WARP, outputs compared (plan 7's check).
 //!
-//! What it does not know it refuses by name, never guesses. Not yet: global/flat memory, filtered or mipmapped sampling, 16-bit interpolation,
+//! What it does not know it refuses by name, never guesses. Not yet: flat and scratch memory, stores, atomics, LDS, filtered or mipmapped sampling, 16-bit interpolation,
 //! interpolation, packed math, SDWA/DPP, transcendentals (rcp, rsq, sqrt, exp, log: the console
 //! approximates them, so they need an error bound, not a bit compare).
 //!
@@ -178,6 +178,7 @@ pub fn run(code: &[Inst], mut w: Wave, mem: &Memory, max_steps: u64) -> Result<D
             Enc::Smem => smem(&mut w, i, name, mem).map_err(at_err)?,
             Enc::Mubuf | Enc::Mtbuf => vmem_buffer(&mut w, i, name, mem).map_err(at_err)?,
             Enc::Mimg => mimg(&mut w, i, name, mem).map_err(at_err)?,
+            Enc::Global => global(&mut w, i, name, mem).map_err(at_err)?,
             _ => return refuse(at_err(format!("{:?} not executed yet", i.enc))),
         }
         k = next;
@@ -461,6 +462,60 @@ fn vmem_buffer(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), S
         }
         for (k, o) in out.iter().enumerate().take(n) {
             w.v[vdata + k][lane] = *o;
+        }
+    }
+    Ok(())
+}
+
+/// Global loads (guide 9.1 table 51-52, 9.3; PDF pages 92-95): with SADDR NULL (or 0x7f) the
+/// address is the 64-bit VGPR pair at ADDR, else the SGPR pair at SADDR plus the 32-bit VGPR
+/// at ADDR; plus the signed 12-bit OFFSET. Memory outside the test's ranges is refused (flat
+/// memory has no range check to fall back on). Unaligned dword loads are refused (the guide
+/// leaves alignment to a configuration register).
+fn global(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> {
+    if i.f(13, 13) == 1 {
+        return refuse("LDS form");
+    }
+    let (n, sub): (usize, Option<(u32, bool)>) = match name {
+        "global_load_dword" => (1, None),
+        "global_load_dwordx2" => (2, None),
+        "global_load_dwordx3" => (3, None),
+        "global_load_dwordx4" => (4, None),
+        "global_load_ubyte" => (1, Some((8, false))),
+        "global_load_sbyte" => (1, Some((8, true))),
+        "global_load_ushort" => (1, Some((16, false))),
+        "global_load_sshort" => (1, Some((16, true))),
+        _ => return refuse("not executed yet"),
+    };
+    let off = ((i.f(11, 0) << 20) as i32 >> 20) as i64;
+    let (addr_v, vdst, saddr) = (i.f(39, 32) as usize, i.f(63, 56) as usize, i.f(54, 48));
+    let exec = w.exec();
+    for lane in 0..w.lanes as usize {
+        if exec >> lane & 1 == 0 {
+            continue;
+        }
+        let base = if saddr == 125 || saddr == 127 {
+            w.v[addr_v][lane] as u64 | (w.v[addr_v + 1][lane] as u64) << 32
+        } else {
+            (w.s[saddr as usize] as u64 | (w.s[saddr as usize + 1] as u64) << 32) + w.v[addr_v][lane] as u64
+        };
+        let a = (base as i64 + off) as u64;
+        match sub {
+            None => {
+                if a & 3 != 0 {
+                    return refuse(format!("unaligned dword load at {a:#x}"));
+                }
+                for k in 0..n {
+                    w.v[vdst + k][lane] = mem.dword(a + 4 * k as u64)?;
+                }
+            }
+            Some((bits, signed)) => {
+                if (a & 3) * 8 + bits as u64 > 32 {
+                    return refuse("a load across a dword boundary");
+                }
+                let x = mem.dword(a & !3)? >> ((a & 3) * 8) & ((1 << bits) - 1);
+                w.v[vdst][lane] = if signed { ((x << (32 - bits)) as i32 >> (32 - bits)) as u32 } else { x };
+            }
         }
     }
     Ok(())
