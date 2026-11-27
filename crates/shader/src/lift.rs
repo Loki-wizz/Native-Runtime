@@ -9,8 +9,10 @@
 //! programs' float-mode words say (census); for graphics stages that is still an assumption.
 
 use crate::isa::{self, Enc, Ext, Inst};
+use crate::layout::{self, Binding};
+use crate::rootsig::{Param, Range, RootSig};
 use crate::store::Program;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 pub const PIXEL: u32 = 0;
@@ -24,6 +26,26 @@ pub struct Lifted {
     pub ops: BTreeSet<&'static str>,
     /// A pixel program with no colour output.
     pub void: bool,
+    /// Outputs: (field of the `Out` struct, its HLSL declaration). For checkers: read outputs
+    /// by these fields rather than by parsing the text.
+    pub outputs: Vec<(String, String)>,
+}
+
+/// What the lifter knows about a program beyond its code: the game's root signature and the
+/// container's packed input signature.
+#[derive(Default)]
+pub struct Env {
+    pub rootsig: Option<RootSig>,
+    pub psv_inputs: Option<Vec<crate::sig::Packed>>,
+}
+
+/// What a scalar register holds when it is not a number the HLSL computes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Sym {
+    /// The pointer of user table T (a 32-bit address).
+    Table(u32),
+    /// Dword k of the descriptor named by binding b.
+    Desc(usize, u32),
 }
 
 pub const DXC_ARGS: &[&str] = &["-Gis", "-denorm", "ftz", "-HV", "2021", "-Zi", "-Qembed_debug", "-O3"];
@@ -35,7 +57,29 @@ struct Ctx {
     outs: Vec<(String, String)>, // (declaration, assignment target)
     max_v: u32,
     max_s: u32,
+    /// Scalar pairs holding a copy of exec (saved around whole-quad mode).
+    exec_saves: BTreeSet<u32>,
+    sym: HashMap<u32, Sym>,
+    bindings: Vec<Binding>,
+    /// The root signature's descriptor tables in parameter order: (space, ranges).
+    tables: Vec<(u32, Vec<(Range, u32)>)>,
+    /// Resource declarations, in order of first use (text) and the HLSL names used.
+    decls: Vec<String>,
+    /// Constant-buffer tables in parameter order (index into `tables`), for lane C's
+    /// per-table host starts at b0 space900.
+    cb_tables: Vec<usize>,
+    /// Pixel inputs: attribute -> (read interpolated, read flat).
+    attrs: std::collections::BTreeMap<u32, (bool, bool)>,
+    /// A v_interp_p1 waiting for its p2: destination -> (attribute, channel).
+    p1: HashMap<u32, (u32, u32)>,
+    /// The scalar condition code has been written (it is the HLSL variable `scc`).
+    scc: bool,
 }
+
+/// Lane C's spaces for constant buffers (game bN spaceS -> ByteAddressBuffer tN space S+1000)
+/// and for the remainder table and the per-table starts (space 900).
+const CONSTANT_SPACE: u32 = 1000;
+const LANE_C_SPACE: u32 = 900;
 
 fn refuse<T>(why: impl Into<String>) -> Result<T, String> {
     Err(why.into())
@@ -48,6 +92,12 @@ impl Ctx {
     fn src(&mut self, code: u32, lit: Option<u32>) -> Result<String, String> {
         Ok(match code {
             0..=105 => {
+                if self.exec_saves.contains(&code) || code > 0 && self.exec_saves.contains(&(code - 1)) {
+                    return refuse("a copy of exec used as data");
+                }
+                if let Some(x) = self.sym.get(&code) {
+                    return refuse(format!("s{code} holds {x:?}, used as a number"));
+                }
                 if !self.written_s.contains(&code) {
                     return refuse(format!("reads input register s{code}"));
                 }
@@ -130,9 +180,13 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         (_, "v_mac_f32") => 2,
         _ => 2,
     };
-    for k in 0..nsrc {
+    // A VOP1 has one source whatever the name; unknown names are refused below.
+    for k in 0..nsrc.min(srcs.len()) {
         let code = srcs[k];
         s.push(c.src(code, i.lit)?);
+    }
+    if s.len() < nsrc {
+        return refuse(format!("{name} not lifted yet"));
     }
     let a = |k: usize| fmod(&s[k], abs >> k & 1 == 1, neg >> k & 1 == 1);
     let lit = || format!("asfloat(0x{:08x}u)", i.lit.unwrap_or(0));
@@ -165,14 +219,15 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         }
         "v_madmk_f32" => fres(format!("(precise float)({} * {}) + {}", a(0), lit(), a(1)), 0, false),
         "v_madak_f32" => fres(format!("(precise float)({} * {}) + {}", a(0), a(1), lit()), 0, false),
-        "v_min_f32" => fres(format!("min({}, {})", a(0), a(1)), omod, clamp),
-        "v_max_f32" => fres(format!("max({}, {})", a(0), a(1)), omod, clamp),
+        "v_min_f32" => fres(format!("amd_min({}, {})", a(0), a(1)), omod, clamp),
+        "v_max_f32" => fres(format!("amd_max({}, {})", a(0), a(1)), omod, clamp),
         "v_mul_legacy_f32" => fres(format!("(({0} == 0.0f || {1} == 0.0f) ? 0.0f : {0} * {1})", a(0), a(1)), omod, clamp),
         "v_floor_f32" => fres(format!("floor({})", a(0)), omod, clamp),
         "v_ceil_f32" => fres(format!("ceil({})", a(0)), omod, clamp),
         "v_trunc_f32" => fres(format!("trunc({})", a(0)), omod, clamp),
         "v_rndne_f32" => fres(format!("round({})", a(0)), omod, clamp),
-        "v_fract_f32" => fres(format!("min({0} - floor({0}), asfloat(0x3f7fffffu))", a(0)), omod, clamp),
+        // V_FRACT_F32: S0 - floor(S0), with lane F's reference rule for tiny negatives.
+        "v_fract_f32" => fres(format!("amd_fract({})", a(0)), omod, clamp),
         "v_cvt_pkrtz_f16_f32" => format!("pkrtz({}, {})", s[0], s[1]),
         _ => return refuse(format!("{name} not lifted yet")),
     };
@@ -185,18 +240,330 @@ fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let name = i.name().unwrap();
     let w = i.w[0];
     let d = w >> 16 & 0x7f;
+    let (s0, s1) = (w & 0xff, w >> 8 & 0xff);
+    const EXEC: u32 = 126;
+    // Straight-line code only switches exec between the entry mask and whole-quad mode: saving
+    // it, s_wqm_b64 and restoring it change no thread's results in HLSL (helper threads are
+    // the runtime's), so they lift to nothing.
+    match (i.enc, name) {
+        (Enc::Sop1, "s_mov_b64") if s0 == EXEC && d < 105 => {
+            c.exec_saves.insert(d);
+            return Ok(());
+        }
+        (Enc::Sop1, "s_wqm_b64") if s0 == EXEC && d == EXEC => return Ok(()),
+        (Enc::Sop1, "s_mov_b64") if d == EXEC && c.exec_saves.contains(&s0) => return Ok(()),
+        (Enc::Sop2, "s_and_b64") if d == EXEC && ((s0 == EXEC && c.exec_saves.contains(&s1)) || (s1 == EXEC && c.exec_saves.contains(&s0))) => return Ok(()),
+        (Enc::Sop1, "s_mov_b64") if d < 104 => {
+            // A data pair: two 32-bit moves (64-bit inline integers sign-extend).
+            let (lo, hi) = match s0 {
+                0..=104 => (c.src(s0, None)?, c.src(s0 + 1, None)?),
+                128..=192 => (format!("{}u", s0 - 128), "0u".to_string()),
+                193..=208 => (format!("{}u", (-((s0 - 192) as i32)) as u32), "0xffffffffu".to_string()),
+                _ => return refuse(format!("s_mov_b64 from operand {s0}")),
+            };
+            for (k, e) in [(d, lo), (d + 1, hi)] {
+                c.written_s.insert(k);
+                c.max_s = c.max_s.max(k);
+                writeln!(c.body, "    s{k} = {e};").unwrap();
+            }
+            return Ok(());
+        }
+        // A copy of a table pointer or a descriptor dword stays symbolic.
+        (Enc::Sop1, "s_mov_b32") if s0 <= 105 && c.sym.contains_key(&s0) && d <= 105 => {
+            let x = c.sym[&s0];
+            c.sym.insert(d, x);
+            c.written_s.remove(&d);
+            return Ok(());
+        }
+        // m0 carries the primitive's attribute offset for v_interp; HLSL inputs need none.
+        (Enc::Sop1, "s_mov_b32") if d == 124 => return Ok(()),
+        _ => {}
+    }
     if d > 105 {
         return refuse(format!("{name} writing special register {d}"));
     }
-    let expr = match name {
-        "s_mov_b32" => c.src(w & 0xff, i.lit)?,
-        "s_movk_i32" => format!("{}u", w as u16 as i16 as i32 as u32),
-        _ => return refuse(format!("{name} not lifted yet")),
+    // Each op: the result, and the SCC it sets (RDNA 2 guide, SOP1/SOP2/SOPC/SOPK tables).
+    let simm = w as u16 as i16 as i32 as u32;
+    let old = |c: &mut Ctx| c.src(d, None);
+    let need_scc = |c: &Ctx| if c.scc { Ok(()) } else { refuse(format!("{name} reads SCC before it is set")) };
+    let (expr, scc): (Option<String>, Option<String>) = match i.enc {
+        Enc::Sopc => {
+            let (a, b) = (c.src(s0, i.lit)?, c.src(s1, i.lit)?);
+            let cmp = |op: &str, signed: bool| if signed { format!("(asint({a}) {op} asint({b}))") } else { format!("({a} {op} {b})") };
+            let e = match name {
+                "s_cmp_eq_i32" | "s_cmp_eq_u32" => cmp("==", false),
+                "s_cmp_lg_i32" | "s_cmp_lg_u32" => cmp("!=", false),
+                "s_cmp_gt_i32" => cmp(">", true),
+                "s_cmp_ge_i32" => cmp(">=", true),
+                "s_cmp_lt_i32" => cmp("<", true),
+                "s_cmp_le_i32" => cmp("<=", true),
+                "s_cmp_gt_u32" => cmp(">", false),
+                "s_cmp_ge_u32" => cmp(">=", false),
+                "s_cmp_lt_u32" => cmp("<", false),
+                "s_cmp_le_u32" => cmp("<=", false),
+                "s_bitcmp0_b32" => format!("((({a} >> ({b} & 31u)) & 1u) == 0u)"),
+                "s_bitcmp1_b32" => format!("((({a} >> ({b} & 31u)) & 1u) == 1u)"),
+                _ => return refuse(format!("{name} not lifted yet")),
+            };
+            (None, Some(format!("{e} ? 1u : 0u")))
+        }
+        Enc::Sopk => match name {
+            "s_movk_i32" => (Some(format!("{simm}u")), None),
+            "s_cmovk_i32" => {
+                need_scc(c)?;
+                let o = old(c)?;
+                (Some(format!("(scc != 0u ? {simm}u : {o})")), None)
+            }
+            "s_addk_i32" => {
+                let o = old(c)?;
+                (Some(format!("({o} + {simm}u)")), Some(format!("((({o} ^ ({o} + {simm}u)) & ({simm}u ^ ({o} + {simm}u))) >> 31)")))
+            }
+            "s_mulk_i32" => {
+                let o = old(c)?;
+                (Some(format!("({o} * {simm}u)")), None)
+            }
+            n if n.starts_with("s_cmpk_") => {
+                let o = old(c)?;
+                let (op, signed, imm) = match n {
+                    "s_cmpk_eq_i32" | "s_cmpk_eq_u32" => ("==", false, if n.ends_with("i32") { simm } else { w & 0xffff }),
+                    "s_cmpk_lg_i32" | "s_cmpk_lg_u32" => ("!=", false, if n.ends_with("i32") { simm } else { w & 0xffff }),
+                    "s_cmpk_gt_i32" => (">", true, simm),
+                    "s_cmpk_ge_i32" => (">=", true, simm),
+                    "s_cmpk_lt_i32" => ("<", true, simm),
+                    "s_cmpk_le_i32" => ("<=", true, simm),
+                    "s_cmpk_gt_u32" => (">", false, w & 0xffff),
+                    "s_cmpk_ge_u32" => (">=", false, w & 0xffff),
+                    "s_cmpk_lt_u32" => ("<", false, w & 0xffff),
+                    "s_cmpk_le_u32" => ("<=", false, w & 0xffff),
+                    _ => return refuse(format!("{name} not lifted yet")),
+                };
+                let e = if signed { format!("(asint({o}) {op} asint({imm}u))") } else { format!("({o} {op} {imm}u)") };
+                c.scc = true;
+                writeln!(c.body, "    scc = {e} ? 1u : 0u;").unwrap();
+                return Ok(());
+            }
+            _ => return refuse(format!("{name} not lifted yet")),
+        },
+        Enc::Sop1 => {
+            let a = c.src(s0, i.lit)?;
+            match name {
+                "s_mov_b32" => (Some(a), None),
+                "s_not_b32" => (Some(format!("(~{a})")), Some(format!("(~{a}) != 0u ? 1u : 0u"))),
+                "s_brev_b32" => (Some(format!("reversebits({a})")), None),
+                "s_bcnt1_i32_b32" => (Some(format!("countbits({a})")), Some(format!("{a} != 0u ? 1u : 0u"))),
+                "s_bcnt0_i32_b32" => (Some(format!("countbits(~{a})")), Some(format!("~{a} != 0u ? 1u : 0u"))),
+                "s_ff1_i32_b32" => (Some(format!("firstbitlow({a})")), None),
+                "s_ff0_i32_b32" => (Some(format!("firstbitlow(~{a})")), None),
+                "s_flbit_i32_b32" => (Some(format!("({a} == 0u ? 0xffffffffu : 31u - firstbithigh({a}))")), None),
+                "s_sext_i32_i8" => (Some(format!("asuint((asint({a}) << 24) >> 24)")), None),
+                "s_sext_i32_i16" => (Some(format!("asuint((asint({a}) << 16) >> 16)")), None),
+                "s_abs_i32" => (Some(format!("asuint(abs(asint({a})))")), Some(format!("{a} != 0u ? 1u : 0u"))),
+                "s_cmov_b32" => {
+                    need_scc(c)?;
+                    let o = old(c)?;
+                    (Some(format!("(scc != 0u ? {a} : {o})")), None)
+                }
+                _ => return refuse(format!("{name} not lifted yet")),
+            }
+        }
+        _ => {
+            let (a, b) = (c.src(s0, i.lit)?, c.src(s1, i.lit)?);
+            let nz = |e: &str| Some(format!("({e}) != 0u ? 1u : 0u"));
+            let wide = |e: String| format!("((uint64_t){e})");
+            match name {
+                "s_and_b32" => (Some(format!("({a} & {b})")), nz(&format!("{a} & {b}"))),
+                "s_or_b32" => (Some(format!("({a} | {b})")), nz(&format!("{a} | {b}"))),
+                "s_xor_b32" => (Some(format!("({a} ^ {b})")), nz(&format!("{a} ^ {b}"))),
+                "s_andn2_b32" => (Some(format!("({a} & ~{b})")), nz(&format!("{a} & ~{b}"))),
+                "s_orn2_b32" => (Some(format!("({a} | ~{b})")), nz(&format!("{a} | ~{b}"))),
+                "s_nand_b32" => (Some(format!("~({a} & {b})")), nz(&format!("~({a} & {b})"))),
+                "s_nor_b32" => (Some(format!("~({a} | {b})")), nz(&format!("~({a} | {b})"))),
+                "s_xnor_b32" => (Some(format!("~({a} ^ {b})")), nz(&format!("~({a} ^ {b})"))),
+                "s_lshl_b32" => (Some(format!("({a} << ({b} & 31u))")), nz(&format!("{a} << ({b} & 31u)"))),
+                "s_lshr_b32" => (Some(format!("({a} >> ({b} & 31u))")), nz(&format!("{a} >> ({b} & 31u)"))),
+                "s_ashr_i32" => (Some(format!("asuint(asint({a}) >> ({b} & 31u))")), nz(&format!("asuint(asint({a}) >> ({b} & 31u))"))),
+                "s_add_u32" => (Some(format!("({a} + {b})")), Some(format!("({a} + {b}) < {a} ? 1u : 0u"))),
+                "s_sub_u32" => (Some(format!("({a} - {b})")), Some(format!("{b} > {a} ? 1u : 0u"))),
+                "s_add_i32" => (Some(format!("({a} + {b})")), Some(format!("((({a} ^ ({a} + {b})) & ({b} ^ ({a} + {b}))) >> 31)"))),
+                "s_sub_i32" => (Some(format!("({a} - {b})")), Some(format!("((({a} ^ {b}) & ({a} ^ ({a} - {b}))) >> 31)"))),
+                "s_addc_u32" => {
+                    need_scc(c)?;
+                    let sum = format!("({} + {} + (uint64_t)scc)", wide(a.clone()), wide(b.clone()));
+                    (Some(format!("(uint){sum}")), Some(format!("(uint)({sum} >> 32)")))
+                }
+                "s_subb_u32" => {
+                    need_scc(c)?;
+                    let dif = format!("({} - {} - (uint64_t)scc)", wide(a.clone()), wide(b.clone()));
+                    (Some(format!("(uint){dif}")), Some(format!("(uint)(({dif} >> 32) & 1u)")))
+                }
+                "s_mul_i32" => (Some(format!("({a} * {b})")), None),
+                "s_mul_hi_u32" => (Some(format!("(uint)(({} * {}) >> 32)", wide(a.clone()), wide(b.clone()))), None),
+                "s_mul_hi_i32" => (Some(format!("(uint)(((int64_t)asint({a}) * (int64_t)asint({b})) >> 32)")), None),
+                "s_min_u32" => (Some(format!("min({a}, {b})")), Some(format!("{a} < {b} ? 1u : 0u"))),
+                "s_max_u32" => (Some(format!("max({a}, {b})")), Some(format!("{a} > {b} ? 1u : 0u"))),
+                "s_min_i32" => (Some(format!("asuint(min(asint({a}), asint({b})))")), Some(format!("asint({a}) < asint({b}) ? 1u : 0u"))),
+                "s_max_i32" => (Some(format!("asuint(max(asint({a}), asint({b})))")), Some(format!("asint({a}) > asint({b}) ? 1u : 0u"))),
+                "s_bfm_b32" => (Some(format!("(((1u << ({a} & 31u)) - 1u) << ({b} & 31u))")), None),
+                "s_bfe_u32" => {
+                    let e = format!("bfe_u({a}, {b} & 31u, ({b} >> 16) & 0x7fu)");
+                    (Some(e.clone()), nz(&e))
+                }
+                "s_bfe_i32" => {
+                    let e = format!("bfe_i({a}, {b} & 31u, ({b} >> 16) & 0x7fu)");
+                    (Some(e.clone()), nz(&e))
+                }
+                "s_cselect_b32" => {
+                    need_scc(c)?;
+                    (Some(format!("(scc != 0u ? {a} : {b})")), None)
+                }
+                "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
+                    let n = name.as_bytes()[6] - b'0';
+                    let sum = format!("(({} << {n}) + {})", wide(a.clone()), wide(b.clone()));
+                    (Some(format!("(uint){sum}")), Some(format!("(uint)({sum} >> 32) != 0u ? 1u : 0u")))
+                }
+                "s_pack_ll_b32_b16" => (Some(format!("(({a} & 0xffffu) | ({b} << 16))")), None),
+                "s_pack_lh_b32_b16" => (Some(format!("(({a} & 0xffffu) | ({b} & 0xffff0000u))")), None),
+                "s_pack_hh_b32_b16" => (Some(format!("(({a} >> 16) | ({b} & 0xffff0000u))")), None),
+                _ => return refuse(format!("{name} not lifted yet")),
+            }
+        }
+    };
+    // Both from the old values (an op may read SCC and the register it writes).
+    let Some(expr) = expr else {
+        if let Some(e) = scc {
+            c.scc = true;
+            writeln!(c.body, "    scc = {e};").unwrap();
+        }
+        return Ok(());
+    };
+    let expr = if let Some(e) = scc {
+        c.scc = true;
+        writeln!(c.body, "    {{ uint r_ = {expr}; scc = {e}; s{d} = r_; }}").unwrap();
+        c.written_s.insert(d);
+        c.sym.remove(&d);
+        c.max_s = c.max_s.max(d);
+        return Ok(());
+    } else {
+        expr
     };
     c.written_s.insert(d);
+    c.sym.remove(&d);
     c.max_s = c.max_s.max(d);
     writeln!(c.body, "    s{d} = {expr};").unwrap();
     Ok(())
+}
+
+/// Find the root-signature range of a binding: (table index, space, offset in the table).
+fn range_of(c: &Ctx, b: &Binding, want: Range) -> Result<(usize, u32, usize), String> {
+    let t = b.table as usize;
+    let (space, ranges) = c.tables.get(t).ok_or_else(|| format!("binding in user table {t}, root signature has {} tables", c.tables.len()))?;
+    let i = ranges.iter().position(|(k, r)| *k == want && *r == b.register).ok_or_else(|| format!("register {} ({want:?}) not in root table {t}", b.register))?;
+    Ok((t, *space, i))
+}
+
+/// Scalar memory: descriptor loads from user tables, and constant loads through them.
+fn smem(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    let name = i.name().unwrap();
+    let base = (i.w[0] & 0x3f) * 2;
+    let sdata = i.f(12, 6);
+    let imm = i.f(52, 32);
+    let soff = i.f(63, 57);
+    let n = crate::sin::writes(i).len() as u32;
+    if name.starts_with("s_load_dword") {
+        let Some(Sym::Table(t)) = c.sym.get(&base).copied() else {
+            return refuse(format!("{name} from s{base}, not a user table"));
+        };
+        if soff != 0x7d {
+            return refuse(format!("{name} with a register offset (indexed descriptor)"));
+        }
+        // One load may fetch several consecutive descriptors.
+        let mut k = 0;
+        while k < n {
+            let dword = imm / 4 + k;
+            let b = c.bindings.iter().position(|b| b.table == t && b.dword == dword).ok_or_else(|| format!("{name}: no layout binding at table {t} dword {dword}"))?;
+            let len = c.bindings[b].dwords.max(1);
+            for j in 0..len.min(n - k) {
+                c.sym.insert(sdata + k + j, Sym::Desc(b, j));
+                c.written_s.remove(&(sdata + k + j));
+            }
+            k += len;
+        }
+        return Ok(());
+    }
+    if name.starts_with("s_buffer_load_dword") {
+        let Some(Sym::Desc(b, 0)) = c.sym.get(&base).copied() else {
+            return refuse(format!("{name} through s{base}, not a loaded descriptor"));
+        };
+        let bind = c.bindings[b].clone();
+        // Constant buffers (0x302) are raw views at tN space S+1000; SRV buffers (0x300) raw
+        // views at their own register (lane C: every buffer view raw, remainder per slot).
+        let (buf, decl, (t, _, at)) = match bind.kind {
+            0x302 => {
+                let r = range_of(c, &bind, Range::Cbv)?;
+                let buf = format!("cb{}_{}", bind.register, r.1);
+                let decl = format!("ByteAddressBuffer {buf} : register(t{}, space{});", bind.register, r.1 + CONSTANT_SPACE);
+                (buf, decl, r)
+            }
+            0x300 => {
+                let r = range_of(c, &bind, Range::Srv)?;
+                let buf = format!("tb{}_{}", bind.register, r.1);
+                let decl = format!("ByteAddressBuffer {buf} : register(t{}, space{});", bind.register, r.1);
+                (buf, decl, r)
+            }
+            k => return refuse(format!("{name} through a kind {k:#x} descriptor")),
+        };
+        // lane C: one start per view table (sampler-only tables have none), in parameter order.
+        c.cb_tables = (0..c.tables.len()).filter(|&x| !c.tables[x].1.iter().all(|r| r.0 == Range::Sampler)).collect();
+        let k = c.cb_tables.iter().position(|&x| x == t).ok_or("a buffer in a sampler table")?;
+        if !c.decls.contains(&decl) {
+            c.decls.push(decl);
+            writeln!(c.body, "    uint {buf}_rem = lane_c_rem.Load((lane_c_start({k}) + {at}u) * 4u);").unwrap();
+        }
+        let dynamic = if soff == 0x7d { String::new() } else { format!(" + {}", c.src(soff, None)?) };
+        for j in 0..n {
+            let d = sdata + j;
+            c.written_s.insert(d);
+            c.sym.remove(&d);
+            c.max_s = c.max_s.max(d);
+            writeln!(c.body, "    s{d} = {buf}.Load({}u{dynamic} + {buf}_rem);", imm + 4 * j).unwrap();
+        }
+        return Ok(());
+    }
+    refuse(format!("{name} not lifted yet"))
+}
+
+/// Interpolation: attribute N becomes input ATTR{N} (interpolated) or ATTRFLAT{N} (read with
+/// v_interp_mov from the provoking vertex). The weights must be persp_center in v0/v1.
+fn vintrp(c: &mut Ctx, i: &Inst, weights_ok: bool) -> Result<(), String> {
+    let (vsrc, chan, attr, op, vdst) = (i.f(7, 0), i.f(9, 8), i.f(15, 10), i.op, i.f(25, 18));
+    let ch = ["x", "y", "z", "w"][chan as usize];
+    match op {
+        0 | 1 if !weights_ok => refuse("interpolation weights: the container's inputs need more than persp_center"),
+        0 => {
+            if vsrc != 0 {
+                return refuse(format!("v_interp_p1_f32 with weight v{vsrc} (persp_center i is v0)"));
+            }
+            c.p1.insert(vdst, (attr, chan));
+            c.written_v.remove(&vdst);
+            Ok(())
+        }
+        1 => {
+            if vsrc != 1 || c.p1.remove(&vdst) != Some((attr, chan)) {
+                return refuse("v_interp_p2_f32 without its p1 or with weight other than v1");
+            }
+            c.attrs.entry(attr).or_default().0 = true;
+            let d = c.vdst(vdst);
+            writeln!(c.body, "    {d} = asuint(i.a{attr}.{ch});").unwrap();
+            Ok(())
+        }
+        2 if vsrc == 2 => {
+            c.attrs.entry(attr).or_default().1 = true;
+            let d = c.vdst(vdst);
+            writeln!(c.body, "    {d} = asuint(i.af{attr}.{ch});").unwrap();
+            Ok(())
+        }
+        _ => refuse(format!("v_interp_mov_f32 of vertex {vsrc} (only P0 is lifted)")),
+    }
 }
 
 fn export(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
@@ -224,7 +591,15 @@ fn export(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
         (PIXEL, 0..=7) => (format!("float4 o{target} : SV_Target{target};"), format!("o{target}")),
         (PIXEL, 9) => return Ok(()),
         (VERTEX, 12) if en == 0xf && !compr => ("float4 pos : SV_Position;".to_string(), "pos".to_string()),
-        (VERTEX, 32..=63) if !compr => (format!("float4 p{} : TEXCOORD{};", target - 32, target - 32), format!("p{}", target - 32)),
+        (VERTEX, 32..=63) if !compr => {
+            // Each parameter goes out twice: interpolated, and flat for pixel programs that
+            // read it with v_interp_mov. ponytail: doubles the interpolants; link per pipeline
+            // to export only what the paired pixel programs read.
+            let n = target - 32;
+            c.outs.push((format!("nointerpolation float4 pf{n} : ATTRFLAT{n};"), format!("pf{n}")));
+            writeln!(c.body, "    o.pf{n} = {val};").unwrap();
+            (format!("float4 p{n} : ATTR{n};"), format!("p{n}"))
+        }
         _ => return refuse(format!("export target {target} (en {en:#x}, compr {compr}) in this stage")),
     };
     if c.outs.iter().any(|o| o.1 == field) {
@@ -245,14 +620,56 @@ uint f16rtz(uint x) {\n\
     if (h <= 0) { uint sh = uint(14 - h); return sh > 24u ? s : s | ((m | 0x800000u) >> sh); }\n\
     return s | (uint(h) << 10) | (m >> 13);\n\
 }\n\
-uint pkrtz(uint a, uint b) { return f16rtz(a) | (f16rtz(b) << 16); }\n";
+uint pkrtz(uint a, uint b) { return f16rtz(a) | (f16rtz(b) << 16); }\n\
+// Bit-field extracts (RDNA 2 guide, S_BFE/V_BFE): width 0 gives 0, width >= 32 the rest.\n\
+uint bfe_u(uint x, uint off, uint width) { if (width == 0u) return 0u; uint v = x >> off; return width >= 32u ? v : v & ((1u << width) - 1u); }\n\
+uint bfe_i(uint x, uint off, uint width) { if (width == 0u) return 0u; if (width >= 32u) return asuint(asint(x) >> off); uint v = bfe_u(x, off, width); uint s = 32u - width; return asuint(asint(v << s) >> s); }\n\
+// RDNA 2 guide, V_MIN/MAX_F32 (IEEE mode off): NaN gives the other operand; min(+0,-0) = -0.\n\
+float amd_min(float a, float b) { if (isnan(a)) return b; if (isnan(b)) return a; if (a == 0.0f && b == 0.0f) return asfloat(asuint(a) | asuint(b)); return a < b ? a : b; }\n\
+// Lane F reference (ad8b6c7 thread): x in (-2^-25, 0) gives 1.0, x in [-2^-24, -2^-25] gives\n\
+// 0x3f7fffff. Round-to-nearest x - floor(x) already does both except at x = -2^-25 exactly.\n\
+float amd_fract(float x) { if (asuint(x) == 0xb3000000u) return asfloat(0x3f7fffffu); return x - floor(x); }\n\
+float amd_max(float a, float b) { if (isnan(a)) return b; if (isnan(b)) return a; if (a == 0.0f && b == 0.0f) return asfloat(asuint(a) & asuint(b)); return a > b ? a : b; }\n";
 
 pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
+    lift_with(key, p, &Env::default())
+}
+
+pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     if p.stage != PIXEL && p.stage != VERTEX {
         return refuse(format!("stage {} is not in slice 1", crate::census::STAGES[p.stage as usize]));
     }
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
-    let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0 };
+    let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
+        sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), attrs: Default::default(), p1: HashMap::new(), scc: false };
+    let lay = layout::parse(&p.layout);
+    if let Some(rs) = &env.rootsig {
+        c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
+        if let Some(base) = layout::table_base(p.stage) {
+            for b in &lay.bindings {
+                c.sym.insert(base + b.table, Sym::Table(b.table));
+            }
+        }
+        c.bindings = lay.bindings.clone();
+        // Root constants arrive in user registers: dword j of root constant bR in base + off + j.
+        if let Some(base) = layout::table_base(p.stage) {
+            for &(reg, off) in &lay.constants {
+                let Some(num) = rs.params.iter().find_map(|x| if let Param::Constants { reg: r, num } = x { (*r == reg).then_some(*num) } else { None }) else { continue };
+                let names: Vec<String> = (0..num).map(|j| format!("rc{reg}_{j}")).collect();
+                c.decls.push(format!("cbuffer rc{reg} : register(b{reg}, space0) {{ uint {}; }};", names.join(", ")));
+                for j in 0..num {
+                    let r = base + off + j;
+                    c.sym.remove(&r);
+                    c.written_s.insert(r);
+                    c.max_s = c.max_s.max(r);
+                    writeln!(c.body, "    s{r} = rc{reg}_{j};").unwrap();
+                }
+            }
+        }
+    }
+    // persp_center in v0/v1 is the first block when the container's pixel inputs are only
+    // linear or constant and no system value needs vector registers.
+    let weights_ok = env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().all(|x| x.kind == 0 && matches!(x.interpolation, 1 | 2)));
     let mut ended = false;
     let mut ops = BTreeSet::new();
     for i in &code {
@@ -266,6 +683,8 @@ pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
         ops.insert(name);
         writeln!(c.body, "#line {} \"console\"", i.off / 4 + 1).unwrap();
         match i.enc {
+            Enc::Smem => smem(&mut c, i)?,
+            Enc::Vintrp => vintrp(&mut c, i, weights_ok)?,
             Enc::Sopp => match name {
                 "s_endpgm" => ended = true,
                 "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_setprio" | "s_waitcnt_depctr" => {}
@@ -278,10 +697,9 @@ pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
             Enc::Vop1 | Enc::Vop2 | Enc::Vop3 => valu(&mut c, i)?,
             Enc::Exp => export(&mut c, i, p.stage)?,
             Enc::Vopc => return refuse("vector compare (writes vcc or exec)"),
-            Enc::Smem | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Ds | Enc::Flat | Enc::Global | Enc::Scratch => {
+            Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Ds | Enc::Flat | Enc::Global | Enc::Scratch => {
                 return refuse(format!("memory: {name} (resource layout not lifted yet)"))
             }
-            Enc::Vintrp => return refuse("interpolation (pixel input layout not located yet)"),
             Enc::Vop3p => return refuse(format!("{name} (packed math not lifted yet)")),
         }
     }
@@ -294,16 +712,39 @@ pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
     let mut h = String::new();
     writeln!(h, "// Lifted from console program {key} ({}). #line = console dword index + 1.", crate::census::STAGES[p.stage as usize]).unwrap();
     h.push_str(PKRTZ);
+    if !c.decls.is_empty() {
+        writeln!(h, "ByteAddressBuffer lane_c_rem : register(t0, space{LANE_C_SPACE});").unwrap();
+        writeln!(h, "cbuffer lane_c_starts : register(b0, space{LANE_C_SPACE}) {{ uint4 lane_c_start4[{}]; }};", c.cb_tables.len().div_ceil(4).max(1)).unwrap();
+        writeln!(h, "#define lane_c_start(k) lane_c_start4[(k) / 4][(k) % 4]").unwrap();
+        for d in &c.decls {
+            writeln!(h, "{d}").unwrap();
+        }
+    }
+    let ins = if c.attrs.is_empty() {
+        String::new()
+    } else {
+        writeln!(h, "struct In {{").unwrap();
+        for (a, (lin, flat)) in &c.attrs {
+            if *lin {
+                writeln!(h, "    float4 a{a} : ATTR{a};").unwrap();
+            }
+            if *flat {
+                writeln!(h, "    nointerpolation float4 af{a} : ATTRFLAT{a};").unwrap();
+            }
+        }
+        writeln!(h, "}};").unwrap();
+        "In i".to_string()
+    };
     // A pixel program with no colour export (null export only) declares no colour output.
     let void = c.outs.is_empty();
     if void {
-        writeln!(h, "void main() {{").unwrap();
+        writeln!(h, "void main({ins}) {{").unwrap();
     } else {
         writeln!(h, "struct Out {{").unwrap();
         for (d, _) in &c.outs {
             writeln!(h, "    {d}").unwrap();
         }
-        writeln!(h, "}};\nOut main() {{\n    Out o = (Out)0;").unwrap();
+        writeln!(h, "}};\nOut main({ins}) {{\n    Out o = (Out)0;").unwrap();
     }
     for v in &c.written_v {
         writeln!(h, "    uint v{v} = 0u;").unwrap();
@@ -311,9 +752,13 @@ pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
     for s in &c.written_s {
         writeln!(h, "    uint s{s} = 0u;").unwrap();
     }
+    if c.scc {
+        writeln!(h, "    uint scc = 0u;").unwrap();
+    }
     h.push_str(&c.body);
     writeln!(h, "{}}}", if void { "" } else { "    return o;\n" }).unwrap();
-    Ok(Lifted { hlsl: h, profile: if p.stage == PIXEL { "ps_6_6" } else { "vs_6_6" }, ops, void })
+    let outputs = c.outs.iter().map(|(decl, field)| (field.clone(), decl.clone())).collect();
+    Ok(Lifted { hlsl: h, profile: if p.stage == PIXEL { "ps_6_6" } else { "vs_6_6" }, ops, void, outputs })
 }
 
 #[cfg(test)]
