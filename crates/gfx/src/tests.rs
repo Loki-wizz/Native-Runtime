@@ -287,6 +287,30 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let before_at = VIEWS_AT.get();
     call!(dev, 70, fn(*const D3D12_RESOURCE_DESC, *const SrvAt, usize), &buf_at, &srv_at, table + 14 * 32);
     assert_eq!(VIEWS_AT.get(), before_at + 1);
+    // Slot 61 (X-350..X-352): the console's sampler description, as the WARP run's first one:
+    // linear everywhere, wrap, LOD 0..12, anisotropy 1, no comparison.
+    let mut cs = [0u32; 0x54 / 4];
+    cs[1] = 1;
+    cs[2] = 1;
+    cs[3] = 2;
+    cs[4] = 2;
+    cs[6] = 1;
+    cs[7] = 1;
+    cs[8] = 1;
+    cs[10] = 12.0f32.to_bits();
+    cs[13] = 1;
+    cs[16] = 1;
+    let sd = console_sampler(cs.as_ptr() as *const u8);
+    assert_eq!((sd.Filter, sd.AddressU, sd.MaxLOD, sd.MaxAnisotropy, sd.ComparisonFunc), (D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP, 12.0, 1, D3D12_COMPARISON_FUNC_NEVER));
+    cs[1] = 3;
+    cs[5] = 2;
+    assert_eq!(console_sampler(cs.as_ptr() as *const u8).Filter, D3D12_FILTER_MAXIMUM_ANISOTROPIC);
+    cs[1] = 2;
+    cs[2] = 2;
+    cs[3] = 1;
+    cs[5] = 0;
+    cs[16] = 4;
+    assert_eq!(console_sampler(cs.as_ptr() as *const u8).Filter, D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT);
     // Slot 25 in the console's return form (X-113): return buffer, then the device.
     let mut info = D3D12_RESOURCE_ALLOCATION_INFO::default();
     let tex25 = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAGS(0x300005), ..tex };

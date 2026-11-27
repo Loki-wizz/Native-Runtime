@@ -595,7 +595,7 @@ fn build(k: usize) -> Box<[usize]> {
             (70, dev_view_at as *const () as usize),
             (71, dev_uav_at as *const () as usize),
             (25, dev_allocation_info as *const () as usize),
-            (61, probe::<61> as *const () as usize),
+            (61, dev_create_sampler as *const () as usize),
             (41, dev_create_command_signature as *const () as usize),
             (48, dev_create_queue_console as *const () as usize),
             (73, dev_create_list_console as *const () as usize),
@@ -1196,6 +1196,65 @@ unsafe extern "system" fn dev_allocation_info(out: *mut D3D12_RESOURCE_ALLOCATIO
         host::log!("gfx: allocation of dim {} {}x{}x{} levels {} format {} flags {:#x}: {} bytes, alignment {:#x}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, a.SizeInBytes, a.Alignment);
     }
     out
+}
+
+static SAMPLERS_MADE: host::Counter = host::Counter::new("gfx: samplers made from the console's description (slot 61)");
+
+/// The console's sampler description as D3D12's (X-351): filter parts at +4 (mag: 3 anisotropic,
+/// 1 linear, 2 point), +8 (min, the same), +0xc (mip: 2 linear, 1 point), +0x14 (reduction: 0
+/// standard or comparison, 1 minimum, 2 maximum); address U/V/W at +0x18; LOD range at +0x24;
+/// bias at +0x30; anisotropy at +0x34; comparison at +0x40 (1 when the filter has none); border
+/// colour at +0x44.
+fn console_sampler(c: *const u8) -> D3D12_SAMPLER_DESC {
+    let u = |o: usize| unsafe { std::ptr::read_unaligned(c.add(o) as *const u32) };
+    let f = |o: usize| f32::from_bits(u(o));
+    let (mag, min, mip) = (u(4), u(8), u(0xc));
+    let cmp = u(0x40);
+    let reduction = match u(0x14) {
+        1 => 2,
+        2 => 3,
+        // ponytail: a comparison filter with NEVER (1) reads as a standard one; the console
+        // writes 1 for filters without comparison (X-351), so the two cannot be told apart.
+        _ if cmp != 1 => 1,
+        _ => 0,
+    };
+    let filter = if mag == 3 || min == 3 {
+        0x55 | (reduction << 7)
+    } else {
+        ((min == 1) as i32) << 4 | ((mag == 1) as i32) << 2 | (mip == 2) as i32 | (reduction << 7)
+    };
+    let mode = |o: usize| {
+        let m = u(o);
+        if !(1..=5).contains(&m) {
+            host::log!("gfx: console sampler address mode {m} at +{o:#x}");
+            host::stop!("gfx: a console sampler address mode with no Direct3D 12 match");
+        }
+        D3D12_TEXTURE_ADDRESS_MODE(m as i32)
+    };
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER(filter),
+        AddressU: mode(0x18),
+        AddressV: mode(0x1c),
+        AddressW: mode(0x20),
+        MipLODBias: f(0x30),
+        MaxAnisotropy: u(0x34).clamp(1, 16),
+        ComparisonFunc: D3D12_COMPARISON_FUNC(cmp as i32),
+        BorderColor: [f(0x44), f(0x48), f(0x4c), f(0x50)],
+        MinLOD: f(0x24),
+        MaxLOD: f(0x28),
+    }
+}
+
+// exe: X-350, X-351, X-352
+/// Slot 61: (device, console sampler description*, CPU handle in the game's processor-only
+/// sampler heap); the game then copies it into its visible sampler heap through slot 24.
+unsafe extern "system" fn dev_create_sampler(this: *mut c_void, desc: *const u8, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    SAMPLERS_MADE.hit();
+    let d = console_sampler(desc);
+    if SAMPLERS_MADE.get() <= 4 {
+        host::log!("gfx: sampler filter {:#x} address {}/{}/{} lod {}..{} bias {} aniso {} compare {}", d.Filter.0, d.AddressU.0, d.AddressV.0, d.AddressW.0, d.MinLOD, d.MaxLOD, d.MipLODBias, d.MaxAnisotropy, d.ComparisonFunc.0);
+    }
+    unsafe { typed::<ID3D12Device>(this).CreateSampler(&d, dest(h)) };
 }
 
 // exe: X-338, X-339, X-340, X-341
