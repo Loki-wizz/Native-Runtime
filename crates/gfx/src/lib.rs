@@ -1742,7 +1742,7 @@ unsafe extern "system" fn dev_cached_compute(_this: *mut c_void, _desc: *const u
 
 static CACHED_GRAPHICS: host::Counter = host::Counter::new("gfx: graphics pipelines asked from the game's cached descriptions (slot 57: answered failed, the game falls back to slot 86)");
 
-// C-11 (open: lane X to confirm; WARP shows the game falling back to slot 86)
+// exe: X-420, X-421 (a failure skips the pre-warm only; the pipeline is made at first use, slot 86)
 /// Slot 57: slot 67's graphics twin, (device, the game's cached console description, IID, out).
 unsafe extern "system" fn dev_cached_graphics(_this: *mut c_void, _desc: *const u8, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     CACHED_GRAPHICS.hit();
