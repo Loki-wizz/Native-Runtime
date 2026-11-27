@@ -351,11 +351,13 @@ pub fn tile_level(p: &Pattern, l: &Level, src: &[u8], pitch: usize, slice_pitch:
     }
 }
 
-static UNCHECKED: host::Counter = host::Counter::new("stream: textures in a layout taken on the source's word (rows not checked against the game's textures; the first of each logged)");
+static UNCHECKED: host::Counter = host::Counter::new("stream: streamed textures in a layout taken on the source's word (rows not checked against the game's textures; the first of each logged)");
 
 /// The rows checked against the game's own textures: 4KB_S at 4, 8 and 16 bytes an element
 /// (level 0 searched blind for 4 and 8; every level's content for 8 and 16; the chain's sizes
-/// for about 990 textures). Every other mode and size is the source's word, counted.
+/// for about 990 textures). Every other mode and size is the source's word, counted for the
+/// textures whose bytes come from the game's files (streamed): a texture the game writes itself
+/// goes through our own XG computer, so its layout agrees with ours whatever the rows are.
 fn checked(mode: u32, bpe: usize, dim: i32) {
     if mode == 5 && matches!(bpe, 4 | 8 | 16) && dim == 3 {
         return;
@@ -384,9 +386,17 @@ pub struct Shape {
     pub arrays: u32,
     /// Elements are 4x4 blocks.
     pub bc: bool,
+    /// The swizzle mode, bytes an element and dimension its rows are chosen by.
+    rows: (u32, usize, i32),
 }
 
 impl Shape {
+    /// The layout is about to read bytes from the game's files: rows not checked against the
+    /// game's textures are counted (the first of each logged).
+    pub fn reading_files(&self) {
+        checked(self.rows.0, self.rows.1, self.rows.2);
+    }
+
     /// From the description's fields (`dim` as D3D12_RESOURCE_DIMENSION: 2 1D, 3 2D, 4 3D;
     /// `layout` = 0x100 | the swizzle mode; for a volume, `arrays` is its depth); None for what
     /// this engine does not read: multisampling, formats without a size here, modes without a
@@ -409,14 +419,12 @@ impl Shape {
             let pattern = console_3d(mode, bpe)?;
             let d = arrays.max(1) as usize;
             let len = pattern.volume_bytes(ew, eh, d);
-            checked(mode, bpe, dim);
-            return Some(Shape { pattern, levels: vec![Level { w: ew, h: eh, d, start: 0, len, tail: None }], slice: len, mips: 1, arrays: 1, bc });
+            return Some(Shape { pattern, levels: vec![Level { w: ew, h: eh, d, start: 0, len, tail: None }], slice: len, mips: 1, arrays: 1, bc, rows: (mode, bpe, dim) });
         }
         let mips = if mips == 0 { w.max(h).max(1).ilog2() + 1 } else { mips as u32 };
         let pattern = console(mode, bpe)?;
         let (levels, slice) = chain(pattern, ew, eh, mips)?;
-        checked(mode, bpe, dim);
-        Some(Shape { pattern, levels, slice, mips, arrays: arrays.max(1) as u32, bc })
+        Some(Shape { pattern, levels, slice, mips, arrays: arrays.max(1) as u32, bc, rows: (mode, bpe, dim) })
     }
 
     /// The bytes of a row of level `i` in the console layout: outside the tail, the level's
@@ -563,7 +571,9 @@ mod tests {
     #[test]
     fn rows_not_checked_are_counted() {
         let before = UNCHECKED.get();
-        assert!(Shape::of(3, 256, 256, 1, 9, 71, 0x10a, 1).is_some());
+        let s = Shape::of(3, 256, 256, 1, 9, 71, 0x10a, 1).unwrap();
+        assert_eq!(UNCHECKED.get(), before, "not counted until bytes from the files are read");
+        s.reading_files();
         assert!(UNCHECKED.get() > before);
     }
 

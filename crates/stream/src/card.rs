@@ -228,7 +228,10 @@ impl D3dCard {
             }
             l => l,
         };
-        let read = layout::Shape::of(d.Dimension.0, d.Width, d.Height, arrays, mips as u16, d.Format.0 as u32, layout, d.SampleDesc.Count).map(|s| (s.pattern, (s.levels, s.slice), s.arrays));
+        let read = layout::Shape::of(d.Dimension.0, d.Width, d.Height, arrays, mips as u16, d.Format.0 as u32, layout, d.SampleDesc.Count).map(|s| {
+            s.reading_files();
+            (s.pattern, (s.levels, s.slice), s.arrays)
+        });
         let desc = D3D12_RESOURCE_DESC {
             Dimension: d.Dimension,
             Width: d.Width,
@@ -297,17 +300,28 @@ impl D3dCard {
         ranges
     }
 
+    /// A card texture, castable to every format of its size class (the console views a texture
+    /// in any format of the same size: gfx::castable_formats).
     fn committed(&self, desc: &D3D12_RESOURCE_DESC) -> windows::core::Result<ID3D12Resource> {
         let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let cast = gfx::castable_formats(desc.Format, desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0);
+        let d1 = D3D12_RESOURCE_DESC1 {
+            Dimension: desc.Dimension, Alignment: desc.Alignment, Width: desc.Width, Height: desc.Height, DepthOrArraySize: desc.DepthOrArraySize, MipLevels: desc.MipLevels,
+            Format: desc.Format, SampleDesc: desc.SampleDesc, Layout: desc.Layout, Flags: desc.Flags, ..Default::default()
+        };
+        let dev: ID3D12Device10 = self.device.cast()?;
         let mut r: Option<ID3D12Resource> = None;
-        unsafe { self.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)? };
+        unsafe { dev.CreateCommittedResource3(&props, D3D12_HEAP_FLAG_NONE, &d1, D3D12_BARRIER_LAYOUT_COMMON, None, None, (!cast.is_empty()).then_some(&cast[..]), &mut r)? };
         Ok(r.unwrap())
     }
 
+    /// A reserved card texture (memory per level), castable as `committed`.
     fn reserved(&self, desc: &D3D12_RESOURCE_DESC) -> windows::core::Result<ID3D12Resource> {
         let d = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..*desc };
+        let cast = gfx::castable_formats(desc.Format, desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0);
+        let dev: ID3D12Device12 = self.device.cast()?;
         let mut r: Option<ID3D12Resource> = None;
-        unsafe { self.device.CreateReservedResource(&d, D3D12_RESOURCE_STATE_COMMON, None, &mut r)? };
+        unsafe { dev.CreateReservedResource2(&d, D3D12_BARRIER_LAYOUT_COMMON, None, None, (!cast.is_empty()).then_some(&cast[..]), &mut r)? };
         Ok(r.unwrap())
     }
 
