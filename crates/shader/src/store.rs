@@ -133,6 +133,12 @@ pub struct Program {
 
 const MAGIC: &[u8; 4] = b"VPRG";
 
+/// The 128-bit hash a layout blob ends with: its last 32-byte record, tag 0x43, then the hash.
+pub fn layout_hash(layout: &[u8]) -> Option<[u8; 16]> {
+    let r = layout.get(layout.len().checked_sub(32)?..)?;
+    (u32::from_le_bytes(r[..4].try_into().unwrap()) == 0x43).then(|| r[4..20].try_into().unwrap())
+}
+
 impl Program {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut v = MAGIC.to_vec();
@@ -172,10 +178,11 @@ impl Program {
 
 /// Every program in the store, by code index, with how many records use it. A code blob used
 /// in two stages or with two layouts is refused by name (none is today).
-pub fn programs(s: &Store) -> Res<Vec<(Program, usize)>> {
+/// Every code blob as a program, with the hashes of the records that use it.
+pub fn programs(s: &Store) -> Res<Vec<(Program, Vec<u64>)>> {
     let mut seen: Vec<Option<(u32, u32, [u32; 2])>> = vec![None; s.code_count()];
-    let mut uses = vec![0usize; s.code_count()];
-    let mut note = |code: u32, stage: u32, layout: u32, extra: [u32; 2]| -> Res<()> {
+    let mut uses = vec![Vec::new(); s.code_count()];
+    let mut note = |code: u32, stage: u32, layout: u32, extra: [u32; 2], record: u64| -> Res<()> {
         let k = (stage, layout, extra);
         match seen[code as usize] {
             None => seen[code as usize] = Some(k),
@@ -183,25 +190,25 @@ pub fn programs(s: &Store) -> Res<Vec<(Program, usize)>> {
             Some(_) if stage == COMPUTE => {} // compute records sharing code with other dispatch blobs: first kept
             Some(_) => return Err(format!("store: code {code} is used with two stages or layouts")),
         }
-        uses[code as usize] += 1;
+        uses[code as usize].push(record);
         Ok(())
     };
     for g in &s.graphics {
         for (k, &(c, l)) in g.slots.iter().enumerate() {
             if c != NONE {
-                note(c, k as u32, l, [NONE; 2])?;
+                note(c, k as u32, l, [NONE; 2], g.hash)?;
             }
         }
     }
     for c in &s.compute {
-        note(c.code, COMPUTE, c.layout, c.blobs)?;
+        note(c.code, COMPUTE, c.layout, c.blobs, c.hash)?;
     }
     seen.iter()
         .enumerate()
         .map(|(i, k)| {
             let (stage, layout, extra) = k.ok_or_else(|| format!("store: code {i} is used by no record"))?;
             let extra = if stage == COMPUTE { extra.iter().map(|&x| s.blob(x).to_vec()).collect() } else { Vec::new() };
-            Ok((Program { stage, code: s.code(i as u32).to_vec(), layout: s.blob(layout).to_vec(), extra }, uses[i]))
+            Ok((Program { stage, code: s.code(i as u32).to_vec(), layout: s.blob(layout).to_vec(), extra }, std::mem::take(&mut uses[i])))
         })
         .collect()
 }
