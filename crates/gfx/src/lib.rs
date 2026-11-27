@@ -700,6 +700,8 @@ fn build(k: usize) -> Box<[usize]> {
             (15, list_copy_buffer_region as *const () as usize),
             (16, list_copy_texture_region as *const () as usize),
             (17, list_copy_resource as *const () as usize),
+            (85, textures::list_copy_texture_region_85 as *const () as usize),
+            (86, textures::list_copy_resource_86 as *const () as usize),
             (20, list_topology as *const () as usize),
             (21, list_viewports as *const () as usize),
             (22, list_scissors as *const () as usize),
