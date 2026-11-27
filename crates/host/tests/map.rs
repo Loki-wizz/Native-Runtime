@@ -38,6 +38,23 @@ fn a_small_exe_runs_end_to_end() {
     assert!(err.contains("UNWRITTEN xtest.dll!XTestMissing"), "{err}");
 }
 
+/// A DLL of the game's folder, loaded at run time: mapped by host, entry run, TLS given,
+/// thread notices passed on. `cargo test` builds the example DLL.
+#[test]
+fn a_game_folder_dll_loads_at_run_time() {
+    let dll = PathBuf::from(TESTEE).parent().unwrap().join("examples").join("testdll.dll");
+    assert!(dll.is_file(), "{} missing: run `cargo test -p host` (it builds the examples)", dll.display());
+    let game = scratch("dll-game");
+    std::fs::copy(&dll, game.join("testdll.dll")).unwrap();
+    let g = game.display().to_string();
+    let (code, out, err) = probe("dll", TESTEE, &[("TESTEE_DLL", "1"), ("VICTORY_GAME", g.as_str())]);
+    assert_eq!(code, 0, "{out}
+{err}");
+    assert!(out.contains("testee: dll ok"), "{out}
+{err}");
+    assert!(err.contains("host: testdll.dll: at "), "{err}");
+}
+
 #[test]
 fn it_relocates_when_its_base_is_taken() {
     let (code, out, err) = probe("reloc", TESTEE, &[("PROBE_HOLD_BASE", "1")]);

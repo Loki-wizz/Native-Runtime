@@ -16,6 +16,7 @@ use std::sync::Mutex;
 /// Console-only DLLs: never loaded from Windows even where this PC has a DLL of that name
 /// (GameInput, the app-state notices and the game runtime exist on desktop Windows with
 /// other meanings). The builder DLL is here so that it is never loaded (PLAN section 4).
+/// exe: names from the import tables, and xgameruntime from the exe's strings (request A-02).
 const CONSOLE: &[&str] = &[
     "xmem.dll", "d3d12_xs.dll", "xg_xs.dll", "xcrdapi.dll", "chad.dll", "xapu.dll", "acphal.dll",
     "gameinput.dll", "xgameruntime.dll", "xboxbvhbuilder.dll",
@@ -32,6 +33,7 @@ pub(crate) struct Module {
     path: PathBuf,
     img: Image,
     tls_callbacks: Vec<usize>,
+    no_thread_calls: AtomicBool,
     next: AtomicPtr<Module>,
 }
 
@@ -226,7 +228,7 @@ impl Host {
     /// Relocate, bind, protect, register unwind tables and TLS for a mapped image.
     fn load(&mut self, dll: &str, path: &Path, img: Image) -> Result<&'static Module, String> {
         let relocs = img.relocate()?;
-        let m: &'static Module = Box::leak(Box::new(Module { name: dll.into(), path: path.into(), img, tls_callbacks: Vec::new(), next: AtomicPtr::new(std::ptr::null_mut()) }));
+        let m: &'static Module = Box::leak(Box::new(Module { name: dll.into(), path: path.into(), img, tls_callbacks: Vec::new(), no_thread_calls: AtomicBool::new(false), next: AtomicPtr::new(std::ptr::null_mut()) }));
         self.mods.push(m);
         let mut counts = [0usize; 6];
         let mut data = 0;
@@ -273,9 +275,9 @@ impl Host {
         let file = tls_dll(template, zero, ch);
         let dir = paths::cache_dir();
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let path = dir.join(format!("tls-{:016x}.dll", fnv(&file)));
+        let path = dir.join(format!("tls-{}-{:016x}.dll", m.name, fnv(&file)));
         if std::fs::read(&path).ok().as_deref() != Some(&file[..]) {
-            let tmp = dir.join(format!("tls-{}.{}.tmp", fnv(&file), std::process::id()));
+            let tmp = dir.join(format!("tls-{}-{:016x}.{}.tmp", m.name, fnv(&file), std::process::id()));
             std::fs::write(&tmp, &file).map_err(|e| format!("{}: {e}", tmp.display()))?;
             let _ = std::fs::rename(&tmp, &path);
             let _ = std::fs::remove_file(&tmp);
@@ -339,7 +341,7 @@ unsafe extern "system" fn thread_notice(_: *mut c_void, reason: u32, _: *mut c_v
         for &cb in &m.tls_callbacks {
             std::mem::transmute::<usize, Notice>(cb)(m.img.base, reason, 0);
         }
-        if m.img.is_dll() && m.img.entry_rva() != 0 {
+        if m.img.is_dll() && m.img.entry_rva() != 0 && (reason == 0 || !m.no_thread_calls.load(Ordering::Relaxed)) {
             std::mem::transmute::<usize, Notice>(m.img.base + m.img.entry_rva() as usize)(m.img.base, reason, 0);
         }
     }
@@ -532,11 +534,29 @@ const OVERRIDES: &[(&str, fn() -> usize)] = &[
     ("RegQueryValueExW", || reg_query_value_ex_w as *const () as usize),
     ("RegCloseKey", || reg_close_key as *const () as usize),
     ("_CxxThrowException", || cxx_throw as *const () as usize),
+    ("DisableThreadLibraryCalls", || disable_thread_library_calls as *const () as usize),
 ];
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" {
+    fn DisableThreadLibraryCalls(m: usize) -> i32;
+}
+unsafe extern "system" fn disable_thread_library_calls(m: usize) -> i32 {
+    match host().as_ref().and_then(|h| h.module(m)) {
+        Some(md) => {
+            md.no_thread_calls.store(true, Ordering::Relaxed);
+            1
+        }
+        None => DisableThreadLibraryCalls(m),
+    }
+}
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+extern "system-unwind" {
     fn RaiseException(code: u32, flags: u32, n: u32, args: *const usize);
+}
+#[link(name = "kernel32", kind = "raw-dylib")]
+extern "system" {
     fn RtlPcToFileHeader(pc: usize, base: *mut usize) -> usize;
 }
 
@@ -795,7 +815,7 @@ mod tests {
         let w: Vec<u16> = p.to_string_lossy().encode_utf16().chain([0]).collect();
         let h = unsafe { LoadLibraryExW(w.as_ptr(), 0, 0) };
         assert_ne!(h, 0, "error {}", unsafe { GetLastError() });
-        // The loader gave it a slot and filled it from the template, on this thread and on
+        // Windows' loader gave it a slot and filled it from the template, on this thread and on
         // one made later.
         let idx: u32 = rd(h + TLS_INDEX_RVA);
         assert_ne!(idx, u32::MAX, "the loader never set the index");
