@@ -192,7 +192,19 @@ fn mode_shape(mode: u32) -> Option<(usize, bool)> {
     })
 }
 
+/// Linear (mode 0): rows of elements on 256-byte lines, as a pattern of one 256-byte row a
+/// block (every bit an x bit), so a level's offset is `y * pitch + x * bytes`. The 256-byte
+/// line is the source's word for the console (counted for streamed textures); a texture the
+/// game writes through our XG agrees with it whatever the console's is.
+fn linear_bits(bpe: usize) -> Option<Vec<Bit>> {
+    let n = (256 / bpe).trailing_zeros() as u8;
+    bpe.is_power_of_two().then(|| (0..n).map(Bit::X).collect())
+}
+
 fn gfx10_bits(mode: u32, bpe: usize) -> Option<Vec<Bit>> {
+    if mode == 0 {
+        return linear_bits(bpe);
+    }
     let (blog, d) = mode_shape(mode)?;
     let le = bpe.trailing_zeros() as usize;
     if !bpe.is_power_of_two() || le > 4 {
@@ -315,6 +327,23 @@ pub fn chain(p: &Pattern, w: usize, h: usize, mips: u32) -> Option<(Vec<Level>, 
     Some((levels, at))
 }
 
+/// A linear mip chain: level 0 first, each level's rows on the pattern's lines, the next level
+/// at the next line (the source's word for the console's linear chains, counted for streamed
+/// textures).
+fn linear_chain(p: &Pattern, w: usize, h: usize, mips: u32) -> (Vec<Level>, usize) {
+    let mut at = 0;
+    let levels = (0..mips)
+        .map(|i| {
+            let (lw, lh) = (w.max(1).div_ceil(1 << i), h.max(1).div_ceil(1 << i));
+            let len = p.level_bytes(lw, lh);
+            let l = Level { w: lw, h: lh, d: 1, start: at, len, tail: None };
+            at += len;
+            l
+        })
+        .collect();
+    (levels, at)
+}
+
 /// A level of a console texture from `src` (that level's own span, `Level::start..+len`) to
 /// row-major `dst` with `pitch` bytes a row of elements and, for a volume, `slice_pitch` bytes
 /// a plane.
@@ -423,7 +452,7 @@ impl Shape {
         }
         let mips = if mips == 0 { w.max(h).max(1).ilog2() + 1 } else { mips as u32 };
         let pattern = console(mode, bpe)?;
-        let (levels, slice) = chain(pattern, ew, eh, mips)?;
+        let (levels, slice) = if mode == 0 { linear_chain(pattern, ew, eh, mips) } else { chain(pattern, ew, eh, mips)? };
         Some(Shape { pattern, levels, slice, mips, arrays: arrays.max(1) as u32, bc, rows: (mode, bpe, dim) })
     }
 
@@ -508,7 +537,7 @@ mod tests {
         assert_eq!((&q.xterm, &q.yterm), (&p.xterm, &p.yterm));
         assert!(Pattern::new(16, &[X(0), X(0), Y(0)]).is_none());
         assert!(Pattern::new(16, &[X(1), Y(0)]).is_none());
-        assert!(console(0, 4).is_none() && console(21, 4).is_none());
+        assert!(console(21, 4).is_none() && console(3, 4).is_none());
     }
 
     /// addrlib's own figures for a chain: a 256 x 256 BC1 texture (64 x 64 elements of 8 bytes)
@@ -564,7 +593,26 @@ mod tests {
         assert_eq!(console_size(2, 256, 1, 1, 1, 29, 0x105, 1), console_size(3, 256, 1, 1, 1, 29, 0x105, 1));
         assert_eq!(console_size(2, 256, 1, 1, 1, 29, 0x105, 1), Some((8 * 4096, 4096)), "32 x 32-element blocks, a row of 8");
         assert_eq!(console_size(3, 256, 256, 1, 9, 71, 0x10a, 1).map(|s| s.1), Some(65536));
-        assert!(console_size(3, 4, 4, 1, 1, 28, 0x100, 1).is_none(), "linear: not read");
+        assert!(console_size(3, 4, 4, 1, 1, 28, 0x103, 1).is_none(), "an R mode: not read");
+    }
+
+    /// Linear (0x100): rows on 256-byte lines, levels from level 0 up; round-trips.
+    #[test]
+    fn linear_reads_as_rows() {
+        let s = Shape::of(3, 300, 5, 1, 3, 65, 0x100, 1).unwrap();
+        let p = s.pattern;
+        assert_eq!((p.bw, p.bh, p.block_bytes()), (256, 1, 256));
+        assert_eq!(p.offset(300, 7, 2), 2 * 512 + 7, "pitch 512 for 300 one-byte elements");
+        assert_eq!(s.levels.iter().map(|l| (l.start, l.len)).collect::<Vec<_>>(), [(0, 512 * 5), (2560, 256 * 3), (3328, 256 * 2)]);
+        let l = &s.levels[0];
+        let lin: Vec<u8> = (0..300 * 5).map(|i| (i % 253) as u8).collect();
+        let mut tiled = vec![0u8; l.len];
+        tile_level(p, l, &lin, 300, 0, &mut tiled);
+        assert_eq!(tiled[512 + 299], lin[300 + 299]);
+        let mut back = vec![0u8; 300 * 5];
+        detile_level(p, l, &tiled, &mut back, 300, 0);
+        assert_eq!(back, lin);
+        assert_eq!(console_size(3, 2048, 2048, 1, 1, 65, 0x100, 1), Some((2048 * 2048, 256)), "c-warp63's A8 2048 x 2048");
     }
 
     /// A texture in a row not checked against the game's textures (64KB_D BC1) is counted.
