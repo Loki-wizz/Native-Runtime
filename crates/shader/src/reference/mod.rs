@@ -41,13 +41,17 @@ pub struct Wave {
     pub scc: bool,
     /// Vector registers: `v[n][lane]`.
     pub v: Vec<[u32; 64]>,
+    /// Per vector register, the lanes whose value derives from an approximate operation
+    /// (v_rcp_f32 and the other transcendentals the guide gives as 1 ULP, not exact): their
+    /// outputs are compared within a tolerance, not bit for bit.
+    pub approx: Vec<u64>,
 }
 
 impl Wave {
     /// All lanes active, every register 0.
     pub fn new(lanes: u32) -> Wave {
         assert!(lanes == 32 || lanes == 64);
-        let mut w = Wave { lanes, s: [0; 128], scc: false, v: vec![[0; 64]; 256] };
+        let mut w = Wave { lanes, s: [0; 128], scc: false, v: vec![[0; 64]; 256], approx: vec![0; 256] };
         w.set_mask(EXEC, u64::MAX);
         w
     }
@@ -80,10 +84,16 @@ pub struct Export {
     pub compr: bool,
     pub exec: u64,
     pub data: Vec<[u32; 4]>,
+    /// Per lane, which of the four data registers hold an approximate value.
+    pub approx: Vec<[bool; 4]>,
 }
 
 impl Export {
     /// Component k of a lane as the f32 bit pattern the target receives; None when disabled.
+    /// Whether component k of a lane derives from an approximate operation.
+    pub fn approximate(&self, lane: usize, k: usize) -> bool {
+        self.approx[lane][if self.compr { k / 2 } else { k }]
+    }
     pub fn component(&self, lane: usize, k: usize) -> Option<u32> {
         if self.compr {
             // EXP, COMPR == 1: EN[0] enables VSRC0 (R low, G high), EN[2] enables VSRC1 (B, A).
@@ -1324,6 +1334,16 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                 let x = fa(0)?;
                 fres(x + -x.floor())
             }
+            // V_RCP/RSQ/SQRT/EXP/LOG_F32 (PDF pages 150-151): "1ULP accuracy, denormals are
+            // flushed"; V_SIN/COS_F32 (151-152): sin/cos(S0 * 2 * PI), denormals supported. The
+            // correctly rounded value stands in; the lane is marked approximate.
+            "v_rcp_f32" => fres(ftz((1.0 / fa(0)? as f64) as f32)),
+            "v_rsq_f32" => fres(ftz((1.0 / (fa(0)? as f64).sqrt()) as f32)),
+            "v_sqrt_f32" => fres(ftz((fa(0)? as f64).sqrt() as f32)),
+            "v_exp_f32" => fres(ftz((fa(0)? as f64).exp2() as f32)),
+            "v_log_f32" => fres(ftz((fa(0)? as f64).log2() as f32)),
+            "v_sin_f32" => fres((f32::from_bits(r(0)?) as f64 * std::f64::consts::TAU).sin() as f32),
+            "v_cos_f32" => fres((f32::from_bits(r(0)?) as f64 * std::f64::consts::TAU).cos() as f32),
             // V_CVT_F32_F16: D.f32 = f16_to_f32(S0.f16), exact; denormal results flushed.
             "v_cvt_f32_f16" => ftz(f32::from_bits(f16_to_f32(r(0)? & 0xffff))).to_bits(),
             "v_cvt_pkrtz_f16_f32" => f32_to_f16_rtz(fa(0)?.to_bits()) | f32_to_f16_rtz(fa(1)?.to_bits()) << 16,
@@ -1345,6 +1365,17 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             return refuse("SDWA sub-dword select on a float operation");
         }
     }
+    let transcendental = matches!(name, "v_rcp_f32" | "v_rsq_f32" | "v_sqrt_f32" | "v_exp_f32" | "v_log_f32" | "v_sin_f32" | "v_cos_f32");
+    let mut tainted = if transcendental { u64::MAX } else { 0 };
+    for &c in &srcs {
+        if (256..512).contains(&c) {
+            tainted |= w.approx[(c - 256) as usize];
+        }
+    }
+    if matches!(name, "v_mac_f32" | "v_fmac_f32") {
+        tainted |= w.approx[dst as usize];
+    }
+    w.approx[dst as usize] = (w.approx[dst as usize] & !exec) | (tainted & exec);
     for lane in 0..w.lanes as usize {
         if exec >> lane & 1 == 1 {
             w.v[dst as usize][lane] = match sdwa {
@@ -1387,7 +1418,8 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
 fn export(w: &Wave, i: &Inst) -> Export {
     let vs: Vec<usize> = (0..4).map(|k| i.f(39 + 8 * k, 32 + 8 * k) as usize).collect();
     let data = (0..64).map(|l| [w.v[vs[0]][l], w.v[vs[1]][l], w.v[vs[2]][l], w.v[vs[3]][l]]).collect();
-    Export { target: i.f(9, 4), en: i.f(3, 0), compr: i.f(10, 10) == 1, exec: w.exec(), data }
+    let approx = (0..64).map(|l| [0, 1, 2, 3].map(|k| w.approx[vs[k]] >> l & 1 == 1)).collect();
+    Export { target: i.f(9, 4), en: i.f(3, 0), compr: i.f(10, 10) == 1, exec: w.exec(), data, approx }
 }
 
 #[cfg(test)]

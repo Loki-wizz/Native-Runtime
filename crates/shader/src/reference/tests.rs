@@ -357,3 +357,16 @@ fn sdwa_selects_sub_dword_sources_and_destinations() {
     assert_eq!(d.wave.v[3][0], (-14i32) as u32, "sext(0xfffe) * 7");
     assert_eq!(d.wave.v[4][0], 0x1122_ab44, "byte 1 written, the rest preserved");
 }
+
+#[test]
+fn transcendentals_mark_their_results_approximate() {
+    // v1 = 4.0 ; v2 = rsq(v1) ; v3 = v2 + 1 ; v4 = 1 + 1 ; exp mrt0 v3, v4, v3, v4
+    let p = [vop1("v_mov_b32", 1, 246), vop1("v_rsq_f32", 2, V + 1), vop2("v_add_f32", 3, 242, 2), vop2("v_add_f32", 4, 242, 0), 0xf800_080f, 0x0403_0403, sopp("s_endpgm", 0)];
+    let mut w = Wave::new(32);
+    w.v[0][0] = 1.0f32.to_bits();
+    w.set_mask(EXEC, 1);
+    let d = exec_prog(&p, w);
+    assert_eq!(d.wave.v[2][0], 0.5f32.to_bits());
+    let e = &d.exports[0];
+    assert_eq!([e.approximate(0, 0), e.approximate(0, 1)], [true, false], "rsq taints v2 and v3, not v4");
+}

@@ -101,19 +101,28 @@ fn pixel_stage(hlsl: &str, outs: &[(String, String)], has_in: bool) -> String {
 }
 
 /// The reference's exports as the HLSL fields would hold them: `o{n}` for colour target n.
-fn expected(d: &reference::Done, outs: &[(String, String)]) -> Result<Vec<(u32, [Option<u32>; 4])>, String> {
+/// Per target: the four components (None when disabled) and whether each is approximate.
+fn expected(d: &reference::Done, outs: &[(String, String)]) -> Result<Vec<(u32, [Option<u32>; 4], [bool; 4])>, String> {
     outs.iter()
         .map(|(n, _)| {
             let t: u32 = n.strip_prefix('o').and_then(|t| t.parse().ok()).ok_or(format!("field {n}"))?;
             let e = d.exports.iter().find(|e| e.target == t).ok_or(format!("no export to target {t}"))?;
             let lane = e.exec.trailing_zeros() as usize;
-            Ok((t, [0, 1, 2, 3].map(|k| e.component(lane, k))))
+            Ok((t, [0, 1, 2, 3].map(|k| e.component(lane, k)), [0, 1, 2, 3].map(|k| e.approximate(lane, k))))
         })
         .collect()
 }
 
 fn same(a: u32, b: u32) -> bool {
     a == b || f32::from_bits(a).is_nan() && f32::from_bits(b).is_nan()
+}
+
+/// For a component the reference marks approximate (a 1-ULP transcendental upstream): equal
+/// within a relative 2^-20, an allowance for the console's 1 ULP carried through a few ops.
+/// ponytail: one fixed allowance; derive it per program from the op chain if checks need it.
+fn near(a: u32, b: u32) -> bool {
+    let (x, y) = (f32::from_bits(a) as f64, f32::from_bits(b) as f64);
+    same(a, b) || (x - y).abs() <= (2f64).powi(-20) * x.abs().max(y.abs()).max(1e-30)
 }
 
 struct Warp {
@@ -299,7 +308,7 @@ fn lifted_programs_agree_with_the_reference_executor() {
     }
     progs.sort_by(|a, b| a.0.cmp(&b.0));
     let warp = Warp::new();
-    let (mut lifted, mut void, mut checked, mut with_inputs, mut components) = (0, 0, 0, 0, 0);
+    let (mut lifted, mut void, mut checked, mut with_inputs, mut components, mut approximate) = (0, 0, 0, 0, 0, 0);
     let mut unchecked: Vec<String> = vec![];
     let mut bad = vec![];
     for (key, p) in &progs {
@@ -351,18 +360,19 @@ VS:
         };
         checked += 1;
         with_inputs += !ins.is_empty() as usize;
-        for ((t, w), g) in want.iter().zip(&got) {
+        for ((t, w, ap), g) in want.iter().zip(&got) {
             for c in 0..4 {
                 let Some(w) = w[c] else { continue };
                 components += 1;
-                if !same(g[c], w) {
+                approximate += ap[c] as usize;
+                if !(if ap[c] { near(g[c], w) } else { same(g[c], w) }) {
                     bad.push(format!("{key} o{t}.{c}: WARP {:#010x} reference {w:#010x}", g[c]));
                 }
             }
         }
     }
     let disagree = bad.iter().map(|b| b.split([' ', ':']).next().unwrap()).collect::<std::collections::BTreeSet<_>>().len();
-    eprintln!("lifted {lifted}: checked {checked} as real pixel pipelines ({with_inputs} with vertex inputs; {components} output components), agree {}, disagree {disagree}; no colour output (nothing to compare) {void}", checked - disagree.min(checked));
+    eprintln!("lifted {lifted}: checked {checked} as real pixel pipelines ({with_inputs} with vertex inputs; {components} output components, {approximate} of them within a tolerance after a transcendental), agree {}, disagree {disagree}; no colour output (nothing to compare) {void}", checked - disagree.min(checked));
     eprintln!("lifted but not checked: {}", unchecked.len());
     for u in unchecked.iter().take(8) {
         eprintln!("  {u}");
