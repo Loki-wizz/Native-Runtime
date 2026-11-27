@@ -295,6 +295,8 @@ struct Pre {
     fence: OnceLock<ID3D12Fence>,
     signalled: AtomicU64,
     waiting: Mutex<Vec<(u64, Arc<Held>)>>,
+    /// Queues: fences this queue waits on before its next execute (`wait_before_next_submits`).
+    waits: Mutex<Vec<(ID3D12Fence, u64)>>,
 }
 const PRE: usize = std::mem::size_of::<Pre>();
 
@@ -432,6 +434,32 @@ fn drain() {
             let done = unsafe { p.fence.get().unwrap().GetCompletedValue() };
             waiting.retain(|(v, _)| *v > done);
         }
+    }
+}
+
+/// A use of a GPU address in the streaming window, told to `stream` before the address's home
+/// is looked up (lane E): a bound buffer range, or a texture made over an address with the
+/// game's 14-word console resource description.
+#[derive(Clone, Copy, Debug)]
+pub enum GpuUse {
+    Buffer { va: u64, len: u64 },
+    Texture { va: u64, desc: [u32; 14] },
+}
+static GPU_USE: OnceLock<(u64, u64, fn(GpuUse))> = OnceLock::new();
+
+/// `stream` registers the streaming GPU window [lo, hi) once; gfx calls `f` for uses inside it.
+// ponytail: registration only; the calls come with the views-at-an-address and root-binding slots.
+pub fn on_gpu_use(lo: u64, hi: u64, f: fn(GpuUse)) {
+    if GPU_USE.set((lo, hi, f)).is_err() {
+        host::stop!("gfx: on_gpu_use registered twice");
+    }
+}
+
+/// Every queue waits for `fence` to reach `value` at its next execute, before the game's lists
+/// (stream's uploads on its own queue). Nothing on the processor waits.
+pub fn wait_before_next_submits(fence: &ID3D12Fence, value: u64) {
+    for &q in QUEUES.lock().unwrap().iter() {
+        pre(q as *mut c_void).waits.lock().unwrap().push((fence.clone(), value));
     }
 }
 
@@ -885,6 +913,12 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
     let fence = q.fence.get().unwrap();
     unsafe {
         let (v, r) = pc::<ID3D12CommandQueue>(this);
+        for (f, value) in std::mem::take(&mut *q.waits.lock().unwrap()) {
+            let hr = (v.Wait)(r, f.as_raw(), value);
+            if hr.is_err() {
+                host::log!("gfx: a queue wait before submit failed {hr:?}");
+            }
+        }
         (v.ExecuteCommandLists)(r, n, real.as_ptr());
         let value = q.signalled.load(Relaxed) + 1;
         let hr = (v.Signal)(r, fence.as_raw(), value);
