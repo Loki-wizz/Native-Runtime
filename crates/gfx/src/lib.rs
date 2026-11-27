@@ -30,7 +30,7 @@ mod programs;
 mod roots;
 mod stamps;
 mod textures;
-pub use textures::castable_formats;
+pub use textures::{castable_formats, on_processor_textures};
 mod views;
 pub use roots::CONSTANT_SPACE;
 pub use views::{copy_descriptor, host_slot_of, set_view_ring, FACT_WORDS, REMAINDER_SPACE};
@@ -2296,7 +2296,6 @@ fn set_view_remainder(game: usize, rem: u32) {
     views::set_remainder(game, rem);
 }
 
-static TEXTURE_MAPS: host::Counter = host::Counter::new("gfx: textures the processor maps (X-393)");
 static MADE_AT: host::Counter = host::Counter::new("gfx: resources made at a game address (slot 133)");
 
 // exe: X-210, X-212, X-214, X-216, X-217
@@ -2712,9 +2711,7 @@ unsafe extern "system" fn resource_map(this: *mut c_void, sub: u32, range: *cons
     // exe: X-393. The game maps textures to read or write them at the console's (XG) offsets, in its
     // swizzle; the PC texture has the driver's layout, so those bytes need stream's conversion.
     if unsafe { typed::<ID3D12Resource>(this).GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
-        TEXTURE_MAPS.hit();
-        host::log!("gfx: the processor maps a texture (subresource {sub}) at a game address {:#x}", pre(this).at.load(Relaxed));
-        host::stop!("gfx: the processor maps a texture (its bytes are at the console's XG offsets: a conversion is needed, X-393)");
+        return unsafe { textures::map(this, sub, range, out) };
     }
     // A split resource is the game's own memory where the processor reaches it.
     if is_split(this) {
@@ -2729,6 +2726,9 @@ unsafe extern "system" fn resource_map(this: *mut c_void, sub: u32, range: *cons
     }
 }
 unsafe extern "system" fn resource_unmap(this: *mut c_void, sub: u32, range: *const D3D12_RANGE) {
+    if unsafe { typed::<ID3D12Resource>(this).GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        return unsafe { textures::unmap(this, sub, range) };
+    }
     if is_split(this) {
         return;
     }

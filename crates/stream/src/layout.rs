@@ -294,10 +294,11 @@ const TAIL_SLOT: [usize; 12] = [0, 256, 512, 768, 1024, 1280, 1536, 2048, 4096, 
 /// levels from the smallest to level 0, each in whole blocks. Sizes in elements. Returns the
 /// levels and the chain's bytes (one slice of an array). None for a 256-byte mode with mips
 /// (its chain is laid out otherwise; not read here).
-pub fn chain(p: &Pattern, w: usize, h: usize, mips: u32) -> Option<(Vec<Level>, usize)> {
+pub fn chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> Option<(Vec<Level>, usize)> {
     let block = p.block_bytes();
-    let size = |i: u32| (w.max(1).div_ceil(1 << i), h.max(1).div_ceil(1 << i));
+    let size = |i: u32| level_elements(w, h, bc, i);
     if mips <= 1 {
+        let (w, h) = size(0);
         let len = p.level_bytes(w, h);
         return Some((vec![Level { w, h, d: 1, start: 0, len, tail: None }], len));
     }
@@ -327,14 +328,21 @@ pub fn chain(p: &Pattern, w: usize, h: usize, mips: u32) -> Option<(Vec<Level>, 
     Some((levels, at))
 }
 
+/// Level `i`'s elements of a `w` x `h`-pixel texture: its pixels as Direct3D sizes a level
+/// (halved, rounded down, at least 1), then 4x4 blocks rounded up for a block format.
+fn level_elements(w: usize, h: usize, bc: bool, i: u32) -> (usize, usize) {
+    let (w, h) = ((w >> i).max(1), (h >> i).max(1));
+    if bc { (w.div_ceil(4), h.div_ceil(4)) } else { (w, h) }
+}
+
 /// A linear mip chain: level 0 first, each level's rows on the pattern's lines, the next level
 /// at the next line (the source's word for the console's linear chains, counted for streamed
 /// textures).
-fn linear_chain(p: &Pattern, w: usize, h: usize, mips: u32) -> (Vec<Level>, usize) {
+fn linear_chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> (Vec<Level>, usize) {
     let mut at = 0;
     let levels = (0..mips)
         .map(|i| {
-            let (lw, lh) = (w.max(1).div_ceil(1 << i), h.max(1).div_ceil(1 << i));
+            let (lw, lh) = level_elements(w, h, bc, i);
             let len = p.level_bytes(lw, lh);
             let l = Level { w: lw, h: lh, d: 1, start: at, len, tail: None };
             at += len;
@@ -452,7 +460,7 @@ impl Shape {
         }
         let mips = if mips == 0 { w.max(h).max(1).ilog2() + 1 } else { mips as u32 };
         let pattern = console(mode, bpe)?;
-        let (levels, slice) = if mode == 0 { linear_chain(pattern, ew, eh, mips) } else { chain(pattern, ew, eh, mips)? };
+        let (levels, slice) = if mode == 0 { linear_chain(pattern, w, h, bc, mips) } else { chain(pattern, w, h, bc, mips)? };
         Some(Shape { pattern, levels, slice, mips, arrays: arrays.max(1) as u32, bc, rows: (mode, bpe, dim) })
     }
 
@@ -548,7 +556,7 @@ mod tests {
     fn a_chain_as_addrlib_lays_it_out() {
         let p = console(5, 8).unwrap();
         assert_eq!((p.bw, p.bh), (32, 16));
-        let (ls, total) = chain(p, 64, 64, 9).unwrap();
+        let (ls, total) = chain(p, 64, 64, false, 9).unwrap();
         assert_eq!(total, 4096 + 8192 + 32768);
         assert_eq!(ls[0], Level { w: 64, h: 64, d: 1, start: 4096 + 8192, len: 32768, tail: None });
         assert_eq!(ls[1], Level { w: 32, h: 32, d: 1, start: 4096, len: 8192, tail: None });
@@ -556,8 +564,8 @@ mod tests {
         assert_eq!(corners, [(16, 0), (8, 8), (0, 12), (0, 8), (8, 4), (8, 0), (0, 4)]);
         assert!(ls[2..].iter().all(|l| l.start == 0 && l.len == 4096));
         // One level: whole blocks, no tail. A 256-byte mode with mips is not read.
-        assert_eq!(chain(p, 40, 20, 1).unwrap().1, 2 * 2 * 4096);
-        assert!(chain(console(1, 8).unwrap(), 8, 8, 3).is_none());
+        assert_eq!(chain(p, 40, 20, false, 1).unwrap().1, 2 * 2 * 4096);
+        assert!(chain(console(1, 8).unwrap(), 8, 8, false, 3).is_none());
     }
 
     /// A volume round-trips through the thick 4KB_S pattern (8 x 16 x 8 elements of 4 bytes a
@@ -603,7 +611,7 @@ mod tests {
         let p = s.pattern;
         assert_eq!((p.bw, p.bh, p.block_bytes()), (256, 1, 256));
         assert_eq!(p.offset(300, 7, 2), 2 * 512 + 7, "pitch 512 for 300 one-byte elements");
-        assert_eq!(s.levels.iter().map(|l| (l.start, l.len)).collect::<Vec<_>>(), [(0, 512 * 5), (2560, 256 * 3), (3328, 256 * 2)]);
+        assert_eq!(s.levels.iter().map(|l| (l.start, l.len)).collect::<Vec<_>>(), [(0, 512 * 5), (2560, 256 * 2), (3072, 256)], "levels 150 x 2 and 75 x 1, as Direct3D sizes them");
         let l = &s.levels[0];
         let lin: Vec<u8> = (0..300 * 5).map(|i| (i % 253) as u8).collect();
         let mut tiled = vec![0u8; l.len];

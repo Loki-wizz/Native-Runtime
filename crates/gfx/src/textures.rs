@@ -53,11 +53,14 @@ pub fn castable_formats(format: DXGI_FORMAT, depth: bool) -> Vec<DXGI_FORMAT> {
 }
 
 use std::ffi::c_void;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::OnceLock;
 
+use windows::core::HRESULT;
+use windows::Win32::Foundation::S_OK;
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{device, part_at, pc, pre, real_of, List};
+use super::{device, part_at, pc, pre, real_of, typed, List};
 
 static COPIES: host::Counter = host::Counter::new("gfx: texture copies (list slot 85, CopyTextureRegion + 1)");
 static WHOLE: host::Counter = host::Counter::new("gfx: whole-resource copies (list slot 86, CopyResource + 1)");
@@ -134,6 +137,73 @@ pub(crate) unsafe extern "system" fn list_copy_resource_86(this: *mut c_void, ds
     }
 }
 
+static TEXTURE_MAPS: host::Counter = host::Counter::new("gfx: textures the processor maps (X-393, X-478), answered with their game address");
+static TEXTURE_UNMAPS: host::Counter = host::Counter::new("gfx: texture unmaps (stream converts what changed: held maps, X-483)");
+
+/// Stream's side of textures the processor writes: (game address, the real resource, the game's
+/// description) at a map; and at an unmap (that texture) and once a frame (None: all of them),
+/// to convert what changed.
+type Mapped = fn(u64, &ID3D12Resource, &D3D12_RESOURCE_DESC);
+static PROCESSOR_TEXTURES: OnceLock<(Mapped, fn(Option<u64>))> = OnceLock::new();
+
+/// Stream registers how textures the processor maps are kept on the card.
+pub fn on_processor_textures(mapped: Mapped, frame: fn(Option<u64>)) {
+    if PROCESSOR_TEXTURES.set((mapped, frame)).is_err() {
+        host::stop!("gfx: on_processor_textures registered twice");
+    }
+}
+
+/// Once a frame (after a present): stream converts the mapped textures whose bytes changed.
+pub(crate) fn frame() {
+    if let Some((_, f)) = PROCESSOR_TEXTURES.get() {
+        f(None);
+    }
+}
+
+// exe: X-393, X-478, X-480
+/// Resource slot 8 on a texture: the game maps subresource 0 with a byte range, adds the
+/// range's offset itself and moves the pointer into its processor window, so the answer is the
+/// texture's game address, byte 0 (its console bytes stay in game memory). The map is only an
+/// address query: Bink keeps the pointer and writes every frame after the unmap, so stream is
+/// told of the texture here and converts what changed once a frame. A texture the GPU writes
+/// would need its card bytes back in the console layout first.
+pub(crate) unsafe fn map(this: *mut c_void, sub: u32, range: *const D3D12_RANGE, out: *mut *mut c_void) -> HRESULT {
+    TEXTURE_MAPS.hit();
+    let p = pre(this);
+    let at = p.at.load(Relaxed);
+    let Some(d) = p.game_desc.get().map(|g| g.0).filter(|_| at != 0) else {
+        host::log!("gfx: the processor maps a texture (subresource {sub}) made with no game address");
+        host::stop!("gfx: the processor maps a texture with no game address (no console bytes to point at)");
+    };
+    if sub != 0 {
+        host::log!("gfx: the processor maps subresource {sub} of the texture at {at:#x}");
+        host::stop!("gfx: the processor maps a texture's subresource other than 0 (X-478 maps 0 with a byte range)");
+    }
+    if d.Flags.0 & 7 != 0 {
+        host::log!("gfx: the processor maps the texture at {at:#x}, range {:?}, flags {:#x}", (!range.is_null()).then(|| unsafe { ((*range).Begin, (*range).End) }), d.Flags.0);
+        host::stop!("gfx: the processor maps a texture the GPU writes (its bytes are on the card: a copy back into the console layout is needed)");
+    }
+    let Some((mapped, _)) = PROCESSOR_TEXTURES.get() else {
+        host::stop!("gfx: the processor maps a texture and no conversion is registered (stream's on_processor_textures)");
+    };
+    mapped(at, unsafe { typed::<ID3D12Resource>(this) }, &d);
+    if !out.is_null() {
+        unsafe { *out = at as *mut c_void };
+    }
+    S_OK
+}
+
+// exe: X-479, X-480, X-483
+/// Resource slot 9 on a texture: the game's written range is always NULL. A held map (written
+/// while held) ends here, so stream converts what changed; an address-only map (Bink) writes
+/// after it, which the once-a-frame conversion takes.
+pub(crate) unsafe fn unmap(this: *mut c_void, _sub: u32, _range: *const D3D12_RANGE) {
+    TEXTURE_UNMAPS.hit();
+    if let Some((_, f)) = PROCESSOR_TEXTURES.get() {
+        f(Some(pre(this).at.load(Relaxed)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,6 +262,29 @@ mod tests {
         assert!(!castable_formats(DXGI_FORMAT_D32_FLOAT, false).contains(&DXGI_FORMAT_R8G8B8A8_UNORM));
         assert!(!castable_formats(DXGI_FORMAT_R32_FLOAT, true).contains(&DXGI_FORMAT_R8G8B8A8_UNORM), "a depth target of R32 keeps to the D32 family");
         assert!(castable_formats(DXGI_FORMAT_D32_FLOAT_S8X24_UINT, true).is_empty() && castable_formats(DXGI_FORMAT_D24_UNORM_S8_UINT, true).is_empty(), "stencil formats: no list");
+    }
+
+    static MAPS: std::sync::Mutex<Vec<(u64, i32)>> = std::sync::Mutex::new(Vec::new());
+
+    /// Slots 8 and 9 on a texture made at a game address: Map answers the address, byte 0
+    /// (X-478's shape: subresource 0 with a byte range), and tells stream of the texture with the
+    /// game's description; Unmap asks stream to convert that texture's changes.
+    #[test]
+    fn a_texture_map_answers_its_address_and_tells_stream() {
+        on_processor_textures(|at, _res, d| MAPS.lock().unwrap().push((at, d.Layout.0)), |at| MAPS.lock().unwrap().push((at.unwrap_or(0), -1)));
+        let dev = warp();
+        let desc = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+        let mut res: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource3(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, None, None, &mut res) }.unwrap();
+        let o = super::super::wrap(super::super::Kind::Resource, res.unwrap()) as *mut c_void;
+        let at = 0x1f90710000u64;
+        pre(o).at.store(at, Relaxed);
+        let _ = pre(o).game_desc.set(super::super::GameDesc::of1(&D3D12_RESOURCE_DESC1 { Layout: D3D12_TEXTURE_LAYOUT(0x100), Flags: D3D12_RESOURCE_FLAGS(0x300000), ..desc }));
+        let mut out = std::ptr::null_mut();
+        assert_eq!(unsafe { map(o, 0, &D3D12_RANGE { Begin: 1024, End: 2048 }, &mut out) }, S_OK);
+        assert_eq!(out as u64, at, "byte 0: the game adds the offset");
+        unsafe { unmap(o, 0, std::ptr::null()) };
+        assert_eq!(*MAPS.lock().unwrap(), [(at, 0x100), (at, -1)], "mapped, then converted at the unmap");
     }
 }
 
