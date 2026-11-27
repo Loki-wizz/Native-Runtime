@@ -1,7 +1,8 @@
 //! The loader's budget word kept live against the card's real budget (PLAN section 5, last bullet).
 //!
 //! One word is both the streaming pool's size and the loader's byte limit, written once by the
-//! game at start (exe: X-30; its address is in `sites\mem.sites.txt`). The pool keeps its full
+//! game at start (exe: X-30) and compared by the loader with its running total plus each load
+//! (exe: X-143); its address is in `sites\mem.sites.txt`. The pool keeps its full
 //! size (it is PC memory); what is limited is the word: system pages held plus the graphics bytes
 //! the card can really hold, where those are the card's budget less everything on the card that
 //! is not streamed graphics. The word is only lowered or restored, never raised above the
