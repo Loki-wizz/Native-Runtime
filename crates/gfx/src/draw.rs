@@ -8,7 +8,7 @@
 //! for an unbound slot; s2 = StartVertexLocation (Draw) or BaseVertexLocation (DrawIndexed);
 //! v0_bias = StartVertexLocation (Draw), 0 (DrawIndexed).
 //!
-//! One raw view per home buffer (per 512 MiB window of it), so vertex data in the per-frame ring
+//! One raw view per home buffer (per 512 MiB window of it), so vertex data the game writes per frame
 //! needs no descriptor of its own. The constants go to upload pages of the list's, released at
 //! the queue's fence with the rest of what the list holds.
 
@@ -100,7 +100,7 @@ pub(crate) fn constants(list: *mut c_void, st: &mut DrawState, s2: u32, v0_bias:
         if vb.size == 0 || vb.addr == 0 {
             continue;
         }
-        let Some(h) = mem::ring_home(vb.addr as usize).or_else(|| mem::home(vb.addr)) else { continue };
+        let Some(h) = mem::home(vb.addr) else { continue };
         let Some((i, base)) = view_for(&h.resource, h.offset) else { continue };
         let size = (vb.size as u64).min(h.contiguous).min(WINDOW - (h.offset - base)) as u32;
         words[n * 4..n * 4 + 4].copy_from_slice(&[i, (h.offset - base) as u32, vb.stride, size]);

@@ -626,6 +626,8 @@ fn build(k: usize) -> Box<[usize]> {
             (62, dev_create_compute as *const () as usize),
             (57, dev_cached_graphics as *const () as usize),
             (108, dev_allocation_info1 as *const () as usize),
+            (50, dev_removal_handlers as *const () as usize),
+            (132, dev_removal_step as *const () as usize),
             (41, dev_create_command_signature as *const () as usize),
             (48, dev_create_queue_console as *const () as usize),
             (73, dev_create_list_console as *const () as usize),
@@ -1081,7 +1083,6 @@ fn set_heaps(list: *mut c_void) {
 
 // exe: C-01#14
 static CBVS: host::Counter = host::Counter::new("gfx: constant-buffer views (raw buffer views over the home)");
-static CBVS_RING: host::Counter = host::Counter::new("gfx: constant-buffer views over the graphics heap ring");
 static CBVS_OFF16: host::Counter = host::Counter::new("gfx: constant-buffer views off the 16-byte line (remainder in the table)");
 
 // exe: X-254
@@ -1106,12 +1107,9 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
         views::set_facts(game, [0; FACT_WORDS]);
         return unsafe { dev.CreateShaderResourceView(None, Some(&raw(0, 0)), h) };
     }
-    // Constants in the graphics heap's chunks are read from their ring place (lane B, PLAN 5).
-    let ring = mem::ring_home(addr as usize);
-    if ring.is_some() {
-        CBVS_RING.hit();
-    }
-    let Some(home) = ring.or_else(|| mem::home(addr)) else {
+    // exe: X-416. Constants in the graphics heap stay at the game's offsets in its one home (lane
+    // B): shaders address that buffer by view offset, so no ring place of their own.
+    let Some(home) = mem::home(addr) else {
         host::log!("gfx: constant buffer at {addr:#x} ({bytes} bytes) has no home");
         host::stop!("gfx: a constant buffer at an address with no home");
     };
@@ -1363,9 +1361,10 @@ fn give_hooked(o: *mut Obj, real: &ID3D12Resource, hooked: Option<(usize, u64)>)
     }
 }
 
-// C-12 (open: lane X to confirm; WARP probe): slot 25's form with a per-resource array after the
-// count and descriptions, GetResourceAllocationInfo1: (return buffer, device, mask, count,
-// D3D12_RESOURCE_DESC array, D3D12_RESOURCE_ALLOCATION_INFO1 array or null) -> return buffer.
+// exe: X-426, X-427
+/// Slot 108, GetResourceAllocationInfo2's shape in slot 25's return form: (return buffer, device,
+/// mask 1, count 1, D3D12_RESOURCE_DESC1 (its first 0x38 bytes are a D3D12_RESOURCE_DESC), one
+/// D3D12_RESOURCE_ALLOCATION_INFO1) -> return buffer. The game always passes one description.
 unsafe extern "system" fn dev_allocation_info1(out: *mut D3D12_RESOURCE_ALLOCATION_INFO, this: *mut c_void, mask: u32, n: u32, descs: *const D3D12_RESOURCE_DESC, infos: *mut D3D12_RESOURCE_ALLOCATION_INFO1) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
     if n != 1 {
         host::log!("gfx: slot 108 with {n} descriptions");
@@ -1377,6 +1376,17 @@ unsafe extern "system" fn dev_allocation_info1(out: *mut D3D12_RESOURCE_ALLOCATI
         unsafe { *infos = D3D12_RESOURCE_ALLOCATION_INFO1 { Offset: 0, Alignment: a.Alignment, SizeInBytes: a.SizeInBytes } };
     }
     r
+}
+
+// Lane X (orchestrator, 2026-11-27): on device removal the game calls device +0x190 with two
+// handlers, then +0x420(3). Neither is answered yet: each stops with a clear line.
+unsafe extern "system" fn dev_removal_handlers(_this: *mut c_void, a: usize, b: usize) -> HRESULT {
+    host::log!("gfx: the game is handling a device removal (device slot 50, handlers {a:#x} {b:#x}); reason {:?}", device().map(|d| unsafe { d.GetDeviceRemovedReason() }));
+    host::stop!("gfx: the device was removed (the game's removal path, device slot 50, is not answered)");
+}
+unsafe extern "system" fn dev_removal_step(_this: *mut c_void, step: u32) -> HRESULT {
+    host::log!("gfx: the game is handling a device removal (device slot 132, {step}); reason {:?}", device().map(|d| unsafe { d.GetDeviceRemovedReason() }));
+    host::stop!("gfx: the device was removed (the game's removal path, device slot 132, is not answered)");
 }
 
 // exe: C-01#14
@@ -1645,7 +1655,7 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64) -> AtHome {
     }
     if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         tell_gpu_use(GpuUse::Buffer { va: addr, len: r.Width });
-        return match mem::ring_home(addr as usize).or_else(|| mem::home(addr)) {
+        return match mem::home(addr) {
             Some(h) => AtHome::Buffer(h),
             None => {
                 host::log!("gfx: a view at {addr:#x} ({} bytes) has no home", r.Width);
@@ -1879,20 +1889,18 @@ fn uav_elem(v: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> u64 {
 }
 
 /// The raw view over `bytes` from byte `off` of a real buffer with `left` bytes from there: its
-/// first 4-byte element, element count and remainder. A view past `left` (X-216: the game's raw
-/// view over the whole graphics heap buffer, which spans several homes) is cut there, a counted
-/// stub.
+/// first 4-byte element, element count and remainder. A view past `left` is a named stop.
 fn raw_span(off: u64, left: u64, bytes: u64) -> (u64, u32, u32) {
     let rem = off % 16;
     if rem % 4 != 0 {
         host::log!("gfx: a buffer view at byte {off:#x} of its buffer");
         host::stop!("gfx: a buffer view off the 4-byte line (no raw view reaches it)");
     }
-    let mut bytes = bytes;
+    // exe: X-416. The game addresses its whole graphics-heap buffer by view offset (81 sites) and
+    // hands those offsets to shaders: a view cut short would be wrong on every draw.
     if bytes > left {
-        host::log!("gfx: a buffer view of {bytes} bytes cut to the {left} its home holds");
-        host::stub!("gfx: a buffer view past its home's end (cut at the home's end)");
-        bytes = left;
+        host::log!("gfx: a buffer view of {bytes} bytes over a home that holds {left}");
+        host::stop!("gfx: a buffer view across homes (its buffer must be one real resource: X-416)");
     }
     RAW_VIEWS.hit();
     ((off - rem) / 4, (rem + bytes).div_ceil(4).max(1) as u32, rem as u32)
@@ -2360,7 +2368,7 @@ fn card_address(addr: u64) -> u64 {
     if addr == 0 {
         return 0;
     }
-    match mem::ring_home(addr as usize).or_else(|| mem::home(addr)) {
+    match mem::home(addr) {
         Some(h) => h.gpu,
         None => {
             host::log!("gfx: a buffer bound at {addr:#x} has no home");
@@ -2649,10 +2657,6 @@ unsafe extern "system" fn list_graphics_table(this: *mut c_void, root: u32, h: u
 fn root_view_address(addr: u64) -> u64 {
     if addr == 0 {
         return 0;
-    }
-    // Constants in the graphics heap's chunks: their ring place (lane B, PLAN section 5).
-    if let Some(h) = mem::ring_home(addr as usize) {
-        return h.gpu;
     }
     let Some(home) = mem::home(addr) else {
         host::log!("gfx: root constant buffer at {addr:#x} has no home");
