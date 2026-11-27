@@ -16,6 +16,8 @@ pub trait Card {
     fn free(&mut self, range: u64);
 }
 
+/// The views a map or unmap command names. exe: E-01.1 (the mapper's six command types),
+/// E-01.2 (GPU-mapped pages are a resource's graphics part).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum View {
     Both,

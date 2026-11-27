@@ -18,6 +18,7 @@ extern "system" fn xg_suggest_swizzle_mode() -> i32 {
     host::stop!("stream: XGSuggestSwizzleMode")
 }
 
+// exe: X-101 (the three console-only imports of this crate)
 static EXPORTS: [host::Export; 3] = [
     host::Export { dll: "XCRDAPI.dll", name: "DStorageGetFactory", addr: dstorage_get_factory as *const c_void },
     host::Export { dll: "xg_xs.dll", name: "XGCreateTextureComputer", addr: xg_create_texture_computer as *const c_void },
