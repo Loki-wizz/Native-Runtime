@@ -57,7 +57,9 @@ dependencies = [
 name = "rt"
 version = "0.0.0"
 dependencies = [
+ "gfx",
  "host",
+ "mem",
  "windows",
 ]
 

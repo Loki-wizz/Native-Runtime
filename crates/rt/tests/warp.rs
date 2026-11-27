@@ -18,8 +18,6 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 
 static LOCK: Mutex<()> = Mutex::new(());
-/// The game's address space in these tests: (game base, real GPU address, length).
-static HOME: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
 /// Every address the builder asked a home for.
 static ASKED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static RESTORES: Mutex<u32> = Mutex::new(0);
@@ -28,22 +26,11 @@ const GAME: u64 = 0x10_0000_0000;
 /// Destinations: game addresses with nothing behind them.
 const DEST: u64 = 0x5_0000_0000;
 
+/// The home lookup the answers use (`mem`'s, over buffers registered with `mem::set_home`),
+/// recording every address asked.
 fn home(a: u64, bytes: u64) -> Option<u64> {
     ASKED.lock().unwrap().push(a);
-    let h = HOME.lock().unwrap().iter().find(|(g, _, n)| a >= *g && a < g + n).copied();
-    h.map(|(g, r, n)| {
-        assert!(a + bytes <= g + n, "home asked for {bytes} bytes past the buffer");
-        r + (a - g)
-    })
-}
-
-fn attach() {
-    rt::attach(rt::Provider {
-        device: |p| unsafe { ID3D12Device5::from_raw_borrowed(&p).cloned() },
-        list: |p| unsafe { ID3D12GraphicsCommandList4::from_raw_borrowed(&p).cloned() },
-        home,
-        restore_compute: |_| *RESTORES.lock().unwrap() += 1,
-    });
+    rt::mem_home(a, bytes)
 }
 
 fn count(name: &str) -> u64 {
@@ -161,7 +148,7 @@ impl Gpu {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
             let g = self.next_game;
             self.next_game += 0x1000_0000;
-            HOME.lock().unwrap().push((g, r.GetGPUVirtualAddress(), size));
+            mem::set_home(g as usize, size as usize, &r, 0);
             self.keep.push(r);
             (g, p)
         }
@@ -386,18 +373,13 @@ fn agree(got: &[Option<(f32, u32, u32, u64)>], want: &[Option<(f32, u32, u32)>],
 
 // ---- the game's side of the calls ----
 
-type Ctor = unsafe extern "system" fn(*mut c_void, *mut c_void, bool) -> *mut c_void;
 type Dtor = unsafe extern "system" fn(*mut c_void);
-type Build = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const BatchedDesc2);
 type Prebuild = unsafe extern "system" fn(*mut c_void, *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, *const c_void, *mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO);
-type CopyFn = unsafe extern "system" fn(*mut c_void, *mut c_void, u64, u64, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE);
-type Rehydrate = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, *const u64) -> HRESULT;
 
+/// The game's builder object. The answers that take a device or a list resolve gfx's objects
+/// first; these proofs call the same core (`rt::at`) with the WARP device and list.
 struct Game {
     this: Box<[u64; 3]>,
-    build: Build,
-    copy: CopyFn,
-    rehydrate: Rehydrate,
     prebuild: Prebuild,
     dtor: Dtor,
 }
@@ -406,15 +388,10 @@ impl Game {
     fn new(g: &Gpu) -> Game {
         unsafe {
             let mut this = Box::new([0xdead_u64; 3]);
-            let ctor: Ctor = std::mem::transmute(export("??0XboxBvhBuilder"));
-            let r = ctor(this.as_mut_ptr() as *mut c_void, g.dev.as_raw(), false);
-            assert_eq!(r, this.as_mut_ptr() as *mut c_void);
+            rt::at::make(this.as_mut_ptr() as *mut c_void, g.dev.clone());
             assert!(this[0] != 0 && this[1] == 0 && this[2] == 0, "the object holds one pointer, the rest zeroed");
             Game {
                 this,
-                build: std::mem::transmute(export("?BuildRaytracingAccelerationStructureBatched2X")),
-                copy: std::mem::transmute(export("?CopyRaytracingAccelerationStructure")),
-                rehydrate: std::mem::transmute(export("?RehydrateRaytracingAccelerationStructureBatched2X")),
                 prebuild: std::mem::transmute(export("?GetRaytracingAccelerationStructurePrebuildInfo")),
                 dtor: std::mem::transmute(export("??1XboxBvhBuilder")),
             }
@@ -424,7 +401,15 @@ impl Game {
         self.this.as_ptr() as *mut c_void
     }
     fn build(&self, g: &Gpu, d: &[BatchedDesc2]) {
-        unsafe { (self.build)(self.this(), g.list.as_raw(), d.len() as u32, d.as_ptr()) }
+        if unsafe { rt::at::build(self.this(), &g.list, d, &home) } {
+            *RESTORES.lock().unwrap() += 1;
+        }
+    }
+    fn copy(&self, g: &Gpu, dest: u64, src: u64) {
+        unsafe { rt::at::copy(self.this(), &g.list, dest, src, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT) }
+    }
+    fn rehydrate(&self, g: &Gpu, d: &[D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC], blobs: &[u64]) -> HRESULT {
+        unsafe { rt::at::rehydrate(self.this(), &g.list, d, blobs.as_ptr(), &home) }
     }
 }
 impl Drop for Game {
@@ -506,7 +491,6 @@ fn the_seven_names() {
 #[test]
 fn build_refit_compact_rehydrate_and_query_agree_with_the_processor() {
     let _l = LOCK.lock().unwrap();
-    attach();
     let mut g = Gpu::new();
     let game = Game::new(&g);
     let q = Query::new(&mut g, &rays());
@@ -575,7 +559,7 @@ fn build_refit_compact_rehydrate_and_query_agree_with_the_processor() {
     eprintln!("step 4: compacted size at the game's address (custom heap, write-back, L0, as mem's coherent pools): {compacted}");
     assert!(compacted > 0, "the card's postbuild write to a processor-visible custom heap did not arrive: a fact for mem's kind 3");
     let (copies, not_ready) = (count("rt: compaction copies"), count("rt: compacted size not ready (copy sized as source)"));
-    unsafe { (game.copy)(game.this(), g.list.as_raw(), B2, B, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT) };
+    game.copy(&g, B2, B);
     g.submit();
     let c = (count("rt: compaction copies") - copies, count("rt: compacted size not ready (copy sized as source)") - not_ready);
     eprintln!("step 5: copies {}, copies whose own compacted size (read-back memory) was not ready {}", c.0, c.1);
@@ -613,14 +597,14 @@ fn build_refit_compact_rehydrate_and_query_agree_with_the_processor() {
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC { DestAccelerationStructureData: R + 256, Inputs: blas_inputs(&ga, 0), SourceAccelerationStructureData: 0, ScratchAccelerationStructureData: 0 },
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC { DestAccelerationStructureData: NOWHERE + 0x1000, Inputs: empty, SourceAccelerationStructureData: 0, ScratchAccelerationStructureData: 0 },
     ];
-    let hr = unsafe { (game.rehydrate)(game.this(), g.list.as_raw(), 3, rd.as_ptr(), blob.as_ptr()) };
+    let hr = game.rehydrate(&g, &rd, &blob);
     assert_eq!(hr, HRESULT(0));
     assert_eq!(count("rt: rehydrates whose geometry was found"), found + 2);
     // R's first geometry is not indexed, R + 256's is.
     assert_eq!(x87.map(|(n, c)| count(n) - c), [2, 2, 1]);
     eprintln!("step 6 ok: rehydrates counted found 2, not found 1");
     assert_eq!(count("rt: rehydrates whose geometry was not found"), missing + 1);
-    let bad = unsafe { (game.rehydrate)(game.this(), g.list.as_raw(), 1, rd.as_ptr(), [0u64].as_ptr()) };
+    let bad = game.rehydrate(&g, &rd[..1], &[0u64]);
     assert!(bad.is_err(), "a missing blob is refused as the console builder refuses it");
     inst[0].AccelerationStructure = R + 256;
     inst[1].AccelerationStructure = R;
@@ -634,6 +618,7 @@ fn build_refit_compact_rehydrate_and_query_agree_with_the_processor() {
         assert!(count("rt: build flags chosen by role (VICTORY_RT_ROLE_FLAGS)") > 0);
     }
     no_destination_was_looked_up();
+    assert_eq!(count("rt: home shorter than the range a build reads"), 0);
     drop(game);
 }
 
