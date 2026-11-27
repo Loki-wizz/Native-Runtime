@@ -258,6 +258,11 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     call!(dev, 24, fn(u32, usize, usize, u32), 2, ring + 32, table + 7 * 32, 0);
     call!(dev, 17, fn(*const (u64, u32), usize), std::ptr::null(), table + 9 * 32);
     assert_eq!(host_slot_of((ring - table) / 32), Some(1_000_000 - 262_144));
+    // The slot table (t2 space 900): ring slots and written persistent slots give their host slot,
+    // a slot never written gives u32::MAX.
+    assert_eq!(views::slot_table_entry((ring - table) / 32), 1_000_000 - 262_144);
+    assert_eq!(views::slot_table_entry(7), host_slot_of(7).unwrap());
+    assert_eq!(views::slot_table_entry(100), u32::MAX);
     // A root signature with one two-view table, bound from the ring.
     let range = D3D12_DESCRIPTOR_RANGE1 { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 3, ..Default::default() };
     let param = D3D12_ROOT_PARAMETER1 {
@@ -274,7 +279,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob2 = blob2.unwrap();
     let mut root_table: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob2.GetBufferPointer(), blob2.GetBufferSize(), &NO_IID, &mut root_table).is_ok());
-    assert_eq!(pre(root_table).root.get(), Some(&roots::RootInfo { remainder: Some(2), facts: Some(3), starts: Some(1), table: vec![Some(0), None, None, None] }), "the remainder table follows the game's one parameter");
+    assert_eq!(pre(root_table).root.get(), Some(&roots::RootInfo { remainder: Some(2), facts: Some(3), slots: Some(4), starts: Some(1), table: vec![Some(0), None, None, None, None] }), "the remainder table follows the game's one parameter");
     // A constant buffer 4 bytes off the 16-byte line: a raw view, its remainder in the table, carried by a copy.
     let fake = 0x5000_0000_0000usize;
     let cbuf = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -352,9 +357,9 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob3 = blob3.unwrap();
     let mut root_cbvs: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob3.GetBufferPointer(), blob3.GetBufferSize(), &NO_IID, &mut root_cbvs).is_ok());
-    assert_eq!(pre(root_cbvs).root.get(), Some(&roots::RootInfo { remainder: Some(3), facts: Some(4), starts: Some(2), table: vec![Some(0), None, None, None, None] }));
+    assert_eq!(pre(root_cbvs).root.get(), Some(&roots::RootInfo { remainder: Some(3), facts: Some(4), slots: Some(5), starts: Some(2), table: vec![Some(0), None, None, None, None, None] }));
     let b3 = unsafe { std::slice::from_raw_parts(blob3.GetBufferPointer() as *const u8, blob3.GetBufferSize()) };
-    assert_eq!(roots::info(b3), roots::RootInfo { remainder: Some(3), facts: Some(4), starts: Some(2), table: vec![Some(0), None, None, None, None] });
+    assert_eq!(roots::info(b3), roots::RootInfo { remainder: Some(3), facts: Some(4), slots: Some(5), starts: Some(2), table: vec![Some(0), None, None, None, None, None] });
 
     // A game buffer over two of mem's parts (the graphics heap's device resource): two real
     // buffers behind one game object, resolved by offset.

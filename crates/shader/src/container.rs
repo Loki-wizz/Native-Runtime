@@ -47,6 +47,25 @@ pub fn scan(entry: &[u8], w: &Wrap) -> Vec<(usize, Vec<u8>)> {
     out
 }
 
+/// Unwrapped DXBC containers in a file (the exe embeds some): "DXBC", total size at +24, and a
+/// HASH chunk that parses inside that size.
+pub fn scan_raw(data: &[u8]) -> Vec<(usize, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut o = 0;
+    while let Some(p) = data[o..].windows(4).position(|w| w == b"DXBC") {
+        let s = o + p;
+        let size = u32at(data, s + 24).unwrap_or(0) as usize;
+        match data.get(s..s + size) {
+            Some(d) if size >= 32 && hash(d).is_some() => {
+                out.push((s, d.to_vec()));
+                o = s + size;
+            }
+            _ => o = s + 4,
+        }
+    }
+    out
+}
+
 /// The name record just before a wrapper, where there is one: {u8 length counting the NUL,
 /// printable name, NUL, 5 bytes}. Compute containers carry "<effect>:<entry>_<hash8>_Wrapped".
 /// // exe: X-280 (lane X's F-03 names)

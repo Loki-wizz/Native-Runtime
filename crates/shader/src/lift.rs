@@ -46,6 +46,11 @@ enum Sym {
     Table(u32),
     /// Dword k of the descriptor named by binding b.
     Desc(usize, u32),
+    /// Half h (0 low, 1 high) of the 64-bit address of root descriptor parameter p.
+    Root(u32, u32),
+    /// The high half of root parameter p's address OR'd with descriptor bits (stride, swizzle):
+    /// dword 1 of a buffer descriptor the program builds itself.
+    RootW1(u32, u32),
 }
 
 pub const DXC_ARGS: &[&str] = &["-Gis", "-denorm", "ftz", "-HV", "2021", "-Zi", "-Qembed_debug", "-O3"];
@@ -74,6 +79,48 @@ struct Ctx {
     p1: HashMap<u32, (u32, u32)>,
     /// The scalar condition code has been written (it is the HLSL variable `scc`).
     scc: bool,
+    /// Scalar registers holding a known constant (set by s_mov_b32 outside any branch).
+    konst: HashMap<u32, u32>,
+    /// Open forward branches: the offsets where their `if` blocks close, innermost last.
+    cond: Vec<u32>,
+    /// The root signature's parameters (root descriptors are named by index).
+    params: Vec<Param>,
+    /// Statements for the top of main, before the body (values that depend only on bindings).
+    pre: String,
+}
+
+/// A scalar register is about to take a number: it stops being a symbol or a known constant.
+/// Inside a branch a symbol would then hold on one path only, so that is refused.
+fn clobber(c: &mut Ctx, r: u32) -> Result<(), String> {
+    if !c.cond.is_empty() && c.sym.contains_key(&r) {
+        return refuse(format!("s{r} ({:?}) overwritten inside a branch", c.sym[&r]));
+    }
+    c.sym.remove(&r);
+    c.konst.remove(&r);
+    Ok(())
+}
+
+/// A scalar register becomes a symbol (outside branches only).
+fn set_sym(c: &mut Ctx, r: u32, x: Sym) -> Result<(), String> {
+    if !c.cond.is_empty() {
+        return refuse("a descriptor set up inside a branch");
+    }
+    c.sym.insert(r, x);
+    c.written_s.remove(&r);
+    c.konst.remove(&r);
+    Ok(())
+}
+
+/// The value of a scalar source when it is a constant: inline, literal, or a register set to one.
+fn konst_of(c: &Ctx, code: u32, lit: Option<u32>) -> Option<u32> {
+    match code {
+        0..=105 => c.konst.get(&code).copied(),
+        128..=192 => Some(code - 128),
+        193..=208 => Some((-((code - 192) as i32)) as u32),
+        240..=248 => Some(INLINE_F[(code - 240) as usize]),
+        255 => lit,
+        _ => None,
+    }
 }
 
 /// Lane C's spaces for constant buffers (game bN spaceS -> ByteAddressBuffer tN space S+1000)
@@ -201,6 +248,7 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         "v_lshrrev_b32" => format!("({} >> ({} & 31u))", s[1], s[0]),
         "v_ashrrev_i32" => format!("asuint(asint({}) >> ({} & 31u))", s[1], s[0]),
         "v_add_nc_u32" => format!("({} + {})", s[0], s[1]),
+        "v_mul_lo_u32" => format!("({} * {})", s[0], s[1]),
         "v_sub_nc_u32" => format!("({} - {})", s[0], s[1]),
         "v_subrev_nc_u32" => format!("({} - {})", s[1], s[0]),
         "v_cvt_f32_u32" => format!("asuint((float){})", s[0]),
@@ -262,6 +310,7 @@ fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
                 _ => return refuse(format!("s_mov_b64 from operand {s0}")),
             };
             for (k, e) in [(d, lo), (d + 1, hi)] {
+                clobber(c, k)?;
                 c.written_s.insert(k);
                 c.max_s = c.max_s.max(k);
                 writeln!(c.body, "    s{k} = {e};").unwrap();
@@ -271,8 +320,17 @@ fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         // A copy of a table pointer or a descriptor dword stays symbolic.
         (Enc::Sop1, "s_mov_b32") if s0 <= 105 && c.sym.contains_key(&s0) && d <= 105 => {
             let x = c.sym[&s0];
-            c.sym.insert(d, x);
-            c.written_s.remove(&d);
+            set_sym(c, d, x)?;
+            return Ok(());
+        }
+        // Dword 1 of a buffer descriptor built over a root address: the high half OR'd with
+        // constant bits. SCC = result != 0, which holds when the bits are not 0.
+        (Enc::Sop2, "s_or_b32") if d <= 105 && matches!(c.sym.get(&s0), Some(Sym::Root(_, 1))) => {
+            let Some(&Sym::Root(p, _)) = c.sym.get(&s0) else { unreachable!() };
+            let bits = konst_of(c, s1, i.lit).filter(|&b| b != 0).ok_or("s_or_b32 of a root address with a non-constant or zero")?;
+            set_sym(c, d, Sym::RootW1(p, bits))?;
+            c.scc = true;
+            writeln!(c.body, "    scc = 1u;").unwrap();
             return Ok(());
         }
         // m0 carries the primitive's attribute offset for v_interp; HLSL inputs need none.
@@ -438,17 +496,22 @@ fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     };
     let expr = if let Some(e) = scc {
         c.scc = true;
+        clobber(c, d)?;
         writeln!(c.body, "    {{ uint r_ = {expr}; scc = {e}; s{d} = r_; }}").unwrap();
         c.written_s.insert(d);
-        c.sym.remove(&d);
         c.max_s = c.max_s.max(d);
         return Ok(());
     } else {
         expr
     };
+    clobber(c, d)?;
     c.written_s.insert(d);
-    c.sym.remove(&d);
     c.max_s = c.max_s.max(d);
+    if name == "s_mov_b32" && c.cond.is_empty() {
+        if let Some(k) = konst_of(c, s0, i.lit) {
+            c.konst.insert(d, k);
+        }
+    }
     writeln!(c.body, "    s{d} = {expr};").unwrap();
     Ok(())
 }
@@ -483,17 +546,59 @@ fn smem(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             let b = c.bindings.iter().position(|b| b.table == t && b.dword == dword).ok_or_else(|| format!("{name}: no layout binding at table {t} dword {dword}"))?;
             let len = c.bindings[b].dwords.max(1);
             for j in 0..len.min(n - k) {
-                c.sym.insert(sdata + k + j, Sym::Desc(b, j));
-                c.written_s.remove(&(sdata + k + j));
+                set_sym(c, sdata + k + j, Sym::Desc(b, j))?;
             }
             k += len;
         }
         return Ok(());
     }
     if name.starts_with("s_buffer_load_dword") {
-        let Some(Sym::Desc(b, 0)) = c.sym.get(&base).copied() else {
-            return refuse(format!("{name} through s{base}, not a loaded descriptor"));
-        };
+        let (buf, rem) = raw_view(c, base, name)?;
+        let dynamic = if soff == 0x7d { String::new() } else { format!(" + {}", c.src(soff, None)?) };
+        for j in 0..n {
+            let d = sdata + j;
+            clobber(c, d)?;
+            c.written_s.insert(d);
+            c.max_s = c.max_s.max(d);
+            writeln!(c.body, "    s{d} = {buf}.Load({}u{dynamic}{rem});", imm + 4 * j).unwrap();
+        }
+        return Ok(());
+    }
+    refuse(format!("{name} not lifted yet"))
+}
+
+/// The raw view a buffer descriptor in s[r..r+3] stands for: (HLSL buffer, text added to each
+/// byte address). A descriptor loaded from a user table is lane C's raw view with its remainder;
+/// one the program builds over a root descriptor's address is the root view itself.
+fn raw_view(c: &mut Ctx, r: u32, name: &str) -> Result<(String, String), String> {
+    match (c.sym.get(&r).copied(), c.sym.get(&(r + 1)).copied()) {
+        (Some(Sym::Desc(b, 0)), _) => table_view(c, b, name),
+        (Some(Sym::Root(p, 0)), Some(Sym::RootW1(q, bits))) if p == q => {
+            // Buffer descriptor dwords (RDNA 2 guide, buffer resource): 1 = base high 16 |
+            // stride << 16 | cache swizzle 30 | swizzle 31; 2 = num_records; 3 = dst_sel, format,
+            // ..., add_tid 23, type 31:30. A raw, unbounded view is the root view as it is.
+            let (n, w3) = (konst_of(c, r + 2, None), konst_of(c, r + 3, None));
+            let (Some(n), Some(w3)) = (n, w3) else { return refuse(format!("{name}: a root descriptor with non-constant dwords 2-3")) };
+            if bits & 0xffff != 0 || bits >> 30 != 0 || n != u32::MAX || w3 >> 30 != 0 || w3 >> 23 & 1 != 0 {
+                return refuse(format!("{name}: a root descriptor built with bits {bits:#x}, records {n:#x}, word 3 {w3:#x}"));
+            }
+            let (buf, decl) = match c.params[p as usize] {
+                Param::Srv { reg, space } => (format!("rt{reg}_{space}"), format!("ByteAddressBuffer rt{reg}_{space} : register(t{reg}, space{space});")),
+                Param::Uav { reg, space } => (format!("ru{reg}_{space}"), format!("RWByteAddressBuffer ru{reg}_{space} : register(u{reg}, space{space});")),
+                _ => unreachable!(),
+            };
+            if !c.decls.contains(&decl) {
+                c.decls.push(decl);
+            }
+            Ok((buf, String::new()))
+        }
+        (x, _) => refuse(format!("{name} through s{r} ({x:?}), not a known buffer descriptor")),
+    }
+}
+
+/// Lane C's raw view of a buffer descriptor loaded from a user table, and its remainder.
+fn table_view(c: &mut Ctx, b: usize, name: &str) -> Result<(String, String), String> {
+    {
         let bind = c.bindings[b].clone();
         // Constant buffers (0x302) are raw views at tN space S+1000; SRV buffers (0x300) raw
         // views at their own register (lane C: every buffer view raw, remainder per slot).
@@ -517,19 +622,47 @@ fn smem(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         let k = c.cb_tables.iter().position(|&x| x == t).ok_or("a buffer in a sampler table")?;
         if !c.decls.contains(&decl) {
             c.decls.push(decl);
-            writeln!(c.body, "    uint {buf}_rem = lane_c_rem.Load((lane_c_start({k}) + {at}u) * 4u);").unwrap();
+            // At the top of main: the first use may be inside a branch.
+            writeln!(c.pre, "    uint {buf}_rem = lane_c_rem.Load((lane_c_start({k}) + {at}u) * 4u);").unwrap();
         }
-        let dynamic = if soff == 0x7d { String::new() } else { format!(" + {}", c.src(soff, None)?) };
-        for j in 0..n {
-            let d = sdata + j;
-            c.written_s.insert(d);
-            c.sym.remove(&d);
-            c.max_s = c.max_s.max(d);
-            writeln!(c.body, "    s{d} = {buf}.Load({}u{dynamic} + {buf}_rem);", imm + 4 * j).unwrap();
-        }
-        return Ok(());
+        Ok((buf.clone(), format!(" + {buf}_rem")))
     }
-    refuse(format!("{name} not lifted yet"))
+}
+
+/// Vector buffer loads through a raw view: the byte address is offset12 + soffset + the
+/// vector offset (offen). Index addressing (idxen), loads to LDS and tfe are refused.
+/// ponytail: a misaligned address loads the aligned dword (ByteAddressBuffer drops the low bits).
+fn mubuf(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    let name = i.name().unwrap();
+    let n: u32 = match name {
+        "buffer_load_dword" => 1,
+        "buffer_load_dwordx2" => 2,
+        "buffer_load_dwordx3" => 3,
+        "buffer_load_dwordx4" => 4,
+        _ => return refuse(format!("memory: {name} (not lifted yet)")),
+    };
+    let (off12, offen, idxen, lds) = (i.f(11, 0), i.f(12, 12) == 1, i.f(13, 13) == 1, i.f(16, 16) == 1);
+    let (vaddr, vdata, srsrc, tfe, soff) = (i.f(39, 32), i.f(47, 40), i.f(52, 48) * 4, i.f(55, 55) == 1, i.f(63, 56));
+    if idxen || lds || tfe {
+        return refuse(format!("{name} with idxen, lds or tfe"));
+    }
+    let (buf, rem) = raw_view(c, srsrc, name)?;
+    let mut addr = format!("{off12}u");
+    if soff != 0x7d {
+        addr = format!("{addr} + {}", c.src(soff, None)?);
+    }
+    if offen {
+        addr = format!("{addr} + {}", c.src(256 + vaddr, None)?);
+    }
+    let (ty, ld) = if n == 1 { ("uint".to_string(), "Load".to_string()) } else { (format!("uint{n}"), format!("Load{n}")) };
+    writeln!(c.body, "    {{ {ty} r_ = {buf}.{ld}({addr}{rem});").unwrap();
+    for j in 0..n {
+        let d = c.vdst(vdata + j);
+        let f = if n == 1 { String::new() } else { format!(".{}", ["x", "y", "z", "w"][j as usize]) };
+        writeln!(c.body, "      {d} = r_{f};").unwrap();
+    }
+    writeln!(c.body, "    }}").unwrap();
+    Ok(())
 }
 
 /// Interpolation: attribute N becomes input ATTR{N} (interpolated) or ATTRFLAT{N} (read with
@@ -641,7 +774,8 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     }
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
-        sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), attrs: Default::default(), p1: HashMap::new(), scc: false };
+        sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new() };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
@@ -651,6 +785,18 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
             }
         }
         c.bindings = lay.bindings.clone();
+        c.params = rs.params.clone();
+        // Root descriptors (layout kind 0x100): the 64-bit address of the root SRV or UAV whose
+        // register is w3, in user registers base + byte 2 of w5 and the next.
+        if let Some(base) = layout::table_base(p.stage) {
+            for w in lay.other.iter().filter(|w| w[1] == 0x100) {
+                let m: Vec<usize> = rs.params.iter().enumerate().filter(|(_, x)| matches!(x, Param::Srv { reg, .. } | Param::Uav { reg, .. } if *reg == w[3])).map(|(k, _)| k).collect();
+                let [pi] = m[..] else { return refuse(format!("root descriptor record for register {}: {} root parameters match", w[3], m.len())) };
+                let r = base + (w[5] >> 16 & 0xff);
+                c.sym.insert(r, Sym::Root(pi as u32, 0));
+                c.sym.insert(r + 1, Sym::Root(pi as u32, 1));
+            }
+        }
         // Root constants arrive in user registers: dword j of root constant bR in base + off + j.
         if let Some(base) = layout::table_base(p.stage) {
             for &(reg, off) in &lay.constants {
@@ -670,6 +816,13 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     // persp_center in v0/v1 is the first block when the container's pixel inputs are only
     // linear or constant and no system value needs vector registers.
     let weights_ok = env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().all(|x| x.kind == 0 && matches!(x.interpolation, 1 | 2)));
+    // A vertex program whose container declares SV_VertexID (PSV semantic kind 1) reads it in
+    // v0: the console code was compiled from that input, so v0 holds its value.
+    let vid = p.stage == VERTEX && env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().any(|x| x.kind == 1));
+    if vid {
+        let d = c.vdst(0);
+        writeln!(c.body, "    {d} = vid;").unwrap();
+    }
     let mut ended = false;
     let mut ops = BTreeSet::new();
     for i in &code {
@@ -681,12 +834,34 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
             return refuse("code reached by computed jump");
         }
         ops.insert(name);
+        // Close the if blocks of forward branches that land here.
+        while c.cond.last() == Some(&i.off) {
+            c.cond.pop();
+            writeln!(c.body, "    }}").unwrap();
+        }
+        if c.cond.last().is_some_and(|&t| t < i.off) {
+            return refuse("a branch into the middle of an instruction");
+        }
         writeln!(c.body, "#line {} \"console\"", i.off / 4 + 1).unwrap();
         match i.enc {
             Enc::Smem => smem(&mut c, i)?,
+            Enc::Vintrp if !c.cond.is_empty() => return refuse("interpolation inside a branch"),
             Enc::Vintrp => vintrp(&mut c, i, weights_ok)?,
             Enc::Sopp => match name {
+                "s_endpgm" if !c.cond.is_empty() => return refuse("s_endpgm inside a branch"),
                 "s_endpgm" => ended = true,
+                // A forward scalar branch skips to its target: the code between is an if block.
+                "s_cbranch_scc0" | "s_cbranch_scc1" => {
+                    if !c.scc {
+                        return refuse(format!("{name} before SCC is set"));
+                    }
+                    let t = (i.off as i64 + 4 + 4 * (i.w[0] as u16 as i16 as i64)) as u32;
+                    if t <= i.off || c.cond.last().is_some_and(|&o| t > o) {
+                        return refuse(format!("{name}: a backward or crossing branch"));
+                    }
+                    writeln!(c.body, "    if (scc {} 0u) {{", if name == "s_cbranch_scc1" { "==" } else { "!=" }).unwrap();
+                    c.cond.push(t);
+                }
                 "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_setprio" | "s_waitcnt_depctr" => {}
                 _ => return refuse(format!("{name}")),
             },
@@ -697,7 +872,8 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
             Enc::Vop1 | Enc::Vop2 | Enc::Vop3 => valu(&mut c, i)?,
             Enc::Exp => export(&mut c, i, p.stage)?,
             Enc::Vopc => return refuse("vector compare (writes vcc or exec)"),
-            Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Ds | Enc::Flat | Enc::Global | Enc::Scratch => {
+            Enc::Mubuf => mubuf(&mut c, i)?,
+            Enc::Mtbuf | Enc::Mimg | Enc::Ds | Enc::Flat | Enc::Global | Enc::Scratch => {
                 return refuse(format!("memory: {name} (resource layout not lifted yet)"))
             }
             Enc::Vop3p => return refuse(format!("{name} (packed math not lifted yet)")),
@@ -720,7 +896,9 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
             writeln!(h, "{d}").unwrap();
         }
     }
-    let ins = if c.attrs.is_empty() {
+    let ins = if vid {
+        "uint vid : SV_VertexID".to_string()
+    } else if c.attrs.is_empty() {
         String::new()
     } else {
         writeln!(h, "struct In {{").unwrap();
@@ -746,15 +924,20 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
         }
         writeln!(h, "}};\nOut main({ins}) {{\n    Out o = (Out)0;").unwrap();
     }
-    for v in &c.written_v {
-        writeln!(h, "    uint v{v} = 0u;").unwrap();
+    // Every register up to the highest written (a register can be written as a number and
+    // later become a descriptor symbol, so the written set is not the declared set).
+    if !c.written_v.is_empty() {
+        for v in 0..=c.max_v {
+            writeln!(h, "    uint v{v} = 0u;").unwrap();
+        }
     }
-    for s in &c.written_s {
+    for s in 0..=c.max_s {
         writeln!(h, "    uint s{s} = 0u;").unwrap();
     }
     if c.scc {
         writeln!(h, "    uint scc = 0u;").unwrap();
     }
+    h.push_str(&c.pre);
     h.push_str(&c.body);
     writeln!(h, "{}}}", if void { "" } else { "    return o;\n" }).unwrap();
     let outputs = c.outs.iter().map(|(decl, field)| (field.clone(), decl.clone())).collect();
@@ -787,6 +970,20 @@ mod tests {
         // v_mov_b32 v0, v5 reads v5 before any write.
         let q = prog(PIXEL, &[0x7e00_0305, 0xbf81_0000, isa::S_CODE_END]);
         assert_eq!(lift("t", &q).err().unwrap(), "reads input register v5");
+    }
+
+    #[test]
+    fn a_forward_scalar_branch_becomes_an_if_block() {
+        // Synthetic: s_mov_b32 s0, 1 ; s_cmp_eq_u32 s0, 1 ; s_cbranch_scc1 +1 ;
+        // v_mov_b32 v0, 1.0 ; exp mrt0 v0 (en 1) ; s_endpgm
+        let p = prog(PIXEL, &[0xbe80_0381, 0xbf06_8100, 0xbf85_0001, 0x7e00_02f2, 0xf800_0801, 0x8080_8000, 0xbf81_0000, isa::S_CODE_END]);
+        let l = lift("t", &p).unwrap();
+        let body: String = l.hlsl.lines().filter(|x| !x.starts_with("#line")).collect::<Vec<_>>().join("\n");
+        assert!(body.contains("if (scc == 0u) {\n    v0 = 0x3f800000u;\n    }\n    o.o0"), "{body}");
+        crate::dxc::Dxc::new().unwrap().compile(&l.hlsl, l.profile, DXC_ARGS).unwrap();
+        // A backward branch is refused.
+        let q = prog(PIXEL, &[0xbe80_0381, 0xbf06_8100, 0xbf85_fffe, 0xbf81_0000, isa::S_CODE_END]);
+        assert!(lift("t", &q).err().unwrap().contains("backward"));
     }
 
     // Plan 7(c): the console's v_mad_f32 rounds the product, then the sum. The DXIL must keep a

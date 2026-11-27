@@ -190,24 +190,18 @@ impl D3dCard {
         self.drop_texture(va);
         let (w, h, arrays) = (d.Width as usize, d.Height as usize, d.DepthOrArraySize.max(1));
         let mips = if d.MipLevels == 0 { w.max(h).max(1).ilog2() + 1 } else { d.MipLevels as u32 };
-        // exe: X-348, X-376. The game's own texture path passes Layout 0 (UNKNOWN) for a
-        // swizzled texture; every streamed texture of the game's measured (about 990) is
-        // 4KB_S, so UNKNOWN reads as that (inferred, counted; E-03 item 6).
-        let mode = match d.Layout.0 as u32 {
+        // exe: X-348, X-376, X-396. The game's own texture path passes Layout 0 (UNKNOWN) for a
+        // swizzled texture; the bytes are in the header's mode (byte +8), which this call does
+        // not carry. Every streamed texture of the game's measured (about 990) is 4KB_S, so
+        // UNKNOWN reads as that (inferred, counted).
+        let layout = match d.Layout.0 as u32 {
             0 => {
                 UNKNOWN_AS_4KB_S.hit();
-                Some(5)
+                0x105
             }
-            l if l & !0xff == 0x100 => Some(l & 0xff),
-            _ => None,
+            l => l,
         };
-        let read = match (mode, layout::element(d.Format.0 as u32)) {
-            (Some(mode), Some((bpe, bc))) if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count <= 1 => {
-                let (ew, eh) = if bc { (w.div_ceil(4), h.div_ceil(4)) } else { (w, h) };
-                layout::console(mode, bpe).and_then(|p| Some((p, layout::chain(p, ew, eh, mips)?)))
-            }
-            _ => None,
-        };
+        let read = layout::Shape::of(d.Dimension.0, d.Width, d.Height, arrays, mips as u16, d.Format.0 as u32, layout, d.SampleDesc.Count).map(|s| (s.pattern, (s.levels, s.slice)));
         let desc = D3D12_RESOURCE_DESC {
             Dimension: d.Dimension,
             Width: d.Width,

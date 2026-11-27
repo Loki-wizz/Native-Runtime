@@ -5,7 +5,8 @@
 //!   sampler tables), in table order, at b0 in REMAINDER_SPACE: the table's host start, so a
 //!   converted shader reads view `i` of the table's remainder and facts at `starts[k] + i`;
 //! - then the remainder table itself, a root SRV at t0 in REMAINDER_SPACE, and the view facts
-//!   table (views.rs, FACT_WORDS per host slot, same index), a root SRV at t1.
+//!   table (views.rs, FACT_WORDS per host slot, same index), a root SRV at t1, and the slot table
+//!   (one u32 host slot per game slot, for programs that index the view heap directly) at t2.
 
 use crate::params;
 use crate::views::REMAINDER_SPACE;
@@ -23,6 +24,8 @@ pub(crate) struct RootInfo {
     pub remainder: Option<u32>,
     /// The view facts table's parameter (t1).
     pub facts: Option<u32>,
+    /// The slot table's parameter (t2).
+    pub slots: Option<u32>,
     /// The table starts' root-constant parameter.
     pub starts: Option<u32>,
     /// Per parameter: its place among the starts (the view tables).
@@ -126,7 +129,7 @@ fn extend(list: Vec<Param>) -> (Vec<D3D12_ROOT_PARAMETER1>, Vec<Vec<D3D12_DESCRI
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         });
     }
-    for register in [0, 1] {
+    for register in [0, 1, 2] {
         out.push(D3D12_ROOT_PARAMETER1 {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
             Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: register, RegisterSpace: REMAINDER_SPACE, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE } },
@@ -198,7 +201,8 @@ pub(crate) fn info(blob: &[u8]) -> RootInfo {
             let mut constants = false;
             match p.ParameterType {
                 D3D12_ROOT_PARAMETER_TYPE_SRV if p.Anonymous.Descriptor.RegisterSpace == REMAINDER_SPACE && p.Anonymous.Descriptor.ShaderRegister == 0 => info.remainder = Some(i as u32),
-                D3D12_ROOT_PARAMETER_TYPE_SRV if p.Anonymous.Descriptor.RegisterSpace == REMAINDER_SPACE => info.facts = Some(i as u32),
+                D3D12_ROOT_PARAMETER_TYPE_SRV if p.Anonymous.Descriptor.RegisterSpace == REMAINDER_SPACE && p.Anonymous.Descriptor.ShaderRegister == 1 => info.facts = Some(i as u32),
+                D3D12_ROOT_PARAMETER_TYPE_SRV if p.Anonymous.Descriptor.RegisterSpace == REMAINDER_SPACE => info.slots = Some(i as u32),
                 D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS if p.Anonymous.Constants.RegisterSpace == REMAINDER_SPACE => info.starts = Some(i as u32),
                 D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
                     let t = p.Anonymous.DescriptorTable;

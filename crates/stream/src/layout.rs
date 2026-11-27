@@ -258,6 +258,66 @@ pub fn detile_level(p: &Pattern, l: &Level, src: &[u8], dst: &mut [u8], pitch: u
     }
 }
 
+/// A level from row-major `src` (`pitch` bytes a row of elements) into its own span `dst` of
+/// a console texture (`Level::start..+len`).
+pub fn tile_level(p: &Pattern, l: &Level, src: &[u8], pitch: usize, dst: &mut [u8]) {
+    assert!(dst.len() >= l.len && (l.h == 0 || src.len() >= (l.h - 1) * pitch + l.w * p.bpe));
+    let (ox, oy, row_w) = match l.tail {
+        None => (0, 0, l.w),
+        Some((x, y)) => (x, y, p.bw),
+    };
+    for y in 0..l.h {
+        let row = &src[y * pitch..];
+        for x in 0..l.w {
+            let off = p.offset(row_w, ox + x, oy + y);
+            dst[off..off + p.bpe].copy_from_slice(&row[x * p.bpe..][..p.bpe]);
+        }
+    }
+}
+
+/// A 2D texture's console layout, read from its description.
+pub struct Shape {
+    pub pattern: &'static Pattern,
+    pub levels: Vec<Level>,
+    /// Bytes of one slice's chain; slices follow at this stride.
+    pub slice: usize,
+    pub mips: u32,
+    pub arrays: u32,
+    /// Elements are 4x4 blocks.
+    pub bc: bool,
+}
+
+impl Shape {
+    /// From the description's fields (`layout` = 0x100 | the swizzle mode); None for what this
+    /// engine does not read: other dimensions, multisampling, formats without a size here,
+    /// modes without a pattern here.
+    pub fn of(dim: i32, width: u64, height: u32, arrays: u16, mips: u16, format: u32, layout: u32, samples: u32) -> Option<Shape> {
+        if dim != 3 || samples > 1 || layout & !0xff != 0x100 {
+            return None;
+        }
+        let (bpe, bc) = element(format)?;
+        let (w, h) = (width as usize, height as usize);
+        let mips = if mips == 0 { w.max(h).max(1).ilog2() + 1 } else { mips as u32 };
+        let (ew, eh) = if bc { (w.div_ceil(4), h.div_ceil(4)) } else { (w, h) };
+        let pattern = console(layout & 0xff, bpe)?;
+        let (levels, slice) = chain(pattern, ew, eh, mips)?;
+        Some(Shape { pattern, levels, slice, mips, arrays: arrays.max(1) as u32, bc })
+    }
+
+    /// The bytes of a row of level `i` in the console layout: addrlib's pitch (whole blocks
+    /// outside the tail; in the tail, half a block wide, halving per level down to a 256-byte
+    /// block's width).
+    pub fn row_pitch(&self, i: u32) -> usize {
+        let p = self.pattern;
+        let first = self.levels.iter().position(|l| l.tail.is_some()).unwrap_or(self.levels.len());
+        let el = match self.levels[i as usize].tail {
+            None => self.levels[i as usize].w.next_multiple_of(p.bw),
+            Some(_) => ((p.bw / 2) >> (i as usize - first)).max(1 << ((9 - p.bpe.trailing_zeros()) / 2)),
+        };
+        el * p.bpe
+    }
+}
+
 /// Bytes per element of a DXGI format and whether its elements are 4x4 blocks; None for
 /// formats this engine does not convert (96-bit, packed pairs, console-only).
 pub fn element(format: u32) -> Option<(usize, bool)> {
