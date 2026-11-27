@@ -590,6 +590,9 @@ fn build(k: usize) -> Box<[usize]> {
             (39, dev_create_query_heap as *const () as usize),
             (127, dev_create_committed3 as *const () as usize),
             (133, dev_create_at as *const () as usize),
+            (70, dev_view_at as *const () as usize),
+            (71, dev_uav_at as *const () as usize),
+            (25, dev_allocation_info as *const () as usize),
             (41, dev_create_command_signature as *const () as usize),
             (48, dev_create_queue_console as *const () as usize),
             (73, dev_create_list_console as *const () as usize),
@@ -1162,6 +1165,32 @@ unsafe extern "system" fn dev_custom_heap_properties(out: *mut D3D12_HEAP_PROPER
     out
 }
 
+static ALLOCATION_INFO: host::Counter = host::Counter::new("gfx: resource allocation sizes asked (slot 25)");
+
+// exe: X-113 (the same return form as slot 26); C-07 (open: lane X to confirm the sites)
+/// Slot 25, GetResourceAllocationInfo with the console's return form: (return buffer, device,
+/// visible mask, count, D3D12_RESOURCE_DESC array) -> the return buffer (WARP probe: one
+/// 3840x2160 texture with console flag bits 0x300000). The PC's own size and alignment for the
+/// descriptions with the console's flag bits dropped: the game sizes its ranges from it, and the
+/// resources made there are the PC's.
+unsafe extern "system" fn dev_allocation_info(out: *mut D3D12_RESOURCE_ALLOCATION_INFO, this: *mut c_void, _mask: u32, n: u32, descs: *const D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
+    ALLOCATION_INFO.hit();
+    let ds: Vec<D3D12_RESOURCE_DESC> = unsafe { params(descs, n) }
+        .into_iter()
+        .map(|d| {
+            let d1 = pc_desc1(&D3D12_RESOURCE_DESC1 { Flags: d.Flags, ..Default::default() });
+            D3D12_RESOURCE_DESC { Flags: d1.Flags, ..d }
+        })
+        .collect();
+    unsafe { *out = typed::<ID3D12Device>(this).GetResourceAllocationInfo(0, &ds) };
+    if ALLOCATION_INFO.get() <= 16 {
+        let a = unsafe { *out };
+        let d = ds.first().copied().unwrap_or_default();
+        host::log!("gfx: allocation of dim {} {}x{}x{} levels {} format {} flags {:#x}: {} bytes, alignment {:#x}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, a.SizeInBytes, a.Alignment);
+    }
+    out
+}
+
 // exe: C-01#14
 unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, desc: *const D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, clear: *const D3D12_CLEAR_VALUE, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     note(Kind::Resource, riid);
@@ -1325,6 +1354,154 @@ fn split_view(res: *mut c_void, first: u64, n: u32, elem: u64) -> (*mut c_void, 
         n = (left / elem) as u32;
     }
     (r, off / elem, n)
+}
+
+/// Whether `n` bytes at `p` can be read (committed, readable), to log what a pointer argument holds.
+#[allow(dead_code)]
+fn readable(p: usize, n: usize) -> bool {
+    use windows::Win32::System::Memory::*;
+    if p < 0x10000 {
+        return false;
+    }
+    let mut m = MEMORY_BASIC_INFORMATION::default();
+    let got = unsafe { VirtualQuery(Some(p as *const c_void), &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+    got != 0 && m.State == MEM_COMMIT && (m.Protect.0 & 0xee) != 0 && (m.Protect.0 & 0x101) == 0 && p + n <= m.BaseAddress as usize + m.RegionSize
+}
+
+static VIEWS_AT: host::Counter = host::Counter::new("gfx: shader-resource views made at a GPU address (slot 70)");
+static VIEWS_AT_LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A game address in the streaming window: `stream` (lane E) is told of the use first, so it can
+/// give the address a home.
+fn tell_gpu_use(u: GpuUse) {
+    if let Some(&(lo, hi, f)) = GPU_USE.get() {
+        let va = match u {
+            GpuUse::Buffer { va, .. } | GpuUse::Texture { va, .. } => va,
+        };
+        if (lo..hi).contains(&va) {
+            f(u);
+        }
+    }
+}
+
+/// What a view at a game address is over: a buffer home at an offset, or a texture's own resource.
+enum AtHome {
+    Buffer(mem::GpuHome),
+    Texture(ID3D12Resource),
+}
+
+/// The home of a view at a game address, given the description of what lies there (lane E is
+/// told first for the streaming window).
+fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64) -> AtHome {
+    if VIEWS_AT_LOGGED.fetch_add(1, Relaxed) < 16 {
+        host::log!("gfx: view at {addr:#x}: resource dim {} {}x{}x{} format {} flags {:#x}", r.Dimension.0, r.Width, r.Height, r.DepthOrArraySize, r.Format.0, r.Flags.0);
+    }
+    if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        tell_gpu_use(GpuUse::Buffer { va: addr, len: r.Width });
+        return match mem::ring_home(addr as usize).or_else(|| mem::home(addr)) {
+            Some(h) => AtHome::Buffer(h),
+            None => {
+                host::log!("gfx: a view at {addr:#x} ({} bytes) has no home", r.Width);
+                host::stop!("gfx: a view at a GPU address with no home");
+            }
+        };
+    }
+    let desc1 = D3D12_RESOURCE_DESC1 {
+        Dimension: r.Dimension, Alignment: r.Alignment, Width: r.Width, Height: r.Height, DepthOrArraySize: r.DepthOrArraySize, MipLevels: r.MipLevels,
+        Format: r.Format, SampleDesc: r.SampleDesc, Layout: r.Layout, Flags: r.Flags, ..Default::default()
+    };
+    tell_gpu_use(GpuUse::Texture { va: addr, desc: desc1 });
+    match mem::home(addr) {
+        Some(h) if h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == r.Dimension => AtHome::Texture(h.resource),
+        h => {
+            host::log!("gfx: a texture view at {addr:#x} ({}x{} format {}): home {:?}", r.Width, r.Height, r.Format.0, h.map(|h| (h.offset, unsafe { h.resource.GetDesc() }.Dimension.0)));
+            host::stop!("gfx: a texture view at a GPU address whose home is not that texture");
+        }
+    }
+}
+
+/// A buffer view's elements moved onto its home: (first element in the home's buffer, count, cut
+/// to what the home holds, a counted stub).
+fn buffer_at(home: &mem::GpuHome, addr: u64, first: u64, n: u32, elem: u64) -> (u64, u32) {
+    let off = home.offset + first * elem;
+    if off % elem != 0 {
+        host::log!("gfx: a view at {addr:#x}: home offset {:#x}, {elem}-byte elements", home.offset);
+        host::stop!("gfx: a view at a GPU address off its element line in its home");
+    }
+    let room = home.contiguous.saturating_sub(first * elem) / elem;
+    if n as u64 > room {
+        host::log!("gfx: a view at {addr:#x} of {n} x {elem} bytes: cut to its home's {room} elements");
+        host::stub!("gfx: a view at a GPU address past its home's end (cut at the home's end)");
+        return (off / elem, room as u32);
+    }
+    (off / elem, n)
+}
+
+// exe: X-334, X-335
+/// Slot 70: (device, D3D12_RESOURCE_DESC* of what lies at the address, the standard 40-byte SRV
+/// description followed by the u64 GPU address, dest). A view at an address with no resource
+/// (PLAN section 6) becomes a view over the address's home at the home's offset.
+unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOURCE_DESC, view: *const D3D12_SHADER_RESOURCE_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    VIEWS_AT.hit();
+    views::set_remainder(h.ptr, 0);
+    let _shown = Shown(h.ptr);
+    let h = dest(h);
+    let dev = unsafe { typed::<ID3D12Device>(this) };
+    let (r, mut v) = unsafe { (*res, *view) };
+    let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
+    match home_at(&r, addr) {
+        AtHome::Buffer(home) => {
+            let b = unsafe { &mut v.Anonymous.Buffer };
+            let elem = if b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { buffer_elem(v.Format.0 as u32) };
+            (b.FirstElement, b.NumElements) = buffer_at(&home, addr, b.FirstElement, b.NumElements, elem);
+            unsafe { dev.CreateShaderResourceView(&home.resource, Some(&v), h) }
+        }
+        AtHome::Texture(t) => unsafe { dev.CreateShaderResourceView(&t, Some(&v), h) },
+    }
+}
+
+static UAVS_AT: host::Counter = host::Counter::new("gfx: unordered-access views made at a GPU address (slot 71)");
+
+// exe: X-334, X-336, X-337
+/// Slot 71: slot 70's form with the standard 40-byte UAV description (no counter) followed by the
+/// u64 GPU address.
+unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOURCE_DESC, view: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    UAVS_AT.hit();
+    views::set_remainder(h.ptr, 0);
+    let _shown = Shown(h.ptr);
+    let h = dest(h);
+    let dev = unsafe { typed::<ID3D12Device>(this) };
+    let (mut r, mut v) = unsafe { (*res, *view) };
+    r.Flags.0 &= 0x5ff; // the console's 0x20000 (X-213) has no PC meaning
+    let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
+    match home_at(&r, addr) {
+        AtHome::Buffer(home) => {
+            let b = unsafe { &mut v.Anonymous.Buffer };
+            if b.CounterOffsetInBytes != 0 {
+                host::stop!("gfx: an unordered view at a GPU address with a counter");
+            }
+            let elem = if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { buffer_elem(v.Format.0 as u32) };
+            (b.FirstElement, b.NumElements) = buffer_at(&home, addr, b.FirstElement, b.NumElements, elem);
+            unsafe { dev.CreateUnorderedAccessView(&home.resource, None, Some(&v), h) }
+        }
+        AtHome::Texture(t) => unsafe { dev.CreateUnorderedAccessView(&t, None, Some(&v), h) },
+    }
+}
+
+/// A slot the game reaches whose arguments the ledger does not give yet: the first call logs its
+/// six argument words and what each readable one points at, then stops (a request to lane X).
+#[allow(dead_code)]
+unsafe extern "system" fn probe<const S: usize>(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) {
+    for (i, w) in [a, b, c, d, e, f].into_iter().enumerate() {
+        if readable(w, 128) {
+            let q: Vec<u64> = (0..16).map(|k| unsafe { std::ptr::read_unaligned((w as *const u64).add(k)) }).collect();
+            host::log!("gfx: slot {S} argument {i} = {w:#x} -> {:x?}", q);
+        } else {
+            host::log!("gfx: slot {S} argument {i} = {w:#x}");
+        }
+    }
+    host::log!("gfx: device slot {S} probed (arguments above)");
+    host::stop!("gfx: a device slot probed for its arguments (see the log line before)");
 }
 
 static MADE_AT: host::Counter = host::Counter::new("gfx: resources made at a game address (slot 133)");
