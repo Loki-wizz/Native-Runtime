@@ -130,8 +130,10 @@ pub fn input_loads(code: &[Inst]) -> Vec<(u32, u32, u32, bool)> {
             let base = (i.w[0] & 0x3f) * 2;
             let n = writes(i).len() as u32;
             // The low half names the table (the high half is often set to a constant).
-            if let Some(b) = origin[base as usize].filter(|_| n > 0 && i.f(63, 57) == 0x7d) {
-                out.push((b, i.f(52, 32), n, name.starts_with("s_buffer_")));
+            if let Some(b) = origin[base as usize].filter(|_| n > 0) {
+                // An indexed load (register offset) is listed with offset u32::MAX.
+                let off = if i.f(63, 57) == 0x7d { i.f(52, 32) } else { u32::MAX };
+                out.push((b, off, n, name.starts_with("s_buffer_")));
             }
         }
         let copy = match (i.enc, name) {

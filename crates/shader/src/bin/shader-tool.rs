@@ -103,7 +103,7 @@ fn sgpr_inputs() -> Result<(), String> {
         let ins: Vec<String> = shader::sin::inputs(&code).iter().map(|r| if *r == 124 { "m0".into() } else { format!("s{r}") }).collect();
         let lay: String = p.layout.iter().map(|b| format!("{b:02x}")).collect();
         let r = by_key.get(&key).map(|v| v.join(" | ")).unwrap_or_default();
-        let lds: Vec<String> = shader::sin::input_loads(&code).iter().map(|(b, off, n, buf)| format!("{}s{b}+{off:#x}x{n}", if *buf { "B" } else { "" })).collect();
+        let lds: Vec<String> = shader::sin::input_loads(&code).iter().map(|(b, off, n, buf)| if *off == u32::MAX { format!("{}s{b}+IDXx{n}", if *buf { "B" } else { "" }) } else { format!("{}s{b}+{off:#x}x{n}", if *buf { "B" } else { "" }) }).collect();
         writeln!(o, "{key}\t{}\t{}\t{}\t{r}\t{lay}", p.stage, ins.join(","), lds.join(",")).unwrap();
     }
     std::fs::write(cache.join("sgpr-inputs.tsv"), o).map_err(|e| e.to_string())?;
@@ -116,7 +116,7 @@ fn sgpr_inputs() -> Result<(), String> {
         let lay = shader::layout::parse(&p.layout);
         let st = p.stage as usize;
         for (b, off, n, buf) in shader::sin::input_loads(&code) {
-            if buf || b < base || b >= base + 4 {
+            if buf || off == u32::MAX || b < base || b >= base + 4 {
                 continue;
             }
             loads[st] += 1;
@@ -459,6 +459,19 @@ fn lift(out: &str) -> Result<(), String> {
     use std::sync::Mutex;
     let progs = load_programs()?;
     let dir = host::paths::cache_dir().join("shader");
+    // Each program's root signature and packed input signature, from its container (joined
+    // by layout hash).
+    let sites = Sites::load(&host::paths::sites_dir().join("shader.pack.txt"))?;
+    let tag = sites.get("priv_tag")? as u16;
+    let mut envs: std::collections::HashMap<String, shader::lift::Env> = Default::default();
+    for l in std::fs::read_to_string(dir.join("index.tsv")).map_err(|e| e.to_string())?.lines().skip(1) {
+        let f: Vec<&str> = l.split('\t').collect();
+        let Ok(d) = std::fs::read(dir.join("containers").join(format!("{}.dxbc", f[6]))) else { continue };
+        let rootsig = shader::container::chunk(&d, b"PRIV").and_then(|c| shader::rootsig::decode(c, tag).ok());
+        let psv_inputs = shader::container::chunk(&d, b"PSV0").and_then(|c| shader::sig::psv(c).ok()).map(|p| p.inputs);
+        envs.insert(f[0].to_string(), shader::lift::Env { rootsig, psv_inputs });
+    }
+    let no_env = shader::lift::Env::default();
     for d in ["hlsl", "dxil"] {
         std::fs::create_dir_all(dir.join(d)).map_err(|e| e.to_string())?;
     }
@@ -475,7 +488,8 @@ fn lift(out: &str) -> Result<(), String> {
                 loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     let Some((key, p)) = progs.get(k) else { break };
-                    let r = shader::lift::lift(key, p).and_then(|l| {
+                    let env = envs.get(key.as_str()).unwrap_or(&no_env);
+                    let r = shader::lift::lift_with(key, p, env).and_then(|l| {
                         for o in &l.ops {
                             *used.lock().unwrap().entry(o).or_default() += 1;
                         }
