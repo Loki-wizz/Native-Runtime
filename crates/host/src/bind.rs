@@ -176,8 +176,10 @@ impl Host {
         *self.pseudo.entry(dll.into()).or_insert_with(|| Box::leak(Box::new([0u64; 2])) as *const _ as usize)
     }
 
-    fn is_console(&self, dll: &str) -> bool {
-        CONSOLE.contains(&dll) || self.ours.keys().any(|(d, _)| d == dll)
+    /// Console-only: on the list, or named by a table of ours and not a DLL Windows has (a
+    /// table may also answer single functions of a Windows DLL; the rest stay Windows').
+    fn is_console(&mut self, dll: &str) -> bool {
+        CONSOLE.contains(&dll) || (self.ours.keys().any(|(d, _)| d == dll) && self.windows(dll) == 0)
     }
 
     /// One of the game's own DLLs: in the game's folder and not one Windows has.
@@ -185,6 +187,17 @@ impl Host {
         let p = paths::game_dir().join(dll);
         let sys = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32").join(dll);
         (p.is_file() && !sys.is_file()).then_some(p)
+    }
+
+    /// Windows' own DLL of that name (System32 only), loaded once; 0 if Windows has none.
+    fn windows(&mut self, dll: &str) -> usize {
+        if let Some(&h) = self.windows.get(dll) {
+            return h;
+        }
+        let w: Vec<u16> = dll.encode_utf16().chain([0]).collect();
+        let h = unsafe { LoadLibraryExW(w.as_ptr(), 0, 0x800) };
+        self.windows.insert(dll.into(), h);
+        h
     }
 
     fn module(&self, base: usize) -> Option<&'static Module> {
@@ -217,15 +230,7 @@ impl Host {
                 Err(e) => crate::stop_now(&format!("host: map {dll}: {e}")),
             };
         }
-        let h = match self.windows.get(dll) {
-            Some(&h) => h,
-            None => {
-                let w: Vec<u16> = dll.encode_utf16().chain([0]).collect();
-                let h = unsafe { LoadLibraryExW(w.as_ptr(), 0, 0x800) }; // search System32 only
-                self.windows.insert(dll.into(), h);
-                h
-            }
-        };
+        let h = self.windows(dll);
         let a = if h == 0 { 0 } else { proc_address(h, name) };
         (a, if a == 0 { Kind::WindowsMissing } else { Kind::Windows })
     }
