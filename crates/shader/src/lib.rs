@@ -16,6 +16,7 @@ pub mod rootsig;
 pub mod sig;
 pub mod sin;
 pub mod store;
+pub mod structure;
 /// Lane F's walks (ray tracing); lane D does not edit this folder.
 pub mod walks;
 /// Lane F's reference executor (console programs on the processor); lane D does not edit this folder.

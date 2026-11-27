@@ -583,6 +583,42 @@ pub(crate) mod probe {
         }
     }
 
+    /// Whether a GPU upload heap of the graphics heap's size lands at a chosen address below 4 GiB
+    /// (the graphics heap's home on the card, lane C's proposal), fenced as the pool is.
+    fn low_heap(warp: bool) {
+        let dev = device(warp);
+        let ty = upload_heap_type(&dev);
+        let len = 174 << 20;
+        let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: (1 << 30) as _, HighestEndingAddress: ((1usize << 32) - 1) as _, Alignment: LINE };
+        let mut p = [crate::address_requirements(&mut req)];
+        let hole = unsafe { VirtualAlloc2(None, None, len, MEM_RESERVE, PAGE_NOACCESS.0, Some(&mut p)) as usize };
+        assert_ne!(hole, 0, "no {} MiB below 4 GiB", len >> 20);
+        release(hole);
+        let f = fence(len, hole, len);
+        let t = std::time::Instant::now();
+        let r = make_heap(&dev, ty, len, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        for x in f {
+            release(x);
+        }
+        let (_, res, at, _) = r.unwrap();
+        println!("heap type {ty:?}, {} MiB below 4 GiB: {ms:.0} ms, {}", len >> 20, if at == hole { format!("in the hole at {at:#x}") } else { format!("elsewhere ({at:#x}, hole {hole:#x})") });
+        println!("its GPU address {:#x}; a processor read {:.0} MB/s", unsafe { res.GetGPUVirtualAddress() }, crate::honest::read_rate(at, 16 << 10));
+        assert_eq!(at, hole, "the heap did not land at the chosen address below 4 GiB");
+    }
+
+    #[test]
+    #[ignore]
+    fn warp_low_heap() {
+        low_heap(true)
+    }
+
+    #[test]
+    #[ignore]
+    fn card_low_heap() {
+        low_heap(false)
+    }
+
     #[test]
     #[ignore]
     fn warp_small_heaps() {

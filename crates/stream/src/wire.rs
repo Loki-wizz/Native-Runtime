@@ -30,9 +30,12 @@ static ARRIVED_OUTSIDE: host::Counter = host::Counter::new("stream: bytes arrive
 /// stream has copied to the card.
 fn report(l: &mut Live) {
     mem::set_streamed(l.pool.system_pages * TILE, l.card.as_ref().map_or(0, |c| c.on_card));
-    // ponytail: counted only; each page goes to mem::graphics_page_sent (lane B, c31ee2c) once
-    // that is on main.
-    PAGES_SENT.add(l.pool.take_sent_pages().len() as u64);
+    // From here the card reads only its copies: a processor write to these pages is residue
+    // (mem's census, VICTORY_MEM_RESIDUE=1).
+    for page in l.pool.take_sent_pages() {
+        PAGES_SENT.hit();
+        mem::graphics_page_sent(page);
+    }
 }
 
 /// A card that is not there yet: nothing is described before the device, so this only counts.

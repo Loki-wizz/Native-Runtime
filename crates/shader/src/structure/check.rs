@@ -1,0 +1,296 @@
+//! The comparison: each lane run on its own through the per-thread form must record what it
+//! recorded in the console's wave.
+
+use super::ops::*;
+use super::sim::{self, bit, lane_bit, mix, set_bit, vector, vmask_dst, vmask_src, Ending, Regs, Trace};
+use super::thread::{Exit, Graph};
+use crate::isa::{Enc, Inst};
+use std::collections::HashMap;
+
+/// One thread's private state.
+pub struct Thread {
+    pub l: u32,
+    /// Wave64: vcc and exec are register pairs (wave32 looks at the low register only).
+    pub w64: bool,
+    pub r: Regs,
+    pub runs: HashMap<usize, u32>,
+    pub trace: Trace,
+    /// The thread's bit of the last mask result an instruction tested (scc of a mask op).
+    pub scc_bit: bool,
+    pub steps: usize,
+}
+
+impl Thread {
+    pub fn new(l: u32, seed: u64, w64: bool) -> Thread {
+        let mut r = Regs::new(seed);
+        // Masks hold only this thread's bit.
+        r.v[EXEC as usize] = 0;
+        r.v[EXEC as usize + 1] = 0;
+        set_bit(&mut r, EXEC, l, true);
+        Thread { l, w64, r, runs: HashMap::new(), trace: Trace::new(), scc_bit: false, steps: 0 }
+    }
+
+    pub fn act(&self) -> bool {
+        bit(&self.r, EXEC, self.l)
+    }
+
+    /// Run instruction k (`active` as the per-thread form says) on this thread.
+    pub fn run(&mut self, code: &[Inst], k: usize, active: bool, seed: u64) {
+        let i = &code[k];
+        let l = self.l;
+        debug_assert_eq!(active, self.act());
+        if vector(i) {
+            let read = vmask_src(i).map_or(2, |s| bit(&self.r, s, l) as u8);
+            if let Some(d) = vmask_dst(i) {
+                let b = if active {
+                    let n = self.runs.entry(k).or_insert(0);
+                    *n += 1;
+                    lane_bit(seed, k, l, *n)
+                } else {
+                    false
+                };
+                if d == EXEC {
+                    if active {
+                        set_bit(&mut self.r, EXEC, l, b);
+                    }
+                } else {
+                    set_bit(&mut self.r, d, l, b);
+                }
+                if active {
+                    self.trace.push((k as u32, read));
+                }
+            } else if active {
+                let n = self.runs.entry(k).or_insert(0);
+                *n += 1;
+                self.trace.push((k as u32, read));
+            }
+            if active {
+                if let Some(d) = sim::vscalar_dst(i) {
+                    self.r.v[d as usize] = mix(seed, k as u64 | 2 << 40) as u32;
+                    self.r.known[d as usize] = false;
+                }
+            }
+            return;
+        }
+        if whole_wave(i) {
+            // Per thread a whole-wave section changes nothing: save = act, act stays.
+            let d = sdst(i).unwrap();
+            let b = self.act();
+            for r in [d, d + 1] {
+                if (r as usize) < 128 {
+                    self.r.v[r as usize] = 0;
+                    self.r.known[r as usize] = true;
+                }
+            }
+            set_bit(&mut self.r, d, l, b);
+            self.scc_bit = b;
+            return;
+        }
+        let done = sim::scalar(&mut self.r, i, k, seed);
+        if done.scc_from_mask {
+            let n = name(i);
+            let reg = if n.contains("saveexec") || n.contains("wrexec") { EXEC } else { sdst(i).unwrap_or(EXEC) };
+            self.scc_bit = bit(&self.r, reg, l);
+        } else if i.enc == Enc::Sopc && (name(i).ends_with("_u64") || name(i).starts_with("s_cmp_eq_u32") || name(i).starts_with("s_cmp_lg_u32")) {
+            let (s0, s1) = (ssrc0(i), ssrc1(i));
+            let m = if s1 == 128 { Some(s0) } else if s0 == 128 { Some(s1) } else { None };
+            if let Some(m) = m.filter(|&m| m < 128) {
+                let b = bit(&self.r, m, l);
+                self.scc_bit = if name(i).contains("_lg_") { b } else { !b };
+            }
+        }
+    }
+
+    /// Does the branch at k jump, for this thread (a wave-uniform branch on data)?
+    pub fn uniform(&self, i: &Inst) -> bool {
+        match branch(i).unwrap().0 {
+            SCC0 => !self.r.scc,
+            SCC1 => self.r.scc,
+            VCCZ => self.r.v[VCC as usize] == 0 && (!self.w64 || self.r.v[VCC as usize + 1] == 0),
+            VCCNZ => self.r.v[VCC as usize] != 0 || (self.w64 && self.r.v[VCC as usize + 1] != 0),
+            _ => true,
+        }
+    }
+
+    pub fn lane(&self, reg: u32) -> bool {
+        if reg == SCC { self.scc_bit } else { bit(&self.r, reg, self.l) }
+    }
+}
+
+/// Run one lane through the thread graph.
+pub fn run_graph(g: &Graph, code: &[Inst], l: u32, seed: u64, cap: usize) -> (Trace, Ending) {
+    let mut t = Thread::new(l, seed, true);
+    let mut n = 0usize;
+    loop {
+        let node = &g.nodes[n];
+        for &(k, active) in &node.insts {
+            t.run(code, k, active, seed);
+            t.steps += 1;
+        }
+        if t.steps > cap {
+            return (t.trace, Ending::Capped);
+        }
+        n = match &node.exit {
+            Exit::End => return (t.trace, Ending::Ended),
+            Exit::Goto(x) => *x,
+            Exit::Lane { cond, on, off } => if t.lane(cond.reg) { *on } else { *off },
+            Exit::Uniform { branch, taken, not } => if t.uniform(&code[*branch]) { *taken } else { *not },
+            Exit::Wave { .. } => return (t.trace, Ending::Wave),
+        };
+    }
+}
+
+/// The verdict over several seeds: Ok(runs compared) or the first lane that differs.
+pub fn compare(code: &[Inst], lanes: u32, seeds: u32, mut per_lane: impl FnMut(u32, u64, usize) -> (Trace, Ending)) -> Result<u32, String> {
+    let cap = 60_000;
+    let mut compared = 0;
+    for s in 0..seeds {
+        let seed = mix(0x5eed, s as u64);
+        let (wave, end) = sim::wave(code, lanes, seed, cap);
+        if end == Ending::Capped {
+            continue;
+        }
+        for l in 0..lanes {
+            let (t, e) = per_lane(l, seed, cap * 4);
+            if e == Ending::Capped {
+                return Err(format!("seed {s} lane {l}: the per-thread form ran on after the wave ended"));
+            }
+            if t != wave[l as usize] {
+                let at = t.iter().zip(&wave[l as usize]).position(|(a, b)| a != b).unwrap_or(t.len().min(wave[l as usize].len()));
+                let show = |x: &Trace| x.get(at).map(|&(k, b)| format!("{:#x}{}", code[k as usize].off, if b == 2 { String::new() } else { format!(" bit {b}") })).unwrap_or("end".into());
+                return Err(format!("seed {s} lane {l}: record {at} is {} per thread, {} in the wave", show(&t), show(&wave[l as usize])));
+            }
+        }
+        compared += 1;
+    }
+    Ok(compared)
+}
+
+/// How a lane leaves a list of nodes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Out {
+    Next,
+    Break(u32),
+    Continue(u32),
+    Ended,
+}
+
+struct Simt<'a> {
+    code: &'a [Inst],
+    seed: u64,
+    t: Vec<Thread>,
+    steps: usize,
+    cap: usize,
+}
+
+impl Simt<'_> {
+    /// Run `nodes` for the lanes in `set`; each lane's way out.
+    fn run(&mut self, nodes: &[super::tree::Node], set: &[usize]) -> Vec<(usize, Out)> {
+        use super::tree::{Node, Test};
+        let mut live: Vec<usize> = set.to_vec();
+        let mut out = Vec::new();
+        for node in nodes {
+            if live.is_empty() || self.steps > self.cap {
+                break;
+            }
+            let res: Vec<(usize, Out)> = match node {
+                Node::Code(insts) => {
+                    for &l in &live {
+                        for &(k, active) in insts {
+                            self.t[l].run(self.code, k, active, self.seed);
+                        }
+                    }
+                    self.steps += insts.len();
+                    live.iter().map(|&l| (l, Out::Next)).collect()
+                }
+                Node::If { test, then, els } => {
+                    let any = match test {
+                        Test::Wave(c) => live.iter().any(|&l| self.t[l].lane(c.reg)),
+                        _ => false,
+                    };
+                    let (a, b): (Vec<usize>, Vec<usize>) = live.iter().partition(|&&l| match test {
+                        Test::Lane(c) => self.t[l].lane(c.reg),
+                        Test::Uniform(k) => self.t[l].uniform(&self.code[*k]),
+                        Test::Wave(_) => any,
+                    });
+                    let mut r = self.run(then, &a);
+                    r.extend(self.run(els, &b));
+                    r
+                }
+                Node::Block(body) => self
+                    .run(body, &live)
+                    .into_iter()
+                    .map(|(l, o)| {
+                        (l, match o {
+                            Out::Break(0) => Out::Next,
+                            Out::Break(n) => Out::Break(n - 1),
+                            Out::Continue(n) => Out::Continue(n - 1),
+                            o => o,
+                        })
+                    })
+                    .collect(),
+                Node::Loop(body) => {
+                    let mut inside = live.clone();
+                    let mut done = Vec::new();
+                    while !inside.is_empty() && self.steps <= self.cap {
+                        self.steps += 1;
+                        let mut again = Vec::new();
+                        for (l, o) in self.run(body, &inside) {
+                            match o {
+                                Out::Continue(0) => again.push(l),
+                                Out::Continue(n) => done.push((l, Out::Continue(n - 1))),
+                                Out::Break(n) => done.push((l, Out::Break(n - 1))),
+                                o => done.push((l, o)),
+                            }
+                        }
+                        again.sort();
+                        inside = again;
+                    }
+                    done
+                }
+                Node::Break(n) => live.iter().map(|&l| (l, Out::Break(*n))).collect(),
+                Node::Continue(n) => live.iter().map(|&l| (l, Out::Continue(*n))).collect(),
+                Node::End => live.iter().map(|&l| (l, Out::Ended)).collect(),
+            };
+            live.clear();
+            for (l, o) in res {
+                if o == Out::Next {
+                    live.push(l);
+                } else {
+                    out.push((l, o));
+                }
+            }
+            live.sort();
+        }
+        out.extend(live.into_iter().map(|l| (l, Out::Next)));
+        out
+    }
+}
+
+/// Run every lane through the tree together (as threads of one wave on the PC).
+pub fn run_tree(tree: &[super::tree::Node], code: &[Inst], lanes: u32, seed: u64, cap: usize) -> Vec<(Trace, Ending)> {
+    let mut s = Simt { code, seed, t: (0..lanes).map(|l| Thread::new(l, seed, lanes == 64)).collect(), steps: 0, cap };
+    let all: Vec<usize> = (0..lanes as usize).collect();
+    let outs = s.run(tree, &all);
+    let capped = s.steps > cap;
+    let mut end = vec![Ending::Capped; lanes as usize];
+    for (l, o) in outs {
+        end[l] = if capped { Ending::Capped } else if o == Out::Ended { Ending::Ended } else { Ending::Capped };
+    }
+    s.t.into_iter().zip(end).map(|(t, e)| (t.trace, e)).collect()
+}
+
+/// Structure a program and check it on synthetic lanes: Ok(seeds compared) or why not.
+pub fn check(code: &[Inst], w64: bool, seeds: u32) -> Result<(Vec<super::tree::Node>, u32), String> {
+    let lanes = if w64 { 64 } else { 32 };
+    let g = super::thread::build(code, w64).map_err(|(w, at)| format!("refused: {w} (at {at:#x})"))?;
+    let t = super::tree::structure(&g).map_err(|w| format!("refused: {w} (at 0x0)"))?;
+    let mut cache: Option<(u64, Vec<(Trace, Ending)>)> = None;
+    let n = compare(code, lanes, seeds, |l, seed, cap| {
+        if cache.as_ref().is_none_or(|c| c.0 != seed) {
+            cache = Some((seed, run_tree(&t, code, lanes, seed, cap)));
+        }
+        cache.as_ref().unwrap().1[l as usize].clone()
+    })?;
+    Ok((t, n))
+}
