@@ -1027,6 +1027,11 @@ fn raw_view(c: &mut Ctx, r: u32, name: &str) -> Result<(String, String), String>
 fn heap_view(c: &mut Ctx, bind: &Binding, want: Range, ty: &str, prefix: &str) -> Result<(String, usize, usize, bool), String> {
     let (t, _, at) = range_of(c, bind, want)?;
     let k = c.cb_tables.iter().position(|&x| x == t).ok_or("a view in a sampler table")?;
+    // The console reads the view at the layout's dword offset (8 dwords a view); the position
+    // in the embedded table must name the same slot.
+    if bind.dword % 8 != 0 || at as u32 != bind.dword / 8 {
+        return refuse(format!("table {k}: range position {at} but layout dword {}", bind.dword));
+    }
     let n = format!("{prefix}{k}_{at}");
     let decl = format!("    {ty} {n} = ResourceDescriptorHeap[lane_c_start({k}) + {at}u];");
     if c.views.contains(&decl) {
