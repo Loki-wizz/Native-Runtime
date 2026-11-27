@@ -207,6 +207,27 @@ impl Pages {
         self.sections.get(id)?.as_ref().map(|s| s.pages)
     }
 
+    /// Live page bytes by the kind of the region each section shows in (`kind_at(va)`, 1..=4),
+    /// and the live bytes of sections shown nowhere.
+    pub(crate) fn bytes_by_kind(&self, kind_at: impl Fn(usize) -> Option<usize>) -> ([usize; 4], usize) {
+        let mut kind = vec![0usize; self.sections.len()];
+        for (&va, v) in &self.views {
+            if kind[v.section] == 0 {
+                kind[v.section] = kind_at(va).unwrap_or(0);
+            }
+        }
+        let (mut by, mut nowhere) = ([0usize; 4], 0);
+        for (id, s) in self.sections.iter().enumerate() {
+            let Some(s) = s else { continue };
+            let b = s.live as usize * PAGE;
+            match kind[id] {
+                k @ 1..=4 => by[k - 1] += b,
+                _ => nowhere += b,
+            }
+        }
+        (by, nowhere)
+    }
+
     /// The game page number of page `i` of section `id`.
     pub(crate) fn page_number(&self, id: usize, i: u64) -> Option<u64> {
         let s = self.sections.get(id)?.as_ref()?;
