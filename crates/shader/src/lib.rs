@@ -1,6 +1,17 @@
 //! shader: the converter from console GPU machine code to HLSL and DXC, and its disk cache.
 
+pub mod inflate;
+pub mod pack;
+pub mod store;
+/// Lane F's walks (ray tracing); lane D does not edit this folder.
+pub mod walks;
+
 /// The console-only imports this crate answers, for the binder in `host`.
 pub fn exports() -> host::Exports {
     &[]
+}
+
+/// Where extracted program containers go: `cache_dir()\shader\programs\<key>.prog`.
+pub fn programs_dir() -> std::path::PathBuf {
+    host::paths::cache_dir().join("shader").join("programs")
 }
