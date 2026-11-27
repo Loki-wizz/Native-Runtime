@@ -622,15 +622,19 @@ fn global(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String
 /// Refused: bilinear and aniso filters (their weight precision is not in the guide), mip
 /// levels other than 0, other dimensions, offsets, bias, derivatives, A16, D16, TFE, LWE.
 fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> {
+    // image_load (guide 12.17): integer x, y at the surface's level 0, no sampler; with A16
+    // (8.2 "A16 Instructions", PDF page 74) both are 16-bit UINT in one VGPR, x in 15:0.
+    let load = name == "image_load";
     let (pcf, lod) = match name {
-        "image_sample" | "image_sample_lz" => (false, false),
+        "image_sample" | "image_sample_lz" | "image_load" => (false, false),
         "image_sample_l" => (false, true),
         "image_sample_c" | "image_sample_c_lz" => (true, false),
         _ => return refuse("not executed yet"),
     };
     let (dim, dmask, unrm, r128) = (i.f(5, 3), i.f(11, 8), i.f(12, 12) == 1, i.f(15, 15) == 1);
-    if dim != 1 || i.f(16, 16) == 1 || i.f(17, 17) == 1 || i.f(62, 62) == 1 || i.f(63, 63) == 1 {
-        return refuse("dimension other than 2D, or TFE, LWE, A16 or D16");
+    let a16 = i.f(62, 62) == 1;
+    if dim != 1 || i.f(16, 16) == 1 || i.f(17, 17) == 1 || a16 && (!load || i.f(2, 1) > 0) || i.f(63, 63) == 1 {
+        return refuse("dimension other than 2D, or TFE, LWE, A16 (but an image_load's) or D16");
     }
     let (vdata, srsrc, ssamp) = (i.f(47, 40) as usize, i.f(52, 48) * 4, i.f(57, 53) * 4);
     // Address VGPRs: VADDR, then the NSA bytes, else consecutive.
@@ -656,7 +660,8 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
     if sw_mode != 0 || base_level != 0 {
         return refuse(format!("surface SW mode {sw_mode} or base level {base_level} (only linear, level 0)"));
     }
-    let s = |k: u32| w.s[(ssamp + k) as usize] as u64;
+    // A load reads no sampler: its S# fields are left as point, wrap, no compare.
+    let s = |k: u32| if load { 0 } else { w.s[(ssamp + k) as usize] as u64 };
     let (s0, s2) = (s(0) | s(1) << 32, s(2) | s(3) << 32);
     let clamp = [s0 & 7, s0 >> 3 & 7];
     let func = s0 >> 12 & 7;
@@ -687,7 +692,16 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
             let x = if unnorm { u.floor() as i64 } else { (u * size as f32).floor() as i64 };
             if mode == 0 { x.rem_euclid(size as i64) } else { x.clamp(0, size as i64 - 1) }
         };
-        let (x, y) = (coord(a(0), width, clamp[0]), coord(a(1), height, clamp[1]));
+        let (x, y) = if load {
+            let (x, y) = if a16 { let v = w.v[addr[0]][lane]; (v & 0xffff, v >> 16) } else { (w.v[addr[0]][lane], w.v[addr[1]][lane]) };
+            // inferred: the guide gives no value for an address past the surface; refused.
+            if x as u64 >= width || y as u64 >= height {
+                return refuse(format!("an image_load at ({x}, {y}) outside the {width}x{height} surface"));
+            }
+            (x as i64, y as i64)
+        } else {
+            (coord(a(0), width, clamp[0]), coord(a(1), height, clamp[1]))
+        };
         let at = base + (y as u64 * width + x as u64) * texel_bytes;
         let mut c = [0u32, 0, 0, if matches!(kind, Kind::Uint | Kind::Sint) { 1 } else { 0x3f80_0000 }];
         for k in 0..comps as u64 {
