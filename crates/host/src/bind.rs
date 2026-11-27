@@ -513,7 +513,7 @@ struct Site {
     rva: usize,
     len: usize,
     hash: u64,
-    with: Option<String>,
+    with: Vec<String>,
     file: String,
 }
 
@@ -533,9 +533,9 @@ fn read_sites() -> Vec<Site> {
             let w: Vec<&str> = line.split_whitespace().collect();
             let hex = |s: &str| usize::from_str_radix(s.trim_start_matches("0x"), 16).ok();
             let site = match w[..] {
-                [name, rva, len, hash, ref rest @ ..] if rest.len() <= 1 => (|| Some(Site {
+                [name, rva, len, hash, ref rest @ ..] => (|| Some(Site {
                     name: name.into(), rva: hex(rva)?, len: len.parse().ok()?, hash: u64::from_str_radix(hash.trim_start_matches("0x"), 16).ok()?,
-                    with: rest.first().map(|s| s.to_string()), file: f.display().to_string(),
+                    with: rest.iter().map(|s| s.to_string()).collect(), file: f.display().to_string(),
                 }))(),
                 _ => None,
             };
@@ -560,28 +560,69 @@ fn check_sites(img: &Image, sites: &[Site]) {
 fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
     let mut n = 0;
     for s in sites {
-        let Some(with) = &s.with else { continue };
-        let bytes: Vec<u8> = if with == "call-hook" {
-            let Some(&hook) = h.ours.get(&("site.dll".to_string(), s.name.clone())) else {
-                crate::stop_now(&format!("host: site {} asks for a call hook, and no crate hands over \"site\" {}", s.name, s.name))
-            };
-            let at = img.base + s.rva;
-            if s.len != 5 || rd::<u8>(at) != 0xe8 {
-                crate::stop_now(&format!("host: site {} is not a 5-byte call", s.name));
+        let Some(with) = s.with.first() else { continue };
+        let site_export = |name: &str| -> usize {
+            match h.ours.get(&("site.dll".to_string(), name.to_string())) {
+                Some(&a) => a,
+                None => crate::stop_now(&format!("host: site {} ({}) names \"site\" {name}, and no crate hands it over", s.name, s.file)),
             }
-            let target = (at as i64 + 5 + rd::<i32>(at + 1) as i64) as usize;
-            let stub = hook_stub(img, target, hook);
+        };
+        let at = img.base + s.rva;
+        let call_to = |stub: usize| -> Vec<u8> {
             let rel = stub as i64 - (at as i64 + 5);
             if rel != rel as i32 as i64 {
                 crate::stop_now(&format!("host: site {}: no stub within reach of a call", s.name));
             }
             let mut b = vec![0xe8];
             b.extend((rel as i32).to_le_bytes());
+            b.resize(s.len, 0x90);
             b
-        } else if with == "jmp" {
-            let Some(&to) = h.ours.get(&("site.dll".to_string(), s.name.clone())) else {
-                crate::stop_now(&format!("host: site {} asks for a jump, and no crate hands over \"site\" {}", s.name, s.name))
+        };
+        let bytes: Vec<u8> = if with == "call-hook" {
+            // call-hook [export ...]: the hooks run in order after the original.
+            let names: Vec<&str> = if s.with.len() > 1 { s.with[1..].iter().map(|x| x.as_str()).collect() } else { vec![s.name.as_str()] };
+            if s.len != 5 || rd::<u8>(at) != 0xe8 {
+                crate::stop_now(&format!("host: site {} is not a 5-byte call", s.name));
+            }
+            let target = (at as i64 + 5 + rd::<i32>(at + 1) as i64) as usize;
+            let mut info = vec![target, hooks_after as *const () as usize, names.len()];
+            info.extend(names.iter().map(|n| site_export(n)));
+            let info = Box::leak(info.into_boxed_slice()).as_ptr() as u64;
+            let mut code = vec![0x49, 0xbb];
+            code.extend(info.to_le_bytes());
+            code.extend([0xff, 0x25, 0, 0, 0, 0]);
+            code.extend((victory_hook_common as *const () as u64).to_le_bytes());
+            call_to(near_stub(img, &code))
+        } else if with == "inline-call" {
+            // inline-call export reg...: code with no call in it is replaced by a call to the
+            // export with up to four of the site's registers as arguments; everything else
+            // (all registers, flags, the extended state) is kept.
+            let (Some(name), regs) = (s.with.get(1), &s.with[2.min(s.with.len())..]) else {
+                crate::stop_now(&format!("host: site {}: inline-call needs an export name", s.name))
             };
+            // The extended state must fit the 4 KiB the stub keeps for it.
+            let xsave = unsafe { std::arch::x86_64::__cpuid_count(0xd, 0) }.ebx;
+            if xsave > 0x1000 {
+                crate::stop_now(&format!("host: this processor's extended state is {xsave} bytes; inline calls keep 4096"));
+            }
+            if s.len < 5 || regs.len() > 4 {
+                crate::stop_now(&format!("host: site {}: inline-call needs 5 bytes or more and at most 4 registers", s.name));
+            }
+            let mut info = vec![site_export(name), regs.len()];
+            for r in regs {
+                match SAVED.iter().position(|x| x == r) {
+                    Some(i) => info.push(i),
+                    None => crate::stop_now(&format!("host: site {}: register {r} is not one of {SAVED:?}", s.name)),
+                }
+            }
+            let info = Box::leak(info.into_boxed_slice()).as_ptr() as u64;
+            let mut code = vec![0x41, 0x53, 0x49, 0xbb]; // push r11; mov r11, info
+            code.extend(info.to_le_bytes());
+            code.extend([0xff, 0x25, 0, 0, 0, 0]);
+            code.extend((victory_inline_common as *const () as u64).to_le_bytes());
+            call_to(near_stub(img, &code))
+        } else if with == "jmp" {
+            let to = site_export(&s.name);
             if s.len < 14 {
                 crate::stop_now(&format!("host: site {} is {} bytes, a jump needs 14", s.name, s.len));
             }
@@ -602,9 +643,10 @@ fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
     n
 }
 
-// A call hook: `call victory_hook_common` with r11 = [original, hook]. It keeps the four
-// argument registers, calls the original, then the hook (returned, rcx, rdx, r8, r9), and
-// returns what the original returned. It has unwind information, so exceptions pass it.
+// A call hook: `call victory_hook_common` with r11 = [original, dispatcher, n, hooks...].
+// It keeps the four argument registers, calls the original, then the dispatcher
+// (returned, rcx, rdx, r8, r9, info), and returns what the original returned. It has unwind
+// information, so exceptions pass it.
 std::arch::global_asm!(
     ".globl victory_hook_common",
     ".p2align 4",
@@ -613,32 +655,102 @@ std::arch::global_asm!(
     "push rcx", ".seh_pushreg rcx", "push rdx", ".seh_pushreg rdx",
     "push r8", ".seh_pushreg r8", "push r9", ".seh_pushreg r9",
     "push r11", ".seh_pushreg r11",
-    "sub rsp, 0x30", ".seh_stackalloc 0x30",
+    "sub rsp, 0x40", ".seh_stackalloc 0x40",
     ".seh_endprologue",
     "call qword ptr [r11]",
-    "mov [rsp+0x28], rax",
-    "mov r11, [rsp+0x30]",
+    "mov [rsp+0x30], rax",
+    "mov r11, [rsp+0x40]",
+    "mov [rsp+0x28], r11",
     "mov rcx, rax",
-    "mov rdx, [rsp+0x50]",
-    "mov r8, [rsp+0x48]",
-    "mov r9, [rsp+0x40]",
-    "mov rax, [rsp+0x38]",
+    "mov rdx, [rsp+0x60]",
+    "mov r8, [rsp+0x58]",
+    "mov r9, [rsp+0x50]",
+    "mov rax, [rsp+0x48]",
     "mov [rsp+0x20], rax",
     "call qword ptr [r11+8]",
-    "mov rax, [rsp+0x28]",
-    "add rsp, 0x58",
+    "mov rax, [rsp+0x30]",
+    "add rsp, 0x68",
     "ret",
     ".seh_endproc",
 );
+
+/// The registers an inline call can pass, in the order victory_inline_common saves them
+/// (lowest address first); rsp is the site's own.
+const SAVED: [&str; 17] = ["r15", "r14", "r13", "r12", "r10", "r9", "r8", "rdi", "rsi", "rbp", "rbx", "rdx", "rcx", "rax", "flags", "r11", "rsp"];
+
+// An inline call: the site's `call` lands in a stub that pushed r11 and set r11 = [export,
+// n, register indices...]. Every general register and the flags are pushed, the whole
+// extended state (x87, SSE, AVX) is saved with xsave, the export is called through
+// inline_dispatch, and everything is put back.
+std::arch::global_asm!(
+    ".globl victory_inline_common",
+    ".p2align 4",
+    "victory_inline_common:",
+    "pushfq",
+    "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
+    "push r8", "push r9", "push r10", "push r12", "push r13", "push r14", "push r15",
+    "mov rbp, rsp",
+    "and rsp, -64",
+    "sub rsp, 0x1000",
+    // xsave writes only the first word of the area's 64-byte header and xrstor refuses a
+    // header with anything else in it, so the header starts zeroed.
+    "xor eax, eax",
+    "mov [rsp+0x200], rax", "mov [rsp+0x208], rax", "mov [rsp+0x210], rax", "mov [rsp+0x218], rax",
+    "mov [rsp+0x220], rax", "mov [rsp+0x228], rax", "mov [rsp+0x230], rax", "mov [rsp+0x238], rax",
+    "mov eax, -1", "mov edx, -1",
+    "xsave64 [rsp]",
+    "mov rcx, r11",
+    "mov rdx, rbp",
+    "sub rsp, 0x20",
+    "call {d}",
+    "add rsp, 0x20",
+    "mov eax, -1", "mov edx, -1",
+    "xrstor64 [rsp]",
+    "mov rsp, rbp",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r10", "pop r9", "pop r8",
+    "pop rdi", "pop rsi", "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax",
+    "popfq",
+    "pop r11",
+    "ret",
+    d = sym inline_dispatch,
+);
 extern "C" {
     fn victory_hook_common();
+    fn victory_inline_common();
 }
 
-/// A 24-byte stub within reach of a rel32 call from the image: `mov r11, info; jmp common`.
-fn hook_stub(img: &Image, target: usize, hook: usize) -> usize {
+/// After a hooked call: each hook in order, as fn(returned, rcx, rdx, r8, r9).
+extern "system" fn hooks_after(ret: usize, a: usize, b: usize, c: usize, d: usize, info: *const usize) {
+    type Hook = unsafe extern "system" fn(usize, usize, usize, usize, usize);
+    unsafe {
+        let n = *info.add(2);
+        for i in 0..n {
+            std::mem::transmute::<usize, Hook>(*info.add(3 + i))(ret, a, b, c, d);
+        }
+    }
+}
+
+/// An inline call: the site's registers by index from where victory_inline_common saved them.
+extern "C" fn inline_dispatch(info: *const usize, saved: *const usize) {
+    type Call = unsafe extern "system" fn(usize, usize, usize, usize);
+    unsafe {
+        let n = *info.add(1);
+        let mut args = [0usize; 4];
+        for (i, a) in args.iter_mut().enumerate().take(n) {
+            let r = *info.add(2 + i);
+            // Slot 16 is the site's rsp: above the 15 pushes, r11 and the return address.
+            *a = if r == 16 { saved as usize + 17 * 8 } else { *saved.add(r) };
+        }
+        std::mem::transmute::<usize, Call>(*info)(args[0], args[1], args[2], args[3]);
+    }
+}
+
+/// A stub within reach of a rel32 call from the image.
+fn near_stub(img: &Image, code: &[u8]) -> usize {
     static NEAR: Mutex<(usize, usize)> = Mutex::new((0, 0));
     let mut page = NEAR.lock().unwrap_or_else(|e| e.into_inner());
-    if page.0 == 0 || page.1 + 24 > 0x10000 {
+    let len = (code.len() + 15) & !15;
+    if page.0 == 0 || page.1 + len > 0x10000 {
         let mut at = (img.base + img.size + 0xffff) & !0xffff;
         let p = loop {
             let p = unsafe { VirtualAlloc(at, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) };
@@ -648,19 +760,13 @@ fn hook_stub(img: &Image, target: usize, hook: usize) -> usize {
             at += 0x10000;
         };
         if p == 0 {
-            crate::stop_now("host: no memory near the exe for call hooks");
+            crate::stop_now("host: no memory near the exe for patch stubs");
         }
         *page = (p, 0);
     }
-    let info = Box::leak(Box::new([target, hook]));
     let at = page.0 + page.1;
-    page.1 += 24;
-    let mut code = [0u8; 24];
-    code[..2].copy_from_slice(&[0x49, 0xbb]);
-    code[2..10].copy_from_slice(&(info.as_ptr() as u64).to_le_bytes());
-    code[10..16].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
-    code[16..].copy_from_slice(&(victory_hook_common as *const () as u64).to_le_bytes());
-    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, 24) };
+    page.1 += len;
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
     at
 }
 

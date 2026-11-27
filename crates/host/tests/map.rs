@@ -129,14 +129,25 @@ fn a_call_hook_site_runs_the_hook_after_the_original() {
     }).expect("the call in testee_caller");
     let o = off(site);
     let fnv = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3));
+    let hash = fnv(&file[o..o + 5]);
     let dir = scratch("hook-files");
-    std::fs::write(dir.join("test.patches.txt"), format!("testee_call {site:#x} 5 {:016x} call-hook\n", fnv(&file[o..o + 5]))).unwrap();
+    std::fs::write(dir.join("test.patches.txt"), format!("testee_call {site:#x} 5 {hash:016x} call-hook testee_call testee_call2\n")).unwrap();
     let sites = dir.display().to_string();
     let (code, out, err) = probe("hook", TESTEE, &[("TESTEE_HOOK", "1"), ("VICTORY_SITES", sites.as_str())]);
     assert_eq!(code, 0, "{out}\n{err}");
-    assert!(out.contains("probe: hook saw 321 1 2 3"), "{out}\n{err}");
+    assert!(out.contains("probe: hook saw 321 1 2 3\nprobe: second hook saw 321"), "both hooks, in order: {out}\n{err}");
     assert!(out.contains("testee: hooked call gave 322"), "{out}\n{err}");
     assert!(err.contains("1 patch sites applied"), "{err}");
+
+    // The same five bytes as an inline call: the call itself is replaced, the export sees the
+    // site's registers, and the test exe goes on with every register as it was.
+    let dir = scratch("inline-files");
+    std::fs::write(dir.join("test.patches.txt"), format!("testee_inline {site:#x} 5 {hash:016x} inline-call testee_inline rcx rdx r8\n")).unwrap();
+    let sites = dir.display().to_string();
+    let (code, out, err) = probe("inline", TESTEE, &[("TESTEE_HOOK", "1"), ("VICTORY_SITES", sites.as_str())]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("probe: inline saw 1 2 3"), "{out}\n{err}");
+    assert!(out.contains("testee: hooked call gave"), "{out}\n{err}");
 }
 
 /// The instruments: a line a second while presents come, a scorecard when the exe ends
