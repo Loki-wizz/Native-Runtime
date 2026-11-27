@@ -2893,9 +2893,6 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
             STREAMED_BARRIERS.hit();
             continue;
         }
-        if w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION.0 as u32 {
-            indirect::transitioned(w[1] as *mut c_void, w[3] as u32); // StateAfter at byte 24
-        }
         if !aliasing && is_split(w[1] as *mut c_void) {
             let uav = w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_UAV.0 as u32;
             for p in pre(w[1] as *mut c_void).parts.get().unwrap().iter().filter(|p| p.card || uav) {
