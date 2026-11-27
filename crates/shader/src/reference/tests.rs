@@ -270,3 +270,31 @@ fn point_sampling_reads_texels_through_t_and_s_descriptors() {
     assert_eq!((d.wave.v[10][1], d.wave.v[11][1]), (u(4 * 16 + 1), u(255 - 4)), "x wraps to 0, y clamps to 1: texel 4");
     assert_eq!((d.wave.v[12][0], d.wave.v[12][1]), (b(1.0), b(0.0)), "0.3 < 96/255 passes, 0.4 does not");
 }
+
+/// REF_TALLY=<program key>: which instructions of a program the reference refuses, run one at a
+/// time on an empty wave (memory refusals mean the instruction itself is executed).
+#[test]
+fn tally_refusals_of_a_program() {
+    let Ok(key) = std::env::var("REF_TALLY") else { return };
+    let p = crate::store::Program::from_bytes(&std::fs::read(crate::programs_dir().join(format!("{key}.prog"))).unwrap()).unwrap();
+    let code = isa::decode(&p.code).unwrap();
+    let end = isa::decode(&[sopp("s_endpgm", 0), isa::S_CODE_END].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let mut refused = std::collections::BTreeMap::<String, usize>::new();
+    for i in &code {
+        if i.enc == Enc::Sopp {
+            continue;
+        }
+        let mut one = i.clone();
+        one.off = 0;
+        let mut e = end[0].clone();
+        e.off = one.len();
+        if let Err(why) = run(&[one, e], Wave::new(64), &Memory::default(), 4) {
+            if !why.contains("unmapped") && !why.contains("no parameters") {
+                *refused.entry(why.split(" at ").next().unwrap().to_string() + " | " + why.rsplit(": ").next().unwrap()).or_default() += 1;
+            }
+        }
+    }
+    for (k, n) in &refused {
+        eprintln!("{n:5}  {k}");
+    }
+}
