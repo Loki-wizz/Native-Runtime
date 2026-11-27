@@ -675,6 +675,9 @@ fn lifted_programs_agree_with_the_reference_executor() {
     for (key, p) in &progs {
         let env = envs.get(key).unwrap_or(&no_env);
         let Ok(l) = shader::lift::lift_with(key, p, env) else { continue };
+        if std::env::var("REF_HLSL").is_ok_and(|k| k == *key) {
+            eprintln!("{}", l.hlsl);
+        }
         lifted += 1;
         if l.void {
             void += 1;
