@@ -97,16 +97,36 @@ fn sgpr_inputs() -> Result<(), String> {
             }
         }
     }
-    let mut o = String::from("key\tstage\tinputs\trootsigs\tlayout\n");
+    let mut o = String::from("key\tstage\tinputs\tinput_loads\trootsigs\tlayout\n");
     for (key, p) in load_programs()? {
         let code = shader::isa::decode(&p.code).map_err(|e| format!("{e:?}"))?;
         let ins: Vec<String> = shader::sin::inputs(&code).iter().map(|r| if *r == 124 { "m0".into() } else { format!("s{r}") }).collect();
         let lay: String = p.layout.iter().map(|b| format!("{b:02x}")).collect();
         let r = by_key.get(&key).map(|v| v.join(" | ")).unwrap_or_default();
-        writeln!(o, "{key}\t{}\t{}\t{r}\t{lay}", p.stage, ins.join(",")).unwrap();
+        let lds: Vec<String> = shader::sin::input_loads(&code).iter().map(|(b, off, n, buf)| format!("{}s{b}+{off:#x}x{n}", if *buf { "B" } else { "" })).collect();
+        writeln!(o, "{key}\t{}\t{}\t{}\t{r}\t{lay}", p.stage, ins.join(","), lds.join(",")).unwrap();
     }
     std::fs::write(cache.join("sgpr-inputs.tsv"), o).map_err(|e| e.to_string())?;
     host::log!("sgpr-inputs.tsv written");
+    // Coverage of the layout model: loads from a user table register that a binding names.
+    let (mut loads, mut named, mut size_ok) = ([0u64; 3], [0u64; 3], [0u64; 3]);
+    for (_, p) in load_programs()? {
+        let Some(base) = shader::layout::table_base(p.stage) else { continue };
+        let code = shader::isa::decode(&p.code).map_err(|e| format!("{e:?}"))?;
+        let lay = shader::layout::parse(&p.layout);
+        let st = p.stage as usize;
+        for (b, off, n, buf) in shader::sin::input_loads(&code) {
+            if buf || b < base || b >= base + 4 {
+                continue;
+            }
+            loads[st] += 1;
+            if let Some(x) = lay.bindings.iter().find(|x| base + x.table == b && 4 * x.dword == off) {
+                named[st] += 1;
+                size_ok[st] += (x.dwords == n) as u64;
+            }
+        }
+    }
+    host::log!("table loads by stage (pixel, vertex, ngg): {loads:?}; named by a binding: {named:?}; with the binding's size: {size_ok:?}");
     Ok(())
 }
 
