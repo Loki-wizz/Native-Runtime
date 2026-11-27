@@ -317,6 +317,15 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 1024, NumElements: 16, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
     };
     call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), split, &raw_srv, table + 12 * 32);
+    // A constant buffer in a chunk the game handed out: a view over its ring place (lane B), its
+    // remainder from the place's offset.
+    let chunk = Box::leak(vec![0u8; 4096].into_boxed_slice()).as_ptr() as usize;
+    mem::chunk_handed(chunk, 4096);
+    let place = mem::ring_home(chunk + 0x14).expect("a ring place");
+    assert_eq!(place.offset % 16, 4);
+    let ring_before = CBVS_RING.get();
+    call!(dev, 17, fn(*const (u64, u32), usize), &((chunk + 0x14) as u64, 64u32), table + 13 * 32);
+    assert_eq!((CBVS_RING.get(), views::remainder(table + 13 * 32)), (ring_before + 1, 4));
     // A raw view over the whole of it (X-216) is cut at its first part's end.
     assert_eq!(split_view(split, 0, 2048, 4), (parts[0].as_raw(), 0, 1024));
     // make_parts as slot 133 calls it: a card part registered as its span's home, an in-place

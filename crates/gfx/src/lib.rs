@@ -1028,6 +1028,7 @@ fn set_heaps(list: *mut c_void) {
 
 // exe: C-01#14
 static CBVS: host::Counter = host::Counter::new("gfx: constant-buffer views (raw buffer views over the home)");
+static CBVS_RING: host::Counter = host::Counter::new("gfx: constant-buffer views over the graphics heap ring");
 static CBVS_OFF16: host::Counter = host::Counter::new("gfx: constant-buffer views off the 16-byte line (remainder in the table)");
 
 // exe: X-254
@@ -1051,7 +1052,12 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
         views::set_remainder(game, 0);
         return unsafe { dev.CreateShaderResourceView(None, Some(&raw(0, 0)), h) };
     }
-    let Some(home) = mem::home(addr) else {
+    // Constants in the graphics heap's chunks are read from their ring place (lane B, PLAN 5).
+    let ring = mem::ring_home(addr as usize);
+    if ring.is_some() {
+        CBVS_RING.hit();
+    }
+    let Some(home) = ring.or_else(|| mem::home(addr)) else {
         host::log!("gfx: constant buffer at {addr:#x} ({bytes} bytes) has no home");
         host::stop!("gfx: a constant buffer at an address with no home");
     };
@@ -1857,8 +1863,8 @@ fn root_view_address(addr: u64) -> u64 {
         return 0;
     }
     // Constants in the graphics heap's chunks: their ring place (lane B, PLAN section 5).
-    if let Some(gpu) = mem::ring_address(addr as usize) {
-        return gpu;
+    if let Some(h) = mem::ring_home(addr as usize) {
+        return h.gpu;
     }
     let Some(home) = mem::home(addr) else {
         host::log!("gfx: root constant buffer at {addr:#x} has no home");
