@@ -838,8 +838,17 @@ unsafe extern "system" fn dev_create_heap(this: *mut c_void, desc: *const D3D12_
     d.NodeMask = 0;
     host::log!("gfx: descriptor heap of type {} with {} slots, flags {}", d.Type.0, d.NumDescriptors, d.Flags.0);
     if d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && d.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE && d.NumDescriptors > 1_000_000 {
-        // exe: X-231, C-05#1
-        host::stop!("gfx: the placed view heap: its game address (through the game's allocation hook) is not answered yet");
+        // exe: X-231, X-252
+        // The game steers the runtime's allocation for this heap to its own memory: ask the way
+        // the console runtime does (attributes: the descriptor-heap allocator, 0x80, kind 4), and
+        // the game's callback answers its address.
+        let bytes = d.NumDescriptors as usize * views::RECORD;
+        let base = mem::xmem_alloc(bytes, (0x80 << 16) | 4) as usize;
+        if base == 0 {
+            host::stop!("gfx: the game's allocation hook gave no memory for its view heap");
+        }
+        host::log!("gfx: the placed view heap's memory from the game's hook: {base:#x}, {bytes} bytes");
+        return unsafe { make_placed(this, &d, base, out) };
     }
     let dev = unsafe { typed::<ID3D12Device>(this) };
     let r = unsafe { dev.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&d) };
