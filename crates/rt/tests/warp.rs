@@ -624,6 +624,9 @@ fn build_refit_compact_rehydrate_and_query_agree_with_the_processor() {
     agree(&q.run(&mut g, T), &want, &vbs);
     assert_eq!(count("rt: structures evicted by a new one over their range"), evicted, "neighbours 256 bytes apart both kept");
     eprintln!("step 7 ok: compacted and rehydrated structures hit; neighbours kept");
+    if std::env::var_os("VICTORY_RT_ROLE_FLAGS").is_some() {
+        assert!(count("rt: build flags chosen by role (VICTORY_RT_ROLE_FLAGS)") > 0);
+    }
     no_destination_was_looked_up();
     drop(game);
 }

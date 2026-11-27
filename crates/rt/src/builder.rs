@@ -37,6 +37,26 @@ static GROWTH: host::Counter = host::Counter::new("rt: buffer growth");
 const PERFORM_UPDATE: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0;
 const ALLOW_UPDATE: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0;
 const ALLOW_COMPACTION: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0;
+const FAST_TRACE: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0;
+const FAST_BUILD: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0;
+static ROLE: host::Counter = host::Counter::new("rt: build flags chosen by role (VICTORY_RT_ROLE_FLAGS)");
+
+/// Plan 16A, build choices by role, off unless `VICTORY_RT_ROLE_FLAGS` is set (gate 6 measures
+/// it): a bottom level the game refits is built for fast tracing; top levels, rebuilt every
+/// frame, for fast tracing (`trace`, the default when on) or fast building (`build`). The same
+/// rule applies to the refit as to its build, so their flags stay equal as updates require.
+/// Compaction stays the game's own (it copies what it never refits).
+fn role_flags(flags: i32, tlas: bool) -> i32 {
+    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let Some(mode) = MODE.get_or_init(|| std::env::var("VICTORY_RT_ROLE_FLAGS").ok()) else { return flags };
+    let speed = if tlas && mode == "build" { FAST_BUILD } else { FAST_TRACE };
+    let out = if tlas || flags & ALLOW_UPDATE != 0 { flags & !(FAST_TRACE | FAST_BUILD) | speed } else { flags };
+    if out != flags {
+        ROLE.hit();
+    }
+    out
+}
+
 /// The six build flags of Direct3D 12 ray tracing tier 1.1.
 const BUILD_FLAGS: i32 = 0x3f;
 const ALIGN: u64 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64;
@@ -451,6 +471,7 @@ impl Builder {
         if want_compact {
             flags |= ALLOW_COMPACTION;
         }
+        flags = role_flags(flags, tlas);
 
         let mut geoms = Vec::new();
         let mut entries = Vec::new();
