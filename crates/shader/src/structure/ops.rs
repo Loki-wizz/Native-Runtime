@@ -59,6 +59,21 @@ pub fn wide(i: &Inst) -> bool {
     n.ends_with("_b64") || n.ends_with("_u64") || n.ends_with("_i64")
 }
 
+/// Reads exec as data, not as the thread's activity: a bit count or scan of exec
+/// (`s_bcnt1_i32_b64 s, exec` is WaveActiveCountBits(true); `s_ff1_i32_b64 s, exec` is the
+/// first active lane, WaveIsFirstLane after `1 << it`). The lifter takes the wave's answer.
+pub fn exec_as_data(i: &Inst) -> bool {
+    let n = name(i);
+    i.enc == Enc::Sop1 && (ssrc0(i) == EXEC) && (n.starts_with("s_bcnt") || n.starts_with("s_ff") || n.starts_with("s_flbit"))
+}
+
+/// Does it write a register pair? Bit counts and scans of 64-bit values give 32 bits
+/// (S_BCNT*_I32_B64, S_FF*_I32_B64, S_FLBIT_I32_B64/I64).
+pub fn dst_wide(i: &Inst) -> bool {
+    let n = name(i);
+    wide(i) && !(n.starts_with("s_bcnt") || n.starts_with("s_ff") || n.starts_with("s_flbit"))
+}
+
 /// A vector compare (VOPC, or its VOP3 form): (writes exec instead of a mask register, the
 /// mask register it writes otherwise).
 pub fn vcmp(i: &Inst) -> Option<(bool, u32)> {
@@ -68,6 +83,8 @@ pub fn vcmp(i: &Inst) -> Option<(bool, u32)> {
     }
     let x = n.starts_with("v_cmpx");
     match i.enc {
+        // VOPC SDWA (the guide's SDWAB form): SD (bit 47) set writes SDST (46:40), else vcc.
+        Enc::Vopc if i.ext == crate::isa::Ext::Sdwa && i.f(47, 47) == 1 => Some((x, i.f(46, 40))),
         Enc::Vopc => Some((x, VCC)),
         Enc::Vop3 => Some((x, i.f(7, 0))),
         _ => None,
@@ -99,6 +116,12 @@ pub fn operand(c: u32, i: &Inst) -> String {
 /// values are masked out by the reduction), until the next exec write.
 pub fn whole_wave(i: &Inst) -> bool {
     i.enc == Enc::Sop1 && name(i).starts_with("s_or_saveexec") && ssrc0(i) == 193
+}
+
+/// Whole-quad mode on exec (`s_wqm exec, ..`): lanes of a quad with an active lane are turned
+/// on as helpers (for derivatives); like a whole-wave section, their work is not theirs.
+pub fn quad_helpers(i: &Inst) -> bool {
+    i.enc == Enc::Sop1 && name(i).starts_with("s_wqm") && sdst(i) == Some(EXEC)
 }
 
 /// Does the instruction write exec (any part of it)?
