@@ -90,8 +90,10 @@ fn write_list(m: &[Missing]) {
 pub(crate) struct Lacks(pub Vec<usize>);
 
 /// Slot 86's work: the real pipeline, or (skip mode) the rows of the programs it lacks.
-pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::c_void) -> Result<ID3D12PipelineState, Lacks> {
+pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::c_void, root_key: u64) -> Result<ID3D12PipelineState, Lacks> {
     let n = PIPELINES.hit();
+    LAST.set(n);
+    describe(n, stream, root_key);
     let mut s = stream.to_vec();
     let word = |s: &[u8], o: usize| u64::from_le_bytes(s[o..o + 8].try_into().unwrap());
     s[8..16].copy_from_slice(&(real_root as u64).to_le_bytes());
@@ -128,7 +130,10 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: s.len(), pPipelineStateSubobjectStream: s.as_mut_ptr() as *mut _ };
     let dev2: ID3D12Device2 = dev.cast().unwrap_or_else(|_| host::stop!("gfx: the device has no pipeline streams (ID3D12Device2)"));
     match crate::errors_expected(|| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(&desc) }) {
-        Ok(p) => Ok(p),
+        Ok(p) => {
+            name(&p, n);
+            Ok(p)
+        }
         Err(e) => {
             host::log!("gfx: pipeline {n} failed: {e}");
             let why = match crate::last_debug_error() {
@@ -144,6 +149,90 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
             Err(record(n, &all, Some(why)))
         }
     }
+}
+
+thread_local! {
+    static LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+/// The number of the pipeline this thread made last (its labels).
+pub(crate) fn last_number() -> u64 {
+    LAST.get()
+}
+
+/// A real pipeline's name, for the debug layer and capture tools.
+fn name(p: &ID3D12PipelineState, n: u64) {
+    if cfg!(debug_assertions) {
+        let w: Vec<u16> = format!("game pipeline {n}").encode_utf16().chain([0]).collect();
+        let _ = unsafe { p.SetName(windows::core::PCWSTR(w.as_ptr())) };
+    }
+}
+
+/// The pipeline descriptions the game asks for, one line per distinct one, in
+/// `<run>.pipelines.tsv`, so the library of real pipelines can be built ahead of a run. A line:
+/// key, first pipeline, root signature key, per stage the container digest and hash, the input
+/// layout, and the 0x2b0-byte stream (X-160) with its pointers zeroed.
+static DESCRIBED: Mutex<Option<(std::collections::HashSet<u64>, Option<std::fs::File>)>> = Mutex::new(None);
+pub(crate) static DESCRIPTIONS: host::Counter = host::Counter::new("gfx: distinct pipeline descriptions recorded (<run>.pipelines.tsv)");
+
+fn write_description(text: String) {
+    use std::hash::{Hash, Hasher};
+    use std::io::Write;
+    // The key leaves out the first field (the pipeline's number).
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.split_once('\t').map_or("", |(_, rest)| rest).hash(&mut h);
+    let key = h.finish();
+    let mut g = DESCRIBED.lock().unwrap();
+    let (seen, file) = g.get_or_insert_with(|| {
+        let f = std::env::var_os("VICTORY_RUN").and_then(|run| {
+            let mut p = host::paths::logs_dir().join(run);
+            p.as_mut_os_string().push(".pipelines.tsv");
+            let mut f = std::fs::File::create(&p).ok()?;
+            let _ = f.write_all(b"key\tfirst_pipeline\troot_key\tstages\tinput_layout\tstream\n");
+            Some(f)
+        });
+        (std::collections::HashSet::new(), f)
+    });
+    if !seen.insert(key) {
+        return;
+    }
+    DESCRIPTIONS.hit();
+    if let Some(f) = file {
+        let _ = writeln!(f, "{key:016x}\t{text}");
+    }
+}
+
+fn describe(n: u64, stream: &[u8], root_key: u64) {
+    let word = |o: usize| u64::from_le_bytes(stream[o..o + 8].try_into().unwrap());
+    let mut s = stream.to_vec();
+    s[8..16].fill(0);
+    let mut stages = String::new();
+    for (off, stage) in STAGES {
+        let (p, len) = (word(off + 8) as usize, word(off + 16) as usize);
+        s[off + 8..off + 16].fill(0);
+        if p != 0 && len != 0 {
+            let c = unsafe { std::slice::from_raw_parts(p as *const u8, len) };
+            stages += &format!("{stage}:{}:{};", hex(&digest(c)), shader::container::hash(c).map_or("-".into(), |h| hex(&h)));
+        }
+    }
+    // The input layout (+0x260: {type, pointer, count}): its elements, semantic names read out.
+    let mut layout = String::new();
+    if stream.len() >= 0x274 {
+        let (p, count) = (word(0x268) as usize, u32::from_le_bytes(stream[0x270..0x274].try_into().unwrap()) as usize);
+        s[0x268..0x270].fill(0);
+        for k in 0..if p == 0 { 0 } else { count } {
+            let e = unsafe { std::slice::from_raw_parts((p + k * 32) as *const u8, 32) };
+            let name_p = u64::from_le_bytes(e[0..8].try_into().unwrap()) as *const std::ffi::c_char;
+            let name = if name_p.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(name_p) }.to_string_lossy().into_owned() };
+            let u = |o: usize| u32::from_le_bytes(e[o..o + 4].try_into().unwrap());
+            layout += &format!("{name},{},{},{},{},{},{};", u(8), u(12), u(16), u(20), u(24), u(28));
+        }
+    }
+    write_description(format!("{n}\t{root_key:016x}\t{stages}\t{layout}\t{}", hex(&s)));
+}
+
+fn describe_compute(n: u64, cs: &[u8], root_key: u64) {
+    let stages = format!("CS:{}:{};", hex(&digest(cs)), shader::container::hash(cs).map_or("-".into(), |h| hex(&h)));
+    write_description(format!("{n}\t{root_key:016x}\t{stages}\t\t"));
 }
 
 /// Add a pipeline's programs to the work list (as missing, or as converted but refused); their rows.
@@ -177,8 +266,10 @@ fn record(n: u64, progs: &[(&'static str, [u8; 16], usize, &[u8])], refused: Opt
 }
 
 /// A compute pipeline (slot 62's standard description): the real one, or (skip mode) its lack.
-pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D12RootSignature>) -> Result<ID3D12PipelineState, Lacks> {
+pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D12RootSignature>, root_key: u64) -> Result<ID3D12PipelineState, Lacks> {
     let n = PIPELINES.hit();
+    LAST.set(n);
+    describe_compute(n, cs, root_key);
     let entry = [("CS", digest(cs), cs.len(), cs)];
     let Some(dxil) = converted(cs) else {
         if !skip_missing() {
