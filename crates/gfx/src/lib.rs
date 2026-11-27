@@ -1228,6 +1228,16 @@ unsafe extern "system" fn dev_custom_heap_properties(out: *mut D3D12_HEAP_PROPER
     out
 }
 
+/// `stream` registers the console's size for the textures it reads in the console layout: what
+/// the console's driver answers at slot 25, and so how the game packs them (lane E).
+static CONSOLE_SIZE: OnceLock<fn(&D3D12_RESOURCE_DESC1) -> Option<(u64, u64)>> = OnceLock::new();
+pub fn on_console_size(f: fn(&D3D12_RESOURCE_DESC1) -> Option<(u64, u64)>) {
+    if CONSOLE_SIZE.set(f).is_err() {
+        host::stop!("gfx: on_console_size registered twice");
+    }
+}
+static CONSOLE_SIZES: host::Counter = host::Counter::new("gfx: allocation sizes answered in the console layout (stream's)");
+
 static ALLOCATION_INFO: host::Counter = host::Counter::new("gfx: resource allocation sizes asked (slot 25)");
 
 // exe: X-113 (the same return form as slot 26); C-07 (open: lane X to confirm the sites)
@@ -1246,6 +1256,18 @@ unsafe extern "system" fn dev_allocation_info(out: *mut D3D12_RESOURCE_ALLOCATIO
         })
         .collect();
     unsafe { *out = typed::<ID3D12Device>(this).GetResourceAllocationInfo(0, &ds) };
+    // A texture stream reads in the console layout: the console's own size (the game packs its
+    // textures by it); the rest keep the PC's answer.
+    if let (Some(f), [d]) = (CONSOLE_SIZE.get(), unsafe { params(descs, n) }.as_slice()) {
+        let d1 = D3D12_RESOURCE_DESC1 {
+            Dimension: d.Dimension, Alignment: d.Alignment, Width: d.Width, Height: d.Height, DepthOrArraySize: d.DepthOrArraySize, MipLevels: d.MipLevels,
+            Format: d.Format, SampleDesc: d.SampleDesc, Layout: d.Layout, Flags: d.Flags, ..Default::default()
+        };
+        if let Some((bytes, align)) = f(&d1) {
+            CONSOLE_SIZES.hit();
+            unsafe { *out = D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: bytes, Alignment: align } };
+        }
+    }
     if ALLOCATION_INFO.get() <= 16 {
         let a = unsafe { *out };
         let d = ds.first().copied().unwrap_or_default();
