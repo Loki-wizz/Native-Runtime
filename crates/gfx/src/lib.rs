@@ -737,7 +737,9 @@ fn build(k: usize) -> Box<[usize]> {
             (39, list_compute_constants as *const () as usize),
             (40, list_graphics_constants as *const () as usize),
             (70, list_depth_bounds as *const () as usize),
-            (126, probe::<1126> as *const () as usize),
+            (126, list_shading_rate as *const () as usize),
+            (127, list_shading_rate_image as *const () as usize),
+            (128, list_slot128 as *const () as usize),
             (71, list_slot71 as *const () as usize),
             (72, list_timestamp_to as *const () as usize),
             (74, list_wait_memory as *const () as usize),
@@ -3202,6 +3204,39 @@ unsafe extern "system" fn list_depth_bounds(this: *mut c_void, min: f32, max: f3
     match unsafe { typed::<List>(this) }.cast::<ID3D12GraphicsCommandList1>() {
         Ok(l) => unsafe { l.OMSetDepthBounds(min, max) },
         Err(_) => host::stop!("gfx: depth bounds on a list without ID3D12GraphicsCommandList1"),
+    }
+}
+
+// exe: X-521, X-522
+/// List slot 126: RSSetShadingRate(rate, two u32 combiners) (ID3D12GraphicsCommandList5); the
+/// game's values are Direct3D 12's (1X1 0, 1X2 1, 2X1 4, 2X2 5, 4X4 10).
+unsafe extern "system" fn list_shading_rate(this: *mut c_void, rate: D3D12_SHADING_RATE, combiners: *const D3D12_SHADING_RATE_COMBINER) {
+    let _ours = crate::ours();
+    SHADING_RATES.hit();
+    match unsafe { typed::<List>(this) }.cast::<ID3D12GraphicsCommandList5>() {
+        Ok(l) => unsafe { l.RSSetShadingRate(rate, (!combiners.is_null()).then_some(combiners)) },
+        Err(_) => host::stop!("gfx: a shading rate on a list without ID3D12GraphicsCommandList5"),
+    }
+}
+/// List slot 127: RSSetShadingRateImage(resource or NULL).
+unsafe extern "system" fn list_shading_rate_image(this: *mut c_void, image: *mut c_void) {
+    let _ours = crate::ours();
+    SHADING_RATES.hit();
+    match unsafe { typed::<List>(this) }.cast::<ID3D12GraphicsCommandList5>() {
+        Ok(l) => unsafe { (Interface::vtable(&l).RSSetShadingRateImage)(l.as_raw(), real_of(image)) },
+        Err(_) => host::stop!("gfx: a shading-rate image on a list without ID3D12GraphicsCommandList5"),
+    }
+}
+static SHADING_RATES: host::Counter = host::Counter::new("gfx: shading rates and rate images set (list slots 126, 127)");
+static VRS_GROUPS: host::Counter = host::Counter::new("gfx: console shading-rate group records (list slot 128: no Direct3D 12 form, not done)");
+
+// exe: X-522 (slot 128 open)
+/// List slot 128: (&{u32 1, u32 packed}), a console extension of the shading-rate state from
+/// the same per-pass table; Direct3D 12 has no such call. Counted, the first records logged.
+// ponytail: not done on the PC; what it changes in the console's rate is open with lane X.
+unsafe extern "system" fn list_slot128(_this: *mut c_void, rec: *const [u32; 2]) {
+    if VRS_GROUPS.hit() <= 4 && !rec.is_null() {
+        host::log!("gfx: list slot 128 record {:x?} (console shading-rate group, not done)", unsafe { *rec });
     }
 }
 

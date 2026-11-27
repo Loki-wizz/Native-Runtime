@@ -494,6 +494,10 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         call!(list, 22, fn(u32, *const RECT), 1, &sc);
         let b = [transition(surface, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON)];
         call!(list, 26, fn(u32, *const [usize; 4]), 1, b.as_ptr());
+        // Slots 126/128 (X-521, X-522): the default shading rate (1X1, both combiners passthrough),
+        // and the console's group record, counted.
+        call!(list, 126, fn(u32, *const [u32; 2]), 0, &[0u32, 0]);
+        call!(list, 128, fn(*const [u32; 2]), &[1u32, 0]);
         // Slot 72 (X-439): an end-of-pipe timestamp to a game address, there once the card is past.
         assert!(call!(list, 72, fn(usize, usize, usize, u32) -> HRESULT, &mut *stamp as *mut u64 as usize, 0, 0, 1).is_ok());
         assert!(call!(list, 9, fn() -> HRESULT,).is_ok());
