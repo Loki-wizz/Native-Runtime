@@ -171,6 +171,24 @@ impl Views {
     }
 }
 
+/// A view of gfx's own in a persistent host slot (lane D's heap-indexed programs read it): its
+/// host slot.
+pub(crate) fn own_view(res: &ID3D12Resource, d: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Option<u32> {
+    let v = get()?;
+    let dev = crate::device()?;
+    let n = v.next.fetch_add(1, Relaxed);
+    let cap = HOST_SLOTS - v.ring.get().map_or(0, |(a, b)| (b - a) as u32);
+    if n >= cap {
+        host::stop!("gfx: more live views than the driver's 1,000,000 host slots hold");
+    }
+    let at = n as usize * v.incr;
+    unsafe {
+        dev.CreateShaderResourceView(res, Some(d), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.mirror_cpu + at });
+        dev.CopyDescriptorsSimple(1, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.host_cpu + at }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.mirror_cpu + at }, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+    Some(n)
+}
+
 /// The slot table's GPU address, for the root SRV at t2.
 pub(crate) fn slot_table_va() -> Option<u64> {
     get().map(|v| unsafe { v.slot_table.GetGPUVirtualAddress() })

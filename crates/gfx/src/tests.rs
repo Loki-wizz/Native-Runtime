@@ -279,7 +279,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob2 = blob2.unwrap();
     let mut root_table: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob2.GetBufferPointer(), blob2.GetBufferSize(), &NO_IID, &mut root_table).is_ok());
-    assert_eq!(pre(root_table).root.get(), Some(&roots::RootInfo { remainder: Some(2), facts: Some(3), slots: Some(4), starts: Some(1), table: vec![Some(0), None, None, None, None] }), "the remainder table follows the game's one parameter");
+    assert_eq!(pre(root_table).root.get(), Some(&roots::RootInfo { draw: Some(2), remainder: Some(3), facts: Some(4), slots: Some(5), starts: Some(1), table: vec![Some(0), None, None, None, None, None] }), "the remainder table follows the game's one parameter");
     // A constant buffer 4 bytes off the 16-byte line: a raw view, its remainder in the table, carried by a copy.
     let fake = 0x5000_0000_0000usize;
     let cbuf = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -357,9 +357,9 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob3 = blob3.unwrap();
     let mut root_cbvs: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob3.GetBufferPointer(), blob3.GetBufferSize(), &NO_IID, &mut root_cbvs).is_ok());
-    assert_eq!(pre(root_cbvs).root.get(), Some(&roots::RootInfo { remainder: Some(3), facts: Some(4), slots: Some(5), starts: Some(2), table: vec![Some(0), None, None, None, None, None] }));
+    assert_eq!(pre(root_cbvs).root.get(), Some(&roots::RootInfo { draw: Some(3), remainder: Some(4), facts: Some(5), slots: Some(6), starts: Some(2), table: vec![Some(0), None, None, None, None, None, None] }));
     let b3 = unsafe { std::slice::from_raw_parts(blob3.GetBufferPointer() as *const u8, blob3.GetBufferSize()) };
-    assert_eq!(roots::info(b3), roots::RootInfo { remainder: Some(3), facts: Some(4), slots: Some(5), starts: Some(2), table: vec![Some(0), None, None, None, None, None] });
+    assert_eq!(roots::info(b3), roots::RootInfo { draw: Some(3), remainder: Some(4), facts: Some(5), slots: Some(6), starts: Some(2), table: vec![Some(0), None, None, None, None, None, None] });
 
     // A game buffer over two of mem's parts (the graphics heap's device resource): two real
     // buffers behind one game object, resolved by offset.
@@ -442,6 +442,13 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         if frame == 2 {
             call!(list, 34, fn(P), root_table);
             call!(list, 36, fn(u32, u64), 0, ring as u64);
+            // Lane D's vertex fetch: a vertex buffer at a game address, then the draw constants
+            // (b1 space 900) with a raw view of the buffer it lives in.
+            let vbv = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: (fake + 0x100) as u64, SizeInBytes: 64, StrideInBytes: 16 };
+            call!(list, 48, fn(u32, u32, *const D3D12_VERTEX_BUFFER_VIEW), 0, 1, &vbv);
+            assert!(pre(list).draw.lock().unwrap().vbs[0].size == 64);
+            draw_constants(list, 7, 7);
+            assert_eq!((draw::DRAW_CONSTANTS.get(), draw::OWN_VIEWS.get()), (1, 1));
             call!(list, 34, fn(P), root_cbvs);
             call!(list, 36, fn(u32, u64), 0, (ring + 4 * 32) as u64);
             call!(list, 42, fn(u32, u64), 1, (fake + 0x200) as u64);

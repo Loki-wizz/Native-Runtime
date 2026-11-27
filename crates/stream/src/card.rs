@@ -207,7 +207,7 @@ impl D3dCard {
             }
             l => l,
         };
-        let read = layout::Shape::of(d.Dimension.0, d.Width, d.Height, arrays, mips as u16, d.Format.0 as u32, layout, d.SampleDesc.Count).map(|s| (s.pattern, (s.levels, s.slice)));
+        let read = layout::Shape::of(d.Dimension.0, d.Width, d.Height, arrays, mips as u16, d.Format.0 as u32, layout, d.SampleDesc.Count).map(|s| (s.pattern, (s.levels, s.slice), s.arrays));
         let desc = D3D12_RESOURCE_DESC {
             Dimension: d.Dimension,
             Width: d.Width,
@@ -219,7 +219,7 @@ impl D3dCard {
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             ..Default::default()
         };
-        let Some((pattern, (levels, slice))) = read else {
+        let Some((pattern, (levels, slice), slices)) = read else {
             host::log!("stream: texture at {va:#x} not read: dim {} {}x{}x{} levels {} format {} layout {:#x} samples {}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0, d.SampleDesc.Count);
             host::stub!("stream: a streamed texture whose layout or format is not read (an empty card texture is its home)");
             if let Ok(t) = self.committed(&desc) {
@@ -228,8 +228,8 @@ impl D3dCard {
             }
             return Vec::new();
         };
-        let len = slice as u64 * arrays as u64;
-        let reserved = if arrays == 1 { self.reserved(&desc).ok() } else { None };
+        let len = slice as u64 * slices as u64;
+        let reserved = if slices == 1 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D { self.reserved(&desc).ok() } else { None };
         let (res, reserved) = match reserved {
             Some(r) => (r, true),
             None => match self.committed(&desc) {
@@ -246,7 +246,7 @@ impl D3dCard {
         } else {
             TEX_WHOLE.hit();
         }
-        let subs = mips * arrays as u32;
+        let (mips, subs) = (levels.len() as u32, levels.len() as u32 * slices);
         let (mut tiling, mut packed, mut n) = (vec![D3D12_SUBRESOURCE_TILING::default(); subs as usize], D3D12_PACKED_MIP_INFO::default(), subs);
         if reserved {
             unsafe { self.device.GetResourceTiling(&res, None, Some(&mut packed), None, Some(&mut n), 0, tiling.as_mut_ptr()) };
@@ -254,7 +254,7 @@ impl D3dCard {
         mem::set_home(va as usize, len as usize, &res, 0);
         let block = pattern.block_bytes() as u64;
         let mut ranges = Vec::new();
-        for a in 0..arrays as u32 {
+        for a in 0..slices {
             let base = va + a as u64 * slice as u64;
             let tail: Vec<u32> = (0..mips).filter(|&i| levels[i as usize].tail.is_some()).map(|i| a * mips + i).collect();
             if !tail.is_empty() {
@@ -407,7 +407,7 @@ impl D3dCard {
                 let fw = if bc { (fps[k].Footprint.Width as usize).div_ceil(4) } else { fps[k].Footprint.Width as usize };
                 let lvl = Level { w: l.w.min(fw), h: l.h.min(rows[k] as usize), ..l.clone() };
                 let dst = &mut up[fps[k].Offset as usize..];
-                layout::detile_level(t.pattern, &lvl, &span(sub)[..l.len], dst, pitch);
+                layout::detile_level(t.pattern, &lvl, &span(sub)[..l.len], dst, pitch, pitch * rows[k] as usize);
             }
             src.Unmap(0, None);
         }
@@ -476,7 +476,7 @@ impl D3dCard {
         WRITTEN_MADE.hit();
         self.textures.insert(va, Tex { res: res.clone(), desc, game: (d.Width, d.Height), len, pattern: shape.pattern, levels: shape.levels, reserved: false, tiling: Vec::new(), packed: D3D12_PACKED_MIP_INFO::default(), heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: Some((home.resource, home.offset)) });
         let all: Vec<u32> = (0..shape.mips * shape.arrays).collect();
-        if !self.rewrite(va, &all) {
+        if !self.convert_source(va, &all) {
             return false;
         }
         mem::set_home(va as usize, len as usize, &res, 0);
@@ -487,6 +487,15 @@ impl D3dCard {
     /// Subresources of a processor-written texture written again (the XG computer's copies):
     /// converted again from its source. False when `va` is no such texture.
     pub fn rewrite(&mut self, va: u64, subs: &[u32]) -> bool {
+        let done = self.convert_source(va, subs);
+        if done {
+            REWRITES.add(subs.len() as u64);
+        }
+        done
+    }
+
+    /// Converts subresources of a processor-written texture from its source.
+    fn convert_source(&mut self, va: u64, subs: &[u32]) -> bool {
         let Some(t) = self.textures.get(&va) else { return false };
         let Some((src, off)) = t.source.clone() else { return false };
         let (mips, stride) = (t.desc.MipLevels as u32, (t.len / t.desc.DepthOrArraySize.max(1) as u64) as usize);
@@ -509,7 +518,6 @@ impl D3dCard {
             host::log!("stream: written texture {va:#x} refused: {e}");
             return false;
         }
-        REWRITES.add(subs.len() as u64);
         true
     }
 
@@ -668,7 +676,7 @@ mod tests {
             let all = std::slice::from_raw_parts(p.cast::<u8>(), total as usize);
             for (k, fp) in fps.iter().enumerate() {
                 let mut v = Vec::new();
-                for r in 0..rows[k] as usize {
+                for r in 0..rows[k] as usize * fp.Footprint.Depth as usize {
                     v.extend_from_slice(&all[fp.Offset as usize + r * fp.Footprint.RowPitch as usize..][..row[k] as usize]);
                 }
                 out.push(v);
@@ -849,7 +857,7 @@ mod tests {
         };
         let mut lin: Vec<Vec<u8>> = shape.levels.iter().map(|l| noise(l.w * l.h * 8)).collect();
         for (l, data) in shape.levels.iter().zip(&lin) {
-            layout::tile_level(shape.pattern, l, data, l.w * 8, &mut mapped[at + l.start..]);
+            layout::tile_level(shape.pattern, l, data, l.w * 8, 0, &mut mapped[at + l.start..]);
         }
         let va = pool_va + at as u64;
         let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 256, Height: 256, DepthOrArraySize: 1, MipLevels: 9, Format: DXGI_FORMAT_BC1_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), Flags: D3D12_RESOURCE_FLAGS(0x300000), ..Default::default() };
@@ -864,13 +872,39 @@ mod tests {
         for i in [1usize, 4] {
             let l = &shape.levels[i];
             lin[i] = noise(l.w * l.h * 8);
-            layout::tile_level(shape.pattern, l, &lin[i], l.w * 8, &mut mapped[at + l.start..]);
+            layout::tile_level(shape.pattern, l, &lin[i], l.w * 8, 0, &mut mapped[at + l.start..]);
         }
         assert!(card.rewrite(va, &[1, 4]));
         assert!(!card.rewrite(va + 4096, &[0]), "no texture there");
         wait_idle(&card);
         assert!(read_back(&mut card, &res, &desc, 9) == lin, "rewritten levels converted again");
         mem::clear_home(pool_va as usize, 1 << 20);
+    }
+
+    /// A volume the game writes itself (a 3D texture in 4KB_S, the thick swizzle): made at its
+    /// view from its tiled bytes and read back plane by plane.
+    #[test]
+    fn a_written_volume_reads_back() {
+        let device = warp();
+        let mut card = D3dCard::new(device.clone(), |_, _| {}).unwrap();
+        let pool = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 1 << 20, D3D12_RESOURCE_STATE_GENERIC_READ).unwrap();
+        let va = 0x7_a000_0000u64;
+        mem::set_home(va as usize, 1 << 20, &pool, 0);
+        let mapped = unsafe {
+            let mut p = std::ptr::null_mut();
+            pool.Map(0, None, Some(&mut p)).unwrap();
+            std::slice::from_raw_parts_mut(p.cast::<u8>(), 1 << 20)
+        };
+        let shape = layout::Shape::of(4, 20, 9, 17, 1, 28, 0x105, 1).unwrap();
+        let l = &shape.levels[0];
+        let lin: Vec<u8> = (0..20 * 4 * 9 * 17).map(|i| (i * 13 % 253) as u8).collect();
+        layout::tile_level(shape.pattern, l, &lin, 80, 80 * 9, &mut mapped[..l.len]);
+        let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, Width: 20, Height: 9, DepthOrArraySize: 17, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default() };
+        assert!(card.texture_written(va, &d));
+        wait_idle(&card);
+        let (res, desc) = (card.textures[&va].res.clone(), card.textures[&va].desc);
+        assert!(read_back(&mut card, &res, &desc, 1)[0] == lin, "every plane as written");
+        mem::clear_home(va as usize, 1 << 20);
     }
 
     /// On the software renderer: a range's bytes reach a card buffer, which becomes its home;

@@ -6,7 +6,8 @@
 //!   converted shader reads view `i` of the table's remainder and facts at `starts[k] + i`;
 //! - then the remainder table itself, a root SRV at t0 in REMAINDER_SPACE, and the view facts
 //!   table (views.rs, FACT_WORDS per host slot, same index), a root SRV at t1, and the slot table
-//!   (one u32 host slot per game slot, for programs that index the view heap directly) at t2.
+//!   (one u32 host slot per game slot, for programs that index the view heap directly) at t2;
+//! - before those, the draw constants (draw.rs), a root CBV at b1 in REMAINDER_SPACE.
 
 use crate::params;
 use crate::views::REMAINDER_SPACE;
@@ -26,6 +27,8 @@ pub(crate) struct RootInfo {
     pub facts: Option<u32>,
     /// The slot table's parameter (t2).
     pub slots: Option<u32>,
+    /// The draw constants' root constant buffer (b1, draw.rs).
+    pub draw: Option<u32>,
     /// The table starts' root-constant parameter.
     pub starts: Option<u32>,
     /// Per parameter: its place among the starts (the view tables).
@@ -129,6 +132,11 @@ fn extend(list: Vec<Param>) -> (Vec<D3D12_ROOT_PARAMETER1>, Vec<Vec<D3D12_DESCRI
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         });
     }
+    out.push(D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 1, RegisterSpace: REMAINDER_SPACE, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE } },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    });
     for register in [0, 1, 2] {
         out.push(D3D12_ROOT_PARAMETER1 {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
@@ -138,6 +146,10 @@ fn extend(list: Vec<Param>) -> (Vec<D3D12_ROOT_PARAMETER1>, Vec<Vec<D3D12_DESCRI
     }
     (out, keep)
 }
+
+/// Every game root signature lets programs index the view heap (lane D's vertex fetch and slot
+/// table need it; X-327: most set it themselves).
+const HEAP_INDEXED: D3D12_ROOT_SIGNATURE_FLAGS = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
 
 /// Serialize a game description the module's way (1.0 descriptions go out as 1.1).
 pub(crate) unsafe fn serialize(d: &D3D12_VERSIONED_ROOT_SIGNATURE_DESC, blob: *mut Option<ID3DBlob>, err: *mut Option<ID3DBlob>) -> windows::core::Result<()> {
@@ -159,6 +171,7 @@ pub(crate) unsafe fn serialize(d: &D3D12_VERSIONED_ROOT_SIGNATURE_DESC, blob: *m
             D3D_ROOT_SIGNATURE_VERSION_1_2 => {
                 let mut r = d.Anonymous.Desc_1_2;
                 (r.NumParameters, r.pParameters) = (n, ps.as_ptr());
+                r.Flags |= HEAP_INDEXED;
                 D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_2, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_2: r } }
             }
             v => {
@@ -168,7 +181,7 @@ pub(crate) unsafe fn serialize(d: &D3D12_VERSIONED_ROOT_SIGNATURE_DESC, blob: *m
                 } else {
                     d.Anonymous.Desc_1_1
                 };
-                let r = D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: n, pParameters: ps.as_ptr(), ..r };
+                let r = D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: n, pParameters: ps.as_ptr(), Flags: r.Flags | HEAP_INDEXED, ..r };
                 D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_1, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: r } }
             }
         }
@@ -203,6 +216,7 @@ pub(crate) fn info(blob: &[u8]) -> RootInfo {
                 D3D12_ROOT_PARAMETER_TYPE_SRV if p.Anonymous.Descriptor.RegisterSpace == REMAINDER_SPACE && p.Anonymous.Descriptor.ShaderRegister == 0 => info.remainder = Some(i as u32),
                 D3D12_ROOT_PARAMETER_TYPE_SRV if p.Anonymous.Descriptor.RegisterSpace == REMAINDER_SPACE && p.Anonymous.Descriptor.ShaderRegister == 1 => info.facts = Some(i as u32),
                 D3D12_ROOT_PARAMETER_TYPE_SRV if p.Anonymous.Descriptor.RegisterSpace == REMAINDER_SPACE => info.slots = Some(i as u32),
+                D3D12_ROOT_PARAMETER_TYPE_CBV if p.Anonymous.Descriptor.RegisterSpace == REMAINDER_SPACE => info.draw = Some(i as u32),
                 D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS if p.Anonymous.Constants.RegisterSpace == REMAINDER_SPACE => info.starts = Some(i as u32),
                 D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
                     let t = p.Anonymous.DescriptorTable;
