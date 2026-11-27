@@ -72,10 +72,20 @@ fn op2(base: &str, a: B, b: B) -> Option<B> {
     Some(r)
 }
 
+/// Whether the thread is active: known, or decided at run time by its own `act` bit (where
+/// keeping the two cases apart would make the graph irreducible: the instructions there are
+/// predicated).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub enum Act {
+    Off,
+    On,
+    Run,
+}
+
 /// What a thread knows before an instruction.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Abs {
-    pub act: bool,
+    pub act: Act,
     /// Mask registers (by first register) and their own bits.
     pub bits: BTreeMap<u32, B>,
     /// scc: Some(bit) when it says whether a mask result is nonzero; None for data.
@@ -87,7 +97,11 @@ pub struct Abs {
 impl Abs {
     fn get(&self, r: u32) -> Option<B> {
         if r == EXEC {
-            return Some(if self.act { B::One } else { B::Zero });
+            return Some(match self.act {
+                Act::On => B::One,
+                Act::Off => B::Zero,
+                Act::Run => B::Top,
+            });
         }
         self.bits.get(&r).map(|&b| self.resolve(b))
     }
@@ -148,10 +162,12 @@ pub enum Exit {
 /// A run of instructions a thread executes, each with whether the thread is active there.
 #[derive(Clone, Debug)]
 pub struct GNode {
-    pub insts: Vec<(usize, bool)>,
+    pub insts: Vec<(usize, Act)>,
     pub exit: Exit,
     /// Activity on entry (for the tree's annotations).
-    pub act: bool,
+    pub act: Act,
+    /// The instructions whose states the node covers (branches included).
+    pub states: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -170,6 +186,11 @@ fn mask_key(r: u32) -> u32 {
 
 /// Build the thread graph. `w64`: masks are register pairs.
 pub fn build(code: &[Inst], w64: bool) -> Result<Graph, Refuse> {
+    build_merged(code, w64, &std::collections::HashSet::new())
+}
+
+/// The same, with the thread's activity decided at run time at the instructions in `merge`.
+pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<usize>) -> Result<Graph, Refuse> {
     let index: HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.off, k)).collect();
     let target = |k: usize| -> Result<usize, Refuse> {
         index.get(&code[k].branch_target().unwrap()).copied().ok_or(("branch into no instruction", code[k].off))
@@ -177,7 +198,7 @@ pub fn build(code: &[Inst], w64: bool) -> Result<Graph, Refuse> {
     let live = liveness(code, &index);
     // One abstract state per (instruction, active): a fixpoint that joins what incoming paths
     // disagree on into unknowns (sound: the lifter evaluates an unknown bit at run time).
-    let step_of = |k: usize, a: &Abs| -> Result<(Option<(usize, bool)>, IExit), Refuse> {
+    let step_of = |k: usize, a: &Abs| -> Result<(Option<(usize, Act)>, IExit), Refuse> {
         let a = a.clone();
         let Some(i) = code.get(k) else { return Err(("runs past the last instruction", 0)) };
         if computed_jump(i) {
@@ -238,13 +259,13 @@ pub fn build(code: &[Inst], w64: bool) -> Result<Graph, Refuse> {
             let mut b = a.clone();
             let lane = transfer(&mut b, i, k, w64)?;
             let n = next(k)?;
-            let keep = a.act || vmask_dst(i).is_some_and(|d| d != EXEC) || !vector(i);
+            let keep = a.act != Act::Off || vmask_dst(i).is_some_and(|d| d != EXEC) || !vector(i);
             let inst = keep.then_some((k, a.act));
             match lane {
                 Some(c) => {
                     let (mut b1, mut b0) = (b.clone(), b.clone());
-                    b1.act = true;
-                    b0.act = false;
+                    b1.act = Act::On;
+                    b0.act = Act::Off;
                     if let Some(v) = c {
                         b1.assume(v, true);
                         b0.assume(v, false);
@@ -263,11 +284,11 @@ pub fn build(code: &[Inst], w64: bool) -> Result<Graph, Refuse> {
             _ => vec![],
         }
     };
-    let mut state: HashMap<(usize, bool), Abs> = HashMap::new();
-    let mut s0 = Abs { act: true, bits: BTreeMap::new(), scc: None, facts: BTreeMap::new() };
+    let mut state: HashMap<(usize, Act), Abs> = HashMap::new();
+    let mut s0 = Abs { act: Act::On, bits: BTreeMap::new(), scc: None, facts: BTreeMap::new() };
     normalise(&mut s0, live.get(0));
-    state.insert((0, true), s0);
-    let mut work = vec![(0usize, true)];
+    state.insert((0, Act::On), s0);
+    let mut work = vec![(0usize, Act::On)];
     let mut rounds = 0usize;
     while let Some(key) = work.pop() {
         rounds += 1;
@@ -278,6 +299,9 @@ pub fn build(code: &[Inst], w64: bool) -> Result<Graph, Refuse> {
         let (_, exit) = step_of(key.0, &a)?;
         for (t, mut s) in targets(&exit) {
             normalise(&mut s, live.get(t));
+            if merge.contains(&t) {
+                s.act = Act::Run;
+            }
             let kk = (t, s.act);
             let new = match state.get(&kk) {
                 None => s,
@@ -295,15 +319,15 @@ pub fn build(code: &[Inst], w64: bool) -> Result<Graph, Refuse> {
             }
         }
     }
-    let mut keys: Vec<(usize, bool)> = state.keys().copied().collect();
+    let mut keys: Vec<(usize, Act)> = state.keys().copied().collect();
     keys.sort();
-    let idx: HashMap<(usize, bool), usize> = keys.iter().enumerate().map(|(n, &k)| (k, n)).collect();
+    let idx: HashMap<(usize, Act), usize> = keys.iter().enumerate().map(|(n, &k)| (k, n)).collect();
     let at: Vec<(usize, Abs)> = keys.iter().map(|k| (k.0, state[k].clone())).collect();
-    let entry = idx[&(0, true)];
-    let mut step: Vec<Option<(Option<(usize, bool)>, IExit)>> = Vec::new();
+    let entry = idx[&(0, Act::On)];
+    let mut step: Vec<Option<(Option<(usize, Act)>, IExit)>> = Vec::new();
     for (k, a) in &at {
         let (inst, exit) = step_of(*k, a)?;
-        let id = |t: usize, s: &Abs| idx[&(t, s.act)];
+        let id = |t: usize, s: &Abs| idx[&(t, if merge.contains(&t) { Act::Run } else { s.act })];
         let ex = match exit {
             IExit::End => IExit2::End,
             IExit::Goto(t, s) => IExit2::Goto(id(t, &s)),
@@ -346,10 +370,12 @@ pub fn build(code: &[Inst], w64: bool) -> Result<Graph, Refuse> {
     let mut nodes = Vec::new();
     for &h in &heads {
         let mut insts = Vec::new();
+        let mut states = Vec::new();
         let mut id = h;
         let exit = loop {
             let (inst, ex) = step[id].as_ref().unwrap();
             insts.extend(*inst);
+            states.push(at[id].0);
             match ex {
                 IExit::Done(IExit2::Goto(t)) if !node_of.contains_key(t) => id = *t,
                 IExit::Done(IExit2::Goto(t)) => break Exit::Goto(node_of[t]),
@@ -359,7 +385,7 @@ pub fn build(code: &[Inst], w64: bool) -> Result<Graph, Refuse> {
                 _ => break Exit::End,
             }
         };
-        nodes.push(GNode { insts, exit, act: at[h].1.act });
+        nodes.push(GNode { insts, exit, act: at[h].1.act, states });
     }
     let e = node_of[&entry];
     if e != 0 {
@@ -424,14 +450,14 @@ fn transfer(a: &mut Abs, i: &Inst, k: usize, w64: bool) -> Result<Option<Option<
     if vector(i) {
         if let Some(d) = vmask_dst(i) {
             if d == EXEC {
-                if !a.act {
+                if a.act == Act::Off {
                     return Ok(None);
                 }
                 a.renew(kk);
                 return Ok(Some(Some(B::Var(kk, false))));
             }
             a.renew(kk);
-            let v = if a.act { B::Var(kk, false) } else { B::Zero };
+            let v = if a.act != Act::Off { B::Var(kk, false) } else { B::Zero };
             a.bits.insert(mask_key(d), v);
             a.scc = a.scc.filter(|_| true);
         }
@@ -563,11 +589,11 @@ fn transfer(a: &mut Abs, i: &Inst, k: usize, w64: bool) -> Result<Option<Option<
 fn set_exec(a: &mut Abs, new: B) -> Option<Option<B>> {
     match a.resolve(new) {
         B::One => {
-            a.act = true;
+            a.act = Act::On;
             None
         }
         B::Zero => {
-            a.act = false;
+            a.act = Act::Off;
             None
         }
         b => Some(Some(b)),
@@ -716,7 +742,7 @@ fn inactive_until(code: &[Inst], index: &HashMap<u32, usize>, start: usize, goal
             continue;
         }
         steps += 1;
-        if steps > 4000 || st.act {
+        if steps > 4000 || st.act != Act::Off {
             return false;
         }
         if !seen.insert(k) {
@@ -736,7 +762,7 @@ fn inactive_until(code: &[Inst], index: &HashMap<u32, usize>, start: usize, goal
             continue;
         }
         match transfer(&mut st, i, k, w64) {
-            Ok(None) if !st.act => work.extend(fall.map(|f| (f, st))),
+            Ok(None) if st.act == Act::Off => work.extend(fall.map(|f| (f, st))),
             _ => return false,
         }
     }

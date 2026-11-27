@@ -16,9 +16,12 @@
 //!   vector instructions in the same order and read the same mask bits.
 //!
 //! What the lifter does with the tree:
-//! - `Code` runs its instructions in order; each carries whether the thread is active there.
-//!   Inactive entries are scalar instructions (run them: scalar work runs whatever exec is on
-//!   the console) and vector instructions that write a lane mask (write this thread's bit 0).
+//! - `Code` runs its instructions in order; each carries whether the thread is active there
+//!   (`Act::On`, `Act::Off`, or `Act::Run`: the thread's `act` bit at run time, i.e. vector
+//!   instructions under `if (act)`; used only where keeping the two apart would make the flow
+//!   irreducible). Inactive entries are scalar instructions (run them: scalar work runs
+//!   whatever exec is on the console) and vector instructions that write a lane mask (write
+//!   this thread's bit 0).
 //!   Exec writers stay in `Code`: they update the thread's `act` bit (and their save register);
 //!   a lane mask register is the thread's own bit. Branch instructions never appear in `Code`.
 //! - `Test::Lane(c)`: this thread's bit of `c.reg` after instruction `c.at` (exec = `act`; vcc;
@@ -34,7 +37,7 @@ pub mod sim;
 pub mod thread;
 pub mod tree;
 
-pub use thread::Cond;
+pub use thread::{Act, Cond};
 pub use tree::{Node, Test};
 
 use crate::isa::Inst;
@@ -85,14 +88,14 @@ pub fn span(n: &Node, code: &[Inst]) -> Option<(u32, u32)> {
 /// The tree as HLSL control flow: blocks as `do { } while (false)`, loops as
 /// `[loop] for (;;) { ...; break; }`, a jump past the innermost frame through `uint jt`
 /// (declared first). `code` prints a run of instructions, `test` a condition.
-pub fn render(body: &[Node], code: &mut dyn FnMut(&[(usize, bool)]) -> String, test: &mut dyn FnMut(&Test) -> String) -> String {
+pub fn render(body: &[Node], code: &mut dyn FnMut(&[(usize, Act)]) -> String, test: &mut dyn FnMut(&Test) -> String) -> String {
     let mut out = String::from("uint jt = 0;\n");
     let mut frames: Vec<bool> = Vec::new(); // true = loop
     emit(body, code, test, &mut frames, &mut out, 0);
     out
 }
 
-fn emit(nodes: &[Node], code: &mut dyn FnMut(&[(usize, bool)]) -> String, test: &mut dyn FnMut(&Test) -> String, frames: &mut Vec<bool>, out: &mut String, ind: usize) {
+fn emit(nodes: &[Node], code: &mut dyn FnMut(&[(usize, Act)]) -> String, test: &mut dyn FnMut(&Test) -> String, frames: &mut Vec<bool>, out: &mut String, ind: usize) {
     let pad = "    ".repeat(ind);
     let jump = |n: u32, cont: bool, frames: &[bool]| -> String {
         if n == 0 {
