@@ -72,6 +72,13 @@ pub struct Psv {
 /// the resources), then for info version 1 and up: string table (u32 size, bytes), semantic
 /// index table (u32 count, u32s), u32 element size and the input, output and patch-constant
 /// elements. Counts come from the info (bytes 24.. of version 1).
+/// A compute program's thread-group size: PSV0 runtime info version 2 (48 bytes or more) holds
+/// NumThreadsX/Y/Z at info +36 (public DXIL container format).
+pub fn psv_numthreads(d: &[u8]) -> Option<[u32; 3]> {
+    let info = u32at(d, 0).ok()? as usize;
+    (info >= 48).then(|| Some([u32at(d, 40).ok()?, u32at(d, 44).ok()?, u32at(d, 48).ok()?])).flatten()
+}
+
 pub fn psv(d: &[u8]) -> Result<Psv, String> {
     let info = u32at(d, 0)? as usize;
     if info < 36 {

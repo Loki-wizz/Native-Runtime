@@ -17,6 +17,7 @@ use std::fmt::Write as _;
 
 pub const PIXEL: u32 = 0;
 pub const VERTEX: u32 = 1;
+pub const COMPUTE: u32 = 7;
 
 /// HLSL text, profile and DXC arguments for one program.
 pub struct Lifted {
@@ -37,6 +38,8 @@ pub struct Lifted {
 pub struct Env {
     pub rootsig: Option<RootSig>,
     pub psv_inputs: Option<Vec<crate::sig::Packed>>,
+    /// A compute program's thread-group size (container PSV0).
+    pub numthreads: Option<[u32; 3]>,
 }
 
 /// What a scalar register holds when it is not a number the HLSL computes.
@@ -97,6 +100,12 @@ struct Ctx {
     slot_remap: bool,
     /// Vertex parameter exports written (attribute numbers).
     vparams: BTreeSet<u32>,
+    /// The program exchanges values between threads through groupshared lane_x (DPP, permlane).
+    exchange: bool,
+    /// The root signature's static samplers.
+    statics: Vec<crate::rootsig::Sampler>,
+    /// Threads in a compute group (0 for other stages): lane exchange needs whole rows.
+    group: u32,
     /// Vector registers with only their low half defined (v_fma_mixlo_f16 into a fresh
     /// register): reading them whole is refused until the high half is written.
     half: BTreeSet<u32>,
@@ -219,14 +228,64 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     // SDWA (VOP1/VOP2): the extension dword selects a byte or word of each source (zero or sign
     // extended) and where the result goes (RDNA 2 guide, SDWA fields).
     let sdwa = i.ext == Ext::Sdwa && matches!(i.enc, Enc::Vop1 | Enc::Vop2);
-    if i.ext != Ext::None && !sdwa {
+    let dpp = i.ext == Ext::Dpp16 && matches!(i.enc, Enc::Vop1 | Enc::Vop2);
+    if i.ext != Ext::None && !sdwa && !dpp {
         return refuse(format!("{name} with {:?}", i.ext));
     }
     if sdwa && matches!(name, "v_mac_f32" | "v_fmac_f32") {
         return refuse(format!("{name} with Sdwa"));
     }
+    // V_LSHRREV_B64 / V_LSHLREV_B64 (RDNA 2 guide 12.12): D.u64 = S1.u64 >> (or <<) S0.u[5:0];
+    // VOP3 only, no modifiers. A 64-bit source is a register pair or an inline integer (sign
+    // extended); a literal is refused.
+    // V_PERMLANE16_B32 / V_PERMLANEX16_B32 (RDNA 2 guide 12.12): lanesel = {S2, S1}; lane i of a
+    // row takes S0 from lane lanesel[4i+3:4i] of the same row (X16: of the other row of the
+    // pair). OP_SEL[0]/[1] are FI and BOUND_CTRL, which change nothing when all lanes are present.
+    if matches!(name, "v_permlane16_b32" | "v_permlanex16_b32") && i.enc == Enc::Vop3 {
+        if i.f(14, 13) != 0 || i.f(10, 8) != 0 || i.f(63, 59) != 0 || i.f(15, 15) != 0 {
+            return refuse(format!("{name} with modifiers"));
+        }
+        let (dst, s0, s1, s2) = (i.f(7, 0), i.f(40, 32), i.f(49, 41), i.f(58, 50));
+        if s0 < 256 {
+            return refuse(format!("{name} with a scalar first source"));
+        }
+        let (v, a, b) = (c.src(s0, None)?, c.src(s1, i.lit)?, c.src(s2, i.lit)?);
+        let x16 = name == "v_permlanex16_b32";
+        exchange(c, name, &v, if x16 { 32 } else { 16 })?;
+        let sel = format!("((((gi & 15u) < 8u) ? {a} : {b}) >> ((gi & 7u) * 4u) & 15u)");
+        let base = if x16 { "((gi & ~31u) | (~gi & 16u))" } else { "(gi & ~15u)" };
+        let d = c.vdst(dst);
+        writeln!(c.body, "    {d} = lane_x[{base} | {sel}];").unwrap();
+        return Ok(());
+    }
+    if matches!(name, "v_lshrrev_b64" | "v_lshlrev_b64") && i.enc == Enc::Vop3 {
+        if i.f(15, 8) != 0 || i.f(63, 59) != 0 {
+            return refuse(format!("{name} with modifiers or opsel"));
+        }
+        let (dst, s0, s1) = (i.f(7, 0), i.f(40, 32), i.f(49, 41));
+        let sh = c.src(s0, i.lit)?;
+        let (lo, hi) = match s1 {
+            0..=105 | 256..=511 => (c.src(s1, None)?, c.src(s1 + 1, None)?),
+            128..=192 => (format!("{}u", s1 - 128), "0u".to_string()),
+            193..=208 => (format!("{}u", (-((s1 - 192) as i32)) as u32), "0xffffffffu".to_string()),
+            _ => return refuse(format!("{name} with 64-bit source {s1}")),
+        };
+        let op = if name == "v_lshrrev_b64" { ">>" } else { "<<" };
+        let (d0, d1) = (c.vdst(dst), c.vdst(dst + 1));
+        writeln!(c.body, "    {{ uint64_t x_ = (((uint64_t){hi}) << 32 | (uint64_t){lo}) {op} ({sh} & 63u); {d0} = (uint)x_; {d1} = (uint)(x_ >> 32); }}").unwrap();
+        return Ok(());
+    }
     // Operands as (dst vgpr, [src codes], abs, neg, omod, clamp).
     let (dst, srcs, abs, neg, omod, clamp): (u32, Vec<u32>, u32, u32, u32, bool) = match i.enc {
+        // DPP16 fields (RDNA 2 guide 13.3.9 Table 90): src0 39:32, ctrl 48:40, FI 50, BC 51,
+        // src0 neg/abs 52/53, src1 neg/abs 54/55, bank mask 59:56, row mask 63:60.
+        _ if dpp => {
+            let mut v = vec![256 + i.f(39, 32)];
+            if i.enc == Enc::Vop2 {
+                v.push(256 + i.f(16, 9));
+            }
+            (i.f(24, 17), v, i.f(53, 53) | i.f(55, 55) << 1, i.f(52, 52) | i.f(54, 54) << 1, 0, false)
+        }
         _ if sdwa => {
             let s0 = if i.f(55, 55) == 1 { i.f(39, 32) } else { 256 + i.f(39, 32) };
             let mut v = vec![s0];
@@ -253,7 +312,7 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let mut s = Vec::new();
     let nsrc = match (i.enc, name) {
         (_, "v_mov_b32" | "v_bfrev_b32" | "v_not_b32" | "v_floor_f32" | "v_ceil_f32" | "v_trunc_f32" | "v_fract_f32" | "v_rndne_f32" | "v_cvt_f32_u32" | "v_cvt_f32_i32") => 1,
-        (_, "v_mad_f32" | "v_fma_f32") => 3,
+        (_, "v_mad_f32" | "v_fma_f32" | "v_lshl_add_u32") => 3,
         (_, "v_mac_f32" | "v_fmac_f32") => 2,
         _ => 2,
     };
@@ -264,6 +323,42 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     }
     if s.len() < nsrc {
         return refuse(format!("{name} not lifted yet"));
+    }
+    // DPP16: src0 comes from another lane of the row (Table 91, DPP_CTRL). Out of the row (row
+    // shifts), BOUND_CTRL 1 reads 0 and 0 leaves the destination unwritten.
+    let mut dpp_keep: Option<String> = None;
+    if dpp {
+        if matches!(name, "v_mac_f32" | "v_fmac_f32") {
+            return refuse(format!("{name} with Dpp16"));
+        }
+        if i.f(63, 60) != 0xf || i.f(59, 56) != 0xf {
+            return refuse(format!("{name}: DPP row or bank mask"));
+        }
+        let (ctrl, bc) = (i.f(48, 40), i.f(51, 51) == 1);
+        let k = ctrl & 15;
+        let (from, valid) = match ctrl {
+            0x000..=0x0ff => (format!("((gi & ~3u) | ({ctrl}u >> ((gi & 3u) * 2u) & 3u))"), None),
+            0x101..=0x10f => (format!("(gi + {k}u)"), Some(format!("((gi & 15u) < {}u)", 16 - k))),
+            0x111..=0x11f => (format!("(gi - {k}u)"), Some(format!("((gi & 15u) >= {k}u)"))),
+            0x121..=0x12f => (format!("(((gi & 15u) >= {k}u) ? gi - {k}u : gi + {}u)", 16 - k), None),
+            0x140 => ("((gi & ~15u) | (15u - (gi & 15u)))".to_string(), None),
+            0x141 => ("((gi & ~7u) | (7u - (gi & 7u)))".to_string(), None),
+            _ => return refuse(format!("{name}: DPP control {ctrl:#x}")),
+        };
+        let v0 = s[0].clone();
+        exchange(c, name, &v0, 16)?;
+        let fetch = match &valid {
+            Some(ok) => format!("({ok} ? lane_x[{from}] : 0u)"),
+            None => format!("lane_x[{from}]"),
+        };
+        writeln!(c.body, "    {{ uint dpp_ = {fetch};").unwrap();
+        s[0] = "dpp_".to_string();
+        if let (Some(ok), false) = (valid, bc) {
+            if !c.written_v.contains(&dst) {
+                return refuse(format!("{name}: DPP leaves v{dst} unwritten out of the row, and it has no value"));
+            }
+            dpp_keep = Some(ok);
+        }
     }
     if sdwa {
         for k in 0..s.len() {
@@ -286,6 +381,7 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         "v_lshrrev_b32" => format!("({} >> ({} & 31u))", s[1], s[0]),
         "v_ashrrev_i32" => format!("asuint(asint({}) >> ({} & 31u))", s[1], s[0]),
         "v_add_nc_u32" => format!("({} + {})", s[0], s[1]),
+        "v_lshl_add_u32" => format!("(({} << ({} & 31u)) + {})", s[0], s[1], s[2]),
         "v_mul_lo_u32" => format!("({} * {})", s[0], s[1]),
         "v_sub_nc_u32" => format!("({} - {})", s[0], s[1]),
         "v_subrev_nc_u32" => format!("({} - {})", s[1], s[0]),
@@ -347,8 +443,15 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             _ => return refuse(format!("{name}: SDWA dst_unused {unused} (sign extend)")),
         }
     };
+    let expr = match dpp_keep {
+        Some(ok) => format!("({ok} ? {expr} : v{dst})"),
+        None => expr,
+    };
     let d = c.vdst(dst);
     writeln!(c.body, "    {d} = {expr};").unwrap();
+    if dpp {
+        writeln!(c.body, "    }}").unwrap();
+    }
     Ok(())
 }
 
@@ -386,10 +489,23 @@ fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
                 0..=104 => (c.src(s0, None)?, c.src(s0 + 1, None)?),
                 128..=192 => (format!("{}u", s0 - 128), "0u".to_string()),
                 193..=208 => (format!("{}u", (-((s0 - 192) as i32)) as u32), "0xffffffffu".to_string()),
+                // RDNA 2 guide 6.2.1, literal expansion to 64 bits: zero extended for unsigned,
+                // sign extended for signed operands; both agree below 0x80000000 (B64 is
+                // neither, so larger literals are refused).
+                255 if i.lit.is_some_and(|l| l < 0x8000_0000) => (format!("0x{:08x}u", i.lit.unwrap()), "0u".to_string()),
                 _ => return refuse(format!("s_mov_b64 from operand {s0}")),
+            };
+            let consts = match s0 {
+                128..=192 => Some((s0 - 128, 0)),
+                193..=208 => Some(((-((s0 - 192) as i32)) as u32, u32::MAX)),
+                255 => i.lit.map(|l| (l, 0)),
+                _ => None,
             };
             for (k, e) in [(d, lo), (d + 1, hi)] {
                 clobber(c, k)?;
+                if let (Some((l, h)), true) = (consts, c.cond.is_empty()) {
+                    c.konst.insert(k, if k == d { l } else { h });
+                }
                 c.written_s.insert(k);
                 c.max_s = c.max_s.max(k);
                 writeln!(c.body, "    s{k} = {e};").unwrap();
@@ -587,9 +703,21 @@ fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     clobber(c, d)?;
     c.written_s.insert(d);
     c.max_s = c.max_s.max(d);
-    if name == "s_mov_b32" && c.cond.is_empty() {
-        if let Some(k) = konst_of(c, s0, i.lit) {
-            c.konst.insert(d, k);
+    // Constants fold through the moves and bit-field ops that build descriptors in registers
+    // (a static sampler's S#, for one). Semantics as emitted above.
+    if c.cond.is_empty() {
+        let (a, b) = (konst_of(c, s0, i.lit), konst_of(c, s1, i.lit));
+        let v = match (i.enc, name) {
+            (Enc::Sop1, "s_mov_b32") => a,
+            (Enc::Sopk, "s_movk_i32") => Some(simm),
+            (Enc::Sop2, "s_bfm_b32") => a.zip(b).map(|(a, b)| ((1u32 << (a & 31)).wrapping_sub(1)) << (b & 31)),
+            (Enc::Sop2, "s_or_b32") => a.zip(b).map(|(a, b)| a | b),
+            (Enc::Sop2, "s_and_b32") => a.zip(b).map(|(a, b)| a & b),
+            (Enc::Sop2, "s_lshl_b32") => a.zip(b).map(|(a, b)| a << (b & 31)),
+            _ => None,
+        };
+        if let Some(v) = v {
+            c.konst.insert(d, v);
         }
     }
     writeln!(c.body, "    s{d} = {expr};").unwrap();
@@ -841,8 +969,18 @@ fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
         x => return refuse(format!("{name}: image descriptor s{srsrc} is {x:?}")),
     };
     let q = match c.sym.get(&ssamp).copied() {
-        Some(Sym::HeapDesc(h, 0, true)) => format!("hd{h}"),
-        x => return refuse(format!("{name}: sampler s{ssamp} is {x:?} (static samplers not lifted yet)")),
+        Some(Sym::HeapDesc(h, 0, true)) => format!("SamplerDescriptorHeap[hd{h}]"),
+        None if (0..4).all(|k| c.konst.contains_key(&(ssamp + k))) => {
+            let w: Vec<u32> = (0..4).map(|k| c.konst[&(ssamp + k)]).collect();
+            let st = static_sampler(&c.statics, &w).map_err(|e| format!("{name}: {e}"))?;
+            let n = format!("ss{}_{}", st.reg, st.space);
+            let decl = format!("SamplerState {n} : register(s{}, space{});", st.reg, st.space);
+            if !c.decls.contains(&decl) {
+                c.decls.push(decl);
+            }
+            n
+        }
+        x => return refuse(format!("{name}: sampler s{ssamp} is {x:?}")),
     };
     let call = match (bias, lod) {
         (false, None) => format!("Sample(q_, {uv})"),
@@ -854,8 +992,8 @@ fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
     // zeros: the sample runs only for a real host slot.
     let heap = t.starts_with("((").then(|| t[t.find("hd").unwrap()..t.len() - 2].to_string());
     match &heap {
-        Some(hd) => writeln!(c.body, "    {{ float4 r_ = 0.0f; if ({hd} != 0xffffffffu) {{ {tex}<float4> t_ = ResourceDescriptorHeap[{hd}]; SamplerState q_ = SamplerDescriptorHeap[{q}]; r_ = t_.{call}; }}").unwrap(),
-        None => writeln!(c.body, "    {{ SamplerState q_ = SamplerDescriptorHeap[{q}]; float4 r_ = {t}.{call};").unwrap(),
+        Some(hd) => writeln!(c.body, "    {{ float4 r_ = 0.0f; if ({hd} != 0xffffffffu) {{ {tex}<float4> t_ = ResourceDescriptorHeap[{hd}]; SamplerState q_ = {q}; r_ = t_.{call}; }}").unwrap(),
+        None => writeln!(c.body, "    {{ SamplerState q_ = {q}; float4 r_ = {t}.{call};").unwrap(),
     }
     let mut k = 0;
     for ch in 0..4 {
@@ -910,6 +1048,124 @@ fn fma_mix(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     }
     let d = c.vdst(dst);
     writeln!(c.body, "    {d} = {e};").unwrap();
+    Ok(())
+}
+
+/// The root signature's static sampler an S# built from constants stands for: the one whose
+/// address modes, filters, reduction and comparison match (RDNA 2 guide 8.2.7 Table 46 for the
+/// S#; D3D12_STATIC_SAMPLER_DESC for the other side). Exactly one must match.
+fn static_sampler<'a>(st: &'a [crate::rootsig::Sampler], w: &[u32]) -> Result<&'a crate::rootsig::Sampler, String> {
+    let clamp = |k: u32| w[0] >> (3 * k) & 7;
+    let (unnorm, cmp, reduction) = (w[0] >> 15 & 1, w[0] >> 12 & 7, w[0] >> 29 & 3);
+    let (mag, min, mip) = (w[2] >> 20 & 3, w[2] >> 22 & 3, w[2] >> 26 & 3);
+    if unnorm != 0 {
+        return refuse("an S# with unnormalized coordinates");
+    }
+    let ok = |s: &crate::rootsig::Sampler| {
+        // D3D12_TEXTURE_ADDRESS_MODE 1..5 -> S# clamp: wrap 0, mirror 1, clamp 2, border 6, mirror once 3.
+        let addr = |m: u32| match m { 1 => 0, 2 => 1, 3 => 2, 4 => 6, 5 => 3, _ => 99 };
+        let f = s.filter;
+        let aniso = f & 0x40 != 0;
+        let lin = |b: u32| if aniso { 3 } else if f >> b & 1 == 1 { 1 } else { 0 };
+        let d3d_red = f >> 7 & 3; // 0 standard, 1 comparison, 2 minimum, 3 maximum
+        let red_ok = match d3d_red { 0 | 1 => reduction == 0, 2 => reduction == 1, _ => reduction == 2 };
+        let cmp_ok = if d3d_red == 1 { s.compare >= 1 && cmp == s.compare - 1 } else { true };
+        // LODs: S# min/max lod u4.8 (word 1 bits 11:0, 23:12), bias s6.8 (word 2 bits 13:0).
+        let u48 = |x: f32| (x.clamp(0.0, 4095.0 / 256.0) * 256.0) as u32;
+        let bias = ((w[2] & 0x3fff) << 18) as i32 >> 18;
+        (0..3).all(|k| clamp(k) == addr(s.address[k as usize]))
+            && (w[1] & 0xfff) == u48(s.min_lod)
+            && (w[1] >> 12 & 0xfff) == u48(s.max_lod)
+            && bias == (s.mip_bias * 256.0) as i32
+            && mag == lin(2)
+            && min == lin(4)
+            && mip == if f & 1 == 1 { 2 } else { 1 }
+            && red_ok
+            && cmp_ok
+    };
+    let m: Vec<&crate::rootsig::Sampler> = st.iter().filter(|s| ok(s)).collect();
+    // Several matches that differ only in their register are the same sampler: take the first.
+    let same = |a: &crate::rootsig::Sampler, b: &crate::rootsig::Sampler| (a.filter, a.address, a.compare, a.anisotropy, a.border, a.mip_bias, a.min_lod, a.max_lod) == (b.filter, b.address, b.compare, b.anisotropy, b.border, b.mip_bias, b.min_lod, b.max_lod);
+    match m[..] {
+        [one, ..] if m.iter().all(|x| same(x, one)) => Ok(one),
+        _ => refuse(format!("an S# from constants ({:08x} {:08x} {:08x} {:08x}) matches {} of {} static samplers", w[0], w[1], w[2], w[3], m.len(), st.len())),
+    }
+}
+
+/// IMAGE_STORE (RDNA 2 guide 12.17 and 8.2: store to the largest mip of the view; address as
+/// unsigned integers x, y, z or slice by DIM; DMASK picks which components come from consecutive
+/// VGPRs, missing components get 0). The view is a UAV from a user table or the view heap.
+/// ponytail: the data goes out as float4, right for float and normalized formats; an integer
+/// format would need uint4 (the format is the view's, known only to gfx at run time).
+fn mimg_store(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    let name = i.name().unwrap();
+    let (nsa, dim, dmask) = (i.f(2, 1), i.f(5, 3), i.f(11, 8));
+    let (r128, tfe, lwe) = (i.f(15, 15), i.f(16, 16), i.f(17, 17));
+    let (vaddr, vdata, srsrc, a16, d16) = (i.f(39, 32), i.f(47, 40), i.f(52, 48) * 4, i.f(62, 62), i.f(63, 63));
+    if r128 | tfe | lwe | a16 | d16 != 0 {
+        return refuse(format!("{name} with r128, tfe, lwe, a16 or d16"));
+    }
+    let (tex, n) = match dim {
+        0 => ("RWTexture1D", 1),
+        1 => ("RWTexture2D", 2),
+        2 => ("RWTexture3D", 3),
+        4 => ("RWTexture1DArray", 2),
+        5 => ("RWTexture2DArray", 3),
+        _ => return refuse(format!("{name} of dimension {dim}")),
+    };
+    let regs: Vec<u32> = if nsa == 0 { (0..n).map(|k| vaddr + k).collect() } else { std::iter::once(vaddr).chain((0..n - 1).map(|k| i.w[2 + k as usize / 4] >> (8 * (k % 4)) & 0xff)).collect() };
+    let mut a = Vec::new();
+    for r in regs {
+        a.push(c.src(256 + r, None)?);
+    }
+    let at = if n == 1 { a[0].clone() } else { format!("uint{n}({})", a.join(", ")) };
+    let mut comp = Vec::new();
+    let mut k = 0;
+    for ch in 0..4 {
+        if dmask >> ch & 1 == 1 {
+            comp.push(format!("asfloat({})", c.src(256 + vdata + k, None)?));
+            k += 1;
+        } else {
+            comp.push("0.0f".to_string());
+        }
+    }
+    let val = format!("float4({})", comp.join(", "));
+    match c.sym.get(&srsrc).copied() {
+        Some(Sym::Desc(b, 0)) if c.bindings[b].kind == 0x303 => {
+            let bind = c.bindings[b].clone();
+            let (_, space, _) = range_of(c, &bind, Range::Uav)?;
+            let u = format!("ux{}_{}", bind.register, space);
+            let decl = format!("{tex}<float4> {u} : register(u{}, space{space});", bind.register);
+            if c.decls.iter().any(|d| d.contains(&format!(" {u} :")) && *d != decl) {
+                return refuse(format!("{name}: u{} space{space} used as two image types", bind.register));
+            }
+            if !c.decls.contains(&decl) {
+                c.decls.push(decl);
+            }
+            writeln!(c.body, "    {u}[{at}] = {val};").unwrap();
+        }
+        Some(Sym::HeapDesc(h, 0, false)) => {
+            writeln!(c.body, "    if (hd{h} != 0xffffffffu) {{ {tex}<float4> u_ = ResourceDescriptorHeap[hd{h}]; u_[{at}] = {val}; }}").unwrap();
+        }
+        x => return refuse(format!("{name}: image descriptor s{srsrc} is {x:?}")),
+    }
+    Ok(())
+}
+
+/// Lane exchange: every thread of the group writes `val` at its flat index and reads lane
+/// `from` (an HLSL expression of gi). The console's lanes are the flat thread index mod the wave
+/// size (threads fill waves in flat order; inferred, the standard layout), and the 16-lane rows
+/// DPP16 and permlane work in never cross a wave, so wave32 and wave64 agree. Needs every thread
+/// present: outside branches, in a compute group of whole rows.
+fn exchange(c: &mut Ctx, name: &str, val: &str, row: u32) -> Result<(), String> {
+    if c.group == 0 || c.group % row != 0 {
+        return refuse(format!("{name}: lane exchange outside a compute group of whole {row}-lane rows"));
+    }
+    if !c.cond.is_empty() {
+        return refuse(format!("{name}: lane exchange inside a branch"));
+    }
+    c.exchange = true;
+    writeln!(c.body, "    GroupMemoryBarrierWithGroupSync(); lane_x[gi] = {val}; GroupMemoryBarrierWithGroupSync();").unwrap();
     Ok(())
 }
 
@@ -1055,13 +1311,13 @@ pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
 }
 
 pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
-    if p.stage != PIXEL && p.stage != VERTEX {
+    if p.stage != PIXEL && p.stage != VERTEX && p.stage != COMPUTE {
         return refuse(format!("stage {} is not in slice 1", crate::census::STAGES[p.stage as usize]));
     }
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
         sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
-        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new() };
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0 };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
@@ -1072,6 +1328,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
         }
         c.bindings = lay.bindings.clone();
         c.params = rs.params.clone();
+        c.statics = rs.samplers.clone();
         // Root descriptors (layout kind 0x100): the 64-bit address of the root SRV or UAV whose
         // register is w3, in user registers base + byte 2 of w5 and the next.
         if let Some(base) = layout::table_base(p.stage) {
@@ -1121,6 +1378,42 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
         let d = c.vdst(0);
         writeln!(c.body, "    {d} = vid;").unwrap();
     }
+    // Compute launch state (RDNA 2 guide 3.12): user registers, then the thread-group id x/y/z
+    // for each enabled one; v0..v2 = the thread id in the group. The enables come from the
+    // store's dispatch blob word 6, read as COMPUTE_PGM_RSRC2 (user_sgpr 5:1, tgid_x/y/z_en
+    // 7/8/9, tg_size_en 10, tidig_comp_cnt 12:11; AMD register spec, inferred from the data).
+    // Word 5 is COMPUTE_PGM_RSRC1: fp32 denormals must be flushed (the DXC flag), IEEE mode off
+    // (amd_min/max), DX10 clamp on (saturate of NaN is 0).
+    let numthreads = if p.stage == COMPUTE {
+        let nt = env.numthreads.ok_or("compute program without a thread-group size (PSV0)")?;
+        let b = p.extra.first().filter(|b| b.len() >= 28).ok_or("compute program without its dispatch blob")?;
+        let w = |k: usize| u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
+        let (r1, r2) = (w(5), w(6));
+        if r1 >> 16 & 3 != 0 || r1 >> 23 & 1 != 0 || r1 >> 21 & 1 != 1 {
+            return refuse(format!("compute float mode {:#x} (fp32 denormals kept, IEEE mode or no DX10 clamp)", r1 >> 12 & 0xff));
+        }
+        if r2 >> 10 & 1 != 0 {
+            return refuse("compute program reading its thread-group size register (tg_size_en)");
+        }
+        let mut r = r2 >> 1 & 0x1f;
+        for (k, ch) in ["x", "y", "z"].iter().enumerate() {
+            if r2 >> (7 + k) & 1 == 1 {
+                c.sym.remove(&r);
+                c.written_s.insert(r);
+                c.max_s = c.max_s.max(r);
+                writeln!(c.body, "    s{r} = gid.{ch};").unwrap();
+                r += 1;
+            }
+        }
+        for k in 0..=(r2 >> 11 & 3).min(2) {
+            let d = c.vdst(k);
+            writeln!(c.body, "    {d} = tid.{};", ["x", "y", "z"][k as usize]).unwrap();
+        }
+        c.group = nt[0] * nt[1] * nt[2];
+        Some(nt)
+    } else {
+        None
+    };
     let mut ended = false;
     let mut ops = BTreeSet::new();
     for i in &code {
@@ -1172,6 +1465,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
             Enc::Exp => export(&mut c, i, p.stage)?,
             Enc::Vopc => return refuse("vector compare (writes vcc or exec)"),
             Enc::Mubuf => mubuf(&mut c, i)?,
+            Enc::Mimg if name == "image_store" => mimg_store(&mut c, i)?,
             Enc::Mimg => mimg(&mut c, i, p.stage)?,
             Enc::Mtbuf | Enc::Ds | Enc::Flat | Enc::Global | Enc::Scratch => {
                 return refuse(format!("memory: {name} (resource layout not lifted yet)"))
@@ -1200,7 +1494,9 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     if c.slot_remap {
         writeln!(h, "ByteAddressBuffer lane_c_slot : register(t2, space{LANE_C_SPACE});").unwrap();
     }
-    let ins = if vid {
+    let ins = if numthreads.is_some() {
+        "uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex".to_string()
+    } else if vid {
         "uint vid : SV_VertexID".to_string()
     } else if c.attrs.is_empty() {
         String::new()
@@ -1223,6 +1519,12 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     }
     // A pixel program with no colour export (null export only) declares no colour output.
     let void = c.outs.is_empty();
+    if let Some([x, y, z]) = numthreads {
+        if c.exchange {
+            writeln!(h, "groupshared uint lane_x[{}];", x * y * z).unwrap();
+        }
+        writeln!(h, "[numthreads({x}, {y}, {z})]").unwrap();
+    }
     if void {
         writeln!(h, "void main({ins}) {{").unwrap();
     } else {
@@ -1249,7 +1551,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     h.push_str(&c.body);
     writeln!(h, "{}}}", if void { "" } else { "    return o;\n" }).unwrap();
     let outputs = c.outs.iter().map(|(decl, field)| (field.clone(), decl.clone())).collect();
-    Ok(Lifted { hlsl: h, profile: if p.stage == PIXEL { "ps_6_6" } else { "vs_6_6" }, ops, void, outputs })
+    Ok(Lifted { hlsl: h, profile: match p.stage { PIXEL => "ps_6_6", COMPUTE => "cs_6_6", _ => "vs_6_6" }, ops, void, outputs })
 }
 
 #[cfg(test)]
