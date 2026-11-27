@@ -144,39 +144,39 @@ fn place(s: &Shape, sub: u32) -> Option<(usize, usize)> {
     (slice < s.arrays).then(|| (level as usize, slice as usize * s.slice + s.levels[level as usize].start))
 }
 
-/// Writes linear `src` (`pitch` bytes a row of elements) as level `level` at `dst`, the start
-/// of that level's span.
-fn write(s: &Shape, level: usize, dst: *mut u8, src: *const u8, pitch: usize) {
+/// Writes linear `src` (`pitch` bytes a row of elements, `plane` bytes a plane of a volume)
+/// as level `level` at `dst`, the start of that level's span.
+fn write(s: &Shape, level: usize, dst: *mut u8, src: *const u8, pitch: usize, plane: usize) {
     let l = &s.levels[level];
-    let src = unsafe { std::slice::from_raw_parts(src, (l.h.max(1) - 1) * pitch + l.w * s.pattern.bpe) };
+    let src = unsafe { std::slice::from_raw_parts(src, (l.d - 1) * plane + (l.h.max(1) - 1) * pitch + l.w * s.pattern.bpe) };
     let dst = unsafe { std::slice::from_raw_parts_mut(dst, l.len) };
-    layout::tile_level(s.pattern, l, src, pitch, dst);
+    layout::tile_level(s.pattern, l, src, pitch, plane, dst);
     COPIES.hit();
 }
 
 /// +0x40 (X-391): (texture base, plane 0, subresource, linear source, row pitch, slice pitch):
 /// the subresource written into its place in the whole texture. The row pitch is the bytes
 /// of a row of elements (block rows for BC: inferred from the game's x4).
-extern "system" fn copy_into(p: *mut c_void, base: *mut u8, plane: u32, sub: u32, src: *const u8, row_pitch: u32, _slice_pitch: u32) -> Hr {
+extern "system" fn copy_into(p: *mut c_void, base: *mut u8, plane: u32, sub: u32, src: *const u8, row_pitch: u32, slice_pitch: u32) -> Hr {
     let c = unsafe { this(p) };
     let Some((level, off)) = place(&c.shape, sub).filter(|_| plane == 0) else {
         host::log!("xg: copy of plane {plane} subresource {sub} into a texture of {} levels x {} slices", c.shape.mips, c.shape.arrays);
         host::stop!("xg: a copy into a plane or subresource the texture does not have");
     };
-    write(&c.shape, level, unsafe { base.add(off) }, src, row_pitch as usize);
+    write(&c.shape, level, unsafe { base.add(off) }, src, row_pitch as usize, slice_pitch as usize);
     crate::wire::xg_wrote(base as u64, &[sub]);
     S_OK
 }
 
 /// +0x48 (X-391): (the level's own buffer, plane 0, subresource, 0, linear source, row pitch,
 /// slice pitch): the level written at the buffer's start (the buffer is the level's size).
-extern "system" fn copy_level(p: *mut c_void, dst: *mut u8, plane: u32, sub: u32, _zero: usize, src: *const u8, row_pitch: u32, _slice_pitch: u32) -> Hr {
+extern "system" fn copy_level(p: *mut c_void, dst: *mut u8, plane: u32, sub: u32, _zero: usize, src: *const u8, row_pitch: u32, slice_pitch: u32) -> Hr {
     let c = unsafe { this(p) };
     let Some((level, _)) = place(&c.shape, sub).filter(|_| plane == 0) else {
         host::log!("xg: level copy of plane {plane} subresource {sub} into a texture of {} levels x {} slices", c.shape.mips, c.shape.arrays);
         host::stop!("xg: a level copy of a plane or subresource the texture does not have");
     };
-    write(&c.shape, level, dst, src, row_pitch as usize);
+    write(&c.shape, level, dst, src, row_pitch as usize, slice_pitch as usize);
     SEPARATE.hit();
     S_OK
 }
@@ -296,7 +296,7 @@ mod tests {
         let p = layout::console(5, 8).unwrap();
         for (i, l) in levels.iter().enumerate() {
             let mut back = vec![0u8; l.w * l.h * 8];
-            layout::detile_level(p, l, &tex[l.start..l.start + l.len], &mut back, l.w * 8);
+            layout::detile_level(p, l, &tex[l.start..l.start + l.len], &mut back, l.w * 8, 0);
             assert!(back == lin[i], "level {i} round trip");
         }
         // +0x48: level 1 into its own buffer.
