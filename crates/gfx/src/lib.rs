@@ -366,6 +366,10 @@ struct Pre {
     waiting: Mutex<Vec<(u64, Arc<Held>)>>,
     /// Queues: the worker that keeps this queue's work in order behind a held submit (slot 74).
     worker: OnceLock<Worker>,
+    /// Fences: the cell the game reads the completed value from (slot 12), kept current.
+    cell: OnceLock<usize>,
+    /// Lists: timestamp pages this recording wrote (slot 72); queues: those submitted, by value.
+    stamp_pages: Mutex<Vec<(u64, StampPage)>>,
     /// Lists: submissions of this list queued on a worker, not yet given to the real queue.
     queued: AtomicU64,
     /// Queues: fences this queue waits on before its next execute (`wait_before_next_submits`).
@@ -539,6 +543,7 @@ pub fn release_after_recorded(items: Vec<ID3D12Resource>) {
 fn drain() {
     for &q in QUEUES.lock().unwrap().iter() {
         let p = pre(q as *mut c_void);
+        deliver_stamps(p);
         let mut waiting = p.waiting.lock().unwrap();
         if !waiting.is_empty() {
             let done = unsafe { p.fence.get().unwrap().GetCompletedValue() };
@@ -728,7 +733,7 @@ fn build(k: usize) -> Box<[usize]> {
             (74, list_wait_memory as *const () as usize),
             (146, list_enhanced_barriers as *const () as usize),
         ],
-        Kind::Fence => &[(8, fence_completed as *const () as usize), (9, fence_set_event as *const () as usize), (10, fence_signal as *const () as usize)],
+        Kind::Fence => &[(8, fence_completed as *const () as usize), (9, fence_set_event as *const () as usize), (10, fence_signal as *const () as usize), (12, fence_value_cell as *const () as usize)],
         Kind::Heap => &[(9, heap_cpu_start as *const () as usize), (10, heap_gpu_start as *const () as usize)],
         Kind::Resource => &[(8, resource_map as *const () as usize), (9, resource_unmap as *const () as usize), (10, resource_desc as *const () as usize), (11, resource_gpu_address as *const () as usize)],
         Kind::RootSig | Kind::Pipeline | Kind::CmdSig | Kind::QueryHeap => &[],
@@ -1300,7 +1305,7 @@ unsafe extern "system" fn dev_allocation_info(out: *mut D3D12_RESOURCE_ALLOCATIO
     let ds: Vec<D3D12_RESOURCE_DESC> = unsafe { params(descs, n) }
         .into_iter()
         .map(|d| {
-            let d1 = pc_desc1(&D3D12_RESOURCE_DESC1 { Flags: d.Flags, ..Default::default() });
+            let d1 = pc_desc1(&D3D12_RESOURCE_DESC1 { Flags: d.Flags, Format: d.Format, Dimension: d.Dimension, ..Default::default() });
             D3D12_RESOURCE_DESC { Flags: d1.Flags, Layout: pc_layout(d.Dimension, d.Layout), ..d }
         })
         .collect();
@@ -1466,7 +1471,7 @@ unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const 
     let mut real = std::ptr::null_mut();
     let pd = unsafe { *desc };
     let game = GameDesc(pd);
-    let flags1 = pc_desc1(&D3D12_RESOURCE_DESC1 { Flags: pd.Flags, ..Default::default() }).Flags;
+    let flags1 = pc_desc1(&D3D12_RESOURCE_DESC1 { Flags: pd.Flags, Format: pd.Format, Dimension: pd.Dimension, ..Default::default() }).Flags;
     let pd = D3D12_RESOURCE_DESC { Flags: flags1, Layout: pc_layout(pd.Dimension, pd.Layout), ..pd };
     let desc = &pd as *const D3D12_RESOURCE_DESC;
     let hr = unsafe {
@@ -1509,8 +1514,21 @@ fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
             host::log!("gfx: console resource flags {extra:#x} dropped (no PC meaning)");
         }
     }
-    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(d.Flags.0 & PC_RESOURCE_FLAGS), Layout: pc_layout(d.Dimension, d.Layout), ..*d }
+    let mut flags = d.Flags.0 & PC_RESOURCE_FLAGS;
+    // The console's depth and stencil surfaces may also be unordered-access; the PC's may not.
+    // The flag goes (counted); an unordered view of one is then a debug-layer stop by name.
+    if flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 && DEPTH_STENCIL_FORMATS.contains(&d.Format.0) {
+        if DEPTH_UAV_DROPPED.hit() == 1 {
+            host::log!("gfx: a depth or stencil texture (format {}) asked for unordered access: dropped (the PC has none)", d.Format.0);
+        }
+        flags &= !D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+    }
+    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(flags), Layout: pc_layout(d.Dimension, d.Layout), ..*d }
 }
+
+/// Depth and stencil formats (typeless families and their depth and stencil views).
+const DEPTH_STENCIL_FORMATS: [i32; 10] = [19, 20, 21, 22, 40, 44, 45, 46, 47, 55];
+static DEPTH_UAV_DROPPED: host::Counter = host::Counter::new("gfx: depth or stencil textures asking for unordered access (flag dropped: the PC has none)");
 
 // exe: X-346..X-349
 /// A texture's layout on the PC: the console's (0x100 | its tiling mode, and the small values the
@@ -1545,6 +1563,8 @@ unsafe extern "system" fn dev_create_committed3(this: *mut c_void, props: *const
         Err(e) => return e.code(),
     };
     let mut real = std::ptr::null_mut();
+    let ours = casts(&d);
+    let (ncast, cast) = if ncast == 0 && !ours.is_empty() { (ours.len() as u32, ours.as_ptr()) } else { (ncast, cast) };
     let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, flags, &d, layout, clear, real_of(session), ncast, cast, &ID3D12Resource::IID, &mut real) };
     if hr.is_err() {
         host::log!("gfx: committed resource (3) failed {hr:?}: dim {} {}x{}x{} levels {} format {} flags {:#x} heap {} layout {}",
@@ -2076,6 +2096,7 @@ fn drain_queue(q: *mut c_void) {
     host::meter::wait_ours(start.elapsed().as_secs_f64() * 1000.0);
 }
 
+static RESETS_WAITED: host::Counter = host::Counter::new("gfx: list resets that waited for their queued submission (ours)");
 static QUEUED_WORK: host::Counter = host::Counter::new("gfx: queue work kept in order on a queue worker (behind a held submit)");
 static QUEUE_DRAINS: host::Counter = host::Counter::new("gfx: game calls that waited for a queue worker to finish (ours)");
 
@@ -2100,7 +2121,7 @@ fn wait_gate(at: usize, value: u64) {
 }
 
 static LIST_MARKERS: host::Counter = host::Counter::new("gfx: GPU breadcrumb markers (list slot 71; not written: nothing reads them)");
-static LIST_TIMESTAMPS: host::Counter = host::Counter::new("gfx: end-of-pipe timestamps to a game address (list slot 72; not written: they read as 0)");
+static LIST_TIMESTAMPS: host::Counter = host::Counter::new("gfx: end-of-pipe timestamps to a game address (list slot 72)");
 
 // exe: X-438
 /// List slot 71: (list, address, u32 value, 0, u32 mode 0), a 32-bit marker into the frame's
@@ -2112,12 +2133,84 @@ unsafe extern "system" fn list_slot71(_this: *mut c_void, _at: usize, _value: u3
 
 // exe: X-439, X-440
 /// List slot 72: (list, address, 0, 0, u32 mode 1), an end-of-pipe timestamp written to a query
-/// object's slot (query kind 2).
-// ponytail: not written, the game reads a GPU time of 0; the faithful form is a TIMESTAMP query
-// resolved to a readback page and copied to the address at the list's fence.
-unsafe extern "system" fn list_timestamp_to(_this: *mut c_void, _at: usize, _x: usize, _y: usize, _mode: u32) -> HRESULT {
+/// object's slot (query kind 2): a TIMESTAMP query resolved to a read-back page of the list's,
+/// and its 8 bytes copied to the address once the submission has completed.
+unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, _x: usize, _y: usize, _mode: u32) -> HRESULT {
     LIST_TIMESTAMPS.hit();
+    let (v, r) = unsafe { pc::<List>(this) };
+    if unsafe { (v.base__.GetType)(r) } == D3D12_COMMAND_LIST_TYPE_COPY {
+        host::stop!("gfx: a timestamp to an address on a copy list (copy-queue timestamps not checked)");
+    }
+    let mut pages = pre(this).stamp_pages.lock().unwrap();
+    if pages.last().is_none_or(|(_, s)| s.outs.len() as u32 == STAMPS_PER_PAGE) {
+        match StampPage::new() {
+            Some(s) => pages.push((0, s)),
+            None => host::stop!("gfx: a timestamp page could not be made"),
+        }
+    }
+    let s = &mut pages.last_mut().unwrap().1;
+    let i = s.outs.len() as u32;
+    s.outs.push(at);
+    unsafe {
+        (v.EndQuery)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, i);
+        (v.ResolveQueryData)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, i, 1, s.back.as_raw(), i as u64 * 8);
+    }
     S_OK
+}
+
+const STAMPS_PER_PAGE: u32 = 64;
+
+/// Timestamps of one recording: a query heap, the read-back buffer they resolve to, and the game
+/// address each one goes to.
+struct StampPage {
+    heap: ID3D12QueryHeap,
+    back: ID3D12Resource,
+    outs: Vec<usize>,
+}
+
+impl StampPage {
+    fn new() -> Option<StampPage> {
+        let dev = device()?;
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        unsafe { dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: STAMPS_PER_PAGE, NodeMask: 0 }, &mut heap) }.ok()?;
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: STAMPS_PER_PAGE as u64 * 8, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+        };
+        let mut back: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back) }.ok()?;
+        STAMP_PAGES.hit();
+        Some(StampPage { heap: heap?, back: back?, outs: Vec::new() })
+    }
+}
+
+static STAMP_PAGES: host::Counter = host::Counter::new("gfx: timestamp pages made (list slot 72)");
+static STAMPS_DELIVERED: host::Counter = host::Counter::new("gfx: timestamps copied to their game address after their submission");
+
+/// Copy the timestamps of every completed submission of this queue to their game addresses.
+fn deliver_stamps(q: &Pre) {
+    let Some(fence) = q.fence.get() else { return };
+    let mut pages = q.stamp_pages.lock().unwrap();
+    if pages.is_empty() {
+        return;
+    }
+    let done = unsafe { fence.GetCompletedValue() };
+    pages.retain(|(value, s)| {
+        if *value > done {
+            return true;
+        }
+        let mut p = std::ptr::null_mut();
+        let n = s.outs.len();
+        if unsafe { s.back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: n * 8 }), Some(&mut p)) }.is_ok() {
+            for (i, &at) in s.outs.iter().enumerate() {
+                unsafe { std::ptr::write_unaligned(at as *mut u64, std::ptr::read((p as *const u64).add(i))) };
+            }
+            unsafe { s.back.Unmap(0, Some(&D3D12_RANGE::default())) };
+            STAMPS_DELIVERED.add(n as u64);
+        }
+        false
+    });
 }
 
 #[allow(dead_code)]
@@ -2229,6 +2322,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     let mut real = std::ptr::null_mut();
     let mut parts = None;
     let mut own_home = 0u64;
+    let cast = casts(&d);
     // A streamed texture: `stream` made it at the use above and registered it as the address's home.
     let streamed = match mem::home(va) {
         Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == d.Dimension => Some(h.resource),
@@ -2244,7 +2338,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
         None => match mem::resource_made(va, len, d.Flags) {
         mem::ResourceHome::Card => {
             let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-            let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut real) };
+            let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
             if hr.is_ok() {
                 mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
             }
@@ -2262,7 +2356,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
                 host::log!("gfx: texture at {va:#x} ({}x{}, format {}) at offset {offset:#x} of its piece", d.Width, d.Height, d.Format.0);
                 host::stop!("gfx: a texture in a piece on the card off Direct3D 12's 64 KiB placement line");
             }
-            unsafe { (Interface::vtable(&dev).CreatePlacedResource2)(dev.as_raw(), heap.as_raw(), offset, &d, layout, clear, 0, std::ptr::null(), &ID3D12Resource::IID, &mut real) }
+            unsafe { (Interface::vtable(&dev).CreatePlacedResource2)(dev.as_raw(), heap.as_raw(), offset, &d, layout, clear, cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) }
         }
         mem::ResourceHome::InPlace => match (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER).then(|| mem::resource_spans(va, d.Width)).flatten() {
             // A buffer over several of mem's parts (the graphics heap's, X-216): one real resource per part.
@@ -2279,7 +2373,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             None if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && mem::home(va).is_some() => {
                 IN_PLACE_TEXTURES.hit();
                 let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut real) };
+                let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
                 if hr.is_ok() {
                     mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
                     own_home = len;
@@ -2433,6 +2527,7 @@ fn submit(this: usize, game: &[usize]) {
         for &l in game {
             open.retain(|&o| o != l as usize);
             waiting.extend(std::mem::take(&mut *pre(l).held.lock().unwrap()).into_iter().map(|h| (value, h)));
+            q.stamp_pages.lock().unwrap().extend(std::mem::take(&mut *pre(l).stamp_pages.lock().unwrap()).into_iter().map(|(_, s)| (value, s)));
         }
     }
     drain();
@@ -2555,6 +2650,41 @@ unsafe extern "system" fn fence_set_event(this: *mut c_void, value: u64, event: 
         (v.SetEventOnCompletion)(r, value, event)
     }
 }
+static FENCE_CELLS: host::Counter = host::Counter::new("gfx: fence value cells the game reads (fence slot 12), each kept by a watcher thread");
+
+// exe: X-458, X-459, X-460, X-461
+/// Fence slot 12: the address of a u64 that always holds the fence's completed value (the game's
+/// only source: it reads it, MWAITX on it, and takes -1 as device removed). One 64-byte line per
+/// fence, kept current by a thread of ours that sleeps on the fence's event for the next value.
+unsafe extern "system" fn fence_value_cell(this: *mut c_void) -> *mut u64 {
+    *pre(this).cell.get_or_init(|| {
+        FENCE_CELLS.hit();
+        let line = Box::leak(Box::new(Line([0; 8])));
+        let cell = &mut line.0[0] as *mut u64 as usize;
+        let fence = unsafe { typed::<ID3D12Fence>(this).clone() };
+        let at = move |v: u64| unsafe { std::ptr::write_volatile(cell as *mut u64, v) };
+        at(unsafe { fence.GetCompletedValue() });
+        std::thread::Builder::new().name("gfx fence cell".into()).spawn(move || {
+            let event = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.unwrap();
+            loop {
+                let v = unsafe { fence.GetCompletedValue() };
+                at(v);
+                if v == u64::MAX {
+                    // ponytail: removal ends the watch; the game reads -1 and takes its removal path.
+                    return;
+                }
+                if unsafe { fence.SetEventOnCompletion(v + 1, event) }.is_ok() {
+                    unsafe { windows::Win32::System::Threading::WaitForSingleObject(event, 100) };
+                }
+            }
+        }).unwrap();
+        cell
+    }) as *mut u64
+}
+
+#[repr(C, align(64))]
+struct Line([u64; 8]);
+
 unsafe extern "system" fn fence_signal(this: *mut c_void, value: u64) -> HRESULT {
     unsafe {
         let (v, r) = pc::<ID3D12Fence>(this);
@@ -2645,6 +2775,16 @@ unsafe extern "system" fn list_close(this: *mut c_void) -> HRESULT {
     }
 }
 unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipeline: *mut c_void) -> HRESULT {
+    // A submission of this list still on a queue worker must reach the real queue first (a real
+    // list may be reset only once executed). A wait of ours, metered.
+    if pre(this).queued.load(Acquire) > 0 {
+        let start = std::time::Instant::now();
+        while pre(this).queued.load(Acquire) > 0 {
+            std::thread::yield_now();
+        }
+        RESETS_WAITED.hit();
+        host::meter::wait_ours(start.elapsed().as_secs_f64() * 1000.0);
+    }
     opened(this);
     let p = pre(this);
     // A reset ends the last recording: submitted (its holds went to the queue) or discarded.
@@ -2657,6 +2797,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
         d.vbs = Default::default();
     }
     p.memory_waits.lock().unwrap().clear();
+    p.stamp_pages.lock().unwrap().clear();
     let hr = unsafe {
         let (v, r) = pc::<List>(this);
         (v.Reset)(r, real_of(alloc), real_of(pipeline))
@@ -2901,6 +3042,18 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
         (v.ResourceBarrier)(r, raw.len() as u32, raw.as_ptr() as *const D3D12_RESOURCE_BARRIER)
     }
 }
+/// The formats a texture may be viewed as (the console casts any of the same size; lane E's
+/// textures.rs): none for buffers and stencil formats.
+fn casts(d: &D3D12_RESOURCE_DESC1) -> Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> {
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        return Vec::new();
+    }
+    castable_formats(d.Format, d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0)
+}
+fn cast_ptr(c: &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT]) -> *const windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
+    if c.is_empty() { std::ptr::null() } else { c.as_ptr() }
+}
+
 /// A game resource description (plain data).
 #[derive(Clone, Copy)]
 struct GameDesc(D3D12_RESOURCE_DESC);
@@ -2926,10 +3079,12 @@ unsafe extern "system" fn resource_desc(this: *mut c_void, out: *mut D3D12_RESOU
     out
 }
 
-static CONSOLE_LAYOUTS: host::Counter = host::Counter::new("gfx: console barrier layout 31 taken as COMMON (theory; C-18 open)");
+static CONSOLE_LAYOUTS: host::Counter = host::Counter::new("gfx: barrier layout 31 (direct-queue read, compute-accessible) taken as COMMON (this runtime lacks it)");
 
-/// A texture barrier layout: Direct3D 12's own (0..=30, UNDEFINED), or the console's 31 (seen
-/// after a render target with no access after it), taken as COMMON until the ledger says.
+// exe: X-454, X-455, X-456, X-457
+/// A texture barrier layout: the game's values are the PC's. 31 is
+/// DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_ACCESSIBLE, which this runtime does not know: COMMON
+/// gives the same result (perhaps a decompression on the card).
 fn console_layout(l: u32) -> u32 {
     match l {
         0..=30 | u32::MAX => l,
