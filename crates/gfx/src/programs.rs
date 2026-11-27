@@ -176,6 +176,44 @@ fn record(n: u64, progs: &[(&'static str, [u8; 16], usize, &[u8])], refused: Opt
     Lacks(rows)
 }
 
+/// A compute pipeline (slot 62's standard description): the real one, or (skip mode) its lack.
+pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D12RootSignature>) -> Result<ID3D12PipelineState, Lacks> {
+    let n = PIPELINES.hit();
+    let entry = [("CS", digest(cs), cs.len(), cs)];
+    let Some(dxil) = converted(cs) else {
+        if !skip_missing() {
+            host::log!("gfx: compute pipeline {n}: CS program not converted (container {}, {} bytes)", hex(&digest(cs)), cs.len());
+            host::stop!("gfx: a pipeline whose program is not converted yet (diag: VICTORY_MISSING_PROGRAMS=skip)");
+        }
+        MISSING_PIPELINES.hit();
+        host::meter::count("gfx: pipelines with a program missing", 1, false);
+        return Err(record(n, &entry, None));
+    };
+    let d = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(real_root),
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr() as *const _, BytecodeLength: dxil.len() },
+        ..Default::default()
+    };
+    let r = unsafe { dev.CreateComputePipelineState::<ID3D12PipelineState>(&d) };
+    let _ = std::mem::ManuallyDrop::into_inner(d.pRootSignature);
+    match r {
+        Ok(p) => Ok(p),
+        Err(e) => {
+            host::log!("gfx: compute pipeline {n} failed: {e}");
+            if !skip_missing() {
+                host::stop!("gfx: a pipeline Direct3D 12 refused");
+            }
+            let why = match crate::last_debug_error() {
+                t if t.is_empty() => e.to_string(),
+                t => t,
+            };
+            REFUSED_PIPELINES.hit();
+            host::meter::count("gfx: pipelines refused with converted programs", 1, false);
+            Err(record(n, &entry, Some(why)))
+        }
+    }
+}
+
 static FRAME_DRAWS: AtomicU64 = AtomicU64::new(0);
 static FRAME_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 

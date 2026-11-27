@@ -611,7 +611,8 @@ fn build(k: usize) -> Box<[usize]> {
             (61, dev_create_sampler as *const () as usize),
             (74, dev_register_page_pool as *const () as usize),
             (86, dev_create_pipeline as *const () as usize),
-            (67, probe::<67> as *const () as usize),
+            (67, dev_cached_compute as *const () as usize),
+            (62, dev_create_compute as *const () as usize),
             (41, dev_create_command_signature as *const () as usize),
             (48, dev_create_queue_console as *const () as usize),
             (73, dev_create_list_console as *const () as usize),
@@ -1713,6 +1714,41 @@ unsafe extern "system" fn dev_create_pipeline(this: *mut c_void, desc: *const [u
     let stream = unsafe { std::slice::from_raw_parts(ptr as *const u8, size as usize) };
     let root = real_of(u64::from_le_bytes(stream[8..16].try_into().unwrap()) as *mut c_void);
     let o = match programs::make(unsafe { typed::<ID3D12Device>(this) }, stream, root) {
+        Ok(p) => wrap(Kind::Pipeline, p),
+        Err(lacks) => {
+            let o = wrap_raw(Kind::Pipeline, std::ptr::null_mut());
+            let _ = pre(o as *mut c_void).lacks.set(lacks);
+            o
+        }
+    };
+    unsafe { *out = o as *mut c_void };
+    S_OK
+}
+
+static CACHED_COMPUTE: host::Counter = host::Counter::new("gfx: compute pipelines asked from the game's cached descriptions (slot 67: answered failed, the game falls back to slot 62)");
+
+// exe: X-411, X-412, X-413, X-414, X-415
+/// Slot 67: (device, the game's cached console description, IID, out) -> HRESULT. The console's
+/// own form of a cached pipeline; when it fails the game makes the pipeline through slot 62 from
+/// the standard description with the program's container, which gfx answers like slot 86.
+unsafe extern "system" fn dev_cached_compute(_this: *mut c_void, _desc: *const u8, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    CACHED_COMPUTE.hit();
+    if !out.is_null() {
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    E_FAIL
+}
+
+// exe: X-415
+/// Slot 62: (device, D3D12_COMPUTE_PIPELINE_STATE_DESC {root signature, CS container, node mask
+/// 1}, 0, 0, IID, out) -> HRESULT: a compute pipeline from its converted program (programs.rs).
+unsafe extern "system" fn dev_create_compute(this: *mut c_void, desc: *const D3D12_COMPUTE_PIPELINE_STATE_DESC, _a: usize, _b: usize, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    note(Kind::Pipeline, riid);
+    let d = unsafe { &*desc };
+    let root_obj = unsafe { std::ptr::read(&d.pRootSignature as *const _ as *const *mut c_void) };
+    let real_root = (!real_of(root_obj).is_null()).then(|| unsafe { typed::<ID3D12RootSignature>(root_obj).clone() });
+    let cs = unsafe { std::slice::from_raw_parts(d.CS.pShaderBytecode as *const u8, d.CS.BytecodeLength) };
+    let o = match programs::make_compute(unsafe { typed::<ID3D12Device>(this) }, cs, real_root) {
         Ok(p) => wrap(Kind::Pipeline, p),
         Err(lacks) => {
             let o = wrap_raw(Kind::Pipeline, std::ptr::null_mut());
