@@ -23,6 +23,10 @@ const LINE: usize = 2 << 20;
 /// One processor-writable card allocation stays card memory up to about 2,150 MB on this card
 /// (PROBES C, size sweep): a real limit of the card, so the pool is split into heaps of at most 2 GiB.
 const MAX_HEAP: usize = 2 << 30;
+/// Free room kept beside each heap's hole while the fence is up. On WARP it changes nothing: the
+/// first CreateHeap under a fence waits 20-45 s whatever the hole, later ones take 1 ms, and the
+/// heap lands at the hole's low end (`warp_hole_times`). `card_hole_times` asks the same of the card.
+const SLACK: usize = LINE;
 
 static ON_CARD: host::Counter = host::Counter::new("mem: write-only pool moved onto GPU upload heaps (card memory)");
 static ON_UPLOAD: host::Counter = host::Counter::new("mem: write-only pool moved onto upload heaps in PC memory (no GPU upload heaps)");
@@ -56,10 +60,14 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
     let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: WINDOW.0 as _, HighestEndingAddress: (WINDOW.1 - 1) as _, Alignment: LINE };
     let mut p = [crate::address_requirements(&mut req)];
     let dev = DEVICE.lock().unwrap().as_ref().map(|d| d.0.clone());
-    // Only the address is needed when the card takes the pool at once: no stand-in, nothing to carry.
-    let ty = if dev.is_some() { MEM_RESERVE } else { MEM_RESERVE | MEM_COMMIT };
-    let base = unsafe { VirtualAlloc2(None, None, size, ty | VIRTUAL_ALLOCATION_TYPE(0x100000), PAGE_READWRITE.0, Some(&mut p)) as usize };
+    // The pool's range and a slack line after it (see `place`), reserved together.
+    let base = unsafe { VirtualAlloc2(None, None, size + SLACK, MEM_RESERVE | VIRTUAL_ALLOCATION_TYPE(0x100000), PAGE_NOACCESS.0, Some(&mut p)) as usize };
     if base == 0 {
+        return 0;
+    }
+    // Only the address is needed when the card takes the pool at once: no stand-in, nothing to carry.
+    if dev.is_none() && unsafe { VirtualAlloc(Some(base as _), size, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+        release(base);
         return 0;
     }
     *pool = Some(Pool { base, size, heaps: Heaps(Vec::new()), card: false });
@@ -160,7 +168,8 @@ fn upload_heap_type(dev: &ID3D12Device) -> D3D12_HEAP_TYPE {
 }
 
 /// One heap of `len` bytes, a buffer over all of it, mapped: (heap, buffer, processor address).
-fn make_heap(dev: &ID3D12Device, ty: D3D12_HEAP_TYPE, len: usize) -> windows::core::Result<(ID3D12Heap, ID3D12Resource, usize)> {
+/// Also returns the milliseconds of CreateHeap, CreatePlacedResource and Map.
+fn make_heap(dev: &ID3D12Device, ty: D3D12_HEAP_TYPE, len: usize) -> windows::core::Result<(ID3D12Heap, ID3D12Resource, usize, [f64; 3])> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: len as u64,
         Properties: D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() },
@@ -182,15 +191,18 @@ fn make_heap(dev: &ID3D12Device, ty: D3D12_HEAP_TYPE, len: usize) -> windows::co
     };
     let state = if gpu_upload { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_GENERIC_READ };
     unsafe {
+        let t = std::time::Instant::now();
         let mut heap: Option<ID3D12Heap> = None;
         dev.CreateHeap(&desc, &mut heap)?;
+        let t1 = t.elapsed().as_secs_f64() * 1e3;
         let heap = heap.unwrap();
         let mut res: Option<ID3D12Resource> = None;
         dev.CreatePlacedResource(&heap, 0, &buf, state, None, &mut res)?;
+        let t2 = t.elapsed().as_secs_f64() * 1e3;
         let res = res.unwrap();
         let mut p = std::ptr::null_mut();
         res.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut p))?;
-        Ok((heap, res, p as usize))
+        Ok((heap, res, p as usize, [t1, t2 - t1, t.elapsed().as_secs_f64() * 1e3 - t2]))
     }
 }
 
@@ -201,6 +213,8 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
     if ty != D3D12_HEAP_TYPE_GPU_UPLOAD {
         host::log!("mem: write-only pool: this adapter has no GPU upload heaps; upload heaps in PC memory");
     }
+    let t = std::time::Instant::now();
+    let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
     // What the game wrote before the device came, carried over once.
     let blocks: Vec<(usize, Vec<u8>)> = (0..if fresh { 0 } else { size / crate::PAGE })
         .filter_map(|i| {
@@ -210,20 +224,36 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
         .collect();
     let parts = parts(size);
     let min = parts.iter().map(|p| p.1).min().unwrap();
+    let end = base + size + SLACK;
     release(base);
-    for &(off, len) in &parts[1..] {
-        reserve_at(base + off, len);
-    }
-    let fenced = fence(min, base, parts[0].1);
+    let scan_ms = ms(t);
+    let (mut fence_ms, mut unfence_ms, mut n_fenced) = (0.0, 0.0, 0);
+    let mut heap_ms = Vec::new();
     let mut heaps = Vec::new();
     let mut why = None;
     for (i, &(off, len)) in parts.iter().enumerate() {
-        if i > 0 {
-            release(base + off);
+        // This heap's hole: its own range and the slack line after it; the rest held or fenced.
+        let (lo, hi) = (base + off, base + off + len + SLACK);
+        let hold = hi < end && reserve_at(hi, end - hi);
+        let t = std::time::Instant::now();
+        let fenced = fence(min, lo, hi - lo);
+        fence_ms += ms(t);
+        n_fenced += fenced.len();
+        let made = make_heap(dev, ty, len);
+        let t = std::time::Instant::now();
+        for f in fenced {
+            release(f);
         }
-        match make_heap(dev, ty, len) {
-            Ok((h, r, p)) if p == base + off => heaps.push((p, h, r)),
-            Ok((_, _, p)) => {
+        if hold {
+            release(hi);
+        }
+        unfence_ms += ms(t);
+        match made {
+            Ok((h, r, p, tm)) if p == base + off => {
+                heap_ms.push(tm);
+                heaps.push((p, h, r))
+            }
+            Ok((_, _, p, _)) => {
                 why = Some(format!("heap {i} mapped at {p:#x}, not {:#x}", base + off));
                 break;
             }
@@ -233,16 +263,15 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
             }
         }
     }
-    for f in fenced {
-        release(f);
-    }
+    host::log!(
+        "mem: write-only pool placement: carry-over scan {scan_ms:.0} ms; fence of {n_fenced} ranges {fence_ms:.0} ms, released in {unfence_ms:.0} ms; heaps (create, place, map) ms: {}",
+        heap_ms.iter().map(|h| format!("{:.0}/{:.0}/{:.0}", h[0], h[1], h[2])).collect::<Vec<_>>().join(", ")
+    );
     if let Some(why) = why {
         // Back to PC memory at the same address. Everything not yet a heap is free or held.
         drop(heaps);
-        for &(off, _) in &parts[1..] {
-            release(base + off);
-        }
-        let back = unsafe { VirtualAlloc2(None, Some(base as _), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE.0, None) as usize };
+        let back = unsafe { VirtualAlloc2(None, Some(base as _), size + SLACK, MEM_RESERVE, PAGE_NOACCESS.0, None) as usize };
+        let back = if back == base && !unsafe { VirtualAlloc(Some(base as _), size, MEM_COMMIT, PAGE_READWRITE) }.is_null() { back } else { 0 };
         if back != base {
             host::log!("mem: write-only pool: {why}; and its PC memory at {base:#x} could not be taken back");
             host::stop!("mem: write-only pool lost its address");
@@ -297,7 +326,9 @@ pub(crate) mod probe {
         if device_first {
             attach_device(&device(warp));
         }
+        let t = std::time::Instant::now();
         let base = write_only_pool(size);
+        println!("pool made in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
         assert!(base >= WINDOW.0 && base + size <= WINDOW.1 && base % LINE == 0, "pool at {base:#x}");
         unsafe {
             *(base as *mut u64) = 0x5151;
@@ -322,16 +353,100 @@ pub(crate) mod probe {
         // (PROBES C: about 25-45 MB/s from card memory, over 100 from PC memory).
         for (va, _, r) in &h {
             let len = unsafe { r.GetDesc().Width } as usize;
-            for at in [*va, *va + len - (64 << 20)] {
+            // 16 MB a place: at 12 MB/s from card memory the check itself would otherwise take most of the probe.
+            for at in [*va, *va + len - (16 << 20)] {
                 let t = std::time::Instant::now();
-                let s: u64 = unsafe { std::slice::from_raw_parts(at as *const u64, (64 << 20) / 8) }.iter().fold(0, |a, &x| a ^ x);
-                println!("read 64 MB at {at:#x}: {:.0} MB/s ({s:x})", 64.0 / t.elapsed().as_secs_f64());
+                let s: u64 = unsafe { std::slice::from_raw_parts(at as *const u64, (16 << 20) / 8) }.iter().fold(0, |a, &x| a ^ x);
+                println!("read 16 MB at {at:#x}: {:.0} MB/s ({s:x})", 16.0 / t.elapsed().as_secs_f64());
             }
         }
         assert_eq!(crate::home(base as u64).map(|g| g.offset), Some(0), "the pool's home");
         if !warp {
             assert!(POOL.lock().unwrap().as_ref().unwrap().card, "not GPU upload heaps: {}", pool_line());
         }
+    }
+
+    /// Where the time of making a pool heap goes: one 1,100 MiB GPU upload heap made four ways
+    /// (warm-up first), each timed by CreateHeap, CreatePlacedResource and Map.
+    fn heap_times(warp: bool) {
+        let dev = device(warp);
+        let ty = upload_heap_type(&dev);
+        let len = 1100 << 20;
+        let one = |flags: D3D12_HEAP_FLAGS, fenced: bool| {
+            let f = if fenced { fence(len, 0, 0) } else { Vec::new() };
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: len as u64,
+                Properties: D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | flags,
+            };
+            let t = std::time::Instant::now();
+            let mut heap: Option<ID3D12Heap> = None;
+            let r = unsafe { dev.CreateHeap(&desc, &mut heap) };
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            println!("    CreateHeap flags {:#x} fenced {fenced} ({} ranges): {ms:.0} ms, {r:?}", flags.0, f.len());
+            for x in f {
+                release(x);
+            }
+            ms
+        };
+        let warm = one(D3D12_HEAP_FLAG_NONE, false);
+        println!("heap type {ty:?}; CreateHeap of 1100 MiB: first (warm-up) {warm:.0} ms");
+        for (name, flags) in [("zeroed", D3D12_HEAP_FLAG_NONE), ("CREATE_NOT_ZEROED", D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)] {
+            println!("  {name}: free {:.0} ms, fenced {:.0} ms", one(flags, false), one(flags, true));
+        }
+        let (_, _, _, tm) = make_heap(&dev, ty, len).unwrap();
+        println!("  make_heap (create/place/map): {:.0}/{:.0}/{:.0} ms", tm[0], tm[1], tm[2]);
+    }
+
+    /// With the fence up and one free hole of the heap's size plus `slack`, how long CreateHeap
+    /// takes and where in the hole the heap lands (the low end: bottom-up; the high end: top-down).
+    /// Two cases each of slack 0 and slack > 0, so a one-time cost of the first shows as such.
+    fn hole_times(warp: bool) {
+        let dev = device(warp);
+        let ty = upload_heap_type(&dev);
+        let len = 1100 << 20;
+        for slack in [2usize << 20, 0, 64 << 20, 0] {
+            let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: WINDOW.0 as _, HighestEndingAddress: (WINDOW.1 - 1) as _, Alignment: LINE };
+            let mut p = [crate::address_requirements(&mut req)];
+            let hole = unsafe { VirtualAlloc2(None, None, len + slack, MEM_RESERVE, PAGE_NOACCESS.0, Some(&mut p)) as usize };
+            release(hole);
+            let f = fence(LINE, hole, len + slack);
+            let t = std::time::Instant::now();
+            let r = make_heap(&dev, ty, len);
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            for x in f {
+                release(x);
+            }
+            match r {
+                Ok((_, _, at, _)) => println!("slack {} MiB: {ms:.0} ms, heap at hole {:+#x} (high end would be {:+#x})", slack >> 20, at as isize - hole as isize, slack),
+                Err(e) => println!("slack {} MiB: {ms:.0} ms, {e}", slack >> 20),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn warp_hole_times() {
+        hole_times(true)
+    }
+
+    #[test]
+    #[ignore]
+    fn card_hole_times() {
+        hole_times(false)
+    }
+
+    #[test]
+    #[ignore]
+    fn warp_heap_times() {
+        heap_times(true)
+    }
+
+    #[test]
+    #[ignore]
+    fn card_heap_times() {
+        heap_times(false)
     }
 
     #[test]
