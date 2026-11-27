@@ -33,6 +33,8 @@
 
 pub mod check;
 pub mod ops;
+pub mod region;
+pub mod regs;
 pub mod sim;
 pub mod thread;
 pub mod tree;
@@ -49,6 +51,16 @@ pub struct Structured {
     /// Instructions whose scc is the thread's bit of a lane mask (`s_cmp_lg/eq` of a mask with
     /// 0, or `s_mov` of such an scc): the lifter computes them per thread, not as data.
     pub lane_scc: std::collections::BTreeSet<usize>,
+    /// Instructions that read the scc of a lane test as data (`s_cselect`, `s_cmov`, `s_addc`
+    /// after a mask operation): their scc is `WaveActiveAnyTrue` of the thread's bit.
+    pub wave_scc: std::collections::BTreeSet<usize>,
+    /// Where those sccs are made: the lifter takes `WaveActiveAnyTrue` of the thread's bit
+    /// right after each of these, while every thread that will read it is present.
+    pub wave_any_at: std::collections::BTreeSet<usize>,
+    /// (instruction, register): right after the instruction the lifter takes
+    /// `WaveActiveAnyTrue` of the thread's bit of the register, with every thread present;
+    /// the `Test::Wave` tests on that register read it.
+    pub wave_votes: std::collections::BTreeSet<(usize, u32)>,
 }
 
 /// Why a program is not structured, by name, and where.
