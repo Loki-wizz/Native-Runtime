@@ -24,8 +24,10 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW, GWL_STYLE, WS_CAPTION};
 
 mod present;
+mod roots;
 mod views;
-pub use views::{copy_descriptor, host_slot_of, set_view_ring};
+pub use roots::CONSTANT_SPACE;
+pub use views::{copy_descriptor, host_slot_of, set_view_ring, REMAINDER_SPACE};
 #[cfg(test)]
 mod tests;
 
@@ -89,6 +91,7 @@ fn the_device() -> windows::core::Result<ID3D12Device> {
         return Ok(d.clone());
     }
     let d = make_device()?;
+    step("constant remainder table", || views::make_remainders(&d))?;
     let _ = REAL_DEVICE.set(d.clone());
     // mem places the game's write-only pool on card heaps at its own call (lane B).
     host::log!("gfx: device step: handed to mem ...");
@@ -239,10 +242,10 @@ unsafe extern "system" fn configure_virtual_memory(desc: *const u32) -> HRESULT 
 }
 
 // exe: C-01#20
-/// The PC's own serializer (PLAN section 7): the game builds standard descriptions.
+/// The PC's own serializer (PLAN section 7): the game builds standard descriptions, which gfx
+/// changes for constant buffers as raw views first (roots.rs).
 unsafe extern "system" fn serialize_root_signature(desc: *const D3D12_VERSIONED_ROOT_SIGNATURE_DESC, blob: *mut Option<ID3DBlob>, err: *mut Option<ID3DBlob>) -> HRESULT {
-    let r = unsafe { D3D12SerializeVersionedRootSignature(desc, blob, (!err.is_null()).then_some(err)) };
-    match r {
+    match unsafe { roots::serialize(&*desc, blob, err) } {
         Ok(()) => S_OK,
         Err(e) => {
             host::log!("gfx: root signature serialization failed: {e}");
@@ -325,6 +328,10 @@ struct Pre {
     placed: AtomicUsize,
     /// Resources made at a game address (slot 133): that address, told to `mem` at release.
     at: AtomicU64,
+    /// Lists: the game's last graphics root signature.
+    graphics_root: AtomicPtr<c_void>,
+    /// Root signatures: where our parameters are (roots.rs).
+    root: OnceLock<roots::RootInfo>,
 }
 const PRE: usize = std::mem::size_of::<Pre>();
 
@@ -607,6 +614,8 @@ fn build(k: usize) -> Box<[usize]> {
             (33, list_compute_root_signature as *const () as usize),
             (35, list_compute_table as *const () as usize),
             (36, list_graphics_table as *const () as usize),
+            (41, list_compute_root_cbv as *const () as usize),
+            (42, list_graphics_root_cbv as *const () as usize),
             (34, list_graphics_root_signature as *const () as usize),
             (50, list_render_targets as *const () as usize),
             (131, list_cache_control as *const () as usize),
@@ -906,11 +915,20 @@ unsafe extern "system" fn dev_increment_size(this: *mut c_void, ty: D3D12_DESCRI
     }
 }
 
+/// A description's parameters (a signature with none may pass a null pointer).
+unsafe fn params<T: Copy>(p: *const T, n: u32) -> Vec<T> {
+    if n == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(p, n as usize) }.to_vec() }
+}
+
 unsafe extern "system" fn dev_create_root_signature(this: *mut c_void, node: u32, blob: *const c_void, len: usize, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     note(Kind::RootSig, riid);
     let _ = node;
     let b = unsafe { std::slice::from_raw_parts(blob as *const u8, len) };
-    unsafe { give(Kind::RootSig, typed::<ID3D12Device>(this).CreateRootSignature::<ID3D12RootSignature>(0, b), out, "a root signature") }
+    let hr = unsafe { give(Kind::RootSig, typed::<ID3D12Device>(this).CreateRootSignature::<ID3D12RootSignature>(0, b), out, "a root signature") };
+    if hr.is_ok() {
+        let _ = pre(unsafe { *out }).root.set(roots::info(b));
+    }
+    hr
 }
 
 /// A descriptor heap the game made through us (slot 14): its real start, the end of its game
@@ -955,6 +973,14 @@ impl Drop for Shown {
     }
 }
 
+/// A copy between game slots carries the constant remainder with it.
+struct CopyRemainder(usize, usize);
+impl Drop for CopyRemainder {
+    fn drop(&mut self) {
+        views::copy_remainder(self.0, self.1);
+    }
+}
+
 /// The shader-visible sampler heap the game made (its tables bind real handles, X-235).
 static SAMPLERS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
@@ -981,45 +1007,54 @@ fn set_heaps(list: *mut c_void) {
 }
 
 // exe: C-01#14
-static CBVS: host::Counter = host::Counter::new("gfx: constant-buffer views made as Direct3D 12 CBVs");
-static CBVS_RAW: host::Counter = host::Counter::new("gfx: constant-buffer views off the 256-byte line, made as raw buffer views");
+static CBVS: host::Counter = host::Counter::new("gfx: constant-buffer views (raw buffer views over the home)");
+static CBVS_OFF16: host::Counter = host::Counter::new("gfx: constant-buffer views off the 16-byte line (remainder in the table)");
 
 // exe: X-254
-/// Slot 17: (desc {u64 address, u32 bytes}, dest). The address's home gives the real buffer. On
-/// Direct3D 12's 256-byte line it is a CBV; otherwise (plan section 6) a raw buffer view over the
-/// home, which the converted shaders read with buffer loads.
+/// Slot 17: (desc {u64 address, u32 bytes}, dest). Agreed with lane D: every constant buffer is a
+/// raw buffer view over the address's home, aligned down to 16 bytes and sized from the byte count
+/// (reads past it give 0, as the console's do); the remainder goes in the table converted shaders
+/// add to every constant read.
 unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u32), h: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let game = h.ptr;
     let _shown = Shown(h.ptr);
     let h = dest(h);
     let dev = unsafe { typed::<ID3D12Device>(this) };
     let (addr, bytes) = if desc.is_null() { (0, 0) } else { unsafe { *desc } };
+    let raw = |first: u64, n: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+    };
     if addr == 0 {
-        return unsafe { dev.CreateConstantBufferView(None, h) };
+        views::set_remainder(game, 0);
+        return unsafe { dev.CreateShaderResourceView(None, Some(&raw(0, 0)), h) };
     }
     let Some(home) = mem::home(addr) else {
         host::log!("gfx: constant buffer at {addr:#x} ({bytes} bytes) has no home");
         host::stop!("gfx: a constant buffer at an address with no home");
     };
-    if home.gpu % 256 == 0 {
-        CBVS.hit();
-        let d = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: home.gpu, SizeInBytes: bytes.div_ceil(256) * 256 };
-        unsafe { dev.CreateConstantBufferView(Some(&d), h) };
-    } else if home.offset % 16 == 0 {
-        CBVS_RAW.hit();
-        let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: home.offset / 4, NumElements: bytes.div_ceil(4), StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
-        };
-        unsafe { dev.CreateShaderResourceView(&home.resource, Some(&d), h) };
-    } else {
-        host::log!("gfx: constant buffer at {addr:#x} ({bytes} bytes), home offset {:#x}", home.offset);
-        host::stop!("gfx: a constant buffer off the 16-byte line: the converted shader's offset is not agreed yet");
+    let rem = (home.offset % 16) as u32;
+    if rem % 4 != 0 {
+        host::log!("gfx: constant buffer at {addr:#x}, home offset {:#x}", home.offset);
+        host::stop!("gfx: a constant buffer off the 4-byte line");
     }
+    if rem != 0 {
+        CBVS_OFF16.hit();
+        if in_heaps(game).is_some() {
+            host::log!("gfx: constant buffer at {addr:#x} off 16 bytes, in an ordinary heap");
+            host::stop!("gfx: a constant buffer off the 16-byte line outside the view table (no remainder slot)");
+        }
+    }
+    CBVS.hit();
+    views::set_remainder(game, rem);
+    let d = raw((home.offset - rem as u64) / 4, (rem + bytes).div_ceil(4).max(1));
+    unsafe { dev.CreateShaderResourceView(&home.resource, Some(&d), h) };
 }
 
 unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    views::set_remainder(h.ptr, 0);
     let _shown = Shown(h.ptr);
     let h = dest(h);
     unsafe {
@@ -1028,6 +1063,7 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
     }
 }
 unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    views::set_remainder(h.ptr, 0);
     let _shown = Shown(h.ptr);
     let h = dest(h);
     unsafe {
@@ -1064,6 +1100,7 @@ unsafe extern "system" fn dev_copy_descriptors_simple(this: *mut c_void, n: u32,
     let (sd, ss) = (step, step);
     for i in 0..n as usize {
         let _shown = Shown(dst.ptr + i * sd);
+        let _rem = CopyRemainder(dst.ptr + i * sd, src.ptr + i * ss);
         let d = dest(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dst.ptr + i * sd });
         let s = dest(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: src.ptr + i * ss });
         unsafe { dev.CopyDescriptorsSimple(1, d, s, ty) };
@@ -1511,15 +1548,25 @@ unsafe extern "system" fn list_compute_root_signature(this: *mut c_void, s: *mut
     pre(this).compute_root.store(s, Relaxed);
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetComputeRootSignature)(r, real_of(s))
+        (v.SetComputeRootSignature)(r, real_of(s));
+        if let (Some(i), Some(va)) = (root_info(s).and_then(|i| i.remainder), views::remainders_va()) {
+            (v.SetComputeRootShaderResourceView)(r, i, va);
+        }
     }
 }
 // exe: C-01#17
 unsafe extern "system" fn list_graphics_root_signature(this: *mut c_void, s: *mut c_void) {
+    pre(this).graphics_root.store(s, Relaxed);
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetGraphicsRootSignature)(r, real_of(s))
+        (v.SetGraphicsRootSignature)(r, real_of(s));
+        if let (Some(i), Some(va)) = (root_info(s).and_then(|i| i.remainder), views::remainders_va()) {
+            (v.SetGraphicsRootShaderResourceView)(r, i, va);
+        }
     }
+}
+fn root_info<'a>(s: *mut c_void) -> Option<&'a roots::RootInfo> {
+    if s.is_null() { None } else { pre(s).root.get() }
 }
 // exe: C-01#17
 /// A bound table's handle: a game view-table address becomes its host range; a sampler table's
@@ -1527,19 +1574,65 @@ unsafe extern "system" fn list_graphics_root_signature(this: *mut c_void, s: *mu
 fn table_handle(h: u64) -> D3D12_GPU_DESCRIPTOR_HANDLE {
     views::get().and_then(|v| v.host_table(h)).unwrap_or(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: h })
 }
+/// For a table that holds constant buffers: (the starts parameter, the table's place in it, its
+/// host start), the root constant converted shaders index the remainder table from (roots.rs).
+fn table_start(s: *mut c_void, root: u32, h: u64) -> Option<(u32, u32, u32)> {
+    let info = root_info(s)?;
+    let k = (*info.table.get(root as usize)?)?;
+    let Some(start) = views::get().and_then(|v| v.table_start(h)) else {
+        host::log!("gfx: a table of constant buffers bound at {h:#x}");
+        host::stop!("gfx: a table of constant buffers outside the view table (no remainder slots)");
+    };
+    Some((info.starts?, k, start))
+}
 // exe: X-230, X-240
 /// Slots 35/36, SetCompute/GraphicsRootDescriptorTable(root, handle): the path the game takes
 /// whenever the list's packet buffer is full, which ours always is.
 unsafe extern "system" fn list_compute_table(this: *mut c_void, root: u32, h: u64) {
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetComputeRootDescriptorTable)(r, root, table_handle(h))
+        (v.SetComputeRootDescriptorTable)(r, root, table_handle(h));
+        if let Some((p, k, start)) = table_start(pre(this).compute_root.load(Relaxed), root, h) {
+            (v.SetComputeRoot32BitConstant)(r, p, start, k);
+        }
     }
 }
 unsafe extern "system" fn list_graphics_table(this: *mut c_void, root: u32, h: u64) {
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetGraphicsRootDescriptorTable)(r, root, table_handle(h))
+        (v.SetGraphicsRootDescriptorTable)(r, root, table_handle(h));
+        if let Some((p, k, start)) = table_start(pre(this).graphics_root.load(Relaxed), root, h) {
+            (v.SetGraphicsRoot32BitConstant)(r, p, start, k);
+        }
+    }
+}
+
+/// A root constant buffer's address: its home's card address (the parameter is a raw root SRV).
+fn root_view_address(addr: u64) -> u64 {
+    if addr == 0 {
+        return 0;
+    }
+    let Some(home) = mem::home(addr) else {
+        host::log!("gfx: root constant buffer at {addr:#x} has no home");
+        host::stop!("gfx: a root constant buffer at an address with no home");
+    };
+    if home.gpu % 4 != 0 {
+        host::log!("gfx: root constant buffer at {addr:#x}, card address {:#x}", home.gpu);
+        host::stop!("gfx: a root constant buffer off the 4-byte line");
+    }
+    home.gpu
+}
+/// Slots 41/42, SetCompute/GraphicsRootConstantBufferView(root, address): raw root SRVs (roots.rs).
+unsafe extern "system" fn list_compute_root_cbv(this: *mut c_void, root: u32, addr: u64) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.SetComputeRootShaderResourceView)(r, root, root_view_address(addr))
+    }
+}
+unsafe extern "system" fn list_graphics_root_cbv(this: *mut c_void, root: u32, addr: u64) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.SetGraphicsRootShaderResourceView)(r, root, root_view_address(addr))
     }
 }
 

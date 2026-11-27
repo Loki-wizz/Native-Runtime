@@ -25,6 +25,12 @@ static NO_CARD: host::Counter = host::Counter::new("stream: card sends before th
 static TEXTURES: host::Counter = host::Counter::new("stream: textures described in the GPU window (not sent: no console tile pattern yet)");
 static ARRIVED_OUTSIDE: host::Counter = host::Counter::new("stream: bytes arrived outside the pool's windows");
 
+/// Tells mem the pool's figures for the loader's budget word: system pages held, and bytes
+/// stream has copied to the card.
+fn report(l: &Live) {
+    mem::set_streamed(l.pool.system_pages * TILE, l.card.as_ref().map_or(0, |c| c.on_card));
+}
+
 /// A card that is not there yet: nothing is described before the device, so this only counts.
 struct NoCard;
 
@@ -72,6 +78,7 @@ fn on_pool(e: &mem::PoolEvent) {
         (mem::PoolEvent::Unmapped { view: v, tile, n }, Some(c)) => l.pool.unmap(*tile, *n, view(*v), c),
         (mem::PoolEvent::Unmapped { view: v, tile, n }, None) => l.pool.unmap(*tile, *n, view(*v), &mut NoCard),
     }
+    report(l);
 }
 
 /// The bytes of a GPU-window range are readable at their own address (mem maps the section
@@ -91,6 +98,7 @@ fn on_gpu_use(u: gfx::GpuUse) {
                 Some(c) => l.pool.describe(id, va, len, &at, c),
                 None => l.pool.describe(id, va, len, &at, &mut NoCard),
             }
+            report(l);
         }
         gfx::GpuUse::Texture { .. } => {
             TEXTURES.hit();
@@ -115,6 +123,7 @@ pub fn arrived_at(va: u64, len: u64) {
         Some(c) => l.pool.arrived_tiles(first as u32..end as u32, &at, c),
         None => l.pool.arrived_tiles(first as u32..end as u32, &at, &mut NoCard),
     }
+    report(l);
 }
 
 /// A DirectStorage completion wrote whole or partial pages, by the game's page numbers.
@@ -126,6 +135,7 @@ pub fn arrived_pages(pages: &[u64]) {
         Some(c) => l.pool.arrived(&idx, &at, c),
         None => l.pool.arrived(&idx, &at, &mut NoCard),
     }
+    report(l);
 }
 
 #[cfg(test)]
