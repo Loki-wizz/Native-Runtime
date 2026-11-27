@@ -54,17 +54,16 @@ pub fn name_before(entry: &[u8], o: usize) -> Option<String> {
     if entry[nul] != 0 {
         return None;
     }
-    for len in 2..=255usize {
-        let p = nul.checked_sub(len)?;
-        let s = &entry[p + 1..nul];
-        if !s.iter().all(|c| (0x20..0x7f).contains(c)) {
-            return None;
-        }
-        if entry[p] as usize == len {
-            return Some(String::from_utf8_lossy(s).into_owned());
-        }
+    // Walk back over the printable run; the length byte is the byte before it, or the run's
+    // own first byte when the length happens to be printable. (Matching the length at the
+    // first byte that fits would stop inside a name.)
+    let printable = |c: u8| (0x20..0x7f).contains(&c);
+    let mut q = nul;
+    while q > 0 && printable(entry[q - 1]) && nul - q < 256 {
+        q -= 1;
     }
-    None
+    let p = [q.checked_sub(1), Some(q)].into_iter().flatten().find(|&p| p < nul && entry[p] as usize == nul - p)?;
+    (nul - p >= 2).then(|| String::from_utf8_lossy(&entry[p + 1..nul]).into_owned())
 }
 
 /// The chunks of a DXBC container: (four-character code, data).
