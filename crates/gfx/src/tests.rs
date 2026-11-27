@@ -1,0 +1,243 @@
+//! The game's start, called the way the game calls it: through our tables by the console's slot
+//! numbers and argument layouts, on WARP. Device, queues, lists, fences, heaps, signatures, a
+//! surface filled and presented twice through a flip-model swap chain on a hidden window.
+
+use super::*;
+use std::mem::transmute;
+use windows::core::w;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+type P = *mut c_void;
+
+unsafe fn slot(obj: P, s: usize) -> usize {
+    unsafe { *(*(obj as *const *const usize)).add(s) }
+}
+macro_rules! call {
+    ($obj:expr, $s:expr, fn($($t:ty),*) $(-> $r:ty)?, $($a:expr),*) => {{
+        let f: unsafe extern "system" fn(P $(, $t)*) $(-> $r)? = unsafe { transmute(slot($obj, $s)) };
+        unsafe { f($obj $(, $a)*) }
+    }};
+}
+
+const NO_IID: GUID = GUID::zeroed();
+
+fn hidden_window() -> HWND {
+    unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(h, m, w, l) }
+    }
+    unsafe {
+        let inst = GetModuleHandleW(None).unwrap();
+        let wc = WNDCLASSW { lpfnWndProc: Some(proc_), hInstance: inst.into(), lpszClassName: w!("gfx-test"), ..Default::default() };
+        RegisterClassW(&wc);
+        CreateWindowExW(WINDOW_EX_STYLE(0), w!("gfx-test"), w!("gfx test"), WS_OVERLAPPEDWINDOW, 0, 0, 640, 360, None, None, Some(inst.into()), None).unwrap()
+    }
+}
+
+fn committed(dev: P, heap: D3D12_HEAP_TYPE, desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> P {
+    // Slot 26 takes the return buffer first and the device second; it answers a custom heap.
+    let mut custom = D3D12_HEAP_PROPERTIES::default();
+    let f: unsafe extern "system" fn(*mut D3D12_HEAP_PROPERTIES, P, u32, D3D12_HEAP_TYPE) -> *mut D3D12_HEAP_PROPERTIES = unsafe { transmute(slot(dev, 26)) };
+    assert_eq!(unsafe { f(&mut custom, dev, 1, heap) }, &mut custom as *mut _);
+    assert_eq!(custom.Type, D3D12_HEAP_TYPE_CUSTOM);
+    let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+    let mut out: P = std::ptr::null_mut();
+    let hr = call!(dev, 27, fn(*const D3D12_HEAP_PROPERTIES, D3D12_HEAP_FLAGS, *const D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, *const D3D12_CLEAR_VALUE, *const GUID, *mut P) -> HRESULT,
+        &props, D3D12_HEAP_FLAG_NONE, desc, state, std::ptr::null(), &NO_IID, &mut out);
+    assert!(hr.is_ok(), "committed resource {hr:?}");
+    out
+}
+
+fn transition(res: P, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> [usize; 4] {
+    // type 0 (transition), flags 0 | resource | subresource (all) | before, after
+    [0, res as usize, 0xffff_ffff | ((before.0 as usize) << 32), after.0 as usize]
+}
+
+#[test]
+fn the_game_start_runs_through_our_tables_on_warp() {
+    use_warp();
+    let _window = hidden_window();
+
+    // The import, found by name the way the binder finds it.
+    let e = exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").expect("device creation exported");
+    assert_eq!(e.dll, "d3d12_xs.dll");
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(e.addr) };
+    let vm: unsafe extern "system" fn(*const u32) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
+    assert!(unsafe { vm([0u32; 8].as_ptr()) }.is_ok());
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    // The game reads this byte in place and skips a device method when it is 0.
+    assert_eq!(unsafe { *(dev as *const u8).add(0x18) }, 0);
+    assert!(device().is_some());
+
+    // Queues: slot 8 for the direct queue, slot 48 for the four compute queues.
+    let mut queue: P = std::ptr::null_mut();
+    let d = [0u32, 0, 0, 1];
+    assert!(call!(dev, 8, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &d, &NO_IID, &mut queue).is_ok());
+    assert!(direct_queue().is_some());
+    for k in [1u32, 2, 3, 0] {
+        let mut q: P = std::ptr::null_mut();
+        let d = [2u32, 0, k, (k == 0) as u32];
+        assert!(call!(dev, 48, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &d, &NO_IID, &mut q).is_ok());
+    }
+
+    // An allocator and a list per type, as the setup makes them: slots 9, 73, then the list's 132, 131, 9.
+    let mut alloc: P = std::ptr::null_mut();
+    let mut list: P = std::ptr::null_mut();
+    for (ty, d) in [(0u32, [0u32, 2, 1, 0]), (2, [2, 2, 1, 0])] {
+        let mut a: P = std::ptr::null_mut();
+        let mut l: P = std::ptr::null_mut();
+        assert!(call!(dev, 9, fn(u32, *const GUID, *mut P) -> HRESULT, ty, &NO_IID, &mut a).is_ok());
+        assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &d, a, std::ptr::null_mut(), &NO_IID, &mut l).is_ok());
+        // The game writes packets in place only while its write pointer is below the end.
+        let w = l as *const u64;
+        assert!(unsafe { *w.add(3) >= *w.add(6) });
+        call!(l, 132, fn(u32, u32, u64, u64), 0x700000, 0, 0, 0xffff_ffff_ff00);
+        call!(l, 131, fn(u32, u32, u64, u64), 0xc3c0, 0x8002_0000, 0, 0xffff_ffff_ff00);
+        assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
+        if ty == 0 {
+            (alloc, list) = (a, l);
+        }
+    }
+
+    // Pacing setup, increment sizes, heaps, the five indirect signatures, a fence.
+    assert!(call!(dev, 79, fn(u32, u32, P, u32) -> HRESULT, 2, 0, std::ptr::null_mut(), 0).is_ok());
+    assert!(call!(dev, 78, fn(P, u32, u32, u32) -> HRESULT, std::ptr::null_mut(), 16_666, 3, 0).is_ok());
+    let rtv_size = call!(dev, 15, fn(u32) -> u32, 2);
+    assert!(rtv_size > 0);
+    for t in [0u32, 1, 3, 4] {
+        call!(dev, 15, fn(u32) -> u32, t);
+    }
+    let mut rtv_heap: P = std::ptr::null_mut();
+    for (t, n, f) in [(1u32, 0x80u32, 1u32), (1, 0x80, 0), (2, 0x1000, 0), (3, 0x800, 0)] {
+        let mut h: P = std::ptr::null_mut();
+        let d = [t, n, f, 0];
+        assert!(call!(dev, 14, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &d, &NO_IID, &mut h).is_ok());
+        if t == 2 {
+            rtv_heap = h;
+        }
+    }
+    let rtv = call!(rtv_heap, 9, fn() -> usize,);
+    assert_ne!(rtv, 0);
+    for (stride, ty) in [(16u32, 0u32), (20, 1), (12, 0x69), (12, 2), (12, 10)] {
+        let arg = [ty, 0, 0, 0];
+        #[repr(C)]
+        struct Sig(u32, u32, *const [u32; 4], u32);
+        let s = Sig(stride, 1, &arg, 0);
+        let mut out: P = std::ptr::null_mut();
+        let hr = call!(dev, 41, fn(*const Sig, P, *const GUID, *mut P) -> HRESULT, &s, std::ptr::null_mut(), &NO_IID, &mut out);
+        assert!(hr.is_ok(), "signature type {ty:#x}: {hr:?}");
+    }
+    let mut fence: P = std::ptr::null_mut();
+    assert!(call!(dev, 36, fn(u64, u32, *const GUID, *mut P) -> HRESULT, 0, 0, &NO_IID, &mut fence).is_ok());
+
+    // The surface: a render target bigger than the shown rectangle, filled from an upload buffer.
+    let (w, h) = (1920u32, 1080u32);
+    let (shown_w, shown_h) = (1600i32, 900i32);
+    let tex = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: w as u64, Height: h, DepthOrArraySize: 1, MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default()
+    };
+    let surface = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &tex, D3D12_RESOURCE_STATE_COMMON);
+    let pitch = w as u64 * 4;
+    let buf = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: pitch * h as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+    };
+    let upload = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf, D3D12_RESOURCE_STATE_GENERIC_READ);
+    let mut p: *mut u32 = std::ptr::null_mut();
+    assert!(call!(upload, 8, fn(u32, *const D3D12_RANGE, *mut *mut u32) -> HRESULT, 0, std::ptr::null(), &mut p).is_ok());
+    unsafe { std::slice::from_raw_parts_mut(p, (pitch / 4 * h as u64) as usize).fill(0xff20_8040) };
+    call!(upload, 9, fn(u32, *const D3D12_RANGE), 0, std::ptr::null());
+    call!(dev, 20, fn(P, *const c_void, usize), surface, std::ptr::null(), rtv);
+
+    let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+    for frame in 1..=2u64 {
+        assert!(call!(alloc, 8, fn() -> HRESULT,).is_ok());
+        assert!(call!(list, 10, fn(P, P) -> HRESULT, alloc, std::ptr::null_mut()).is_ok());
+        let b = [transition(surface, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)];
+        call!(list, 26, fn(u32, *const [usize; 4]), 1, b.as_ptr());
+        #[repr(C)]
+        struct Loc(P, u32, u32, u64, DXGI_FORMAT, u32, u32, u32, u32);
+        let dst = Loc(surface, 0, 0, 0, DXGI_FORMAT_UNKNOWN, 0, 0, 0, 0);
+        let src = Loc(upload, 1, 0, 0, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, w, h, 1, pitch as u32);
+        call!(list, 16, fn(*const Loc, u32, u32, u32, *const Loc, *const c_void), &dst, 0, 0, 0, &src, std::ptr::null());
+        let b = [transition(surface, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)];
+        call!(list, 26, fn(u32, *const [usize; 4]), 1, b.as_ptr());
+        call!(list, 50, fn(u32, *const usize, i32, *const usize), 1, &rtv, 0, std::ptr::null());
+        let vp = D3D12_VIEWPORT { Width: w as f32, Height: h as f32, MaxDepth: 1.0, ..Default::default() };
+        call!(list, 21, fn(u32, *const D3D12_VIEWPORT), 1, &vp);
+        let sc = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+        call!(list, 22, fn(u32, *const RECT), 1, &sc);
+        let b = [transition(surface, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON)];
+        call!(list, 26, fn(u32, *const [usize; 4]), 1, b.as_ptr());
+        assert!(call!(list, 9, fn() -> HRESULT,).is_ok());
+
+        // The submission thread's order: a token, the lists, a signal, the frame wait, the present.
+        let mut token = 0u64;
+        assert!(call!(dev, 80, fn(u32, u32, P, u32, *mut u64) -> HRESULT, 0, 0, std::ptr::null_mut(), 2, &mut token).is_ok());
+        assert_ne!(token, 0);
+        let lists = [list];
+        call!(queue, 35, fn(u32, *const P, u64, u32), 1, lists.as_ptr(), token, 3);
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, frame).is_ok());
+        let mut t2 = 0u64;
+        assert!(call!(dev, 80, fn(u32, u32, P, u32, *mut u64) -> HRESULT, 2, INFINITE, std::ptr::null_mut(), 0, &mut t2).is_ok());
+        let res = [surface];
+        let rect = RECT { left: 0, top: 0, right: shown_w, bottom: shown_h };
+        let place = [0f32; 2];
+        let mut planes = [0u64; 9];
+        planes[0] = token;
+        planes[1] = 1;
+        planes[2] = res.as_ptr() as u64;
+        planes[3] = &rect as *const RECT as u64;
+        planes[4] = place.as_ptr() as u64;
+        let params = [0u64; 8];
+        let hr = call!(queue, 32, fn(u32, *const u64, *const u64) -> HRESULT, 1, planes.as_ptr(), params.as_ptr());
+        assert!(hr.is_ok(), "present {hr:?}");
+
+        assert!(call!(fence, 9, fn(u64, HANDLE) -> HRESULT, frame, event).is_ok());
+        unsafe { WaitForSingleObject(event, INFINITE) };
+        assert_eq!(call!(fence, 8, fn() -> u64,), frame);
+    }
+    let mut freq = 0u64;
+    assert!(call!(queue, 18, fn(*mut u64) -> HRESULT, &mut freq).is_ok());
+    assert!(freq > 0);
+    assert_eq!(present::PRESENTS.get(), 2);
+    // The shown part of the swap chain is the game's rectangle.
+    let pr = present::PRESENTER.lock().unwrap();
+    let mut sw = 0;
+    let mut sh = 0;
+    unsafe { pr.as_ref().unwrap().swap.GetSourceSize(&mut sw, &mut sh) }.unwrap();
+    assert_eq!((sw as i32, sh as i32), (shown_w, shown_h));
+    drop(pr);
+
+    // Prove the zero: no debug-layer error so far, and the counter fires on a real one.
+    if debug_layer_on() {
+        assert_eq!(debug_errors(), 0, "debug layer errors in the start sequence (see the log)");
+        let bad = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 0, Height: 0, ..tex };
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut out: P = std::ptr::null_mut();
+        let _ = call!(dev, 27, fn(*const D3D12_HEAP_PROPERTIES, D3D12_HEAP_FLAGS, *const D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, *const D3D12_CLEAR_VALUE, *const GUID, *mut P) -> HRESULT,
+            &props, D3D12_HEAP_FLAG_NONE, &bad, D3D12_RESOURCE_STATE_COMMON, std::ptr::null(), &NO_IID, &mut out);
+        assert!(debug_errors() > 0, "the debug-layer counter did not fire on a bad resource");
+    } else {
+        host::log!("gfx test: no debug layer on this machine: the error count was not checked");
+    }
+}
+
+#[test]
+fn every_unwritten_slot_is_a_distinct_named_stop() {
+    let t = unsafe { std::slice::from_raw_parts(table(Kind::List), SLOTS) };
+    // Unwritten slots are all different functions (each knows its table and slot).
+    let mut seen: Vec<usize> = t.to_vec();
+    seen.sort();
+    seen.dedup();
+    // Two list slots share one answer (131 and 132).
+    assert_eq!(seen.len(), SLOTS - 1);
+    let d = unsafe { std::slice::from_raw_parts(table(Kind::Device), SLOTS) };
+    assert_ne!(d[200], t[200]);
+}

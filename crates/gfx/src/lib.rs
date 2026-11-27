@@ -1,6 +1,827 @@
 //! gfx: the graphics objects: device, lists, queues, fences, heaps, descriptors, pipelines, present.
+//!
+//! The game calls methods on objects we give it (PLAN section 6). Each object is a table of
+//! function pointers in the console interface's slot order. A slot is either the same Direct3D 12
+//! call, made at once on the calling thread, or a generated entry that names its table and slot
+//! and stops the run. So an unwritten method is never silent, and the run's log names, in order,
+//! the first method the game needs that is not written yet.
+//!
+//! Slot numbers and argument layouts are the console interface's (read at the game's call sites,
+//! see `scratch\port\gfx-slots.md`). Where a console slot is the same call as Direct3D 12's it is
+//! passed through the real object's own table with the game's arguments; only object pointers
+//! (ours) are replaced by the real objects they stand for.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::*};
+use std::sync::{Mutex, OnceLock};
+
+use windows::core::{Interface, BOOL, GUID, HRESULT, PCSTR, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::EnumThreadWindows;
+
+mod present;
+#[cfg(test)]
+mod tests;
+
+// ---------------------------------------------------------------------------------------------
+// The imports this crate answers.
 
 /// The console-only imports this crate answers, for the binder in `host`.
 pub fn exports() -> host::Exports {
-    &[]
+    EXPORTS
+}
+
+static EXPORTS: &[host::Export] = &[
+    host::Export { dll: "d3d12_xs.dll", name: "D3D12XboxCreateDevice", addr: create_device as *const c_void },
+    host::Export { dll: "d3d12_xs.dll", name: "D3D12ConfigureVirtualMemoryX", addr: configure_virtual_memory as *const c_void },
+    host::Export { dll: "d3d12_xs.dll", name: "D3D12SerializeVersionedRootSignature", addr: serialize_root_signature as *const c_void },
+];
+
+static WARP: AtomicBool = AtomicBool::new(false);
+
+/// Make the device on the software renderer (WARP) instead of the card. Tests call this;
+/// a run can ask for it with `VICTORY_WARP=1`.
+pub fn use_warp() {
+    WARP.store(true, Relaxed);
+}
+
+static DEBUG_ERRORS: host::Counter = host::Counter::new("gfx: debug layer errors");
+static DEBUG_LAYER: AtomicBool = AtomicBool::new(false);
+
+/// Errors and corruption messages the debug layer reported. Meaningful only when
+/// `debug_layer_on()`: without the layer nothing can count.
+pub fn debug_errors() -> u64 {
+    DEBUG_ERRORS.get()
+}
+pub fn debug_layer_on() -> bool {
+    DEBUG_LAYER.load(Relaxed)
+}
+
+unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D12_MESSAGE_SEVERITY, id: D3D12_MESSAGE_ID, text: PCSTR, _x: *mut c_void) {
+    let text = unsafe { text.to_string() }.unwrap_or_default();
+    let bad = sev == D3D12_MESSAGE_SEVERITY_ERROR || sev == D3D12_MESSAGE_SEVERITY_CORRUPTION;
+    if bad {
+        DEBUG_ERRORS.hit();
+    }
+    if bad || sev == D3D12_MESSAGE_SEVERITY_WARNING {
+        host::log!("d3d12 {} {}: {}", if bad { "ERROR" } else { "warning" }, id.0, text);
+    }
+}
+
+fn make_device() -> windows::core::Result<ID3D12Device> {
+    unsafe {
+        // Diag builds and tests: the debug layer, its messages into our log (PLAN 16 A).
+        if cfg!(debug_assertions) {
+            let mut debug: Option<ID3D12Debug> = None;
+            match D3D12GetDebugInterface(&mut debug) {
+                Ok(()) => {
+                    debug.unwrap().EnableDebugLayer();
+                    DEBUG_LAYER.store(true, Relaxed);
+                }
+                Err(e) => host::log!("gfx: no debug layer ({e})"),
+            }
+        }
+        let mut dev: Option<ID3D12Device> = None;
+        if WARP.load(Relaxed) || std::env::var_os("VICTORY_WARP").is_some() {
+            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let a: IDXGIAdapter = f.EnumWarpAdapter()?;
+            D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut dev)?;
+            host::log!("gfx: device on WARP");
+        } else {
+            D3D12CreateDevice(None::<&windows::core::IUnknown>, D3D_FEATURE_LEVEL_12_0, &mut dev)?;
+            host::log!("gfx: device on the default adapter");
+        }
+        let dev = dev.unwrap();
+        if DEBUG_LAYER.load(Relaxed) {
+            match dev.cast::<ID3D12InfoQueue1>() {
+                Ok(q) => {
+                    let mut cookie = 0;
+                    if let Err(e) = q.RegisterMessageCallback(Some(on_debug_message), D3D12_MESSAGE_CALLBACK_FLAG_NONE, std::ptr::null_mut(), &mut cookie) {
+                        host::log!("gfx: debug messages not routed to the log ({e})");
+                        DEBUG_LAYER.store(false, Relaxed);
+                    }
+                }
+                Err(e) => {
+                    host::log!("gfx: debug messages not routed to the log ({e})");
+                    DEBUG_LAYER.store(false, Relaxed);
+                }
+            }
+        }
+        Ok(dev)
+    }
+}
+
+/// The game's window: the console game makes its window on the thread that then makes the
+/// device, so at device creation it is that thread's window.
+fn find_window() -> HWND {
+    unsafe extern "system" fn first(h: HWND, out: LPARAM) -> BOOL {
+        unsafe { *(out.0 as *mut HWND) = h };
+        false.into()
+    }
+    let mut h = HWND::default();
+    unsafe {
+        let _ = EnumThreadWindows(GetCurrentThreadId(), Some(first), LPARAM(&mut h as *mut HWND as isize));
+    }
+    h
+}
+
+/// `D3D12XboxCreateDevice(adapter, parameters, riid, device)`. The parameters are the console's
+/// queue ring sizes and debug flags: a PC device has none of them.
+unsafe extern "system" fn create_device(_adapter: *mut c_void, _params: *const c_void, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let dev = match make_device() {
+        Ok(d) => d,
+        Err(e) => {
+            host::log!("gfx: device creation failed: {e}");
+            return e.code();
+        }
+    };
+    let w = find_window();
+    host::log!("gfx: the game's window is {:?}", w.0);
+    present::set_window(w);
+    let o = wrap(Kind::Device, dev);
+    let _ = DEVICE.compare_exchange(std::ptr::null_mut(), o, AcqRel, Acquire);
+    unsafe { *out = o as *mut c_void };
+    S_OK
+}
+
+static CONFIGURE_VM: host::Counter = host::Counter::new("gfx: D3D12ConfigureVirtualMemoryX answered (a PC device has no address window to set)");
+
+/// `D3D12ConfigureVirtualMemoryX(desc)`: sizes the console's GPU address window before memory
+/// is asked for. A PC device has no such window; the address window the game's memory lives in
+/// is `mem`'s. Logged and counted.
+unsafe extern "system" fn configure_virtual_memory(desc: *const u32) -> HRESULT {
+    if CONFIGURE_VM.hit() == 1 && !desc.is_null() {
+        let w = unsafe { std::slice::from_raw_parts(desc, 8) };
+        host::log!("gfx: ConfigureVirtualMemoryX {w:x?}");
+    }
+    S_OK
+}
+
+/// The PC's own serializer (PLAN section 7): the game builds standard descriptions.
+unsafe extern "system" fn serialize_root_signature(desc: *const D3D12_VERSIONED_ROOT_SIGNATURE_DESC, blob: *mut Option<ID3DBlob>, err: *mut Option<ID3DBlob>) -> HRESULT {
+    let r = unsafe { D3D12SerializeVersionedRootSignature(desc, blob, (!err.is_null()).then_some(err)) };
+    match r {
+        Ok(()) => S_OK,
+        Err(e) => {
+            host::log!("gfx: root signature serialization failed: {e}");
+            e.code()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The objects.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
+pub enum Kind {
+    Device,
+    Queue,
+    Allocator,
+    List,
+    Fence,
+    Heap,
+    Resource,
+    RootSig,
+    Pipeline,
+    CmdSig,
+}
+const KINDS: usize = 10;
+const NAMES: [&str; KINDS] = ["device", "queue", "allocator", "command list", "fence", "descriptor heap", "resource", "root signature", "pipeline", "command signature"];
+
+/// What the game holds. The game reads two words of it in place, so the layout is fixed:
+/// a device's byte at +0x18 (0: the game uses its own defaults instead of asking a device method),
+/// and a list's packet write pointer at +0x18 and its end at +0x30 (equal, so the game never
+/// writes packets into the list itself and always calls the method).
+#[repr(C)]
+pub struct Obj {
+    vt: *const usize,
+    /// The Direct3D 12 object, one reference owned.
+    real: *mut c_void,
+    refs: AtomicU32,
+    kind: Kind,
+    console: [u64; 4],
+}
+
+fn wrap(kind: Kind, real: impl Interface) -> *mut Obj {
+    Box::into_raw(Box::new(Obj { vt: table(kind), real: real.into_raw(), refs: AtomicU32::new(1), kind, console: [0; 4] }))
+}
+
+/// Write a new object to the game's out pointer, or hand back the failure.
+unsafe fn give<T: Interface>(kind: Kind, r: windows::core::Result<T>, out: *mut *mut c_void, what: &str) -> HRESULT {
+    match r {
+        Ok(t) => {
+            unsafe { *out = wrap(kind, t) as *mut c_void };
+            S_OK
+        }
+        Err(e) => {
+            host::log!("gfx: {what} failed: {e}");
+            e.code()
+        }
+    }
+}
+
+/// The real object behind one of ours, with its table. Null stays null.
+unsafe fn pc<T: Interface>(p: *mut c_void) -> (&'static T::Vtable, *mut c_void) {
+    unsafe {
+        let raw = (*(p as *const Obj)).real;
+        (&**(raw as *const *const T::Vtable), raw)
+    }
+}
+fn real_of(p: *mut c_void) -> *mut c_void {
+    if p.is_null() { p } else { unsafe { (*(p as *const Obj)).real } }
+}
+unsafe fn typed<'a, T: Interface>(p: *mut c_void) -> &'a T {
+    unsafe { T::from_raw_borrowed(&(*(p as *const Obj)).real).unwrap() }
+}
+fn kind_of(p: *mut c_void) -> Option<Kind> {
+    (!p.is_null()).then(|| unsafe { (*(p as *const Obj)).kind })
+}
+
+// --- The public interface for `rt` and `stream` (and `mem`, handed the device). -------------
+
+static DEVICE: AtomicPtr<Obj> = AtomicPtr::new(std::ptr::null_mut());
+static DIRECT_QUEUE: AtomicPtr<Obj> = AtomicPtr::new(std::ptr::null_mut());
+
+/// The real device, once the game has made it.
+pub fn device() -> Option<ID3D12Device> {
+    let p = DEVICE.load(Acquire);
+    (!p.is_null()).then(|| unsafe { typed::<ID3D12Device>(p as *mut c_void).clone() })
+}
+/// The real direct queue: the first direct queue the game made.
+pub fn direct_queue() -> Option<ID3D12CommandQueue> {
+    let p = DIRECT_QUEUE.load(Acquire);
+    (!p.is_null()).then(|| unsafe { typed::<ID3D12CommandQueue>(p as *mut c_void).clone() })
+}
+/// The real list behind a list the game holds (the pointer the game passes, e.g. to the builder).
+/// `None` if the pointer is not one of our lists.
+///
+/// # Safety
+/// `game_list` is null or an object pointer the game got from us.
+pub unsafe fn real_list(game_list: *mut c_void) -> Option<ID3D12GraphicsCommandList> {
+    (kind_of(game_list) == Some(Kind::List)).then(|| unsafe { typed::<ID3D12GraphicsCommandList>(game_list).clone() })
+}
+/// The real resource behind a resource the game holds.
+///
+/// # Safety
+/// `game_resource` is null or an object pointer the game got from us.
+pub unsafe fn real_resource(game_resource: *mut c_void) -> Option<ID3D12Resource> {
+    (kind_of(game_resource) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(game_resource).clone() })
+}
+
+// --- The tables. ----------------------------------------------------------------------------
+
+const SLOTS: usize = 256;
+
+/// A slot nobody has written: stop, naming it (PLAN rule 7).
+unsafe extern "system" fn unwritten<const K: usize, const S: usize>() -> ! {
+    host::stop_now(&format!("gfx: {} slot {} is not written", NAMES[K], S))
+}
+macro_rules! row {
+    ($k:literal, $h:literal) => {
+        [
+            unwritten::<$k, { $h * 16 }> as *const () as usize, unwritten::<$k, { $h * 16 + 1 }> as *const () as usize,
+            unwritten::<$k, { $h * 16 + 2 }> as *const () as usize, unwritten::<$k, { $h * 16 + 3 }> as *const () as usize,
+            unwritten::<$k, { $h * 16 + 4 }> as *const () as usize, unwritten::<$k, { $h * 16 + 5 }> as *const () as usize,
+            unwritten::<$k, { $h * 16 + 6 }> as *const () as usize, unwritten::<$k, { $h * 16 + 7 }> as *const () as usize,
+            unwritten::<$k, { $h * 16 + 8 }> as *const () as usize, unwritten::<$k, { $h * 16 + 9 }> as *const () as usize,
+            unwritten::<$k, { $h * 16 + 10 }> as *const () as usize, unwritten::<$k, { $h * 16 + 11 }> as *const () as usize,
+            unwritten::<$k, { $h * 16 + 12 }> as *const () as usize, unwritten::<$k, { $h * 16 + 13 }> as *const () as usize,
+            unwritten::<$k, { $h * 16 + 14 }> as *const () as usize, unwritten::<$k, { $h * 16 + 15 }> as *const () as usize,
+        ]
+    };
+}
+macro_rules! stops {
+    ($k:literal) => {
+        [row!($k, 0), row!($k, 1), row!($k, 2), row!($k, 3), row!($k, 4), row!($k, 5), row!($k, 6), row!($k, 7),
+         row!($k, 8), row!($k, 9), row!($k, 10), row!($k, 11), row!($k, 12), row!($k, 13), row!($k, 14), row!($k, 15)]
+        .concat()
+    };
+}
+
+static TABLES: OnceLock<Vec<Box<[usize]>>> = OnceLock::new();
+
+fn table(k: Kind) -> *const usize {
+    TABLES.get_or_init(|| (0..KINDS).map(build).collect())[k as usize].as_ptr()
+}
+
+// ponytail: 256 slots a table; the highest slot the game was seen to call is 148 (a list's).
+fn build(k: usize) -> Box<[usize]> {
+    let mut t: Vec<usize> = match k {
+        0 => stops!(0), 1 => stops!(1), 2 => stops!(2), 3 => stops!(3), 4 => stops!(4),
+        5 => stops!(5), 6 => stops!(6), 7 => stops!(7), 8 => stops!(8), _ => stops!(9),
+    };
+    t[0] = query_interface as *const () as usize;
+    t[1] = add_ref as *const () as usize;
+    t[2] = release as *const () as usize;
+    t[6] = set_name as *const () as usize;
+    let k: Kind = [Kind::Device, Kind::Queue, Kind::Allocator, Kind::List, Kind::Fence, Kind::Heap, Kind::Resource, Kind::RootSig, Kind::Pipeline, Kind::CmdSig][k];
+    let slots: &[(usize, usize)] = match k {
+        Kind::Device => &[
+            (7, dev_node_count as *const () as usize),
+            (8, dev_create_queue as *const () as usize),
+            (9, dev_create_allocator as *const () as usize),
+            (14, dev_create_heap as *const () as usize),
+            (15, dev_increment_size as *const () as usize),
+            (16, dev_create_root_signature as *const () as usize),
+            (18, dev_create_srv as *const () as usize),
+            (19, dev_create_uav as *const () as usize),
+            (20, dev_create_rtv as *const () as usize),
+            (21, dev_create_dsv as *const () as usize),
+            (24, dev_copy_descriptors_simple as *const () as usize),
+            (26, dev_custom_heap_properties as *const () as usize),
+            (27, dev_create_committed as *const () as usize),
+            (36, dev_create_fence as *const () as usize),
+            (41, dev_create_command_signature as *const () as usize),
+            (48, dev_create_queue_console as *const () as usize),
+            (73, dev_create_list_console as *const () as usize),
+            (78, present::set_frame_interval as *const () as usize),
+            (79, present::schedule_frame_event as *const () as usize),
+            (80, present::wait_frame_event as *const () as usize),
+            (81, present::frame_statistics as *const () as usize),
+        ],
+        Kind::Queue => &[
+            (16, queue_signal as *const () as usize),
+            (18, queue_timestamp_frequency as *const () as usize),
+            (32, present::present as *const () as usize),
+            (35, queue_execute as *const () as usize),
+        ],
+        Kind::Allocator => &[(8, allocator_reset as *const () as usize)],
+        Kind::List => &[
+            (8, list_type as *const () as usize),
+            (9, list_close as *const () as usize),
+            (10, list_reset as *const () as usize),
+            (12, list_draw as *const () as usize),
+            (13, list_draw_indexed as *const () as usize),
+            (14, list_dispatch as *const () as usize),
+            (15, list_copy_buffer_region as *const () as usize),
+            (16, list_copy_texture_region as *const () as usize),
+            (17, list_copy_resource as *const () as usize),
+            (20, list_topology as *const () as usize),
+            (21, list_viewports as *const () as usize),
+            (22, list_scissors as *const () as usize),
+            (23, list_blend_factor as *const () as usize),
+            (24, list_stencil_ref as *const () as usize),
+            (25, list_set_pipeline as *const () as usize),
+            (26, list_barrier as *const () as usize),
+            (33, list_compute_root_signature as *const () as usize),
+            (34, list_graphics_root_signature as *const () as usize),
+            (50, list_render_targets as *const () as usize),
+            (131, list_cache_control as *const () as usize),
+            (132, list_cache_control as *const () as usize),
+        ],
+        Kind::Fence => &[(8, fence_completed as *const () as usize), (9, fence_set_event as *const () as usize), (10, fence_signal as *const () as usize)],
+        Kind::Heap => &[(9, heap_cpu_start as *const () as usize), (10, heap_gpu_start as *const () as usize)],
+        Kind::Resource => &[(8, resource_map as *const () as usize), (9, resource_unmap as *const () as usize), (11, resource_gpu_address as *const () as usize)],
+        Kind::RootSig | Kind::Pipeline | Kind::CmdSig => &[],
+    };
+    assert_eq!(t.len(), SLOTS);
+    for &(s, f) in slots {
+        t[s] = f;
+    }
+    t.into_boxed_slice()
+}
+
+// --- Every table: IUnknown and SetName. -----------------------------------------------------
+
+static ASKED: Mutex<Vec<GUID>> = Mutex::new(Vec::new());
+
+/// Every object answers for any interface with itself: our one table per kind holds all the
+/// console interface's versions. Each new interface asked for is logged once.
+unsafe extern "system" fn query_interface(this: *mut c_void, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let g = unsafe { *riid };
+    let mut seen = ASKED.lock().unwrap();
+    if !seen.contains(&g) {
+        seen.push(g);
+        host::log!("gfx: a {} was asked for interface {g:?}: answered with itself", NAMES[unsafe { (*(this as *const Obj)).kind } as usize]);
+    }
+    unsafe { add_ref(this) };
+    unsafe { *out = this };
+    S_OK
+}
+unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+    unsafe { (*(this as *const Obj)).refs.fetch_add(1, Relaxed) + 1 }
+}
+unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+    let o = this as *mut Obj;
+    let n = unsafe { (*o).refs.fetch_sub(1, AcqRel) } - 1;
+    if n == 0 {
+        unsafe {
+            drop(windows::core::IUnknown::from_raw((*o).real));
+            drop(Box::from_raw(o));
+        }
+    }
+    n
+}
+unsafe extern "system" fn set_name(this: *mut c_void, name: PCWSTR) -> HRESULT {
+    unsafe {
+        let (v, r) = pc::<ID3D12Object>(this);
+        (v.SetName)(r, name)
+    }
+}
+
+// --- Device. --------------------------------------------------------------------------------
+
+unsafe extern "system" fn dev_node_count(this: *mut c_void) -> u32 {
+    unsafe { typed::<ID3D12Device>(this).GetNodeCount() }
+}
+
+unsafe fn make_queue(this: *mut c_void, mut d: D3D12_COMMAND_QUEUE_DESC, out: *mut *mut c_void) -> HRESULT {
+    d.NodeMask = 0;
+    let r: windows::core::Result<ID3D12CommandQueue> = unsafe { typed::<ID3D12Device>(this).CreateCommandQueue(&d) };
+    let hr = unsafe { give(Kind::Queue, r, out, "a queue") };
+    if hr.is_ok() && d.Type == D3D12_COMMAND_LIST_TYPE_DIRECT {
+        let _ = DIRECT_QUEUE.compare_exchange(std::ptr::null_mut(), unsafe { *out } as *mut Obj, AcqRel, Acquire);
+    }
+    host::log!("gfx: queue of type {} made", d.Type.0);
+    hr
+}
+
+unsafe extern "system" fn dev_create_queue(this: *mut c_void, desc: *const D3D12_COMMAND_QUEUE_DESC, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    unsafe { make_queue(this, *desc, out) }
+}
+
+/// Slot 48: the console's second queue maker, used for the four compute queues. Its description
+/// is {type, priority, a word the console reads as the queue's engine (0-3), node mask}: a PC queue
+/// is picked by type only.
+unsafe extern "system" fn dev_create_queue_console(this: *mut c_void, desc: *const [u32; 4], _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let w = unsafe { *desc };
+    host::log!("gfx: console queue description {w:x?}");
+    let d = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE(w[0] as i32), Priority: w[1] as i32, Flags: D3D12_COMMAND_QUEUE_FLAG_NONE, NodeMask: 0 };
+    unsafe { make_queue(this, d, out) }
+}
+
+unsafe extern "system" fn dev_create_allocator(this: *mut c_void, ty: D3D12_COMMAND_LIST_TYPE, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    unsafe { give(Kind::Allocator, typed::<ID3D12Device>(this).CreateCommandAllocator::<ID3D12CommandAllocator>(ty), out, "an allocator") }
+}
+
+/// Slot 73: the console's list maker: (description, allocator, pipeline, riid, out). The
+/// description starts with the list type; the console's other words (seen: 2 and 1) have no
+/// PC meaning and are logged.
+unsafe extern "system" fn dev_create_list_console(this: *mut c_void, desc: *const [u32; 4], alloc: *mut c_void, pipeline: *mut c_void, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let w = unsafe { *desc };
+    static SEEN: Mutex<Vec<[u32; 4]>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap();
+    if !seen.contains(&w) {
+        seen.push(w);
+        host::log!("gfx: console list description {w:x?}");
+    }
+    drop(seen);
+    unsafe {
+        let dev = typed::<ID3D12Device>(this);
+        let a = typed::<ID3D12CommandAllocator>(alloc);
+        let p = (!pipeline.is_null()).then(|| typed::<ID3D12PipelineState>(pipeline));
+        let r: windows::core::Result<ID3D12GraphicsCommandList> = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE(w[0] as i32), a, p);
+        give(Kind::List, r, out, "a command list")
+    }
+}
+
+unsafe extern "system" fn dev_create_heap(this: *mut c_void, desc: *const D3D12_DESCRIPTOR_HEAP_DESC, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let mut d = unsafe { *desc };
+    d.NodeMask = 0;
+    host::log!("gfx: descriptor heap of type {} with {} slots, flags {}", d.Type.0, d.NumDescriptors, d.Flags.0);
+    if d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && d.NumDescriptors > 1_000_000 {
+        host::stop!("gfx: a view heap past the driver's 1,000,000 slots: the game-slot to host-slot remap is not written");
+    }
+    unsafe { give(Kind::Heap, typed::<ID3D12Device>(this).CreateDescriptorHeap::<ID3D12DescriptorHeap>(&d), out, "a descriptor heap") }
+}
+
+/// The game's descriptor handles are the real ones for now: a heap's start, plus slot times this.
+unsafe extern "system" fn dev_increment_size(this: *mut c_void, ty: D3D12_DESCRIPTOR_HEAP_TYPE) -> u32 {
+    if ty.0 < 4 {
+        unsafe { typed::<ID3D12Device>(this).GetDescriptorHandleIncrementSize(ty) }
+    } else {
+        // The game asks for a fifth heap type at start and keeps no answer.
+        host::stub!("gfx: increment size of console heap type 4 (answered 0)");
+        0
+    }
+}
+
+unsafe extern "system" fn dev_create_root_signature(this: *mut c_void, node: u32, blob: *const c_void, len: usize, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let _ = node;
+    let b = unsafe { std::slice::from_raw_parts(blob as *const u8, len) };
+    unsafe { give(Kind::RootSig, typed::<ID3D12Device>(this).CreateRootSignature::<ID3D12RootSignature>(0, b), out, "a root signature") }
+}
+
+unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    unsafe {
+        let (v, r) = pc::<ID3D12Device>(this);
+        (v.CreateShaderResourceView)(r, real_of(res), desc, h)
+    }
+}
+unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    unsafe {
+        let (v, r) = pc::<ID3D12Device>(this);
+        (v.CreateUnorderedAccessView)(r, real_of(res), real_of(counter), desc, h)
+    }
+}
+unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_RENDER_TARGET_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    unsafe {
+        let (v, r) = pc::<ID3D12Device>(this);
+        (v.CreateRenderTargetView)(r, real_of(res), desc, h)
+    }
+}
+unsafe extern "system" fn dev_create_dsv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_DEPTH_STENCIL_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    unsafe {
+        let (v, r) = pc::<ID3D12Device>(this);
+        (v.CreateDepthStencilView)(r, real_of(res), desc, h)
+    }
+}
+unsafe extern "system" fn dev_copy_descriptors_simple(this: *mut c_void, n: u32, dst: D3D12_CPU_DESCRIPTOR_HANDLE, src: D3D12_CPU_DESCRIPTOR_HANDLE, ty: D3D12_DESCRIPTOR_HEAP_TYPE) {
+    unsafe { typed::<ID3D12Device>(this).CopyDescriptorsSimple(n, dst, src, ty) }
+}
+
+/// Slot 26, GetCustomHeapProperties. The game's call passes the return buffer first and the
+/// device second: (out, device, node mask, heap type).
+unsafe extern "system" fn dev_custom_heap_properties(out: *mut D3D12_HEAP_PROPERTIES, this: *mut c_void, _node: u32, ty: D3D12_HEAP_TYPE) -> *mut D3D12_HEAP_PROPERTIES {
+    unsafe { *out = typed::<ID3D12Device>(this).GetCustomHeapProperties(0, ty) };
+    out
+}
+
+unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, desc: *const D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, clear: *const D3D12_CLEAR_VALUE, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let mut real = std::ptr::null_mut();
+    let hr = unsafe {
+        let (v, r) = pc::<ID3D12Device>(this);
+        (v.CreateCommittedResource)(r, props, flags, desc, state, clear, &ID3D12Resource::IID, &mut real)
+    };
+    if hr.is_err() {
+        let d = unsafe { &*desc };
+        host::log!("gfx: committed resource failed {hr:?}: dim {} {}x{}x{} levels {} format {} flags {} heap {} heap flags {}",
+            d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, unsafe { (*props).Type.0 }, flags.0);
+        return hr;
+    }
+    unsafe { *out = wrap(Kind::Resource, ID3D12Resource::from_raw(real)) as *mut c_void };
+    S_OK
+}
+
+unsafe extern "system" fn dev_create_fence(this: *mut c_void, value: u64, flags: D3D12_FENCE_FLAGS, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    unsafe { give(Kind::Fence, typed::<ID3D12Device>(this).CreateFence::<ID3D12Fence>(value, flags), out, "a fence") }
+}
+
+/// Slot 41, CreateCommandSignature. The game makes five one-argument signatures at start. Four
+/// use Direct3D 12's argument types; the fifth uses console type 0x69 with a 12-byte stride,
+/// answered as a dispatch (guess: three group counts; gate 1 logs it).
+unsafe extern "system" fn dev_create_command_signature(this: *mut c_void, desc: *const D3D12_COMMAND_SIGNATURE_DESC, root: *mut c_void, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let mut d = unsafe { *desc };
+    let mut args: Vec<[u32; 4]> = unsafe { std::slice::from_raw_parts(d.pArgumentDescs as *const [u32; 4], d.NumArgumentDescs as usize) }.to_vec();
+    for a in &mut args {
+        if a[0] == 0x69 {
+            host::log!("gfx: console indirect argument type 0x69 (stride {}) answered as a dispatch", d.ByteStride);
+            a[0] = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32;
+        }
+    }
+    d.pArgumentDescs = args.as_ptr() as *const D3D12_INDIRECT_ARGUMENT_DESC;
+    d.NodeMask = 0;
+    let mut real = std::ptr::null_mut();
+    let hr = unsafe {
+        let (v, r) = pc::<ID3D12Device>(this);
+        (v.CreateCommandSignature)(r, &d, real_of(root), &ID3D12CommandSignature::IID, &mut real)
+    };
+    if hr.is_err() {
+        host::log!("gfx: command signature failed {hr:?}: stride {} args {args:x?}", d.ByteStride);
+        return hr;
+    }
+    unsafe { *out = wrap(Kind::CmdSig, ID3D12CommandSignature::from_raw(real)) as *mut c_void };
+    S_OK
+}
+
+// --- Queue. ---------------------------------------------------------------------------------
+
+/// Slot 35: (count, lists, the frame's token, flags). The token and flags are the console's
+/// frame bookkeeping; the lists go to the real queue as they are.
+unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const *mut c_void, _token: u64, _flags: u32) {
+    let real: Vec<*mut c_void> = unsafe { std::slice::from_raw_parts(lists, n as usize) }.iter().map(|&l| real_of(l)).collect();
+    unsafe {
+        let (v, r) = pc::<ID3D12CommandQueue>(this);
+        (v.ExecuteCommandLists)(r, n, real.as_ptr())
+    }
+}
+/// Slot 16: Signal(fence, value).
+unsafe extern "system" fn queue_signal(this: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
+    unsafe {
+        let (v, r) = pc::<ID3D12CommandQueue>(this);
+        (v.Signal)(r, real_of(fence), value)
+    }
+}
+/// Slot 18: GetTimestampFrequency(&frequency).
+unsafe extern "system" fn queue_timestamp_frequency(this: *mut c_void, out: *mut u64) -> HRESULT {
+    unsafe {
+        let (v, r) = pc::<ID3D12CommandQueue>(this);
+        (v.GetTimestampFrequency)(r, out)
+    }
+}
+
+// --- Allocator, fence, heap, resource. ------------------------------------------------------
+
+unsafe extern "system" fn allocator_reset(this: *mut c_void) -> HRESULT {
+    unsafe {
+        let (v, r) = pc::<ID3D12CommandAllocator>(this);
+        (v.Reset)(r)
+    }
+}
+unsafe extern "system" fn fence_completed(this: *mut c_void) -> u64 {
+    unsafe {
+        let (v, r) = pc::<ID3D12Fence>(this);
+        (v.GetCompletedValue)(r)
+    }
+}
+unsafe extern "system" fn fence_set_event(this: *mut c_void, value: u64, event: HANDLE) -> HRESULT {
+    unsafe {
+        let (v, r) = pc::<ID3D12Fence>(this);
+        (v.SetEventOnCompletion)(r, value, event)
+    }
+}
+unsafe extern "system" fn fence_signal(this: *mut c_void, value: u64) -> HRESULT {
+    unsafe {
+        let (v, r) = pc::<ID3D12Fence>(this);
+        (v.Signal)(r, value)
+    }
+}
+/// Slots 9 and 10: the console returns the handle in a register, not through a buffer.
+unsafe extern "system" fn heap_cpu_start(this: *mut c_void) -> usize {
+    unsafe { typed::<ID3D12DescriptorHeap>(this).GetCPUDescriptorHandleForHeapStart().ptr }
+}
+unsafe extern "system" fn heap_gpu_start(this: *mut c_void) -> u64 {
+    unsafe { typed::<ID3D12DescriptorHeap>(this).GetGPUDescriptorHandleForHeapStart().ptr }
+}
+unsafe extern "system" fn resource_map(this: *mut c_void, sub: u32, range: *const D3D12_RANGE, out: *mut *mut c_void) -> HRESULT {
+    unsafe {
+        let (v, r) = pc::<ID3D12Resource>(this);
+        (v.Map)(r, sub, range, out)
+    }
+}
+unsafe extern "system" fn resource_unmap(this: *mut c_void, sub: u32, range: *const D3D12_RANGE) {
+    unsafe {
+        let (v, r) = pc::<ID3D12Resource>(this);
+        (v.Unmap)(r, sub, range)
+    }
+}
+// ponytail: the real card address; addresses in the game's own memory get their home from `mem` later.
+unsafe extern "system" fn resource_gpu_address(this: *mut c_void) -> u64 {
+    unsafe {
+        let (v, r) = pc::<ID3D12Resource>(this);
+        (v.GetGPUVirtualAddress)(r)
+    }
+}
+
+// --- Command list. --------------------------------------------------------------------------
+//
+// Slots 0-26 are Direct3D 12's order. From 27 the console has four slots of its own, so
+// Direct3D 12's slot n is the console's n + 4 up to at least OMSetRenderTargets (50), read at
+// the game's calls of slots 34, 47, 48 and 50 and the counts of 35-46.
+
+type List = ID3D12GraphicsCommandList;
+
+unsafe extern "system" fn list_type(this: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.base__.GetType)(r)
+    }
+}
+unsafe extern "system" fn list_close(this: *mut c_void) -> HRESULT {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.Close)(r)
+    }
+}
+unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipeline: *mut c_void) -> HRESULT {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.Reset)(r, real_of(alloc), real_of(pipeline))
+    }
+}
+unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, first: u32, first_inst: u32) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.DrawInstanced)(r, verts, insts, first, first_inst)
+    }
+}
+unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: u32, first: u32, base: i32, first_inst: u32) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.DrawIndexedInstanced)(r, idx, insts, first, base, first_inst)
+    }
+}
+unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.Dispatch)(r, x, y, z)
+    }
+}
+unsafe extern "system" fn list_copy_buffer_region(this: *mut c_void, dst: *mut c_void, dst_off: u64, src: *mut c_void, src_off: u64, n: u64) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.CopyBufferRegion)(r, real_of(dst), dst_off, real_of(src), src_off, n)
+    }
+}
+/// A copy location with its resource replaced by the real one.
+unsafe fn location(l: *const D3D12_TEXTURE_COPY_LOCATION) -> D3D12_TEXTURE_COPY_LOCATION {
+    unsafe {
+        let mut c = std::ptr::read(l);
+        let p = &mut c.pResource as *mut _ as *mut *mut c_void;
+        *p = real_of(*p);
+        c
+    }
+}
+unsafe extern "system" fn list_copy_texture_region(this: *mut c_void, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX) {
+    unsafe {
+        let (d, s) = (location(dst), location(src));
+        let (v, r) = pc::<List>(this);
+        (v.CopyTextureRegion)(r, &d, x, y, z, &s, bx)
+    }
+}
+unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void, src: *mut c_void) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.CopyResource)(r, real_of(dst), real_of(src))
+    }
+}
+unsafe extern "system" fn list_topology(this: *mut c_void, t: D3D_PRIMITIVE_TOPOLOGY) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.IASetPrimitiveTopology)(r, t)
+    }
+}
+unsafe extern "system" fn list_viewports(this: *mut c_void, n: u32, vp: *const D3D12_VIEWPORT) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.RSSetViewports)(r, n, vp)
+    }
+}
+unsafe extern "system" fn list_scissors(this: *mut c_void, n: u32, rects: *const RECT) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.RSSetScissorRects)(r, n, rects)
+    }
+}
+unsafe extern "system" fn list_blend_factor(this: *mut c_void, f: *const [f32; 4]) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.OMSetBlendFactor)(r, f as *const f32)
+    }
+}
+unsafe extern "system" fn list_stencil_ref(this: *mut c_void, s: u32) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.OMSetStencilRef)(r, s)
+    }
+}
+unsafe extern "system" fn list_set_pipeline(this: *mut c_void, p: *mut c_void) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.SetPipelineState)(r, real_of(p))
+    }
+}
+/// Slot 26, ResourceBarrier: the barriers with their resources replaced by the real ones.
+unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D12_RESOURCE_BARRIER) {
+    // A barrier is 32 bytes: type, flags, then resource pointers at 8 (and 16 for aliasing).
+    let mut raw: Vec<[usize; 4]> = unsafe { std::slice::from_raw_parts(b as *const [usize; 4], n as usize) }.to_vec();
+    for w in &mut raw {
+        w[1] = real_of(w[1] as *mut c_void) as usize;
+        if w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_ALIASING.0 as u32 {
+            w[2] = real_of(w[2] as *mut c_void) as usize;
+        }
+    }
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.ResourceBarrier)(r, n, raw.as_ptr() as *const D3D12_RESOURCE_BARRIER)
+    }
+}
+unsafe extern "system" fn list_compute_root_signature(this: *mut c_void, s: *mut c_void) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.SetComputeRootSignature)(r, real_of(s))
+    }
+}
+unsafe extern "system" fn list_graphics_root_signature(this: *mut c_void, s: *mut c_void) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.SetGraphicsRootSignature)(r, real_of(s))
+    }
+}
+unsafe extern "system" fn list_render_targets(this: *mut c_void, n: u32, rts: *const D3D12_CPU_DESCRIPTOR_HANDLE, single: BOOL, ds: *const D3D12_CPU_DESCRIPTOR_HANDLE) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.OMSetRenderTargets)(r, n, rts, single, ds)
+    }
+}
+
+static CACHE_CONTROL: host::Counter = host::Counter::new("gfx: list cache-control calls (slots 131, 132) answered with nothing");
+
+/// Slots 131 and 132: (flags, flags, start address, size), issued right after a list is made,
+/// over the whole address range. They name GPU cache work; a Direct3D 12 list has no cache
+/// control of its own, its barriers carry it (theory: gate 1 logs every distinct call).
+unsafe extern "system" fn list_cache_control(_this: *mut c_void, a: u32, b: u32, start: u64, size: u64) {
+    static SEEN: Mutex<Vec<(u32, u32, u64, u64)>> = Mutex::new(Vec::new());
+    CACHE_CONTROL.hit();
+    let k = (a, b, start, size);
+    let mut seen = SEEN.lock().unwrap();
+    if !seen.contains(&k) && seen.len() < 64 {
+        seen.push(k);
+        host::log!("gfx: list cache control {a:#x} {b:#x} {start:#x} {size:#x}");
+    }
 }
