@@ -10,13 +10,14 @@ use crate::{log, paths, Exports};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// Console-only DLLs: never loaded from Windows even where this PC has a DLL of that name
 /// (GameInput, the app-state notices and the game runtime exist on desktop Windows with
 /// other meanings). The builder DLL is here so that it is never loaded (PLAN section 4).
-/// exe: X-101 (verified), the app notices X-103 (open), xgameruntime A-02; list A-03.
+/// exe: X-101 (verified); xgameruntime X-90..X-97. The app notices resolve on Windows (X-181) and
+/// are kept here by choice: `sys` answers them as a PC that never suspends a running game.
 const CONSOLE: &[&str] = &[
     "xmem.dll", "d3d12_xs.dll", "xg_xs.dll", "xcrdapi.dll", "chad.dll", "xapu.dll", "acphal.dll",
     "gameinput.dll", "xgameruntime.dll", "xboxbvhbuilder.dll",
@@ -220,13 +221,13 @@ impl Host {
             return Ok(m);
         }
         let img = map_file(path)?;
-        let m = self.load(dll, path, img)?;
+        let m = self.load(dll, path, img, None)?;
         self.pending.push(m);
         Ok(m)
     }
 
     /// Relocate, bind, protect, register unwind tables and TLS for a mapped image.
-    fn load(&mut self, dll: &str, path: &Path, img: Image) -> Result<&'static Module, String> {
+    fn load(&mut self, dll: &str, path: &Path, img: Image, exe_tls: Option<Vec<usize>>) -> Result<&'static Module, String> {
         let relocs = img.relocate()?;
         let m: &'static Module = Box::leak(Box::new(Module { name: dll.into(), path: path.into(), img, tls_callbacks: Vec::new(), no_thread_calls: AtomicBool::new(false), next: AtomicPtr::new(std::ptr::null_mut()) }));
         self.mods.push(m);
@@ -260,38 +261,16 @@ impl Host {
             unsafe { VirtualProtect(m.img.base + rva, size, PAGE_READWRITE, &mut old) };
         }
         let unwind = m.img.register_unwind()?;
-        let cbs = self.tls(m)?;
+        let cbs = match exe_tls { Some(c) => c, None => self.tls(m)? };
         unsafe { (*(m as *const Module as *mut Module)).tls_callbacks = cbs };
         log!("host: {dll}: {unwind} unwind entries, {} TLS callbacks", m.tls_callbacks.len());
         Ok(m)
     }
 
-    /// Thread-local storage for a mapped image: Windows' own loader owns the per-thread
-    /// vectors, so we let it make the slot through a stand-in DLL carrying the image's
-    /// template, and write that slot's index into the image's index word.
+    /// Thread-local storage for a mapped DLL: its own slot, made by a stand-in.
     fn tls(&mut self, m: &Module) -> Result<Vec<usize>, String> {
-        let Some((start, end, zero, ch, index_at, cbs)) = m.img.tls() else { return Ok(Vec::new()) };
-        let template = unsafe { std::slice::from_raw_parts(start as *const u8, end.saturating_sub(start)) };
-        let file = tls_dll(template, zero, ch);
-        let dir = paths::cache_dir();
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let path = dir.join(format!("tls-{}-{:016x}.dll", m.name, fnv(&file)));
-        if std::fs::read(&path).ok().as_deref() != Some(&file[..]) {
-            let tmp = dir.join(format!("tls-{}-{:016x}.{}.tmp", m.name, fnv(&file), std::process::id()));
-            std::fs::write(&tmp, &file).map_err(|e| format!("{}: {e}", tmp.display()))?;
-            let _ = std::fs::rename(&tmp, &path);
-            let _ = std::fs::remove_file(&tmp);
-        }
-        let w: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain([0]).collect();
-        let h = unsafe { LoadLibraryExW(w.as_ptr(), 0, 0) };
-        if h == 0 {
-            return Err(format!("TLS stand-in {} did not load: error {}", path.display(), unsafe { GetLastError() }));
-        }
-        let index: u32 = rd(h + TLS_INDEX_RVA);
-        let mut old = 0;
-        unsafe { VirtualProtect(index_at, 4, PAGE_READWRITE, &mut old) };
-        wr(index_at, index);
-        unsafe { VirtualProtect(index_at, 4, old, &mut old) };
+        let Some((index, index_at, cbs)) = stand_in(&m.name, &m.img)? else { return Ok(Vec::new()) };
+        write_index(index_at, index);
         Ok(cbs)
     }
 
@@ -302,6 +281,135 @@ impl Host {
         }
         self.tail = Some(m);
     }
+}
+
+/// Windows' loader owns the per-thread TLS vectors, so it makes the slot for a mapped image
+/// through a stand-in DLL carrying the image's template. Returns (slot, the image's index
+/// word, its callbacks).
+fn stand_in(name: &str, img: &Image) -> Result<Option<(u32, usize, Vec<usize>)>, String> {
+    let Some((start, end, zero, ch, index_at, cbs)) = img.tls() else { return Ok(None) };
+    let template = unsafe { std::slice::from_raw_parts(start as *const u8, end.saturating_sub(start)) };
+    let file = tls_dll(template, zero, ch);
+    let dir = paths::cache_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(format!("tls-{name}-{:016x}.dll", fnv(&file)));
+    if std::fs::read(&path).ok().as_deref() != Some(&file[..]) {
+        let tmp = dir.join(format!("tls-{name}-{:016x}.{}.tmp", fnv(&file), std::process::id()));
+        std::fs::write(&tmp, &file).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let _ = std::fs::rename(&tmp, &path);
+        let _ = std::fs::remove_file(&tmp);
+    }
+    let w: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain([0]).collect();
+    let h = unsafe { LoadLibraryExW(w.as_ptr(), 0, 0) };
+    if h == 0 {
+        return Err(format!("TLS stand-in {} did not load: error {}", path.display(), unsafe { GetLastError() }));
+    }
+    Ok(Some((rd(h + TLS_INDEX_RVA), index_at, cbs)))
+}
+
+fn write_index(at: usize, index: u32) {
+    let mut old = 0;
+    unsafe { VirtualProtect(at, 4, PAGE_READWRITE, &mut old) };
+    wr(at, index);
+    unsafe { VirtualProtect(at, 4, old, &mut old) };
+}
+
+/// Where our own program's TLS block went: slot 0 of every thread belongs to the game's exe.
+static OUR_SLOT: AtomicU32 = AtomicU32::new(0);
+
+fn tls_vector() -> usize {
+    let teb: usize;
+    unsafe { std::arch::asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly, preserves_flags)) };
+    rd(teb + 0x58)
+}
+fn swap_slots(vector: usize, k: usize) {
+    if vector != 0 {
+        let (a, b) = (rd::<usize>(vector), rd::<usize>(vector + 8 * k));
+        wr(vector, b);
+        wr(vector + 8 * k, a);
+    }
+}
+
+#[repr(C)]
+struct ThreadEntry {
+    size: u32,
+    usage: u32,
+    id: u32,
+    owner: u32,
+    base_pri: i32,
+    delta_pri: i32,
+    flags: u32,
+}
+#[link(name = "kernel32", kind = "raw-dylib")]
+extern "system" {
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+    fn Thread32First(snap: isize, e: *mut ThreadEntry) -> i32;
+    fn Thread32Next(snap: isize, e: *mut ThreadEntry) -> i32;
+    fn OpenThread(access: u32, inherit: i32, id: u32) -> isize;
+    fn CloseHandle(h: isize) -> i32;
+    fn GetCurrentThreadId() -> u32;
+}
+#[link(name = "ntdll", kind = "raw-dylib")]
+extern "system" {
+    fn NtQueryInformationThread(h: isize, class: u32, info: *mut u8, len: u32, ret: *mut u32) -> i32;
+}
+
+/// Part of the game's exe assumes its TLS slot is 0, as it always is for an exe under
+/// Windows' own loader (exe: A-04; measured: gate 0 crashed reading slot 0). Slot 0 is our
+/// program's. So the exe's stand-in slot k is made and on every thread the pointers in
+/// slots 0 and k trade places: slot 0 holds the game's block, slot k ours. Our program's
+/// index word becomes k and the game's 0. Threads alive now are swapped here (before any
+/// thread of ours other than this one exists); threads made later swap in `thread_notice`
+/// before anything on them reads TLS. Blocks never move, so a pointer into one taken before
+/// the swap stays right; Windows' reallocation of the vectors (when a DLL with TLS loads)
+/// copies them slot by slot and keeps the swap.
+fn take_slot_zero(img: &Image) -> Result<Vec<usize>, String> {
+    let Some((k, game_index_at, cbs)) = stand_in("game-exe", img)? else { return Ok(Vec::new()) };
+    let me = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let Some((.., our_index_at, _)) = Image::at(me).tls() else {
+        if k != 0 {
+            return Err(format!("TLS slot 0 is held by a DLL, not by our program; the game's exe needs it (its slot is {k})"));
+        }
+        write_index(game_index_at, 0);
+        return Ok(cbs);
+    };
+    if rd::<u32>(our_index_at) != 0 || k == 0 {
+        return Err(format!("our program's TLS slot is {}, the game's stand-in got {k}: cannot give the game slot 0", rd::<u32>(our_index_at)));
+    }
+    let (pid, me_tid) = (std::process::id(), unsafe { GetCurrentThreadId() });
+    let mut others = Vec::new();
+    let snap = unsafe { CreateToolhelp32Snapshot(4, 0) };
+    let mut e = ThreadEntry { size: std::mem::size_of::<ThreadEntry>() as u32, usage: 0, id: 0, owner: 0, base_pri: 0, delta_pri: 0, flags: 0 };
+    let mut more = unsafe { Thread32First(snap, &mut e) } != 0;
+    while more {
+        if e.owner == pid && e.id != me_tid {
+            others.push(e.id);
+        }
+        more = unsafe { Thread32Next(snap, &mut e) } != 0;
+    }
+    unsafe { CloseHandle(snap) };
+    let mut swapped = 0;
+    for id in &others {
+        let h = unsafe { OpenThread(0x40, 0, *id) }; // THREAD_QUERY_INFORMATION
+        let mut tbi = [0u8; 48];
+        if h != 0 && unsafe { NtQueryInformationThread(h, 0, tbi.as_mut_ptr(), 48, std::ptr::null_mut()) } >= 0 {
+            swap_slots(rd(rd::<usize>(tbi.as_ptr() as usize + 8) + 0x58), k as usize);
+            swapped += 1;
+        }
+        if h != 0 {
+            unsafe { CloseHandle(h) };
+        }
+    }
+    if swapped != others.len() {
+        return Err(format!("TLS: could swap only {swapped} of {} other threads", others.len()));
+    }
+    OUR_SLOT.store(k, Ordering::Release);
+    // From here to the index write, nothing on this thread may touch our TLS.
+    swap_slots(tls_vector(), k as usize);
+    write_index(our_index_at, k);
+    write_index(game_index_at, 0);
+    log!("host: TLS: the game's exe has slot 0 on every thread; our program's block moved to slot {k} ({swapped} other threads swapped)");
+    Ok(cbs)
 }
 
 type Notice = unsafe extern "system" fn(usize, u32, usize) -> i32;
@@ -334,6 +442,10 @@ fn start_pending() {
 /// Windows calls our exe's TLS callbacks on every thread start and end: pass them on to the
 /// mapped images, as Windows would if it had loaded them.
 unsafe extern "system" fn thread_notice(_: *mut c_void, reason: u32, _: *mut c_void) {
+    let k = OUR_SLOT.load(Ordering::Acquire);
+    if reason == 2 && k != 0 {
+        swap_slots(tls_vector(), k as usize); // first, before anything reads TLS here
+    }
     if !LIVE.load(Ordering::Acquire) || !matches!(reason, 0 | 2 | 3) {
         return;
     }
@@ -449,7 +561,6 @@ fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
 
 pub(crate) fn run(tables: &[Exports]) -> ! {
     unsafe { std::ptr::read_volatile(&THREAD_NOTICE) };
-    crate::crash::install();
     let census = std::env::var("VICTORY_CENSUS").as_deref() == Ok("1");
     let dry = std::env::var("VICTORY_DRY").as_deref() == Ok("1");
     CENSUS.store(census, Ordering::Relaxed);
@@ -458,6 +569,11 @@ pub(crate) fn run(tables: &[Exports]) -> ! {
     let mut img = map_file(&exe).unwrap_or_else(|e| crate::stop_now(&format!("host: map: {e}")));
     let sites = read_sites();
     check_sites(&img, &sites);
+    let relocs = img.relocate().unwrap_or_else(|e| crate::stop_now(&format!("host: exe: {e}")));
+    img.preferred = img.base;
+    // Before any thread of ours is made: the swap of TLS slots covers only threads alive now.
+    let exe_tls = take_slot_zero(&img).unwrap_or_else(|e| crate::stop_now(&format!("host: exe: {e}")));
+    crate::crash::install();
     log!("host: {}: mapped at {:#x} (preferred {:#x}), {} patch sites checked", exe.display(), img.base, img.preferred, sites.len());
 
     let mut ours = HashMap::new();
@@ -475,13 +591,11 @@ pub(crate) fn run(tables: &[Exports]) -> ! {
     let exe_mod = {
         let mut g = host();
         let h = g.as_mut().unwrap();
-        let relocs = img.relocate().unwrap_or_else(|e| crate::stop_now(&format!("host: {name}: {e}")));
         // `load` relocates again only if it must; the exe is relocated here so the sites are
         // patched over final bytes, then protected inside `load`.
         let applied = apply_sites(h, &img, &sites);
         log!("host: {applied} patch sites applied{}", if relocs > 0 { format!("; exe relocated, {relocs} fixups") } else { String::new() });
-        img.preferred = img.base;
-        h.load(&name, &exe, img).unwrap_or_else(|e| crate::stop_now(&format!("host: {name}: {e}")))
+        h.load(&name, &exe, img, Some(exe_tls)).unwrap_or_else(|e| crate::stop_now(&format!("host: {name}: {e}")))
     };
     if dry {
         log!("host: dry run: everything mapped and bound, no game code run");

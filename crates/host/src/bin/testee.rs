@@ -41,13 +41,25 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
+/// This exe's TLS block is in slot 0 of the thread's vector, as Windows' loader gives an exe
+/// (the game's exe relies on it). True when T lies inside the block slot 0 points at.
+fn in_slot_zero() -> bool {
+    let teb: usize;
+    unsafe { std::arch::asm!("mov {}, gs:[0x30]", out(reg) teb) };
+    let block = unsafe { *((*((teb + 0x58) as *const usize)) as *const usize) };
+    let t = T.with(|c| c as *const Cell<u64> as usize);
+    t >= block && t < block + 0x10000
+}
+
 fn main() {
+    assert!(in_slot_zero(), "the exe's TLS block is slot 0 on the entry thread");
     assert_eq!(SEEN.load(Ordering::SeqCst), 1 << 1, "only the process start notice before main");
     assert_eq!(unsafe { GetModuleHandleW(std::ptr::null()) }, unsafe { &__ImageBase as *const u8 as usize }, "GetModuleHandle(NULL) is this image");
     assert_eq!(unsafe { XTestAnswer(41) }, 42);
     assert_eq!(T.get(), 0x5eed_1234, "the TLS template on the entry thread");
     T.set(1);
     let (seen, caught) = std::thread::spawn(|| {
+        assert!(in_slot_zero(), "the exe's TLS block is slot 0 on a thread it made");
         let seen = T.get();
         T.set(2);
         (seen, std::panic::catch_unwind(|| panic!("testee: thrown on purpose")).is_err())

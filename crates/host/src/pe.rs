@@ -70,6 +70,11 @@ pub(crate) struct Image {
 }
 
 impl Image {
+    /// An image Windows loaded (ours), read in place.
+    pub fn at(base: usize) -> Image {
+        let nt = base + rd::<u32>(base + 0x3c) as usize;
+        Image { base, size: rd::<u32>(nt + 24 + 56) as usize, preferred: base, nt }
+    }
     fn opt(&self) -> usize {
         self.nt + 24
     }
