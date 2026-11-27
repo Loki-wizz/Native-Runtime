@@ -271,6 +271,11 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
             }
         }
     }
+    // The driver's first heap under a fenced address space waits once (about 15 s on the card,
+    // measured by the first_heap probes; not size, not zeroing). Named so a run reads it as load time.
+    if let Some(first) = heap_ms.first().filter(|h| h[0] > 1000.0) {
+        host::log!("mem: the driver's one-time wait under a fenced address space: {:.0} ms (load time)", first[0]);
+    }
     host::log!(
         "mem: write-only pool placement: carry-over scan {scan_ms:.0} ms; fence of {n_fenced} ranges {fence_ms:.0} ms, released in {unfence_ms:.0} ms; heaps (create, place, map) ms: {}",
         heap_ms.iter().map(|h| format!("{:.0}/{:.0}/{:.0}", h[0], h[1], h[2])).collect::<Vec<_>>().join(", ")
