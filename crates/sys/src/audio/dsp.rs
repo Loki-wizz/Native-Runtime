@@ -6,7 +6,8 @@
 //! the game waits until the stream's status record says its ticket completed before it reads B
 //! back. What the effect does is not in the exe, so B is A as it came (a named gap, counted).
 
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::Mutex;
 
 static ACTIVATED: host::Counter = host::Counter::new("sys: sound: DSP streams activated (the first logged with their desc)");
 static ROUND_TRIPS: host::Counter = host::Counter::new("sys: sound: DSP submits answered as a copy of A into B (the effect is not known: X-519)");
@@ -17,6 +18,30 @@ static ROUND_TRIPS: host::Counter = host::Counter::new("sys: sound: DSP submits 
 struct Stream {
     status: [AtomicU32; 8],
     ticket: AtomicU32,
+    /// What the run log shows of it, to find the stream that carries the final mix (X-523):
+    /// the desc's type and channels, the submits, those whose A is not silence, and A's energy.
+    kind: u32,
+    channels: u32,
+    submits: AtomicU64,
+    loud: AtomicU64,
+    energy: AtomicU64,
+}
+
+/// Every stream activated, in order (the log's stream numbers).
+static STREAMS: Mutex<Vec<&'static Stream>> = Mutex::new(Vec::new());
+static ALL_SUBMITS: AtomicU64 = AtomicU64::new(0);
+
+/// Every 4,096 submits (about 2 s of one 48 kHz channel), one line per stream that submitted.
+fn report() {
+    let all = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+    for (i, s) in all.iter().enumerate() {
+        let n = s.submits.swap(0, Relaxed);
+        if n == 0 {
+            continue;
+        }
+        let rms = ((s.energy.swap(0, Relaxed) as f64 / 1e6) / (n as f64 * 1024.0)).sqrt();
+        host::log!("sys: sound: DSP stream {i} (type {} channels {}): {n} submits, {} not silent, A rms {rms:.4}", s.kind, s.channels, s.loud.swap(0, Relaxed));
+    }
 }
 
 /// XDspActivate(connection, desc, out status record, out handle) -> 0 (X-517).
@@ -26,10 +51,12 @@ pub(super) unsafe fn activate(_conn: usize, desc: *const u8, status: *mut usize,
     }
     let w = |o: usize| *(desc.add(o) as *const u32);
     let buf = std::ptr::read_unaligned(desc.add(0x14) as *const u64);
-    if ACTIVATED.hit() <= 16 {
-        host::log!("sys: sound: DSP stream type {} flags {:#x} frames {:#x} channels {} word {:#x} buffer {buf:#x}", w(0), w(4), w(8), w(0xc), w(0x10));
+    let n = ACTIVATED.hit();
+    if n <= 64 {
+        host::log!("sys: sound: DSP stream {} activated: type {} flags {:#x} frames {:#x} channels {} word {:#x} buffer {buf:#x}", n - 1, w(0), w(4), w(8), w(0xc), w(0x10));
     }
-    let s = Box::leak(Box::new(Stream { status: Default::default(), ticket: AtomicU32::new(0) }));
+    let s: &'static Stream = Box::leak(Box::new(Stream { status: Default::default(), ticket: AtomicU32::new(0), kind: w(0), channels: w(0xc), submits: AtomicU64::new(0), loud: AtomicU64::new(0), energy: AtomicU64::new(0) }));
+    STREAMS.lock().unwrap_or_else(|e| e.into_inner()).push(s);
     *status = s.status.as_ptr() as usize;
     *handle = s as *const Stream as usize;
     0
@@ -47,6 +74,14 @@ pub(super) unsafe fn submit(handle: usize, cmd: *const u8, ticket: *mut u32) -> 
         // A and B are 1,024 floats each in the game's slot block (X-515).
         std::ptr::copy_nonoverlapping(a as *const u8, b as *mut u8, 0x1000);
         ROUND_TRIPS.hit();
+        let block = std::slice::from_raw_parts(a as *const f32, 1024);
+        let e: f64 = block.iter().map(|&x| (x as f64) * (x as f64)).sum();
+        s.submits.fetch_add(1, Relaxed);
+        s.loud.fetch_add((e > 0.0) as u64, Relaxed);
+        s.energy.fetch_add((e * 1e6) as u64, Relaxed);
+        if ALL_SUBMITS.fetch_add(1, Relaxed) % 4096 == 4095 {
+            report();
+        }
     }
     let t = s.ticket.fetch_add(1, Relaxed) + 1;
     if !ticket.is_null() {
