@@ -248,3 +248,23 @@ fn the_card_reads_game_addresses_at_their_homes() {
         assert_eq!(got, &[0x1111_0000, 0x1111_0001]);
     }
 }
+
+#[test]
+fn the_memory_line_counts_by_kind() {
+    let before = figures();
+    let coherent = va(4 << 20, 0x20003000, 0x183, 0x22004);
+    assert_eq!(region_at(coherent).unwrap().kind, Kind::CardResults);
+    let window = va(1 << 20, 0x20402000, 0x21, 0x4);
+    let p = pages(3);
+    assert_eq!(map(window, &p[..2]), window);
+    // A section counts whole under the kind of the region it shows in (its third page too).
+    let after = figures();
+    assert!(after.pc[2] >= before.pc[2] + (4 << 20), "coherent pool");
+    assert!(after.pc[3] >= before.pc[3] + 3 * PAGE, "processor-only pages: the section shows in its window");
+    let info = windows::Win32::Graphics::Dxgi::DXGI_QUERY_VIDEO_MEMORY_INFO { Budget: 9300 << 20, CurrentUsage: 5000 << 20, ..Default::default() };
+    let f = Figures { pc: [1 << 30, 0, 0, 0], pages_nowhere: 0, pool: (2200 << 20, true), pieces: 64 << 20, ring: 64 << 20 };
+    let l = budget::line(&f, 1000 << 20, 300 << 20, &info, Some((6000 << 20, 6236 << 20, 4000 << 20)));
+    assert!(l.contains("card copies 1000 MB") && l.contains("2 per-frame PC 0 MB, card 2328 MB"), "{l}");
+    assert!(l.contains("card 5000 of 9300 MB budget, 1672 MB of it in none of mem's homes"), "{l}");
+    assert!(l.contains("loader word 6000 MB (game's 6236, loader's total 4000)"), "{l}");
+}

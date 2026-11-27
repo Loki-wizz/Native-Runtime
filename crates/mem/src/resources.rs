@@ -105,6 +105,11 @@ static LIVE: Mutex<BTreeMap<usize, (usize, bool)>> = Mutex::new(BTreeMap::new())
 /// Pieces moved onto the card: base -> piece. They stay for the game's run.
 static PIECES: Mutex<BTreeMap<usize, Piece>> = Mutex::new(BTreeMap::new());
 
+/// Bytes of the placeholder area now on GPU upload heaps.
+pub(crate) fn piece_bytes() -> usize {
+    PIECES.lock().unwrap().values().map(|p| p.len).sum()
+}
+
 static MADE: host::Counter = host::Counter::new("mem: placeholder-area resources made");
 static TO_CARD: host::Counter = host::Counter::new("mem: placeholder-area resources homed in a card heap (targets, shader-written)");
 static IN_PIECE: host::Counter = host::Counter::new("mem: placeholder-area resources homed in a piece on the card");
