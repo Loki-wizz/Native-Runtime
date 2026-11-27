@@ -64,6 +64,13 @@ pub fn clear_home(va: usize, len: usize) {
     }
 }
 
+/// Forget the registered home that starts exactly at `va`.
+pub(crate) fn clear_home_at(va: usize) {
+    if let Some(h) = HOMES.lock().unwrap().as_mut() {
+        h.set.remove(&va);
+    }
+}
+
 /// The home of game GPU address `game`, or `None` (counted).
 pub fn home(game: u64) -> Option<GpuHome> {
     let va = game as usize;
