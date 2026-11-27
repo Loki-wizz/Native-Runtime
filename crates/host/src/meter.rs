@@ -181,6 +181,7 @@ pub(crate) fn start() {
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
+    crate::overlay::start();
     *meter() = Some(Meter { start: Instant::now(), last: None, card: 0.0, rt: 0.0, card_reports: 0, frames: Vec::new(), line_from: 0, cpu0: process_ms() });
     std::thread::spawn(|| {
         let mut sec = 0u64;
@@ -200,6 +201,7 @@ pub(crate) fn start() {
             };
             if let Some(l) = line {
                 crate::log!("sec {sec}: {l}");
+                crate::overlay::show(&format!("sec {sec}: {l}"));
             }
         }
     });
