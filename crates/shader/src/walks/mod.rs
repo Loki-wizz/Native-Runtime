@@ -190,12 +190,12 @@ pub fn walk_loops(code: &[Inst]) -> Vec<(u32, u32)> {
 }
 
 /// The walk-only instructions (the intersects and the LDS stack operations the walk keeps its
-/// stack with: DS opcode 90 and the two the decoder names ds_gws_sema_v/p) found outside every
+/// stack with: DS opcodes 26, 28 and 90, undocumented on the console) found outside every
 /// walk loop. The reference executor never executes a walk, only the program around it, so
 /// each of these is a program it cannot check.
 pub fn walk_ops_outside(code: &[Inst], spans: &[(u32, u32)]) -> Vec<u32> {
     code.iter()
-        .filter(|i| is_bvh(i) || i.enc == Enc::Ds && matches!(i.op, 90 | 26 | 28))
+        .filter(|i| is_bvh(i) || i.enc == Enc::Ds && matches!(i.op, 26 | 28 | 90))
         .filter(|i| !spans.iter().any(|&(t, b)| (t..=b).contains(&i.off)))
         .map(|i| i.off)
         .collect()

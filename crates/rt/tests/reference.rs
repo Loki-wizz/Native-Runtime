@@ -130,7 +130,6 @@ struct Warp {
     queue: ID3D12CommandQueue,
     alloc: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
-    root: ID3D12RootSignature,
     targets: Vec<ID3D12Resource>,
     rtv: ID3D12DescriptorHeap,
     readback: ID3D12Resource,
@@ -165,11 +164,6 @@ impl Warp {
             let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
             let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
             let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
-            let rs = D3D12_ROOT_SIGNATURE_DESC::default();
-            let mut blob: Option<ID3DBlob> = None;
-            D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
-            let blob = blob.unwrap();
-            let root = dev.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())).unwrap();
             let rtv: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 8, ..Default::default() }).unwrap();
             let step = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
             let mut targets = vec![];
@@ -196,7 +190,7 @@ impl Warp {
             let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
             let mut readback: Option<ID3D12Resource> = None;
             dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &buffer_desc(8 * 256), D3D12_RESOURCE_STATE_COPY_DEST, None, &mut readback).unwrap();
-            Warp { dev, queue, alloc, list, root, targets, rtv, readback: readback.unwrap() }
+            Warp { dev, queue, alloc, list, targets, rtv, readback: readback.unwrap() }
         }
     }
 
@@ -210,6 +204,9 @@ impl Warp {
                 let mut buf = vec![0u64; n.div_ceil(8)];
                 let m = buf.as_mut_ptr() as *mut D3D12_MESSAGE;
                 q.GetMessage(i, Some(m), &mut n).unwrap();
+                if (*m).Severity.0 > D3D12_MESSAGE_SEVERITY_ERROR.0 {
+                    continue;
+                }
                 out.push(String::from_utf8_lossy(std::slice::from_raw_parts((*m).pDescription as *const u8, (*m).DescriptionByteLength.saturating_sub(1))).into_owned());
             }
             q.ClearStoredMessages();
@@ -230,11 +227,110 @@ impl Warp {
 
     /// Draws the pair into one pixel; returns each target's uint4 (`targets` = the SV_Target
     /// numbers the pixel stage writes). Err: the pipeline was refused (linkage).
-    fn draw(&self, vs: &[u8], ps: &[u8], targets: &[u32]) -> Result<Vec<[u32; 4]>, String> {
+    /// A root signature of one root descriptor per buffer the lifted program declares, in
+    /// order, each over an upload buffer holding `bytes`.
+    fn bind(&self, bufs: &[Buf]) -> Bound {
+        unsafe {
+            let params: Vec<D3D12_ROOT_PARAMETER> = bufs
+                .iter()
+                .map(|b| D3D12_ROOT_PARAMETER {
+                    ParameterType: if b.kind == 'b' { D3D12_ROOT_PARAMETER_TYPE_CBV } else { D3D12_ROOT_PARAMETER_TYPE_SRV },
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: b.reg, RegisterSpace: b.space } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                })
+                .collect();
+            let rs = D3D12_ROOT_SIGNATURE_DESC { NumParameters: params.len() as u32, pParameters: params.as_ptr(), Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT, ..Default::default() };
+            let mut blob: Option<ID3DBlob> = None;
+            D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+            let blob = blob.unwrap();
+            let root = self.dev.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())).unwrap();
+            let mut res = vec![];
+            for b in bufs {
+                let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                self.dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &buffer_desc(b.bytes.len() as u64), D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r).unwrap();
+                let r = r.unwrap();
+                let mut p = std::ptr::null_mut();
+                r.Map(0, None, Some(&mut p)).unwrap();
+                std::ptr::copy_nonoverlapping(b.bytes.as_ptr(), p as *mut u8, b.bytes.len());
+                r.Unmap(0, None);
+                res.push((b.kind, r));
+            }
+            Bound { root, res }
+        }
+    }
+
+    fn submit_and_wait(&self) {
+        unsafe {
+            self.list.Close().unwrap();
+            self.queue.ExecuteCommandLists(&[Some(self.list.cast().unwrap())]);
+            let fence: ID3D12Fence = self.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            self.queue.Signal(&fence, 1).unwrap();
+            let e = CreateEventW(None, false, false, None).unwrap();
+            fence.SetEventOnCompletion(1, e).unwrap();
+            WaitForSingleObject(e, INFINITE);
+            self.dev.GetDeviceRemovedReason().unwrap();
+            self.alloc.Reset().unwrap();
+            self.list.Reset(&self.alloc, None).unwrap();
+        }
+    }
+
+    /// Runs a vertex stage alone over `n` points and captures its outputs by stream output, in
+    /// the order of `sems` (semantic name, index), four dwords each, per vertex.
+    fn stream(&self, vs: &[u8], sems: &[(String, u32)], n: u32, b: &Bound) -> Result<Vec<u32>, String> {
+        unsafe {
+            let names: Vec<std::ffi::CString> = sems.iter().map(|(s, _)| std::ffi::CString::new(s.as_str()).unwrap()).collect();
+            let decl: Vec<D3D12_SO_DECLARATION_ENTRY> = sems
+                .iter()
+                .zip(&names)
+                .map(|((_, i), c)| D3D12_SO_DECLARATION_ENTRY { Stream: 0, SemanticName: windows::core::PCSTR(c.as_ptr() as *const u8), SemanticIndex: *i, StartComponent: 0, ComponentCount: 4, OutputSlot: 0 })
+                .collect();
+            let stride = 16 * sems.len() as u32;
+            let pd = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(b.root.clone())),
+                VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr() as *const c_void, BytecodeLength: vs.len() },
+                StreamOutput: D3D12_STREAM_OUTPUT_DESC { pSODeclaration: decl.as_ptr(), NumEntries: decl.len() as u32, pBufferStrides: &stride, NumStrides: 1, RasterizedStream: D3D12_SO_NO_RASTERIZED_STREAM },
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let pso: Result<ID3D12PipelineState, _> = self.dev.CreateGraphicsPipelineState(&pd);
+            drop(std::mem::ManuallyDrop::into_inner(pd.pRootSignature));
+            let pso = pso.map_err(|e| format!("pipeline refused: {e}: {}", self.messages()))?;
+            let size = (stride * n) as u64;
+            let mk = |heap, bytes, state| {
+                let hp = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                self.dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &buffer_desc(bytes), state, None, &mut r).unwrap();
+                r.unwrap()
+            };
+            let so = mk(D3D12_HEAP_TYPE_DEFAULT, size + 256, D3D12_RESOURCE_STATE_STREAM_OUT);
+            let rb = mk(D3D12_HEAP_TYPE_READBACK, size, D3D12_RESOURCE_STATE_COPY_DEST);
+            b.set(&self.list);
+            self.list.SetPipelineState(&pso);
+            self.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+            let va = so.GetGPUVirtualAddress();
+            // The filled-size counter sits after the data (committed buffers start zeroed).
+            self.list.SOSetTargets(0, Some(&[D3D12_STREAM_OUTPUT_BUFFER_VIEW { BufferLocation: va, SizeInBytes: size, BufferFilledSizeLocation: va + size }]));
+            self.list.DrawInstanced(n, 1, 0, 0);
+            self.transition(&so, D3D12_RESOURCE_STATE_STREAM_OUT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            self.list.CopyBufferRegion(&rb, 0, &so, 0, size);
+            self.submit_and_wait();
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).unwrap();
+            let out = std::slice::from_raw_parts(p as *const u32, size as usize / 4).to_vec();
+            rb.Unmap(0, None);
+            Ok(out)
+        }
+    }
+
+    fn draw(&self, vs: &[u8], ps: &[u8], targets: &[u32], b: &Bound) -> Result<Vec<[u32; 4]>, String> {
         unsafe {
             let n = targets.iter().max().map_or(0, |t| t + 1);
             let mut pd = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::ManuallyDrop::new(Some(self.root.clone())),
+                pRootSignature: std::mem::ManuallyDrop::new(Some(b.root.clone())),
                 VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr() as *const c_void, BytecodeLength: vs.len() },
                 PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr() as *const c_void, BytecodeLength: ps.len() },
                 SampleMask: u32::MAX,
@@ -257,7 +353,7 @@ impl Warp {
                 self.list.ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + k * step }, &[0.0; 4], None);
             }
             self.list.OMSetRenderTargets(n, Some(&start), true, None);
-            self.list.SetGraphicsRootSignature(&self.root);
+            b.set(&self.list);
             self.list.SetPipelineState(&pso);
             self.list.RSSetViewports(&[D3D12_VIEWPORT { Width: 1.0, Height: 1.0, MaxDepth: 1.0, ..Default::default() }]);
             self.list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1, bottom: 1 }]);
@@ -296,6 +392,136 @@ impl Warp {
     }
 }
 
+/// A buffer the lifted program declares: register kind ('t' or 'b'), register, space, contents.
+struct Buf {
+    name: String,
+    kind: char,
+    reg: u32,
+    space: u32,
+    bytes: Vec<u8>,
+}
+
+struct Bound {
+    root: ID3D12RootSignature,
+    res: Vec<(char, ID3D12Resource)>,
+}
+
+impl Bound {
+    fn set(&self, list: &ID3D12GraphicsCommandList) {
+        unsafe {
+            list.SetGraphicsRootSignature(&self.root);
+            for (k, (kind, r)) in self.res.iter().enumerate() {
+                if *kind == 'b' {
+                    list.SetGraphicsRootConstantBufferView(k as u32, r.GetGPUVirtualAddress());
+                } else {
+                    list.SetGraphicsRootShaderResourceView(k as u32, r.GetGPUVirtualAddress());
+                }
+            }
+        }
+    }
+}
+
+/// The lifted program's buffer declarations: `ByteAddressBuffer n : register(tN, spaceS);` and
+/// `cbuffer n : register(bN, spaceS) { ... };`.
+fn declared(hlsl: &str) -> Vec<(String, char, u32, u32)> {
+    hlsl.lines()
+        .filter(|l| l.starts_with("ByteAddressBuffer ") || l.starts_with("cbuffer "))
+        .map(|l| {
+            let name = l.split_whitespace().nth(1).unwrap().to_string();
+            let r = &l[l.find("register(").unwrap() + 9..];
+            let (reg, rest) = r.split_once(',').unwrap();
+            let space = rest.trim().trim_start_matches("space");
+            let space = &space[..space.find(')').unwrap()];
+            (name, reg.as_bytes()[0] as char, reg[1..].parse().unwrap(), space.parse().unwrap())
+        })
+        .collect()
+}
+
+/// A buffer's test contents: small multiples of 1/4 plus the buffer's number, so values are
+/// exact floats (no NaN, no denormals) and differ between buffers and dwords.
+fn pattern(n: usize, bytes: usize) -> Vec<u8> {
+    (0..bytes / 4).flat_map(|k| ((n * 64 + k % 61) as f32 * 0.25 + 1.0).to_bits().to_le_bytes()).collect()
+}
+
+/// What a lifted program reads besides its inputs, given the same data on both sides: each
+/// declared buffer over its own pattern; on the console side, each user table's pointer in its
+/// user register, buffer descriptors (V#) at the layout's table dwords pointing at those buffers,
+/// root descriptors' addresses, and root constants in their user registers. Lane C's remainders
+/// and per-table starts are 0, so the host views start where the descriptors do.
+/// Returns (user registers to set, console memory, the host's buffers).
+fn resources(l: &shader::lift::Lifted, p: &shader::store::Program, env: &shader::lift::Env) -> Result<(Vec<(usize, u32)>, reference::Memory, Vec<Buf>), String> {
+    use shader::rootsig::Param;
+    if l.hlsl.contains("Texture") || l.hlsl.contains("DescriptorHeap") || l.hlsl.contains("RWByteAddressBuffer") {
+        return Err("images, heap views or writable buffers (not bound yet)".into());
+    }
+    const SIZE: usize = 1 << 16;
+    let mut bufs: Vec<Buf> = declared(&l.hlsl)
+        .into_iter()
+        .enumerate()
+        .map(|(n, (name, kind, reg, space))| {
+            let bytes = if name.starts_with("lane_c_") { vec![0; SIZE] } else { pattern(n, SIZE) };
+            Buf { name, kind, reg, space, bytes }
+        })
+        .collect();
+    let at = |n: usize| 0x10_0000u64 * (n as u64 + 1);
+    let mut mem = reference::Memory::default();
+    let mut sregs = vec![];
+    let (Some(rs), Some(base)) = (&env.rootsig, shader::layout::table_base(p.stage)) else {
+        for (n, b) in bufs.iter().enumerate() {
+            mem.map(at(n), b.bytes.clone());
+        }
+        return Ok((sregs, mem, bufs));
+    };
+    let lay = shader::layout::parse(&p.layout);
+    // Root constants: dword j of bR in user register base + off + j, and in the cbuffer.
+    for &(reg, off) in &lay.constants {
+        let Some(num) = rs.params.iter().find_map(|x| if let Param::Constants { reg: r, num } = x { (*r == reg).then_some(*num) } else { None }) else { continue };
+        if let Some(b) = bufs.iter_mut().find(|b| b.name == format!("rc{reg}")) {
+            for j in 0..num as usize {
+                sregs.push(((base + off) as usize + j, u32::from_le_bytes(b.bytes[4 * j..4 * j + 4].try_into().unwrap())));
+            }
+        }
+    }
+    let index = |bufs: &[Buf], name: String| bufs.iter().position(|b| b.name == name);
+    // Root descriptors: the buffer's 64-bit address in two user registers.
+    for w in lay.other.iter().filter(|w| w[1] == 0x100) {
+        let Some((reg, space)) = rs.params.iter().find_map(|x| if let Param::Srv { reg, space } = x { (*reg == w[3]).then_some((*reg, *space)) } else { None }) else { continue };
+        if let Some(n) = index(&bufs, format!("rt{reg}_{space}")) {
+            let r = (base + (w[5] >> 16 & 0xff)) as usize;
+            sregs.push((r, at(n) as u32));
+            sregs.push((r + 1, (at(n) >> 32) as u32));
+        }
+    }
+    // User tables: one 4 KiB table each, zero (unbound) except the buffer descriptors.
+    let spaces: Vec<u32> = rs.params.iter().filter_map(|x| if let Param::Table { space, .. } = x { Some(*space) } else { None }).collect();
+    let mut tables = vec![vec![0u8; 4096]; spaces.len()];
+    for b in &lay.bindings {
+        let Some(&space) = spaces.get(b.table as usize) else { continue };
+        let name = match b.kind {
+            0x302 => format!("cb{}_{space}", b.register),
+            0x300 => format!("tb{}_{space}", b.register),
+            _ => continue,
+        };
+        let Some(n) = index(&bufs, name) else { continue };
+        // Buffer resource (RDNA 2 guide 8.1.8 table 37): base, stride 0, num_records = size,
+        // dst_sel XYZW, format 32_FLOAT, OOB_SELECT 3 (raw).
+        let v = [at(n) as u32, (at(n) >> 32) as u32 & 0xffff, SIZE as u32, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 3 << 28];
+        let o = 4 * b.dword as usize;
+        for (k, d) in v.iter().enumerate() {
+            tables[b.table as usize][o + 4 * k..o + 4 * k + 4].copy_from_slice(&d.to_le_bytes());
+        }
+    }
+    for (t, bytes) in tables.into_iter().enumerate() {
+        let a = 0x1000_0000 + 0x1_0000 * t as u64;
+        sregs.push(((base + t as u32) as usize, a as u32));
+        mem.map(a, bytes);
+    }
+    for (n, b) in bufs.iter().enumerate() {
+        mem.map(at(n), b.bytes.clone());
+    }
+    Ok((sregs, mem, bufs))
+}
+
 /// Each program's lift environment (root signature and packed inputs from its container), built
 /// as `shader-tool lift` builds it.
 fn envs() -> std::collections::HashMap<String, shader::lift::Env> {
@@ -328,17 +554,84 @@ fn lifted_programs_agree_with_the_reference_executor() {
     let envs = envs();
     let no_env = shader::lift::Env::default();
     let (mut lifted, mut void, mut checked, mut with_inputs, mut components, mut approximate, mut approx_exact) = (0, 0, 0, 0, 0, 0, 0);
+    let (mut checked_vs, mut components_vs) = (0, 0);
     let mut unchecked: Vec<String> = vec![];
     let mut bad = vec![];
     for (key, p) in &progs {
-        let Ok(l) = shader::lift::lift_with(key, p, envs.get(key).unwrap_or(&no_env)) else { continue };
+        let env = envs.get(key).unwrap_or(&no_env);
+        let Ok(l) = shader::lift::lift_with(key, p, env) else { continue };
         lifted += 1;
         if l.void {
             void += 1;
             continue;
         }
-        if l.profile != "ps_6_6" {
-            unchecked.push(format!("{key}: {} (only pixel programs are drawn yet)", l.profile));
+        if l.profile == "vs_6_6" {
+            // Eight vertices, ids 0-7, captured by stream output; the reference runs them as
+            // lanes 0-7 with the vertex id in v0, where the lifter reads it.
+            if !l.hlsl.contains("SV_VertexID") && !l.hlsl.contains("Out main()") {
+                unchecked.push(format!("{key}: vertex program with inputs other than the vertex id"));
+                continue;
+            }
+            let (sregs, mem, bufs) = match resources(&l, p, env) {
+                Ok(r) => r,
+                Err(e) => {
+                    unchecked.push(format!("{key}: {e}"));
+                    continue;
+                }
+            };
+            let code = shader::isa::decode(&p.code).unwrap();
+            let mut wave = Wave::new(64);
+            wave.set_mask(reference::EXEC, 0xff);
+            for &(r, x) in &sregs {
+                wave.s[r] = x;
+            }
+            for lane in 0..8 {
+                wave.v[0][lane] = lane as u32;
+            }
+            let done = match reference::run(&code, wave, &mem, 1 << 20) {
+                Ok(d) => d,
+                Err(e) => {
+                    unchecked.push(format!("{key}: reference refuses: {e}"));
+                    continue;
+                }
+            };
+            let sems: Vec<(String, u32)> = l
+                .outputs
+                .iter()
+                .map(|(_, d)| {
+                    let s = d.split(':').nth(1).unwrap().trim().trim_end_matches(';');
+                    let n = s.trim_end_matches(|c: char| c.is_ascii_digit());
+                    (n.to_string(), s[n.len()..].parse().unwrap_or(0))
+                })
+                .collect();
+            let vs = dxc.compile(&l.hlsl, "vs_6_6", shader::lift::DXC_ARGS).unwrap_or_else(|e| panic!("{key}: {e}"));
+            let got = match warp.stream(&vs, &sems, 8, &warp.bind(&bufs)) {
+                Ok(g) => g,
+                Err(e) => {
+                    bad.push(format!("{key}: {e}"));
+                    continue;
+                }
+            };
+            checked_vs += 1;
+            for (j, (f, _)) in l.outputs.iter().enumerate() {
+                let target = if f == "pos" { 12 } else { 32 + f.trim_start_matches(|c: char| c.is_ascii_alphabetic()).parse::<u32>().unwrap() };
+                // A parameter below the highest that the program never exports is 0 in the HLSL
+                // and has no export here: nothing to compare.
+                let Some(e) = done.exports.iter().find(|e| e.target == target) else { continue };
+                for k in 0..8usize {
+                    for c in 0..4 {
+                        let Some(w) = e.component(k, c) else { continue };
+                        let g = got[(k * l.outputs.len() + j) * 4 + c];
+                        components_vs += 1;
+                        let ap = e.approximate(k, c);
+                        approximate += ap as usize;
+                        approx_exact += (ap && same(g, w)) as usize;
+                        if !(if ap { near(g, w) } else { same(g, w) }) {
+                            bad.push(format!("{key} vertex {k} {f}.{c}: WARP {g:#010x} reference {w:#010x}"));
+                        }
+                    }
+                }
+            }
             continue;
         }
         let ins = inputs(&l.hlsl);
@@ -347,7 +640,13 @@ fn lifted_programs_agree_with_the_reference_executor() {
             continue;
         }
         // The reference: the same vertex values as parameters (P0, P10, P20) per attribute.
-        let mut mem = reference::Memory::default();
+        let (sregs, mut mem, bufs) = match resources(&l, p, env) {
+            Ok(r) => r,
+            Err(e) => {
+                unchecked.push(format!("{key}: {e}"));
+                continue;
+            }
+        };
         let attrs = ins.iter().filter(|(_, f)| f != "pos_").map(|(_, f)| f.trim_start_matches(|c: char| c.is_ascii_alphabetic()).parse::<usize>().unwrap()).max();
         mem.params = (0..attrs.map_or(0, |m| m + 1)).map(|n| [0, 1, 2, 3].map(|c| [attr_value(n, c, 0).to_bits(), (attr_value(n, c, 1) - attr_value(n, c, 0)).to_bits(), (attr_value(n, c, 2) - attr_value(n, c, 0)).to_bits()])).collect();
         let code = shader::isa::decode(&p.code).unwrap();
@@ -356,6 +655,9 @@ fn lifted_programs_agree_with_the_reference_executor() {
         // them as persp_center I, J in v0, v1. inferred: the console's I and J weight the
         // primitive's second and third vertices, as P10 and P20 say.
         let mut wave = Wave::new(64);
+        for &(r, x) in &sregs {
+            wave.s[r] = x;
+        }
         for lane in 0..64 {
             (wave.v[0][lane], wave.v[1][lane]) = (0.25f32.to_bits(), 0.25f32.to_bits());
         }
@@ -370,7 +672,7 @@ fn lifted_programs_agree_with_the_reference_executor() {
         let ps = dxc.compile(&pixel_stage(&l.hlsl, &l.outputs, !ins.is_empty()), "ps_6_6", shader::lift::DXC_ARGS).unwrap_or_else(|e| panic!("{key}: {e}"));
         let vs = dxc.compile(&vertex_stage(&signature(&dxc.disassemble(&ps).unwrap())), "vs_6_6", shader::lift::DXC_ARGS).unwrap_or_else(|e| panic!("{key} vertex stage: {e}"));
         let targets: Vec<u32> = want.iter().map(|w| w.0).collect();
-        let got = match warp.draw(&vs, &ps, &targets) {
+        let got = match warp.draw(&vs, &ps, &targets, &warp.bind(&bufs)) {
             Ok(g) => g,
             Err(e) => {
                 if std::env::var_os("REF_SIG").is_some() {
@@ -400,12 +702,14 @@ VS:
         }
     }
     let disagree = bad.iter().map(|b| b.split([' ', ':']).next().unwrap()).collect::<std::collections::BTreeSet<_>>().len();
-    eprintln!("lifted {lifted}: checked {checked} as real pixel pipelines ({with_inputs} with vertex inputs; {components} output components, {approximate} of them compared within a tolerance after a transcendental or an interpolation, {approx_exact} of those equal bit for bit), agree {}, disagree {disagree}; no colour output (nothing to compare) {void}", checked - disagree.min(checked));
+    eprintln!("lifted {lifted}: checked {checked} as real pixel pipelines ({with_inputs} with vertex inputs; {components} output components, {approximate} of them compared within a tolerance after a transcendental or an interpolation, {approx_exact} of those equal bit for bit), agree {} (pixel and vertex), disagree {disagree}; no colour output (nothing to compare) {void}", checked + checked_vs - disagree.min(checked + checked_vs));
+    eprintln!("vertex programs checked by stream output: {checked_vs} (8 vertices each, {components_vs} output components)");
     eprintln!("lifted but not checked: {}", unchecked.len());
     for u in unchecked.iter().take(if std::env::var_os("REF_ALL").is_some() { usize::MAX } else { 8 }) {
         eprintln!("  {u}");
     }
     assert!(bad.is_empty(), "{bad:#?}");
     // A floor, so "unchecked" can never quietly swallow the programs that were checked before.
-    assert!(checked >= 240, "checked {checked} programs, fewer than the 240 checked before");
+    assert!(checked >= 247, "checked {checked} programs, fewer than the 247 checked before");
+    assert!(checked_vs >= 60, "checked {checked_vs} vertex programs, fewer than the 60 checked before");
 }
