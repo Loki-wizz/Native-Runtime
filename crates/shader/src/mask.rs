@@ -222,7 +222,7 @@ fn lane(i: &Inst) -> Option<u32> {
 }
 
 /// Vector registers a VALU instruction reads and writes.
-fn vgprs(i: &Inst) -> (Vec<u32>, Vec<u32>) {
+pub(crate) fn vgprs(i: &Inst) -> (Vec<u32>, Vec<u32>) {
     let (mut r, mut w) = (Vec::new(), Vec::new());
     let src = |r: &mut Vec<u32>, c: u32| {
         if c >= 256 {
@@ -233,7 +233,9 @@ fn vgprs(i: &Inst) -> (Vec<u32>, Vec<u32>) {
     match i.enc {
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc => {
             let s0 = i.f(8, 0);
-            src(&mut r, if matches!(s0, 0xe9 | 0xea | 0xf9 | 0xfa) { 256 + i.f(39, 32) } else { s0 });
+            // DPP source 0 is a vector register; SDWA's is one unless its S0 flag (bit 55) is set.
+            let sdwa_scalar = s0 == 0xf9 && i.f(55, 55) == 1;
+            src(&mut r, if matches!(s0, 0xe9 | 0xea | 0xf9 | 0xfa) && !sdwa_scalar { 256 + i.f(39, 32) } else { s0 });
             if i.enc != Enc::Vop1 {
                 r.push(i.f(16, 9));
             }
@@ -253,6 +255,27 @@ fn vgprs(i: &Inst) -> (Vec<u32>, Vec<u32>) {
             }
         }
         _ => {}
+    }
+    // 64-bit operations name the first register of a pair. Destinations: every 64-bit result
+    // (over-marking a write is harmless here). Sources: only operands known to be 64-bit.
+    let n = name.unwrap_or("");
+    let cvt_to_32 = n.starts_with("v_cvt_") && !n.starts_with("v_cvt_f64_");
+    if n.contains("64") && !cvt_to_32 && n != "v_frexp_exp_i32_f64" {
+        if let Some(&d) = w.first() {
+            w.push(d + 1);
+        }
+    }
+    let pair_srcs: Vec<usize> = if n.ends_with("_f64") && !n.starts_with("v_cvt_f64_") {
+        (0..r.len()).collect()
+    } else if matches!(n, "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64") {
+        vec![r.len().saturating_sub(1)]
+    } else {
+        vec![]
+    };
+    for k in pair_srcs {
+        if let Some(&v) = r.get(k) {
+            r.push(v + 1);
+        }
     }
     (r, w)
 }
