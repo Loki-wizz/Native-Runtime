@@ -99,7 +99,7 @@ fn patch_sites_are_checked_by_hash() {
     for (name, hash, want) in [("site-ok", fnv(b"MZ"), 0), ("site-bad", fnv(b"ZM"), 3)] {
         let dir = scratch(&format!("{name}-files"));
         std::fs::create_dir_all(dir.join("s")).unwrap();
-        std::fs::write(dir.join("s").join("test.sites.txt"), format!("# a test site\nheader 0 2 {hash:016x}\n")).unwrap();
+        std::fs::write(dir.join("s").join("test.patches.txt"), format!("# a test site\nheader 0 2 {hash:016x}\n")).unwrap();
         let sites = dir.join("s").display().to_string();
         let (code, out, err) = probe(name, TESTEE, &[("VICTORY_SITES", sites.as_str()), ("VICTORY_DRY", "1")]);
         assert_eq!(code, want, "{out}\n{err}");

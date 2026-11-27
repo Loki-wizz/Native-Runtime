@@ -489,7 +489,8 @@ fn proc_address(h: usize, name: &str) -> usize {
 }
 
 // ---------------------------------------------------------------------------------------
-// Patch sites: `<crate>.sites.txt` files in the sites folder, one site a line:
+// Patch sites: `<crate>.patches.txt` files in the sites folder (other files there are each
+// crate's own data), one site a line:
 //   name  rva  length  fnv1a64-of-the-original-bytes  [replacement]   # ledger id
 // The replacement is hex bytes of the same length, or `jmp` (an absolute jump, length 14 or
 // more, to the export a crate hands over as dll "site", name = the site's name). A site with
@@ -507,7 +508,7 @@ struct Site {
 fn read_sites() -> Vec<Site> {
     let dir = paths::sites_dir();
     let mut files: Vec<_> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path())
-        .filter(|p| p.to_string_lossy().ends_with(".sites.txt")).collect();
+        .filter(|p| p.to_string_lossy().ends_with(".patches.txt")).collect();
     files.sort();
     let mut out = Vec::new();
     for f in files {

@@ -94,6 +94,9 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
         // Persistent local storage (exe: forwarders read; slot 4 (size, buffer, used) and the
         // game falls back to G:\settings when it is empty: GetPath).
         "41a4e10c-5a7e-41d9-8c37-37bde62a07d6" => v.extend([(4, storage_path as *const () as usize)]),
+        // XDisplay (exe: forwarders read; slot 4 (preference, 12-byte info) -> result, and on
+        // result 1 the game copies the info and turns HDR on: TryEnableHdrMode).
+        "35f07670-706e-4bfb-9476-090798c5ebf3" => v.extend([(4, hdr_mode as *const () as usize)]),
         _ => {}
     }
     v
@@ -211,4 +214,17 @@ pub(crate) unsafe extern "system" fn storage_path(_this: usize, size: usize, buf
     std::ptr::copy_nonoverlapping(s.as_ptr(), buf, s.len());
     *buf.add(s.len()) = 0;
     0
+}
+
+/// XDisplayTryEnableHdrMode(preference, info) -> XDisplayHdrModeResult: disabled (2). The
+/// game's output was 8-bit sRGB in every present measured (PLAN 3, 16 D): HDR is not a goal.
+static HDR: host::Counter = host::Counter::new("sys: HDR asked (answered: disabled)");
+pub(crate) unsafe extern "system" fn hdr_mode(_this: usize, preference: u32, info: *mut u8) -> u32 {
+    if HDR.hit() == 1 {
+        host::log!("sys: XDisplayTryEnableHdrMode({preference}): disabled");
+    }
+    if !info.is_null() {
+        std::ptr::write_bytes(info, 0, 12);
+    }
+    2
 }
