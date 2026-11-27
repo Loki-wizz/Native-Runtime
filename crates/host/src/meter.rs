@@ -80,6 +80,20 @@ struct Meter {
     card_reports: u64,
     frames: Vec<Frame>,
     line_from: usize,
+    cpu0: f64,
+}
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+extern "system" {
+    fn GetCurrentProcess() -> isize;
+    fn GetProcessTimes(p: isize, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+}
+
+/// Processor time of the whole process (every thread: the game's and ours), milliseconds.
+fn process_ms() -> f64 {
+    let (mut a, mut b, mut k, mut u) = (0, 0, 0, 0);
+    unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u) };
+    (k + u) as f64 / 1e4
 }
 
 static METER: Mutex<Option<Meter>> = Mutex::new(None);
@@ -91,9 +105,17 @@ fn meter() -> std::sync::MutexGuard<'static, Option<Meter>> {
 
 /// One present the player sees.
 pub fn present() {
+    static PRESENTS: AtomicU64 = AtomicU64::new(0);
     let now = Instant::now();
-    let mut g = meter();
-    let Some(m) = g.as_mut() else { return };
+    {
+        let mut g = meter();
+        let Some(m) = g.as_mut() else { return };
+        frame(m, now);
+    }
+    crate::stills::after_present(PRESENTS.fetch_add(1, Ordering::Relaxed) + 1);
+}
+
+fn frame(m: &mut Meter, now: Instant) {
     let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / 1e6;
     let mut f = Frame { card: m.card, rt: m.rt, wait: take(&OURS_WAIT), ..Default::default() };
     for (i, o) in OURS.iter().enumerate() {
@@ -127,6 +149,14 @@ fn pct(v: &mut Vec<f64>, p: f64) -> f64 {
     v[((v.len() - 1) as f64 * p).round() as usize]
 }
 
+/// PLAN 17.3: a scene counts only if it settled: the frame-time medians of its first and
+/// second halves agree within 5 %. (first, second, settled)
+fn settled(fs: &[Frame]) -> (f64, f64, bool) {
+    let half = |s: &[Frame]| pct(&mut s.iter().map(|f| f.ms).collect(), 0.5);
+    let (a, b) = (half(&fs[..fs.len() / 2]), half(&fs[fs.len() / 2..]));
+    (a, b, a.is_finite() && b.is_finite() && (a - b).abs() <= 0.05 * a.min(b))
+}
+
 fn summary(fs: &[Frame]) -> String {
     let mut ms: Vec<f64> = fs.iter().map(|f| f.ms).collect();
     let mut card: Vec<f64> = fs.iter().map(|f| f.card).collect();
@@ -145,9 +175,10 @@ pub(crate) fn start() {
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    *meter() = Some(Meter { start: Instant::now(), last: None, card: 0.0, rt: 0.0, card_reports: 0, frames: Vec::new(), line_from: 0 });
+    *meter() = Some(Meter { start: Instant::now(), last: None, card: 0.0, rt: 0.0, card_reports: 0, frames: Vec::new(), line_from: 0, cpu0: process_ms() });
     std::thread::spawn(|| {
         let mut sec = 0u64;
+        let mut cpu = process_ms();
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
             sec += 1;
@@ -155,7 +186,9 @@ pub(crate) fn start() {
                 let mut g = meter();
                 let Some(m) = g.as_mut() else { return };
                 let new = &m.frames[m.line_from..];
-                let l = (!new.is_empty()).then(|| summary(new));
+                let now = process_ms();
+                let l = (!new.is_empty()).then(|| format!("{}, process processor ms/s {:.0}", summary(new), now - cpu));
+                cpu = now;
                 m.line_from = m.frames.len();
                 l
             };
@@ -170,8 +203,9 @@ pub(crate) fn start() {
 pub(crate) fn scorecard() {
     static WRITTEN: AtomicBool = AtomicBool::new(false);
     let Some(run) = std::env::var_os("VICTORY_RUN") else { return };
-    let (fs, card_reports, secs) = match meter().as_ref() {
-        Some(m) => (m.frames.clone(), m.card_reports, m.start.elapsed().as_secs_f64()),
+    crate::stills::finish();
+    let (fs, card_reports, secs, cpu) = match meter().as_ref() {
+        Some(m) => (m.frames.clone(), m.card_reports, m.start.elapsed().as_secs_f64(), process_ms() - m.cpu0),
         None => return,
     };
     if WRITTEN.swap(true, Ordering::AcqRel) {
@@ -185,21 +219,24 @@ pub(crate) fn scorecard() {
     let within40 = fs.iter().filter(|f| f.ms <= 40.0).count() as f64 / fs.len().max(1) as f64;
     let share = |l| fs.iter().filter(|f| f.label() == l).count() as f64 / fs.len().max(1) as f64;
     let ours: Vec<(String, f64)> = (0..7).map(|i| (LAYERS[i].to_string(), fs.iter().map(|f| f.ours[i]).sum::<f64>() / fs.len().max(1) as f64)).collect();
+    let (first, second, settled) = settled(&fs);
     let counts = crate::counters();
     let num = |x: f64| if x.is_finite() { format!("{x:.3}") } else { "null".into() };
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let json = format!(
-        "{{\n  \"run\": \"{}\",\n  \"seconds\": {:.1},\n  \"frames\": {},\n  \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"worst\": {} }},\n  \"share_within_40ms\": {},\n  \"pacing_share_33ms_2ms\": {},\n  \"card_reports\": {},\n  \"card_ms\": {{ \"median\": {}, \"rt_median\": {} }},\n  \"ours_ms_per_frame\": {{ {} }},\n  \"labels\": {{ \"card\": {}, \"processor\": {}, \"ours\": {} }},\n  \"counts\": {{ {} }}\n}}\n",
-        esc(&run.to_string_lossy()), secs, fs.len(), num(median), num(p99), num(worst), num(within40), num(paced), card_reports,
+        "{{\n  \"run\": \"{}\",\n  \"seconds\": {:.1},\n  \"process_processor_ms_per_s\": {},\n  \"frames\": {},\n  \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"worst\": {} }},\n  \"settled\": {{ \"first_half_median\": {}, \"second_half_median\": {}, \"within_5_percent\": {} }},\n  \"share_within_40ms\": {},\n  \"pacing_share_33ms_2ms\": {},\n  \"card_reports\": {},\n  \"card_ms\": {{ \"median\": {}, \"rt_median\": {} }},\n  \"ours_ms_per_frame\": {{ {} }},\n  \"labels\": {{ \"card\": {}, \"processor\": {}, \"ours\": {} }},\n  \"counts\": {{ {} }}\n}}\n",
+        esc(&run.to_string_lossy()), secs, num(cpu / secs.max(1e-9)), fs.len(), num(median), num(p99), num(worst), num(first), num(second), settled, num(within40), num(paced), card_reports,
         num(pct(&mut card, 0.5)), num(pct(&mut rt, 0.5)),
         ours.iter().map(|(k, v)| format!("\"{k}\": {}", num(*v))).collect::<Vec<_>>().join(", "),
         num(share(Label::Card)), num(share(Label::Processor)), num(share(Label::Ours)),
         counts.iter().map(|(k, v)| format!("\"{}\": {v}", esc(k))).collect::<Vec<_>>().join(", "));
     let md = format!(
-        "# Scorecard: {}\n\n{:.1} s, {} frames presented; card times reported {} times.\n\n| What | Value |\n|---|---|\n| Frame ms median / p99 / worst | {} / {} / {} |\n| Frames at 40 ms or less | {} |\n| Presents within 2 ms of 33.3 ms | {} |\n| Card ms median (ray tracing) | {} ({}) |\n| Ours, ms a frame | {} |\n| Labels card / processor / ours | {} / {} / {} |\n\n## Counts\n\n{}\n",
-        run.to_string_lossy(), secs, fs.len(), card_reports, num(median), num(p99), num(worst), num(within40), num(paced),
+        "# Scorecard: {}\n\n{:.1} s, {} frames presented; card times reported {} times.\n\n| What | Value |\n|---|---|\n| Frame ms median / p99 / worst | {} / {} / {} |\n| Settled (median of each half within 5 %) | {} ({} / {}) |\n| Frames at 40 ms or less | {} |\n| Presents within 2 ms of 33.3 ms | {} |\n| Card ms median (ray tracing) | {} ({}) |\n| Ours, ms a frame | {} |\n| Processor ms a second, whole process (game and ours, every thread) | {} |\n| Labels card / processor / ours | {} / {} / {} |\n\n## Counts\n\n{}\n",
+        run.to_string_lossy(), secs, fs.len(), card_reports, num(median), num(p99), num(worst),
+        if settled { "yes" } else { "no" }, num(first), num(second), num(within40), num(paced),
         num(pct(&mut card, 0.5)), num(pct(&mut rt, 0.5)),
         ours.iter().map(|(k, v)| format!("{k} {}", num(*v))).collect::<Vec<_>>().join(", "),
+        num(cpu / secs.max(1e-9)),
         num(share(Label::Card)), num(share(Label::Processor)), num(share(Label::Ours)),
         counts.iter().map(|(k, v)| format!("- {v} {k}")).collect::<Vec<_>>().join("\n"));
     let dir = crate::paths::logs_dir();
@@ -227,5 +264,7 @@ mod tests {
         assert!(f(33.0, 32.0, 8.0).label() == Label::Ours, "a wait of ours outranks the card");
         let mut v = vec![3.0, 1.0, 2.0];
         assert_eq!(pct(&mut v, 0.5), 2.0);
+        let run = |a: f64, b: f64| [f(a, 0.0, 0.0); 4].into_iter().chain([f(b, 0.0, 0.0); 4]).collect::<Vec<_>>();
+        assert!(settled(&run(33.0, 34.0)).2 && !settled(&run(33.0, 36.0)).2 && !settled(&[]).2);
     }
 }

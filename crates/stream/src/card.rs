@@ -39,6 +39,8 @@ pub struct D3dCard {
     copies: HashMap<u64, (u64, u64, ID3D12Resource)>,
     /// Freed copies waiting for the next submission's fence.
     dropped: Vec<ID3D12Resource>,
+    /// Bytes of the copies held (what stream has on the card).
+    pub on_card: u64,
 }
 
 // SAFETY: Direct3D 12 devices, queues and resources may be used from any thread; the card is
@@ -67,7 +69,7 @@ impl D3dCard {
     pub fn new(device: ID3D12Device, wait: fn(&ID3D12Fence, u64)) -> windows::core::Result<D3dCard> {
         let queue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })? };
         let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
-        Ok(D3dCard { device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new() })
+        Ok(D3dCard { device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0 })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
@@ -135,6 +137,7 @@ impl Card for D3dCard {
                 SENT.hit();
                 SENT_BYTES.add(bytes.len() as u64);
                 self.copies.insert(range, (gpu, bytes.len() as u64, dst));
+                self.on_card += bytes.len() as u64;
             }
             Err(e) => {
                 FAILED.hit();
@@ -146,6 +149,7 @@ impl Card for D3dCard {
     fn free(&mut self, range: u64) {
         if let Some((gpu, len, buf)) = self.copies.remove(&range) {
             FREED.hit();
+            self.on_card -= len;
             mem::clear_home(gpu as usize, len as usize);
             // The game may still have lists in flight that read it: keep it to the next fence.
             self.dropped.push(buf);
@@ -204,8 +208,10 @@ mod tests {
         // A second send replaces the copy; a free clears the home.
         card.send(7, va, &bytes[..1000]);
         assert_ne!(card.copy_of(7).unwrap().as_raw(), copy.as_raw());
+        assert_eq!(card.on_card, 1000);
         card.free(7);
         assert!(card.copy_of(7).is_none());
+        assert_eq!(card.on_card, 0);
         mem::clear_home(0, 0);
     }
 }

@@ -1,6 +1,7 @@
 //! shader: the converter from console GPU machine code to HLSL and DXC, and its disk cache.
 
 pub mod census;
+pub mod container;
 pub mod dxc;
 pub mod inflate;
 pub mod isa;
@@ -9,6 +10,7 @@ pub mod lift;
 pub mod mask;
 pub mod pack;
 pub mod psin;
+pub mod rootsig;
 pub mod store;
 /// Lane F's walks (ray tracing); lane D does not edit this folder.
 pub mod walks;
