@@ -2,7 +2,8 @@
 //!
 //! One word is both the streaming pool's size and the loader's byte limit, written once by the
 //! game at start (exe: X-30) and compared by the loader with its running total plus each load
-//! (exe: X-143); its address is in `sites\mem.sites.txt`. The pool keeps its full
+//! (exe: X-143, X-245); its address and the total's are in `sites\mem.sites.txt`. Never below
+//! the loader's running total (exe: X-246). The pool keeps its full
 //! size (it is PC memory); what is limited is the word: system pages held plus the graphics bytes
 //! the card can really hold, where those are the card's budget less everything on the card that
 //! is not streamed graphics. The word is only lowered or restored, never raised above the
@@ -34,18 +35,20 @@ pub fn set_streamed(system_bytes: u64, graphics_on_card_bytes: u64) {
     GRAPHICS_ON_CARD.store(graphics_on_card_bytes, Ordering::Relaxed);
 }
 
-/// The word's address from the sites file, if it is there.
-fn word_address() -> Option<usize> {
+/// An address from the sites file, if it is there.
+fn site(name: &str) -> Option<usize> {
     let text = std::fs::read_to_string(host::paths::sites_dir().join("mem.sites.txt")).ok()?;
-    let line = text.lines().find(|l| l.starts_with("loader_budget_word "))?;
+    let line = text.lines().find(|l| l.split_whitespace().next() == Some(name))?;
     let a = line.split_whitespace().nth(1)?;
     usize::from_str_radix(a.trim_start_matches("0x"), 16).ok()
 }
 
-/// The word's value given the card's budget and use: never above the game's own value.
-pub(crate) fn word_for(start: u64, system: u64, budget: u64, usage: u64, graphics_on_card: u64) -> u64 {
+/// The word's value given the card's budget and use: never above the game's own value, and
+/// never below the loader's running total `held` (exe: X-246: below it, readers that subtract the
+/// total from the word go wrong).
+pub(crate) fn word_for(start: u64, held: u64, system: u64, budget: u64, usage: u64, graphics_on_card: u64) -> u64 {
     let other = usage.saturating_sub(graphics_on_card);
-    start.min(system + budget.saturating_sub(other))
+    start.min((system + budget.saturating_sub(other)).max(held))
 }
 
 fn committed(va: usize) -> bool {
@@ -59,18 +62,18 @@ pub(crate) fn start(dev: &ID3D12Device) {
     if cfg!(test) {
         return; // mem's own tests: no game exe, and the word's address may hold a test's memory
     }
-    let Some(at) = word_address() else {
-        host::stub!("mem: no loader budget word in sites\\mem.sites.txt (the word is left as the game wrote it)");
+    let (Some(at), Some(total)) = (site("loader_budget_word"), site("loader_total_word")) else {
+        host::stub!("mem: no loader budget word or total in sites\\mem.sites.txt (the word is left as the game wrote it)");
         return;
     };
     WORD.store(at, Ordering::Relaxed);
     let luid: LUID = unsafe { dev.GetAdapterLuid() };
     STARTED.call_once(|| {
-        std::thread::Builder::new().name("mem budget".into()).spawn(move || run(at, luid)).expect("the mem budget thread");
+        std::thread::Builder::new().name("mem budget".into()).spawn(move || run(at, total, luid)).expect("the mem budget thread");
     });
 }
 
-fn run(at: usize, luid: LUID) {
+fn run(at: usize, total: usize, luid: LUID) {
     let adapter: IDXGIAdapter3 = match unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|f| f.EnumAdapterByLuid(luid)) } {
         Ok(a) => a,
         Err(e) => {
@@ -109,7 +112,8 @@ fn run(at: usize, luid: LUID) {
             continue;
         }
         let (system, graphics) = (SYSTEM.load(Ordering::Relaxed), GRAPHICS_ON_CARD.load(Ordering::Relaxed));
-        let want = word_for(start, system, info.Budget, info.CurrentUsage, graphics);
+        let held = unsafe { &*(total as *const AtomicU64) }.load(Ordering::Relaxed);
+        let want = word_for(start, held, system, info.Budget, info.CurrentUsage, graphics);
         if want != last {
             word.store(want, Ordering::Relaxed);
             if want < start { LOWERED.hit() } else { RESTORED.hit() };
@@ -139,13 +143,15 @@ mod tests {
     fn the_word_follows_the_card_and_never_passes_the_games_value() {
         let start = 6236 * M;
         // Plenty of card room: the game's own value.
-        assert_eq!(word_for(start, 1000 * M, 9300 * M, 4000 * M, 0), start);
+        assert_eq!(word_for(start, 0, 1000 * M, 9300 * M, 4000 * M, 0), start);
         // 3,000 MiB used by others, 2,000 MiB of streamed graphics on the card, 500 MiB system pages:
         // the card holds 9,300 - 3,000 = 6,300 MiB of graphics; word = 500 + 6,300, capped.
-        assert_eq!(word_for(start, 500 * M, 9300 * M, 5000 * M, 2000 * M), start);
+        assert_eq!(word_for(start, 0, 500 * M, 9300 * M, 5000 * M, 2000 * M), start);
         // A smaller budget (another program took card memory): lowered.
-        assert_eq!(word_for(start, 500 * M, 6000 * M, 5000 * M, 2000 * M), 3500 * M);
+        assert_eq!(word_for(start, 0, 500 * M, 6000 * M, 5000 * M, 2000 * M), 3500 * M);
         // Over budget already: only the system pages remain.
-        assert_eq!(word_for(start, 500 * M, 2000 * M, 5000 * M, 2000 * M), 500 * M);
+        assert_eq!(word_for(start, 0, 500 * M, 2000 * M, 5000 * M, 2000 * M), 500 * M);
+        // Never below what the loader already holds.
+        assert_eq!(word_for(start, 4000 * M, 500 * M, 6000 * M, 5000 * M, 2000 * M), 4000 * M);
     }
 }
