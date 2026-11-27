@@ -88,9 +88,25 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
         ]),
         // Not named yet (A-05): a change-notice registration at slot 33.
         "01acd177-91f9-4763-a38e-ccbb55ce32e0" => v.extend([(33, register_change as *const () as usize)]),
+        // XPackage (exe: forwarders read; slot 4 no arguments -> bool, then a 33-character
+        // identifier: IsPackagedProcess, GetCurrentProcessPackageIdentifier).
+        "0b9d556e-ab70-43f4-baa0-9999ac4cb040" => v.extend([(4, is_packaged as *const () as usize), (39, enumerate_packages as *const () as usize)]),
+        // Persistent local storage (exe: forwarders read; slot 4 (size, buffer, used) and the
+        // game falls back to G:\settings when it is empty: GetPath).
+        "41a4e10c-5a7e-41d9-8c37-37bde62a07d6" => v.extend([(4, storage_path as *const () as usize)]),
         _ => {}
     }
     v
+}
+
+/// Not a packaged process: the game's content is its folder (G:), with no package store to
+/// ask for chunks or languages.
+static PACKAGED: host::Counter = host::Counter::new("sys: XPackage asked whether packaged (answered: no)");
+unsafe extern "system" fn is_packaged(_this: usize) -> bool {
+    if PACKAGED.hit() == 1 {
+        host::log!("sys: XPackageIsPackagedProcess: no (the game's content is its folder)");
+    }
+    false
 }
 
 // The network stays blocked (PLAN section 9): the hint says the network is set up and there
@@ -163,4 +179,36 @@ mod tests {
         let g: [u8; 16] = [0x78, 0x56, 0x34, 0x12, 0xbc, 0x9a, 0xf0, 0xde, 1, 2, 3, 4, 5, 6, 7, 8];
         assert_eq!(super::guid(g.as_ptr()), "12345678-9abc-def0-0102-030405060708");
     }
+}
+
+/// XPackageEnumeratePackages(kind, scope, context, callback): no packages, so the callback is
+/// never called (slot 39, shape (u32, u32, context, callback); inferred, A-05).
+static ENUMERATED: host::Counter = host::Counter::new("sys: XPackage enumerations (answered: no packages)");
+pub(crate) unsafe extern "system" fn enumerate_packages(_this: usize, kind: u32, scope: u32, _ctx: usize, _cb: usize) -> i32 {
+    if ENUMERATED.hit() <= 4 {
+        host::log!("sys: XPackageEnumeratePackages(kind {kind}, scope {scope}): no packages");
+    }
+    0
+}
+
+/// XPersistentLocalStorageGetPath(size, buffer, used): a folder of ours the game may write,
+/// with a trailing separator (the game appends "settings/").
+static STORAGE: host::Counter = host::Counter::new("sys: persistent local storage path asked");
+pub(crate) unsafe extern "system" fn storage_path(_this: usize, size: usize, buf: *mut u8, used: *mut usize) -> i32 {
+    let dir = host::paths::storage_dir().join("local");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut s = dir.display().to_string();
+    s.push('\\');
+    if STORAGE.hit() == 1 {
+        host::log!("sys: persistent local storage is {s}");
+    }
+    if !used.is_null() {
+        *used = s.len() + 1;
+    }
+    if buf.is_null() || size < s.len() + 1 {
+        return 0x8007_007au32 as i32; // ERROR_INSUFFICIENT_BUFFER
+    }
+    std::ptr::copy_nonoverlapping(s.as_ptr(), buf, s.len());
+    *buf.add(s.len()) = 0;
+    0
 }

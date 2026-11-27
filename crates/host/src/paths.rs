@@ -32,6 +32,12 @@ pub fn logs_dir() -> PathBuf {
     from_env("VICTORY_LOGS", r"logs\native")
 }
 
+/// Storage the game writes as its own: the console's persistent local storage and saves.
+/// `VICTORY_STORAGE` overrides.
+pub fn storage_dir() -> PathBuf {
+    from_env("VICTORY_STORAGE", r"run\native-storage")
+}
+
 /// Disk caches (converted shaders, pipeline library). `VICTORY_CACHE` overrides.
 pub fn cache_dir() -> PathBuf {
     from_env("VICTORY_CACHE", r"run\native-cache")
