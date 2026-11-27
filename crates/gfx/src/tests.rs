@@ -183,6 +183,16 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     // that address is its GPU address, with the real resource as its home.
     let sva = call!(surface, 11, fn() -> u64,);
     assert!(HOOKED.get() >= 1 && mem::home(sva).is_some_and(|h| h.resource == real_resource(surface).unwrap() && h.offset == 0));
+    // Slot 133 at an address whose home is a texture (stream's, lane E): that texture, its game
+    // barriers dropped; the console layout (0x100 | tiling mode, X-346) is the PC's choice.
+    let tex1 = D3D12_RESOURCE_DESC1 {
+        Dimension: tex.Dimension, Width: tex.Width, Height: tex.Height, DepthOrArraySize: 1, MipLevels: 1, Format: tex.Format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default()
+    };
+    assert_eq!(pc_desc1(&tex1).Layout, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+    let mut streamed: P = std::ptr::null_mut();
+    assert!(call!(dev, 133, fn(u64, *const D3D12_RESOURCE_DESC1, i32, *const c_void, *const GUID, *mut P) -> HRESULT, sva, &tex1, -1, std::ptr::null(), &NO_IID, &mut streamed).is_ok());
+    assert!(real_resource(streamed) == real_resource(surface) && pre(streamed).streamed.load(Relaxed));
     let pitch = w as u64 * 4;
     let buf = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: pitch * h as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
@@ -421,6 +431,10 @@ fn the_game_start_runs_through_our_tables_on_warp() {
             call!(list, 15, fn(P, u64, P, u64, u64), split, 4000, upload, 0, 200);
             let b = [transition(split, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)];
             call!(list, 26, fn(u32, *const [usize; 4]), 1, b.as_ptr());
+            let dropped = STREAMED_BARRIERS.get();
+            let b = [transition(streamed, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)];
+            call!(list, 26, fn(u32, *const [usize; 4]), 1, b.as_ptr());
+            assert_eq!(STREAMED_BARRIERS.get(), dropped + 1);
             // A UAV barrier on a resource whose parts are all in place still reaches every part.
             call!(list, 26, fn(u32, *const [usize; 4]), 1, [[2usize, made_inplace as usize, 0, 0]].as_ptr());
             release_after_recorded(vec![retired.clone()]);

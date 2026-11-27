@@ -331,6 +331,9 @@ struct Pre {
     placed: AtomicUsize,
     /// Resources made at a game address (slot 133): that address, told to `mem` at release.
     at: AtomicU64,
+    /// Textures `stream` made for a streamed address (slot 133): only stream writes them, and they
+    /// stay in the common layout, so the game's barriers on them are dropped (agreed with lane E).
+    streamed: AtomicBool,
     /// Committed card resources: the bytes taken from the title's allocation hook at `at` (0: none).
     hooked: AtomicU64,
     /// Resources laid over several homes (slot 133, `mem::resource_spans`): one real resource each.
@@ -1355,7 +1358,10 @@ fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
             host::log!("gfx: console resource flags {extra:#x} dropped (no PC meaning)");
         }
     }
-    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(d.Flags.0 & PC_RESOURCE_FLAGS), ..*d }
+    // exe: X-346..X-349. Console texture layouts are 0x100 | the console's tiling mode; on the PC the
+    // driver picks the layout.
+    let layout = if d.Layout.0 >= 0x100 { D3D12_TEXTURE_LAYOUT_UNKNOWN } else { d.Layout };
+    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(d.Flags.0 & PC_RESOURCE_FLAGS), Layout: layout, ..*d }
 }
 
 // exe: X-215
@@ -1680,6 +1686,9 @@ unsafe extern "system" fn probe<const S: usize>(a: usize, b: usize, c: usize, d:
     host::stop!("gfx: a device slot probed for its arguments (see the log line before)");
 }
 
+static STREAMED: host::Counter = host::Counter::new("gfx: slot-133 textures that are stream's (its home at the address)");
+static STREAMED_BARRIERS: host::Counter = host::Counter::new("gfx: barriers dropped on streamed textures (they stay common)");
+
 static MADE_AT: host::Counter = host::Counter::new("gfx: resources made at a game address (slot 133)");
 
 // exe: X-210, X-212, X-214, X-216, X-217
@@ -1703,7 +1712,19 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     }
     let mut real = std::ptr::null_mut();
     let mut parts = None;
-    let hr = match mem::resource_made(va, len, d.Flags) {
+    // A streamed texture: `stream` made it at the use above and registered it as the address's home.
+    let streamed = match mem::home(va) {
+        Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == d.Dimension => Some(h.resource),
+        _ => None,
+    };
+    let is_streamed = streamed.is_some();
+    let hr = match streamed {
+        Some(t) => {
+            STREAMED.hit();
+            real = t.into_raw();
+            S_OK
+        }
+        None => match mem::resource_made(va, len, d.Flags) {
         mem::ResourceHome::Card => {
             let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
             let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut real) };
@@ -1749,6 +1770,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             }
             },
         },
+        },
     };
     if hr.is_err() {
         host::log!("gfx: resource at {va:#x} failed {hr:?}: dim {} {}x{}x{} format {} flags {:#x} layout {}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Flags.0, layout.0);
@@ -1759,6 +1781,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     }
     let o = wrap(Kind::Resource, unsafe { ID3D12Resource::from_raw(real) });
     pre(o as *mut c_void).at.store(va, Relaxed);
+    pre(o as *mut c_void).streamed.store(is_streamed, Relaxed);
     if let Some(ps) = parts {
         let _ = pre(o as *mut c_void).parts.set(ps);
     }
@@ -2129,6 +2152,10 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
         let aliasing = w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_ALIASING.0 as u32;
         if aliasing && (is_split(w[1] as *mut c_void) || is_split(w[2] as *mut c_void)) {
             host::stop!("gfx: an aliasing barrier on a split resource");
+        }
+        if !aliasing && kind_of(w[1] as *mut c_void) == Some(Kind::Resource) && pre(w[1] as *mut c_void).streamed.load(Relaxed) {
+            STREAMED_BARRIERS.hit();
+            continue;
         }
         if !aliasing && is_split(w[1] as *mut c_void) {
             let uav = w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_UAV.0 as u32;
