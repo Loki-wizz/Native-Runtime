@@ -22,13 +22,13 @@ fn extract() -> Result<(), String> {
     let sites = Sites::load(&host::paths::sites_dir().join("shader.pack.txt"))?;
     let exe = Exe::load(&game.join("game_scarlett_master.exe"))?;
     let mut pack = Pack::open(&game.join("shaders.rpf"), &exe, &sites)?;
-    host::log!("shaders.rpf: {} entries, {} chunks in the chunked one", pack.entries.len(), pack.chunk_count());
+    host::log!("shaders.rpf: {} entries", pack.entries.len());
     let out = host::paths::cache_dir().join("shader");
     let progs = shader::programs_dir();
     std::fs::create_dir_all(&progs).map_err(|e| e.to_string())?;
     let mut stored = None;
     for (i, e) in pack.entries.clone().iter().enumerate() {
-        host::log!("  entry {i}: offset {:#x} stored {} size {} chunked {} name {:x?}", e.offset, e.stored, e.size, e.chunked, e.name);
+        host::log!("  entry {i}: offset {:#x} stored {} size {} chunks {} name {:x?}", e.offset, e.stored, e.size, e.chunks.len(), e.name);
         let data = pack.read(e)?;
         let file = out.join(format!("entry{i}.bin"));
         std::fs::write(&file, &data).map_err(|x| format!("{}: {x}", file.display()))?;

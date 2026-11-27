@@ -1,7 +1,7 @@
 //! Reading the game's RPF9 packs offline: the table of contents, which the game encrypts,
 //! and the entries. Every key, table address and name hash comes from the exe at run time
 //! through `sites\shader.pack.txt`; this file holds only the format's structure.
-//! exe: D-01 (inferred: lane D's own reading, waiting for lane X).
+//! exe: X-50..X-61 (verified by lane X, request D-01).
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -164,14 +164,13 @@ pub struct Entry {
     pub stored: u64,
     pub size: u64,
     pub name: Option<u64>,
-    pub chunked: bool,
+    /// (stored, unpacked) bytes per zlib chunk; empty when the entry is stored whole.
+    pub chunks: Vec<(usize, usize)>,
 }
 
 pub struct Pack {
     file: File,
     pub entries: Vec<Entry>,
-    /// (offset in 16-byte units from the entry's start, codec nibble) per chunk of the chunked entry.
-    chunks: Vec<(u64, u32)>,
 }
 
 /// A key context as the game stores it: {u32 key id, u16 cipher kind, 16-byte IV}.
@@ -237,66 +236,60 @@ impl Pack {
         };
         let (ce, cn, cc) = (s.get("column_entry")?, s.get("column_name")?, s.get("column_chunked")?);
         let mut entries = Vec::new();
-        let mut data_end = p5;
         for e in 0..nent {
             let at = value(ce, e).ok_or("pack: an entry has no location column")?;
-            for &(hash, _, st) in &cols[..nmain] {
-                if let Some(a) = value(hash, e) {
-                    data_end = data_end.max(a + st);
+            // Chunk column value: {u32 records offset from the value, u16 count, u8, u8 mode};
+            // mode 3 record r (u64): unpacked 0x10000 - (r & 0xffff), stored 0x10000 - (r>>16 & 0xffff)
+            // + (r>>16 & 0xf), kind r>>60 & 3. exe: X-60
+            let mut chunks = Vec::new();
+            if let Some(v) = value(cc, e) {
+                if h[v + 7] != 3 {
+                    return Err(format!("pack: chunk record mode {} is not written", h[v + 7]));
+                }
+                let (o, n) = (v + u32at(&h, v) as usize, u16at(&h, v + 4) as usize);
+                for k in 0..n {
+                    let r = u64at(h.get(o + 8 * k..o + 8 * k + 8).ok_or("pack: chunk records run past the table")?, 0);
+                    let (a, b) = (r & 0xffff, r >> 16 & 0xffff);
+                    if r >> 60 & 3 != 3 {
+                        return Err(format!("pack: chunk kind {} is not written", r >> 60 & 3));
+                    }
+                    chunks.push(((0x10000 - b + (b & 0xf)) as usize, (0x10000 - a) as usize));
                 }
             }
-            let chunked = value(cc, e).is_some();
             entries.push(Entry {
                 offset: (u64at(&h, at) & ((1 << 40) - 1)) << 4,
                 stored: (u64at(&h, at + 8) & ((1 << 40) - 1)) << 4,
                 size: u64at(&h, at + 16) & ((1 << 44) - 1),
                 name: value(cn, e).map(|a| u64at(&h, a)),
-                chunked,
+                chunks,
             });
         }
-        // The chunk records of the one chunked entry follow the column data, to the table's end.
-        let mut chunks = Vec::new();
-        if entries.iter().filter(|e| e.chunked).count() > 1 {
-            return Err("pack: more than one chunked entry is not written".into());
-        }
-        if entries.iter().any(|e| e.chunked) {
-            let mut o = align(data_end, 8);
-            while o + 8 <= main {
-                let b = u32at(&h, o + 4);
-                if b == 0 && u32at(&h, o) == 0 {
-                    break;
-                }
-                chunks.push(((b & 0x0fff_ffff) as u64, b >> 28));
-                o += 8;
-            }
-        }
-        Ok(Pack { file, entries, chunks })
+        Ok(Pack { file, entries })
     }
 
     pub fn read(&mut self, e: &Entry) -> Res<Vec<u8>> {
-        let mut raw = vec![0u8; if e.chunked { e.stored } else { e.size } as usize];
+        let chunked = !e.chunks.is_empty();
+        let mut raw = vec![0u8; if chunked { e.stored } else { e.size } as usize];
         self.file.seek(SeekFrom::Start(e.offset)).map_err(|x| x.to_string())?;
         self.file.read_exact(&mut raw).map_err(|x| x.to_string())?;
-        if !e.chunked {
+        if !chunked {
             return Ok(raw);
         }
-        if self.chunks.is_empty() || self.chunks.iter().any(|c| c.1 != self.chunks[0].1) {
-            return Err("pack: chunk codecs differ".into());
-        }
         let mut out = Vec::with_capacity(e.size as usize);
-        for (i, &(o, _)) in self.chunks.iter().enumerate() {
-            let end = self.chunks.get(i + 1).map_or(e.stored, |n| n.0 * 16) as usize;
-            let part = raw.get(o as usize * 16..end).ok_or("pack: chunk outside the entry")?;
-            out.extend(crate::inflate::zlib(part).map_err(|x| format!("chunk {i}: {x}"))?);
+        let mut o = 0;
+        for (i, &(st, un)) in e.chunks.iter().enumerate() {
+            let part = raw.get(o..o + st).ok_or("pack: chunk outside the entry")?;
+            let d = crate::inflate::zlib(part).map_err(|x| format!("chunk {i}: {x}"))?;
+            if d.len() != un {
+                return Err(format!("pack: chunk {i} inflates to {} bytes, record says {un}", d.len()));
+            }
+            out.extend(d);
+            o += st;
         }
-        if out.len() as u64 != e.size {
-            return Err(format!("pack: chunks inflate to {} bytes, entry says {}", out.len(), e.size));
+        if out.len() as u64 != e.size || o as u64 != e.stored {
+            return Err(format!("pack: chunks sum to {o}/{} bytes, entry says {}/{}", out.len(), e.stored, e.size));
         }
         Ok(out)
-    }
-
-    pub fn chunk_count(&self) -> usize {
-        self.chunks.len()
     }
 }
 
