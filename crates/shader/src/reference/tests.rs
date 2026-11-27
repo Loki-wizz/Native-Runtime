@@ -344,3 +344,45 @@ fn global_loads_through_a_vgpr_pair_or_an_sgpr_base() {
     assert_eq!((d.wave.v[4][0], d.wave.v[5][0]), (1, 2), "0x1_0000_0108 - 8");
     assert_eq!(d.wave.v[6][0], 0xffff_ff80, "byte 0x80 at 0x1_0000_010b, sign-extended");
 }
+
+#[test]
+fn sdwa_selects_sub_dword_sources_and_destinations() {
+    // v_mul_i32_i24 v3, sext(v1[31:16]), v2 ; v_mov_b32 v4 byte 1 <- v1 byte 0, preserving the rest
+    let sdwa = |dst_sel: u32, dst_u: u32, src0: u32, s0_sel: u32, s0_sext: u32, s1_sel: u32| src0 | dst_sel << 8 | dst_u << 11 | s0_sel << 16 | s0_sext << 19 | s1_sel << 24;
+    let p = [vop2("v_mul_i32_i24", 3, 249, 2), sdwa(6, 0, 1, 5, 1, 6), vop1("v_mov_b32", 4, 249), sdwa(1, 2, 1, 0, 0, 6), sopp("s_endpgm", 0)];
+    let mut w = Wave::new(32);
+    (w.v[1][0], w.v[2][0], w.v[4][0]) = (0xfffe_00ab, 7, 0x1122_3344);
+    w.set_mask(EXEC, 1);
+    let d = exec_prog(&p, w);
+    assert_eq!(d.wave.v[3][0], (-14i32) as u32, "sext(0xfffe) * 7");
+    assert_eq!(d.wave.v[4][0], 0x1122_ab44, "byte 1 written, the rest preserved");
+}
+
+#[test]
+fn transcendentals_mark_their_results_approximate() {
+    // v1 = 4.0 ; v2 = rsq(v1) ; v3 = v2 + 1 ; v4 = 1 + 1 ; exp mrt0 v3, v4, v3, v4
+    let p = [vop1("v_mov_b32", 1, 246), vop1("v_rsq_f32", 2, V + 1), vop2("v_add_f32", 3, 242, 2), vop2("v_add_f32", 4, 242, 0), 0xf800_080f, 0x0403_0403, sopp("s_endpgm", 0)];
+    let mut w = Wave::new(32);
+    w.v[0][0] = 1.0f32.to_bits();
+    w.set_mask(EXEC, 1);
+    let d = exec_prog(&p, w);
+    assert_eq!(d.wave.v[2][0], 0.5f32.to_bits());
+    let e = &d.exports[0];
+    assert_eq!([e.approximate(0, 0), e.approximate(0, 1)], [true, false], "rsq taints v2 and v3, not v4");
+}
+
+#[test]
+fn dpp_moves_data_between_lanes_of_a_row() {
+    // v1 = lane id. v2 = quad_perm [3,2,1,0] of v1 ; v3 = row_shr:1 of v1 (lane 0 of each row
+    // keeps v3 = 99, BC = 0) ; v4 = row_mirror, only rows 0 (row mask 0b0001).
+    let dpp = |ctrl: u32, bc: u32, row: u32| 1 | ctrl << 8 | bc << 19 | 0xf << 24 | row << 28;
+    let p = [vop1("v_mov_b32", 2, 250), dpp(0x1b, 0, 0xf), vop1("v_mov_b32", 3, 250), dpp(0x111, 0, 0xf), vop1("v_mov_b32", 4, 250), dpp(0x140, 0, 1), sopp("s_endpgm", 0)];
+    let mut w = Wave::new(32);
+    for l in 0..32 {
+        (w.v[1][l], w.v[3][l], w.v[4][l]) = (l as u32, 99, 99);
+    }
+    let d = exec_prog(&p, w);
+    assert_eq!(&d.wave.v[2][..8], &[3, 2, 1, 0, 7, 6, 5, 4]);
+    assert_eq!((d.wave.v[3][0], d.wave.v[3][1], d.wave.v[3][16], d.wave.v[3][17]), (99, 0, 99, 16));
+    assert_eq!((d.wave.v[4][0], d.wave.v[4][15], d.wave.v[4][16]), (15, 0, 99), "row 1 masked");
+}
