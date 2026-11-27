@@ -27,6 +27,10 @@ static COPY_SRC_MISSING: host::Counter = host::Counter::new("rt: copy source nev
 static COMPACT_NOT_READY: host::Counter = host::Counter::new("rt: compacted size not ready (copy sized as source)");
 static REHYD_FOUND: host::Counter = host::Counter::new("rt: rehydrates whose geometry was found");
 static REHYD_MISSING: host::Counter = host::Counter::new("rt: rehydrates whose geometry was not found");
+// exe: X-87 needs a run: does the description beside a stored blob carry live geometry?
+static REHYD_GEOM_PTR: host::Counter = host::Counter::new("rt: rehydrate bottom levels with a geometry pointer");
+static REHYD_VB: host::Counter = host::Counter::new("rt: rehydrate bottom levels whose first vertex address is not 0");
+static REHYD_IB: host::Counter = host::Counter::new("rt: rehydrate bottom levels whose first index address is not 0");
 static EVICTED: host::Counter = host::Counter::new("rt: structures evicted by a new one over their range");
 static GROWTH: host::Counter = host::Counter::new("rt: buffer growth");
 
@@ -37,6 +41,8 @@ const ALLOW_COMPACTION: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG
 const BUILD_FLAGS: i32 = 0x3f;
 const ALIGN: u64 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64;
 
+// exe: X-82 (0x50 stride, postbuild count and records), X-86 and X-88 (the callers fill the
+// standard parts); the tuning stream at +0x40 is request F-01's own reading (inferred).
 /// The console's batched build description (0x50 bytes): the standard build description, the
 /// postbuild requests of the standard build call, then the console builder's tuning stream
 /// (records of build quality hints with no meaning for a PC driver).
@@ -50,8 +56,13 @@ pub struct BatchedDesc2 {
     pub stream: *const u8,
 }
 
-/// Where the game's addresses live on the card: game address to the real GPU address.
-pub type Home<'a> = &'a dyn Fn(u64) -> Option<u64>;
+/// Where the game's bytes live on the card: (game address, byte count) to the real GPU address.
+/// The call is also the bind: the owner of the home may send arrived bytes to the card here.
+pub type Home<'a> = &'a dyn Fn(u64, u64) -> Option<u64>;
+
+fn index_bytes(f: DXGI_FORMAT) -> u64 {
+    if f == DXGI_FORMAT_R16_UINT { 2 } else { 4 }
+}
 
 /// One entry of the per-geometry table (48 bytes), the game's own values from its description.
 #[repr(C)]
@@ -74,7 +85,10 @@ pub const INSTANCE_ENTRY: u64 = 80;
 struct Structure {
     buf: ID3D12Resource,
     va: u64,
+    /// Our buffer's capacity.
     size: u64,
+    /// The game's range we know it reserved at the key (what it was told), for eviction.
+    span: u64,
     tlas: bool,
     updatable: bool,
     geom: (u32, u32),
@@ -211,9 +225,9 @@ unsafe fn translate(g: &mut [D3D12_RAYTRACING_GEOMETRY_DESC], home: Home) -> (Ve
                 flags: d.Flags.0 as u32,
                 transform: t.Transform3x4,
             });
-            let vb = home(t.VertexBuffer.StartAddress);
-            let ib = if t.IndexFormat == DXGI_FORMAT_UNKNOWN { Some(0) } else { home(t.IndexBuffer) };
-            let tr = if t.Transform3x4 == 0 { Some(0) } else { home(t.Transform3x4) };
+            let vb = home(t.VertexBuffer.StartAddress, t.VertexCount as u64 * t.VertexBuffer.StrideInBytes);
+            let ib = if t.IndexFormat == DXGI_FORMAT_UNKNOWN { Some(0) } else { home(t.IndexBuffer, t.IndexCount as u64 * index_bytes(t.IndexFormat)) };
+            let tr = if t.Transform3x4 == 0 { Some(0) } else { home(t.Transform3x4, 48) };
             match (vb, ib, tr) {
                 (Some(vb), Some(ib), Some(tr)) => {
                     t.VertexBuffer.StartAddress = vb;
@@ -228,7 +242,7 @@ unsafe fn translate(g: &mut [D3D12_RAYTRACING_GEOMETRY_DESC], home: Home) -> (Ve
         } else {
             let a = &mut d.Anonymous.AABBs;
             entries.push(GeometryEntry { vertex_buffer: a.AABBs.StartAddress, vertex_stride: a.AABBs.StrideInBytes as u32, vertex_count: a.AABBCount as u32, flags: d.Flags.0 as u32, ..Default::default() });
-            match home(a.AABBs.StartAddress) {
+            match home(a.AABBs.StartAddress, a.AABBCount * a.AABBs.StrideInBytes) {
                 Some(va) => a.AABBs.StartAddress = va,
                 None => {
                     missing += 1;
@@ -247,6 +261,9 @@ struct Planned {
     desc: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
     _geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     post: Vec<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC>,
+    /// The game's compacted-size request, emitted after the builds: a build may ask for each
+    /// type once, and that one is ours.
+    emit: Option<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC>,
     scratch: u64,
     /// Top level: (game instance descriptions' home, count, our descriptions, our table).
     patch: Option<(u64, u32, u64, u64)>,
@@ -345,12 +362,12 @@ impl Builder {
     }
 
     /// The structure keyed at `key`, with room for `size` bytes: the one already there if it fits,
-    /// else a new one, after evicting every structure over the game's range [key, key + size).
-    unsafe fn place(&mut self, key: u64, size: u64, tlas: bool) -> &mut Structure {
+    /// else a new one, after evicting every structure whose game range meets [key, key + span).
+    unsafe fn place(&mut self, key: u64, size: u64, span: u64, tlas: bool) -> &mut Structure {
         let fits = matches!(self.map.get(&key), Some(s) if s.size >= size && s.tlas == tlas);
         if !fits {
-            let end = key + size;
-            let dead: Vec<u64> = self.map.range(..end).filter(|(k, s)| **k + s.size > key).map(|(k, _)| *k).collect();
+            let end = key + span.max(1);
+            let dead: Vec<u64> = self.map.range(..end).filter(|(k, s)| **k == key || **k + s.span > key).map(|(k, _)| *k).collect();
             for k in dead {
                 let s = self.map.remove(&k).unwrap();
                 if k != key {
@@ -363,10 +380,12 @@ impl Builder {
             }
             let buf = buffer(&self.dev, &heap(D3D12_HEAP_TYPE_DEFAULT), size, true, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
             let va = buf.GetGPUVirtualAddress();
-            self.map.insert(key, Structure { buf, va, size, tlas, updatable: false, geom: (0, 0), instances: None, post_slot: None });
+            self.map.insert(key, Structure { buf, va, size, span, tlas, updatable: false, geom: (0, 0), instances: None, post_slot: None });
             self.keys_last = None;
         }
-        self.map.get_mut(&key).unwrap()
+        let s = self.map.get_mut(&key).unwrap();
+        s.span = span;
+        s
     }
 
     unsafe fn harvest_misses(&mut self) {
@@ -375,7 +394,8 @@ impl Builder {
         self.misses_seen = now;
     }
 
-    unsafe fn plan(&mut self, d: &BatchedDesc2, home: Home) -> Option<Planned> {
+    /// `span`: the game's reservation at the destination when known otherwise (rehydrate).
+    unsafe fn plan(&mut self, d: &BatchedDesc2, home: Home, span: Option<u64>) -> Option<Planned> {
         let key = d.desc.DestAccelerationStructureData;
         let mut inputs = d.desc.Inputs;
         if inputs.Flags.0 & !BUILD_FLAGS != 0 {
@@ -387,6 +407,7 @@ impl Builder {
             STREAMS.hit();
         }
         let mut post = Vec::new();
+        let mut emit = None;
         let mut want_compact = false;
         for pb in slice(d.postbuild, d.num_postbuild) {
             let t = pb.InfoType;
@@ -395,8 +416,12 @@ impl Builder {
                 || t == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE
             {
                 want_compact |= t == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE;
-                match home(pb.DestBuffer) {
-                    Some(va) => post.push(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC { DestBuffer: va, InfoType: t }),
+                let bytes = if t == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION { 16 } else { 8 };
+                match home(pb.DestBuffer, bytes) {
+                    Some(va) => {
+                        let pd = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC { DestBuffer: va, InfoType: t };
+                        if t == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE { emit = Some(pd) } else { post.push(pd) }
+                    }
                     None => {
                         POST_DEST_MISSING.hit();
                     }
@@ -405,6 +430,7 @@ impl Builder {
                 POST_TYPE_IGNORED.hit();
             }
         }
+        let game_flags = flags;
         if want_compact {
             flags |= ALLOW_COMPACTION;
         }
@@ -417,7 +443,7 @@ impl Builder {
                 INST_LAYOUT.hit();
                 inputs.NumDescs = 0;
             } else if inputs.NumDescs != 0 {
-                match home(inputs.Anonymous.InstanceDescs) {
+                match home(inputs.Anonymous.InstanceDescs, inputs.NumDescs as u64 * 64) {
                     Some(va) => patch_src = Some(va),
                     None => {
                         INST_SRC_MISSING.hit();
@@ -451,10 +477,22 @@ impl Builder {
         self.dev.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info);
         let size = if update && src_key != key { self.map[&src_key].size } else { info.ResultDataMaxSizeInBytes };
         let scratch = if update { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
+        // What the game was told for its own inputs (it sized its allocation from that).
+        let span = span.unwrap_or_else(|| {
+            if game_flags == flags {
+                size
+            } else {
+                let mut g = inputs;
+                g.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(game_flags & !PERFORM_UPDATE);
+                let mut gi = Default::default();
+                self.dev.GetRaytracingAccelerationStructurePrebuildInfo(&g, &mut gi);
+                gi.ResultDataMaxSizeInBytes
+            }
+        });
 
         let n = inputs.NumDescs;
         let dev = self.dev.clone();
-        let s = if update && src_key == key { self.map.get_mut(&key).unwrap() } else { self.place(key, size, tlas) };
+        let s = if update && src_key == key { self.map.get_mut(&key).unwrap() } else { self.place(key, size, span, tlas) };
         s.updatable = flags & ALLOW_UPDATE != 0;
         let va = s.va;
         let mut patch = None;
@@ -499,6 +537,7 @@ impl Builder {
             desc: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC { DestAccelerationStructureData: va, Inputs: inputs, SourceAccelerationStructureData: src_va, ScratchAccelerationStructureData: 0 },
             _geoms: geoms,
             post,
+            emit,
             scratch,
             patch,
         })
@@ -530,7 +569,7 @@ impl Builder {
         self.dev.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info);
         let dh = heap(D3D12_HEAP_TYPE_DEFAULT);
         let s = buffer(&self.dev, &dh, info.ResultDataMaxSizeInBytes, true, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
-        let sc = buffer(&self.dev, &dh, info.ScratchDataSizeInBytes, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let sc = buffer(&self.dev, &dh, info.ScratchDataSizeInBytes, true, D3D12_RESOURCE_STATE_COMMON);
         let d = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: s.GetGPUVirtualAddress(),
             Inputs: inputs,
@@ -584,19 +623,23 @@ impl Builder {
     /// One batched build call: each description is one build or refit, in order. Returns whether
     /// the list's compute state was changed (the instance pass ran).
     pub unsafe fn build_batched(&mut self, list: &ID3D12GraphicsCommandList4, descs: &[BatchedDesc2], home: Home) -> bool {
+        self.build_spans(list, descs, home, None)
+    }
+
+    unsafe fn build_spans(&mut self, list: &ID3D12GraphicsCommandList4, descs: &[BatchedDesc2], home: Home, span: Option<u64>) -> bool {
         self.harvest_misses();
         let any_top = descs.iter().any(|d| d.desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL);
         if any_top && self.empty.is_none() {
             self.build_empty(list);
         }
-        let plans: Vec<Planned> = descs.iter().filter_map(|d| self.plan(d, home)).collect();
+        let plans: Vec<Planned> = descs.iter().filter_map(|d| self.plan(d, home, span)).collect();
         if plans.is_empty() {
             return false;
         }
         let total: u64 = plans.iter().map(|p| align(p.scratch)).sum();
         if self.scratch.as_ref().map_or(true, |s| s.1 < total) {
             let size = total.max(self.scratch.as_ref().map_or(0, |s| s.1 * 2));
-            let b = buffer(&self.dev, &heap(D3D12_HEAP_TYPE_DEFAULT), size, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let b = buffer(&self.dev, &heap(D3D12_HEAP_TYPE_DEFAULT), size, true, D3D12_RESOURCE_STATE_COMMON);
             if let Some((old, _)) = self.scratch.replace((b, size)) {
                 GROWTH.hit();
                 self.retired.push(old);
@@ -608,6 +651,7 @@ impl Builder {
         let mut off = 0;
         let mut bottom_before = false;
         let mut patched = false;
+        let mut emits = Vec::new();
         for mut p in plans {
             let tlas = p.desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
             if tlas && bottom_before {
@@ -633,11 +677,20 @@ impl Builder {
             off += align(p.scratch);
             list.BuildRaytracingAccelerationStructure(&p.desc, if p.post.is_empty() { None } else { Some(&p.post) });
             bottom_before |= !tlas;
+            if let Some(e) = p.emit {
+                emits.push((e, p.desc.DestAccelerationStructureData));
+            }
+        }
+        if !emits.is_empty() {
+            uav_barrier(list);
+            for (e, va) in emits {
+                list.EmitRaytracingAccelerationStructurePostbuildInfo(&e, &[va]);
+            }
         }
         patched
     }
 
-    /// Compaction copies: the console builder answers only `COMPACT`.
+    /// Compaction copies: the console builder answers only `COMPACT` (exe: X-83).
     pub unsafe fn copy(&mut self, list: &ID3D12GraphicsCommandList4, dest: u64, src: u64, mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) {
         if mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT {
             COPY_MODE.hit();
@@ -647,14 +700,15 @@ impl Builder {
             COPY_SRC_MISSING.hit();
             return;
         };
-        let (va, mut size, tlas, geom, slot) = (s.va, s.size, s.tlas, s.geom, s.post_slot);
+        let (va, mut size, span, tlas, geom, slot) = (s.va, s.size, s.span, s.tlas, s.geom, s.post_slot);
         let compacted = slot.map_or(0, |i| std::ptr::read_volatile((self.post.ptr as *const u64).add(i as usize)));
         if compacted == 0 {
             COMPACT_NOT_READY.hit();
         } else {
             size = compacted;
         }
-        let d = self.place(dest, size, tlas);
+        // The game sized the copy's destination from the compacted size we told it.
+        let d = self.place(dest, size, if compacted == 0 { span } else { compacted }, tlas);
         d.geom = geom;
         let dva = d.va;
         list.CopyRaytracingAccelerationStructure(dva, va, mode);
@@ -674,6 +728,16 @@ impl Builder {
         let mut batch = Vec::new();
         for d in descs {
             let inputs = &d.Inputs;
+            if inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL && inputs.NumDescs != 0 && !inputs.Anonymous.pGeometryDescs.is_null() {
+                REHYD_GEOM_PTR.hit();
+                if let Some(g) = game_geometry(inputs).first() {
+                    if g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+                        let t = &g.Anonymous.Triangles;
+                        if t.VertexBuffer.StartAddress != 0 { REHYD_VB.hit(); }
+                        if t.IndexBuffer != 0 { REHYD_IB.hit(); }
+                    }
+                }
+            }
             let found = inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
                 && inputs.NumDescs != 0
                 && !inputs.Anonymous.pGeometryDescs.is_null()
@@ -689,7 +753,9 @@ impl Builder {
                 batch.push(BatchedDesc2 { desc: b, num_postbuild: 0, postbuild: std::ptr::null(), stream_bytes: 0, stream: std::ptr::null() });
             }
         }
-        self.build_batched(list, &batch, home);
+        // The game sized each destination from the stored console blob, which we do not know:
+        // only the alignment is sure, so a rebuild evicts nothing beside it.
+        self.build_spans(list, &batch, home, Some(ALIGN));
         HRESULT(0)
     }
 }
@@ -699,11 +765,12 @@ unsafe fn translate_probe(g: &mut [D3D12_RAYTRACING_GEOMETRY_DESC], home: Home) 
     g.iter().all(|d| {
         if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
             let t = &d.Anonymous.Triangles;
-            home(t.VertexBuffer.StartAddress).is_some()
-                && (t.IndexFormat == DXGI_FORMAT_UNKNOWN || home(t.IndexBuffer).is_some())
-                && (t.Transform3x4 == 0 || home(t.Transform3x4).is_some())
+            home(t.VertexBuffer.StartAddress, t.VertexCount as u64 * t.VertexBuffer.StrideInBytes).is_some()
+                && (t.IndexFormat == DXGI_FORMAT_UNKNOWN || home(t.IndexBuffer, t.IndexCount as u64 * index_bytes(t.IndexFormat)).is_some())
+                && (t.Transform3x4 == 0 || home(t.Transform3x4, 48).is_some())
         } else {
-            home(d.Anonymous.AABBs.AABBs.StartAddress).is_some()
+            let a = &d.Anonymous.AABBs;
+            home(a.AABBs.StartAddress, a.AABBCount * a.AABBs.StrideInBytes).is_some()
         }
     })
 }

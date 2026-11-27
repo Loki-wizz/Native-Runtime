@@ -21,8 +21,9 @@ pub struct Provider {
     pub device: fn(*mut c_void) -> Option<ID3D12Device5>,
     /// The real list behind the game's list object.
     pub list: fn(*mut c_void) -> Option<ID3D12GraphicsCommandList4>,
-    /// A game GPU address's home: the real GPU address the card reads it at.
-    pub home: fn(u64) -> Option<u64>,
+    /// The home of `bytes` bytes at a game GPU address: the real GPU address the card reads
+    /// them at. This call is the bind: bytes that arrived there may be sent to the card now.
+    pub home: fn(u64, u64) -> Option<u64>,
     /// Called after `rt` set its own compute root signature and pipeline on the game's list,
     /// so the list's owner can put the game's back.
     pub restore_compute: fn(*mut c_void),
@@ -170,6 +171,7 @@ static EXPORTS: [host::Export; 7] = [
 ];
 
 /// The console-only imports this crate answers, for the binder in `host`.
+// exe: X-101, X-80 (the seven names, thiscall), X-81 (object of 0x18 bytes), X-84 (prebuild).
 pub fn exports() -> host::Exports {
     &EXPORTS
 }

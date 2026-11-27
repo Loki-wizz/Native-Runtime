@@ -28,9 +28,13 @@ const GAME: u64 = 0x10_0000_0000;
 /// Destinations: game addresses with nothing behind them.
 const DEST: u64 = 0x5_0000_0000;
 
-fn home(a: u64) -> Option<u64> {
+fn home(a: u64, bytes: u64) -> Option<u64> {
     ASKED.lock().unwrap().push(a);
-    HOME.lock().unwrap().iter().find(|(g, _, n)| a >= *g && a < g + n).map(|(g, r, _)| r + (a - g))
+    let h = HOME.lock().unwrap().iter().find(|(g, _, n)| a >= *g && a < g + n).copied();
+    h.map(|(g, r, n)| {
+        assert!(a + bytes <= g + n, "home asked for {bytes} bytes past the buffer");
+        r + (a - g)
+    })
 }
 
 fn attach() {
@@ -74,10 +78,15 @@ impl Gpu {
                     a
                 }
             };
-            if std::env::var_os("RT_DEBUG_LAYER").is_some() {
+            // Direct3D 12's debug layer is on unless RT_NO_DEBUG_LAYER is set; its errors fail the test.
+            if std::env::var_os("RT_NO_DEBUG_LAYER").is_none() {
                 let mut d: Option<ID3D12Debug> = None;
-                D3D12GetDebugInterface(&mut d).unwrap();
-                d.unwrap().EnableDebugLayer();
+                D3D12GetDebugInterface(&mut d).expect("the debug layer (Graphics Tools) or RT_NO_DEBUG_LAYER");
+                let d = d.unwrap();
+                d.EnableDebugLayer();
+                if std::env::var_os("RT_GBV").is_some() {
+                    d.cast::<ID3D12Debug1>().unwrap().SetEnableGPUBasedValidation(true);
+                }
             }
             let mut dev: Option<ID3D12Device5> = None;
             D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut dev).unwrap();
@@ -99,8 +108,30 @@ impl Gpu {
             self.fence.SetEventOnCompletion(self.value, e).unwrap();
             WaitForSingleObject(e, INFINITE);
             self.dev.GetDeviceRemovedReason().unwrap();
+            self.debug_messages();
             self.alloc.Reset().unwrap();
             self.list.Reset(&self.alloc, None).unwrap();
+        }
+    }
+    fn debug_messages(&self) {
+        unsafe {
+            let Ok(q) = self.dev.cast::<ID3D12InfoQueue>() else { return };
+            let mut errors = vec![];
+            for i in 0..q.GetNumStoredMessages() {
+                let mut n = 0;
+                q.GetMessage(i, None, &mut n).unwrap();
+                let mut buf = vec![0u64; n.div_ceil(8)];
+                let m = buf.as_mut_ptr() as *mut D3D12_MESSAGE;
+                q.GetMessage(i, Some(m), &mut n).unwrap();
+                let text = String::from_utf8_lossy(std::slice::from_raw_parts((*m).pDescription as *const u8, (*m).DescriptionByteLength.saturating_sub(1)));
+                if (*m).Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
+                    errors.push(text.into_owned());
+                } else if (*m).Severity.0 <= D3D12_MESSAGE_SEVERITY_WARNING.0 {
+                    eprintln!("d3d12 warning: {text}");
+                }
+            }
+            q.ClearStoredMessages();
+            assert!(errors.is_empty(), "debug layer: {errors:#?}");
         }
     }
     /// A processor-visible buffer the card can also write, given a game address. Returns
@@ -218,6 +249,8 @@ const QUERY: &str = r#"
 RaytracingAccelerationStructure scene : register(t0);
 ByteAddressBuffer rays : register(t1);
 RWByteAddressBuffer outp : register(u0);
+ByteAddressBuffer instances : register(t2);
+ByteAddressBuffer geometry : register(t3);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint i = id.x;
@@ -232,9 +265,17 @@ void main(uint3 id : SV_DispatchThreadID) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) q.CommitNonOpaqueTriangleHit();
     }
     uint4 res = uint4(0, 0, 0, 0);
-    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    uint4 after = uint4(0, 0, 0, 0);
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
         res = uint4(1, asuint(q.CommittedRayT()), q.CommittedInstanceIndex(), q.CommittedPrimitiveIndex());
-    outp.Store4(i * 16, res);
+        uint2 tail = instances.Load2(q.CommittedInstanceIndex() * 80 + 64);
+        uint2 vb = geometry.Load2((tail.x + q.CommittedGeometryIndex()) * 48);
+        after = uint4(vb, tail.y, tail.x);
+    }
+    outp.Store4(i * 32, res);
+    outp.Store4(i * 32 + 16, after);
+    // The third instance names a structure we never built.
+    if (i == 0) outp.Store4(64 * 32, instances.Load4(2 * 80 + 64));
 }
 "#;
 
@@ -279,8 +320,8 @@ impl Query {
         unsafe {
             let code = dxc_compile(QUERY);
             let p = |t, reg| D3D12_ROOT_PARAMETER { ParameterType: t, Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: reg, RegisterSpace: 0 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL };
-            let params = [p(D3D12_ROOT_PARAMETER_TYPE_SRV, 0), p(D3D12_ROOT_PARAMETER_TYPE_SRV, 1), p(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)];
-            let rs = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 3, pParameters: params.as_ptr(), ..Default::default() };
+            let params = [p(D3D12_ROOT_PARAMETER_TYPE_SRV, 0), p(D3D12_ROOT_PARAMETER_TYPE_SRV, 1), p(D3D12_ROOT_PARAMETER_TYPE_UAV, 0), p(D3D12_ROOT_PARAMETER_TYPE_SRV, 2), p(D3D12_ROOT_PARAMETER_TYPE_SRV, 3)];
+            let rs = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 5, pParameters: params.as_ptr(), ..Default::default() };
             let mut blob: Option<ID3DBlob> = None;
             D3D12SerializeRootSignature(&rs, windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
             let blob = blob.unwrap();
@@ -294,31 +335,46 @@ impl Query {
             drop(std::mem::ManuallyDrop::into_inner(pd.pRootSignature));
             let rb: Vec<[f32; 8]> = rays.iter().map(|(o, d)| [o[0], o[1], o[2], 0., d[0], d[1], d[2], 0.]).collect();
             let r = g.game_buffer(&bytes(&rb), 0).0;
-            let out = g.game_buffer(&[], 64 * 16);
-            Query { root, pso, rays: home(r).unwrap(), out: (home(out.0).unwrap(), out.1) }
+            let out = g.game_buffer(&[], 64 * 32 + 16);
+            Query { root, pso, rays: home(r, 0).unwrap(), out: (home(out.0, 0).unwrap(), out.1) }
         }
     }
-    fn run(&self, g: &mut Gpu, tlas_va: u64) -> Vec<Option<(f32, u32, u32)>> {
+    /// Per ray: (t, instance, primitive, the hit geometry's game vertex address from the tables).
+    fn run(&self, g: &mut Gpu, tlas_key: u64) -> Vec<Option<(f32, u32, u32, u64)>> {
         unsafe {
             g.list.SetComputeRootSignature(&self.root);
             g.list.SetPipelineState(&self.pso);
-            g.list.SetComputeRootShaderResourceView(0, tlas_va);
+            g.list.SetComputeRootShaderResourceView(0, rt::structure(tlas_key).unwrap());
+            g.list.SetComputeRootShaderResourceView(3, rt::instance_table(tlas_key).unwrap());
+            g.list.SetComputeRootShaderResourceView(4, rt::geometry_table());
             g.list.SetComputeRootShaderResourceView(1, self.rays);
             g.list.SetComputeRootUnorderedAccessView(2, self.out.0);
             g.list.Dispatch(1, 1, 1);
             g.submit();
-            let o = std::slice::from_raw_parts(self.out.1 as *const [u32; 4], 64);
-            o.iter().map(|r| if r[0] == 1 { Some((f32::from_bits(r[1]), r[2], r[3])) } else { None }).collect()
+            let o = std::slice::from_raw_parts(self.out.1 as *const [u32; 8], 64);
+            let unknown = *(self.out.1.add(64 * 32) as *const [u32; 4]);
+            assert_eq!(unknown[1], 0, "the instance naming no structure is marked not found");
+            o.iter()
+                .map(|r| {
+                    if r[0] != 1 {
+                        return None;
+                    }
+                    assert_eq!(r[6], 1, "a hit instance is marked found");
+                    Some((f32::from_bits(r[1]), r[2], r[3], r[4] as u64 | (r[5] as u64) << 32))
+                })
+                .collect()
         }
     }
 }
 
-fn agree(got: &[Option<(f32, u32, u32)>], want: &[Option<(f32, u32, u32)>]) {
+/// `vb`: the game vertex address of each instance's mesh.
+fn agree(got: &[Option<(f32, u32, u32, u64)>], want: &[Option<(f32, u32, u32)>], vb: &[u64]) {
     let (mut hits, mut misses) = (0, 0);
     for (k, (g, w)) in got.iter().zip(want).enumerate() {
         match (g, w) {
             (Some(g), Some(w)) => {
                 assert!((g.0 - w.0).abs() < 1e-4 && g.1 == w.1 && g.2 == w.2, "ray {k}: card {g:?} reference {w:?}");
+                assert_eq!(g.3, vb[g.1 as usize], "ray {k}: the tables name the hit geometry");
                 hits += 1;
             }
             (None, None) => misses += 1,
@@ -484,9 +540,9 @@ fn build_refit_compact_rehydrate_and_query_agree_with_the_processor() {
     game.build(&g, &[batched(A, 0, ia, &[]), batched(B, 0, blas_inputs(&gb, 0), &post), batched(T, 0, tl, &[])]);
     assert_eq!(*RESTORES.lock().unwrap(), 1, "the list's compute state is handed back after the instance pass");
     g.submit();
-    let tlas = rt::structure(T).unwrap();
+    let vbs = [unsafe { ga[0].Anonymous.Triangles.VertexBuffer.StartAddress }, unsafe { gb[0].Anonymous.Triangles.VertexBuffer.StartAddress }];
     let want = reference(&[&qa, &tb], &place, &rays());
-    agree(&q.run(&mut g, tlas), &want);
+    agree(&q.run(&mut g, T), &want, &vbs);
 
     // The card counted the instance whose structure we never built; it is read at the next call.
     game.build(&g, &[batched(T, 0, tl, &[])]);
@@ -498,15 +554,15 @@ fn build_refit_compact_rehydrate_and_query_agree_with_the_processor() {
         v[2] += 1.;
     }
     unsafe { std::ptr::copy_nonoverlapping(bytes(&qa.v).as_ptr(), va, 48) };
-    let before = q.run(&mut g, tlas);
+    let before = q.run(&mut g, T);
     let refits = count("rt: refits");
     game.build(&g, &[batched(A, A, blas_inputs(&ga, 1 | 0x20), &[]), batched(T, 0, tl, &[])]);
     g.submit();
     assert_eq!(count("rt: refit made a full build (source missing or not updatable)"), rebuilt, "the refit was a refit");
     assert_eq!(count("rt: refits"), refits + 1);
     let want = reference(&[&qa, &tb], &place, &rays());
-    let after = q.run(&mut g, rt::structure(T).unwrap());
-    agree(&after, &want);
+    let after = q.run(&mut g, T);
+    agree(&after, &want, &vbs);
     assert!(before.iter().zip(&after).any(|(b, a)| matches!((b, a), (Some(b), Some(a)) if (a.0 - b.0 - 1.).abs() < 1e-4)), "the refit moved the hits");
 
     // Compaction: the game read the compacted size we emitted at its address, copies B to B2,
@@ -523,33 +579,42 @@ fn build_refit_compact_rehydrate_and_query_agree_with_the_processor() {
     unsafe { std::ptr::copy_nonoverlapping(bytes(&inst).as_ptr(), ip, inst.len() * 64) };
     game.build(&g, &[batched(T, 0, tl, &[])]);
     g.submit();
-    agree(&q.run(&mut g, rt::structure(T).unwrap()), &want);
+    agree(&q.run(&mut g, T), &want, &vbs);
 
     // Rehydrate: a stored structure arrives with its geometry beside it, at R; and one whose
     // description carries no geometry.
     let found = count("rt: rehydrates whose geometry was found");
     let missing = count("rt: rehydrates whose geometry was not found");
-    let blob = [0x1234_5678u64, 0x1234_9999];
+    let blob = [0x1234_5678u64, 0x1234_9999, 0x1234_aaaa];
     let mut empty = blas_inputs(&ga, 0);
     empty.NumDescs = 0;
+    let evicted = count("rt: structures evicted by a new one over their range");
+    let x87 = ["rt: rehydrate bottom levels with a geometry pointer", "rt: rehydrate bottom levels whose first vertex address is not 0", "rt: rehydrate bottom levels whose first index address is not 0"].map(|n| (n, count(n)));
+    // R's structure is larger than 256 bytes (a second geometry of 200 triangles behind every
+    // ray), so a rebuild at R + 256 sized by our own prebuild would evict it.
+    let far = Mesh { v: (0..600).map(|k| [(k % 7) as f32, (k % 5) as f32 + (k / 3) as f32 * 0.01, -100.]).collect(), i: None };
+    let (gfar, _) = geometry(&mut g, &far);
+    let gr = [gb[0], gfar];
     let rd = [
-        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC { DestAccelerationStructureData: R, Inputs: blas_inputs(&gb, 0), SourceAccelerationStructureData: 0, ScratchAccelerationStructureData: 0 },
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC { DestAccelerationStructureData: R, Inputs: blas_inputs(&gr, 0), SourceAccelerationStructureData: 0, ScratchAccelerationStructureData: 0 },
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC { DestAccelerationStructureData: R + 256, Inputs: blas_inputs(&ga, 0), SourceAccelerationStructureData: 0, ScratchAccelerationStructureData: 0 },
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC { DestAccelerationStructureData: NOWHERE + 0x1000, Inputs: empty, SourceAccelerationStructureData: 0, ScratchAccelerationStructureData: 0 },
     ];
-    let hr = unsafe { (game.rehydrate)(game.this(), g.list.as_raw(), 2, rd.as_ptr(), blob.as_ptr()) };
+    let hr = unsafe { (game.rehydrate)(game.this(), g.list.as_raw(), 3, rd.as_ptr(), blob.as_ptr()) };
     assert_eq!(hr, HRESULT(0));
-    assert_eq!(count("rt: rehydrates whose geometry was found"), found + 1);
+    assert_eq!(count("rt: rehydrates whose geometry was found"), found + 2);
+    // R's first geometry is not indexed, R + 256's is.
+    assert_eq!(x87.map(|(n, c)| count(n) - c), [2, 2, 1]);
     assert_eq!(count("rt: rehydrates whose geometry was not found"), missing + 1);
     let bad = unsafe { (game.rehydrate)(game.this(), g.list.as_raw(), 1, rd.as_ptr(), [0u64].as_ptr()) };
     assert!(bad.is_err(), "a missing blob is refused as the console builder refuses it");
+    inst[0].AccelerationStructure = R + 256;
     inst[1].AccelerationStructure = R;
     unsafe { std::ptr::copy_nonoverlapping(bytes(&inst).as_ptr(), ip, inst.len() * 64) };
     game.build(&g, &[batched(T, 0, tl, &[])]);
     g.submit();
-    agree(&q.run(&mut g, rt::structure(T).unwrap()), &want);
-
-    // The per-instance table holds the game's description and the geometry base we found.
-    assert!(rt::instance_table(T).is_some());
+    agree(&q.run(&mut g, T), &want, &vbs);
+    assert_eq!(count("rt: structures evicted by a new one over their range"), evicted, "neighbours 256 bytes apart both kept");
     no_destination_was_looked_up();
     drop(game);
 }
