@@ -377,7 +377,7 @@ extern "system" fn submit(this: *mut c_void) {
     let w = workers();
     let mut jobs = w.jobs.lock().unwrap();
     for (seq, r) in batch {
-        jobs.push_back(Job { seq, req: r, order: q.order.clone() });
+        jobs.push_back(Job::Request { seq, req: r, order: q.order.clone() });
     }
     drop(jobs);
     w.ready.notify_all();
@@ -406,10 +406,18 @@ fn settle(o: &mut Order) {
 
 // Workers: one request a thread, as many threads as the processor has.
 
-struct Job {
-    seq: u64,
-    req: Request,
-    order: Arc<Mutex<Order>>,
+enum Job {
+    Request { seq: u64, req: Request, order: Arc<Mutex<Order>> },
+    /// Other stream work kept off the game's threads (a texture's levels converted when its
+    /// description came after its bytes).
+    Task(Box<dyn FnOnce() + Send>),
+}
+
+/// Runs `f` on a stream worker.
+pub(crate) fn on_worker(f: Box<dyn FnOnce() + Send>) {
+    let w = workers();
+    w.jobs.lock().unwrap().push_back(Job::Task(f));
+    w.ready.notify_one();
 }
 
 struct Workers {
@@ -441,15 +449,22 @@ fn workers() -> &'static Workers {
                                 q = w.ready.wait(q).unwrap();
                             }
                         };
-                        let hr = run(&job.req, &mut buf);
-                        let mut o = job.order.lock().unwrap();
+                        let (seq, req, order) = match job {
+                            Job::Request { seq, req, order } => (seq, req, order),
+                            Job::Task(f) => {
+                                f();
+                                continue;
+                            }
+                        };
+                        let hr = run(&req, &mut buf);
+                        let mut o = order.lock().unwrap();
                         if hr != S_OK {
                             FAILED.hit();
                             if o.failed == S_OK {
                                 o.failed = hr;
                             }
                         }
-                        o.above.insert(job.seq);
+                        o.above.insert(seq);
                         settle(&mut o);
                     }
                 })

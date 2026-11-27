@@ -26,7 +26,7 @@ static TEX_MADE: host::Counter = host::Counter::new("stream: streamed textures m
 static TEX_WHOLE: host::Counter = host::Counter::new("stream: streamed textures made whole (arrays, or reserved refused: memory for every level at once)");
 static LEVELS_SENT: host::Counter = host::Counter::new("stream: texture levels converted from the console layout and copied to the card");
 static TILES_MAPPED: host::Counter = host::Counter::new("stream: 64 KiB card tiles given to arrived texture levels");
-static ON_GAME_THREAD: host::Counter = host::Counter::new("stream: texture levels converted on the game's thread (bytes before the description; not on a worker)");
+static DEFERRED: host::Counter = host::Counter::new("stream: texture ranges whose bytes came before the description (converted on a stream worker, not the game's thread)");
 static UNKNOWN_AS_4KB_S: host::Counter = host::Counter::new("stream: streamed textures with Layout UNKNOWN read as 4KB_S (inferred from the game's texture sizes)");
 static TILES_FREED: host::Counter = host::Counter::new("stream: 64 KiB card tiles taken back from unmapped texture levels");
 
@@ -53,8 +53,10 @@ pub struct D3dCard {
     dropped: Vec<windows::core::IUnknown>,
     /// Bytes of the copies held (what stream has on the card), in console bytes.
     pub on_card: u64,
-    /// Set by `wire` while a description (on the game's thread) may send.
+    /// Set by `wire` while a description (on the game's thread) may send: texture levels are
+    /// then kept for a stream worker (`take_deferred`) instead of converted there.
     pub describing: bool,
+    deferred: Vec<(u64, u64, u64)>,
     /// Streamed textures by game address, and the pool ranges over their levels.
     textures: HashMap<u64, Tex>,
     tex_ranges: HashMap<u64, TexRange>,
@@ -115,7 +117,7 @@ impl D3dCard {
     pub fn new(device: ID3D12Device, wait: fn(&ID3D12Fence, u64)) -> windows::core::Result<D3dCard> {
         let queue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })? };
         let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
-        Ok(D3dCard { device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), dead: HashSet::new(), describing: false })
+        Ok(D3dCard { device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), dead: HashSet::new(), describing: false, deferred: Vec::new() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
@@ -375,9 +377,9 @@ impl D3dCard {
             total += size;
         }
         let src = buffer(&self.device, D3D12_HEAP_TYPE_UPLOAD, total, D3D12_RESOURCE_STATE_GENERIC_READ)?;
-        // ponytail: converted on the calling thread under the pool's lock (a stream worker at an
-        // arrival, the game's thread when the description comes after the bytes); a queue to
-        // the workers if gate 3 shows the lock held long.
+        // ponytail: converted on a stream worker under the pool's lock (at an arrival, or by
+        // wire's send_late when the description came after the bytes); one level at a time
+        // across workers if gate 3 shows the lock held long.
         unsafe {
             let mut p = std::ptr::null_mut();
             src.Map(0, None, Some(&mut p))?;
@@ -402,9 +404,6 @@ impl D3dCard {
         }
         self.submit(s, src)?;
         LEVELS_SENT.add(subs.len() as u64);
-        if self.describing {
-            ON_GAME_THREAD.add(subs.len() as u64);
-        }
         if !held {
             self.on_card += len;
             self.tex_ranges.get_mut(&range).unwrap().held = true;
@@ -450,6 +449,12 @@ impl D3dCard {
         }
     }
 
+    /// Texture ranges a description found complete, for a stream worker to send: (range, GPU
+    /// address, length).
+    pub fn take_deferred(&mut self) -> Vec<(u64, u64, u64)> {
+        std::mem::take(&mut self.deferred)
+    }
+
     /// Card tiles a texture holds now (tests and the scorecard).
     pub fn tiles_held(&self, va: u64) -> u32 {
         let Some(t) = self.textures.get(&va) else { return 0 };
@@ -474,6 +479,11 @@ impl Card for D3dCard {
             return;
         }
         if self.tex_ranges.contains_key(&range) {
+            if self.describing {
+                DEFERRED.hit();
+                self.deferred.push((range, gpu, bytes.len() as u64));
+                return;
+            }
             if let Err(e) = self.send_levels(range, bytes) {
                 FAILED.hit();
                 host::log!("stream: texture levels at {gpu:#x} refused: {e}");
@@ -681,13 +691,14 @@ mod tests {
             assert_eq!(card.tiles_held(t.1), 0, "{}: unmapped, no memory", t.0);
         }
         assert_eq!(card.on_card, 0);
-        // Bytes before the description: the description converts them, on the describing
-        // thread, and says so. (A texture of another size at the same address is a new one.)
+        // Bytes before the description: the description converts nothing on its own thread;
+        // the ranges wait for a worker (wire's send_late), which converts them. (A texture of
+        // another size at the same address is a new one.)
         let (name, va, len, w, h, fmt, mips, _) = &texs[0];
         pool.map(0, &(0..16).collect::<Vec<u32>>(), View::Gpu, &mut card);
         pool.arrived_span(va - base, *len as u64, &view, &mut card);
         let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: *w / 2, Height: *h / 2, DepthOrArraySize: 1, MipLevels: *mips - 1, Format: DXGI_FORMAT(*fmt), SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0), ..Default::default() };
-        let (before, unknown) = (ON_GAME_THREAD.get(), UNKNOWN_AS_4KB_S.get());
+        let (before, unknown, sent) = (DEFERRED.get(), UNKNOWN_AS_4KB_S.get(), LEVELS_SENT.get());
         card.describing = true;
         for (gpu, len, id) in card.texture(*va, &d, &mut |_, _| {
             ids += 1;
@@ -696,8 +707,16 @@ mod tests {
             pool.describe(id, gpu, len, &view, &mut card);
         }
         card.describing = false;
-        assert!(ON_GAME_THREAD.get() > before, "{name}: a new texture at the address, sent at its description");
+        let late = card.take_deferred();
+        assert!(!late.is_empty() && DEFERRED.get() > before, "{name}: complete at its description, left for a worker");
+        assert_eq!(card.tiles_held(*va), 0, "nothing converted on the describing thread");
         assert_eq!(UNKNOWN_AS_4KB_S.get(), unknown + 1, "Layout UNKNOWN read as 4KB_S, counted");
+        // What wire's worker step does.
+        for (range, gpu, len) in late {
+            assert!(pool.complete(gpu, len));
+            card.send(range, gpu, unsafe { std::slice::from_raw_parts(view(gpu), len as usize) });
+        }
+        assert!(card.tiles_held(*va) > 0 && LEVELS_SENT.get() > sent, "the worker step converted them");
         mem::clear_home(0, 0);
     }
 
