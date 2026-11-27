@@ -14,6 +14,7 @@ use std::sync::Mutex;
 
 mod bind;
 mod crash;
+pub mod inflate;
 pub mod meter;
 pub mod paths;
 mod pe;
