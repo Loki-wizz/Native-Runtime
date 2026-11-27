@@ -13,6 +13,8 @@ pub mod rootsig;
 pub mod store;
 /// Lane F's walks (ray tracing); lane D does not edit this folder.
 pub mod walks;
+/// Lane F's reference executor (console programs on the processor); lane D does not edit this folder.
+pub mod reference;
 
 /// The console-only imports this crate answers, for the binder in `host`.
 pub fn exports() -> host::Exports {

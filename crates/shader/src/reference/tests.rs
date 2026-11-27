@@ -1,0 +1,120 @@
+use super::*;
+use crate::isa::{self, Enc};
+
+fn op(e: Enc, n: &str) -> u32 {
+    (0..1024u16).find(|&k| isa::name(e, k) == Some(n)).unwrap_or_else(|| panic!("{n}")) as u32
+}
+fn sop1(n: &str, d: u32, s0: u32) -> u32 {
+    0xbe80_0000 | d << 16 | op(Enc::Sop1, n) << 8 | s0
+}
+fn sop2(n: &str, d: u32, s0: u32, s1: u32) -> u32 {
+    0x8000_0000 | op(Enc::Sop2, n) << 23 | d << 16 | s1 << 8 | s0
+}
+fn sopc(n: &str, s0: u32, s1: u32) -> u32 {
+    0xbf00_0000 | op(Enc::Sopc, n) << 16 | s1 << 8 | s0
+}
+fn sopp(n: &str, imm: i16) -> u32 {
+    0xbf80_0000 | op(Enc::Sopp, n) << 16 | imm as u16 as u32
+}
+fn vop1(n: &str, d: u32, s0: u32) -> u32 {
+    0x7e00_0000 | d << 17 | op(Enc::Vop1, n) << 9 | s0
+}
+fn vop2(n: &str, d: u32, s0: u32, v1: u32) -> u32 {
+    op(Enc::Vop2, n) << 25 | d << 17 | v1 << 9 | s0
+}
+fn vopc(n: &str, s0: u32, v1: u32) -> u32 {
+    0x7c00_0000 | op(Enc::Vopc, n) << 17 | v1 << 9 | s0
+}
+fn vop3(n: &str, d: u32, s: [u32; 3]) -> [u32; 2] {
+    [0xd400_0000 | op(Enc::Vop3, n) << 16 | d, s[2] << 18 | s[1] << 9 | s[0]]
+}
+const V: u32 = 256;
+
+fn exec_prog(words: &[u32], w: Wave) -> Done {
+    let mut words = words.to_vec();
+    words.push(isa::S_CODE_END);
+    let bytes: Vec<u8> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let code = isa::decode(&bytes).unwrap();
+    run(&code, w, 10_000).unwrap()
+}
+
+#[test]
+fn a_divergent_if_masks_lanes_and_restores_exec() {
+    // v1 = lane id (set by the test). Lanes below 8 take the if.
+    //   v_cmp_gt_u32 vcc, 8, v1 ; s_and_saveexec_b64 s[0:1], vcc ; s_cbranch_execz skip
+    //   v_mov_b32 v2, 5 ; skip: s_mov_b64 exec, s[0:1] ; v_add_nc_u32 v3, 1, v2 ; s_endpgm
+    let p = [
+        vopc("v_cmp_gt_u32", 128 + 8, 1),
+        sop1("s_and_saveexec_b64", 0, VCC),
+        sopp("s_cbranch_execz", 1),
+        vop1("v_mov_b32", 2, 128 + 5),
+        sop1("s_mov_b64", EXEC, 0),
+        vop2("v_add_nc_u32", 3, 128 + 1, 2),
+        sopp("s_endpgm", 0),
+    ];
+    let mut w = Wave::new(64);
+    for l in 0..64 {
+        w.v[1][l] = l as u32;
+    }
+    let d = exec_prog(&p, w);
+    assert_eq!(d.wave.exec(), u64::MAX);
+    assert_eq!(d.wave.mask(0), u64::MAX, "the saved exec");
+    for l in 0..64 {
+        assert_eq!((d.wave.v[2][l], d.wave.v[3][l]), if l < 8 { (5, 6) } else { (0, 1) }, "lane {l}");
+    }
+    // In a 32-lane wave the same program runs with the 32-bit saveexec.
+    let mut p32 = p;
+    p32[1] = sop1("s_and_saveexec_b32", 0, VCC);
+    p32[4] = sop1("s_mov_b32", EXEC, 0);
+    let mut w = Wave::new(32);
+    for l in 0..32 {
+        w.v[1][l] = l as u32;
+    }
+    let d = exec_prog(&p32, w);
+    assert_eq!((d.wave.exec(), d.wave.v[2][7], d.wave.v[2][8]), (0xffff_ffff, 5, 0));
+}
+
+#[test]
+fn a_scalar_loop_runs_until_scc_clears() {
+    // s2 = 0 ; loop: s_add_u32 s2, s2, 3 ; s_cmp_lt_u32 s2, 10 ; s_cbranch_scc1 loop ; s_endpgm
+    let p = [sop1("s_mov_b32", 2, 128), sop2("s_add_u32", 2, 2, 128 + 3), sopc("s_cmp_lt_u32", 2, 128 + 10), sopp("s_cbranch_scc1", -3), sopp("s_endpgm", 0)];
+    let d = exec_prog(&p, Wave::new(64));
+    assert_eq!(d.wave.s[2], 12);
+    assert_eq!(d.steps, 1 + 4 * 3 + 1);
+}
+
+#[test]
+fn mad_rounds_twice_fma_once_and_denormals_flush() {
+    // v4 = 1 + 2^-12, v5 = -(1 + 2^-11): a*b = 1 + 2^-11 + 2^-24 rounds to 1 + 2^-11.
+    let (a, c) = (0x3f80_0800u32, 0xbf80_1000u32);
+    let mut p = vec![vop1("v_mov_b32", 4, 255), a, vop1("v_mov_b32", 5, 255), c];
+    p.extend(vop3("v_mad_f32", 6, [V + 4, V + 4, V + 5]));
+    p.extend(vop3("v_fma_f32", 7, [V + 4, V + 4, V + 5]));
+    p.extend([vop1("v_mov_b32", 8, 128 + 1), vop2("v_add_f32", 9, 128, 8), sopp("s_endpgm", 0)]);
+    let d = exec_prog(&p, Wave::new(32));
+    assert_eq!(d.wave.v[6][0], 0, "mad: product rounded, then the sum");
+    assert_eq!(d.wave.v[7][0], 0x3380_0000, "fma: 2^-24");
+    assert_eq!((d.wave.v[8][0], d.wave.v[9][0]), (1, 0), "a move keeps a denormal, an add flushes it");
+}
+
+#[test]
+fn a_compressed_export_reads_f16_pairs() {
+    // v1 = 1.0, v2 = 0.5 ; v3 = pkrtz(v1, v2) ; exp mrt0 compr en 0x3 v3, v3 ; s_endpgm
+    let p = [vop1("v_mov_b32", 1, 242), vop1("v_mov_b32", 2, 240), vop2("v_cvt_pkrtz_f16_f32", 3, V + 1, 2), 0xf800_0403, 0x0000_0303, sopp("s_endpgm", 0)];
+    let d = exec_prog(&p, Wave::new(64));
+    let e = &d.exports[0];
+    assert_eq!((e.target, e.compr, e.data[5][0]), (0, true, 0x3800_3c00));
+    assert_eq!((e.component(5, 0), e.component(5, 1), e.component(5, 2)), (Some(0x3f80_0000), Some(0x3f00_0000), None));
+}
+
+#[test]
+fn f16_conversions_round_toward_zero_and_are_exact_back() {
+    assert_eq!(f32_to_f16_rtz(65519.0f32.to_bits()), 0x7bff);
+    assert_eq!(f32_to_f16_rtz(1e9f32.to_bits()), 0x7bff);
+    assert_eq!(f32_to_f16_rtz(f32::INFINITY.to_bits()), 0x7c00);
+    assert_eq!(f32_to_f16_rtz((2f32.powi(-24) * 3.5).to_bits()), 3, "subnormal, truncated");
+    assert_eq!(f32_to_f16_rtz((-2f32.powi(-14)).to_bits()), 0x8400);
+    for h in [0u32, 1, 0x3ff, 0x400, 0x3c00, 0x7bff, 0x8001, 0xfbff] {
+        assert_eq!(f32_to_f16_rtz(f16_to_f32(h)), h, "{h:#x}");
+    }
+}

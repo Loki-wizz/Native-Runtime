@@ -1,0 +1,685 @@
+//! The reference executor (lane F): a console program run on the processor, lane by lane, as
+//! the console GPU runs it. Scalar and vector registers, the execution mask and its saves, scc,
+//! vcc, branches and exports. Each converted program is checked against it: the same inputs
+//! through this and through the converted HLSL on WARP, outputs compared (plan 7's check).
+//!
+//! What it does not know it refuses by name, never guesses. Not yet: memory, descriptors,
+//! interpolation, packed math, SDWA/DPP, transcendentals (rcp, rsq, sqrt, exp, log: the console
+//! approximates them, so they need an error bound, not a bit compare).
+//!
+//! Floats follow the programs' float mode: fp32 denormals flush on input and output of
+//! arithmetic (moves and bit operations keep bits); `v_mad_f32` rounds the product, then the sum.
+
+use crate::isa::{Enc, Ext, Inst};
+use std::collections::HashMap;
+
+pub const VCC: u32 = 106;
+pub const M0: u32 = 124;
+pub const EXEC: u32 = 126;
+
+/// One wave's registers.
+#[derive(Clone, Debug)]
+pub struct Wave {
+    /// 32 or 64.
+    pub lanes: u32,
+    /// Scalar registers by operand code: s0..s105, vcc 106/107, m0 124, exec 126/127.
+    pub s: [u32; 128],
+    pub scc: bool,
+    /// Vector registers: `v[n][lane]`.
+    pub v: Vec<[u32; 64]>,
+}
+
+impl Wave {
+    /// All lanes active, every register 0.
+    pub fn new(lanes: u32) -> Wave {
+        assert!(lanes == 32 || lanes == 64);
+        let mut w = Wave { lanes, s: [0; 128], scc: false, v: vec![[0; 64]; 256] };
+        w.set_mask(EXEC, u64::MAX);
+        w
+    }
+    fn full(&self) -> u64 {
+        if self.lanes == 64 { u64::MAX } else { 0xffff_ffff }
+    }
+    /// A lane mask (exec, vcc or an SGPR pair): one register in a 32-lane wave, two in 64.
+    pub fn mask(&self, r: u32) -> u64 {
+        let lo = self.s[r as usize] as u64;
+        if self.lanes == 64 { lo | (self.s[r as usize + 1] as u64) << 32 } else { lo }
+    }
+    pub fn set_mask(&mut self, r: u32, m: u64) {
+        let m = m & self.full();
+        self.s[r as usize] = m as u32;
+        if self.lanes == 64 {
+            self.s[r as usize + 1] = (m >> 32) as u32;
+        }
+    }
+    pub fn exec(&self) -> u64 {
+        self.mask(EXEC)
+    }
+}
+
+/// One export instruction as executed: per lane, the four data dwords as the instruction reads
+/// them (`compr`: two packed f16 pairs in the first two), and which lanes were active.
+#[derive(Clone, Debug)]
+pub struct Export {
+    pub target: u32,
+    pub en: u32,
+    pub compr: bool,
+    pub exec: u64,
+    pub data: Vec<[u32; 4]>,
+}
+
+impl Export {
+    /// Component k of a lane as the f32 bit pattern the target receives; None when disabled.
+    pub fn component(&self, lane: usize, k: usize) -> Option<u32> {
+        if self.compr {
+            (self.en >> (k / 2 * 2) & 3 != 0).then(|| f16_to_f32(self.data[lane][k / 2] >> (k % 2 * 16) & 0xffff))
+        } else {
+            (self.en >> k & 1 == 1).then(|| self.data[lane][k])
+        }
+    }
+}
+
+pub struct Done {
+    pub wave: Wave,
+    pub exports: Vec<Export>,
+    pub steps: u64,
+}
+
+fn refuse<T>(why: impl Into<String>) -> Result<T, String> {
+    Err(why.into())
+}
+
+const INLINE_F: [u32; 9] = [0x3f00_0000, 0xbf00_0000, 0x3f80_0000, 0xbf80_0000, 0x4000_0000, 0xc000_0000, 0x4080_0000, 0xc080_0000, 0x3e22_f983];
+
+/// Runs from the first instruction to `s_endpgm`, at most `max_steps` instructions.
+pub fn run(code: &[Inst], mut w: Wave, max_steps: u64) -> Result<Done, String> {
+    let at: HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.off, k)).collect();
+    let mut exports = Vec::new();
+    let mut k = 0usize;
+    let mut steps = 0u64;
+    loop {
+        let i = code.get(k).ok_or("ran off the end of the program")?;
+        steps += 1;
+        if steps > max_steps {
+            return refuse(format!("more than {max_steps} instructions"));
+        }
+        let name = i.name().ok_or_else(|| format!("{:?} opcode {} (undocumented)", i.enc, i.op))?;
+        let at_err = |e: String| format!("{name} at {:#x}: {e}", i.off);
+        let mut next = k + 1;
+        match i.enc {
+            Enc::Sopp => match name {
+                "s_endpgm" => return Ok(Done { wave: w, exports, steps }),
+                "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_setprio" | "s_waitcnt_depctr" | "s_barrier" => {}
+                _ => {
+                    let take = match name {
+                        "s_branch" => true,
+                        "s_cbranch_scc0" => !w.scc,
+                        "s_cbranch_scc1" => w.scc,
+                        "s_cbranch_vccz" => w.mask(VCC) == 0,
+                        "s_cbranch_vccnz" => w.mask(VCC) != 0,
+                        "s_cbranch_execz" => w.exec() == 0,
+                        "s_cbranch_execnz" => w.exec() != 0,
+                        _ => return refuse(at_err("not executed yet".into())),
+                    };
+                    if take {
+                        let t = i.branch_target().unwrap();
+                        next = *at.get(&t).ok_or_else(|| at_err(format!("branch to {t:#x}, not an instruction")))?;
+                    }
+                }
+            },
+            Enc::Sopk if name.starts_with("s_waitcnt_") => {}
+            Enc::Vop1 | Enc::Vop3 if name == "v_nop" => {}
+            Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc => salu(&mut w, i, name).map_err(at_err)?,
+            Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vopc => valu(&mut w, i, name).map_err(at_err)?,
+            Enc::Exp => exports.push(export(&w, i)),
+            _ => return refuse(at_err(format!("{:?} not executed yet", i.enc))),
+        }
+        k = next;
+    }
+}
+
+/// A 32-bit source operand for one lane.
+fn src(w: &Wave, i: &Inst, code: u32, lane: usize) -> Result<u32, String> {
+    Ok(match code {
+        0..=105 | VCC | 107 | M0 | EXEC | 127 => w.s[code as usize],
+        125 => 0,
+        128..=192 => code - 128,
+        193..=208 => (-((code - 192) as i32)) as u32,
+        240..=248 => INLINE_F[(code - 240) as usize],
+        251 => (w.mask(VCC) == 0) as u32,
+        252 => (w.exec() == 0) as u32,
+        253 => w.scc as u32,
+        255 => i.lit.ok_or("literal missing")?,
+        256..=511 => w.v[(code - 256) as usize][lane],
+        _ => return refuse(format!("source operand code {code}")),
+    })
+}
+
+/// A 64-bit scalar source.
+fn src64(w: &Wave, i: &Inst, code: u32) -> Result<u64, String> {
+    Ok(match code {
+        0..=104 | VCC | EXEC => w.s[code as usize] as u64 | (w.s[code as usize + 1] as u64) << 32,
+        128..=192 => (code - 128) as u64,
+        193..=208 => (-((code - 192) as i64)) as u64,
+        255 => i.lit.ok_or("literal missing")? as i32 as i64 as u64,
+        _ => return refuse(format!("64-bit source operand code {code}")),
+    })
+}
+
+fn sdst(w: &mut Wave, code: u32, v: u32) -> Result<(), String> {
+    match code {
+        0..=105 | VCC | 107 | M0 | EXEC | 127 => w.s[code as usize] = v,
+        125 => {}
+        _ => return refuse(format!("destination operand code {code}")),
+    }
+    Ok(())
+}
+
+fn sdst64(w: &mut Wave, code: u32, v: u64) -> Result<(), String> {
+    match code {
+        0..=104 | VCC | EXEC => {
+            w.s[code as usize] = v as u32;
+            w.s[code as usize + 1] = (v >> 32) as u32;
+        }
+        125 => {}
+        _ => return refuse(format!("64-bit destination operand code {code}")),
+    }
+    Ok(())
+}
+
+fn bfe(x: u32, off: u32, width: u32, signed: bool) -> u32 {
+    let (off, width) = (off & 31, width & 31);
+    if width == 0 {
+        return 0;
+    }
+    let v = x.wrapping_shr(off) & (u32::MAX >> (32 - width));
+    if signed && width < 32 && v >> (width - 1) & 1 == 1 { v | (u32::MAX << width) } else { v }
+}
+
+fn salu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
+    let wide = w.lanes == 64;
+    match i.enc {
+        Enc::Sopk => {
+            let d = i.f(22, 16);
+            let imm = i.f(15, 0) as u16 as i16 as i32;
+            match name {
+                "s_movk_i32" => sdst(w, d, imm as u32)?,
+                "s_addk_i32" => {
+                    let a = src(w, i, d, 0)? as i32;
+                    let (r, o) = a.overflowing_add(imm);
+                    w.scc = o;
+                    sdst(w, d, r as u32)?;
+                }
+                "s_mulk_i32" => {
+                    let a = src(w, i, d, 0)? as i32;
+                    sdst(w, d, a.wrapping_mul(imm) as u32)?;
+                }
+                "s_cmovk_i32" => {
+                    if w.scc {
+                        sdst(w, d, imm as u32)?
+                    }
+                }
+                _ => return refuse("not executed yet"),
+            }
+        }
+        Enc::Sopc => {
+            let (a, b) = (src(w, i, i.f(7, 0), 0)?, src(w, i, i.f(15, 8), 0)?);
+            let (x, y) = (a as i32, b as i32);
+            w.scc = match name {
+                "s_cmp_eq_u32" | "s_cmp_eq_i32" => a == b,
+                "s_cmp_lg_u32" | "s_cmp_lg_i32" => a != b,
+                "s_cmp_gt_u32" => a > b,
+                "s_cmp_ge_u32" => a >= b,
+                "s_cmp_lt_u32" => a < b,
+                "s_cmp_le_u32" => a <= b,
+                "s_cmp_gt_i32" => x > y,
+                "s_cmp_ge_i32" => x >= y,
+                "s_cmp_lt_i32" => x < y,
+                "s_cmp_le_i32" => x <= y,
+                "s_bitcmp0_b32" => a >> (b & 31) & 1 == 0,
+                "s_bitcmp1_b32" => a >> (b & 31) & 1 == 1,
+                _ => return refuse("not executed yet"),
+            };
+        }
+        Enc::Sop1 => {
+            let (d, s0) = (i.f(22, 16), i.f(7, 0));
+            let saveexec = |w: &mut Wave, f: &dyn Fn(u64, u64) -> u64| -> Result<(), String> {
+                let old = w.exec();
+                let s = if wide { src64(w, i, s0)? } else { src(w, i, s0, 0)? as u64 };
+                let e = f(s, old);
+                w.set_mask(EXEC, e);
+                w.scc = w.exec() != 0;
+                if wide { sdst64(w, d, old) } else { sdst(w, d, old as u32) }
+            };
+            match name {
+                "s_mov_b32" => sdst(w, d, src(w, i, s0, 0)?)?,
+                "s_mov_b64" => sdst64(w, d, src64(w, i, s0)?)?,
+                "s_cmov_b32" => {
+                    if w.scc {
+                        sdst(w, d, src(w, i, s0, 0)?)?
+                    }
+                }
+                "s_not_b32" => {
+                    let r = !src(w, i, s0, 0)?;
+                    w.scc = r != 0;
+                    sdst(w, d, r)?
+                }
+                "s_not_b64" => {
+                    let r = !src64(w, i, s0)?;
+                    w.scc = r != 0;
+                    sdst64(w, d, r)?
+                }
+                "s_brev_b32" => sdst(w, d, src(w, i, s0, 0)?.reverse_bits())?,
+                "s_and_saveexec_b32" | "s_and_saveexec_b64" => saveexec(w, &|s, e| s & e)?,
+                "s_or_saveexec_b32" | "s_or_saveexec_b64" => saveexec(w, &|s, e| s | e)?,
+                "s_andn2_saveexec_b32" | "s_andn2_saveexec_b64" => saveexec(w, &|s, e| s & !e)?,
+                _ => return refuse("not executed yet"),
+            }
+            if name.contains("saveexec") && name.ends_with("_b64") != wide {
+                return refuse(format!("{name} in a {}-lane wave", w.lanes));
+            }
+        }
+        Enc::Sop2 => {
+            let (d, c0, c1) = (i.f(22, 16), i.f(7, 0), i.f(15, 8));
+            if name.ends_with("_b64") {
+                let (a, b) = (src64(w, i, c0)?, src64(w, i, c1)?);
+                let r = match name {
+                    "s_and_b64" => a & b,
+                    "s_or_b64" => a | b,
+                    "s_xor_b64" => a ^ b,
+                    "s_andn2_b64" => a & !b,
+                    "s_orn2_b64" => a | !b,
+                    "s_nand_b64" => !(a & b),
+                    "s_nor_b64" => !(a | b),
+                    "s_xnor_b64" => !(a ^ b),
+                    "s_cselect_b64" => {
+                        sdst64(w, d, if w.scc { a } else { b })?;
+                        return Ok(());
+                    }
+                    "s_lshl_b64" | "s_lshr_b64" => {
+                        let b = src(w, i, c1, 0)? & 63;
+                        let r = if name == "s_lshl_b64" { a << b } else { a >> b };
+                        w.scc = r != 0;
+                        sdst64(w, d, r)?;
+                        return Ok(());
+                    }
+                    _ => return refuse("not executed yet"),
+                };
+                w.scc = r != 0;
+                return sdst64(w, d, r);
+            }
+            let (a, b) = (src(w, i, c0, 0)?, src(w, i, c1, 0)?);
+            let (x, y) = (a as i32, b as i32);
+            let (r, scc) = match name {
+                "s_and_b32" => (a & b, None),
+                "s_or_b32" => (a | b, None),
+                "s_xor_b32" => (a ^ b, None),
+                "s_andn2_b32" => (a & !b, None),
+                "s_orn2_b32" => (a | !b, None),
+                "s_nand_b32" => (!(a & b), None),
+                "s_nor_b32" => (!(a | b), None),
+                "s_xnor_b32" => (!(a ^ b), None),
+                "s_lshl_b32" => (a << (b & 31), None),
+                "s_lshr_b32" => (a >> (b & 31), None),
+                "s_ashr_i32" => ((x >> (b & 31)) as u32, None),
+                "s_bfe_u32" => (bfe(a, b, b >> 16 & 0x7f, false), None),
+                "s_bfe_i32" => (bfe(a, b, b >> 16 & 0x7f, true), None),
+                "s_add_u32" => {
+                    let (r, c) = a.overflowing_add(b);
+                    (r, Some(c))
+                }
+                "s_sub_u32" => {
+                    let (r, c) = a.overflowing_sub(b);
+                    (r, Some(c))
+                }
+                "s_addc_u32" => {
+                    let s = a as u64 + b as u64 + w.scc as u64;
+                    (s as u32, Some(s >> 32 != 0))
+                }
+                "s_subb_u32" => {
+                    let s = (a as u64).wrapping_sub(b as u64).wrapping_sub(w.scc as u64);
+                    (s as u32, Some(s >> 32 != 0))
+                }
+                "s_add_i32" => {
+                    let (r, o) = x.overflowing_add(y);
+                    (r as u32, Some(o))
+                }
+                "s_sub_i32" => {
+                    let (r, o) = x.overflowing_sub(y);
+                    (r as u32, Some(o))
+                }
+                "s_mul_i32" => {
+                    sdst(w, d, x.wrapping_mul(y) as u32)?;
+                    return Ok(());
+                }
+                "s_min_u32" => (a.min(b), Some(a < b)),
+                "s_max_u32" => (a.max(b), Some(a > b)),
+                "s_min_i32" => (x.min(y) as u32, Some(x < y)),
+                "s_max_i32" => (x.max(y) as u32, Some(x > y)),
+                "s_cselect_b32" => {
+                    sdst(w, d, if w.scc { a } else { b })?;
+                    return Ok(());
+                }
+                "s_bfm_b32" => {
+                    sdst(w, d, (((1u64 << (a & 31)) - 1) << (b & 31)) as u32)?;
+                    return Ok(());
+                }
+                "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
+                    let k = name.as_bytes()[6] - b'0';
+                    let s = ((a as u64) << k) + b as u64;
+                    (s as u32, Some(s >> 32 != 0))
+                }
+                _ => return refuse("not executed yet"),
+            };
+            w.scc = scc.unwrap_or(r != 0);
+            sdst(w, d, r)?;
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+// ---- floats ----
+
+fn ftz(x: f32) -> f32 {
+    if x.is_subnormal() { 0.0f32.copysign(x) } else { x }
+}
+
+fn fmin(a: f32, b: f32) -> f32 {
+    if a.is_nan() { b } else if b.is_nan() { a } else { a.min(b) }
+}
+
+fn fmax(a: f32, b: f32) -> f32 {
+    if a.is_nan() { b } else if b.is_nan() { a } else { a.max(b) }
+}
+
+/// f32 to f16, rounding toward zero (`v_cvt_pkrtz_f16_f32`); f32 denormals are flushed.
+pub fn f32_to_f16_rtz(x: u32) -> u32 {
+    let s = x >> 16 & 0x8000;
+    let (e, m) = (x >> 23 & 0xff, x & 0x7f_ffff);
+    if e == 0xff {
+        return s | if m != 0 { 0x7e00 } else { 0x7c00 };
+    }
+    if e == 0 {
+        return s;
+    }
+    let ub = e as i32 - 127;
+    if ub > 15 {
+        return s | 0x7bff; // toward zero: the largest finite
+    }
+    if ub >= -14 {
+        return s | ((ub + 15) as u32) << 10 | m >> 13;
+    }
+    // f16 subnormal: value * 2^24 = (1.m) * 2^(ub + 24), truncated.
+    let sh = (-(ub + 1)) as u32; // 23 - (ub + 24)
+    s | if sh >= 32 { 0 } else { (0x80_0000 | m) >> sh }
+}
+
+/// f16 to f32, exact (f16 subnormals kept).
+pub fn f16_to_f32(h: u32) -> u32 {
+    let s = (h & 0x8000) << 16;
+    let (e, m) = (h >> 10 & 0x1f, h & 0x3ff);
+    match (e, m) {
+        (0, 0) => s,
+        (0, _) => s | (m as f32 * 2f32.powi(-24)).to_bits(),
+        (0x1f, 0) => s | 0x7f80_0000,
+        (0x1f, _) => s | 0x7fc0_0000 | m << 13,
+        _ => s | (e + 112) << 23 | m << 13,
+    }
+}
+
+fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
+    if i.ext != Ext::None {
+        return refuse(format!("with {:?}", i.ext));
+    }
+    // Operands: (dst, srcs, abs, neg, omod, clamp, sdst of the VOP3b and compare forms).
+    let vop3b = matches!(name, "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32");
+    let (dst, srcs, abs, neg, omod, clamp, sd) = match i.enc {
+        Enc::Vop1 => (i.f(24, 17), vec![i.f(8, 0)], 0, 0, 0, false, None),
+        Enc::Vop2 => (i.f(24, 17), vec![i.f(8, 0), 256 + i.f(16, 9), VCC], 0, 0, 0, false, Some(VCC)),
+        Enc::Vopc => (0, vec![i.f(8, 0), 256 + i.f(16, 9)], 0, 0, 0, false, Some(VCC)),
+        Enc::Vop3 if vop3b => (i.f(7, 0), vec![i.f(40, 32), i.f(49, 41), i.f(58, 50)], 0, i.f(63, 61), i.f(60, 59), i.f(15, 15) == 1, Some(i.f(14, 8))),
+        Enc::Vop3 => {
+            if i.f(14, 11) != 0 {
+                return refuse("with opsel");
+            }
+            (i.f(7, 0), vec![i.f(40, 32), i.f(49, 41), i.f(58, 50)], i.f(10, 8), i.f(63, 61), i.f(60, 59), i.f(15, 15) == 1, Some(i.f(7, 0)))
+        }
+        _ => unreachable!(),
+    };
+    let is_cmp = i.enc == Enc::Vopc || i.enc == Enc::Vop3 && i.op < 256;
+    let float = name.ends_with("_f32") && !name.starts_with("v_cvt_f32_") && name != "v_cvt_pkrtz_f16_f32" || name.starts_with("v_cvt_u32_f32") || name.starts_with("v_cvt_i32_f32") || name == "v_cvt_pkrtz_f16_f32";
+    if !float && (abs != 0 || neg != 0 || omod != 0 || clamp) {
+        return refuse("integer operation with input or output modifiers");
+    }
+    if name == "v_readfirstlane_b32" {
+        let e = w.exec();
+        let lane = if e == 0 { 0 } else { e.trailing_zeros() as usize };
+        let v = src(w, i, srcs[0], lane)?;
+        let d = if i.enc == Enc::Vop1 { i.f(24, 17) } else { i.f(7, 0) };
+        return sdst(w, d, v);
+    }
+    let exec = w.exec();
+    let mut mask_out = 0u64;
+    let mut out = [0u32; 64];
+    let carry_in = if matches!(name, "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" | "v_cndmask_b32") {
+        Some(w.mask(if i.enc == Enc::Vop2 { VCC } else { srcs[2] }))
+    } else {
+        None
+    };
+    for lane in 0..w.lanes as usize {
+        if exec >> lane & 1 == 0 {
+            continue;
+        }
+        let r = |k: usize| src(w, i, srcs[k], lane);
+        let fa = |k: usize| -> Result<f32, String> {
+            let mut x = ftz(f32::from_bits(r(k)?));
+            if abs >> k & 1 == 1 {
+                x = x.abs();
+            }
+            if neg >> k & 1 == 1 {
+                x = -x;
+            }
+            Ok(x)
+        };
+        let lit = || f32::from_bits(i.lit.unwrap_or(0));
+        let fres = |x: f32| -> u32 {
+            let x = match omod {
+                1 => x * 2.0,
+                2 => x * 4.0,
+                3 => x * 0.5,
+                _ => x,
+            };
+            let x = if clamp { if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) } } else { x };
+            ftz(x).to_bits()
+        };
+        let cin = carry_in.map(|m| (m >> lane & 1) as u32);
+        if is_cmp {
+            let base = name.trim_start_matches("v_cmpx_").trim_start_matches("v_cmp_");
+            let (op, ty) = base.split_once('_').ok_or("compare form")?;
+            let t = match ty {
+                "f32" => {
+                    let (a, b) = (fa(0)?, fa(1)?);
+                    match op {
+                        "f" => false,
+                        "lt" => a < b,
+                        "eq" => a == b,
+                        "le" => a <= b,
+                        "gt" => a > b,
+                        "lg" => a < b || a > b,
+                        "ge" => a >= b,
+                        "o" => !a.is_nan() && !b.is_nan(),
+                        "u" => a.is_nan() || b.is_nan(),
+                        "nge" => !(a >= b),
+                        "nlg" => !(a < b || a > b),
+                        "ngt" => !(a > b),
+                        "nle" => !(a <= b),
+                        "neq" => !(a == b),
+                        "nlt" => !(a < b),
+                        "tru" => true,
+                        _ => return refuse("not executed yet"),
+                    }
+                }
+                "u32" | "i32" => {
+                    let (a, b) = (r(0)?, r(1)?);
+                    let (x, y) = (a as i32, b as i32);
+                    let s = ty == "i32";
+                    match op {
+                        "f" => false,
+                        "lt" => if s { x < y } else { a < b },
+                        "eq" => a == b,
+                        "le" => if s { x <= y } else { a <= b },
+                        "gt" => if s { x > y } else { a > b },
+                        "ne" => a != b,
+                        "ge" => if s { x >= y } else { a >= b },
+                        "t" => true,
+                        _ => return refuse("not executed yet"),
+                    }
+                }
+                _ => return refuse("not executed yet"),
+            };
+            mask_out |= (t as u64) << lane;
+            continue;
+        }
+        let v = match name {
+            "v_mov_b32" => r(0)?,
+            "v_not_b32" => !r(0)?,
+            "v_bfrev_b32" => r(0)?.reverse_bits(),
+            "v_ffbh_u32" => {
+                let x = r(0)?;
+                if x == 0 { u32::MAX } else { x.leading_zeros() }
+            }
+            "v_ffbl_b32" => {
+                let x = r(0)?;
+                if x == 0 { u32::MAX } else { x.trailing_zeros() }
+            }
+            "v_cvt_f32_u32" => (r(0)? as f32).to_bits(),
+            "v_cvt_f32_i32" => (r(0)? as i32 as f32).to_bits(),
+            "v_cvt_u32_f32" => fa(0)? as u32,
+            "v_cvt_i32_f32" => fa(0)? as i32 as u32,
+            "v_and_b32" => r(0)? & r(1)?,
+            "v_or_b32" => r(0)? | r(1)?,
+            "v_xor_b32" => r(0)? ^ r(1)?,
+            "v_lshlrev_b32" => r(1)? << (r(0)? & 31),
+            "v_lshrrev_b32" => r(1)? >> (r(0)? & 31),
+            "v_ashrrev_i32" => ((r(1)? as i32) >> (r(0)? & 31)) as u32,
+            "v_add_nc_u32" => r(0)?.wrapping_add(r(1)?),
+            "v_sub_nc_u32" => r(0)?.wrapping_sub(r(1)?),
+            "v_subrev_nc_u32" => r(1)?.wrapping_sub(r(0)?),
+            "v_min_u32" => r(0)?.min(r(1)?),
+            "v_max_u32" => r(0)?.max(r(1)?),
+            "v_min_i32" => (r(0)? as i32).min(r(1)? as i32) as u32,
+            "v_max_i32" => (r(0)? as i32).max(r(1)? as i32) as u32,
+            "v_mul_lo_u32" => r(0)?.wrapping_mul(r(1)?),
+            "v_mul_hi_u32" => ((r(0)? as u64 * r(1)? as u64) >> 32) as u32,
+            "v_mul_u32_u24" => (r(0)? & 0xff_ffff).wrapping_mul(r(1)? & 0xff_ffff),
+            "v_mul_i32_i24" => ((r(0)? << 8) as i32 >> 8).wrapping_mul((r(1)? << 8) as i32 >> 8) as u32,
+            "v_bfm_b32" => (((1u64 << (r(0)? & 31)) - 1) << (r(1)? & 31)) as u32,
+            "v_bfe_u32" => bfe(r(0)?, r(1)?, r(2)?, false),
+            "v_bfe_i32" => bfe(r(0)?, r(1)?, r(2)?, true),
+            "v_bfi_b32" => {
+                let m = r(0)?;
+                (m & r(1)?) | (!m & r(2)?)
+            }
+            "v_alignbit_b32" => ((((r(0)? as u64) << 32) | r(1)? as u64) >> (r(2)? & 31)) as u32,
+            "v_lshl_or_b32" => (r(0)? << (r(1)? & 31)) | r(2)?,
+            "v_and_or_b32" => (r(0)? & r(1)?) | r(2)?,
+            "v_or3_b32" => r(0)? | r(1)? | r(2)?,
+            "v_xor3_b32" => r(0)? ^ r(1)? ^ r(2)?,
+            "v_lshl_add_u32" => (r(0)? << (r(1)? & 31)).wrapping_add(r(2)?),
+            "v_add_lshl_u32" => r(0)?.wrapping_add(r(1)?) << (r(2)? & 31),
+            "v_add3_u32" => r(0)?.wrapping_add(r(1)?).wrapping_add(r(2)?),
+            "v_min3_u32" => r(0)?.min(r(1)?).min(r(2)?),
+            "v_max3_u32" => r(0)?.max(r(1)?).max(r(2)?),
+            "v_med3_u32" => {
+                let (a, b, c) = (r(0)?, r(1)?, r(2)?);
+                a.max(b).min(a.min(b).max(c))
+            }
+            "v_min3_i32" => (r(0)? as i32).min(r(1)? as i32).min(r(2)? as i32) as u32,
+            "v_max3_i32" => (r(0)? as i32).max(r(1)? as i32).max(r(2)? as i32) as u32,
+            "v_med3_i32" => {
+                let (a, b, c) = (r(0)? as i32, r(1)? as i32, r(2)? as i32);
+                a.max(b).min(a.min(b).max(c)) as u32
+            }
+            "v_cndmask_b32" => {
+                if cin.unwrap() == 1 { r(1)? } else { r(0)? }
+            }
+            "v_add_co_u32" | "v_add_co_ci_u32" => {
+                let s = r(0)? as u64 + r(1)? as u64 + cin.unwrap_or(0) as u64;
+                mask_out |= (s >> 32 & 1) << lane;
+                s as u32
+            }
+            "v_sub_co_u32" | "v_sub_co_ci_u32" | "v_subrev_co_u32" | "v_subrev_co_ci_u32" => {
+                let (a, b) = if name.starts_with("v_subrev") { (r(1)?, r(0)?) } else { (r(0)?, r(1)?) };
+                let s = (a as u64).wrapping_sub(b as u64).wrapping_sub(cin.unwrap_or(0) as u64);
+                mask_out |= (s >> 32 & 1) << lane;
+                s as u32
+            }
+            "v_add_f32" => fres(fa(0)? + fa(1)?),
+            "v_sub_f32" => fres(fa(0)? - fa(1)?),
+            "v_subrev_f32" => fres(fa(1)? - fa(0)?),
+            "v_mul_f32" => fres(fa(0)? * fa(1)?),
+            "v_mul_legacy_f32" => {
+                let (a, b) = (fa(0)?, fa(1)?);
+                fres(if a == 0.0 || b == 0.0 { 0.0 } else { a * b })
+            }
+            "v_min_f32" => fres(fmin(fa(0)?, fa(1)?)),
+            "v_max_f32" => fres(fmax(fa(0)?, fa(1)?)),
+            "v_min3_f32" => fres(fmin(fmin(fa(0)?, fa(1)?), fa(2)?)),
+            "v_max3_f32" => fres(fmax(fmax(fa(0)?, fa(1)?), fa(2)?)),
+            "v_med3_f32" => {
+                let (a, b, c) = (fa(0)?, fa(1)?, fa(2)?);
+                if a.is_nan() || b.is_nan() || c.is_nan() {
+                    return refuse("v_med3_f32 with a NaN source");
+                }
+                fres(fmin(fmax(a, b), fmax(fmin(a, b), c)))
+            }
+            "v_mad_f32" => fres(ftz(fa(0)? * fa(1)?) + fa(2)?),
+            "v_fma_f32" => fres(fa(0)?.mul_add(fa(1)?, fa(2)?)),
+            "v_mac_f32" => fres(ftz(fa(0)? * fa(1)?) + ftz(f32::from_bits(w.v[dst as usize][lane]))),
+            "v_fmac_f32" => fres(fa(0)?.mul_add(fa(1)?, ftz(f32::from_bits(w.v[dst as usize][lane])))),
+            "v_madmk_f32" => fres(ftz(fa(0)? * lit()) + fa(1)?),
+            "v_madak_f32" => fres(ftz(fa(0)? * fa(1)?) + lit()),
+            "v_fmamk_f32" => fres(fa(0)?.mul_add(lit(), fa(1)?)),
+            "v_fmaak_f32" => fres(fa(0)?.mul_add(fa(1)?, lit())),
+            "v_floor_f32" => fres(fa(0)?.floor()),
+            "v_ceil_f32" => fres(fa(0)?.ceil()),
+            "v_trunc_f32" => fres(fa(0)?.trunc()),
+            "v_rndne_f32" => fres(fa(0)?.round_ties_even()),
+            "v_fract_f32" => {
+                let x = fa(0)?;
+                fres(if x.is_infinite() { f32::NAN } else { (x - x.floor()).min(f32::from_bits(0x3f7f_ffff)) })
+            }
+            "v_cvt_pkrtz_f16_f32" => f32_to_f16_rtz(fa(0)?.to_bits()) | f32_to_f16_rtz(fa(1)?.to_bits()) << 16,
+            _ => return refuse("not executed yet"),
+        };
+        out[lane] = v;
+    }
+    if is_cmp {
+        // Inactive lanes read 0. A v_cmpx writes exec only.
+        if name.starts_with("v_cmpx_") {
+            w.set_mask(EXEC, mask_out);
+        } else {
+            w.set_mask(sd.unwrap(), mask_out);
+        }
+        return Ok(());
+    }
+    for lane in 0..w.lanes as usize {
+        if exec >> lane & 1 == 1 {
+            w.v[dst as usize][lane] = out[lane];
+        }
+    }
+    if matches!(name, "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32") {
+        w.set_mask(sd.unwrap(), mask_out);
+    }
+    Ok(())
+}
+
+fn export(w: &Wave, i: &Inst) -> Export {
+    let vs: Vec<usize> = (0..4).map(|k| i.f(39 + 8 * k, 32 + 8 * k) as usize).collect();
+    let data = (0..64).map(|l| [w.v[vs[0]][l], w.v[vs[1]][l], w.v[vs[2]][l], w.v[vs[3]][l]]).collect();
+    Export { target: i.f(9, 4), en: i.f(3, 0), compr: i.f(10, 10) == 1, exec: w.exec(), data }
+}
+
+#[cfg(test)]
+mod tests;
