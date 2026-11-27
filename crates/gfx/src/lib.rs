@@ -382,6 +382,8 @@ struct Pre {
     parts: OnceLock<Vec<Part>>,
     /// Lists: the vertex buffers and draw-constant page (draw.rs).
     draw: Mutex<draw::DrawState>,
+    /// Lists: the memory waits recorded (slot 74): (address, value), kept at submit.
+    memory_waits: Mutex<Vec<(usize, u64)>>,
     /// Lists: the game's last graphics root signature.
     graphics_root: AtomicPtr<c_void>,
     /// Root signatures: where our parameters are (roots.rs).
@@ -711,6 +713,7 @@ fn build(k: usize) -> Box<[usize]> {
             (32, list_descriptor_heaps as *const () as usize),
             (71, list_slot71 as *const () as usize),
             (72, list_timestamp_to as *const () as usize),
+            (74, list_wait_memory as *const () as usize),
         ],
         Kind::Fence => &[(8, fence_completed as *const () as usize), (9, fence_set_event as *const () as usize), (10, fence_signal as *const () as usize)],
         Kind::Heap => &[(9, heap_cpu_start as *const () as usize), (10, heap_gpu_start as *const () as usize)],
@@ -1981,6 +1984,40 @@ fn caller() -> usize {
     f[0] as usize
 }
 
+static MEMORY_WAITS: host::Counter = host::Counter::new("gfx: GPU waits on memory (list slot 74), kept at submit");
+static MEMORY_WAITS_BLOCKED: host::Counter = host::Counter::new("gfx: submits held for a memory wait the processor had not yet opened");
+
+// exe: X-441, X-442, X-443
+/// List slot 74: (list, address, u32 compare 7 = greater or equal, u64 value, u32 1): the card
+/// waits until the u64 at the address reaches the value. The processor opens it (the frame gate:
+/// the end-of-frame flush writes the frame counter), so the submit holding the list waits for it
+/// on the processor before the lists go to the queue.
+unsafe extern "system" fn list_wait_memory(this: *mut c_void, at: usize, op: u32, value: u64, _x: u32) {
+    MEMORY_WAITS.hit();
+    if op != 7 {
+        host::log!("gfx: a memory wait with compare {op} at {at:#x} for {value}");
+        host::stop!("gfx: a memory wait with a compare other than greater-or-equal");
+    }
+    pre(this).memory_waits.lock().unwrap().push((at, value));
+}
+
+/// Hold the submit until the u64 at `at` reaches `value` (a processor write opens it).
+fn wait_memory(at: usize, value: u64) {
+    let p = at as *const std::sync::atomic::AtomicU64;
+    if unsafe { &*p }.load(Acquire) >= value {
+        return;
+    }
+    MEMORY_WAITS_BLOCKED.hit();
+    let start = std::time::Instant::now();
+    while unsafe { &*p }.load(Acquire) < value {
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            host::log!("gfx: a memory wait at {at:#x} for {value} still reads {} after 10 s", unsafe { &*p }.load(Acquire));
+            host::stop!("gfx: a submit's memory wait never opened (written by the card, or by this thread later?)");
+        }
+        std::thread::yield_now();
+    }
+}
+
 static LIST_MARKERS: host::Counter = host::Counter::new("gfx: GPU breadcrumb markers (list slot 71; not written: nothing reads them)");
 static LIST_TIMESTAMPS: host::Counter = host::Counter::new("gfx: end-of-pipe timestamps to a game address (list slot 72; not written: they read as 0)");
 
@@ -2264,6 +2301,11 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
         // The graphics heap's chunks handed out since the last submit, copied to their ring places
         // first; they belong to the value signalled after these lists (lane B).
         mem::ring_flush(fence, q.signalled.load(Relaxed) + 1);
+        for &l in game {
+            for (at, value) in std::mem::take(&mut *pre(l).memory_waits.lock().unwrap()) {
+                wait_memory(at, value);
+            }
+        }
         for (f, value) in std::mem::take(&mut *q.waits.lock().unwrap()) {
             let hr = (v.Wait)(r, f.as_raw(), value);
             if hr.is_err() {
@@ -2501,6 +2543,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
         d.reset();
         d.vbs = Default::default();
     }
+    p.memory_waits.lock().unwrap().clear();
     let hr = unsafe {
         let (v, r) = pc::<List>(this);
         (v.Reset)(r, real_of(alloc), real_of(pipeline))
