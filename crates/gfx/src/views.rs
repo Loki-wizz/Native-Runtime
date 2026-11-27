@@ -134,6 +134,10 @@ impl Views {
     /// The host GPU handle for a table bound at a game GPU handle (the game's GPU handles equal
     /// its CPU addresses here: slot 10 answers the same start as slot 9). Tables are ring slots
     /// (X-240); a table anywhere else would not be contiguous on the host.
+    /// The host slot a table bound at a game address starts at (a ring slot), for the remainders.
+    pub(crate) fn table_start(&self, game: u64) -> Option<u32> {
+        self.in_ring(self.slot_of(game as usize)?)
+    }
     pub(crate) fn host_table(&self, game: u64) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         let s = self.slot_of(game as usize)?;
         match self.in_ring(s) {
