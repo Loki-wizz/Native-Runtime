@@ -61,6 +61,7 @@ dependencies = [
  "gfx",
  "host",
  "mem",
+ "shader",
  "windows",
 ]
 

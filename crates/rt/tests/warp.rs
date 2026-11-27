@@ -295,6 +295,72 @@ fn dxc_compile(src: &str) -> Vec<u8> {
     }
 }
 
+/// The walk emitter's text in the hook's terms (`uint v{n}` / `s{n}`): registers set from the
+/// rays, the emitted region, its outputs stored as `QUERY` stores them.
+fn walk_shader(region: &shader::walks::Region) -> String {
+    format!(
+        r#"
+RaytracingAccelerationStructure WALK_TLAS : register(t0);
+ByteAddressBuffer rays : register(t1);
+RWByteAddressBuffer outp : register(u0);
+ByteAddressBuffer instances : register(t2);
+ByteAddressBuffer geometry : register(t3);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {{
+    uint i = id.x;
+    uint3 o = rays.Load3(i * 32);
+    uint3 d = rays.Load3(i * 32 + 16);
+    uint v0 = o.x, v1 = o.y, v2 = o.z, v3 = d.x, v4 = d.y, v5 = d.z, v6 = asuint(1e30f);
+    uint v7 = 7, v8 = 7, v9 = 7, v10 = 7, v11 = 7, v12 = 7;
+    uint s3 = 0xc5u << 24, s5 = 0;
+{}
+    uint4 res = uint4(v7, v6, v8, v9);
+    uint4 after = uint4(0, 0, 0, 0);
+    if (v7 == 1) {{
+        uint2 tail = instances.Load2(v8 * 80 + 64);
+        uint2 vb = geometry.Load2((tail.x + v10) * 48);
+        after = uint4(vb, tail.y, tail.x);
+    }}
+    outp.Store4(i * 32, res);
+    outp.Store4(i * 32 + 16, after);
+    if (i == 0) outp.Store4(64 * 32, instances.Load4(2 * 80 + 64));
+}}
+"#,
+        shader::walks::emit(region, None)
+    )
+}
+
+/// The emitted region against the processor: closest hit gives the reference's hits; first hit
+/// gives the same hit or miss per ray with and without ending at the first hit; a mask of 0
+/// misses everything.
+fn walk_queries(g: &mut Gpu, want: &[Option<(f32, u32, u32)>], vbs: &[u64]) {
+    use shader::walks::{Hit, Mask, Region};
+    const V: u32 = 256;
+    let region = |mask, hit| Region {
+        mask,
+        hit,
+        origin: [V, V + 1, V + 2],
+        dir: [V + 3, V + 4, V + 5],
+        tmin: None,
+        tmax: V + 6,
+        flags: Some(5),
+        hit_out: Some(V + 7),
+        instance: Some(V + 8),
+        geometry: Some(V + 10),
+        primitive: Some(V + 9),
+        bary: Some([V + 11, V + 12]),
+    };
+    let run = |g: &mut Gpu, r: &Region| Query::new(g, &rays(), &walk_shader(r)).run(g, T);
+    agree(&run(g, &region(Mask::Known(0xd5), Hit::Closest)), want, vbs);
+    let hits = |v: &[Option<(f32, u32, u32, u64)>]| v.iter().map(|h| h.is_some()).collect::<Vec<_>>();
+    let want_hits: Vec<bool> = want.iter().map(|h| h.is_some()).collect();
+    let first = run(g, &region(Mask::Computed(3), Hit::First));
+    assert_eq!(hits(&first), want_hits, "first hit, ending at the first hit");
+    assert_eq!(hits(&run(g, &region(Mask::Computed(3), Hit::Closest))), want_hits, "first hit, searched to the closest");
+    assert!(run(g, &region(Mask::Known(0), Hit::Closest)).iter().all(|h| h.is_none()), "mask 0 visits no instance");
+    eprintln!("walk emitter ok: closest agrees with the processor; first hit agrees both ways; mask passed");
+}
+
 struct Query {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -303,9 +369,9 @@ struct Query {
 }
 
 impl Query {
-    fn new(g: &mut Gpu, rays: &[(V3, V3)]) -> Query {
+    fn new(g: &mut Gpu, rays: &[(V3, V3)], src: &str) -> Query {
         unsafe {
-            let code = dxc_compile(QUERY);
+            let code = dxc_compile(src);
             let p = |t, reg| D3D12_ROOT_PARAMETER { ParameterType: t, Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: reg, RegisterSpace: 0 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL };
             let params = [p(D3D12_ROOT_PARAMETER_TYPE_SRV, 0), p(D3D12_ROOT_PARAMETER_TYPE_SRV, 1), p(D3D12_ROOT_PARAMETER_TYPE_UAV, 0), p(D3D12_ROOT_PARAMETER_TYPE_SRV, 2), p(D3D12_ROOT_PARAMETER_TYPE_SRV, 3)];
             let rs = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 5, pParameters: params.as_ptr(), ..Default::default() };
@@ -493,7 +559,7 @@ fn build_refit_compact_rehydrate_and_query_agree_with_the_processor() {
     let _l = LOCK.lock().unwrap();
     let mut g = Gpu::new();
     let game = Game::new(&g);
-    let q = Query::new(&mut g, &rays());
+    let q = Query::new(&mut g, &rays(), QUERY);
 
     // Two bottom-level structures (A refittable, B compactable) and a top level of three
     // instances, one of which names a structure that was never built.
@@ -528,6 +594,7 @@ fn build_refit_compact_rehydrate_and_query_agree_with_the_processor() {
     let want = reference(&[&qa, &tb], &place, &rays());
     agree(&q.run(&mut g, T), &want, &vbs);
     eprintln!("step 1 ok: build, top-level instance pass, rays agree");
+    walk_queries(&mut g, &want, &vbs);
 
     // The card counted the instance whose structure we never built; it is read at the next call.
     game.build(&g, &[batched(T, 0, tl, &[])]);
