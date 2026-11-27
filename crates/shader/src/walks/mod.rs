@@ -172,6 +172,35 @@ fn loops(code: &[Inst]) -> Vec<(u32, u32)> {
     code.iter().filter_map(|i| i.branch_target().filter(|&t| t <= i.off).map(|t| (t, i.off))).collect()
 }
 
+/// The walk loop of each site: the outermost loop around it that holds only the site's own
+/// intersects (two for a wave-uniform walk, one per-lane), as (head, back-edge). The region the
+/// emitter replaces lies inside it.
+pub fn walk_loops(code: &[Inst]) -> Vec<(u32, u32)> {
+    let lp = loops(code);
+    let mut out: Vec<(u32, u32)> = sites(code)
+        .iter()
+        .filter_map(|s| {
+            let own = |&(t, b): &(u32, u32)| t <= s.at && s.at <= b && (1..=2 - s.vector as usize).contains(&code.iter().filter(|i| is_bvh(i) && (t..=b).contains(&i.off)).count());
+            lp.iter().copied().filter(own).max_by_key(|&(t, b)| b - t)
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The walk-only instructions (the intersects and the LDS stack operations the walk keeps its
+/// stack with: DS opcode 90 and the two the decoder names ds_gws_sema_v/p) found outside every
+/// walk loop. The reference executor never executes a walk, only the program around it, so
+/// each of these is a program it cannot check.
+pub fn walk_ops_outside(code: &[Inst], spans: &[(u32, u32)]) -> Vec<u32> {
+    code.iter()
+        .filter(|i| is_bvh(i) || i.enc == Enc::Ds && (i.op == 90 || matches!(i.name(), Some("ds_gws_sema_v" | "ds_gws_sema_p"))))
+        .filter(|i| !spans.iter().any(|&(t, b)| (t..=b).contains(&i.off)))
+        .map(|i| i.off)
+        .collect()
+}
+
 /// The walk sites of one program, in code order.
 // exe: X-220, X-221 (intersect and instance-step counts), X-222 (the instance word at +48),
 // X-223, X-224 (the literal-mask sites); X-225 (the other forms) is inferred.
@@ -412,6 +441,30 @@ mod tests {
         assert_eq!(known + computed, n);
         // The hit form is a pattern reading; both forms must occur (each can fire).
         assert!(first > 0 && closest > 0);
+        // The walk-only instructions stay inside the walk loops.
+        let spans: Vec<Vec<(u32, u32)>> = progs.iter().map(|(_, c)| walk_loops(c)).collect();
+        let outside: Vec<(&String, Vec<u32>)> = progs.iter().zip(&spans).map(|((k, c), sp)| (k, walk_ops_outside(c, sp))).filter(|(_, v)| !v.is_empty()).collect();
+        for (k, v) in &outside {
+            eprintln!("walk-only instructions outside a walk loop: {k} at {:x?}", &v[..v.len().min(6)]);
+        }
+        eprintln!("programs with walk-only instructions outside their walk loops: {}", outside.len());
+        // How far before the next walk loop's head each one sits (instructions), or after the last.
+        let mut near = std::collections::BTreeMap::<&str, usize>::new();
+        for ((k, c), sp) in progs.iter().zip(&spans) {
+            let heads: Vec<u32> = sp.iter().map(|l| l.0).collect();
+            for off in walk_ops_outside(c, sp) {
+                let at = |o: u32| c.partition_point(|i| i.off < o);
+                let gap = heads.iter().filter(|&&h| h > off).map(|&h| at(h) - at(off)).min();
+                let class = match gap { Some(g) if g <= 24 => "within 24 before a walk loop", Some(g) if g <= 200 => "24-200 before a walk loop", Some(_) => "farther before a walk loop", None => "after every walk loop" };
+                *near.entry(class).or_default() += 1;
+                let _ = k;
+            }
+        }
+        eprintln!("walk-only instructions outside walk loops, by place: {near:?}");
+        // Orchestrator's rule: nothing outside a walk region uses the walk-only instructions. It
+        // is false in these programs (stack set-up before the loop, and LDS use elsewhere), so
+        // the region must take the set-up in, and the rest are counted as uncheckable.
+        assert_eq!(outside.len(), 30);
         // Rays found at 305 of 319 wave-uniform and 72 of 78 per-lane sites; the other 20 write
         // the ray in the loop some other way (WALKS_DUMP lists them).
         assert_eq!(rays, 377);

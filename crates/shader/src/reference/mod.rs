@@ -25,6 +25,20 @@
 //!   refused, since IEEE mode would quiet it.
 
 use crate::isa::{Enc, Ext, Inst};
+use crate::walks::{Hit as HitForm, Mask, Region};
+
+pub mod scene;
+pub use scene::Scene;
+
+/// A walk region answered by the processor ray reference: at `entry` each active lane's ray
+/// (the region's registers) is traced in `scene`, the region's outputs are written as the
+/// emitted RayQuery writes them, and execution goes on at `exit`.
+pub struct WalkRegion<'a> {
+    pub entry: u32,
+    pub exit: u32,
+    pub region: &'a Region,
+    pub scene: &'a Scene,
+}
 use std::collections::HashMap;
 
 pub const VCC: u32 = 106;
@@ -144,7 +158,59 @@ fn refuse<T>(why: impl Into<String>) -> Result<T, String> {
 const INLINE_F: [u32; 9] = [0x3f00_0000, 0xbf00_0000, 0x3f80_0000, 0xbf80_0000, 0x4000_0000, 0xc000_0000, 0x4080_0000, 0xc080_0000, 0x3e22_f983];
 
 /// Runs from the first instruction to `s_endpgm`, at most `max_steps` instructions.
-pub fn run(code: &[Inst], mut w: Wave, mem: &Memory, max_steps: u64) -> Result<Done, String> {
+pub fn run(code: &[Inst], w: Wave, mem: &Memory, max_steps: u64) -> Result<Done, String> {
+    run_regions(code, w, mem, &[], max_steps)
+}
+
+fn walk(w: &mut Wave, r: &WalkRegion) -> Result<(), String> {
+    let g = &r.region;
+    let reg = |w: &Wave, x: u32, lane: usize| if x >= 256 { w.v[(x - 256) as usize][lane] } else { w.s[x as usize] };
+    let exec = w.exec();
+    for lane in 0..w.lanes as usize {
+        if exec >> lane & 1 == 0 {
+            continue;
+        }
+        let f = |x: u32| f32::from_bits(reg(w, x, lane));
+        let mask = match g.mask {
+            Mask::Known(m) => m,
+            Mask::Computed(x) => (reg(w, x, lane) >> 24) as u8,
+        };
+        let mut flags = g.flags.map_or(0, |x| reg(w, x, lane));
+        if g.hit == HitForm::First {
+            flags |= scene::ACCEPT_FIRST_HIT;
+        }
+        if flags & !(scene::ACCEPT_FIRST_HIT | scene::CULL_BACK | scene::CULL_FRONT) != 0 {
+            return refuse(format!("ray flags {flags:#x} the scene does not answer"));
+        }
+        let hit = r.scene.trace(g.origin.map(f), g.dir.map(f), g.tmin.map_or(0.0, f), f(g.tmax), mask, flags);
+        let mut put = |x: Option<u32>, v: u32| {
+            if let Some(x) = x {
+                if x >= 256 {
+                    w.v[(x - 256) as usize][lane] = v;
+                } else {
+                    w.s[x as usize] = v;
+                }
+            }
+        };
+        if let Some(h) = hit {
+            put(Some(g.tmax), h.t.to_bits());
+        }
+        let h = hit.unwrap_or(scene::Hit { t: 0.0, instance: 0, geometry: 0, primitive: 0, bary: [0.0; 2] });
+        let z = |v: u32| if hit.is_some() { v } else { 0 };
+        put(g.hit_out, z(1));
+        put(g.instance, z(h.instance));
+        put(g.geometry, z(h.geometry));
+        put(g.primitive, z(h.primitive));
+        if let Some([a, b]) = g.bary {
+            put(Some(a), z(h.bary[0].to_bits()));
+            put(Some(b), z(h.bary[1].to_bits()));
+        }
+    }
+    Ok(())
+}
+
+/// `run`, with walk regions answered by the processor ray reference.
+pub fn run_regions(code: &[Inst], mut w: Wave, mem: &Memory, regions: &[WalkRegion], max_steps: u64) -> Result<Done, String> {
     let at: HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.off, k)).collect();
     let mut exports = Vec::new();
     let mut k = 0usize;
@@ -154,6 +220,11 @@ pub fn run(code: &[Inst], mut w: Wave, mem: &Memory, max_steps: u64) -> Result<D
         steps += 1;
         if steps > max_steps {
             return refuse(format!("more than {max_steps} instructions"));
+        }
+        if let Some(r) = regions.iter().find(|r| r.entry == i.off) {
+            walk(&mut w, r).map_err(|e| format!("walk region at {:#x}: {e}", r.entry))?;
+            k = *at.get(&r.exit).ok_or_else(|| format!("walk region exit {:#x} is not an instruction", r.exit))?;
+            continue;
         }
         let name = i.name().ok_or_else(|| format!("{:?} opcode {} (undocumented)", i.enc, i.op))?;
         let at_err = |e: String| format!("{name} at {:#x}: {e}", i.off);
