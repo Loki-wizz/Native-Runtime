@@ -258,6 +258,11 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     call!(dev, 24, fn(u32, usize, usize, u32), 2, ring + 32, table + 7 * 32, 0);
     call!(dev, 17, fn(*const (u64, u32), usize), std::ptr::null(), table + 9 * 32);
     assert_eq!(host_slot_of((ring - table) / 32), Some(1_000_000 - 262_144));
+    // The slot table (t2 space 900): ring slots and written persistent slots give their host slot,
+    // a slot never written gives u32::MAX.
+    assert_eq!(views::slot_table_entry((ring - table) / 32), 1_000_000 - 262_144);
+    assert_eq!(views::slot_table_entry(7), host_slot_of(7).unwrap());
+    assert_eq!(views::slot_table_entry(100), u32::MAX);
     // A root signature with one two-view table, bound from the ring.
     let range = D3D12_DESCRIPTOR_RANGE1 { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 3, ..Default::default() };
     let param = D3D12_ROOT_PARAMETER1 {
@@ -274,7 +279,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob2 = blob2.unwrap();
     let mut root_table: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob2.GetBufferPointer(), blob2.GetBufferSize(), &NO_IID, &mut root_table).is_ok());
-    assert_eq!(pre(root_table).root.get(), Some(&roots::RootInfo { remainder: Some(2), facts: Some(3), starts: Some(1), table: vec![Some(0), None, None, None] }), "the remainder table follows the game's one parameter");
+    assert_eq!(pre(root_table).root.get(), Some(&roots::RootInfo { draw: Some(2), remainder: Some(3), facts: Some(4), slots: Some(5), starts: Some(1), table: vec![Some(0), None, None, None, None, None] }), "the remainder table follows the game's one parameter");
     // A constant buffer 4 bytes off the 16-byte line: a raw view, its remainder in the table, carried by a copy.
     let fake = 0x5000_0000_0000usize;
     let cbuf = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -352,9 +357,9 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob3 = blob3.unwrap();
     let mut root_cbvs: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob3.GetBufferPointer(), blob3.GetBufferSize(), &NO_IID, &mut root_cbvs).is_ok());
-    assert_eq!(pre(root_cbvs).root.get(), Some(&roots::RootInfo { remainder: Some(3), facts: Some(4), starts: Some(2), table: vec![Some(0), None, None, None, None] }));
+    assert_eq!(pre(root_cbvs).root.get(), Some(&roots::RootInfo { draw: Some(3), remainder: Some(4), facts: Some(5), slots: Some(6), starts: Some(2), table: vec![Some(0), None, None, None, None, None, None] }));
     let b3 = unsafe { std::slice::from_raw_parts(blob3.GetBufferPointer() as *const u8, blob3.GetBufferSize()) };
-    assert_eq!(roots::info(b3), roots::RootInfo { remainder: Some(3), facts: Some(4), starts: Some(2), table: vec![Some(0), None, None, None, None] });
+    assert_eq!(roots::info(b3), roots::RootInfo { draw: Some(3), remainder: Some(4), facts: Some(5), slots: Some(6), starts: Some(2), table: vec![Some(0), None, None, None, None, None, None] });
 
     // A game buffer over two of mem's parts (the graphics heap's device resource): two real
     // buffers behind one game object, resolved by offset.
@@ -375,23 +380,17 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 1024, NumElements: 16, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
     };
     call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), split, &raw_srv, table + 12 * 32);
-    // A constant buffer in a chunk the game handed out: a view over its ring place (lane B), its
-    // remainder from the place's offset.
-    let chunk = Box::leak(vec![0u8; 4096].into_boxed_slice()).as_ptr() as usize;
-    mem::chunk_handed(chunk, 4096);
-    let place = mem::ring_home(chunk + 0x14).expect("a ring place");
-    assert_eq!(place.offset % 16, 4);
-    let ring_before = CBVS_RING.get();
-    call!(dev, 17, fn(*const (u64, u32), usize), &((chunk + 0x14) as u64, 64u32), table + 13 * 32);
-    assert_eq!((CBVS_RING.get(), views::remainder(table + 13 * 32)), (ring_before + 1, 4));
+    // (X-416: constants in the graphics heap stay at the game's offsets in its home, no ring place.)
+    call!(dev, 17, fn(*const (u64, u32), usize), &((fake + 0x114) as u64, 64u32), table + 13 * 32);
+    assert_eq!(views::remainder(table + 13 * 32), 4);
     // The view facts (lane D): a constant buffer of 64 bytes; a copy carries them.
     assert_eq!(views::facts(table + 13 * 32), [3, 4, 16, 64, 0, 0x1688, 1, 0]);
     call!(dev, 24, fn(u32, usize, usize, u32), 1, ring + 5 * 32, table + 13 * 32, 0);
     assert_eq!(views::facts(ring + 5 * 32)[..4], [3, 4, 16, 64]);
-    // A raw view over the whole of it (X-216) is cut at its first part's end; a typed view's
+    // A raw view over its first part; a typed view's
     // start off the 16-byte line keeps the difference as its remainder.
     let (real0, off0, left0) = part_at(split, 0);
-    assert_eq!((real0, raw_span(off0, left0, 8192)), (parts[0].as_raw(), (0, 1024, 0)));
+    assert_eq!((real0, raw_span(off0, left0, 4096)), (parts[0].as_raw(), (0, 1024, 0)));
     assert_eq!(raw_span(4100, 4092, 64), (1024, 17, 4));
     // A resource over two in-place parts (lane B from acd8b66: every graphics-heap part in place).
     let made_inplace = wrap(Kind::Resource, parts[0].clone()) as P;
@@ -437,6 +436,13 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         if frame == 2 {
             call!(list, 34, fn(P), root_table);
             call!(list, 36, fn(u32, u64), 0, ring as u64);
+            // Lane D's vertex fetch: a vertex buffer at a game address, then the draw constants
+            // (b1 space 900) with a raw view of the buffer it lives in.
+            let vbv = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: (fake + 0x100) as u64, SizeInBytes: 64, StrideInBytes: 16 };
+            call!(list, 48, fn(u32, u32, *const D3D12_VERTEX_BUFFER_VIEW), 0, 1, &vbv);
+            assert!(pre(list).draw.lock().unwrap().vbs[0].size == 64);
+            draw_constants(list, 7, 7);
+            assert_eq!((draw::DRAW_CONSTANTS.get(), draw::OWN_VIEWS.get()), (1, 1));
             call!(list, 34, fn(P), root_cbvs);
             call!(list, 36, fn(u32, u64), 0, (ring + 4 * 32) as u64);
             call!(list, 42, fn(u32, u64), 1, (fake + 0x200) as u64);

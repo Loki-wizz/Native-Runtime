@@ -16,6 +16,8 @@ fn main() {
         Some("dis") if args.len() == 3 => dis(&args[2]),
         Some("lift") if args.len() == 3 => lift(&args[2]),
         Some("ps-inputs") if args.len() == 3 => ps_inputs(&args[2]),
+        Some("fssm") if args.len() == 3 => fssm(&args[2]),
+        Some("link") if args.len() == 3 => link(&args[2]),
         Some("containers") if args.len() == 3 => containers(&args[2]),
         Some("ps-attrs") if args.len() == 3 => ps_attrs(&args[2]),
         Some("sgpr-inputs") => sgpr_inputs(),
@@ -252,17 +254,24 @@ fn containers(out: &str) -> Result<(), String> {
     let (mut tables, mut consts, mut srvs, mut uavs, mut samplers) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut seen = std::collections::HashSet::new();
     let mut keys_with = std::collections::HashSet::new();
+    // shaders.rpf entries 1 and 2 (wrapped), then the exe's own unwrapped containers.
+    let mut sources: Vec<(String, Vec<u8>)> = Vec::new();
     for e in [1usize, 2] {
         let data = std::fs::read(cache.join(format!("entry{e}.bin"))).map_err(|x| x.to_string())?;
         if data.get(..4).map(|m| u32::from_le_bytes(m.try_into().unwrap())) != Some(sgd) {
             return Err(format!("entry {e} is not an SGD5 file"));
         }
-        for (o, d) in container::scan(&data, &wrap) {
+        sources.push((e.to_string(), data));
+    }
+    sources.push(("exe".to_string(), std::fs::read(host::paths::exe()).map_err(|x| format!("exe: {x}"))?));
+    for (e, data) in &sources {
+        let found = if e == "exe" { container::scan_raw(data) } else { container::scan(data, &wrap) };
+        for (o, d) in found {
             n += 1;
             let h = container::hash(&d).map(|h| h.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap_or_else(|| "-".into());
             let k = container::kind(&d).map(|(k, a, b)| format!("{k} {a}.{b}")).unwrap_or_else(|| "?".into());
             *kinds.entry(k.clone()).or_default() += 1;
-            let name = container::name_before(&data, o).unwrap_or_default();
+            let name = container::name_before(data, o).unwrap_or_default();
             named += !name.is_empty() as u64;
             let keys = by_hash.get(&h).cloned().unwrap_or_default();
             joined += !keys.is_empty() as u64;
@@ -296,7 +305,7 @@ fn containers(out: &str) -> Result<(), String> {
     std::fs::write(cache.join("rootsigs.tsv"), rs_tsv).map_err(|e| e.to_string())?;
     let programs = index.lines().count() - 1;
     let mut o = format!(
-        "# Shader containers (lane D)\n\nMade by `shader-tool containers`. Regenerate, do not edit. Source: the SGD5 entries 1 and 2 of shaders.rpf (exe: X-280..X-287).\n\n- containers: {n} (distinct HASH values: {})\n- with a name record before them: {named}\n- joined to a program (HASH = layout hash): {joined}; programs with at least one container: {} of {programs}\n- root signatures decoded: {} (refused: {})\n- parameters: {tables} tables, {consts} root constants, {srvs} root SRVs, {uavs} root UAVs; {samplers} static samplers\n\nKinds (DXIL program version):\n\n| kind | containers |\n|---|---|\n",
+        "# Shader containers (lane D)\n\nMade by `shader-tool containers`. Regenerate, do not edit. Source: the SGD5 entries 1 and 2 of shaders.rpf (exe: X-280..X-287), then the unwrapped containers inside the exe (entry `exe`).\n\n- containers: {n} (distinct HASH values: {})\n- with a name record before them: {named}\n- joined to a program (HASH = layout hash): {joined}; programs with at least one container: {} of {programs}\n- root signatures decoded: {} (refused: {})\n- parameters: {tables} tables, {consts} root constants, {srvs} root SRVs, {uavs} root UAVs; {samplers} static samplers\n\nKinds (DXIL program version):\n\n| kind | containers |\n|---|---|\n",
         seen.len(),
         keys_with.len(),
         n - bad.len() as u64,
@@ -417,6 +426,154 @@ fn census(out: &str) -> Result<(), String> {
     let t = std::path::Path::new(out).with_extension("tsv");
     std::fs::write(&t, tsv).map_err(|e| format!("{}: {e}", t.display()))?;
     host::log!("census of {} programs written to {out} and {}", progs.len(), t.display());
+    Ok(())
+}
+
+/// Test each word of a pixel program's FSSM block (container) as SPI_PS_INPUT_ENA (taken as
+/// ADDR too): the vector registers the program reads first must lie in loaded blocks, and the
+/// word is tight when every enabled block is read. Scored per offset over all pixel programs.
+fn fssm(out: &str) -> Result<(), String> {
+    use shader::psin;
+    let cache = host::paths::cache_dir().join("shader");
+    let mut sizes = std::collections::BTreeMap::<usize, u64>::new();
+    // offset -> [programs, input outside, enabled block unread, value 0, value > 0xffff]
+    let mut score = std::collections::BTreeMap::<usize, [u64; 5]>::new();
+    let mut n = 0u64;
+    for l in std::fs::read_to_string(cache.join("index.tsv")).map_err(|e| e.to_string())?.lines().skip(1) {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f[2] != "0" || f[6] == "-" {
+            continue;
+        }
+        let Ok(d) = std::fs::read(cache.join("containers").join(format!("{}.dxbc", f[6]))) else { continue };
+        let Some(m) = shader::container::fssm(&d) else { continue };
+        *sizes.entry(m.len()).or_default() += 1;
+        let Ok(b) = std::fs::read(shader::programs_dir().join(format!("{}.prog", f[0]))) else { continue };
+        let p = store::Program::from_bytes(&b)?;
+        let Ok(code) = shader::isa::decode(&p.code) else { continue };
+        let ins = psin::inputs_read(&code);
+        n += 1;
+        for o in (0..m.len().saturating_sub(3)).step_by(4) {
+            let v = u32::from_le_bytes(m[o..o + 4].try_into().unwrap());
+            let e = score.entry(o).or_default();
+            e[0] += 1;
+            if v == 0 {
+                e[3] += 1;
+            }
+            if v > 0xffff {
+                e[4] += 1;
+                continue;
+            }
+            let lay = psin::layout(v);
+            e[1] += ins.iter().any(|&r| r as usize >= lay.len()) as u64;
+            let touched: std::collections::BTreeSet<usize> = ins.iter().filter_map(|&r| lay.get(r as usize).map(|b| b.0)).collect();
+            e[2] += (0..16).any(|b| v >> b & 1 == 1 && !touched.contains(&b)) as u64;
+        }
+    }
+    let mut rows: Vec<_> = score.into_iter().filter(|(_, e)| e[0] * 10 >= n * 9 && e[3] < e[0]).collect();
+    rows.sort_by_key(|(_, e)| (e[1] + e[4], e[2]));
+    let mut o = format!(
+        "# FSSM words as the pixel input enable (lane D)
+
+Made by `shader-tool fssm`. Regenerate, do not edit. {n} pixel programs with a container FSSM block, {} sizes from {:?} to {:?} bytes. Offsets present in 90% of them, best first (a word over 0xffff counts as outside).
+
+| offset | programs | input outside the loaded blocks | an enabled block never read | value 0 |
+|---|---|---|---|---|
+",
+        sizes.len(),
+        sizes.keys().next(),
+        sizes.keys().last()
+    );
+    for (off, e) in rows.iter().take(25) {
+        writeln!(o, "| {off:#x} | {} | {} | {} | {} |", e[0], e[1], e[2], e[3]).unwrap();
+    }
+    std::fs::write(out, o).map_err(|e| format!("{out}: {e}"))?;
+    host::log!("fssm: {n} programs, report {out}");
+    Ok(())
+}
+
+/// Pipeline records as vertex/pixel pairs: how many vertex partners each pixel program has
+/// (and how many distinct parameter-export sets among them), and every pair whose two programs
+/// are lifted created on WARP (shader::link), refusals counted. UI programs counted apart.
+fn link(out: &str) -> Result<(), String> {
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    let sites = Sites::load(&host::paths::sites_dir().join("shader.pack.txt"))?;
+    let cache = host::paths::cache_dir().join("shader");
+    let data = std::fs::read(cache.join("entry0.bin")).map_err(|e| e.to_string())?;
+    let s = Store::parse(&data, sites.get("store_magic")? as u32)?;
+    // (code index, stage) -> key
+    let mut key_of: HashMap<(u32, u32), String> = HashMap::new();
+    for l in std::fs::read_to_string(cache.join("index.tsv")).map_err(|e| e.to_string())?.lines().skip(1) {
+        let f: Vec<&str> = l.split('\t').collect();
+        if let (Ok(c), Ok(st)) = (f[1].parse::<u32>(), f[2].parse::<u32>()) {
+            key_of.insert((c, st), f[0].to_string());
+        }
+    }
+    let ui: BTreeSet<String> = std::fs::read_to_string(host::paths::cache_dir().join("..").join("..").join("scratch").join("port").join("ui-programs.txt")).unwrap_or_default().split_whitespace().map(String::from).collect();
+    // Parameter exports of a vertex program (targets 32..63).
+    let mut exports: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut partners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    for g in &s.graphics {
+        let (pc, _) = g.slots[0];
+        if pc == store::NONE {
+            continue;
+        }
+        let Some(pk) = key_of.get(&(pc, 0)).cloned() else { continue };
+        for st in [1u32, 2] {
+            let (vc, _) = g.slots[st as usize];
+            if vc == store::NONE {
+                continue;
+            }
+            let Some(vk) = key_of.get(&(vc, st)).cloned() else { continue };
+            exports.entry(vk.clone()).or_insert_with(|| {
+                let code = shader::isa::decode(s.code(vc)).unwrap_or_default();
+                let mut t: Vec<u32> = code.iter().filter(|i| i.enc == shader::isa::Enc::Exp).map(|i| i.f(9, 4)).filter(|t| (32..64).contains(t)).collect();
+                t.sort();
+                t.dedup();
+                t
+            });
+            partners.entry(pk.clone()).or_default().insert(vk.clone());
+            pairs.insert((vk, pk.clone()));
+        }
+    }
+    let mut hist: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
+    for (_, vs) in &partners {
+        let sets: BTreeSet<&Vec<u32>> = vs.iter().filter_map(|v| exports.get(v)).collect();
+        let e = hist.entry(vs.len().min(10)).or_default();
+        e.0 += 1;
+        e.1 += (sets.len() > 1) as u64;
+    }
+    let warp = shader::link::Warp::new()?;
+    let (mut tried, mut ok, mut ui_tried, mut ui_ok) = (0u64, 0u64, 0u64, 0u64);
+    let mut why: BTreeMap<String, (u64, String)> = BTreeMap::new();
+    for (vk, pk) in &pairs {
+        let read = |k: &str, ext: &str| std::fs::read(cache.join(if ext == "dxil" { "dxil" } else { "hlsl" }).join(format!("{k}.{ext}"))).ok();
+        let (Some(vd), Some(vh), Some(pd), Some(ph)) = (read(vk, "dxil"), read(vk, "hlsl"), read(pk, "dxil"), read(pk, "hlsl")) else { continue };
+        tried += 1;
+        let is_ui = ui.contains(vk) || ui.contains(pk);
+        ui_tried += is_ui as u64;
+        match warp.link(&vd, &String::from_utf8_lossy(&vh), &pd, &String::from_utf8_lossy(&ph)) {
+            Ok(()) => {
+                ok += 1;
+                ui_ok += is_ui as u64;
+            }
+            Err(e) => {
+                let r: String = e.chars().take(160).collect();
+                let w = why.entry(r).or_insert((0, format!("{vk}+{pk}")));
+                w.0 += 1;
+            }
+        }
+    }
+    let mut o = format!("# Vertex/pixel pairs (lane D)\n\nMade by `shader-tool link`. Regenerate, do not edit. From the pack's graphics records: {} pixel programs with a vertex partner, {} distinct pairs.\n\n## Vertex partners per pixel program\n\n| partners (10 = 10 or more) | pixel programs | of them with partners exporting different parameter sets |\n|---|---|---|\n", partners.len(), pairs.len());
+    for (n, (k, d)) in &hist {
+        writeln!(o, "| {n} | {k} | {d} |").unwrap();
+    }
+    writeln!(o, "\n## Pairs created on WARP (both programs lifted)\n\nRoot signature from the registers the two programs declare; only the stages' own validation can refuse.\n\n- pairs tried: {tried}, created: {ok}, refused: {}\n- of them with a UI program: {ui_tried} tried, {ui_ok} created\n\n| refusal | pairs | e.g. (vertex+pixel) |\n|---|---|---|", tried - ok).unwrap();
+    for (r, (n, e)) in &why {
+        writeln!(o, "| {} | {n} | {e} |", r.replace('|', "/")).unwrap();
+    }
+    std::fs::write(out, o).map_err(|e| format!("{out}: {e}"))?;
+    host::log!("link: {tried} pairs on WARP, {ok} created, {} refused; report {out}", tried - ok);
     Ok(())
 }
 

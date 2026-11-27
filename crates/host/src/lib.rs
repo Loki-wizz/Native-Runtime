@@ -20,6 +20,7 @@ pub mod paths;
 mod overlay;
 mod pe;
 mod stills;
+mod timer;
 
 /// One console-only import answered by a crate of ours.
 pub struct Export {

@@ -24,7 +24,7 @@ pub struct GpuHome {
     pub resource: ID3D12Resource,
     /// The byte offset of the address in `resource`.
     pub offset: u64,
-    /// The real GPU address the card reads it at (`resource`'s address + `offset`).
+    /// The real GPU address the card reads it at (`resource`'s address + `offset`); 0 for a texture.
     pub gpu: u64,
     /// Bytes from the address that stay contiguous in this home.
     pub contiguous: u64,
@@ -87,7 +87,10 @@ pub fn gpu_address(game: u64) -> Option<u64> {
 }
 
 fn at(r: &ID3D12Resource, offset: u64, contiguous: u64) -> GpuHome {
-    GpuHome { resource: r.clone(), offset, gpu: unsafe { r.GetGPUVirtualAddress() } + offset, contiguous }
+    // A texture registered as a home has no GPU address (asking makes the debug layer warn).
+    let buffer = unsafe { r.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+    let gpu = if buffer { (unsafe { r.GetGPUVirtualAddress() }) + offset } else { 0 };
+    GpuHome { resource: r.clone(), offset, gpu, contiguous }
 }
 
 fn find(va: usize) -> Option<GpuHome> {

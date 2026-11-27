@@ -15,6 +15,7 @@ unsafe extern "system" fn present() {
     host::meter::card(20.0, false);
     host::meter::count("probe draws skipped", 2, true);
     host::meter::count("probe pipelines made", 1, false);
+    host::meter::gauge("probe level", 7.0);
     host::meter::present();
 }
 

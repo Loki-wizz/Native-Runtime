@@ -23,6 +23,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW, GWL_STYLE, WS_CAPTION};
 
+mod draw;
 mod present;
 mod programs;
 mod roots;
@@ -69,11 +70,18 @@ pub fn debug_layer_on() -> bool {
     DEBUG_LAYER.load(Relaxed)
 }
 
+/// The debug layer's last error, for a refusal's reason (the HRESULT alone says only "invalid").
+static LAST_DEBUG_ERROR: Mutex<String> = Mutex::new(String::new());
+pub(crate) fn last_debug_error() -> String {
+    LAST_DEBUG_ERROR.lock().unwrap().clone()
+}
+
 unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D12_MESSAGE_SEVERITY, id: D3D12_MESSAGE_ID, text: PCSTR, _x: *mut c_void) {
     let text = unsafe { text.to_string() }.unwrap_or_default();
     let bad = sev == D3D12_MESSAGE_SEVERITY_ERROR || sev == D3D12_MESSAGE_SEVERITY_CORRUPTION;
     if bad {
         DEBUG_ERRORS.hit();
+        *LAST_DEBUG_ERROR.lock().unwrap() = format!("{}: {text}", id.0);
     }
     if bad || sev == D3D12_MESSAGE_SEVERITY_WARNING {
         host::log!("d3d12 {} {}: {}", if bad { "ERROR" } else { "warning" }, id.0, text);
@@ -335,12 +343,16 @@ struct Pre {
     /// Textures `stream` made for a streamed address (slot 133): only stream writes them, and they
     /// stay in the common layout, so the game's barriers on them are dropped (agreed with lane E).
     streamed: AtomicBool,
+    /// Slot-133 textures over game memory kept in place: the bytes of the home gfx registered at `at`.
+    own_home: AtomicU64,
     /// Committed card resources: the bytes taken from the title's allocation hook at `at` (0: none).
     hooked: AtomicU64,
     /// Pipelines made without a real one (a program missing, skip mode): what they lack.
     lacks: OnceLock<programs::Lacks>,
     /// Resources laid over several homes (slot 133, `mem::resource_spans`): one real resource each.
     parts: OnceLock<Vec<Part>>,
+    /// Lists: the vertex buffers and draw-constant page (draw.rs).
+    draw: Mutex<draw::DrawState>,
     /// Lists: the game's last graphics root signature.
     graphics_root: AtomicPtr<c_void>,
     /// Root signatures: where our parameters are (roots.rs).
@@ -459,6 +471,12 @@ pub static HELD: host::Counter = host::Counter::new("gfx: resources held for rel
 /// Hand gfx resources that must outlive every list recorded so far. They are released when every
 /// list made or reset before this call has been submitted and completed, and every queue has
 /// finished what it was given before this call. Nothing is waited for.
+/// A resource the list's recording uses: held until the list's submission completes.
+pub(crate) fn hold_with_list(list: *mut c_void, r: ID3D12Resource) {
+    HELD.hit();
+    pre(list).held.lock().unwrap().push(Arc::new(Held(vec![r])));
+}
+
 pub fn release_after_recorded(items: Vec<ID3D12Resource>) {
     if items.is_empty() {
         return;
@@ -604,6 +622,12 @@ fn build(k: usize) -> Box<[usize]> {
             (61, dev_create_sampler as *const () as usize),
             (74, dev_register_page_pool as *const () as usize),
             (86, dev_create_pipeline as *const () as usize),
+            (67, dev_cached_compute as *const () as usize),
+            (62, dev_create_compute as *const () as usize),
+            (57, dev_cached_graphics as *const () as usize),
+            (108, dev_allocation_info1 as *const () as usize),
+            (50, dev_removal_handlers as *const () as usize),
+            (132, dev_removal_step as *const () as usize),
             (41, dev_create_command_signature as *const () as usize),
             (48, dev_create_queue_console as *const () as usize),
             (73, dev_create_list_console as *const () as usize),
@@ -642,7 +666,13 @@ fn build(k: usize) -> Box<[usize]> {
             (36, list_graphics_table as *const () as usize),
             (41, list_compute_root_cbv as *const () as usize),
             (42, list_graphics_root_cbv as *const () as usize),
+            (43, list_compute_root_srv as *const () as usize),
+            (44, list_graphics_root_srv as *const () as usize),
+            (45, list_compute_root_uav as *const () as usize),
+            (46, list_graphics_root_uav as *const () as usize),
             (34, list_graphics_root_signature as *const () as usize),
+            (47, list_index_buffer as *const () as usize),
+            (48, list_vertex_buffers as *const () as usize),
             (50, list_render_targets as *const () as usize),
             (51, list_clear_depth as *const () as usize),
             (52, list_clear_target as *const () as usize),
@@ -744,6 +774,10 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
                 }
             }
             let hooked = pre(this).hooked.load(Relaxed);
+            let own = pre(this).own_home.load(Relaxed);
+            if own != 0 {
+                mem::clear_home(at as usize, own as usize);
+            }
             if hooked != 0 {
                 mem::clear_home(at as usize, hooked as usize);
                 mem::xmem_free(at as *mut c_void, COMMITTED_ATTRS);
@@ -1049,7 +1083,6 @@ fn set_heaps(list: *mut c_void) {
 
 // exe: C-01#14
 static CBVS: host::Counter = host::Counter::new("gfx: constant-buffer views (raw buffer views over the home)");
-static CBVS_RING: host::Counter = host::Counter::new("gfx: constant-buffer views over the graphics heap ring");
 static CBVS_OFF16: host::Counter = host::Counter::new("gfx: constant-buffer views off the 16-byte line (remainder in the table)");
 
 // exe: X-254
@@ -1074,12 +1107,9 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
         views::set_facts(game, [0; FACT_WORDS]);
         return unsafe { dev.CreateShaderResourceView(None, Some(&raw(0, 0)), h) };
     }
-    // Constants in the graphics heap's chunks are read from their ring place (lane B, PLAN 5).
-    let ring = mem::ring_home(addr as usize);
-    if ring.is_some() {
-        CBVS_RING.hit();
-    }
-    let Some(home) = ring.or_else(|| mem::home(addr)) else {
+    // exe: X-416. Constants in the graphics heap stay at the game's offsets in its one home (lane
+    // B): shaders address that buffer by view offset, so no ring place of their own.
+    let Some(home) = mem::home(addr) else {
         host::log!("gfx: constant buffer at {addr:#x} ({bytes} bytes) has no home");
         host::stop!("gfx: a constant buffer at an address with no home");
     };
@@ -1198,6 +1228,16 @@ unsafe extern "system" fn dev_custom_heap_properties(out: *mut D3D12_HEAP_PROPER
     out
 }
 
+/// `stream` registers the console's size for the textures it reads in the console layout: what
+/// the console's driver answers at slot 25, and so how the game packs them (lane E).
+static CONSOLE_SIZE: OnceLock<fn(&D3D12_RESOURCE_DESC1) -> Option<(u64, u64)>> = OnceLock::new();
+pub fn on_console_size(f: fn(&D3D12_RESOURCE_DESC1) -> Option<(u64, u64)>) {
+    if CONSOLE_SIZE.set(f).is_err() {
+        host::stop!("gfx: on_console_size registered twice");
+    }
+}
+static CONSOLE_SIZES: host::Counter = host::Counter::new("gfx: allocation sizes answered in the console layout (stream's)");
+
 static ALLOCATION_INFO: host::Counter = host::Counter::new("gfx: resource allocation sizes asked (slot 25)");
 
 // exe: X-113 (the same return form as slot 26); C-07 (open: lane X to confirm the sites)
@@ -1212,10 +1252,22 @@ unsafe extern "system" fn dev_allocation_info(out: *mut D3D12_RESOURCE_ALLOCATIO
         .into_iter()
         .map(|d| {
             let d1 = pc_desc1(&D3D12_RESOURCE_DESC1 { Flags: d.Flags, ..Default::default() });
-            D3D12_RESOURCE_DESC { Flags: d1.Flags, ..d }
+            D3D12_RESOURCE_DESC { Flags: d1.Flags, Layout: pc_layout(d.Dimension, d.Layout), ..d }
         })
         .collect();
     unsafe { *out = typed::<ID3D12Device>(this).GetResourceAllocationInfo(0, &ds) };
+    // A texture stream reads in the console layout: the console's own size (the game packs its
+    // textures by it); the rest keep the PC's answer.
+    if let (Some(f), [d]) = (CONSOLE_SIZE.get(), unsafe { params(descs, n) }.as_slice()) {
+        let d1 = D3D12_RESOURCE_DESC1 {
+            Dimension: d.Dimension, Alignment: d.Alignment, Width: d.Width, Height: d.Height, DepthOrArraySize: d.DepthOrArraySize, MipLevels: d.MipLevels,
+            Format: d.Format, SampleDesc: d.SampleDesc, Layout: d.Layout, Flags: d.Flags, ..Default::default()
+        };
+        if let Some((bytes, align)) = f(&d1) {
+            CONSOLE_SIZES.hit();
+            unsafe { *out = D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: bytes, Alignment: align } };
+        }
+    }
     if ALLOCATION_INFO.get() <= 16 {
         let a = unsafe { *out };
         let d = ds.first().copied().unwrap_or_default();
@@ -1331,10 +1383,42 @@ fn give_hooked(o: *mut Obj, real: &ID3D12Resource, hooked: Option<(usize, u64)>)
     }
 }
 
+// exe: X-426, X-427
+/// Slot 108, GetResourceAllocationInfo2's shape in slot 25's return form: (return buffer, device,
+/// mask 1, count 1, D3D12_RESOURCE_DESC1 (its first 0x38 bytes are a D3D12_RESOURCE_DESC), one
+/// D3D12_RESOURCE_ALLOCATION_INFO1) -> return buffer. The game always passes one description.
+unsafe extern "system" fn dev_allocation_info1(out: *mut D3D12_RESOURCE_ALLOCATION_INFO, this: *mut c_void, mask: u32, n: u32, descs: *const D3D12_RESOURCE_DESC, infos: *mut D3D12_RESOURCE_ALLOCATION_INFO1) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
+    if n != 1 {
+        host::log!("gfx: slot 108 with {n} descriptions");
+        host::stop!("gfx: slot 108 with several descriptions (their stride is not confirmed: C-12)");
+    }
+    let r = unsafe { dev_allocation_info(out, this, mask, n, descs) };
+    if !infos.is_null() {
+        let a = unsafe { *out };
+        unsafe { *infos = D3D12_RESOURCE_ALLOCATION_INFO1 { Offset: 0, Alignment: a.Alignment, SizeInBytes: a.SizeInBytes } };
+    }
+    r
+}
+
+// Lane X (orchestrator, 2026-11-27): on device removal the game calls device +0x190 with two
+// handlers, then +0x420(3). Neither is answered yet: each stops with a clear line.
+unsafe extern "system" fn dev_removal_handlers(_this: *mut c_void, a: usize, b: usize) -> HRESULT {
+    host::log!("gfx: the game is handling a device removal (device slot 50, handlers {a:#x} {b:#x}); reason {:?}", device().map(|d| unsafe { d.GetDeviceRemovedReason() }));
+    host::stop!("gfx: the device was removed (the game's removal path, device slot 50, is not answered)");
+}
+unsafe extern "system" fn dev_removal_step(_this: *mut c_void, step: u32) -> HRESULT {
+    host::log!("gfx: the game is handling a device removal (device slot 132, {step}); reason {:?}", device().map(|d| unsafe { d.GetDeviceRemovedReason() }));
+    host::stop!("gfx: the device was removed (the game's removal path, device slot 132, is not answered)");
+}
+
 // exe: C-01#14
 unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, desc: *const D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, clear: *const D3D12_CLEAR_VALUE, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     note(Kind::Resource, riid);
     let mut real = std::ptr::null_mut();
+    let pd = unsafe { *desc };
+    let flags1 = pc_desc1(&D3D12_RESOURCE_DESC1 { Flags: pd.Flags, ..Default::default() }).Flags;
+    let pd = D3D12_RESOURCE_DESC { Flags: flags1, Layout: pc_layout(pd.Dimension, pd.Layout), ..pd };
+    let desc = &pd as *const D3D12_RESOURCE_DESC;
     let hr = unsafe {
         let (v, r) = pc::<ID3D12Device>(this);
         (v.CreateCommittedResource)(r, props, flags, desc, state, clear, &ID3D12Resource::IID, &mut real)
@@ -1374,10 +1458,24 @@ fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
             host::log!("gfx: console resource flags {extra:#x} dropped (no PC meaning)");
         }
     }
-    // exe: X-346..X-349. Console texture layouts are 0x100 | the console's tiling mode; on the PC the
-    // driver picks the layout.
-    let layout = if d.Layout.0 >= 0x100 { D3D12_TEXTURE_LAYOUT_UNKNOWN } else { d.Layout };
-    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(d.Flags.0 & PC_RESOURCE_FLAGS), Layout: layout, ..*d }
+    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(d.Flags.0 & PC_RESOURCE_FLAGS), Layout: pc_layout(d.Dimension, d.Layout), ..*d }
+}
+
+// exe: X-346..X-349
+/// A texture's layout on the PC: the console's (0x100 | its tiling mode, and the small values the
+/// game writes after asking XG) mean its own tiling, which the PC driver chooses itself; a
+/// buffer keeps row-major.
+fn pc_layout(dim: D3D12_RESOURCE_DIMENSION, l: D3D12_TEXTURE_LAYOUT) -> D3D12_TEXTURE_LAYOUT {
+    if dim == D3D12_RESOURCE_DIMENSION_BUFFER || l == D3D12_TEXTURE_LAYOUT_UNKNOWN {
+        return l;
+    }
+    static SEEN: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap();
+    if !seen.contains(&l.0) {
+        seen.push(l.0);
+        host::log!("gfx: console texture layout {:#x} made the driver's choice", l.0);
+    }
+    D3D12_TEXTURE_LAYOUT_UNKNOWN
 }
 
 // exe: X-215
@@ -1565,7 +1663,11 @@ fn tell_gpu_use(u: GpuUse) {
 enum AtHome {
     Buffer(mem::GpuHome),
     Texture(ID3D12Resource),
+    /// Skip mode (diag): a texture view at an address with no texture there, made a null view.
+    NoTexture,
 }
+
+static NULL_TEXTURE_VIEWS: host::Counter = host::Counter::new("gfx: texture views at an address with no texture there (null views: skip mode)");
 
 /// The home of a view at a game address, given the description of what lies there (lane E is
 /// told first for the streaming window).
@@ -1575,7 +1677,7 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64) -> AtHome {
     }
     if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         tell_gpu_use(GpuUse::Buffer { va: addr, len: r.Width });
-        return match mem::ring_home(addr as usize).or_else(|| mem::home(addr)) {
+        return match mem::home(addr) {
             Some(h) => AtHome::Buffer(h),
             None => {
                 host::log!("gfx: a view at {addr:#x} ({} bytes) has no home", r.Width);
@@ -1588,11 +1690,24 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64) -> AtHome {
         Format: r.Format, SampleDesc: r.SampleDesc, Layout: r.Layout, Flags: r.Flags, ..Default::default()
     };
     tell_gpu_use(GpuUse::Texture { va: addr, desc: desc1 });
+    let texture_home = |h: &Option<mem::GpuHome>| h.as_ref().is_some_and(|h| h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == r.Dimension);
+    // Outside the streaming window too (a texture the processor writes, console tiled): stream
+    // makes the card texture and its home (agreed with lane E).
+    if let Some(&(lo, hi, f)) = GPU_USE.get() {
+        if !(lo..hi).contains(&addr) && !texture_home(&mem::home(addr)) {
+            f(GpuUse::Texture { va: addr, desc: desc1 });
+        }
+    }
     match mem::home(addr) {
         Some(h) if h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == r.Dimension => AtHome::Texture(h.resource),
         h => {
-            host::log!("gfx: a texture view at {addr:#x} ({}x{} format {}): home {:?}", r.Width, r.Height, r.Format.0, h.map(|h| (h.offset, unsafe { h.resource.GetDesc() }.Dimension.0)));
-            host::stop!("gfx: a texture view at a GPU address whose home is not that texture");
+            host::log!("gfx: a texture view at {addr:#x} ({}x{} format {} layout {:#x}): home {:?}", r.Width, r.Height, r.Format.0, r.Layout.0, h.map(|h| (h.offset, unsafe { h.resource.GetDesc() }.Dimension.0)));
+            if !programs::skip_missing() {
+                host::stop!("gfx: a texture view at a GPU address whose home is not that texture");
+            }
+            NULL_TEXTURE_VIEWS.hit();
+            host::meter::count("gfx: texture views with no texture (null views)", 1, true);
+            AtHome::NoTexture
         }
     }
 }
@@ -1621,6 +1736,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
             unsafe { dev.CreateShaderResourceView(&home.resource, Some(&raw_srv(first, n)), h) }
         }
         AtHome::Texture(t) => unsafe { dev.CreateShaderResourceView(&t, Some(&v), h) },
+        AtHome::NoTexture => unsafe { dev.CreateShaderResourceView(None, Some(&D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format(v.Format), ..v }), h) },
     }
 }
 
@@ -1652,6 +1768,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             unsafe { dev.CreateUnorderedAccessView(&home.resource, None, Some(&raw_uav(first, n)), h) }
         }
         AtHome::Texture(t) => unsafe { dev.CreateUnorderedAccessView(&t, None, Some(&v), h) },
+        AtHome::NoTexture => unsafe { dev.CreateUnorderedAccessView(None, None, Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(v.Format), ..v }), h) },
     }
 }
 
@@ -1664,6 +1781,53 @@ unsafe extern "system" fn dev_create_pipeline(this: *mut c_void, desc: *const [u
     let stream = unsafe { std::slice::from_raw_parts(ptr as *const u8, size as usize) };
     let root = real_of(u64::from_le_bytes(stream[8..16].try_into().unwrap()) as *mut c_void);
     let o = match programs::make(unsafe { typed::<ID3D12Device>(this) }, stream, root) {
+        Ok(p) => wrap(Kind::Pipeline, p),
+        Err(lacks) => {
+            let o = wrap_raw(Kind::Pipeline, std::ptr::null_mut());
+            let _ = pre(o as *mut c_void).lacks.set(lacks);
+            o
+        }
+    };
+    unsafe { *out = o as *mut c_void };
+    S_OK
+}
+
+static CACHED_COMPUTE: host::Counter = host::Counter::new("gfx: compute pipelines asked from the game's cached descriptions (slot 67: answered failed, the game falls back to slot 62)");
+
+// exe: X-411, X-412, X-413, X-414, X-415
+/// Slot 67: (device, the game's cached console description, IID, out) -> HRESULT. The console's
+/// own form of a cached pipeline; when it fails the game makes the pipeline through slot 62 from
+/// the standard description with the program's container, which gfx answers like slot 86.
+unsafe extern "system" fn dev_cached_compute(_this: *mut c_void, _desc: *const u8, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    CACHED_COMPUTE.hit();
+    if !out.is_null() {
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    E_FAIL
+}
+
+static CACHED_GRAPHICS: host::Counter = host::Counter::new("gfx: graphics pipelines asked from the game's cached descriptions (slot 57: answered failed, the game falls back to slot 86)");
+
+// exe: X-420, X-421 (a failure skips the pre-warm only; the pipeline is made at first use, slot 86)
+/// Slot 57: slot 67's graphics twin, (device, the game's cached console description, IID, out).
+unsafe extern "system" fn dev_cached_graphics(_this: *mut c_void, _desc: *const u8, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    CACHED_GRAPHICS.hit();
+    if !out.is_null() {
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    E_FAIL
+}
+
+// exe: X-415
+/// Slot 62: (device, D3D12_COMPUTE_PIPELINE_STATE_DESC {root signature, CS container, node mask
+/// 1}, 0, 0, IID, out) -> HRESULT: a compute pipeline from its converted program (programs.rs).
+unsafe extern "system" fn dev_create_compute(this: *mut c_void, desc: *const D3D12_COMPUTE_PIPELINE_STATE_DESC, _a: usize, _b: usize, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    note(Kind::Pipeline, riid);
+    let d = unsafe { &*desc };
+    let root_obj = unsafe { std::ptr::read(&d.pRootSignature as *const _ as *const *mut c_void) };
+    let real_root = (!real_of(root_obj).is_null()).then(|| unsafe { typed::<ID3D12RootSignature>(root_obj).clone() });
+    let cs = unsafe { std::slice::from_raw_parts(d.CS.pShaderBytecode as *const u8, d.CS.BytecodeLength) };
+    let o = match programs::make_compute(unsafe { typed::<ID3D12Device>(this) }, cs, real_root) {
         Ok(p) => wrap(Kind::Pipeline, p),
         Err(lacks) => {
             let o = wrap_raw(Kind::Pipeline, std::ptr::null_mut());
@@ -1719,6 +1883,7 @@ unsafe extern "system" fn probe<const S: usize>(a: usize, b: usize, c: usize, d:
     host::stop!("gfx: a device slot probed for its arguments (see the log line before)");
 }
 
+static IN_PLACE_TEXTURES: host::Counter = host::Counter::new("gfx: slot-133 textures over in-place game memory given a card texture as home");
 static STREAMED: host::Counter = host::Counter::new("gfx: slot-133 textures that are stream's (its home at the address)");
 static STREAMED_BARRIERS: host::Counter = host::Counter::new("gfx: barriers dropped on streamed textures (they stay common)");
 
@@ -1729,6 +1894,11 @@ static STREAMED_BARRIERS: host::Counter = host::Counter::new("gfx: barriers drop
 // facts table, from which converted shaders index and convert themselves.
 
 static RAW_VIEWS: host::Counter = host::Counter::new("gfx: buffer views made raw over their bytes (with remainder and facts)");
+
+/// A null view needs a format (a typeless one is refused): the view's own, else R8G8B8A8.
+fn pc_format(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
+    if f.0 == 0 { windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM } else { f }
+}
 
 /// A buffer view's element bytes (raw 4, structured its stride, typed its format's).
 fn srv_elem(v: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
@@ -1741,20 +1911,18 @@ fn uav_elem(v: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> u64 {
 }
 
 /// The raw view over `bytes` from byte `off` of a real buffer with `left` bytes from there: its
-/// first 4-byte element, element count and remainder. A view past `left` (X-216: the game's raw
-/// view over the whole graphics heap buffer, which spans several homes) is cut there, a counted
-/// stub.
+/// first 4-byte element, element count and remainder. A view past `left` is a named stop.
 fn raw_span(off: u64, left: u64, bytes: u64) -> (u64, u32, u32) {
     let rem = off % 16;
     if rem % 4 != 0 {
         host::log!("gfx: a buffer view at byte {off:#x} of its buffer");
         host::stop!("gfx: a buffer view off the 4-byte line (no raw view reaches it)");
     }
-    let mut bytes = bytes;
+    // exe: X-416. The game addresses its whole graphics-heap buffer by view offset (81 sites) and
+    // hands those offsets to shaders: a view cut short would be wrong on every draw.
     if bytes > left {
-        host::log!("gfx: a buffer view of {bytes} bytes cut to the {left} its home holds");
-        host::stub!("gfx: a buffer view past its home's end (cut at the home's end)");
-        bytes = left;
+        host::log!("gfx: a buffer view of {bytes} bytes over a home that holds {left}");
+        host::stop!("gfx: a buffer view across homes (its buffer must be one real resource: X-416)");
     }
     RAW_VIEWS.hit();
     ((off - rem) / 4, (rem + bytes).div_ceil(4).max(1) as u32, rem as u32)
@@ -1783,6 +1951,7 @@ fn set_view_remainder(game: usize, rem: u32) {
     views::set_remainder(game, rem);
 }
 
+static TEXTURE_MAPS: host::Counter = host::Counter::new("gfx: textures the processor maps (X-393)");
 static MADE_AT: host::Counter = host::Counter::new("gfx: resources made at a game address (slot 133)");
 
 // exe: X-210, X-212, X-214, X-216, X-217
@@ -1807,6 +1976,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     }
     let mut real = std::ptr::null_mut();
     let mut parts = None;
+    let mut own_home = 0u64;
     // A streamed texture: `stream` made it at the use above and registered it as the address's home.
     let streamed = match mem::home(va) {
         Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == d.Dimension => Some(h.resource),
@@ -1852,6 +2022,18 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
                 }
                 Err(e) => e.code(),
             },
+            // A texture over game memory mem keeps in place (the write-only pool: targets the
+            // game makes there): a card texture of ours as the address's home, gone at release.
+            None if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && mem::home(va).is_some() => {
+                IN_PLACE_TEXTURES.hit();
+                let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut real) };
+                if hr.is_ok() {
+                    mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
+                    own_home = len;
+                }
+                hr
+            }
             None => match mem::home(va) {
             // A buffer inside one home: that home's buffer from the address's offset.
             Some(h) if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && h.contiguous >= d.Width => {
@@ -1877,6 +2059,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     let o = wrap(Kind::Resource, unsafe { ID3D12Resource::from_raw(real) });
     pre(o as *mut c_void).at.store(va, Relaxed);
     pre(o as *mut c_void).streamed.store(is_streamed, Relaxed);
+    pre(o as *mut c_void).own_home.store(own_home, Relaxed);
     if let Some(ps) = parts {
         let _ = pre(o as *mut c_void).parts.set(ps);
     }
@@ -2107,6 +2290,13 @@ unsafe extern "system" fn heap_gpu_start(this: *mut c_void) -> u64 {
     unsafe { typed::<ID3D12DescriptorHeap>(this).GetGPUDescriptorHandleForHeapStart().ptr }
 }
 unsafe extern "system" fn resource_map(this: *mut c_void, sub: u32, range: *const D3D12_RANGE, out: *mut *mut c_void) -> HRESULT {
+    // exe: X-393. The game maps textures to read or write them at the console's (XG) offsets, in its
+    // swizzle; the PC texture has the driver's layout, so those bytes need stream's conversion.
+    if unsafe { typed::<ID3D12Resource>(this).GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        TEXTURE_MAPS.hit();
+        host::log!("gfx: the processor maps a texture (subresource {sub}) at a game address {:#x}", pre(this).at.load(Relaxed));
+        host::stop!("gfx: the processor maps a texture (its bytes are at the console's XG offsets: a conversion is needed, X-393)");
+    }
     // A split resource is the game's own memory where the processor reaches it.
     if is_split(this) {
         if !out.is_null() {
@@ -2172,6 +2362,11 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     p.held.lock().unwrap().clear();
     p.compute_root.store(std::ptr::null_mut(), Relaxed);
     p.pipeline.store(pipeline, Relaxed);
+    {
+        let mut d = p.draw.lock().unwrap();
+        d.reset();
+        d.vbs = Default::default();
+    }
     let hr = unsafe {
         let (v, r) = pc::<List>(this);
         (v.Reset)(r, real_of(alloc), real_of(pipeline))
@@ -2186,6 +2381,66 @@ fn cursor_moved(list: *const u8) -> Option<(u64, u64)> {
     let (w, e) = unsafe { (*(list.add(0x18) as *const u64), *(list.add(0x30) as *const u64)) };
     (w != 0 || e != 0).then_some((w, e))
 }
+/// Before a draw: the converted vertex programs' constants (draw.rs), when the signature has them.
+fn draw_constants(list: *mut c_void, s2: u32, v0_bias: u32) {
+    let Some(i) = root_info(pre(list).graphics_root.load(Relaxed)).and_then(|r| r.draw) else { return };
+    let at = draw::constants(list, &mut pre(list).draw.lock().unwrap(), s2, v0_bias);
+    if let Some(at) = at {
+        unsafe {
+            let (v, r) = pc::<List>(list);
+            (v.SetGraphicsRootConstantBufferView)(r, i, at)
+        }
+    }
+}
+
+/// A game address the card reads (index and vertex buffers): its home's card address.
+fn card_address(addr: u64) -> u64 {
+    if addr == 0 {
+        return 0;
+    }
+    match mem::home(addr) {
+        Some(h) => h.gpu,
+        None => {
+            host::log!("gfx: a buffer bound at {addr:#x} has no home");
+            host::stop!("gfx: an index or vertex buffer at an address with no home");
+        }
+    }
+}
+
+// exe: C-01#17 (list slots 47, 48 = Direct3D 12's 43, 44)
+/// Slot 47, IASetIndexBuffer: the index buffer at its home (input assembly stays real: a
+/// DrawIndexed program's vertex index is the raw index).
+unsafe extern "system" fn list_index_buffer(this: *mut c_void, v: *const D3D12_INDEX_BUFFER_VIEW) {
+    let real = (!v.is_null()).then(|| {
+        let mut d = unsafe { *v };
+        d.BufferLocation = card_address(d.BufferLocation);
+        d
+    });
+    unsafe {
+        let (vt, r) = pc::<List>(this);
+        (vt.IASetIndexBuffer)(r, real.as_ref().map_or(std::ptr::null(), |d| d as *const _))
+    }
+}
+/// Slot 48, IASetVertexBuffers(start, count, views): kept for the draw constants (draw.rs), and
+/// bound at their homes for the input layout the stream declares.
+unsafe extern "system" fn list_vertex_buffers(this: *mut c_void, start: u32, n: u32, views: *const D3D12_VERTEX_BUFFER_VIEW) {
+    let vs = if views.is_null() { vec![D3D12_VERTEX_BUFFER_VIEW::default(); n as usize] } else { unsafe { params(views, n) } };
+    {
+        let mut d = pre(this).draw.lock().unwrap();
+        for (k, v) in vs.iter().enumerate() {
+            let slot = start as usize + k;
+            if slot < draw::SLOTS {
+                d.vbs[slot] = draw::Vb { addr: v.BufferLocation, size: v.SizeInBytes, stride: v.StrideInBytes };
+            }
+        }
+    }
+    let real: Vec<D3D12_VERTEX_BUFFER_VIEW> = vs.iter().map(|v| D3D12_VERTEX_BUFFER_VIEW { BufferLocation: card_address(v.BufferLocation), ..*v }).collect();
+    unsafe {
+        let (vt, r) = pc::<List>(this);
+        (vt.IASetVertexBuffers)(r, start, n, real.as_ptr())
+    }
+}
+
 static CURSOR_CHECKS: host::Counter = host::Counter::new("gfx: list draws, dispatches and closes with the packet cursor checked unmoved");
 
 // exe: X-230
@@ -2205,6 +2460,7 @@ unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, f
     if let Some(l) = lacking(this) {
         return programs::skipped(l, false);
     }
+    draw_constants(this, first, first);
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.DrawInstanced)(r, verts, insts, first, first_inst)
@@ -2215,6 +2471,7 @@ unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: 
     if let Some(l) = lacking(this) {
         return programs::skipped(l, false);
     }
+    draw_constants(this, base as u32, 0);
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.DrawIndexedInstanced)(r, idx, insts, first, base, first_inst)
@@ -2362,6 +2619,9 @@ unsafe extern "system" fn list_compute_root_signature(this: *mut c_void, s: *mut
         if let (Some(i), Some(va)) = (root_info(s).and_then(|i| i.facts), views::facts_va()) {
             (v.SetComputeRootShaderResourceView)(r, i, va);
         }
+        if let (Some(i), Some(va)) = (root_info(s).and_then(|i| i.slots), views::slot_table_va()) {
+            (v.SetComputeRootShaderResourceView)(r, i, va);
+        }
     }
 }
 // exe: C-01#17
@@ -2374,6 +2634,9 @@ unsafe extern "system" fn list_graphics_root_signature(this: *mut c_void, s: *mu
             (v.SetGraphicsRootShaderResourceView)(r, i, va);
         }
         if let (Some(i), Some(va)) = (root_info(s).and_then(|i| i.facts), views::facts_va()) {
+            (v.SetGraphicsRootShaderResourceView)(r, i, va);
+        }
+        if let (Some(i), Some(va)) = (root_info(s).and_then(|i| i.slots), views::slot_table_va()) {
             (v.SetGraphicsRootShaderResourceView)(r, i, va);
         }
     }
@@ -2425,10 +2688,6 @@ fn root_view_address(addr: u64) -> u64 {
     if addr == 0 {
         return 0;
     }
-    // Constants in the graphics heap's chunks: their ring place (lane B, PLAN section 5).
-    if let Some(h) = mem::ring_home(addr as usize) {
-        return h.gpu;
-    }
     let Some(home) = mem::home(addr) else {
         host::log!("gfx: root constant buffer at {addr:#x} has no home");
         host::stop!("gfx: a root constant buffer at an address with no home");
@@ -2438,6 +2697,32 @@ fn root_view_address(addr: u64) -> u64 {
         host::stop!("gfx: a root constant buffer off the 4-byte line");
     }
     home.gpu
+}
+/// Slots 43-46, SetCompute/GraphicsRootShaderResourceView and ...UnorderedAccessView(root,
+/// address): the game's address made the card address of its home (the ring place first).
+unsafe extern "system" fn list_compute_root_srv(this: *mut c_void, root: u32, addr: u64) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.SetComputeRootShaderResourceView)(r, root, root_view_address(addr))
+    }
+}
+unsafe extern "system" fn list_graphics_root_srv(this: *mut c_void, root: u32, addr: u64) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.SetGraphicsRootShaderResourceView)(r, root, root_view_address(addr))
+    }
+}
+unsafe extern "system" fn list_compute_root_uav(this: *mut c_void, root: u32, addr: u64) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.SetComputeRootUnorderedAccessView)(r, root, root_view_address(addr))
+    }
+}
+unsafe extern "system" fn list_graphics_root_uav(this: *mut c_void, root: u32, addr: u64) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.SetGraphicsRootUnorderedAccessView)(r, root, root_view_address(addr))
+    }
 }
 /// Slots 41/42, SetCompute/GraphicsRootConstantBufferView(root, address): raw root SRVs (roots.rs).
 unsafe extern "system" fn list_compute_root_cbv(this: *mut c_void, root: u32, addr: u64) {

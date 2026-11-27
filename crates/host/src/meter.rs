@@ -147,6 +147,22 @@ pub fn count(name: &'static str, n: u64, left_out: bool) {
     }
 }
 
+/// Named levels: (name, latest, maximum).
+static GAUGES: Mutex<Vec<(&'static str, f64, f64)>> = Mutex::new(Vec::new());
+
+/// The latest value of a named level (megabytes of card memory in use, a budget): shown on
+/// the per-second line; the scorecard keeps the last value and the maximum.
+pub fn gauge(name: &'static str, value: f64) {
+    let mut g = GAUGES.lock().unwrap_or_else(|e| e.into_inner());
+    match g.iter_mut().find(|x| x.0 == name) {
+        Some(x) => {
+            x.1 = value;
+            x.2 = x.2.max(value);
+        }
+        None => g.push((name, value, value)),
+    }
+}
+
 fn frame(m: &mut Meter, now: Instant) {
     let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / 1e6;
     let mut f = Frame { card: m.card, rt: m.rt, wait: take(&OURS_WAIT), left_out: LEFT_OUT.swap(0, Ordering::Relaxed), ..Default::default() };
@@ -222,7 +238,10 @@ pub(crate) fn start() {
                 let now = process_ms();
                 let counts: Vec<String> = COUNTS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().filter(|x| x.2 > 0).map(|x| format!("{} {}", x.0, std::mem::take(&mut x.2))).collect();
                 let counts = if counts.is_empty() { String::new() } else { format!(", counts [{}]", counts.join(", ")) };
-                let l = (!new.is_empty()).then(|| format!("{}, process processor ms/s {:.0}{counts}", summary(new), now - cpu));
+                let sleeps = crate::timer::line();
+                let gauges: Vec<String> = GAUGES.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|x| format!("{} {:.0}", x.0, x.1)).collect();
+                let sleeps = if gauges.is_empty() { sleeps } else { format!("{sleeps}, gauges [{}]", gauges.join(", ")) };
+                let l = (!new.is_empty()).then(|| format!("{}, process processor ms/s {:.0}{counts}{sleeps}", summary(new), now - cpu));
                 cpu = now;
                 m.line_from = m.frames.len();
                 l
@@ -259,20 +278,24 @@ pub(crate) fn scorecard() {
     let named: Vec<(&'static str, u64, bool)> = COUNTS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|x| (x.0, x.1, x.3)).collect();
     let left_frames = fs.iter().filter(|f| f.left_out > 0).count();
     let left_total: u64 = named.iter().filter(|x| x.2).map(|x| x.1).sum();
+    let sl = crate::timer::totals();
+    let gauges: Vec<(&'static str, f64, f64)> = GAUGES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let counts = crate::counters();
     let num = |x: f64| if x.is_finite() { format!("{x:.3}") } else { "null".into() };
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let json = format!(
-        "{{\n  \"run\": \"{}\",\n  \"seconds\": {:.1},\n  \"process_processor_ms_per_s\": {},\n  \"frames\": {},\n  \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"worst\": {} }},\n  \"settled\": {{ \"first_half_median\": {}, \"second_half_median\": {}, \"within_5_percent\": {} }},\n  \"share_within_40ms\": {},\n  \"pacing_share_33ms_2ms\": {},\n  \"card_reports\": {},\n  \"card_ms\": {{ \"median\": {}, \"rt_median\": {} }},\n  \"ours_ms_per_frame\": {{ {} }},\n  \"labels\": {{ \"card\": {}, \"processor\": {}, \"ours\": {} }},\n  \"left_out\": {{ \"total\": {}, \"frames\": {}, \"complete\": {} }},\n  \"named\": {{ {} }},\n  \"counts\": {{ {} }}\n}}\n",
+        "{{\n  \"run\": \"{}\",\n  \"seconds\": {:.1},\n  \"process_processor_ms_per_s\": {},\n  \"frames\": {},\n  \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"worst\": {} }},\n  \"settled\": {{ \"first_half_median\": {}, \"second_half_median\": {}, \"within_5_percent\": {} }},\n  \"share_within_40ms\": {},\n  \"pacing_share_33ms_2ms\": {},\n  \"card_reports\": {},\n  \"card_ms\": {{ \"median\": {}, \"rt_median\": {} }},\n  \"ours_ms_per_frame\": {{ {} }},\n  \"labels\": {{ \"card\": {}, \"processor\": {}, \"ours\": {} }},\n  \"game_sleeps\": {{ \"calls\": {}, \"of_0_ms\": {}, \"asked_ms\": {:.1}, \"took_ms\": {:.1} }},\n  \"left_out\": {{ \"total\": {}, \"frames\": {}, \"complete\": {} }},\n  \"named\": {{ {} }},\n  \"gauges\": {{ {} }},\n  \"counts\": {{ {} }}\n}}\n",
         esc(&run.to_string_lossy()), secs, num(cpu / secs.max(1e-9)), fs.len(), num(median), num(p99), num(worst), num(first), num(second), settled, num(within40), num(paced), card_reports,
         num(pct(&mut card, 0.5)), num(pct(&mut rt, 0.5)),
         ours.iter().map(|(k, v)| format!("\"{k}\": {}", num(*v))).collect::<Vec<_>>().join(", "),
         num(share(Label::Card)), num(share(Label::Processor)), num(share(Label::Ours)),
+        sl.0, sl.1, sl.2, sl.3,
         left_total, left_frames, left_total == 0,
         named.iter().map(|(k, v, _)| format!("\"{}\": {v}", esc(k))).collect::<Vec<_>>().join(", "),
+        gauges.iter().map(|(k, v, m)| format!("\"{}\": {{ \"last\": {}, \"max\": {} }}", esc(k), num(*v), num(*m))).collect::<Vec<_>>().join(", "),
         counts.iter().map(|(k, v)| format!("\"{}\": {v}", esc(k))).collect::<Vec<_>>().join(", "));
     let md = format!(
-        "# Scorecard: {}\n\n{:.1} s, {} frames presented; card times reported {} times.\n\n| What | Value |\n|---|---|\n| Frame ms median / p99 / worst | {} / {} / {} |\n| Settled (median of each half within 5 %) | {} ({} / {}) |\n| Frames at 40 ms or less | {} |\n| Presents within 2 ms of 33.3 ms | {} |\n| Card ms median (ray tracing) | {} ({}) |\n| Ours, ms a frame | {} |\n| Processor ms a second, whole process (game and ours, every thread) | {} |\n| Labels card / processor / ours | {} / {} / {} |\n| Complete (0 left out) | {} ({} left out in {} frames) |\n\n## Named counts\n\n{}\n\n## Counts\n\n{}\n",
+        "# Scorecard: {}\n\n{:.1} s, {} frames presented; card times reported {} times.\n\n| What | Value |\n|---|---|\n| Frame ms median / p99 / worst | {} / {} / {} |\n| Settled (median of each half within 5 %) | {} ({} / {}) |\n| Frames at 40 ms or less | {} |\n| Presents within 2 ms of 33.3 ms | {} |\n| Card ms median (ray tracing) | {} ({}) |\n| Ours, ms a frame | {} |\n| Processor ms a second, whole process (game and ours, every thread) | {} |\n| Labels card / processor / ours | {} / {} / {} |\n| Complete (0 left out) | {} ({} left out in {} frames) |\n| Game sleeps (of 0 ms; asked, took) | {} ({}; {:.1} ms, {:.1} ms) |\n\n## Named counts\n\n{}\n\n## Gauges (last, max)\n\n{}\n\n## Counts\n\n{}\n",
         run.to_string_lossy(), secs, fs.len(), card_reports, num(median), num(p99), num(worst),
         if settled { "yes" } else { "no" }, num(first), num(second), num(within40), num(paced),
         num(pct(&mut card, 0.5)), num(pct(&mut rt, 0.5)),
@@ -280,7 +303,9 @@ pub(crate) fn scorecard() {
         num(cpu / secs.max(1e-9)),
         num(share(Label::Card)), num(share(Label::Processor)), num(share(Label::Ours)),
         if left_total == 0 { "yes" } else { "no" }, left_total, left_frames,
+        sl.0, sl.1, sl.2, sl.3,
         named.iter().map(|(k, v, lo)| format!("- {v} {k}{}", if *lo { " (left out)" } else { "" })).collect::<Vec<_>>().join("\n"),
+        gauges.iter().map(|(k, v, m)| format!("- {k}: {} ({})", num(*v), num(*m))).collect::<Vec<_>>().join("\n"),
         counts.iter().map(|(k, v)| format!("- {v} {k}")).collect::<Vec<_>>().join("\n"));
     let dir = crate::paths::logs_dir();
     let _ = std::fs::create_dir_all(&dir);

@@ -61,6 +61,9 @@ pub struct Pool {
     pub graphics_pages: u64,
     pub sends: u64,
     pub sent_bytes: u64,
+    /// Graphics pages whose every block has arrived and whose every range has been sent since:
+    /// from here the card reads its copies and never these pages (for mem's residue census).
+    sent_pages: Vec<u32>,
 }
 
 impl Pool {
@@ -77,6 +80,7 @@ impl Pool {
             graphics_pages: 0,
             sends: 0,
             sent_bytes: 0,
+            sent_pages: Vec::new(),
         }
     }
 
@@ -225,7 +229,7 @@ impl Pool {
     }
 
     /// Every 4 KiB block of the span is in the GPU view and has its bytes.
-    fn complete(&self, gpu: u64, len: u64) -> bool {
+    pub fn complete(&self, gpu: u64, len: u64) -> bool {
         let (lo, hi) = (gpu - self.gpu_base, gpu - self.gpu_base + len);
         (lo / BLOCK..hi.div_ceil(BLOCK)).all(|b| {
             let t = self.tiles[(b * BLOCK / TILE) as usize];
@@ -248,6 +252,19 @@ impl Pool {
         self.ranges.get_mut(&id).unwrap().sent = true;
         self.sends += 1;
         self.sent_bytes += len;
+        // The card copy is made from the processor's bytes before `send` returns.
+        for t in self.tiles_of(gpu, len) {
+            let tile = self.tiles[t as usize];
+            let all_sent = self.by_tile.get(&t).into_iter().flatten().all(|r| self.ranges.get(r).is_some_and(|r| r.sent));
+            if tile.gpu && tile.arrived == u16::MAX && all_sent {
+                self.sent_pages.push(tile.page);
+            }
+        }
+    }
+
+    /// The pages found fully sent since the last call (the game's page indexes in the pool).
+    pub fn take_sent_pages(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.sent_pages)
     }
 }
 
@@ -346,5 +363,12 @@ mod tests {
         pool.arrived(&[1, 6], 15 * BLOCK, 2 * BLOCK, &view, &mut card);
         assert_eq!(card.0[2], "send 3 at 0x70000f000, 8192 bytes, first 0");
         assert_eq!(card.0.len(), 3, "ranges 1 and 2 were not touched");
+        // Page 6 has only its first block: not fully sent. Page 1: its other blocks arrive, so
+        // every block is there and its three ranges are sent; reported once range 3 goes again.
+        assert!(pool.take_sent_pages().is_empty());
+        pool.arrived(&[1], 5 * BLOCK, 10 * BLOCK, &view, &mut card);
+        assert!(pool.take_sent_pages().is_empty(), "no range over the new blocks: nothing sent, nothing reported");
+        pool.arrived(&[1], 15 * BLOCK, BLOCK, &view, &mut card);
+        assert_eq!(pool.take_sent_pages(), [1]);
     }
 }
