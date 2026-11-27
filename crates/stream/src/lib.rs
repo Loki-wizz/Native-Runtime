@@ -8,9 +8,6 @@ pub mod pool;
 
 use std::ffi::c_void;
 
-extern "system" fn dstorage_get_factory() -> i32 {
-    host::stop!("stream: DStorageGetFactory")
-}
 extern "system" fn xg_create_texture_computer() -> i32 {
     host::stop!("stream: XGCreateTextureComputer")
 }
@@ -20,7 +17,7 @@ extern "system" fn xg_suggest_swizzle_mode() -> i32 {
 
 // exe: X-101 (the three console-only imports of this crate)
 static EXPORTS: [host::Export; 3] = [
-    host::Export { dll: "XCRDAPI.dll", name: "DStorageGetFactory", addr: dstorage_get_factory as *const c_void },
+    host::Export { dll: "XCRDAPI.dll", name: "DStorageGetFactory", addr: dstorage::get_factory as *const c_void },
     host::Export { dll: "xg_xs.dll", name: "XGCreateTextureComputer", addr: xg_create_texture_computer as *const c_void },
     host::Export { dll: "xg_xs.dll", name: "XGSuggestSwizzleMode", addr: xg_suggest_swizzle_mode as *const c_void },
 ];
@@ -123,6 +120,25 @@ mod real {
             cases.len(),
             bytes_out as f64 / took.as_secs_f64() / 1e6
         );
+    }
+
+    /// A request's option word picks the decoder: one real chunk of every kind, through it.
+    #[test]
+    fn real_chunks_through_the_option_word() {
+        let kinds = ["zlib", "bc1", "bc3", "bc4", "bc5", "bc6", "bc7"];
+        let Some(cases) = super::cases::load("real_chunks_through_the_option_word", &kinds) else {
+            return;
+        };
+        for k in kinds {
+            let c = cases.iter().find(|c| c.kind == k).unwrap();
+            // exe: X-148 (bit 0 zlib); E-01.8 (bits 1-4 the BC format: inferred).
+            let options = if k == "zlib" { 1 } else { u64::from(k[2..].parse::<u8>().unwrap()) << 1 };
+            let mut dst = vec![0u8; c.dst_len];
+            assert_eq!(super::dstorage::decode(options, &c.source(), &mut dst), 0, "{k}");
+            if let Some(e) = &c.expected {
+                assert!(std::fs::read(e).unwrap() == dst, "{k}");
+            }
+        }
     }
 
     /// Plain zlib entries of the .rpf packs, found by their header on 16-byte lines (the
