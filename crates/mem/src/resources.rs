@@ -46,8 +46,8 @@ pub struct Span {
     pub home: ResourceHome,
 }
 
-/// The graphics heap's write-combined and cached parts on a card-only heap: right only if the
-/// processor never writes them (open: request B-04). Off: they stay coherent PC memory.
+/// The graphics heap's write-combined part on a card-only heap: right only if the processor
+/// never touches it (exe: X-366..X-373 infer so; `watch` checks it). Off: coherent PC memory.
 const PARTS_ON_CARD: bool = false;
 
 static SPLIT: host::Counter = host::Counter::new("mem: game resources split over several parts");
@@ -57,9 +57,9 @@ static SPLIT: host::Counter = host::Counter::new("mem: game resources split over
 /// when `resource_made` answers `InPlace`: one resource per span behind the one game object,
 /// views and binds resolved by offset. Every part stays PC memory, read and written by both
 /// sides as on the console (the tables and constants' chunks reach the card through the ring).
-/// The write-combined and cached parts are mapped processor-writable (protections 0x2404 and
-/// 0x2004, as the write-only pool), so a card-only home for them waits on who writes them
-/// (`PARTS_ON_CARD`, request B-04). `None` when the range lies in one part (or is not all ours).
+/// The cached part is processor-written every frame (exe: X-366..X-373), so it stays processor-
+/// visible; the write-combined part may be card-only, which one watched run settles
+/// (`PARTS_ON_CARD`, `VICTORY_MEM_WATCH`, request B-04). `None` when the range lies in one part (or is not all ours).
 /// Spans are in address order and cover the range.
 pub fn resource_spans(va: u64, len: u64) -> Option<Vec<Span>> {
     let (va, len) = (va as usize, len as usize);
@@ -75,7 +75,7 @@ pub fn resource_spans(va: u64, len: u64) -> Option<Vec<Span>> {
             return None; // a gap no part of ours covers
         }
         let end = (r.base + r.size).min(va + len);
-        let on_card = PARTS_ON_CARD && (r.what == "graphics heap part (write-combined)" || r.what == "graphics heap part (cached)");
+        let on_card = PARTS_ON_CARD && r.what == "graphics heap part (write-combined)";
         let home = if on_card { ResourceHome::Card } else { ResourceHome::InPlace };
         spans.push(Span { offset: (at - va) as u64, len: (end - at) as u64, home });
         at = end;

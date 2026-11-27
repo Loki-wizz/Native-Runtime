@@ -207,6 +207,12 @@ impl Pages {
         self.sections.get(id)?.as_ref().map(|s| s.pages)
     }
 
+    /// The game page number of page `i` of section `id`.
+    pub(crate) fn page_number(&self, id: usize, i: u64) -> Option<u64> {
+        let s = self.sections.get(id)?.as_ref()?;
+        (i < s.pages).then(|| (s.first + i) << 4)
+    }
+
     pub(crate) fn mapped_bytes_in(&self, base: usize, size: usize) -> usize {
         self.views.range(base..base + size).map(|(_, v)| v.len).sum()
     }
