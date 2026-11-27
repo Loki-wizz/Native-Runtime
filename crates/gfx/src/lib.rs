@@ -596,7 +596,7 @@ fn build(k: usize) -> Box<[usize]> {
             (71, dev_uav_at as *const () as usize),
             (25, dev_allocation_info as *const () as usize),
             (61, dev_create_sampler as *const () as usize),
-            (74, probe::<74> as *const () as usize),
+            (74, dev_register_page_pool as *const () as usize),
             (41, dev_create_command_signature as *const () as usize),
             (48, dev_create_queue_console as *const () as usize),
             (73, dev_create_list_console as *const () as usize),
@@ -1203,6 +1203,25 @@ unsafe extern "system" fn dev_allocation_info(out: *mut D3D12_RESOURCE_ALLOCATIO
         host::log!("gfx: allocation of dim {} {}x{}x{} levels {} format {} flags {:#x}: {} bytes, alignment {:#x}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, a.SizeInBytes, a.Alignment);
     }
     out
+}
+
+/// The streaming page pool the game registered (slot 74): its address and 64 KiB page count.
+static PAGE_POOL: OnceLock<(u64, u32)> = OnceLock::new();
+
+// exe: X-361, X-362, X-363, X-364, X-365
+/// Slot 74: (device, pool address, page count, out index) -> HRESULT, once: the game names its
+/// streaming page pool. The game never reads the index (0) and traps on a failure. The pool's
+/// mappings arrive later through the copy queue's slot 31, by the pool's address.
+unsafe extern "system" fn dev_register_page_pool(_this: *mut c_void, va: u64, pages: u32, out: *mut u32) -> HRESULT {
+    if PAGE_POOL.set((va, pages)).is_err() {
+        host::log!("gfx: a second page pool at {va:#x} ({pages} pages)");
+        host::stop!("gfx: the streaming page pool registered twice");
+    }
+    host::log!("gfx: streaming page pool at {va:#x}, {pages} pages of 64 KiB");
+    if !out.is_null() {
+        unsafe { *out = 0 };
+    }
+    S_OK
 }
 
 static SAMPLERS_MADE: host::Counter = host::Counter::new("gfx: samplers made from the console's description (slot 61)");
