@@ -1,15 +1,16 @@
 //! The console texture layout and its conversion to the PC's (row-major) layout.
 //!
-//! A level is cut into blocks of 2^n bytes laid out in row-major order; inside a block each
-//! address bit (above the bytes of one element) is one bit of the element's x or y coordinate.
-//! With no XOR terms an element's offset in its block is a column term plus a row term, so a
-//! level converts with two small tables. Which bit is which, per swizzle mode and element size,
-//! is the pattern: data in `sites_dir()\stream.swizzle.txt`, since the console's patterns are
-//! not in a public document. Microsoft's documented 64 KiB standard swizzle for 32-bit elements
-//! is the check that the engine reads a pattern as the documents mean it.
+//! The console's layouts are AMD's GFX10 (RDNA 2) swizzles as AMD's address library describes
+//! them (addrlib, MIT licence, Copyright (c) 2007-2024 Advanced Micro Devices, Inc.; files
+//! gfx10SwizzlePattern.h, gfx10addrlib.cpp, addrlib2.cpp, addrtypes.h). A level is cut into
+//! blocks of 2^n bytes laid out in row-major order; inside a block each address bit (above the
+//! bytes of one element) is one bit of the element's x or y coordinate. With no XOR terms an
+//! element's offset in its block is a column term plus a row term, so a level converts with two
+//! small tables. That the console's swizzle mode numbers are addrlib's AddrSwizzleMode (5 =
+//! 4KB_S, 10 = 64KB_D) is inferred; the game's own textures match 4KB_S at every level.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// The source of one address bit: bit k of the element's x or y.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +84,7 @@ const SPLIT_BYTES: usize = 4 << 20;
 /// A level from console layout (`src`, `level_bytes` long) to row-major `dst` with `pitch`
 /// bytes a row of elements.
 pub fn detile(p: &Pattern, src: &[u8], w: usize, h: usize, dst: &mut [u8], pitch: usize) {
-    convert(p, w, h, pitch, dst, |dst_row, x, off| dst_row[x * p.bpe..][..p.bpe].copy_from_slice(&src[off..off + p.bpe]));
+    convert(p, w, h, pitch, dst, |x, y| p.offset(w, x, y), |row, x, off| row[x * p.bpe..][..p.bpe].copy_from_slice(&src[off..off + p.bpe]));
 }
 
 /// A level from row-major `src` (`pitch` bytes a row) to console layout `dst`.
@@ -99,9 +100,9 @@ pub fn tile(p: &Pattern, src: &[u8], w: usize, h: usize, pitch: usize, dst: &mut
     }
 }
 
-/// Runs `put(row, x, source offset)` for every element, row band by row band; bands of block
-/// rows go to separate threads when the level is large.
-fn convert(p: &Pattern, w: usize, h: usize, pitch: usize, dst: &mut [u8], put: impl Fn(&mut [u8], usize, usize) + Sync) {
+/// Runs `put(row, x, at(x, y))` for every element, row band by row band; bands of block rows
+/// go to separate threads when the level is large.
+fn convert(p: &Pattern, w: usize, h: usize, pitch: usize, dst: &mut [u8], at: impl Fn(usize, usize) -> usize + Sync, put: impl Fn(&mut [u8], usize, usize) + Sync) {
     assert!(w > 0 && h > 0 && pitch >= w * p.bpe && dst.len() >= (h - 1) * pitch + w * p.bpe);
     let band = p.bh * pitch;
     let rows_of = |first: usize, bytes: &mut [u8]| {
@@ -111,7 +112,7 @@ fn convert(p: &Pattern, w: usize, h: usize, pitch: usize, dst: &mut [u8], put: i
                 break;
             }
             for x in 0..w {
-                put(row, x, p.offset(w, x, y));
+                put(row, x, at(x, y));
             }
         }
     };
@@ -129,46 +130,147 @@ fn convert(p: &Pattern, w: usize, h: usize, pitch: usize, dst: &mut [u8], put: i
     });
 }
 
-static PATTERNS: OnceLock<HashMap<(u32, usize), Pattern>> = OnceLock::new();
+/// addrlib's RB+ (GFX10.3) rows for the thin S and D swizzles of a 4 KiB block, from address
+/// bit 0, per log2 bytes per element ("0" = a byte bit). A 256-byte block is the first eight
+/// bits; a 64 KiB block adds `EXT_64K`. The D rows at 4 bytes differ on the first GFX10 parts
+/// (RB+ for the console: inferred).
+const S_4K: [&str; 5] = [
+    "X0 X1 X2 X3 Y0 Y1 Y2 Y3 Y4 X4 Y5 X5",
+    "0 X0 X1 X2 Y0 Y1 Y2 X3 Y3 X4 Y4 X5",
+    "0 0 X0 X1 Y0 Y1 Y2 X2 Y3 X3 Y4 X4",
+    "0 0 0 X0 Y0 Y1 X1 X2 Y2 X3 Y3 X4",
+    "0 0 0 0 Y0 Y1 X0 X1 Y2 X2 Y3 X3",
+];
+const D_4K: [&str; 5] = [
+    "X0 X1 X2 Y1 Y0 Y2 X3 Y3 Y4 X4 Y5 X5",
+    "0 X0 X1 X2 Y0 Y1 Y2 X3 Y3 X4 Y4 X5",
+    "0 0 X0 X1 Y0 Y1 X2 Y2 Y3 X3 Y4 X4",
+    "0 0 0 X0 Y0 X1 X2 Y1 Y2 X3 Y3 X4",
+    "0 0 0 0 X0 Y0 X1 Y1 Y2 X2 Y3 X3",
+];
+const EXT_64K: [&str; 5] = ["Y6 X6 Y7 X7", "Y5 X6 Y6 X7", "Y5 X5 Y6 X6", "Y4 X5 Y5 X6", "Y4 X4 Y5 X5"];
 
-/// The console's pattern for a swizzle mode and element size, from the sites file:
-/// one line per pattern, `<mode> <bytes per element> <bit> <bit> ...` with bits like `x0`,
-/// `y3`, lowest first. None when the file has no such line.
-pub fn console(mode: u32, bpe: usize) -> Option<&'static Pattern> {
-    PATTERNS
-        .get_or_init(|| {
-            let path = host::paths::sites_dir().join("stream.swizzle.txt");
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
-            let mut all = HashMap::new();
-            for line in text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
-                match parse_line(line) {
-                    Some((mode, p)) => {
-                        all.insert((mode, p.bpe), p);
-                    }
-                    None => host::log!("stream: {}: line not read: {line}", path.display()),
-                }
-            }
-            host::log!("stream: {} swizzle patterns from {}", all.len(), path.display());
-            all
-        })
-        .get(&(mode, bpe))
+/// The block size (log2 bytes) and D-ness of an addrlib swizzle mode this engine reads: the
+/// thin S and D modes without XOR. Linear, Z, R and the XOR (_X, _T) modes are not here.
+fn mode_shape(mode: u32) -> Option<(usize, bool)> {
+    Some(match mode {
+        1 => (8, false),
+        2 => (8, true),
+        5 => (12, false),
+        6 => (12, true),
+        9 => (16, false),
+        10 => (16, true),
+        _ => return None,
+    })
 }
 
-fn parse_line(line: &str) -> Option<(u32, Pattern)> {
-    let mut w = line.split_whitespace();
-    let mode = w.next()?.parse().ok()?;
-    let bpe = w.next()?.parse().ok()?;
-    let bits: Option<Vec<Bit>> = w
+fn gfx10_bits(mode: u32, bpe: usize) -> Option<Vec<Bit>> {
+    let (blog, d) = mode_shape(mode)?;
+    let le = bpe.trailing_zeros() as usize;
+    if !bpe.is_power_of_two() || le > 4 {
+        return None;
+    }
+    let row = if d { D_4K[le] } else { S_4K[le] };
+    let all: Vec<&str> = row.split(' ').chain(EXT_64K[le].split(' ')).collect();
+    all[le..blog]
+        .iter()
         .map(|b| {
-            let k = b.get(1..)?.parse().ok()?;
-            match b.as_bytes()[0] {
-                b'x' => Some(Bit::X(k)),
-                b'y' => Some(Bit::Y(k)),
-                _ => None,
-            }
+            let k = b[1..].parse().ok()?;
+            Some(if b.starts_with('X') { Bit::X(k) } else { Bit::Y(k) })
         })
-        .collect();
-    Some((mode, Pattern::new(bpe, &bits?)?))
+        .collect()
+}
+
+static PATTERNS: OnceLock<Mutex<HashMap<(u32, usize), Option<&'static Pattern>>>> = OnceLock::new();
+
+/// The console's pattern for a swizzle mode and element size; None for modes not read here.
+pub fn console(mode: u32, bpe: usize) -> Option<&'static Pattern> {
+    *PATTERNS.get_or_init(Default::default).lock().unwrap().entry((mode, bpe)).or_insert_with(|| {
+        let p = Pattern::new(bpe, &gfx10_bits(mode, bpe)?)?;
+        Some(&*Box::leak(Box::new(p)))
+    })
+}
+
+/// One level's place in a slice of a console texture: its size in elements, the byte span of
+/// its own bytes, and, for a level in the mip tail (the one block that holds the smallest
+/// levels), its corner inside that block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Level {
+    pub w: usize,
+    pub h: usize,
+    pub start: usize,
+    pub len: usize,
+    pub tail: Option<(usize, usize)>,
+}
+
+/// addrlib's GFX10 thin layout of a mip chain (ComputeSurfaceInfoMacroTiled): the tail block
+/// first, then the other levels from the smallest to level 0. Sizes in elements. Returns the
+/// levels and the chain's bytes (one slice of an array). None for a 256-byte mode with mips
+/// (addrlib's micro-tiled chain, not read here).
+pub fn chain(p: &Pattern, w: usize, h: usize, mips: u32) -> Option<(Vec<Level>, usize)> {
+    let bs = p.block_bytes();
+    let blog = bs.trailing_zeros();
+    let size = |i: u32| (w.max(1).div_ceil(1 << i), h.max(1).div_ceil(1 << i));
+    if mips <= 1 {
+        let len = p.level_bytes(w, h);
+        return Some((vec![Level { w, h, start: 0, len, tail: None }], len));
+    }
+    if blog < 12 {
+        return None;
+    }
+    let (tw, th) = (p.bw / 2, p.bh);
+    let max_tail = blog - 4;
+    let standard = (0..mips).find(|&i| {
+        let (mw, mh) = size(i);
+        mw <= tw && mh <= th && mips - i <= max_tail
+    });
+    let mut off = if standard.is_some() { bs } else { 0 };
+    let standard = standard.unwrap_or(mips);
+    let mut levels = Vec::with_capacity(mips as usize);
+    for i in (0..standard).rev() {
+        let (mw, mh) = size(i);
+        let len = p.level_bytes(mw, mh);
+        levels.push(Level { w: mw, h: mh, start: off, len, tail: None });
+        off += len;
+    }
+    levels.reverse();
+    // A tail level's corner: its 256-byte-block coordinates from the bits of its offset in the
+    // tail (x from the odd bits from 9 up, y from the even bits from 8 up).
+    let le = p.bpe.trailing_zeros();
+    let (b256w, b256h) = (1usize << ((9 - le) / 2), 1usize << ((8 - le) / 2));
+    for i in standard..mips {
+        let m = max_tail - 1 - (i - standard);
+        let mo = if m > 6 { 16usize << m } else { (m as usize) << 8 };
+        let (mx, my) = (0..6).fold((0, 0), |(x, y), k| (x | (mo >> (9 + 2 * k) & 1) << k, y | (mo >> (8 + 2 * k) & 1) << k));
+        let (mw, mh) = size(i);
+        levels.push(Level { w: mw, h: mh, start: 0, len: bs, tail: Some((mx * b256w, my * b256h)) });
+    }
+    Some((levels, off))
+}
+
+/// A level of a console texture from `src` (that level's own span, `Level::start..+len`) to
+/// row-major `dst` with `pitch` bytes a row of elements.
+pub fn detile_level(p: &Pattern, l: &Level, src: &[u8], dst: &mut [u8], pitch: usize) {
+    assert!(src.len() >= l.len);
+    match l.tail {
+        None => detile(p, src, l.w, l.h, dst, pitch),
+        Some((ox, oy)) => convert(p, l.w, l.h, pitch, dst, |x, y| p.offset(p.bw, ox + x, oy + y), |row, x, off| row[x * p.bpe..][..p.bpe].copy_from_slice(&src[off..off + p.bpe])),
+    }
+}
+
+/// Bytes per element of a DXGI format and whether its elements are 4x4 blocks; None for
+/// formats this engine does not convert (96-bit, packed pairs, console-only).
+pub fn element(format: u32) -> Option<(usize, bool)> {
+    Some(match format {
+        1..=4 => (16, false),
+        9..=22 => (8, false),
+        23..=47 | 67 | 87..=93 => (4, false),
+        48..=59 | 85 | 86 | 115 => (2, false),
+        60..=65 => (1, false),
+        70..=72 | 79..=81 => (8, true),
+        73..=78 | 82..=84 | 94..=99 => (16, true),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -207,11 +309,32 @@ mod tests {
         // Blocks follow in row-major order.
         assert_eq!(p.offset(300, 128, 0), 65536);
         assert_eq!(p.offset(300, 0, 128), 3 * 65536);
-        let line = "9 4 x0 x1 y0 y1 y2 x2 y3 x3 y4 x4 y5 x5 y6 x6";
-        let (mode, q) = parse_line(line).unwrap();
-        assert_eq!((mode, q.xterm.clone(), q.yterm.clone()), (9, p.xterm.clone(), p.yterm.clone()));
-        assert!(parse_line("5 16 x0 x0 y0").is_none());
-        assert!(parse_line("5 16 x1 y0").is_none());
+        // addrlib's 64KB_S row for 4-byte elements is the documented pattern.
+        let q = console(9, 4).unwrap();
+        assert_eq!((&q.xterm, &q.yterm), (&p.xterm, &p.yterm));
+        assert!(Pattern::new(16, &[X(0), X(0), Y(0)]).is_none());
+        assert!(Pattern::new(16, &[X(1), Y(0)]).is_none());
+        assert!(console(0, 4).is_none() && console(21, 4).is_none());
+    }
+
+    /// addrlib's own figures for a chain: a 256 x 256 BC1 texture (64 x 64 elements of 8 bytes)
+    /// in 4KB_S, 9 levels: 32 x 16-element blocks, a 16 x 16 tail from level 2 (8 levels fit a
+    /// 4 KiB tail), level 1 one block row after the tail, level 0 last; tail corners from the
+    /// offsets 2048, 1536, 1280, 1024, 768, 512, 256 (16 << 7, then m << 8).
+    #[test]
+    fn a_chain_as_addrlib_lays_it_out() {
+        let p = console(5, 8).unwrap();
+        assert_eq!((p.bw, p.bh), (32, 16));
+        let (ls, total) = chain(p, 64, 64, 9).unwrap();
+        assert_eq!(total, 4096 + 8192 + 32768);
+        assert_eq!(ls[0], Level { w: 64, h: 64, start: 4096 + 8192, len: 32768, tail: None });
+        assert_eq!(ls[1], Level { w: 32, h: 32, start: 4096, len: 8192, tail: None });
+        let corners: Vec<_> = ls[2..].iter().map(|l| l.tail.unwrap()).collect();
+        assert_eq!(corners, [(16, 0), (8, 8), (0, 12), (0, 8), (8, 4), (8, 0), (0, 4)]);
+        assert!(ls[2..].iter().all(|l| l.start == 0 && l.len == 4096));
+        // One level: whole blocks, no tail. A 256-byte mode with mips is not read.
+        assert_eq!(chain(p, 40, 20, 1).unwrap().1, 2 * 2 * 4096);
+        assert!(chain(console(1, 8).unwrap(), 8, 8, 3).is_none());
     }
 
     /// Random levels of sizes that are and are not whole blocks round-trip through the console
