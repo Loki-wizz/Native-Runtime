@@ -314,6 +314,9 @@ fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
         }
     };
     fire(ev);
+    if ok && pages.is_some() {
+        resources::graphics_heap_mapped();
+    }
     ok
 }
 

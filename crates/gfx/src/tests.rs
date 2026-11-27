@@ -429,6 +429,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert!(real_of(lacking_pipe).is_null() && pre(lacking_pipe).lacks.get().is_some());
     assert_eq!(programs::MISSING_PIPELINES.get(), 1);
 
+    let mut stamp = Box::new(0u64);
     let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
     for frame in 1..=2u64 {
         assert!(call!(alloc, 8, fn() -> HRESULT,).is_ok());
@@ -493,6 +494,8 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         call!(list, 22, fn(u32, *const RECT), 1, &sc);
         let b = [transition(surface, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON)];
         call!(list, 26, fn(u32, *const [usize; 4]), 1, b.as_ptr());
+        // Slot 72 (X-439): an end-of-pipe timestamp to a game address, there once the card is past.
+        assert!(call!(list, 72, fn(usize, usize, usize, u32) -> HRESULT, &mut *stamp as *mut u64 as usize, 0, 0, 1).is_ok());
         assert!(call!(list, 9, fn() -> HRESULT,).is_ok());
 
         // The submission thread's order: a token, the lists, a signal, the frame wait, the present.
@@ -527,6 +530,8 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         unsafe { WaitForSingleObject(event, INFINITE) };
         assert_eq!(call!(fence, 8, fn() -> u64,), frame);
     }
+    // Frame 1's timestamp reached its address at frame 2's submit (after frame 1 completed).
+    assert_ne!(unsafe { std::ptr::read_volatile(&*stamp) }, 0, "the slot-72 timestamp was not copied to its address");
     let mut freq = 0u64;
     assert!(call!(queue, 18, fn(*mut u64) -> HRESULT, &mut freq).is_ok());
     assert!(freq > 0);
@@ -547,14 +552,28 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert_eq!((sw as i32, sh as i32), (shown_w, shown_h));
     drop(pr);
 
+    // Format caps: a 16-bit colour texture the console lets shaders write keeps its flag through
+    // a same-size cast (sized with its castable list, no debug-layer error); a stencil family,
+    // which no cast can write, loses it.
+    {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_B5G5R5A1_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() };
+        let pd = pc_desc1(&d);
+        assert_ne!(pd.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0, 0, "B5G5R5A1 lost unordered access");
+        assert!(allocation_of(&device().unwrap(), &[pd]).SizeInBytes > 0);
+        let s = pc_desc1(&D3D12_RESOURCE_DESC1 { Format: DXGI_FORMAT_R32G8X24_TYPELESS, ..d });
+        assert_eq!(s.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0, 0, "a stencil family kept unordered access");
+    }
+
     // Prove the zero: no debug-layer error so far, and the counter fires on a real one.
     if debug_layer_on() {
         assert_eq!(debug_errors(), 0, "debug layer errors in the start sequence (see the log)");
         let bad = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 0, Height: 0, ..tex };
         let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let mut out: P = std::ptr::null_mut();
-        let _ = call!(dev, 27, fn(*const D3D12_HEAP_PROPERTIES, D3D12_HEAP_FLAGS, *const D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, *const D3D12_CLEAR_VALUE, *const GUID, *mut P) -> HRESULT,
-            &props, D3D12_HEAP_FLAG_NONE, &bad, D3D12_RESOURCE_STATE_COMMON, std::ptr::null(), &NO_IID, &mut out);
+        let _ = crate::errors_expected(|| call!(dev, 27, fn(*const D3D12_HEAP_PROPERTIES, D3D12_HEAP_FLAGS, *const D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, *const D3D12_CLEAR_VALUE, *const GUID, *mut P) -> HRESULT,
+            &props, D3D12_HEAP_FLAG_NONE, &bad, D3D12_RESOURCE_STATE_COMMON, std::ptr::null(), &NO_IID, &mut out));
         assert!(debug_errors() > 0, "the debug-layer counter did not fire on a bad resource");
     } else {
         host::log!("gfx test: no debug layer on this machine: the error count was not checked");
