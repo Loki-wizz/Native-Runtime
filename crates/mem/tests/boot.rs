@@ -1,0 +1,153 @@
+//! The game's boot sequence of memory calls, replayed through `mem::exports()` as the game's
+//! import table would call them. The sequence is game-derived, so it lives outside the tree:
+//! `host::paths::sites_dir()\mem.boot.txt` (its header describes the lines).
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use windows::Win32::System::Memory::{VirtualFree, VIRTUAL_FREE_TYPE};
+
+const PAGE: usize = 0x10000;
+
+fn export(name: &str) -> *const c_void {
+    mem::exports().iter().find(|e| e.name == name).unwrap_or_else(|| panic!("{name} not exported")).addr
+}
+
+macro_rules! call {
+    ($name:literal as $t:ty) => {
+        unsafe { std::mem::transmute::<*const c_void, $t>(export($name)) }
+    };
+}
+
+fn num(s: &str) -> usize {
+    let (d, m) = match s.as_bytes().last() {
+        Some(b'K') => (&s[..s.len() - 1], 1 << 10),
+        Some(b'M') => (&s[..s.len() - 1], 1 << 20),
+        Some(b'G') => (&s[..s.len() - 1], 1 << 30),
+        _ => (s, 1),
+    };
+    let v = match d.strip_prefix("0x") {
+        Some(h) => usize::from_str_radix(h, 16),
+        None => d.parse(),
+    };
+    v.unwrap_or_else(|_| panic!("bad number {s}")) * m
+}
+
+#[derive(Default)]
+struct Names {
+    va: HashMap<String, usize>,
+    pages: HashMap<String, Vec<u64>>,
+}
+
+impl Names {
+    /// `0`, `name` or `name+size`.
+    fn addr(&self, s: &str) -> usize {
+        let (n, off) = s.split_once('+').map_or((s, 0), |(n, o)| (n, num(o)));
+        if n == "0" { 0 } else { self.va[n] + off }
+    }
+    /// The page array from `name[+size]`, `count` entries.
+    fn pages(&self, s: &str, count: usize) -> Vec<u64> {
+        let (n, off) = s.split_once('+').map_or((s, 0), |(n, o)| (n, num(o) / PAGE));
+        let p = &self.pages[n];
+        (0..count).map(|i| p[(off + i) % p.len()]).collect()
+    }
+}
+
+#[test]
+fn the_boot_sequence_is_answered_without_a_stop() {
+    let path = host::paths::sites_dir().join("mem.boot.txt");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let virtual_alloc = call!("XMemVirtualAlloc" as extern "system" fn(usize, usize, u32, u64, u32) -> usize);
+    let alloc_pages = call!("XMemAllocatePhysicalPages" as unsafe extern "system" fn(u64, *mut u64, *mut u64) -> i32);
+    let map = call!("XMemMapPhysicalPages" as unsafe extern "system" fn(usize, u64, *const u64) -> usize);
+    let scatter = call!("XMemMapPhysicalPagesScatter" as unsafe extern "system" fn(*const u64, u32, *const u64) -> i32);
+    let stats = call!("XMemGetWorkingSetStatistics" as unsafe extern "system" fn(u32, *mut u64) -> i32);
+    let tools = call!("XMemIsToolsMemAvailable" as extern "system" fn() -> i32);
+    let transfer = call!("XMemTransferMemory" as extern "system" fn(u32, u64) -> i32);
+    let alloc = call!("XMemAlloc" as unsafe extern "system" fn(usize, u64) -> *mut c_void);
+
+    let mut n = Names::default();
+    let mut calls = 0;
+    for (ln, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (name, rest) = line.split_once(" = ").map_or((None, line), |(a, b)| (Some(a.trim()), b));
+        let w: Vec<&str> = rest.split_whitespace().collect();
+        let h = |s: &str| num(s) as u64;
+        calls += 1;
+        let at = format!("{}:{}: {line}", path.display(), ln + 1);
+        match w[0] {
+            "va" => {
+                let r = virtual_alloc(n.addr(w[1]), num(w[2]), h(w[3]) as u32, h(w[4]), h(w[5]) as u32);
+                assert_ne!(r, 0, "{at}");
+                n.va.insert(name.unwrap().into(), r);
+            }
+            "free" => unsafe { VirtualFree(n.addr(w[1]) as _, num(w[2]), VIRTUAL_FREE_TYPE(h(w[3]) as u32)) }.unwrap_or_else(|e| panic!("{at}: {e}")),
+            "pages" => {
+                let c = (num(w[2]) / PAGE) as u64;
+                let (mut got, mut v) = (c, vec![0u64; c as usize]);
+                assert_eq!(unsafe { alloc_pages(h(w[1]), &mut got, v.as_mut_ptr()) }, 1, "{at}");
+                assert_eq!(got, c, "{at}");
+                n.pages.insert(name.unwrap().into(), v);
+            }
+            "map" | "mapeach" | "scatter" => {
+                let (va, c) = (n.addr(w[1]), num(w[2]) / PAGE);
+                let p = if w[3] == "0" { None } else { Some(n.pages(w[3], c)) };
+                let pp = p.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
+                match w[0] {
+                    "map" => assert_eq!(unsafe { map(va, c as u64, pp) }, va, "{at}"),
+                    "mapeach" => {
+                        for i in 0..c {
+                            assert_eq!(unsafe { map(va + i * PAGE, 1, pp.add(i)) }, va + i * PAGE, "{at}");
+                        }
+                    }
+                    _ => {
+                        let vas: Vec<u64> = (0..c).map(|i| (va + i * PAGE) as u64).collect();
+                        assert_eq!(unsafe { scatter(vas.as_ptr(), c as u32, pp) }, 1, "{at}");
+                    }
+                }
+            }
+            "stats" => {
+                let mut s = [0u64; 15];
+                assert_eq!(unsafe { stats(h(w[1]) as u32, s.as_mut_ptr()) }, 1, "{at}");
+                assert!(s[0] >= s[1] && s[0] > 0, "{at}");
+            }
+            "tools" => assert_eq!(tools(), 1, "{at}"),
+            "transfer" => assert_eq!(transfer(h(w[1]) as u32, h(w[2])), 1, "{at}"),
+            "alloc" => assert!(!unsafe { alloc(num(w[1]), h(w[2])) }.is_null(), "{at}"),
+            x => panic!("{at}: unknown call {x}"),
+        }
+    }
+    assert!(calls > 20, "only {calls} calls in {}", path.display());
+
+    // What the boot must leave: every class homed, the four kinds only, the homes as declared.
+    let v = |s: &str| n.va[s];
+    let kind = |s: &str| mem::region_at(v(s)).unwrap().kind;
+    assert!(v("gh") + (185 << 20) <= 1 << 32, "graphics heap above 4 GiB");
+    let (lo, hi) = mem::WINDOW;
+    assert!(v("wo") >= lo && v("wo") + (2200 << 20) <= hi && v("wo") % (2 << 20) == 0, "write-only pool at {:#x}", v("wo"));
+    assert_eq!(kind("cpu"), mem::Kind::ProcessorOnly);
+    assert_eq!(kind("gpu"), mem::Kind::StaticAsset);
+    assert_eq!(kind("coh0"), mem::Kind::CardResults);
+    assert_eq!(kind("wo"), mem::Kind::PerFrame);
+    assert_eq!(kind("lin"), mem::Kind::StaticAsset);
+    assert_eq!(mem::region_at(v("p2")).unwrap().home, mem::Home::Part);
+    // The streaming pool's first page shows at its linear view and, through the scatter, at the CPU half.
+    let (lin, cpu) = (v("lin"), v("cpu"));
+    unsafe { *((lin + PAGE) as *mut u64) = 0xabcd };
+    assert_eq!(unsafe { *(cpu as *const u64) }, 0xabcd);
+    assert_eq!(mem::page_at(cpu), mem::page_at(lin + PAGE));
+    // The scatter's unmap took the half-tile range back.
+    assert_eq!(mem::page_at(cpu + (512 << 10)), None);
+    assert!(mem::page_at(cpu + (512 << 10) - PAGE).is_some());
+    // Placeholders alias one page set.
+    unsafe { *(v("ph0") as *mut u64) = 0x77 };
+    assert_eq!(unsafe { *(v("ph1") as *const u64) }, 0x77);
+    let line = mem::memory_line();
+    println!("{line}");
+    for (name, c) in host::counters() {
+        println!("  count {c:>10}  {name}");
+    }
+    assert!(line.contains("1 static assets") && line.contains("4 processor-only"));
+}

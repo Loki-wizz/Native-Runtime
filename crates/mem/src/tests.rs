@@ -1,0 +1,139 @@
+//! The mechanics on this processor: placeholders, section views, aliasing, partial unmaps.
+
+use super::*;
+
+fn va(size: usize, ty: u32, flags: u64, protect: u32) -> usize {
+    virtual_alloc(0, size, ty, flags, protect)
+}
+
+fn pages(n: u64) -> Vec<u64> {
+    let mut c = n;
+    let mut v = vec![0u64; n as usize];
+    assert_eq!(unsafe { allocate_physical_pages(0x280, &mut c, v.as_mut_ptr()) }, 1);
+    assert_eq!(c, n);
+    v
+}
+
+fn map(at: usize, p: &[u64]) -> usize {
+    unsafe { map_physical_pages(at, p.len() as u64, p.as_ptr()) }
+}
+
+#[test]
+fn page_numbers_fit_the_games_field() {
+    let p = pages(4);
+    for &x in &p {
+        assert!(x != 0 && x & 0xf == 0 && x & !0x1fffff0 == 0, "{x:#x}");
+    }
+}
+
+#[test]
+fn one_page_shows_at_every_address_it_is_mapped_at() {
+    let a = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    let b = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    let p = pages(2);
+    assert_eq!(map(a + PAGE, &p[..1]), a + PAGE);
+    assert_eq!(map(b + 3 * PAGE, &p[..1]), b + 3 * PAGE);
+    unsafe {
+        *((a + PAGE + 8) as *mut u32) = 0xfeed;
+        assert_eq!(*((b + 3 * PAGE + 8) as *const u32), 0xfeed);
+    }
+    assert_eq!(page_at(a + PAGE + 100), page_of(p[0]).map(|(s, o)| (s, o + 100)));
+    assert_eq!(page_at(a), None);
+    assert_eq!(region_at(a).unwrap().kind, Kind::PerFrame);
+}
+
+#[test]
+fn a_partial_unmap_keeps_the_rest() {
+    let a = va(1 << 20, 0x20402000, 0x21, 0x4);
+    let p = pages(8);
+    assert_eq!(map(a, &p), a);
+    for i in 0..8 {
+        unsafe { *((a + i * PAGE) as *mut usize) = i + 1 };
+    }
+    unsafe { map_physical_pages(a + 3 * PAGE, 2, std::ptr::null()) };
+    assert_eq!(page_at(a + 3 * PAGE), None);
+    assert_eq!(page_at(a + 4 * PAGE), None);
+    for i in [0, 1, 2, 5, 6, 7] {
+        assert_eq!(unsafe { *((a + i * PAGE) as *const usize) }, i + 1, "page {i}");
+    }
+    // Map over the hole and over a kept page: the new page replaces the old one.
+    assert_eq!(map(a + 4 * PAGE, &p[..2]), a + 4 * PAGE);
+    assert_eq!(unsafe { *((a + 5 * PAGE) as *const usize) }, 2);
+    assert_eq!(unsafe { *((a + 4 * PAGE) as *const usize) }, 1);
+}
+
+#[test]
+fn scatter_maps_and_zero_unmaps() {
+    let a = va(1 << 20, 0x20402000, 0x21, 0x4);
+    let p = pages(3);
+    let vas = [a as u64, (a + 5 * PAGE) as u64, (a + 2 * PAGE) as u64];
+    assert_eq!(unsafe { map_physical_pages_scatter(vas.as_ptr(), 3, p.as_ptr()) }, 1);
+    assert_eq!(page_at(a + 5 * PAGE).map(|x| x.1), page_of(p[1]).map(|x| x.1));
+    let none = [0u64, p[2], 0];
+    assert_eq!(unsafe { map_physical_pages_scatter(vas.as_ptr(), 3, none.as_ptr()) }, 1);
+    assert_eq!(page_at(a), None);
+    assert!(page_at(a + 5 * PAGE).is_some());
+    assert_eq!(unsafe { map_physical_pages_scatter(vas.as_ptr(), 3, std::ptr::null()) }, 1);
+    assert_eq!(page_at(a + 5 * PAGE), None);
+}
+
+#[test]
+fn listeners_hear_maps_and_unmaps() {
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    static AT: AtomicUsize = AtomicUsize::new(0);
+    fn heard(e: &MapEvent) {
+        let (MapEvent::Mapped { va, .. } | MapEvent::Unmapped { va, .. }) = *e;
+        {
+            if va == AT.load(Ordering::Relaxed) {
+                SEEN.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    let a = va(1 << 20, 0x20402000, 0x3, 0x801);
+    AT.store(a, Ordering::Relaxed);
+    on_map(heard);
+    let p = pages(1);
+    assert!(map_pages(a, &p));
+    unmap_pages(a, 1);
+    assert_eq!(SEEN.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn the_graphics_heap_sits_below_4_gib_in_parts() {
+    let gh = va(8 << 20, 0x42000, 0x7, 0x1);
+    assert!(gh != 0 && gh + (8 << 20) <= 1 << 32, "{gh:#x}");
+    unsafe {
+        VirtualFree(gh as _, 2 << 20, pages::SPLIT).unwrap();
+    }
+    assert_eq!(virtual_alloc(gh, 2 << 20, 0x20406000, 0x27, 0x8404), gh);
+    assert_eq!(virtual_alloc(gh + (2 << 20), 6 << 20, 0x20406000, 0x27, 0x2404), gh + (2 << 20));
+    let p = pages(128);
+    assert_eq!(map(gh + (2 << 20), &p[32..]), gh + (2 << 20));
+    assert_eq!(map(gh, &p[..32]), gh);
+    assert_eq!(region_at(gh).unwrap().home, Home::Part);
+    // The game's teardown: unmap, free the pages, release each part's base.
+    unsafe {
+        map_physical_pages(gh + (2 << 20), 96, std::ptr::null());
+        map_physical_pages(gh, 32, std::ptr::null());
+        free_physical_pages(128, p.as_ptr());
+        VirtualFree(gh as _, 0, MEM_RELEASE).unwrap();
+        VirtualFree((gh + (2 << 20)) as _, 0, MEM_RELEASE).unwrap();
+    }
+}
+
+#[test]
+fn the_memory_questions_get_this_pcs_figures() {
+    let mut s = [0u64; 15];
+    assert_eq!(unsafe { working_set_statistics(0x2000000a, s.as_mut_ptr()) }, 1);
+    assert!(s[0] > 1 << 30 && s[1] <= s[0] && s[3] <= s[2]);
+    assert_eq!(is_tools_mem_available(), 1);
+    assert_eq!(transfer_memory(1, 1 << 20), 1);
+}
+
+#[test]
+fn alloc_without_the_hooks_goes_to_default() {
+    let p = unsafe { alloc(0x80, 0) };
+    assert!(!p.is_null());
+    unsafe { free(p, 0) };
+    assert_eq!(exports().len(), 12);
+}

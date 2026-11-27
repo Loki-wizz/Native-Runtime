@@ -1,6 +1,473 @@
-//! mem: the 12 memory functions and the four kinds of memory (PLAN section 5).
+//! mem: the 12 console memory functions and the four kinds of memory (PLAN section 5).
+//!
+//! Every region the game asks for is homed at its own call, from the class it declares
+//! (allocation type, flags, protection), and kept in one table with its kind and its home:
+//! - processor-only reservations and commits, and the coherent pools, are plain Windows memory,
+//!   committed whole, so a Direct3D 12 heap can later be opened over them in place;
+//! - every region that takes physical pages later is a real Windows placeholder, and physical
+//!   pages are pages of a section, mapped as views exactly where the game maps them (`pages`);
+//! - the write-only pool sits in the window [4 GiB, 2^37) and moves onto two processor-writable
+//!   card heaps at the same address once `gfx` hands down the device (`card`).
+//! Anything outside the table stops loudly.
+
+mod card;
+mod pages;
+
+pub use card::{attach_device, write_only_heaps, WINDOW};
+pub use pages::{MapEvent, PAGE};
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
+use windows::Win32::Foundation::{GetLastError, HANDLE};
+use windows::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+/// The four kinds of PLAN section 5. Nothing else exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// 1: sent to the card once at arrival (the streaming pool's graphics pages).
+    StaticAsset = 1,
+    /// 2: per-frame data the processor writes and never reads back.
+    PerFrame = 2,
+    /// 3: results the card makes for the processor, read after a fence.
+    CardResults = 3,
+    /// 4: processor-only.
+    ProcessorOnly = 4,
+}
+
+/// Where a region's bytes live on this PC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Home {
+    /// Plain Windows memory, committed whole at the call.
+    Plain,
+    /// A Windows placeholder; pages arrive as section views.
+    Placeholder,
+    /// A part the game cut out of a placeholder of ours and re-declared (bookkeeping only).
+    Part,
+    /// The write-only pool: PC memory in its window until the device comes, then card heaps.
+    WriteOnlyPool,
+}
+
+#[derive(Clone, Copy)]
+struct Class {
+    ty: u32,
+    flags: u64,
+    protect: u32,
+    kind: Kind,
+    home: Home,
+    what: &'static str,
+}
+
+const fn class(ty: u32, flags: u64, protect: u32, kind: Kind, home: Home, what: &'static str) -> Class {
+    Class { ty, flags, protect, kind, home, what }
+}
+
+use Home::*;
+use Kind::*;
+
+/// Every class the game declares, as (allocation type, flags, page protection): the console's own
+/// constants as the game passes them (exe: B-01.10 to B-01.15). A class not here stops the start.
+const CLASSES: &[Class] = &[
+    class(0x20402000, 0x21, 0x4, ProcessorOnly, Placeholder, "processor-only page window"),
+    class(0x20402000, 0x3, 0x801, StaticAsset, Placeholder, "streaming GPU window"),
+    class(0x20402000, 0x23, 0x2004, StaticAsset, Placeholder, "streaming pool view"),
+    class(0x20402000, 0x23, 0x2404, PerFrame, Placeholder, "write-only placeholder area"),
+    class(0x20003000, 0x183, 0x22004, CardResults, Plain, "coherent pool"),
+    class(0x20003000, 0x283, 0x2404, PerFrame, WriteOnlyPool, "write-only pool"),
+    class(0x20003000, 0x283, 0x2004, CardResults, Plain, "graphics read-write commit"),
+    class(0x20401000, 0x283, 0x42404, PerFrame, Plain, "write-only commit, uncached"),
+    class(0x20403000, 0x181, 0x4, ProcessorOnly, Plain, "processor-only commit"),
+    class(0x42000, 0x7, 0x1, PerFrame, Placeholder, "graphics heap"),
+    class(0x20406000, 0x27, 0x1004, PerFrame, Part, "graphics heap part (GPU read-only)"),
+    class(0x20406000, 0x27, 0x1404, PerFrame, Part, "graphics heap part (GPU read-only, write-combined)"),
+    class(0x20406000, 0x27, 0x8404, PerFrame, Part, "graphics heap part (tables and constants)"),
+    class(0x20406000, 0x27, 0x2404, PerFrame, Part, "graphics heap part (write-combined)"),
+    class(0x20406000, 0x27, 0x2004, PerFrame, Part, "graphics heap part (cached)"),
+];
+
+/// Flags bit 2: the region must lie below 4 GiB (exe: B-01.16).
+const FLAG_32BIT: u64 = 0x4;
+
+/// One region the game asked for.
+#[derive(Clone, Debug)]
+pub struct Region {
+    pub base: usize,
+    pub size: usize,
+    pub ty: u32,
+    pub flags: u64,
+    pub protect: u32,
+    pub kind: Kind,
+    pub home: Home,
+    pub what: &'static str,
+}
+
+struct State {
+    regions: Vec<Region>,
+    pages: pages::Pages,
+}
+
+static STATE: Mutex<State> = Mutex::new(State { regions: Vec::new(), pages: pages::Pages::new() });
+static LISTENERS: RwLock<Vec<fn(&MapEvent)>> = RwLock::new(Vec::new());
+static HOOKS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+pub(crate) static GROWTH: host::Counter = host::Counter::new("mem: table growth");
+static REGIONS: host::Counter = host::Counter::new("mem: regions made");
+static GONE_UNSEEN: host::Counter = host::Counter::new("mem: regions the game released with its own VirtualFree");
+static PAGE_SIZE_ASKED: host::Counter = host::Counter::new("mem: commits asked on large or 64 KiB pages, served on 4 KiB pages");
+static MAP_CALLS: host::Counter = host::Counter::new("mem: XMemMapPhysicalPages calls");
+static SCATTER_CALLS: host::Counter = host::Counter::new("mem: XMemMapPhysicalPagesScatter calls");
+static QUESTIONS: host::Counter = host::Counter::new("mem: memory questions answered");
+static TRANSFERS: host::Counter = host::Counter::new("mem: XMemTransferMemory (nothing to move: PC memory is one pool)");
+static ALLOC_BEFORE_HOOKS: host::Counter = host::Counter::new("mem: XMemAlloc before the hook table was handed down");
+static DEFAULT_ALLOCS: host::Counter = host::Counter::new("mem: XMemAllocDefault");
+
+fn state() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The game's return address, for the log.
+#[inline(always)]
+fn caller() -> usize {
+    let mut f = [std::ptr::null_mut(); 1];
+    unsafe { RtlCaptureStackBackTrace(1, &mut f, None) };
+    f[0] as usize
+}
+
+fn round_up(n: usize, to: usize) -> usize {
+    n.div_ceil(to) * to
+}
+
+fn fire(ev: Vec<MapEvent>) {
+    if ev.is_empty() {
+        return;
+    }
+    let l = LISTENERS.read().unwrap_or_else(|e| e.into_inner());
+    for e in &ev {
+        for f in l.iter() {
+            f(e);
+        }
+    }
+}
+
+impl State {
+    /// The smallest region holding `[va, va+len)`.
+    fn region(&self, va: usize, len: usize) -> Option<&Region> {
+        self.regions.iter().filter(|r| va >= r.base && va + len <= r.base + r.size).min_by_key(|r| r.size)
+    }
+
+    fn record(&mut self, r: Region) {
+        if r.home != Part {
+            // Anything we still hold there was released by the game's own VirtualFree, which goes
+            // straight to Windows: forget it now.
+            let before = self.regions.len();
+            self.regions.retain(|o| o.base + o.size <= r.base || o.base >= r.base + r.size);
+            if before > self.regions.len() {
+                GONE_UNSEEN.add((before - self.regions.len()) as u64);
+            }
+        }
+        if self.regions.len() == self.regions.capacity() {
+            GROWTH.hit();
+        }
+        REGIONS.hit();
+        self.regions.push(r);
+    }
+}
+
+/// Reserve (a placeholder) or commit `size` bytes, below 4 GiB when asked.
+fn reserve(size: usize, below_4g: bool, placeholder: bool) -> usize {
+    let (ty, prot) = if placeholder { (MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS) } else { (MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    let mut req = MEM_ADDRESS_REQUIREMENTS { HighestEndingAddress: 0xFFFF_FFFFusize as _, ..Default::default() };
+    let mut p = [address_requirements(&mut req)];
+    unsafe { VirtualAlloc2(None, None, size, ty, prot.0, below_4g.then_some(&mut p[..])) as usize }
+}
+
+pub(crate) fn address_requirements(req: &mut MEM_ADDRESS_REQUIREMENTS) -> MEM_EXTENDED_PARAMETER {
+    let mut p = MEM_EXTENDED_PARAMETER::default();
+    p.Anonymous1._bitfield = MemExtendedParameterAddressRequirements.0 as u64;
+    p.Anonymous2.Pointer = req as *mut _ as _;
+    p
+}
+
+// ---- the 12 imports of xmem.dll (signatures: exe B-01.1 to B-01.8) ----
+
+extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, flags: u64, protect: u32) -> usize {
+    let from = caller();
+    let Some(&c) = CLASSES.iter().find(|c| c.ty == ty && c.flags == flags && c.protect == protect) else {
+        host::log!("mem: XMemVirtualAlloc({addr:#x}, {size:#x}, type {ty:#x}, flags {flags:#x}, protect {protect:#x}) from {from:#x}: class not known");
+        host::stop!("mem: XMemVirtualAlloc: a class outside the table");
+    };
+    let size = round_up(size, PAGE);
+    if addr != 0 && c.home != Part {
+        host::log!("mem: XMemVirtualAlloc at {addr:#x} for a {} from {from:#x}", c.what);
+        host::stop!("mem: XMemVirtualAlloc: a new region at a given address");
+    }
+    if ty & 0x2000_0000 != 0 && c.home != Placeholder && c.home != Part {
+        PAGE_SIZE_ASKED.hit();
+    }
+    let base = match c.home {
+        Placeholder => reserve(size, flags & FLAG_32BIT != 0, true),
+        Plain => reserve(size, flags & FLAG_32BIT != 0, false),
+        WriteOnlyPool => card::write_only_pool(size),
+        Part => {
+            // The console turns the part into a 64 KiB-page reservation; on Windows it stays the
+            // placeholder the game's own split left, so pages can be mapped into it.
+            if state().region(addr, size).is_none_or(|r| r.home != Placeholder) {
+                host::log!("mem: XMemVirtualAlloc: a {} at {addr:#x} outside our placeholders, from {from:#x}", c.what);
+                host::stop!("mem: XMemVirtualAlloc: a part outside our placeholders");
+            }
+            addr
+        }
+    };
+    if base == 0 {
+        host::log!("mem: XMemVirtualAlloc: {} MiB {} refused by Windows: {:?}, from {from:#x}", size >> 20, c.what, unsafe { GetLastError() });
+        return 0;
+    }
+    host::log!("mem: {} {} MiB at {base:#x}: kind {}, {:?} (type {ty:#x} flags {flags:#x} protect {protect:#x}) from {from:#x}", c.what, size >> 20, c.kind as u8, c.home);
+    state().record(Region { base, size, ty, flags, protect, kind: c.kind, home: c.home, what: c.what });
+    base
+}
+
+unsafe extern "system" fn allocate_physical_pages(flags: u64, count: *mut u64, out: *mut u64) -> i32 {
+    let n = unsafe { *count };
+    let got = state().pages.alloc(flags, n);
+    match got {
+        Some(v) => {
+            host::log!("mem: {n} physical pages ({} MiB) flags {flags:#x}: numbers {:#x}.. from {:#x}", (n as usize * PAGE) >> 20, v.first().copied().unwrap_or(0), caller());
+            unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), out, v.len()) };
+            1 // exactly 1: one caller tests `== 1` (exe: B-01.2)
+        }
+        None => {
+            unsafe { *count = 0 };
+            0
+        }
+    }
+}
+
+unsafe extern "system" fn free_physical_pages(count: u64, pages: *const u64) -> i32 {
+    let p = unsafe { std::slice::from_raw_parts(pages, count as usize) };
+    let unknown = state().pages.free(p);
+    if unknown != 0 {
+        host::log!("mem: XMemFreePhysicalPages: {unknown} of {count} pages not ours, from {:#x}", caller());
+    }
+    1
+}
+
+/// Map (or with `pages` null, unmap) `count` pages at `va`.
+unsafe extern "system" fn map_physical_pages(va: usize, count: u64, pages: *const u64) -> usize {
+    MAP_CALLS.hit();
+    let p = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, count as usize) });
+    if map_pages_inner(va, count as usize, p) { va } else { 0 }
+}
+
+fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
+    let mut ev = Vec::new();
+    let ok = {
+        let mut s = state();
+        match pages {
+            Some(p) => s.pages.map(va, p, &mut ev),
+            None => {
+                s.pages.unmap(va, count * PAGE, &mut ev);
+                if let Some(r) = s.region(va, count * PAGE).cloned() {
+                    s.pages.coalesce(r.base, r.size);
+                }
+                true
+            }
+        }
+    };
+    fire(ev);
+    ok
+}
+
+/// One page per entry; a page of 0 (or no page array) unmaps that entry (exe: B-01.5).
+unsafe extern "system" fn map_physical_pages_scatter(vas: *const u64, count: u32, pages: *const u64) -> i32 {
+    SCATTER_CALLS.hit();
+    let vas = unsafe { std::slice::from_raw_parts(vas, count as usize) };
+    let mut ev = Vec::new();
+    let mut ok = true;
+    {
+        let mut s = state();
+        for (i, &va) in vas.iter().enumerate() {
+            let page = if pages.is_null() { 0 } else { unsafe { *pages.add(i) } };
+            if page == 0 {
+                s.pages.unmap(va as usize, PAGE, &mut ev);
+            } else {
+                ok &= s.pages.map(va as usize, &[page], &mut ev);
+            }
+        }
+    }
+    fire(ev);
+    ok as i32
+}
+
+type AllocFn = unsafe extern "system" fn(usize, u64) -> *mut c_void;
+type FreeFn = unsafe extern "system" fn(*mut c_void, u64);
+
+/// The console's XMemAlloc goes through the title's exported hook table (exe: B-01.9, X-5).
+unsafe extern "system" fn alloc(size: usize, attrs: u64) -> *mut c_void {
+    match HOOKS[0].load(Ordering::Acquire) {
+        0 => {
+            if ALLOC_BEFORE_HOOKS.hit() == 1 {
+                host::log!("mem: XMemAlloc before the hook table was handed down: XMemAllocDefault, from {:#x}", caller());
+            }
+            unsafe { alloc_default(size, attrs) }
+        }
+        f => unsafe { std::mem::transmute::<usize, AllocFn>(f)(size, attrs) },
+    }
+}
+
+unsafe extern "system" fn free(p: *mut c_void, attrs: u64) {
+    match HOOKS[1].load(Ordering::Acquire) {
+        0 => unsafe { free_default(p, attrs) },
+        f => unsafe { std::mem::transmute::<usize, FreeFn>(f)(p, attrs) },
+    }
+}
+
+// ponytail: one VirtualAlloc per block (64 KiB granularity, alignment up to 64 KiB). Only the few
+// allocator ids the title's hooks leave to the system reach here; a heap if a count shows many.
+unsafe extern "system" fn alloc_default(size: usize, _attrs: u64) -> *mut c_void {
+    DEFAULT_ALLOCS.hit();
+    unsafe { VirtualAlloc(None, size.max(1), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }
+}
+
+unsafe extern "system" fn free_default(p: *mut c_void, _attrs: u64) {
+    if !p.is_null() {
+        unsafe {
+            let _ = VirtualFree(p, 0, MEM_RELEASE);
+        }
+    }
+}
+
+fn status() -> MEMORYSTATUSEX {
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    unsafe {
+        let _ = GlobalMemoryStatusEx(&mut m);
+    }
+    m
+}
+
+/// Answered with this PC's figures: +0 total physical, +8 physical in use, +0x10 commit limit,
+/// +0x18 commit in use (the pairs the callers subtract, exe: B-01.7). The rest stays as the caller
+/// zeroed it: its meaning is not read.
+unsafe extern "system" fn working_set_statistics(selector: u32, out: *mut u64) -> i32 {
+    let m = status();
+    let v = [m.ullTotalPhys, m.ullTotalPhys - m.ullAvailPhys, m.ullTotalPageFile, m.ullTotalPageFile - m.ullAvailPageFile];
+    unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), out, 4) };
+    if QUESTIONS.hit() <= 16 {
+        host::log!("mem: XMemGetWorkingSetStatistics({selector:#x}) from {:#x}: physical {} of {} MiB in use, commit {} of {} MiB", caller(), v[1] >> 20, v[0] >> 20, v[3] >> 20, v[2] >> 20);
+    }
+    1
+}
+
+/// True: the PC's memory is one pool, so what the console's tools partition would lend is
+/// already the title's. The one caller breaks into the debugger on 0 (exe: B-01.8).
+extern "system" fn is_tools_mem_available() -> i32 {
+    if QUESTIONS.hit() <= 16 {
+        host::log!("mem: XMemIsToolsMemAvailable from {:#x}: yes (PC memory is one pool)", caller());
+    }
+    1
+}
+
+extern "system" fn transfer_memory(dir: u32, bytes: u64) -> i32 {
+    if TRANSFERS.hit() <= 16 {
+        host::log!("mem: XMemTransferMemory({dir}, {} MiB) from {:#x}: nothing to move", bytes >> 20, caller());
+    }
+    1
+}
+
+macro_rules! export {
+    ($name:literal, $f:expr) => {
+        host::Export { dll: "xmem.dll", name: $name, addr: $f as *const c_void }
+    };
+}
+
+static EXPORTS: [host::Export; 12] = [
+    export!("XMemAlloc", alloc as AllocFn),
+    export!("XMemAllocDefault", alloc_default as AllocFn),
+    export!("XMemAllocatePhysicalPages", allocate_physical_pages as unsafe extern "system" fn(u64, *mut u64, *mut u64) -> i32),
+    export!("XMemFree", free as FreeFn),
+    export!("XMemFreeDefault", free_default as FreeFn),
+    export!("XMemFreePhysicalPages", free_physical_pages as unsafe extern "system" fn(u64, *const u64) -> i32),
+    export!("XMemGetWorkingSetStatistics", working_set_statistics as unsafe extern "system" fn(u32, *mut u64) -> i32),
+    export!("XMemIsToolsMemAvailable", is_tools_mem_available as extern "system" fn() -> i32),
+    export!("XMemMapPhysicalPages", map_physical_pages as unsafe extern "system" fn(usize, u64, *const u64) -> usize),
+    export!("XMemMapPhysicalPagesScatter", map_physical_pages_scatter as unsafe extern "system" fn(*const u64, u32, *const u64) -> i32),
+    export!("XMemTransferMemory", transfer_memory as extern "system" fn(u32, u64) -> i32),
+    export!("XMemVirtualAlloc", virtual_alloc as extern "system" fn(usize, usize, u32, u64, u32) -> usize),
+];
 
 /// The console-only imports this crate answers, for the binder in `host`.
 pub fn exports() -> host::Exports {
-    &[]
+    &EXPORTS
 }
+
+// ---- for host, gfx and stream ----
+
+/// `host` hands down the title's exported `__XMemAllocationHooks__` entries 0 (alloc) and 1 (free)
+/// once the exe is mapped (exe: B-01.9). Until then XMemAlloc goes to XMemAllocDefault, counted.
+pub fn set_allocation_hooks(alloc: usize, free: usize) {
+    HOOKS[0].store(alloc, Ordering::Release);
+    HOOKS[1].store(free, Ordering::Release);
+}
+
+/// Call `f` after every map and unmap, outside our lock (lane E: the streaming pool's windows).
+pub fn on_map(f: fn(&MapEvent)) {
+    LISTENERS.write().unwrap_or_else(|e| e.into_inner()).push(f);
+}
+
+/// Map `pages` (numbers from XMemAllocatePhysicalPages) at `va`, as the game's own call does.
+/// For `stream` answering CopyPageMappings into the GPU window.
+pub fn map_pages(va: usize, pages: &[u64]) -> bool {
+    map_pages_inner(va, pages.len(), Some(pages))
+}
+
+pub fn unmap_pages(va: usize, count: usize) {
+    map_pages_inner(va, count, None);
+}
+
+/// The section and byte offset showing at `va`, if a page is mapped there.
+pub fn page_at(va: usize) -> Option<(usize, u64)> {
+    state().pages.page_at(va)
+}
+
+/// The section and byte offset of a page number.
+pub fn page_of(page: u64) -> Option<(usize, u64)> {
+    state().pages.lookup(page)
+}
+
+/// The section behind a section id (to open it as a Direct3D 12 heap), and the flags it was made with.
+pub fn section(id: usize) -> Option<(HANDLE, u64)> {
+    let s = state();
+    Some((s.pages.section_handle(id)?, s.pages.section_flags(id)?))
+}
+
+/// The smallest region holding `va`.
+pub fn region_at(va: usize) -> Option<Region> {
+    state().region(va, 1).cloned()
+}
+
+pub fn regions() -> Vec<Region> {
+    state().regions.clone()
+}
+
+/// The memory line (gate 4): reserved and held bytes by kind. Only the four kinds can appear.
+pub fn memory_line() -> String {
+    let s = state();
+    let mut k = [(0usize, 0usize, 0usize); 4];
+    for r in s.regions.iter().filter(|r| r.home != Part) {
+        let held = match r.home {
+            Placeholder => s.pages.mapped_bytes_in(r.base, r.size),
+            _ => r.size,
+        };
+        let e = &mut k[r.kind as usize - 1];
+        *e = (e.0 + 1, e.1 + r.size, e.2 + held);
+    }
+    let names = ["static assets", "per-frame writes", "card results", "processor-only"];
+    let parts: Vec<String> =
+        k.iter().zip(names).enumerate().map(|(i, (e, n))| format!("{} {n}: {} regions, {} MiB reserved, {} MiB held", i + 1, e.0, e.1 >> 20, e.2 >> 20)).collect();
+    format!("mem: {}; write-only pool {}", parts.join(" | "), card::pool_line())
+}
+
+#[cfg(test)]
+mod tests;
