@@ -170,6 +170,16 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
     };
     let upload = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf, D3D12_RESOURCE_STATE_GENERIC_READ);
+    // Slot 127 as the game calls it: a read-back buffer, layout undefined, with the console's 0x20000 flag.
+    let rb_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, CreationNodeMask: 1, VisibleNodeMask: 1, ..Default::default() };
+    let rb = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 4096, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: D3D12_RESOURCE_FLAGS(0x20000), ..Default::default()
+    };
+    let mut readback: P = std::ptr::null_mut();
+    let hr = call!(dev, 127, fn(*const D3D12_HEAP_PROPERTIES, D3D12_HEAP_FLAGS, *const D3D12_RESOURCE_DESC1, i32, *const c_void, P, u32, *const c_void, *const GUID, *mut P) -> HRESULT,
+        &rb_props, D3D12_HEAP_FLAG_NONE, &rb, -1, std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null(), &NO_IID, &mut readback);
+    assert!(hr.is_ok(), "slot 127 {hr:?}");
     let mut p: *mut u32 = std::ptr::null_mut();
     assert!(call!(upload, 8, fn(u32, *const D3D12_RANGE, *mut *mut u32) -> HRESULT, 0, std::ptr::null(), &mut p).is_ok());
     unsafe { std::slice::from_raw_parts_mut(p, (pitch / 4 * h as u64) as usize).fill(0xff20_8040) };
@@ -235,6 +245,10 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         let mut token = 0u64;
         assert!(call!(dev, 80, fn(u32, u32, P, u32, *mut u64) -> HRESULT, 0, 0, std::ptr::null_mut(), 2, &mut token).is_ok());
         assert_ne!(token, 0);
+        // stream's upload fence: the queue waits on it before the game's lists (here already reached).
+        let upload_fence: ID3D12Fence = unsafe { device().unwrap().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        wait_before_next_submits(&upload_fence, 1);
+        unsafe { upload_fence.Signal(1) }.unwrap();
         let lists = [list];
         call!(queue, 35, fn(u32, *const P, u64, u32), 1, lists.as_ptr(), token, 3);
         assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, frame).is_ok());
@@ -296,4 +310,12 @@ fn every_unwritten_slot_is_a_distinct_named_stop() {
     assert_eq!(seen.len(), SLOTS - 1);
     let d = unsafe { std::slice::from_raw_parts(table(Kind::Device), SLOTS) };
     assert_ne!(d[200], t[200]);
+}
+
+#[test]
+fn device_creation_fits_the_games_stack() {
+    // The game's entry thread has the exe's 1 MiB stack; test threads have 2 MiB.
+    use_warp();
+    let ok = std::thread::Builder::new().stack_size(1 << 20).spawn(|| make_device().is_ok()).unwrap().join().unwrap();
+    assert!(ok);
 }

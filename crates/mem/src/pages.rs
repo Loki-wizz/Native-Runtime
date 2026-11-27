@@ -42,6 +42,8 @@ struct Section {
     /// Views still showing it (Windows keeps the section alive for them; we keep the handle to remap).
     views: u64,
     flags: u64,
+    /// mem's own view of the whole section (0 until first asked), for `page_bytes`.
+    own: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -117,7 +119,7 @@ impl Pages {
         if self.sections.len() == self.sections.capacity() {
             crate::GROWTH.hit();
         }
-        self.sections.push(Some(Section { handle: h.0 as usize, first, pages: count, live: count, views: 0, flags }));
+        self.sections.push(Some(Section { handle: h.0 as usize, first, pages: count, live: count, views: 0, flags, own: 0 }));
         self.by_first.insert(first, id);
         Some((first..first + count).map(|i| i << 4).collect())
     }
@@ -157,6 +159,9 @@ impl Pages {
     fn close(&mut self, id: usize) {
         if let Some(s) = self.sections[id].take() {
             unsafe {
+                if s.own != 0 {
+                    let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: s.own as _ });
+                }
                 let _ = CloseHandle(HANDLE(s.handle as _));
             }
         }
@@ -180,6 +185,22 @@ impl Pages {
     pub(crate) fn view_at(&self, va: usize) -> Option<(usize, u64, usize)> {
         let (&b, v) = self.views.range(..=va).next_back()?;
         (va < b + v.len).then(|| (v.section, v.offset + (va - b) as u64, b + v.len - va))
+    }
+
+    /// A processor pointer to a page's bytes, through mem's own view of its whole section
+    /// (made at the first ask; it is no mapping of the game's).
+    pub(crate) fn page_bytes(&mut self, page: u64) -> Option<*mut u8> {
+        let (id, off) = self.lookup(page)?;
+        let s = self.sections[id].as_mut()?;
+        if s.own == 0 {
+            let v = unsafe { MapViewOfFile3(HANDLE(s.handle as _), Some(process()), None, 0, 0, VIRTUAL_ALLOCATION_TYPE(0), PAGE_READWRITE.0, None) };
+            if v.Value.is_null() {
+                host::log!("mem: our own view of a section of {} MiB refused: {:?}", (s.pages as usize * PAGE) >> 20, unsafe { GetLastError() });
+                return None;
+            }
+            s.own = v.Value as usize;
+        }
+        Some((s.own + off as usize) as *mut u8)
     }
 
     pub(crate) fn section_pages(&self, id: usize) -> Option<u64> {
@@ -215,7 +236,7 @@ impl Pages {
         true
     }
 
-    fn map_run(&mut self, va: usize, len: usize, sec: usize, off: u64, ev: &mut Vec<MapEvent>) -> bool {
+    pub(crate) fn map_run(&mut self, va: usize, len: usize, sec: usize, off: u64, ev: &mut Vec<MapEvent>) -> bool {
         let h = self.section_handle(sec).unwrap();
         let try_map = || unsafe {
             MapViewOfFile3(h, Some(process()), Some(va as _), off, len, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE.0, None).Value as usize == va

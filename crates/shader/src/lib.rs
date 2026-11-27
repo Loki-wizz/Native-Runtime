@@ -6,6 +6,7 @@ pub mod inflate;
 pub mod isa;
 pub mod isa_ops;
 pub mod lift;
+pub mod mask;
 pub mod pack;
 pub mod store;
 /// Lane F's walks (ray tracing); lane D does not edit this folder.

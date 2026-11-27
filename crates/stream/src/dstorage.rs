@@ -20,7 +20,6 @@ type Hr = i32;
 const S_OK: Hr = 0;
 const E_NOINTERFACE: Hr = 0x8000_4002u32 as i32;
 const E_INVALIDARG: Hr = 0x8007_0057u32 as i32;
-const E_NOTIMPL: Hr = 0x8000_4001u32 as i32;
 const E_FAIL: Hr = 0x8000_4005u32 as i32;
 
 #[repr(C)]
@@ -57,6 +56,19 @@ pub struct Request {
 }
 
 const _: () = assert!(std::mem::size_of::<Request>() == 0x48);
+
+#[cfg(test)]
+impl Request {
+    pub(crate) fn to_page_list(options: u64, list: u64, page_offset: u64, dest_size: u32, source: u64, source_size: u32) -> Request {
+        Request { options, dest: list, dest_page_offset: page_offset, dest_size, _pad0: 0, source, offset: 0, source_size, intermediate_size: 0, tag: 0, name: 0 }
+    }
+}
+
+/// One request on the calling thread (tests).
+#[cfg(test)]
+pub(crate) fn run_now(r: &Request) -> Hr {
+    run(r, &mut Vec::new())
+}
 
 // The method tables.
 
@@ -173,7 +185,13 @@ pub struct DsFile {
     file: File,
     /// The identity a repeated request is told by.
     id: u64,
+    /// A pack of stored ray-tracing structures (`*_bvh*`): counted apart for gate 3, since
+    /// they stream through the pool and its budget even when `rt` rebuilds from descriptions.
+    bvh: bool,
 }
+
+static BVH_REQUESTS: host::Counter = host::Counter::new("stream: requests from stored ray-tracing structure packs");
+static BVH_BYTES: host::Counter = host::Counter::new("stream: bytes read from stored ray-tracing structure packs");
 
 fn file_vt() -> &'static VTable {
     FILE_VT.get_or_init(|| {
@@ -213,10 +231,11 @@ extern "system" fn open_file(_this: *mut c_void, path: *const u16, riid: *const 
         std::slice::from_raw_parts(path, n)
     };
     let p = host_path(wide);
+    let bvh = p.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("_bvh"));
     static NEXT_ID: AtomicU32 = AtomicU32::new(1);
     match File::open(&p) {
         Ok(file) => {
-            unsafe { *out = make(file_vt(), DsFile { file, id: u64::from(NEXT_ID.fetch_add(1, Ordering::Relaxed)) }) };
+            unsafe { *out = make(file_vt(), DsFile { file, id: u64::from(NEXT_ID.fetch_add(1, Ordering::Relaxed)), bvh }) };
             S_OK
         }
         Err(e) => {
@@ -325,6 +344,10 @@ extern "system" fn enqueue_request(this: *mut c_void, req: *const Request) {
     if r.options & OPT_MEMORY == 0 && r.source != 0 {
         let f = &unsafe { obj::<DsFile>(r.source as *mut c_void) }.inner;
         note_request(f.id, r.offset, u64::from(r.source_size));
+        if f.bvh {
+            BVH_REQUESTS.hit();
+            BVH_BYTES.add(u64::from(r.source_size));
+        }
     }
     let seq = {
         let mut o = q.order.lock().unwrap();
@@ -449,20 +472,51 @@ fn run(r: &Request, buf: &mut Vec<u8>) -> Hr {
         }
         buf
     };
-    if r.options & OPT_PAGES != 0 {
-        // exe: E-01.9 (that the destination points into the game's page table is not read).
-        host::stop!("stream: a page-list destination (needs mem's page view)");
-    }
     let n = r.dest_size as usize;
+    if r.options & OPT_PAGES != 0 {
+        return to_pages(r, src, n);
+    }
     // SAFETY: the game's destination, `dest_size` bytes at `dest`.
     let dst = unsafe { std::slice::from_raw_parts_mut(r.dest as *mut u8, n) };
     let hr = decode(r.options, src, dst);
     if hr == S_OK {
         ARRIVALS.hit();
         ARRIVED_BYTES.add(n as u64);
-        host::stub!("stream: arrival not yet told to the pool (needs mem's map events)");
+        crate::wire::arrived_at(r.dest, n as u64);
     }
     hr
+}
+
+/// A page-list destination: `dest` points at the game's page values, one per 64 KiB, and the
+/// bytes start at the low 16 bits of `dest_page_offset` in the first page. exe: X-141 (the page
+/// table's values); E-01.9 (that a request's destination points into it, and the offset word:
+/// inferred).
+fn to_pages(r: &Request, src: &[u8], n: usize) -> Hr {
+    let off = (r.dest_page_offset & 0xffff) as usize;
+    let count = (off + n).div_ceil(mem::PAGE);
+    // SAFETY: the game's page list for this request, one u64 per page the bytes touch.
+    let pages = unsafe { std::slice::from_raw_parts(r.dest as *const u64, count) };
+    let mut out = vec![0u8; n];
+    let hr = decode(r.options, src, &mut out);
+    if hr != S_OK {
+        return hr;
+    }
+    let mut at = 0;
+    for (k, &page) in pages.iter().enumerate() {
+        let Some(p) = mem::page_bytes(page) else {
+            host::log!("stream: a page-list request names page {page:#x}, which mem does not know");
+            return E_FAIL;
+        };
+        let first = if k == 0 { off } else { 0 };
+        let len = (mem::PAGE - first).min(n - at);
+        // SAFETY: mem's view of the 64 KiB page; `first + len` stays inside it.
+        unsafe { std::ptr::copy_nonoverlapping(out.as_ptr().add(at), p.add(first), len) };
+        at += len;
+    }
+    ARRIVALS.hit();
+    ARRIVED_BYTES.add(n as u64);
+    crate::wire::arrived_pages(pages);
+    S_OK
 }
 
 fn read_at(f: &File, mut buf: &mut [u8], mut at: u64) -> std::io::Result<()> {
@@ -481,8 +535,7 @@ fn read_at(f: &File, mut buf: &mut [u8], mut at: u64) -> std::io::Result<()> {
 pub fn decode(options: u64, src: &[u8], dst: &mut [u8]) -> Hr {
     let bc = (options >> 1 & 15) as u8;
     if options >> 5 & 7 != 0 {
-        host::stub!("stream: a request asks for a transform in option bits 5-7");
-        return E_NOTIMPL;
+        host::stop!("stream: a request asks for a transform in option bits 5-7");
     }
     let r = match (options & OPT_ZLIB != 0, bc) {
         (true, 0) => match inflate::zlib(src, dst) {
@@ -502,10 +555,7 @@ pub fn decode(options: u64, src: &[u8], dst: &mut [u8]) -> Hr {
                 host::stop!("stream: BCPack tables")
             }
         },
-        (true, _) => {
-            host::stub!("stream: a request asks for zlib and BCPack together");
-            return E_NOTIMPL;
-        }
+        (true, _) => host::stop!("stream: a request asks for zlib and BCPack together"),
     };
     match r {
         Ok(()) => S_OK,
@@ -571,7 +621,8 @@ mod tests {
         z.extend_from_slice(&inflate::adler32(&data).to_be_bytes());
         let mut file_bytes = b"0123456789".to_vec();
         file_bytes.extend_from_slice(&z);
-        let path = std::env::temp_dir().join(format!("stream-ds-test-{}.bin", std::process::id()));
+        // The name marks it as a stored ray-tracing structure pack, so the gate-3 count fires.
+        let path = std::env::temp_dir().join(format!("stream-ds-test-{}_bvh4.bin", std::process::id()));
         std::fs::write(&path, &file_bytes).unwrap();
         let wide: Vec<u16> = path.as_os_str().encode_wide_z();
 
@@ -626,6 +677,7 @@ mod tests {
             assert!(out1 == data && out2 == data);
             let hr: extern "system" fn(*mut c_void, u32) -> Hr = std::mem::transmute(slot(status, 0x20));
             assert_eq!(hr(status, 0), S_OK);
+            assert!(BVH_REQUESTS.get() >= 2 && BVH_BYTES.get() >= 10 + z.len() as u64);
 
             // A failing request is reported by the next status, and the queue goes on.
             let mut short = vec![0u8; 100];

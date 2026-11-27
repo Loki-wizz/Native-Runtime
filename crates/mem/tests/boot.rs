@@ -65,6 +65,11 @@ fn the_boot_sequence_is_answered_without_a_stop() {
     let transfer = call!("XMemTransferMemory" as extern "system" fn(u32, u64) -> i32);
     let alloc = call!("XMemAlloc" as unsafe extern "system" fn(usize, u64) -> *mut c_void);
 
+    static POOL_EVENTS: std::sync::Mutex<Vec<mem::PoolEvent>> = std::sync::Mutex::new(Vec::new());
+    fn heard(e: &mem::PoolEvent) {
+        POOL_EVENTS.lock().unwrap().push(e.clone());
+    }
+    mem::on_pool(heard);
     let mut n = Names::default();
     let mut calls = 0;
     for (ln, line) in text.lines().enumerate() {
@@ -145,6 +150,26 @@ fn the_boot_sequence_is_answered_without_a_stop() {
     // Placeholders alias one page set.
     unsafe { *(v("ph0") as *mut u64) = 0x77 };
     assert_eq!(unsafe { *(v("ph1") as *const u64) }, 0x77);
+    // Lane E's view of the streaming pool: the windows, the scatter as pool events, page lists.
+    let w = mem::pool_windows().expect("the pool's windows");
+    assert_eq!((w.cpu, w.gpu, w.pages as usize), (v("cpu"), v("gpu"), size("lin") / PAGE));
+    {
+        use mem::{PoolEvent::*, PoolView::*};
+        let ev = POOL_EVENTS.lock().unwrap();
+        let mapped: Vec<_> = ev.iter().filter_map(|e| if let Mapped { view: Cpu, tile, pages } = e { Some((*tile, pages[0])) } else { None }).collect();
+        assert_eq!(mapped, (0..16).map(|i| (i, i + 1)).collect::<Vec<_>>());
+        assert!(ev.contains(&Unmapped { view: Cpu, tile: 8, n: 1 }));
+        assert!(!ev.iter().any(|e| matches!(e, Mapped { view: Gpu, .. })));
+    }
+    let sp = &n.pages["sp"];
+    assert!(mem::map_pages(v("gpu") + 3 * PAGE, &sp[5..7]));
+    assert!(POOL_EVENTS.lock().unwrap().contains(&mem::PoolEvent::Mapped { view: mem::PoolView::Gpu, tile: 3, pages: vec![5, 6] }));
+    assert_eq!(mem::pool_page(sp[42]), Some(42));
+    assert_eq!(mem::pool_page(n.pages["ghp"][0]), None);
+    // A page-list destination: written through mem's own view, seen in the game's views.
+    unsafe { *(mem::page_bytes(sp[5]).unwrap().add(16) as *mut u64) = 0x5eed };
+    assert_eq!(unsafe { *((v("gpu") + 3 * PAGE + 16) as *const u64) }, 0x5eed);
+    assert_eq!(unsafe { *((lin + 5 * PAGE + 16) as *const u64) }, 0x5eed);
     let line = mem::memory_line();
     println!("{line}");
     for (name, c) in host::counters() {

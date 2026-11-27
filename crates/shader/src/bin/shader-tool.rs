@@ -46,13 +46,20 @@ fn extract() -> Result<(), String> {
     let s = Store::parse(&data, sites.get("store_magic")? as u32)?;
     host::log!("store: {} graphics records, {} compute records, {} blobs, {} code blobs", s.graphics.len(), s.compute.len(), s.blob_count(), s.code_count());
     let list = store::programs(&s)?;
-    let mut index = String::from("key\tcode\tstage\tcode_bytes\tlayout_bytes\tuses\n");
+    let mut index = String::from("key\tcode\tstage\tcode_bytes\tlayout_bytes\tuses\tlayout_hash\trecords\n");
     let mut keys = std::collections::HashSet::new();
     let mut by_stage = [0usize; 8];
-    for (i, (p, uses)) in list.iter().enumerate() {
+    let mut no_hash = 0;
+    for (i, (p, records)) in list.iter().enumerate() {
         let k = p.key();
         by_stage[p.stage as usize] += 1;
-        writeln!(index, "{k:016x}\t{i}\t{}\t{}\t{}\t{uses}", p.stage, p.code.len(), p.layout.len()).unwrap();
+        // The game's record hashes (the u64 each record starts with) and the layout's hash.
+        let lh = store::layout_hash(&p.layout).map(|h| h.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap_or_else(|| {
+            no_hash += 1;
+            "-".into()
+        });
+        let recs: Vec<String> = records.iter().map(|r| format!("{r:016x}")).collect();
+        writeln!(index, "{k:016x}\t{i}\t{}\t{}\t{}\t{}\t{lh}\t{}", p.stage, p.code.len(), p.layout.len(), records.len(), recs.join(",")).unwrap();
         if keys.insert(k) {
             let f = progs.join(format!("{k:016x}.prog"));
             std::fs::write(&f, p.to_bytes()).map_err(|x| format!("{}: {x}", f.display()))?;
@@ -61,6 +68,7 @@ fn extract() -> Result<(), String> {
     std::fs::write(out.join("index.tsv"), index).map_err(|e| e.to_string())?;
     host::log!("programs: {} code blobs, {} distinct containers written to {}", list.len(), keys.len(), progs.display());
     host::log!("by stage slot 0..6 and compute: {by_stage:?}");
+    host::log!("layouts without a 0x43 hash record: {no_hash}");
     Ok(())
 }
 
@@ -93,9 +101,25 @@ fn dis(key: &str) -> Result<(), String> {
     let p = store::Program::from_bytes(&b)?;
     println!("stage {} ({}), code {} bytes, layout {} bytes", p.stage, shader::census::STAGES[p.stage as usize], p.code.len(), p.layout.len());
     let code = shader::isa::decode(&p.code).map_err(|e| format!("{e:?}"))?;
+    let mu = shader::mask::classify(&code);
     for i in &code {
         let w: Vec<String> = i.w.iter().map(|w| format!("{w:08x}")).collect();
-        println!("{:6x}  {:<36} {}", i.off, w.join(" "), shader::census::form(i));
+        let flag = if mu.data_at.contains(&i.off) {
+            "   <- (iii) mask as data".to_string()
+        } else if mu.maybe_at.contains(&i.off) {
+            // A mask on some paths only: show which writes reach each scalar source.
+            let r: Vec<String> = shader::mask::scalar_sources(i)
+                .iter()
+                .map(|&r| {
+                    let at: Vec<String> = shader::mask::reaching_writes(&code, i.off, r).iter().map(|&o| if o == u32::MAX { "input".into() } else { format!("{o:x}") }).collect();
+                    format!("s{r} from {}", at.join(","))
+                })
+                .collect();
+            format!("   <- (iii?) mask on some paths; {}", r.join("; "))
+        } else {
+            String::new()
+        };
+        println!("{:6x}  {:<36} {}{flag}", i.off, w.join(" "), shader::census::form(i));
     }
     for (k, part) in std::iter::once(&p.layout).chain(p.extra.iter()).enumerate() {
         println!("{} ({} bytes):", if k == 0 { "layout".to_string() } else { format!("extra {k}") }, part.len());

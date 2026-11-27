@@ -78,6 +78,7 @@ static REAL_DEVICE: OnceLock<ID3D12Device> = OnceLock::new();
 /// ConfigureVirtualMemoryX, which runs before its memory pools are taken (X-74, X-77), or its
 /// device creation.
 fn the_device() -> windows::core::Result<ID3D12Device> {
+    panics_stop();
     static MAKING: Mutex<()> = Mutex::new(());
     let _one = MAKING.lock().unwrap();
     if let Some(d) = REAL_DEVICE.get() {
@@ -85,46 +86,83 @@ fn the_device() -> windows::core::Result<ID3D12Device> {
     }
     let d = make_device()?;
     let _ = REAL_DEVICE.set(d.clone());
+    // mem places the game's write-only pool on card heaps at its own call (lane B).
+    host::log!("gfx: device step: handed to mem ...");
+    mem::attach_device(&d);
+    host::log!("gfx: device step: handed to mem done");
     Ok(d)
+}
+
+/// A panic in our code on one of the game's threads would unwind into the game's own exception
+/// filters and end the process with no word. Name it and stop instead (rule 7).
+fn panics_stop() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            host::log!("gfx: PANIC {info}");
+            before(info);
+            host::stop_now("gfx: a panic in our code");
+        }));
+    });
+}
+
+/// One step of device creation, logged before and after so a failing call is named.
+fn step<T>(what: &str, f: impl FnOnce() -> windows::core::Result<T>) -> windows::core::Result<T> {
+    host::log!("gfx: device step: {what} ...");
+    let r = f();
+    match &r {
+        Ok(_) => host::log!("gfx: device step: {what} done"),
+        Err(e) => host::log!("gfx: device step: {what} failed: {e}"),
+    }
+    r
 }
 
 fn make_device() -> windows::core::Result<ID3D12Device> {
     unsafe {
         // Diag builds and tests: the debug layer, its messages into our log (PLAN 16 A).
-        if cfg!(debug_assertions) {
+        // `VICTORY_DEBUG_LAYER=0` leaves it off (for isolating a failure).
+        if cfg!(debug_assertions) && std::env::var("VICTORY_DEBUG_LAYER").as_deref() != Ok("0") {
             let mut debug: Option<ID3D12Debug> = None;
-            match D3D12GetDebugInterface(&mut debug) {
+            match step("debug interface", || D3D12GetDebugInterface(&mut debug)) {
                 Ok(()) => {
-                    debug.unwrap().EnableDebugLayer();
-                    DEBUG_LAYER.store(true, Relaxed);
+                    if let Some(d) = debug {
+                        host::log!("gfx: device step: enable debug layer ...");
+                        d.EnableDebugLayer();
+                        host::log!("gfx: device step: enable debug layer done");
+                        DEBUG_LAYER.store(true, Relaxed);
+                    }
                 }
-                Err(e) => host::log!("gfx: no debug layer ({e})"),
+                Err(_) => host::log!("gfx: no debug layer"),
             }
         }
         let mut dev: Option<ID3D12Device> = None;
         if WARP.load(Relaxed) || std::env::var_os("VICTORY_WARP").is_some() {
-            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            let a: IDXGIAdapter = f.EnumWarpAdapter()?;
-            D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut dev)?;
-            host::log!("gfx: device on WARP");
+            let f: IDXGIFactory4 = step("DXGI factory", || CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)))?;
+            let a: IDXGIAdapter = step("WARP adapter", || f.EnumWarpAdapter())?;
+            step("D3D12CreateDevice on WARP", || D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut dev))?;
         } else {
-            D3D12CreateDevice(None::<&windows::core::IUnknown>, D3D_FEATURE_LEVEL_12_0, &mut dev)?;
-            host::log!("gfx: device on the default adapter");
+            step("D3D12CreateDevice on the default adapter", || D3D12CreateDevice(None::<&windows::core::IUnknown>, D3D_FEATURE_LEVEL_12_0, &mut dev))?;
         }
-        let dev = dev.unwrap();
+        let Some(dev) = dev else {
+            host::stop!("gfx: D3D12CreateDevice succeeded with no device");
+        };
+        // exe: X-214, X-215
+        // The game creates resources with barrier layouts: it is written for enhanced barriers.
+        let mut o12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        let _ = dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &mut o12 as *mut _ as *mut c_void, std::mem::size_of_val(&o12) as u32);
+        if !o12.EnhancedBarriersSupported.as_bool() || dev.cast::<ID3D12Device10>().is_err() {
+            host::stop!("gfx: the device has no enhanced barriers (ID3D12Device10): the game's layouts cannot be answered");
+        }
+        host::log!("gfx: enhanced barriers supported");
         if DEBUG_LAYER.load(Relaxed) {
-            match dev.cast::<ID3D12InfoQueue1>() {
-                Ok(q) => {
-                    let mut cookie = 0;
-                    if let Err(e) = q.RegisterMessageCallback(Some(on_debug_message), D3D12_MESSAGE_CALLBACK_FLAG_NONE, std::ptr::null_mut(), &mut cookie) {
-                        host::log!("gfx: debug messages not routed to the log ({e})");
-                        DEBUG_LAYER.store(false, Relaxed);
-                    }
-                }
-                Err(e) => {
-                    host::log!("gfx: debug messages not routed to the log ({e})");
-                    DEBUG_LAYER.store(false, Relaxed);
-                }
+            let routed = step("debug messages into the log", || {
+                let q = dev.cast::<ID3D12InfoQueue1>()?;
+                let mut cookie = 0;
+                q.RegisterMessageCallback(Some(on_debug_message), D3D12_MESSAGE_CALLBACK_FLAG_NONE, std::ptr::null_mut(), &mut cookie)
+            });
+            if routed.is_err() {
+                DEBUG_LAYER.store(false, Relaxed);
             }
         }
         Ok(dev)
@@ -176,7 +214,6 @@ static CONFIGURE_VM: host::Counter = host::Counter::new("gfx: D3D12ConfigureVirt
 /// game takes its memory pools, long before it makes its device. A PC device has no such window
 /// (the address window is `mem`'s), but the pools need the real device to be placed at their own
 /// calls, so the device is made here. Logged and counted.
-// ponytail: mem::attach_device(&dev) goes here once lane B's entry point is on main.
 unsafe extern "system" fn configure_virtual_memory(desc: *const u32) -> HRESULT {
     if CONFIGURE_VM.hit() == 1 && !desc.is_null() {
         let w = unsafe { std::slice::from_raw_parts(desc, 4) };
@@ -266,6 +303,8 @@ struct Pre {
     fence: OnceLock<ID3D12Fence>,
     signalled: AtomicU64,
     waiting: Mutex<Vec<(u64, Arc<Held>)>>,
+    /// Queues: fences this queue waits on before its next execute (`wait_before_next_submits`).
+    waits: Mutex<Vec<(ID3D12Fence, u64)>>,
 }
 const PRE: usize = std::mem::size_of::<Pre>();
 
@@ -366,7 +405,7 @@ pub fn restore_compute(game_list: *mut c_void) {
     }
 }
 
-/// Things to release once the card is past every list recorded so far (`rt::drain_retired()`).
+/// Things to release once the card is past every list recorded so far (`release_after_recorded`).
 struct Held(#[allow(dead_code)] Vec<ID3D12Resource>);
 
 static OPEN_LISTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -403,6 +442,32 @@ fn drain() {
             let done = unsafe { p.fence.get().unwrap().GetCompletedValue() };
             waiting.retain(|(v, _)| *v > done);
         }
+    }
+}
+
+/// A use of a GPU address in the streaming window, told to `stream` before the address's home
+/// is looked up (lane E): a bound buffer range, or a texture made over an address with the
+/// game's 14-word console resource description.
+#[derive(Clone, Copy, Debug)]
+pub enum GpuUse {
+    Buffer { va: u64, len: u64 },
+    Texture { va: u64, desc: [u32; 14] },
+}
+static GPU_USE: OnceLock<(u64, u64, fn(GpuUse))> = OnceLock::new();
+
+/// `stream` registers the streaming GPU window [lo, hi) once; gfx calls `f` for uses inside it.
+// ponytail: registration only; the calls come with the views-at-an-address and root-binding slots.
+pub fn on_gpu_use(lo: u64, hi: u64, f: fn(GpuUse)) {
+    if GPU_USE.set((lo, hi, f)).is_err() {
+        host::stop!("gfx: on_gpu_use registered twice");
+    }
+}
+
+/// Every queue waits for `fence` to reach `value` at its next execute, before the game's lists
+/// (stream's uploads on its own queue). Nothing on the processor waits.
+pub fn wait_before_next_submits(fence: &ID3D12Fence, value: u64) {
+    for &q in QUEUES.lock().unwrap().iter() {
+        pre(q as *mut c_void).waits.lock().unwrap().push((fence.clone(), value));
     }
 }
 
@@ -477,6 +542,7 @@ fn build(k: usize) -> Box<[usize]> {
             (27, dev_create_committed as *const () as usize),
             (36, dev_create_fence as *const () as usize),
             (39, dev_create_query_heap as *const () as usize),
+            (127, dev_create_committed3 as *const () as usize),
             (41, dev_create_command_signature as *const () as usize),
             (48, dev_create_queue_console as *const () as usize),
             (73, dev_create_list_console as *const () as usize),
@@ -805,6 +871,48 @@ unsafe extern "system" fn dev_create_fence(this: *mut c_void, value: u64, flags:
 }
 
 // exe: C-01#14
+/// Direct3D 12's resource flag bits. The console adds its own (0x20000 is seen, meaning open:
+/// X-213); those are dropped from the PC description and logged once per pattern.
+const PC_RESOURCE_FLAGS: i32 = 0x5ff;
+
+fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
+    let extra = d.Flags.0 & !PC_RESOURCE_FLAGS;
+    if extra != 0 {
+        static SEEN: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap();
+        if !seen.contains(&extra) {
+            seen.push(extra);
+            host::log!("gfx: console resource flags {extra:#x} dropped (no PC meaning)");
+        }
+    }
+    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(d.Flags.0 & PC_RESOURCE_FLAGS), ..*d }
+}
+
+// exe: X-215
+/// Slot 127, CreateCommittedResource3 in Direct3D 12's order: (heap properties, heap flags,
+/// description 1, layout, clear, protected session, castable count, castable formats, riid, out).
+/// The game uses it for its upload and read-back buffers.
+unsafe extern "system" fn dev_create_committed3(this: *mut c_void, props: *const D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, desc: *const D3D12_RESOURCE_DESC1, layout: D3D12_BARRIER_LAYOUT, clear: *const D3D12_CLEAR_VALUE, session: *mut c_void, ncast: u32, cast: *const windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    note(Kind::Resource, riid);
+    let d = pc_desc1(unsafe { &*desc });
+    let mut p = unsafe { *props };
+    p.CreationNodeMask = 0;
+    p.VisibleNodeMask = 0;
+    let dev: ID3D12Device10 = match unsafe { typed::<ID3D12Device>(this) }.cast() {
+        Ok(d) => d,
+        Err(e) => return e.code(),
+    };
+    let mut real = std::ptr::null_mut();
+    let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, flags, &d, layout, clear, real_of(session), ncast, cast, &ID3D12Resource::IID, &mut real) };
+    if hr.is_err() {
+        host::log!("gfx: committed resource (3) failed {hr:?}: dim {} {}x{}x{} levels {} format {} flags {:#x} heap {} layout {}",
+            d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, p.Type.0, layout.0);
+        return hr;
+    }
+    unsafe { *out = wrap(Kind::Resource, ID3D12Resource::from_raw(real)) as *mut c_void };
+    S_OK
+}
+
 /// Slot 39, CreateQueryHeap: the device setup makes its timestamp heaps here.
 unsafe extern "system" fn dev_create_query_heap(this: *mut c_void, desc: *const D3D12_QUERY_HEAP_DESC, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     note(Kind::QueryHeap, riid);
@@ -856,6 +964,12 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
     let fence = q.fence.get().unwrap();
     unsafe {
         let (v, r) = pc::<ID3D12CommandQueue>(this);
+        for (f, value) in std::mem::take(&mut *q.waits.lock().unwrap()) {
+            let hr = (v.Wait)(r, f.as_raw(), value);
+            if hr.is_err() {
+                host::log!("gfx: a queue wait before submit failed {hr:?}");
+            }
+        }
         (v.ExecuteCommandLists)(r, n, real.as_ptr());
         let value = q.signalled.load(Relaxed) + 1;
         let hr = (v.Signal)(r, fence.as_raw(), value);
