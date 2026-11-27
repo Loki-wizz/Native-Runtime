@@ -613,6 +613,7 @@ fn build(k: usize) -> Box<[usize]> {
             (86, dev_create_pipeline as *const () as usize),
             (67, dev_cached_compute as *const () as usize),
             (62, dev_create_compute as *const () as usize),
+            (57, dev_cached_graphics as *const () as usize),
             (41, dev_create_command_signature as *const () as usize),
             (48, dev_create_queue_console as *const () as usize),
             (73, dev_create_list_console as *const () as usize),
@@ -1733,6 +1734,18 @@ static CACHED_COMPUTE: host::Counter = host::Counter::new("gfx: compute pipeline
 /// the standard description with the program's container, which gfx answers like slot 86.
 unsafe extern "system" fn dev_cached_compute(_this: *mut c_void, _desc: *const u8, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     CACHED_COMPUTE.hit();
+    if !out.is_null() {
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    E_FAIL
+}
+
+static CACHED_GRAPHICS: host::Counter = host::Counter::new("gfx: graphics pipelines asked from the game's cached descriptions (slot 57: answered failed, the game falls back to slot 86)");
+
+// C-11 (open: lane X to confirm; WARP shows the game falling back to slot 86)
+/// Slot 57: slot 67's graphics twin, (device, the game's cached console description, IID, out).
+unsafe extern "system" fn dev_cached_graphics(_this: *mut c_void, _desc: *const u8, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    CACHED_GRAPHICS.hit();
     if !out.is_null() {
         unsafe { *out = std::ptr::null_mut() };
     }
