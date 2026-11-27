@@ -281,6 +281,14 @@ impl Pages {
         (by, nowhere)
     }
 
+    /// The views in `[lo, hi)`: (address, length).
+    pub(crate) fn views_in(&self, lo: usize, hi: usize) -> Vec<(usize, usize)> {
+        if hi <= lo {
+            return Vec::new();
+        }
+        self.views.range(lo..hi).map(|(&va, v)| (va, v.len)).collect()
+    }
+
     /// Every address at which byte `offset` of section `id` shows now.
     pub(crate) fn views_of(&self, id: usize, offset: u64) -> Vec<usize> {
         self.views.iter().filter(|(_, v)| v.section == id && offset >= v.offset && offset < v.offset + v.len as u64).map(|(&va, v)| va + (offset - v.offset) as usize).collect()
