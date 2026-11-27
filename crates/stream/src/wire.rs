@@ -14,15 +14,15 @@ struct Live {
     gpu: u64,
     window: u64,
     card: Option<D3dCard>,
-    /// Range ids by (address, length): a range is one bound span.
-    ids: HashMap<(u64, u64), u64>,
+    /// Range ids by (address, length, a texture's): a range is one bound span or one texture
+    /// level's (or tail's) bytes.
+    ids: HashMap<(u64, u64, bool), u64>,
 }
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 static START: Once = Once::new();
 
 static NO_CARD: host::Counter = host::Counter::new("stream: card sends before the device (dropped)");
-static TEXTURES: host::Counter = host::Counter::new("stream: textures described in the GPU window (not sent: no console tile pattern yet)");
 static ARRIVED_OUTSIDE: host::Counter = host::Counter::new("stream: bytes arrived outside the pool's windows");
 
 /// Tells mem the pool's figures for the loader's budget word: system pages held, and bytes
@@ -93,15 +93,29 @@ fn on_gpu_use(u: gfx::GpuUse) {
             let mut g = LIVE.lock().unwrap();
             let Some(l) = live(&mut g) else { return };
             let n = l.ids.len() as u64;
-            let id = *l.ids.entry((va, len)).or_insert(n);
+            let id = *l.ids.entry((va, len, false)).or_insert(n);
             match l.card.as_mut() {
                 Some(c) => l.pool.describe(id, va, len, &at, c),
                 None => l.pool.describe(id, va, len, &at, &mut NoCard),
             }
             report(l);
         }
-        gfx::GpuUse::Texture { .. } => {
-            TEXTURES.hit();
+        gfx::GpuUse::Texture { va, desc } => {
+            let mut g = LIVE.lock().unwrap();
+            let Some(l) = live(&mut g) else { return };
+            let Some(c) = l.card.as_mut() else {
+                host::stub!("stream: a texture described in the GPU window before the device (no card texture)");
+                return;
+            };
+            let ids = &mut l.ids;
+            let ranges = c.texture(va, &desc, &mut |gpu, len| {
+                let n = ids.len() as u64;
+                *ids.entry((gpu, len, true)).or_insert(n)
+            });
+            for (gpu, len, id) in ranges {
+                l.pool.describe(id, gpu, len, &at, c);
+            }
+            report(l);
         }
     }
 }
@@ -118,22 +132,22 @@ pub fn arrived_at(va: u64, len: u64) {
         ARRIVED_OUTSIDE.add(len);
         return;
     };
-    let (first, end) = ((va - base) / TILE, (va - base + len).div_ceil(TILE));
     match l.card.as_mut() {
-        Some(c) => l.pool.arrived_tiles(first as u32..end as u32, &at, c),
-        None => l.pool.arrived_tiles(first as u32..end as u32, &at, &mut NoCard),
+        Some(c) => l.pool.arrived_span(va - base, len, &at, c),
+        None => l.pool.arrived_span(va - base, len, &at, &mut NoCard),
     }
     report(l);
 }
 
-/// A DirectStorage completion wrote whole or partial pages, by the game's page numbers.
-pub fn arrived_pages(pages: &[u64]) {
+/// A DirectStorage completion wrote `len` bytes into pages, by the game's page numbers, from
+/// byte `off` of the first.
+pub fn arrived_pages(pages: &[u64], off: u64, len: u64) {
     let idx: Vec<u32> = pages.iter().filter_map(|&p| mem::pool_page(p)).collect();
     let mut g = LIVE.lock().unwrap();
     let Some(l) = live(&mut g) else { return };
     match l.card.as_mut() {
-        Some(c) => l.pool.arrived(&idx, &at, c),
-        None => l.pool.arrived(&idx, &at, &mut NoCard),
+        Some(c) => l.pool.arrived(&idx, off, len, &at, c),
+        None => l.pool.arrived(&idx, off, len, &at, &mut NoCard),
     }
     report(l);
 }

@@ -33,8 +33,9 @@ pub const IID_FILE: Guid = Guid(0x43704f9f, 0x27c6, 0x4a9f, [0x88, 0x15, 0xd1, 0
 pub const IID_STATUS: Guid = Guid(0xcd66d752, 0x2786, 0x44f7, [0x90, 0x70, 0xe2, 0xa6, 0xfd, 0xad, 0x3f, 0x1b]);
 pub const IID_QUEUE: Guid = Guid(0x3c02cb0c, 0xc050, 0x4195, [0x99, 0xa1, 0xa1, 0xce, 0x94, 0xba, 0x33, 0xc5]);
 
-/// Option word bits. exe: X-148 (bits 0 and 22 at the plain builder); E-01.8 (bits 1-4 the
-/// BCPack format, 5-7 a further transform, 21 a page-list destination: inferred).
+/// Option word bits. exe: X-148 (bits 0 and 22 at the plain builder); X-343 (the streamer's
+/// builder: chunk kinds 0-7 put the kind in bits 1-4, kinds 8-15 set bit 0, kinds 9 and 11-13 add
+/// bits 5-7); X-344 (bit 21, a page-list destination).
 const OPT_ZLIB: u64 = 1;
 const OPT_PAGES: u64 = 1 << 21;
 const OPT_MEMORY: u64 = 1 << 22;
@@ -490,8 +491,8 @@ fn run(r: &Request, buf: &mut Vec<u8>) -> Hr {
 
 /// A page-list destination: `dest` points at the game's page values, one per 64 KiB, and the
 /// bytes start at the low 16 bits of `dest_page_offset` in the first page. exe: X-141 (the page
-/// table's values); E-01.9 (that a request's destination points into it, and the offset word:
-/// inferred).
+/// table's values); X-344, X-345 (the destination is a page-table entry; the u16 at +0x10 is the
+/// address's offset in its 64 KiB tile).
 fn to_pages(r: &Request, src: &[u8], n: usize) -> Hr {
     let off = (r.dest_page_offset & 0xffff) as usize;
     let count = (off + n).div_ceil(mem::PAGE);
@@ -516,7 +517,7 @@ fn to_pages(r: &Request, src: &[u8], n: usize) -> Hr {
     }
     ARRIVALS.hit();
     ARRIVED_BYTES.add(n as u64);
-    crate::wire::arrived_pages(pages);
+    crate::wire::arrived_pages(pages, off as u64, n as u64);
     S_OK
 }
 
