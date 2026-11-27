@@ -88,6 +88,8 @@ struct Ctx {
     /// Constant-buffer tables in parameter order (index into `tables`), for lane C's
     /// per-table host starts at b0 space900.
     cb_tables: Vec<usize>,
+    /// Table views declared at the top of main, from the view heap by table position.
+    views: Vec<String>,
     /// Pixel inputs: attribute -> (read interpolated, read flat).
     attrs: std::collections::BTreeMap<u32, (bool, bool)>,
     /// A v_interp_p1 waiting for its p2: destination -> (attribute, channel).
@@ -192,9 +194,7 @@ fn desc_part(c: &Ctx, name: &str, s0: u32, s1: u32, lit: Option<u32>) -> Option<
     }
 }
 
-/// Lane C's spaces for constant buffers (game bN spaceS -> ByteAddressBuffer tN space S+1000)
-/// and for the remainder table and the per-table starts (space 900).
-const CONSTANT_SPACE: u32 = 1000;
+/// Lane C's space for the remainder table, the per-table starts and the per-draw constants.
 const LANE_C_SPACE: u32 = 900;
 
 fn refuse<T>(why: impl Into<String>) -> Result<T, String> {
@@ -1001,31 +1001,38 @@ fn raw_view(c: &mut Ctx, r: u32, name: &str) -> Result<(String, String), String>
 }
 
 /// Lane C's raw view of a buffer descriptor loaded from a user table, and its remainder.
+/// View `at` of table k by table position, the console's only key (lane C: view i of table k is
+/// ResourceDescriptorHeap[starts[k] + i]), declared once at the top of main. The program's own
+/// embedded root signature names registers that the game's runtime one need not share.
+/// Returns (name, k, at, first use).
+fn heap_view(c: &mut Ctx, bind: &Binding, want: Range, ty: &str, prefix: &str) -> Result<(String, usize, usize, bool), String> {
+    let (t, _, at) = range_of(c, bind, want)?;
+    let k = c.cb_tables.iter().position(|&x| x == t).ok_or("a view in a sampler table")?;
+    let n = format!("{prefix}{k}_{at}");
+    let decl = format!("    {ty} {n} = ResourceDescriptorHeap[lane_c_start({k}) + {at}u];");
+    if c.views.contains(&decl) {
+        return Ok((n, k, at, false));
+    }
+    if c.views.iter().any(|d| d.contains(&format!(" {n} ="))) {
+        return refuse(format!("table {k} view {at} used as two types"));
+    }
+    writeln!(c.pre, "{decl}").unwrap();
+    c.views.push(decl);
+    Ok((n, k, at, true))
+}
+
 fn table_view(c: &mut Ctx, b: usize, name: &str) -> Result<(String, String), String> {
     {
         let bind = c.bindings[b].clone();
         // Constant buffers (0x302) are raw views at tN space S+1000; SRV buffers (0x300) raw
         // views at their own register (lane C: every buffer view raw, remainder per slot).
-        let (buf, decl, (t, _, at)) = match bind.kind {
-            0x302 => {
-                let r = range_of(c, &bind, Range::Cbv)?;
-                let buf = format!("cb{}_{}", bind.register, r.1);
-                let decl = format!("ByteAddressBuffer {buf} : register(t{}, space{});", bind.register, r.1 + CONSTANT_SPACE);
-                (buf, decl, r)
-            }
-            0x300 => {
-                let r = range_of(c, &bind, Range::Srv)?;
-                let buf = format!("tb{}_{}", bind.register, r.1);
-                let decl = format!("ByteAddressBuffer {buf} : register(t{}, space{});", bind.register, r.1);
-                (buf, decl, r)
-            }
+        let want = match bind.kind {
+            0x302 => Range::Cbv,
+            0x300 => Range::Srv,
             k => return refuse(format!("{name} through a kind {k:#x} descriptor")),
         };
-        // lane C: one start per view table (sampler-only tables have none), in parameter order.
-        c.cb_tables = (0..c.tables.len()).filter(|&x| !c.tables[x].1.iter().all(|r| r.0 == Range::Sampler)).collect();
-        let k = c.cb_tables.iter().position(|&x| x == t).ok_or("a buffer in a sampler table")?;
-        if !c.decls.contains(&decl) {
-            c.decls.push(decl);
+        let (buf, k, at, new) = heap_view(c, &bind, want, "ByteAddressBuffer", "tv")?;
+        if new {
             // At the top of main: the first use may be inside a branch.
             writeln!(c.pre, "    uint {buf}_rem = lane_c_rem.Load((lane_c_start({k}) + {at}u) * 4u);").unwrap();
         }
@@ -1144,16 +1151,7 @@ fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
     let t = match c.sym.get(&srsrc).copied() {
         Some(Sym::Desc(b, 0)) if c.bindings[b].kind == 0x300 => {
             let bind = c.bindings[b].clone();
-            let (_, space, _) = range_of(c, &bind, Range::Srv)?;
-            let n = format!("tx{}_{}", bind.register, space);
-            let decl = format!("{tex}<float4> {n} : register(t{}, space{space});", bind.register);
-            if c.decls.iter().any(|d| d.ends_with(&format!(" {n} : register(t{}, space{space});", bind.register)) && *d != decl) {
-                return refuse(format!("{name}: t{} space{space} used as two image types", bind.register));
-            }
-            if !c.decls.contains(&decl) {
-                c.decls.push(decl);
-            }
-            n
+            heap_view(c, &bind, Range::Srv, &format!("{tex}<float4>"), "tx")?.0
         }
         Some(Sym::HeapDesc(h, 0, false)) => format!("(({tex}<float4>)ResourceDescriptorHeap[hd{h}])"),
         x => return refuse(format!("{name}: image descriptor s{srsrc} is {x:?}")),
@@ -1231,15 +1229,7 @@ fn mimg_load(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let t = match c.sym.get(&srsrc).copied() {
         Some(Sym::Desc(b, 0)) if c.bindings[b].kind == 0x300 => {
             let bind = c.bindings[b].clone();
-            let (_, space, _) = range_of(c, &bind, Range::Srv)?;
-            let n = format!("tx{}_{}", bind.register, space);
-            let decl = format!("{tex}<float4> {n} : register(t{}, space{space});", bind.register);
-            if c.decls.iter().any(|d| d.contains(&format!(" {n} :")) && *d != decl) {
-                return refuse(format!("{name}: t{} space{space} used as two image types", bind.register));
-            }
-            if !c.decls.contains(&decl) {
-                c.decls.push(decl);
-            }
+            let n = heap_view(c, &bind, Range::Srv, &format!("{tex}<float4>"), "tx")?.0;
             writeln!(c.body, "    {{ float4 r_ = {n}.Load({at});").unwrap();
             n
         }
@@ -1250,15 +1240,7 @@ fn mimg_load(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         // A load from a UAV (layout kind 0x303): the RW view's element at the address.
         Some(Sym::Desc(b, 0)) if c.bindings[b].kind == 0x303 => {
             let bind = c.bindings[b].clone();
-            let (_, space, _) = range_of(c, &bind, Range::Uav)?;
-            let u = format!("ux{}_{}", bind.register, space);
-            let decl = format!("RW{tex}<float4> {u} : register(u{}, space{space});", bind.register);
-            if c.decls.iter().any(|d| d.contains(&format!(" {u} :")) && *d != decl) {
-                return refuse(format!("{name}: u{} space{space} used as two image types", bind.register));
-            }
-            if !c.decls.contains(&decl) {
-                c.decls.push(decl);
-            }
+            let u = heap_view(c, &bind, Range::Uav, &format!("RW{tex}<float4>"), "ux")?.0;
             let ua = if n == 1 { a[0].replace("int(", "uint(") } else { format!("uint{n}({})", a.iter().map(|x| x.replace("int(", "uint(")).collect::<Vec<_>>().join(", ")) };
             writeln!(c.body, "    {{ float4 r_ = {u}[{ua}];").unwrap();
             u
@@ -1414,15 +1396,7 @@ fn mimg_store(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     match c.sym.get(&srsrc).copied() {
         Some(Sym::Desc(b, 0)) if c.bindings[b].kind == 0x303 => {
             let bind = c.bindings[b].clone();
-            let (_, space, _) = range_of(c, &bind, Range::Uav)?;
-            let u = format!("ux{}_{}", bind.register, space);
-            let decl = format!("{tex}<float4> {u} : register(u{}, space{space});", bind.register);
-            if c.decls.iter().any(|d| d.contains(&format!(" {u} :")) && *d != decl) {
-                return refuse(format!("{name}: u{} space{space} used as two image types", bind.register));
-            }
-            if !c.decls.contains(&decl) {
-                c.decls.push(decl);
-            }
+            let u = heap_view(c, &bind, Range::Uav, &format!("{tex}<float4>"), "ux")?.0;
             writeln!(c.body, "    {u}[{at}] = {val};").unwrap();
         }
         Some(Sym::HeapDesc(h, 0, false)) => {
@@ -1763,11 +1737,13 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     }
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
-        sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
+        sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), views: Vec::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
         konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
+        // lane C: one start per view table (sampler-only tables have none), in parameter order.
+        c.cb_tables = (0..c.tables.len()).filter(|&x| !c.tables[x].1.iter().all(|r| r.0 == Range::Sampler)).collect();
         if let Some(base) = layout::table_base(p.stage) {
             for b in &lay.bindings {
                 c.sym.insert(base + b.table, Sym::Table(b.table));
@@ -1954,7 +1930,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     let mut h = String::new();
     writeln!(h, "// Lifted from console program {key} ({}). #line = console dword index + 1.", crate::census::STAGES[p.stage as usize]).unwrap();
     h.push_str(PKRTZ);
-    if !c.decls.is_empty() {
+    if !c.decls.is_empty() || !c.views.is_empty() {
         writeln!(h, "ByteAddressBuffer lane_c_rem : register(t0, space{LANE_C_SPACE});").unwrap();
         writeln!(h, "cbuffer lane_c_starts : register(b0, space{LANE_C_SPACE}) {{ uint4 lane_c_start4[{}]; }};", c.cb_tables.len().div_ceil(4).max(1)).unwrap();
         writeln!(h, "#define lane_c_start(k) lane_c_start4[(k) / 4][(k) % 4]").unwrap();
