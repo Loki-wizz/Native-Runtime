@@ -197,11 +197,23 @@ fn the_card_reads_game_addresses_at_their_homes() {
     let ph = va(1 << 20, 0x20402000, 0x23, 0x2404);
     let p = pages(4);
     assert_eq!(map(ph + 2 * PAGE, &p[1..2]), ph + 2 * PAGE);
-    let cases = [c + 0x1230, ph + 2 * PAGE + 0x40];
+    // A graphics heap: two parts mapped from one page set in an order of their own (the second
+    // part first); its pages are laid out by address, so one buffer holds both at the game's offsets.
+    let gh = va(4 << 20, 0x42000, 0x7, 0x1);
+    unsafe { VirtualFree(gh as _, 1 << 20, pages::SPLIT).unwrap() };
+    assert_eq!(virtual_alloc(gh, 1 << 20, 0x20406000, 0x27, 0x8404), gh);
+    assert_eq!(virtual_alloc(gh + (1 << 20), 3 << 20, 0x20406000, 0x27, 0x2404), gh + (1 << 20));
+    let gp = pages(64);
+    assert_eq!(map(gh + (1 << 20), &gp[..48]), gh + (1 << 20));
+    assert_eq!(map(gh, &gp[48..]), gh);
+    let cases = [c + 0x1230, ph + 2 * PAGE + 0x40, gh + 0x100, gh + (1 << 20) + 0x200];
     for (i, &at) in cases.iter().enumerate() {
         unsafe { *(at as *mut u64) = 0x1111_0000 + i as u64 };
     }
     assert_eq!(home((ph + PAGE) as u64).map(|h| h.gpu), None, "an unmapped page has no home");
+    let (a, b) = (home(gh as u64).unwrap(), home((gh + (1 << 20)) as u64).unwrap());
+    assert_eq!(a.resource, b.resource, "one buffer over the graphics heap");
+    assert_eq!((b.offset - a.offset, a.contiguous), (1 << 20, 4 << 20), "at the game's offsets, contiguous to its end");
 
     unsafe {
         let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
@@ -244,7 +256,29 @@ fn the_card_reads_game_addresses_at_their_homes() {
         WaitForSingleObject(e, INFINITE);
         let mut out = std::ptr::null_mut();
         rb.Map(0, None, Some(&mut out)).unwrap();
-        let got = std::slice::from_raw_parts(out as *const u64, 2);
-        assert_eq!(got, &[0x1111_0000, 0x1111_0001]);
+        let got = std::slice::from_raw_parts(out as *const u64, 4);
+        assert_eq!(got, &[0x1111_0000, 0x1111_0001, 0x1111_0002, 0x1111_0003]);
     }
+}
+
+#[test]
+fn the_memory_line_counts_by_kind() {
+    let before = figures();
+    let coherent = va(4 << 20, 0x20003000, 0x183, 0x22004);
+    assert_eq!(region_at(coherent).unwrap().kind, Kind::CardResults);
+    let window = va(1 << 20, 0x20402000, 0x21, 0x4);
+    let p = pages(3);
+    assert_eq!(map(window, &p[..2]), window);
+    // A section counts whole under the kind of the region it shows in (its third page too).
+    let after = figures();
+    assert!(after.pc[2] >= before.pc[2] + (4 << 20), "coherent pool");
+    // Only this test's window, so other tests' pages running beside it do not count.
+    let (by, _) = state().pages.bytes_by_kind(|v| (v >= window && v < window + (1 << 20)).then_some(4));
+    assert_eq!(by, [0, 0, 0, 3 * PAGE], "processor-only pages: the section shows in its window");
+    let info = windows::Win32::Graphics::Dxgi::DXGI_QUERY_VIDEO_MEMORY_INFO { Budget: 9300 << 20, CurrentUsage: 5000 << 20, ..Default::default() };
+    let f = Figures { pc: [1 << 30, 0, 0, 0], pages_nowhere: 0, pool: (2200 << 20, true), pieces: 64 << 20, ring: 64 << 20 };
+    let l = budget::line(&f, 1000 << 20, 300 << 20, &info, Some((6000 << 20, 6236 << 20, 4000 << 20)));
+    assert!(l.contains("card copies 1000 MB") && l.contains("2 per-frame PC 0 MB, card 2328 MB"), "{l}");
+    assert!(l.contains("card 5000 of 9300 MB budget, 1672 MB of it in none of mem's homes"), "{l}");
+    assert!(l.contains("loader word 6000 MB (game's 6236, loader's total 4000)"), "{l}");
 }

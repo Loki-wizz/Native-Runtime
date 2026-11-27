@@ -51,6 +51,14 @@ static DEVICE: Mutex<Option<Dev>> = Mutex::new(None);
 static POOL_HEAP_FLAGS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
 
+/// The write-only pool's bytes on its heaps, and whether those are card memory (GPU upload).
+pub(crate) fn pool_bytes() -> (usize, bool) {
+    match POOL.lock().unwrap().as_ref() {
+        Some(p) if !p.heaps.0.is_empty() => (p.size, p.card),
+        _ => (0, false),
+    }
+}
+
 /// The game's write-only pool request: an address at the top of the window. With the device
 /// already handed down the pool goes straight onto the card; else PC memory stands there for now.
 pub(crate) fn write_only_pool(size: usize) -> usize {
@@ -390,6 +398,11 @@ pub(crate) mod probe {
             }
         }
         assert_eq!(crate::home(base as u64).map(|g| g.offset), Some(0), "the pool's home");
+        // The run's honesty check on the same heaps: none on the card reads fast; WARP's are PC
+        // memory and must be caught.
+        let fast = crate::honest::check();
+        println!("honesty check: {fast} MB of the pool's heaps read like PC memory");
+        assert_eq!(fast > 0, warp, "the timed-read check");
         if !warp {
             assert!(POOL.lock().unwrap().as_ref().unwrap().card, "not GPU upload heaps: {}", pool_line());
         }

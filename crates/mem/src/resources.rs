@@ -63,6 +63,10 @@ static SPLIT: host::Counter = host::Counter::new("mem: game resources split over
 /// Spans are in address order and cover the range.
 pub fn resource_spans(va: u64, len: u64) -> Option<Vec<Span>> {
     let (va, len) = (va as usize, len as usize);
+    // One home already covers it (the graphics heap laid out by address): nothing to split.
+    if crate::state().pages.view_at(va).is_some_and(|(_, _, left)| left >= len) {
+        return None;
+    }
     let mut parts: Vec<crate::Region> = crate::regions().into_iter().filter(|r| r.home == crate::Home::Part && r.base < va + len && r.base + r.size > va).collect();
     if parts.len() < 2 {
         return None;
@@ -104,6 +108,16 @@ unsafe impl Send for Piece {}
 static LIVE: Mutex<BTreeMap<usize, (usize, bool)>> = Mutex::new(BTreeMap::new());
 /// Pieces moved onto the card: base -> piece. They stay for the game's run.
 static PIECES: Mutex<BTreeMap<usize, Piece>> = Mutex::new(BTreeMap::new());
+
+/// Bytes of the placeholder area now on GPU upload heaps.
+pub(crate) fn piece_bytes() -> usize {
+    PIECES.lock().unwrap().values().map(|p| p.len).sum()
+}
+
+/// The pieces' processor addresses and lengths (each is mapped at the game's own address).
+pub(crate) fn piece_ranges() -> Vec<(usize, usize)> {
+    PIECES.lock().unwrap().iter().map(|(&lo, p)| (lo, p.len)).collect()
+}
 
 static MADE: host::Counter = host::Counter::new("mem: placeholder-area resources made");
 static TO_CARD: host::Counter = host::Counter::new("mem: placeholder-area resources homed in a card heap (targets, shader-written)");

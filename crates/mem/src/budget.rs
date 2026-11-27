@@ -57,81 +57,149 @@ fn committed(va: usize) -> bool {
     n != 0 && m.State == MEM_COMMIT
 }
 
-/// Start keeping the word, once, when the device comes (from `attach_device`).
+/// Start the budget thread, once, when the device comes (from `attach_device`): the memory line
+/// each second, and the loader's word kept when the sites file gives its address.
 pub(crate) fn start(dev: &ID3D12Device) {
     if cfg!(test) {
         return; // mem's own tests: no game exe, and the word's address may hold a test's memory
     }
-    let (Some(at), Some(total)) = (site("loader_budget_word"), site("loader_total_word")) else {
+    let sites = site("loader_budget_word").zip(site("loader_total_word"));
+    if sites.is_none() {
         host::stub!("mem: no loader budget word or total in sites\\mem.sites.txt (the word is left as the game wrote it)");
-        return;
-    };
-    WORD.store(at, Ordering::Relaxed);
+    }
+    if let Some((at, _)) = sites {
+        WORD.store(at, Ordering::Relaxed);
+    }
     let luid: LUID = unsafe { dev.GetAdapterLuid() };
     STARTED.call_once(|| {
-        std::thread::Builder::new().name("mem budget".into()).spawn(move || run(at, total, luid)).expect("the mem budget thread");
+        std::thread::Builder::new().name("mem budget".into()).spawn(move || run(sites, luid)).expect("the mem budget thread");
     });
 }
 
-fn run(at: usize, total: usize, luid: LUID) {
+/// The loader's word as mem keeps it: (the game's value, the value last written).
+#[derive(Default)]
+struct Word {
+    start: u64,
+    last: u64,
+    stopped: bool,
+}
+
+impl Word {
+    /// Follow the card's budget; false once mem has stopped keeping it.
+    fn keep(&mut self, at: usize, total: usize, info: &DXGI_QUERY_VIDEO_MEMORY_INFO) -> bool {
+        if self.stopped {
+            return false;
+        }
+        if !committed(at) {
+            return true; // the exe is not mapped yet
+        }
+        let word = unsafe { &*(at as *const AtomicU64) };
+        let now = word.load(Ordering::Relaxed);
+        if self.start == 0 {
+            if now == 0 {
+                return true; // the game has not written it yet
+            }
+            (self.start, self.last) = (now, now);
+            host::log!("mem: loader budget word: the game's value {} MiB", now >> 20);
+        }
+        if now != self.last {
+            CHANGED_BY_GAME.hit();
+            host::log!("mem: loader budget word changed by the game to {} MiB; mem stops writing it", now >> 20);
+            self.stopped = true;
+            return false;
+        }
+        let (system, graphics) = (SYSTEM.load(Ordering::Relaxed), GRAPHICS_ON_CARD.load(Ordering::Relaxed));
+        let held = unsafe { &*(total as *const AtomicU64) }.load(Ordering::Relaxed);
+        let want = word_for(self.start, held, system, info.Budget, info.CurrentUsage, graphics);
+        if want != self.last {
+            word.store(want, Ordering::Relaxed);
+            if want < self.start { LOWERED.hit() } else { RESTORED.hit() };
+            self.last = want;
+        }
+        true
+    }
+}
+
+fn run(sites: Option<(usize, usize)>, luid: LUID) {
     let adapter: IDXGIAdapter3 = match unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|f| f.EnumAdapterByLuid(luid)) } {
         Ok(a) => a,
         Err(e) => {
-            host::log!("mem: budget: the device's adapter is not found: {e}; the word is left as the game wrote it");
+            host::log!("mem: budget: the device's adapter is not found: {e}; no memory line, and the word is left as the game wrote it");
             return;
         }
     };
     let event: HANDLE = unsafe { CreateEventW(None, false, false, None) }.unwrap();
     let _cookie = unsafe { adapter.RegisterVideoMemoryBudgetChangeNotificationEvent(event) };
-    let (mut start, mut last) = (0u64, 0u64);
-    let mut minute = std::time::Instant::now();
+    let mut word = Word::default();
+    let mut minute: Option<std::time::Instant> = None;
     loop {
-        // Wakes on a budget change, or every second to follow stream's counts.
+        // Wakes on a budget change, or every second for the line and stream's counts.
         if unsafe { WaitForSingleObject(event, 1000) }.0 == 0 {
             BUDGET_EVENTS.hit();
-        }
-        if !committed(at) {
-            continue; // the exe is not mapped (tests) or not yet
-        }
-        let word = unsafe { &*(at as *const AtomicU64) };
-        let now = word.load(Ordering::Relaxed);
-        if start == 0 {
-            if now == 0 {
-                continue; // the game has not written it yet
-            }
-            (start, last) = (now, now);
-            host::log!("mem: loader budget word: the game's value {} MiB", start >> 20);
-        }
-        if now != last {
-            CHANGED_BY_GAME.hit();
-            host::log!("mem: loader budget word changed by the game to {} MiB; mem stops writing it", now >> 20);
-            return;
         }
         let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         if unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.is_err() {
             continue;
         }
-        let (system, graphics) = (SYSTEM.load(Ordering::Relaxed), GRAPHICS_ON_CARD.load(Ordering::Relaxed));
-        let held = unsafe { &*(total as *const AtomicU64) }.load(Ordering::Relaxed);
-        let want = word_for(start, held, system, info.Budget, info.CurrentUsage, graphics);
-        if want != last {
-            word.store(want, Ordering::Relaxed);
-            if want < start { LOWERED.hit() } else { RESTORED.hit() };
-            last = want;
+        let kept = sites.is_some_and(|(at, total)| word.keep(at, total, &info));
+        let held = sites.filter(|_| word.start != 0).map(|(_, total)| unsafe { &*(total as *const AtomicU64) }.load(Ordering::Relaxed));
+        let w = (kept || word.stopped).then_some((word.last, word.start, held.unwrap_or(0)));
+        let f = crate::figures();
+        let streamed = GRAPHICS_ON_CARD.load(Ordering::Relaxed);
+        let w = w.filter(|w| w.1 != 0);
+        for (name, v) in gauges(&f, streamed, &info, w) {
+            host::meter::gauge(name, v);
         }
-        if minute.elapsed().as_secs() >= 60 {
-            minute = std::time::Instant::now();
-            host::log!(
-                "mem: budget: card {} of {} MiB in use, streamed graphics on the card {} MiB, system pages {} MiB; loader word {} MiB (game's {})",
-                info.CurrentUsage >> 20,
-                info.Budget >> 20,
-                graphics >> 20,
-                system >> 20,
-                last >> 20,
-                start >> 20
-            );
+        // The gauges reach the meter's line each second; the whole line goes to the log each minute.
+        if minute.is_none_or(|m| m.elapsed().as_secs() >= 60) {
+            minute = Some(std::time::Instant::now());
+            host::meter::gauge("mem: card heaps that read like PC memory MB", crate::honest::check() as f64);
+            host::log!("{}", line(&f, streamed, SYSTEM.load(Ordering::Relaxed), &info, w));
         }
     }
+}
+
+/// The line's figures as the meter's gauges (MB): the per-second line and the scorecard.
+fn gauges(f: &crate::Figures, streamed_on_card: u64, info: &DXGI_QUERY_VIDEO_MEMORY_INFO, word: Option<(u64, u64, u64)>) -> Vec<(&'static str, f64)> {
+    let mb = |b: u64| (b >> 20) as f64;
+    let card2 = if f.pool.1 { f.pool.0 } else { 0 } + f.pieces + f.ring;
+    let mut g = vec![
+        ("mem: card in use MB", mb(info.CurrentUsage)),
+        ("mem: card budget MB", mb(info.Budget)),
+        ("mem: 1 static assets PC MB", mb(f.pc[0] as u64)),
+        ("mem: 1 static assets card copies MB", mb(streamed_on_card)),
+        ("mem: 2 per-frame PC MB", mb(f.pc[1] as u64)),
+        ("mem: 2 per-frame card MB", mb(card2 as u64)),
+        ("mem: 3 card results PC MB", mb(f.pc[2] as u64)),
+        ("mem: 4 processor-only PC MB", mb(f.pc[3] as u64)),
+        ("mem: pages shown nowhere MB", mb(f.pages_nowhere as u64)),
+        ("mem: card in none of mem's homes MB", mb(info.CurrentUsage.saturating_sub(streamed_on_card + card2 as u64))),
+    ];
+    if let Some((w, _, total)) = word {
+        g.push(("mem: loader word MB", mb(w)));
+        g.push(("mem: loader total MB", mb(total)));
+    }
+    g
+}
+
+/// The memory line (plan 17.2, gate 4): MB by the four kinds, PC and card apart; card memory in
+/// use beside the budget; what is on the card in none of mem's homes; the loader's word.
+pub(crate) fn line(f: &crate::Figures, streamed_on_card: u64, system: u64, info: &DXGI_QUERY_VIDEO_MEMORY_INFO, word: Option<(u64, u64, u64)>) -> String {
+    let mb = |b: u64| b >> 20;
+    let pool_card = if f.pool.1 { f.pool.0 as u64 } else { 0 };
+    let kind2_card = pool_card + (f.pieces + f.ring) as u64;
+    let ours_on_card = streamed_on_card + kind2_card;
+    let word = match word {
+        Some((w, game, total)) => format!("loader word {} MB (game's {}, loader's total {})", mb(w), mb(game), mb(total)),
+        None => "loader word not kept".into(),
+    };
+    format!(
+        "mem line: 1 static assets PC {} MB, card copies {} MB (stream's system pages {} MB) | 2 per-frame PC {} MB, card {} MB (pool {} MB{}, pieces {} MB, ring {} MB) | 3 card results PC {} MB | 4 processor-only PC {} MB | pages shown nowhere {} MB | card {} of {} MB budget, {} MB of it in none of mem's homes (gfx's targets and resources, ray tracing, the driver) | {word}",
+        mb(f.pc[0] as u64), mb(streamed_on_card), mb(system),
+        mb(f.pc[1] as u64), mb(kind2_card), mb(f.pool.0 as u64), if f.pool.1 || f.pool.0 == 0 { "" } else { " upload heaps in PC memory" }, mb(f.pieces as u64), mb(f.ring as u64),
+        mb(f.pc[2] as u64), mb(f.pc[3] as u64), mb(f.pages_nowhere as u64),
+        mb(info.CurrentUsage), mb(info.Budget), mb(info.CurrentUsage.saturating_sub(ours_on_card)),
+    )
 }
 
 #[cfg(test)]

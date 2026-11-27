@@ -798,6 +798,7 @@ pub(crate) fn run(tables: &[Exports]) -> ! {
     // Before any thread of ours is made: the swap of TLS slots covers only threads alive now.
     let exe_tls = take_slot_zero(&img).unwrap_or_else(|e| crate::stop_now(&format!("host: exe: {e}")));
     crate::crash::install();
+    crate::timer::start();
     crate::meter::start();
     log!("host: {}: mapped at {:#x} (preferred {:#x}), {} patch sites checked", exe.display(), img.base, img.preferred, sites.len());
 
@@ -861,6 +862,7 @@ unsafe extern "system" fn entry_thread(arg: *mut c_void) -> u32 {
 // Answers to Windows functions that Windows cannot give for images it did not load.
 
 const OVERRIDES: &[(&str, fn() -> usize)] = &[
+    ("Sleep", || crate::timer::sleep as *const () as usize),
     ("LoadLibraryExW", || load_library_ex_w as *const () as usize),
     ("LoadLibraryExA", || load_library_ex_a as *const () as usize),
     ("LoadLibraryW", || load_library_w as *const () as usize),
