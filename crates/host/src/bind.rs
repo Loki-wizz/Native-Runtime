@@ -610,7 +610,7 @@ fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
             }
             let mut info = vec![site_export(name), regs.len()];
             for r in regs {
-                match SAVED.iter().position(|x| x == r) {
+                match SAVED.iter().position(|x| x.eq_ignore_ascii_case(r)) {
                     Some(i) => info.push(i),
                     None => crate::stop_now(&format!("host: site {}: register {r} is not one of {SAVED:?}", s.name)),
                 }

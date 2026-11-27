@@ -142,7 +142,7 @@ fn a_call_hook_site_runs_the_hook_after_the_original() {
     // The same five bytes as an inline call: the call itself is replaced, the export sees the
     // site's registers, and the test exe goes on with every register as it was.
     let dir = scratch("inline-files");
-    std::fs::write(dir.join("test.patches.txt"), format!("testee_inline {site:#x} 5 {hash:016x} inline-call testee_inline rcx rdx r8\n")).unwrap();
+    std::fs::write(dir.join("test.patches.txt"), format!("testee_inline {site:#x} 5 {hash:016x} inline-call testee_inline RCX rdx R8\n")).unwrap();
     let sites = dir.display().to_string();
     let (code, out, err) = probe("inline", TESTEE, &[("TESTEE_HOOK", "1"), ("VICTORY_SITES", sites.as_str())]);
     assert_eq!(code, 0, "{out}\n{err}");
