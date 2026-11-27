@@ -600,6 +600,7 @@ fn build(k: usize) -> Box<[usize]> {
             (25, dev_allocation_info as *const () as usize),
             (61, dev_create_sampler as *const () as usize),
             (74, dev_register_page_pool as *const () as usize),
+            (86, probe_pipeline as *const () as usize),
             (41, dev_create_command_signature as *const () as usize),
             (48, dev_create_queue_console as *const () as usize),
             (73, dev_create_list_console as *const () as usize),
@@ -1646,6 +1647,27 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
         }
         AtHome::Texture(t) => unsafe { dev.CreateUnorderedAccessView(&t, None, Some(&v), h) },
     }
+}
+
+/// Slot 86 (X-160), until it is written: log the first pipeline stream's subobjects and what its
+/// stage fields point at, then stop.
+unsafe extern "system" fn probe_pipeline(_this: *mut c_void, desc: *const [u64; 2], _riid: *const GUID, _out: *mut *mut c_void) -> HRESULT {
+    let [size, ptr] = unsafe { *desc };
+    host::log!("gfx: pipeline stream of {size:#x} bytes at {ptr:#x}");
+    if readable(ptr as usize, size as usize) {
+        let w: Vec<u64> = (0..size as usize / 8).map(|k| unsafe { std::ptr::read_unaligned((ptr as *const u64).add(k)) }).collect();
+        host::log!("gfx: stream words {:x?}", w);
+        for (stage, off) in [("VS", 0x10usize), ("PS", 0x28), ("DS", 0x40), ("HS", 0x58), ("GS", 0x70)] {
+            let (p, n) = (w[off / 8 + 1] as usize, w[off / 8 + 2]);
+            if readable(p, 128) {
+                let q: Vec<u64> = (0..16).map(|k| unsafe { std::ptr::read_unaligned((p as *const u64).add(k)) }).collect();
+                host::log!("gfx: {stage} field {p:#x} len {n:#x} -> {:x?}", q);
+            } else {
+                host::log!("gfx: {stage} field {p:#x} len {n:#x}");
+            }
+        }
+    }
+    host::stop!("gfx: device slot 86 (pipelines) probed: the stream is in the log");
 }
 
 /// A slot the game reaches whose arguments the ledger does not give yet: the first call logs its
