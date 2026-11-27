@@ -3,7 +3,7 @@
 //! vcc, branches and exports. Each converted program is checked against it: the same inputs
 //! through this and through the converted HLSL on WARP, outputs compared (plan 7's check).
 //!
-//! What it does not know it refuses by name, never guesses. Not yet: global/flat memory, images, 16-bit interpolation,
+//! What it does not know it refuses by name, never guesses. Not yet: global/flat memory, filtered or mipmapped sampling, 16-bit interpolation,
 //! interpolation, packed math, SDWA/DPP, transcendentals (rcp, rsq, sqrt, exp, log: the console
 //! approximates them, so they need an error bound, not a bit compare).
 //!
@@ -177,6 +177,7 @@ pub fn run(code: &[Inst], mut w: Wave, mem: &Memory, max_steps: u64) -> Result<D
             Enc::Vintrp => vintrp(&mut w, i, name, mem).map_err(at_err)?,
             Enc::Smem => smem(&mut w, i, name, mem).map_err(at_err)?,
             Enc::Mubuf | Enc::Mtbuf => vmem_buffer(&mut w, i, name, mem).map_err(at_err)?,
+            Enc::Mimg => mimg(&mut w, i, name, mem).map_err(at_err)?,
             _ => return refuse(at_err(format!("{:?} not executed yet", i.enc))),
         }
         k = next;
@@ -460,6 +461,125 @@ fn vmem_buffer(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), S
         }
         for (k, o) in out.iter().enumerate().take(n) {
             w.v[vdata + k][lane] = *o;
+        }
+    }
+    Ok(())
+}
+
+/// Image sampling, MIMG (guide 8.2, PDF pages 76-87; fields page 285-286; T# table 45, S#
+/// table 46). Executed: image_sample, _lz, _l, _c, _c_lz on a 2D surface with point filtering
+/// (S# xy mag and min filter 0), wrap (0) or clamp-last-texel (2) addressing, mip level 0.
+/// Address VGPRs are { z-compare } { body: x, y, [lod] } (8.2.5). Data: the canonical RGBA
+/// through T#.dst_sel, then the DMASK components to consecutive VGPRs.
+/// inferred: T#.SW mode 0 is a linear surface, rows of width texels packed tightly (the guide
+/// names the field, not the modes); missing components of a format read 0 (1 for alpha), as
+/// in D3D; a point sample takes texel floor(u * width); PCF passes when `ref FUNC texel.r`.
+/// Refused: bilinear and aniso filters (their weight precision is not in the guide), mip
+/// levels other than 0, other dimensions, offsets, bias, derivatives, A16, D16, TFE, LWE.
+fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> {
+    let (pcf, lod) = match name {
+        "image_sample" | "image_sample_lz" => (false, false),
+        "image_sample_l" => (false, true),
+        "image_sample_c" | "image_sample_c_lz" => (true, false),
+        _ => return refuse("not executed yet"),
+    };
+    let (dim, dmask, unrm, r128) = (i.f(5, 3), i.f(11, 8), i.f(12, 12) == 1, i.f(15, 15) == 1);
+    if dim != 1 || i.f(16, 16) == 1 || i.f(17, 17) == 1 || i.f(62, 62) == 1 || i.f(63, 63) == 1 {
+        return refuse("dimension other than 2D, or TFE, LWE, A16 or D16");
+    }
+    let (vdata, srsrc, ssamp) = (i.f(47, 40) as usize, i.f(52, 48) * 4, i.f(57, 53) * 4);
+    // Address VGPRs: VADDR, then the NSA bytes, else consecutive.
+    let mut addr = vec![i.f(39, 32) as usize];
+    if i.f(2, 1) > 0 {
+        for &x in &i.w[2..] {
+            addr.extend((0..4).map(|k| (x >> (8 * k) & 0xff) as usize));
+        }
+    } else {
+        let a0 = addr[0];
+        addr.extend((1..8).map(|k| a0 + k));
+    }
+    let t = |k: u32| w.s[(srsrc + k) as usize] as u64;
+    let tq = t(0) | t(1) << 32;
+    let tq2 = t(2) | t(3) << 32;
+    let base = (tq & 0xff_ffff_ffff) << 8;
+    let format_code = (tq >> 52 & 0x1ff) as u32;
+    let width = (tq >> 62 | (tq2 & 0x3fff) << 2) + 1;
+    let height = (tq2 >> 14 & 0xffff) + 1;
+    let dst_sel = [0, 3, 6, 9].map(|k| (tq2 >> (32 + k) & 7) as u32);
+    let (base_level, last_level, sw_mode) = (tq2 >> 44 & 0xf, tq2 >> 48 & 0xf, tq2 >> 52 & 0x1f);
+    let _ = r128; // both sizes carry these fields in their first 128 bits
+    if sw_mode != 0 || base_level != 0 {
+        return refuse(format!("surface SW mode {sw_mode} or base level {base_level} (only linear, level 0)"));
+    }
+    let s = |k: u32| w.s[(ssamp + k) as usize] as u64;
+    let (s0, s2) = (s(0) | s(1) << 32, s(2) | s(3) << 32);
+    let clamp = [s0 & 7, s0 >> 3 & 7];
+    let func = s0 >> 12 & 7;
+    let unnorm = unrm || s0 >> 15 & 1 == 1;
+    let (mag, min, mip) = (s2 >> 20 & 3, s2 >> 22 & 3, s2 >> 26 & 3);
+    if mag != 0 || min != 0 {
+        return refuse("a filter other than point");
+    }
+    if clamp.iter().any(|&c| c != 0 && c != 2) {
+        return refuse(format!("addressing modes {clamp:?}"));
+    }
+    let (bits, comps, kind) = format(format_code).ok_or_else(|| format!("data format {format_code} not executed yet"))?;
+    let texel_bytes = (bits * comps / 8) as u64;
+    let exec = w.exec();
+    for lane in 0..w.lanes as usize {
+        if exec >> lane & 1 == 0 {
+            continue;
+        }
+        let a = |k: usize| f32::from_bits(w.v[addr[k + pcf as usize]][lane]);
+        if lod || name == "image_sample" {
+            // The level chosen must be 0: an explicit lod of 0, or no mip filtering, or one level.
+            let one_level = mip == 0 || last_level == 0;
+            if lod && a(2) != 0.0 && !one_level || !lod && !one_level {
+                return refuse("a mip level other than 0 (computed or explicit)");
+            }
+        }
+        let coord = |u: f32, size: u64, mode: u64| -> i64 {
+            let x = if unnorm { u.floor() as i64 } else { (u * size as f32).floor() as i64 };
+            if mode == 0 { x.rem_euclid(size as i64) } else { x.clamp(0, size as i64 - 1) }
+        };
+        let (x, y) = (coord(a(0), width, clamp[0]), coord(a(1), height, clamp[1]));
+        let at = base + (y as u64 * width + x as u64) * texel_bytes;
+        let mut c = [0u32, 0, 0, if matches!(kind, Kind::Uint | Kind::Sint) { 1 } else { 0x3f80_0000 }];
+        for k in 0..comps as u64 {
+            let b = at + k * bits as u64 / 8;
+            if (b & 3) * 8 + bits as u64 > 32 {
+                return refuse("a component across a dword boundary");
+            }
+            let d = mem.dword(b & !3)?;
+            c[k as usize] = convert(if bits == 32 { d } else { d >> ((b & 3) * 8) & ((1 << bits) - 1) }, bits, kind);
+        }
+        if pcf {
+            let (r, t) = (f32::from_bits(w.v[addr[0]][lane]), f32::from_bits(c[0]));
+            let pass = match func {
+                0 => false,
+                1 => r < t,
+                2 => r == t,
+                3 => r <= t,
+                4 => r > t,
+                5 => r != t,
+                6 => r >= t,
+                _ => true,
+            };
+            c = [if pass { 0x3f80_0000 } else { 0 }; 4];
+        }
+        let one = if matches!(kind, Kind::Uint | Kind::Sint) && !pcf { 1 } else { 0x3f80_0000 };
+        let sel = dst_sel.map(|s| match s {
+            0 => Ok(0),
+            1 => Ok(one),
+            4..=7 => Ok(c[(s - 4) as usize]),
+            s => refuse(format!("dst_sel {s}")),
+        });
+        let mut v = vdata;
+        for k in 0..4 {
+            if dmask >> k & 1 == 1 {
+                w.v[v][lane] = sel[k].clone()?;
+                v += 1;
+            }
         }
     }
     Ok(())
