@@ -170,6 +170,16 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
     };
     let upload = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf, D3D12_RESOURCE_STATE_GENERIC_READ);
+    // Slot 127 as the game calls it: a read-back buffer, layout undefined, with the console's 0x20000 flag.
+    let rb_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, CreationNodeMask: 1, VisibleNodeMask: 1, ..Default::default() };
+    let rb = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 4096, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: D3D12_RESOURCE_FLAGS(0x20000), ..Default::default()
+    };
+    let mut readback: P = std::ptr::null_mut();
+    let hr = call!(dev, 127, fn(*const D3D12_HEAP_PROPERTIES, D3D12_HEAP_FLAGS, *const D3D12_RESOURCE_DESC1, i32, *const c_void, P, u32, *const c_void, *const GUID, *mut P) -> HRESULT,
+        &rb_props, D3D12_HEAP_FLAG_NONE, &rb, -1, std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null(), &NO_IID, &mut readback);
+    assert!(hr.is_ok(), "slot 127 {hr:?}");
     let mut p: *mut u32 = std::ptr::null_mut();
     assert!(call!(upload, 8, fn(u32, *const D3D12_RANGE, *mut *mut u32) -> HRESULT, 0, std::ptr::null(), &mut p).is_ok());
     unsafe { std::slice::from_raw_parts_mut(p, (pitch / 4 * h as u64) as usize).fill(0xff20_8040) };
