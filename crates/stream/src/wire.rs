@@ -52,6 +52,7 @@ pub fn start() {
     START.call_once(|| {
         mem::on_pool(on_pool);
         gfx::on_console_size(console_size);
+        gfx::on_processor_textures(texture_mapped, mapped_frame);
     });
 }
 
@@ -184,6 +185,31 @@ pub fn xg_wrote(base: u64, subs: &[u32]) {
     let rewritten = live(&mut g).and_then(|l| l.card.as_mut()).is_some_and(|c| c.rewrite(base, subs));
     if !rewritten {
         XG_UNMATCHED.hit();
+    }
+}
+
+/// The processor maps the texture at game address `va` (X-478): its console bytes are where the
+/// game writes them (the pool's processor window for an address in the GPU window, the game's
+/// own move; else the address itself), converted once a frame from now on.
+fn texture_mapped(va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) {
+    let mut g = LIVE.lock().unwrap();
+    let Some(l) = live(&mut g) else {
+        host::stub!("stream: a texture mapped before the pool exists (not converted)");
+        return;
+    };
+    let cpu = if (l.gpu..l.gpu + l.window).contains(&va) { va - l.gpu + l.cpu } else { va };
+    match l.card.as_mut() {
+        Some(c) => c.texture_mapped(va, cpu, res, d),
+        None => host::stub!("stream: a texture mapped with no card (not converted)"),
+    }
+}
+
+/// Once a frame (gfx, after a present; None) and at a texture's unmap (its address): mapped
+/// textures whose bytes changed are converted.
+fn mapped_frame(only: Option<u64>) {
+    let mut g = LIVE.lock().unwrap();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        c.mapped_frame(only);
     }
 }
 

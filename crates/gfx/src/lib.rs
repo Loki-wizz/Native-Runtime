@@ -30,7 +30,7 @@ mod programs;
 mod roots;
 mod stamps;
 mod textures;
-pub use textures::castable_formats;
+pub use textures::{castable_formats, on_processor_textures};
 mod views;
 pub use roots::CONSTANT_SPACE;
 pub use views::{copy_descriptor, host_slot_of, set_view_ring, FACT_WORDS, REMAINDER_SPACE};
@@ -2170,6 +2170,27 @@ fn wait_gate(at: usize, value: u64) {
     host::meter::count("gfx: gate wait, microseconds", start.elapsed().as_micros() as u64, false);
 }
 
+/// The game's return addresses above ours, for the log.
+#[inline(always)]
+fn callers() -> Vec<usize> {
+    // The exe has no unwind tables registered, so past the first game frame: words on the stack
+    // above ours that look like the exe's code addresses (a scan, for the log only).
+    let mut f = [std::ptr::null_mut(); 1];
+    unsafe { windows::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(1, &mut f, None) };
+    let mut out = vec![f[0] as usize];
+    let here = &f as *const _ as usize;
+    for k in 0..256 {
+        let w = unsafe { std::ptr::read_volatile((here + k * 8) as *const usize) };
+        if (0x1_4000_1000..0x1_4700_0000).contains(&w) && !out.contains(&w) {
+            out.push(w);
+            if out.len() == 6 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 static LIST_MARKERS: host::Counter = host::Counter::new("gfx: GPU breadcrumb markers (list slot 71; not written: nothing reads them)");
 static LIST_TIMESTAMPS: host::Counter = host::Counter::new("gfx: end-of-pipe timestamps to a game address (list slot 72)");
 
@@ -2346,7 +2367,6 @@ fn set_view_remainder(game: usize, rem: u32) {
     views::set_remainder(game, rem);
 }
 
-static TEXTURE_MAPS: host::Counter = host::Counter::new("gfx: textures the processor maps (X-393)");
 static MADE_AT: host::Counter = host::Counter::new("gfx: resources made at a game address (slot 133)");
 
 // exe: X-210, X-212, X-214, X-216, X-217
@@ -2378,7 +2398,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
         Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == d.Dimension => Some(h.resource),
         _ => None,
     };
-    let is_streamed = streamed.is_some();
+    let mut is_streamed = streamed.is_some();
     let hr = match streamed {
         Some(t) => {
             STREAMED.hit();
@@ -2423,6 +2443,12 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             None if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && mem::home(va).is_some() => {
                 IN_PLACE_TEXTURES.hit();
                 let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                // One the card never writes (no target or unordered flag) gets its bytes only from
+                // the processor, through stream's copies (a mapped texture): like a streamed one it
+                // stays in the common layout, and the game's barriers on it are dropped.
+                let gpu_written = d.Flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0;
+                let layout = if gpu_written { layout } else { D3D12_BARRIER_LAYOUT_COMMON };
+                is_streamed |= !gpu_written;
                 let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
                 if hr.is_ok() {
                     mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
@@ -2762,14 +2788,17 @@ unsafe extern "system" fn resource_map(this: *mut c_void, sub: u32, range: *cons
     // exe: X-393. The game maps textures to read or write them at the console's (XG) offsets, in its
     // swizzle; the PC texture has the driver's layout, so those bytes need stream's conversion.
     if unsafe { typed::<ID3D12Resource>(this).GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
-        TEXTURE_MAPS.hit();
-        let p = pre(this);
-        let r = (!range.is_null()).then(|| unsafe { ((*range).Begin, (*range).End) });
-        let arm = if p.streamed.load(Relaxed) { "streamed" } else if p.own_home.load(Relaxed) != 0 { "in-place (own card home)" } else if p.at.load(Relaxed) != 0 { "at an address (card or upload placed)" } else if p.hooked.load(Relaxed) != 0 { "committed (hooked memory)" } else { "committed" };
-        let d = p.game_desc.get().map(|g| g.0).unwrap_or_else(|| unsafe { typed::<ID3D12Resource>(this).GetDesc() });
-        host::log!("gfx: the processor maps a texture (subresource {sub}, range {r:x?}, from {:#x}) at a game address {:#x}: made {arm}; game desc dim {} {}x{}x{} levels {} format {} layout {:#x} flags {:#x}",
-            caller(), p.at.load(Relaxed), d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0, d.Flags.0);
-        host::stop!("gfx: the processor maps a texture (its bytes are at the console's XG offsets: a conversion is needed, X-393)");
+        // The first maps logged with how the texture was made (lane C's census line).
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, Relaxed) < 8 {
+            let p = pre(this);
+            let r = (!range.is_null()).then(|| unsafe { ((*range).Begin, (*range).End) });
+            let arm = if p.streamed.load(Relaxed) { "streamed" } else if p.own_home.load(Relaxed) != 0 { "in-place (own card home)" } else if p.at.load(Relaxed) != 0 { "at an address (card or upload placed)" } else if p.hooked.load(Relaxed) != 0 { "committed (hooked memory)" } else { "committed" };
+            let d = p.game_desc.get().map(|g| g.0).unwrap_or_else(|| unsafe { typed::<ID3D12Resource>(this).GetDesc() });
+            host::log!("gfx: the processor maps a texture (subresource {sub}, range {r:x?}, from {:x?}) at a game address {:#x}: made {arm}; game desc dim {} {}x{}x{} levels {} format {} layout {:#x} flags {:#x}",
+                callers(), p.at.load(Relaxed), d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0, d.Flags.0);
+        }
+        return unsafe { textures::map(this, sub, range, out) };
     }
     // A split resource is the game's own memory where the processor reaches it.
     if is_split(this) {
@@ -2784,6 +2813,9 @@ unsafe extern "system" fn resource_map(this: *mut c_void, sub: u32, range: *cons
     }
 }
 unsafe extern "system" fn resource_unmap(this: *mut c_void, sub: u32, range: *const D3D12_RANGE) {
+    if unsafe { typed::<ID3D12Resource>(this).GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        return unsafe { textures::unmap(this, sub, range) };
+    }
     if is_split(this) {
         return;
     }
