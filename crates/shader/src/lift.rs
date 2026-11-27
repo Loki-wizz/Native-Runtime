@@ -216,11 +216,25 @@ fn fres(e: String, omod: u32, clamp: bool) -> String {
 
 fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let name = i.name().unwrap();
-    if i.ext != Ext::None {
+    // SDWA (VOP1/VOP2): the extension dword selects a byte or word of each source (zero or sign
+    // extended) and where the result goes (RDNA 2 guide, SDWA fields).
+    let sdwa = i.ext == Ext::Sdwa && matches!(i.enc, Enc::Vop1 | Enc::Vop2);
+    if i.ext != Ext::None && !sdwa {
         return refuse(format!("{name} with {:?}", i.ext));
+    }
+    if sdwa && matches!(name, "v_mac_f32" | "v_fmac_f32") {
+        return refuse(format!("{name} with Sdwa"));
     }
     // Operands as (dst vgpr, [src codes], abs, neg, omod, clamp).
     let (dst, srcs, abs, neg, omod, clamp): (u32, Vec<u32>, u32, u32, u32, bool) = match i.enc {
+        _ if sdwa => {
+            let s0 = if i.f(55, 55) == 1 { i.f(39, 32) } else { 256 + i.f(39, 32) };
+            let mut v = vec![s0];
+            if i.enc == Enc::Vop2 {
+                v.push(if i.f(63, 63) == 1 { i.f(16, 9) } else { 256 + i.f(16, 9) });
+            }
+            (i.f(24, 17), v, i.f(53, 53) | i.f(61, 61) << 1, i.f(52, 52) | i.f(60, 60) << 1, i.f(47, 46), i.f(45, 45) == 1)
+        }
         Enc::Vop1 => (i.f(24, 17), vec![i.f(8, 0)], 0, 0, 0, false),
         Enc::Vop2 => (i.f(24, 17), vec![i.f(8, 0), 256 + i.f(16, 9)], 0, 0, 0, false),
         Enc::Vop3 => {
@@ -250,6 +264,12 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     }
     if s.len() < nsrc {
         return refuse(format!("{name} not lifted yet"));
+    }
+    if sdwa {
+        for k in 0..s.len() {
+            let (sel, sext) = if k == 0 { (i.f(50, 48), i.f(51, 51)) } else { (i.f(58, 56), i.f(59, 59)) };
+            s[k] = sdwa_sel(&s[k], sel, sext == 1)?;
+        }
     }
     let a = |k: usize| fmod(&s[k], abs >> k & 1 == 1, neg >> k & 1 == 1);
     let lit = || format!("asfloat(0x{:08x}u)", i.lit.unwrap_or(0));
@@ -305,9 +325,39 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         "v_cvt_pkrtz_f16_f32" => format!("pkrtz({}, {})", s[0], s[1]),
         _ => return refuse(format!("{name} not lifted yet")),
     };
+    let (dsel, unused) = (i.f(42, 40), i.f(44, 43));
+    let expr = if !sdwa || dsel == 6 {
+        expr
+    } else {
+        let (sh, mask) = match dsel {
+            0..=3 => (8 * dsel, 0xffu32),
+            4 | 5 => (16 * (dsel - 4), 0xffffu32),
+            _ => return refuse(format!("{name}: SDWA dst_sel {dsel}")),
+        };
+        let placed = format!("((({expr}) & 0x{mask:x}u) << {sh}u)");
+        match unused {
+            0 => placed,
+            2 => {
+                let old = c.src(256 + dst, None)?;
+                format!("(({old} & 0x{:08x}u) | {placed})", !(mask << sh))
+            }
+            _ => return refuse(format!("{name}: SDWA dst_unused {unused} (sign extend)")),
+        }
+    };
     let d = c.vdst(dst);
     writeln!(c.body, "    {d} = {expr};").unwrap();
     Ok(())
+}
+
+/// An SDWA source select: byte 0-3, word 0-1 (zero or sign extended), or the dword.
+fn sdwa_sel(x: &str, sel: u32, sext: bool) -> Result<String, String> {
+    let (sh, bits) = match sel {
+        0..=3 => (8 * sel, 8),
+        4 | 5 => (16 * (sel - 4), 16),
+        6 => return Ok(x.to_string()),
+        _ => return refuse(format!("SDWA source select {sel}")),
+    };
+    Ok(if sext { format!("asuint(asint({x} << {}u) >> {}u)", 32 - sh - bits, 32 - bits) } else { format!("(({x} >> {sh}u) & 0x{:x}u)", (1u32 << bits) - 1) })
 }
 
 fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
@@ -783,9 +833,13 @@ fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
         (_, Some(false)) => format!("SampleLevel(q_, {uv}, 0.0f)"),
         (_, Some(true)) => format!("SampleLevel(q_, {uv}, {})", a[naddr as usize - 1]),
     };
-    let tdecl = if t.starts_with("((") { format!("{tex}<float4> t_ = ResourceDescriptorHeap[{}]; ", &t[t.find("hd").unwrap()..t.len() - 2]) } else { String::new() };
-    let tn = if t.starts_with("((") { "t_".to_string() } else { t };
-    writeln!(c.body, "    {{ {tdecl}SamplerState q_ = SamplerDescriptorHeap[{q}]; float4 r_ = {tn}.{call};").unwrap();
+    // A heap view whose game slot was never written (lane C's table holds u32::MAX) reads as
+    // zeros: the sample runs only for a real host slot.
+    let heap = t.starts_with("((").then(|| t[t.find("hd").unwrap()..t.len() - 2].to_string());
+    match &heap {
+        Some(hd) => writeln!(c.body, "    {{ float4 r_ = 0.0f; if ({hd} != 0xffffffffu) {{ {tex}<float4> t_ = ResourceDescriptorHeap[{hd}]; SamplerState q_ = SamplerDescriptorHeap[{q}]; r_ = t_.{call}; }}").unwrap(),
+        None => writeln!(c.body, "    {{ SamplerState q_ = SamplerDescriptorHeap[{q}]; float4 r_ = {t}.{call};").unwrap(),
+    }
     let mut k = 0;
     for ch in 0..4 {
         if dmask >> ch & 1 == 1 {
@@ -1024,8 +1078,9 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
         }
     }
     // persp_center in v0/v1 is the first block when the container's pixel inputs are only
-    // linear or constant and no system value needs vector registers.
-    let weights_ok = env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().all(|x| x.kind == 0 && matches!(x.interpolation, 1 | 2)));
+    // linear or constant: no sample or centroid block comes before it. SV_Position (PSV kind
+    // 3) is allowed: the position blocks come after every interpolation block.
+    let weights_ok = env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().all(|x| (x.kind == 0 && matches!(x.interpolation, 1 | 2)) || x.kind == 3));
     // A vertex program whose container declares SV_VertexID (PSV semantic kind 1) reads it in
     // v0: the console code was compiled from that input, so v0 holds its value.
     let vid = p.stage == VERTEX && env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().any(|x| x.kind == 1));
