@@ -137,6 +137,23 @@ fn on_gpu_use(u: gfx::GpuUse) {
     }
 }
 
+static SIZES: host::Counter = host::Counter::new("stream: texture sizes answered in the console layout (the game places textures by them)");
+
+/// The bytes and alignment of a texture in the console layout, for gfx's answer to the
+/// game's size questions (GetResourceAllocationInfo): the console's driver answers with this
+/// size, and the game places textures by it. None for a texture gfx makes itself (render
+/// target, depth, unordered access), a buffer, or a layout not read here (gfx then answers the
+/// PC's size). Layout 0 reads as 4KB_S, as at a texture's description (counted there).
+pub fn console_size(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1) -> Option<(u64, u64)> {
+    if d.Flags.0 & 7 != 0 || d.Dimension.0 < 2 {
+        return None;
+    }
+    let layout = if d.Layout.0 == 0 { 0x105 } else { d.Layout.0 as u32 };
+    let s = crate::layout::console_size(d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0 as u32, layout, d.SampleDesc.Count)?;
+    SIZES.hit();
+    Some(s)
+}
+
 /// Texture ranges whose bytes came before their description, sent from a stream worker if
 /// their bytes are still all there.
 fn send_late(late: Vec<(u64, u64, u64)>) {

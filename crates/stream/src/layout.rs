@@ -356,16 +356,20 @@ static UNCHECKED: host::Counter = host::Counter::new("stream: textures in a layo
 /// The rows checked against the game's own textures: 4KB_S at 4, 8 and 16 bytes an element
 /// (level 0 searched blind for 4 and 8; every level's content for 8 and 16; the chain's sizes
 /// for about 990 textures). Every other mode and size is the source's word, counted.
-fn checked(mode: u32, bpe: usize, volume: bool) {
-    if mode == 5 && matches!(bpe, 4 | 8 | 16) && !volume {
+fn checked(mode: u32, bpe: usize, dim: i32) {
+    if mode == 5 && matches!(bpe, 4 | 8 | 16) && dim == 3 {
         return;
     }
     UNCHECKED.hit();
-    static SEEN: Mutex<Vec<(u32, usize, bool)>> = Mutex::new(Vec::new());
+    static SEEN: Mutex<Vec<(u32, usize, i32)>> = Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap();
-    if !seen.contains(&(mode, bpe, volume)) {
-        seen.push((mode, bpe, volume));
-        let what = if volume { "a volume" } else { "a texture" };
+    if !seen.contains(&(mode, bpe, dim)) {
+        seen.push((mode, bpe, dim));
+        let what = match dim {
+            2 => "a 1D texture",
+            4 => "a volume",
+            _ => "a texture",
+        };
         host::log!("stream: {what} in swizzle mode {mode} with {bpe}-byte elements: rows taken on the source's word, not checked against the game's textures");
     }
 }
@@ -383,13 +387,16 @@ pub struct Shape {
 }
 
 impl Shape {
-    /// From the description's fields (`layout` = 0x100 | the swizzle mode; for a volume,
-    /// `arrays` is its depth); None for what this engine does not read: 1D, multisampling,
-    /// formats without a size here, modes without a pattern here, volumes with mips.
+    /// From the description's fields (`dim` as D3D12_RESOURCE_DIMENSION: 2 1D, 3 2D, 4 3D;
+    /// `layout` = 0x100 | the swizzle mode; for a volume, `arrays` is its depth); None for what
+    /// this engine does not read: multisampling, formats without a size here, modes without a
+    /// pattern here, volumes with mips. A 1D texture is laid out as a 2D one a row high (the
+    /// source's word, counted).
     pub fn of(dim: i32, width: u64, height: u32, arrays: u16, mips: u16, format: u32, layout: u32, samples: u32) -> Option<Shape> {
-        if !(dim == 3 || dim == 4) || samples > 1 || layout & !0xff != 0x100 {
+        if !(2..=4).contains(&dim) || samples > 1 || layout & !0xff != 0x100 {
             return None;
         }
+        let height = if dim == 2 { 1 } else { height };
         let (bpe, bc) = element(format)?;
         let (w, h) = (width as usize, height as usize);
         let (ew, eh) = if bc { (w.div_ceil(4), h.div_ceil(4)) } else { (w, h) };
@@ -402,13 +409,13 @@ impl Shape {
             let pattern = console_3d(mode, bpe)?;
             let d = arrays.max(1) as usize;
             let len = pattern.volume_bytes(ew, eh, d);
-            checked(mode, bpe, true);
+            checked(mode, bpe, dim);
             return Some(Shape { pattern, levels: vec![Level { w: ew, h: eh, d, start: 0, len, tail: None }], slice: len, mips: 1, arrays: 1, bc });
         }
         let mips = if mips == 0 { w.max(h).max(1).ilog2() + 1 } else { mips as u32 };
         let pattern = console(mode, bpe)?;
         let (levels, slice) = chain(pattern, ew, eh, mips)?;
-        checked(mode, bpe, false);
+        checked(mode, bpe, dim);
         Some(Shape { pattern, levels, slice, mips, arrays: arrays.max(1) as u32, bc })
     }
 
@@ -427,6 +434,14 @@ impl Shape {
         };
         el * p.bpe
     }
+}
+
+/// The bytes and alignment a texture takes in the console layout, from its description's
+/// fields as `Shape::of` takes them: the size the console's driver gives for it, which the
+/// game places textures by. None when the layout is not read here.
+pub fn console_size(dim: i32, width: u64, height: u32, arrays: u16, mips: u16, format: u32, layout: u32, samples: u32) -> Option<(u64, u64)> {
+    let s = Shape::of(dim, width, height, arrays, mips, format, layout, samples)?;
+    Some(((s.slice * s.arrays as usize) as u64, s.pattern.block_bytes() as u64))
 }
 
 /// Bytes per element of a DXGI format and whether its elements are 4x4 blocks; None for
@@ -530,6 +545,18 @@ mod tests {
         }
         assert_eq!(Shape::of(4, 1, 1, 1, 1, 28, 0x105, 1).unwrap().slice, 4096);
         assert!(Shape::of(4, 16, 16, 16, 2, 28, 0x105, 1).is_none(), "volumes with mips: not read");
+    }
+
+    /// The sizes the game places textures by: a 1 x 1 RGBA texture of 6 slices (a cube) takes
+    /// a 4 KiB block a slice; a 1D texture is a 2D one a row high.
+    #[test]
+    fn console_sizes() {
+        assert_eq!(console_size(3, 1, 1, 6, 1, 28, 0x105, 1), Some((6 * 4096, 4096)));
+        assert_eq!(console_size(3, 1, 1, 12, 1, 28, 0x105, 1), Some((12 * 4096, 4096)));
+        assert_eq!(console_size(2, 256, 1, 1, 1, 29, 0x105, 1), console_size(3, 256, 1, 1, 1, 29, 0x105, 1));
+        assert_eq!(console_size(2, 256, 1, 1, 1, 29, 0x105, 1), Some((8 * 4096, 4096)), "32 x 32-element blocks, a row of 8");
+        assert_eq!(console_size(3, 256, 256, 1, 9, 71, 0x10a, 1).map(|s| s.1), Some(65536));
+        assert!(console_size(3, 4, 4, 1, 1, 28, 0x100, 1).is_none(), "linear: not read");
     }
 
     /// A texture in a row not checked against the game's textures (64KB_D BC1) is counted.
