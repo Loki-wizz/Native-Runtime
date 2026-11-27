@@ -1,12 +1,13 @@
 //! Audio as a silent console audio unit (PLAN section 9: counted silent stubs until the
 //! format is known and XAudio2 plays it). The game makes its heap, shape contexts, the AcpHal
-//! object and the XApu and XDsp connections; every call succeeds and nothing sounds. Results
-//! are polled by the game, never waited on, so reporting none leaves its voices idle.
-//! Shapes read from the call sites (inferred; request A-06 to lane X). Calls whose shape is
-//! not read yet (the address mappings, the AcpHal object's other slots) stay loud stops.
+//! object and the XApu and XDsp connections; every call succeeds, every block it writes is
+//! real memory, and nothing sounds. Its voice commands are answered with the results it
+//! handles, so its 256 voice ids come back. exe: X-260..X-266 (lane X, request A-06); the
+//! result for each command is inferred there. ApuMapApuAddress and the AcpHal object's other
+//! slots stay loud stops.
 
-use super::c_void;
-use std::sync::OnceLock;
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock};
 
 static HEAPS: host::Counter = host::Counter::new("sys: audio heaps made (silent)");
 static ALLOCS: host::Counter = host::Counter::new("sys: audio memory blocks handed out");
@@ -102,12 +103,16 @@ pub(crate) unsafe extern "system" fn hal_create(out: *mut usize) -> i32 {
     0
 }
 
-// XApuConnect(out, out, out handle) -> HRESULT.
-pub(crate) unsafe extern "system" fn apu_connect(a: *mut usize, b: *mut usize, c: *mut usize) -> i32 {
-    for p in [a, b, c] {
+// XApuConnect(out, out base, out handle) -> HRESULT. The game copies audio to base + slot *
+// 0x280 and points commands at base + 0x14000 + slot * 0x1e00: 2 MiB for 256 voices (X-261).
+pub(crate) unsafe extern "system" fn apu_connect(a: *mut usize, base: *mut usize, c: *mut usize) -> i32 {
+    for p in [a, c] {
         if !p.is_null() {
             *p = token();
         }
+    }
+    if !base.is_null() {
+        *base = zeroed(4 << 20);
     }
     host::log!("sys: audio processor connected (silent)");
     0
@@ -115,20 +120,53 @@ pub(crate) unsafe extern "system" fn apu_connect(a: *mut usize, b: *mut usize, c
 pub(crate) unsafe extern "system" fn apu_disconnect(_h: usize) -> i32 {
     0
 }
-// XApuEnqueueCommand(handle, ...) -> HRESULT: taken, never run.
-pub(crate) unsafe extern "system" fn apu_enqueue(_h: usize, a: usize, b: usize, c: usize) -> i32 {
+/// Results waiting for the game: (type, voice id).
+static RESULTS: Mutex<VecDeque<(u32, u32)>> = Mutex::new(VecDeque::new());
+
+// XApuEnqueueCommand(handle, command, 0) -> HRESULT, never checked (X-263). The command's first
+// words are its type and voice id: 1 start, 3 submit, 5 stop. Nothing is played; each is
+// answered as the game handles it (X-264): start {1, id}, submit {3, id}, stop {5, id} and
+// {2, id}, which frees the id.
+pub(crate) unsafe extern "system" fn apu_enqueue(_h: usize, cmd: *const u32, _x: usize) -> i32 {
+    if cmd.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let (kind, id) = (*cmd, *cmd.add(1));
     if COMMANDS.hit() <= 3 {
-        host::log!("sys: audio command ({a:#x}, {b:#x}, {c:#x}) dropped (silent)");
+        host::log!("sys: audio command type {kind} voice {id} (silent)");
+    }
+    let mut r = RESULTS.lock().unwrap_or_else(|e| e.into_inner());
+    match kind {
+        1 | 3 => r.push_back((kind, id)),
+        5 => r.extend([(5, id), (2, id)]),
+        _ => host::stub!("sys: an audio command of a type not read yet (taken, no result)"),
     }
     0
 }
-// XApuGetResultCount(handle, 0) -> count: none.
+// XApuGetResultCount(handle, 0) -> how many results wait.
 pub(crate) unsafe extern "system" fn apu_result_count(_h: usize, _x: usize) -> u32 {
+    RESULTS.lock().unwrap_or_else(|e| e.into_inner()).len() as u32
+}
+// XApuDequeueResult(handle, 0x20-byte record {type, id, ...}) -> HRESULT.
+pub(crate) unsafe extern "system" fn apu_dequeue(_h: usize, rec: *mut u32) -> i32 {
+    let Some((kind, id)) = RESULTS.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
+        return 0x8000_4005u32 as i32;
+    };
+    if !rec.is_null() {
+        std::ptr::write_bytes(rec as *mut u8, 0, 0x20);
+        *rec = kind;
+        *rec.add(1) = id;
+    }
     0
 }
-// XApuDequeueResult(handle, result) -> HRESULT: there is none.
-pub(crate) unsafe extern "system" fn apu_dequeue(_h: usize, _r: *mut c_void) -> i32 {
-    0x8000_4005u32 as i32
+
+// ApuIsVirtualAddressValid(address, alignment) -> yes; ApuMapVirtualAddress(address) -> the
+// hardware address the game only stores (X-261).
+pub(crate) unsafe extern "system" fn is_valid(_p: usize, _align: u32) -> i32 {
+    1
+}
+pub(crate) unsafe extern "system" fn map_virtual(p: usize) -> u32 {
+    p as u32
 }
 
 // chad.dll, the DSP: connect (.., out handle), activate (0 is success), the rest succeed.
@@ -143,4 +181,26 @@ pub(crate) unsafe extern "system" fn dsp_connect(_a: usize, _b: u32, _c: u32, _l
 pub(crate) unsafe extern "system" fn dsp_ok(_a: usize, _b: usize, _c: usize, _d: usize) -> i32 {
     DSP.hit();
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_voice_command_gets_the_results_the_game_handles() {
+        unsafe {
+            for cmd in [[1u32, 7], [3, 7], [5, 7]] {
+                apu_enqueue(0, cmd.as_ptr(), 0);
+            }
+            assert_eq!(apu_result_count(0, 0), 4);
+            let mut rec = [0xffu32; 8];
+            let mut got = Vec::new();
+            while apu_dequeue(0, rec.as_mut_ptr()) == 0 {
+                got.push((rec[0], rec[1]));
+                assert_eq!(rec[2..], [0; 6], "the rest of the record is zero");
+            }
+            assert_eq!(got, [(1, 7), (3, 7), (5, 7), (2, 7)], "the stop frees the id last");
+        }
+    }
 }
