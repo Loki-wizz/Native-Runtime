@@ -4,28 +4,363 @@
 //! (or its 64-bit form), which tests a ray against one node of the console's structure and
 //! returns either up to four child node pointers or a triangle candidate (distance, barycentric
 //! numerators). The loop keeps its own stack, moves the ray into an instance's space at an
-//! instance node (after the instance-mask test), runs the game's accept code (its alpha test)
-//! on triangle candidates, and keeps the best hit. After the loop the program reads the hit's
-//! instance record and triangle node.
+//! instance node (after the instance-mask test), runs the game's accept code on triangle
+//! candidates, and keeps the hit. After the loop the program reads what it needs of the hit.
 //!
-//! What replaces it (plan 8), per walk site:
-//! - the recogniser finds the loop from the intersect instruction outwards: the node fetch, the
-//!   stack, the instance step with its mask test, the candidate test and the accept code, and
-//!   the loop's live-outs. It names the site's mask form (literal, register, other) and whether
-//!   the loop ends at its first accepted hit (plan 16A, first-hit rays);
-//! - the emitter writes one `RayQuery<flags>` with `TraceRayInline(structure, flags, mask, ray)`
-//!   from the walk's own origin, direction, extent and mask; a `Proceed()` loop that runs the
-//!   game's accept code on non-opaque triangle candidates only; and the live-outs from the
-//!   committed hit (distance, instance index, geometry index, primitive index, barycentrics)
-//!   plus `rt`'s two tables: per instance (the game's 64-byte instance description, then the
-//!   geometry base of its structure and a found mark) and per geometry (the game's vertex and
-//!   index addresses, formats, counts, flags, transform), indexed by the instance's geometry
-//!   base plus the committed geometry index;
-//! - a site whose mask is not known passes every candidate to the accept code (correct,
-//!   slower); a site not recognised keeps a software box and triangle walk, counted.
+//! What replaces it (plan 8), per walk site: one `RayQuery` with `TraceRayInline(structure,
+//! flags, mask, ray)` from the walk's own origin, direction, extent and mask; a `Proceed()` loop
+//! that runs the game's accept code on non-opaque candidates only; the walk's live-outs from the
+//! committed hit plus `rt`'s per-instance and per-geometry tables.
 //!
-//! Grading: each converted program against the same program with every candidate non-opaque,
-//! and small scenes on the software renderer against a processor reference; agreement above
-//! 99.9 % per program.
-//!
-//! Waits on `crate::isa::decode` for the 64 walk programs (list: `scratch\port\lane-f-walks.tsv`).
+//! This module is the recogniser: per program, its walk sites, each site's instance-mask test
+//! (the mask the ray query passes) and its hit form (first accepted hit, or closest). The
+//! emitter follows once the lifter carries compute programs with control flow.
+
+use crate::isa::{Enc, Inst};
+use std::collections::BTreeSet;
+
+/// A register as one number: scalar registers and specials by their operand code, vector
+/// registers as 256 + n (the 9-bit source encoding).
+pub type Reg = u32;
+const V: u32 = 256;
+
+/// The visit test at an instance node: visit when `(instance mask & M) != 0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mask {
+    /// M is a constant: AND with `M << 24`, an unsigned compare against `2^k - 1`, a shift
+    /// keeping the top bits or one bit, or a sign test.
+    Known(u8),
+    /// M is a value the program computes (`AND` with a register holding `M << 24`): the emitter
+    /// passes that register.
+    Computed(Reg),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    /// An accepted candidate also sets a lane state that the loop's continue test reads: the
+    /// lane leaves at its first accepted hit.
+    First,
+    /// The loop shrinks the extent to each accepted hit and goes on.
+    Closest,
+    /// The extent is never rewritten in the loop (to be read by hand).
+    Other,
+}
+
+#[derive(Clone, Debug)]
+pub struct Site {
+    /// The instance-step test (node type compared with 6).
+    pub at: u32,
+    /// Per-lane traversal (`v_cmpx`), else wave-uniform.
+    pub vector: bool,
+    /// The instruction that tests the mask word.
+    pub test: u32,
+    pub mask: Option<Mask>,
+    /// The bottom-level loop (first, last instruction offset).
+    pub inner: (u32, u32),
+    pub hit: Hit,
+}
+
+fn name(i: &Inst) -> &'static str {
+    i.name().unwrap_or("")
+}
+
+fn w1(i: &Inst, hi: u32, lo: u32) -> u32 {
+    (i.w.get(1).copied().unwrap_or(0) >> lo) & ((1u32 << (hi - lo + 1)) - 1)
+}
+
+/// The value of a source operand that is a constant (inline or literal).
+fn konst(i: &Inst, code: u32) -> Option<u32> {
+    match code {
+        128..=192 => Some(code - 128),
+        193..=208 => Some((-((code - 192) as i32)) as u32),
+        255 => i.lit,
+        _ => None,
+    }
+}
+
+/// Source operand codes (9-bit form: < 256 scalar or constant, >= 256 vector).
+fn sources(i: &Inst) -> Vec<u32> {
+    let n = name(i);
+    match i.enc {
+        Enc::Sop2 | Enc::Sopc => vec![i.f(7, 0), i.f(15, 8)],
+        Enc::Sop1 => vec![i.f(7, 0)],
+        Enc::Sopk => vec![i.f(22, 16)],
+        Enc::Smem => vec![i.f(5, 0) * 2],
+        Enc::Vop1 => vec![i.f(8, 0)],
+        Enc::Vop2 => {
+            let mut v = vec![i.f(8, 0), V + i.f(16, 9)];
+            if n.starts_with("v_fmac") || n.starts_with("v_mac") || n == "v_cndmask_b32" {
+                v.push(if n == "v_cndmask_b32" { 106 } else { V + i.f(24, 17) });
+            }
+            v
+        }
+        Enc::Vopc => vec![i.f(8, 0), V + i.f(16, 9)],
+        Enc::Vop3 => {
+            // A VOPC, VOP2 or VOP1 opcode in the 64-bit form has no third source (but cndmask
+            // and the carry ops read one), nor do the lane reads and writes.
+            let two = i.op < 256 || (256..320).contains(&i.op) && ![257, 296, 297, 298].contains(&i.op) || (384..512).contains(&i.op) || matches!(n, "v_readlane_b32" | "v_writelane_b32");
+            let mut v = vec![w1(i, 8, 0), w1(i, 17, 9)];
+            if !two {
+                v.push(w1(i, 26, 18));
+            }
+            v
+        }
+        Enc::Vop3p => vec![w1(i, 8, 0), w1(i, 17, 9), w1(i, 26, 18)],
+        Enc::Ds => vec![V + w1(i, 7, 0), V + w1(i, 15, 8), V + w1(i, 23, 16)],
+        Enc::Flat | Enc::Global | Enc::Scratch => vec![V + w1(i, 7, 0), V + w1(i, 15, 8), w1(i, 22, 16)],
+        Enc::Mubuf | Enc::Mtbuf => vec![V + w1(i, 7, 0), V + w1(i, 15, 8)],
+        Enc::Mimg => mimg_addresses(i),
+        _ => vec![],
+    }
+}
+
+/// The register an instruction writes (the first one, for multi-dword results).
+fn dest(i: &Inst) -> Option<Reg> {
+    match i.enc {
+        Enc::Sop2 | Enc::Sop1 | Enc::Sopk => Some(i.f(22, 16)),
+        Enc::Smem => Some(i.f(12, 6)),
+        Enc::Vop1 => Some(if name(i) == "v_readfirstlane_b32" { i.f(24, 17) } else { V + i.f(24, 17) }),
+        Enc::Vop2 => Some(V + i.f(24, 17)),
+        Enc::Vop3 | Enc::Vop3p => Some(if i.op < 256 || name(i) == "v_readlane_b32" { i.f(7, 0) } else { V + i.f(7, 0) }),
+        Enc::Ds | Enc::Flat | Enc::Global | Enc::Scratch => Some(V + w1(i, 31, 24)),
+        Enc::Mubuf | Enc::Mtbuf | Enc::Mimg => Some(V + w1(i, 15, 8)),
+        _ => None,
+    }
+}
+
+fn mimg_addresses(i: &Inst) -> Vec<Reg> {
+    let mut a = vec![V + w1(i, 7, 0)];
+    for &w in &i.w[2..] {
+        for k in 0..4 {
+            a.push(V + ((w >> (8 * k)) & 0xff));
+        }
+    }
+    a
+}
+
+fn is_bvh(i: &Inst) -> bool {
+    name(i).starts_with("image_bvh")
+}
+
+/// `v_cndmask` sources and the mask it selects by.
+fn cndmask(i: &Inst) -> Option<(u32, u32, u32)> {
+    match (i.enc, name(i)) {
+        (Enc::Vop2, "v_cndmask_b32") => Some((i.f(8, 0), V + i.f(16, 9), 106)),
+        (Enc::Vop3, "v_cndmask_b32") => Some((w1(i, 8, 0), w1(i, 17, 9), w1(i, 26, 18))),
+        _ => None,
+    }
+}
+
+/// Loops: (target, back-edge offset) of every backward branch.
+fn loops(code: &[Inst]) -> Vec<(u32, u32)> {
+    code.iter().filter_map(|i| i.branch_target().filter(|&t| t <= i.off).map(|t| (t, i.off))).collect()
+}
+
+/// The walk sites of one program, in code order.
+pub fn sites(code: &[Inst]) -> Vec<Site> {
+    let lp = loops(code);
+    let bvh: Vec<usize> = (0..code.len()).filter(|&k| is_bvh(&code[k])).collect();
+    let in_walk = |off: u32| lp.iter().any(|&(t, b)| t <= off && off <= b && bvh.iter().any(|&k| (t..=b).contains(&code[k].off)));
+    let mut out = Vec::new();
+    for (k, i) in code.iter().enumerate() {
+        let scalar = name(i) == "s_cmp_eq_u32" && konst(i, i.f(15, 8)) == Some(6);
+        let vector = i.enc == Enc::Vopc && name(i).starts_with("v_cmpx_eq_") && konst(i, i.f(8, 0)) == Some(6);
+        if !(scalar || vector) || !in_walk(i.off) {
+            continue;
+        }
+        let (test, mask) = mask_test(code, k).map_or((0, None), |(t, m)| (t, Some(m)));
+        // The bottom-level loop: the one holding the site (per-lane walks) or the next intersect's.
+        let inner_of = |off: u32| lp.iter().copied().filter(|&(t, b)| t <= off && off <= b).min_by_key(|&(t, b)| b - t);
+        let inner = if vector {
+            inner_of(i.off)
+        } else {
+            bvh.iter().map(|&b| code[b].off).find(|&o| o > i.off).and_then(inner_of)
+        };
+        let Some(inner) = inner else { continue };
+        out.push(Site { at: i.off, vector, test, mask, inner, hit: hit_form(code, inner) });
+    }
+    out
+}
+
+/// The instance word (id in bits 23:0, mask in 31:24) is the first dword of a load at instance
+/// node + 48; its first reader after the site is the mask test.
+fn mask_test(code: &[Inst], site: usize) -> Option<(u32, Mask)> {
+    let near = |j: usize| (j as i64 - site as i64).unsigned_abs() as usize;
+    let or48 = (site.saturating_sub(160)..(site + 40).min(code.len()))
+        .filter(|&j| matches!(name(&code[j]), "s_or_b32" | "v_or_b32") && sources(&code[j]).iter().any(|&c| konst(&code[j], c) == Some(48)))
+        .min_by_key(|&j| (j > site, near(j)))?;
+    let (load, word) = (or48 + 1..(or48 + 150).min(code.len())).find_map(|j| {
+        let l = &code[j];
+        let at0 = match l.enc {
+            Enc::Smem => name(l).starts_with("s_load_dwordx") && w1(l, 20, 0) == 0,
+            Enc::Global => name(l).starts_with("global_load_dword") && l.f(11, 0) == 0,
+            _ => false,
+        };
+        at0.then(|| (j, dest(l).unwrap()))
+    })?;
+    let mut cur = word;
+    let mut shift: Option<u32> = None;
+    let mut brev: Vec<(Reg, u32)> = Vec::new();
+    for j in load.max(site) + 1..(load.max(site) + 200).min(code.len()) {
+        let i = &code[j];
+        if is_bvh(i) {
+            return None;
+        }
+        let n = name(i);
+        if n == "s_brev_b32" {
+            if let Some(v) = konst(i, i.f(7, 0)) {
+                brev.push((i.f(22, 16), v.reverse_bits()));
+            }
+        }
+        let src = sources(i);
+        if !src.contains(&cur) {
+            if dest(i) == Some(cur) {
+                return None;
+            }
+            continue;
+        }
+        let value = |c: u32| konst(i, c).or_else(|| brev.iter().rev().find(|b| b.0 == c).map(|b| b.1));
+        let other: Vec<u32> = src.iter().copied().filter(|&c| c != cur).collect();
+        let top = |c: u32| (c & c.wrapping_add(1) == 0 && (24..=31).contains(&(32 - c.leading_zeros()))).then(|| (0xffu32 << (32 - c.leading_zeros() - 24)) as u8);
+        return Some((i.off, match n {
+            "s_and_b32" | "v_and_b32" => {
+                let o = other[0];
+                match (value(o), shift) {
+                    (Some(v), None) if v & 0xff_ffff == 0 && v != 0 => Mask::Known((v >> 24) as u8),
+                    (Some(1), Some(k)) => Mask::Known(1 << (k - 24)),
+                    (None, Some(k)) => Mask::Known((0xffu32 << (k - 24)) as u8),
+                    (None, None) => Mask::Computed(o),
+                    _ => return None,
+                }
+            }
+            "s_lshr_b32" | "v_lshrrev_b32" => {
+                let k = value(if n == "s_lshr_b32" { i.f(15, 8) } else { i.f(8, 0) })?;
+                if !(24..=31).contains(&k) {
+                    return None;
+                }
+                shift = Some(k);
+                cur = dest(i)?;
+                continue;
+            }
+            _ if n.contains("_cmp") && n.ends_with("_i32") && other.iter().any(|&o| matches!(value(o), Some(0) | Some(0xffff_ffff))) => Mask::Known(0x80),
+            _ if n.contains("_cmp") && shift.is_some() && other.iter().any(|&o| value(o) == Some(0)) => Mask::Known((0xffu32 << (shift.unwrap() - 24)) as u8),
+            _ if n.contains("_cmp") && n.contains("_u32") => other.iter().find_map(|&o| value(o).and_then(top)).map(Mask::Known)?,
+            _ => return None,
+        }));
+    }
+    None
+}
+
+/// First or closest: see `Hit`. `inner` is the bottom-level loop.
+fn hit_form(code: &[Inst], (t, b): (u32, u32)) -> Hit {
+    let body: Vec<&Inst> = code.iter().filter(|i| (t..=b).contains(&i.off)).collect();
+    let Some(bvh) = body.iter().find(|i| is_bvh(i)) else { return Hit::Other };
+    let addr = mimg_addresses(bvh);
+    let mut extent: BTreeSet<Reg> = [addr[if name(bvh).contains("64") { 2 } else { 1 }]].into();
+    for _ in 0..4 {
+        for i in &body {
+            if name(i) == "v_mov_b32" && i.f(8, 0) >= V && extent.contains(&dest(i).unwrap()) {
+                extent.insert(i.f(8, 0));
+            }
+        }
+    }
+    let shrinks: Vec<usize> = (0..body.len()).filter(|&k| cndmask(body[k]).is_some() && extent.contains(&dest(body[k]).unwrap())).collect();
+    if shrinks.is_empty() {
+        return Hit::Other;
+    }
+    // States: a cndmask of two constants on the same predicate, near a shrink.
+    let mut states = BTreeSet::new();
+    for &k in &shrinks {
+        let pred = cndmask(body[k]).unwrap().2;
+        for j in k.saturating_sub(8)..(k + 8).min(body.len()) {
+            if let Some((a, c, p)) = cndmask(body[j]) {
+                if p == pred && konst(body[j], a).is_some() && konst(body[j], c).is_some() {
+                    states.insert(dest(body[j]).unwrap());
+                }
+            }
+        }
+    }
+    for _ in 0..2 {
+        for i in &body {
+            if let Some((a, c, _)) = cndmask(i) {
+                if states.contains(&a) || states.contains(&c) {
+                    states.insert(dest(i).unwrap());
+                }
+            }
+        }
+    }
+    // The continue test: from a little before the last saveexec to the back-edge.
+    let cut = body.iter().rposition(|i| name(i).starts_with("s_and_saveexec")).unwrap_or(body.len().saturating_sub(14));
+    let compared = body[cut.saturating_sub(8)..].iter().any(|i| {
+        name(i).starts_with("v_cmp") && {
+            let s = sources(i);
+            s.iter().any(|c| states.contains(c)) && s.iter().any(|&c| konst(i, c).is_some())
+        }
+    });
+    if compared { Hit::First } else { Hit::Closest }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Program;
+
+    /// Every walk program in the extracted containers (lane D's `shader-tool extract`); fails,
+    /// never skips, when they are missing.
+    fn walk_programs() -> Vec<(String, Vec<Inst>)> {
+        let dir = crate::programs_dir();
+        let census = std::fs::read_to_string(host::paths::sites_dir().parent().unwrap().join("shader-census.tsv")).expect("lane D's census");
+        let head: Vec<&str> = census.lines().next().unwrap().split('\t').collect();
+        let walk = head.iter().position(|h| *h == "walk").expect("a walk column");
+        census
+            .lines()
+            .skip(1)
+            .filter(|l| l.split('\t').nth(walk) == Some("1"))
+            .map(|l| {
+                let key = l.split('\t').next().unwrap().to_string();
+                let p = Program::from_bytes(&std::fs::read(dir.join(format!("{key}.prog"))).expect("the program containers (shader-tool extract)")).unwrap();
+                let code = crate::isa::decode(&p.code).unwrap();
+                (key, code)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_walk_site_has_its_mask() {
+        let progs = walk_programs();
+        assert_eq!(progs.len(), 64);
+        let (mut n, mut vector, mut i32w, mut i64w) = (0, 0, 0, 0);
+        let mut known = 0;
+        let mut computed = 0;
+        let mut first = 0;
+        let mut closest = 0;
+        for (key, code) in &progs {
+            i32w += code.iter().filter(|i| name(i) == "image_bvh_intersect_ray").count();
+            i64w += code.iter().filter(|i| name(i) == "image_bvh64_intersect_ray").count();
+            for s in sites(code) {
+                if std::env::var_os("WALKS_DUMP").is_some() {
+                    eprintln!("site\t{key}\t{:x}\t{:?}\t{:?}", s.at, s.mask, s.hit);
+                }
+                n += 1;
+                vector += s.vector as usize;
+                match s.mask {
+                    Some(Mask::Known(_)) => known += 1,
+                    Some(Mask::Computed(_)) => computed += 1,
+                    None => panic!("{key} site {:#x}: mask not recognised", s.at),
+                }
+                match s.hit {
+                    Hit::First => first += 1,
+                    Hit::Closest => closest += 1,
+                    Hit::Other => {}
+                }
+            }
+        }
+        eprintln!("sites {n} (vector {vector}), masks known {known} computed {computed}, hits first {first} closest {closest}");
+        // Every intersect belongs to exactly one site: two per wave-uniform site, one per lane walk.
+        assert_eq!(2 * (n - vector), i32w);
+        assert_eq!(vector, i64w);
+        assert_eq!(known + computed, n);
+        // The hit form is a pattern reading; both forms must occur (each can fire).
+        assert!(first > 0 && closest > 0);
+    }
+}
