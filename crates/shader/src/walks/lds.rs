@@ -137,7 +137,7 @@ pub fn vgprs(i: &Inst) -> (Vec<u32>, Vec<u32>) {
                 (_, n) if n.starts_with("ds_nop") || n.starts_with("ds_gws") => (false, false, 0),
                 (_, n) => (true, n.contains("2_") || n.contains("2st64_") || n.contains("cmpst") || n.contains("mskor"), if n.contains("rtn") { mem_dwords(n) } else { 0 }),
             };
-            let per = if name.contains("64") && !(i.op == 26 || i.op == 28 || i.op == 90) { 2 } else { 1 };
+            let per = if name.contains("64") && !(i.op == 13 || i.op == 14 || i.op == 45) { 2 } else { 1 };
             if !name.starts_with("ds_append") && !name.starts_with("ds_consume") && !name.starts_with("ds_gws") && !name.starts_with("ds_nop") {
                 r.push(addr);
             }
@@ -297,7 +297,7 @@ pub fn predecessors(succ: &[Vec<usize>]) -> Vec<Vec<usize>> {
 /// one, storing -1 on every path (the stack's bottom, read by the empty pop's continue test).
 pub fn is_sentinel(code: &[Inst], pred: &[Vec<usize>], loops: &[(u32, u32)], k: usize) -> bool {
     let i = &code[k];
-    if !(i.enc == Enc::Ds && i.op == 26) || loops.iter().any(|&(t, b)| (t..=b).contains(&i.off)) || !loops.iter().any(|l| l.0 > i.off) {
+    if !(i.enc == Enc::Ds && i.op == 13) || loops.iter().any(|&(t, b)| (t..=b).contains(&i.off)) || !loops.iter().any(|l| l.0 > i.off) {
         return false;
     }
     let (pd, _) = producers(code, pred, k, i.f(47, 40));
@@ -380,7 +380,7 @@ pub enum Form {
 pub fn stack_forms(code: &[Inst], pred: &[Vec<usize>], loops: &[(u32, u32)]) -> Vec<Option<Form>> {
     let mut out = vec![];
     for (k, i) in code.iter().enumerate() {
-        if !(i.enc == Enc::Ds && matches!(i.op, 26 | 90) && loops.iter().any(|&(t, b)| (t..=b).contains(&i.off))) {
+        if !(i.enc == Enc::Ds && matches!(i.op, 13 | 45) && loops.iter().any(|&(t, b)| (t..=b).contains(&i.off))) {
             continue;
         }
         let (pa, _) = producers(code, pred, k, i.f(39, 32));
@@ -404,7 +404,7 @@ pub fn stack_forms(code: &[Inst], pred: &[Vec<usize>], loops: &[(u32, u32)]) -> 
 
 /// One past the largest stack byte a push or pop can reach, from the forms and offsets.
 pub fn stack_end(code: &[Inst], pred: &[Vec<usize>], loops: &[(u32, u32)]) -> Option<u32> {
-    let ops = code.iter().filter(|i| i.enc == Enc::Ds && matches!(i.op, 26 | 90) && loops.iter().any(|&(t, b)| (t..=b).contains(&i.off)));
+    let ops = code.iter().filter(|i| i.enc == Enc::Ds && matches!(i.op, 13 | 45) && loops.iter().any(|&(t, b)| (t..=b).contains(&i.off)));
     let mut end = 0;
     for (i, f) in ops.zip(stack_forms(code, pred, loops)) {
         let off = i.f(15, 8) << 8 | i.f(7, 0);
