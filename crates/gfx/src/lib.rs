@@ -710,6 +710,7 @@ fn build(k: usize) -> Box<[usize]> {
             (139, list_slot139 as *const () as usize),
             (32, list_descriptor_heaps as *const () as usize),
             (71, list_slot71 as *const () as usize),
+            (72, list_timestamp_to as *const () as usize),
         ],
         Kind::Fence => &[(8, fence_completed as *const () as usize), (9, fence_set_event as *const () as usize), (10, fence_signal as *const () as usize)],
         Kind::Heap => &[(9, heap_cpu_start as *const () as usize), (10, heap_gpu_start as *const () as usize)],
@@ -1980,17 +1981,24 @@ fn caller() -> usize {
     f[0] as usize
 }
 
-static LIST_SLOT71: host::Counter = host::Counter::new("gfx: command-list slot 71 calls, answered S_OK and not done (theory: a value written to a GPU address; C-15 open)");
+static LIST_MARKERS: host::Counter = host::Counter::new("gfx: GPU breadcrumb markers (list slot 71; not written: nothing reads them)");
+static LIST_TIMESTAMPS: host::Counter = host::Counter::new("gfx: end-of-pipe timestamps to a game address (list slot 72; not written: they read as 0)");
 
-// C-15 (open: lane X): list slot 71: (list, a game address, 0, 0, 0xffffffff00000000). Theory: a
-// value or label written to the address by the card; a counted no-op until the ledger says. The
-// first calls log their return address and the bytes at the address.
-unsafe extern "system" fn list_slot71(_this: *mut c_void, at: usize, c: usize, d: usize, e: usize) -> HRESULT {
-    let n = LIST_SLOT71.hit();
-    if n <= 4 {
-        let q: Vec<u64> = if readable(at, 128) { (0..16).map(|k| unsafe { std::ptr::read_unaligned((at as *const u64).add(k)) }).collect() } else { Vec::new() };
-        host::log!("gfx: list slot 71 call {n} from {:#x}: ({at:#x}, {c:#x}, {d:#x}, {e:#x}); bytes at the address {q:x?}", caller());
-    }
+// exe: X-438
+/// List slot 71: (list, address, u32 value, 0, u32 mode 0), a 32-bit marker into the frame's
+/// breadcrumb block for hang dumps; nothing in the game reads it back, so it is counted only.
+unsafe extern "system" fn list_slot71(_this: *mut c_void, _at: usize, _value: u32, _x: usize, _mode: u32) -> HRESULT {
+    LIST_MARKERS.hit();
+    S_OK
+}
+
+// exe: X-439, X-440
+/// List slot 72: (list, address, 0, 0, u32 mode 1), an end-of-pipe timestamp written to a query
+/// object's slot (query kind 2).
+// ponytail: not written, the game reads a GPU time of 0; the faithful form is a TIMESTAMP query
+// resolved to a readback page and copied to the address at the list's fence.
+unsafe extern "system" fn list_timestamp_to(_this: *mut c_void, _at: usize, _x: usize, _y: usize, _mode: u32) -> HRESULT {
+    LIST_TIMESTAMPS.hit();
     S_OK
 }
 
