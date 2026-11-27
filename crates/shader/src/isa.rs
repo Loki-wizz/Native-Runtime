@@ -115,7 +115,11 @@ fn tables() -> &'static Tables {
             (Vop3, v3),
             (Vop3p, table(ops::VOP3P)),
             (Vintrp, table(ops::VINTRP)),
-            (Ds, table(ops::DS)),
+            // DS 26 and 28 are GDS semaphores in the RDNA 2 guide (DS_GWS_SEMA_V, DS_GWS_SEMA_P),
+            // but the console's walk programs use them as per-lane LDS operations (address and
+            // data registers; lane F, lane/f-rt 48eb71f). Their console meaning is undocumented,
+            // like op 90, so they carry no name and nothing emits them as semaphores.
+            (Ds, { let mut t = table(ops::DS); t.remove(&26); t.remove(&28); t }),
             (Mtbuf, table(ops::MTBUF)),
             (Mubuf, table(ops::MUBUF)),
             (Mimg, table(ops::MIMG)),
