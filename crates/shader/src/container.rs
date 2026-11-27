@@ -32,8 +32,9 @@ pub fn scan(entry: &[u8], w: &Wrap) -> Vec<(usize, Vec<u8>)> {
         if entry[o..o + 2] == m && entry[o + 2] == w.deflate && entry[o + 3] == 0 {
             let (st, un) = (u32at(entry, o + 4).unwrap() as usize, u32at(entry, o + 8).unwrap() as usize);
             if st > 0 && o + 12 + st <= entry.len() && un > 0 {
-                if let Ok(d) = crate::inflate::raw(&entry[o + 12..o + 12 + st]) {
-                    if d.len() == un && d.starts_with(b"DXBC") {
+                let mut d = vec![0u8; un];
+                if let Ok((_, n)) = host::inflate::inflate(&entry[o + 12..o + 12 + st], &mut d) {
+                    if n == un && d.starts_with(b"DXBC") {
                         out.push((o, d));
                         o += 12 + st;
                         continue;

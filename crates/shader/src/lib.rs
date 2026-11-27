@@ -3,7 +3,6 @@
 pub mod census;
 pub mod container;
 pub mod dxc;
-pub mod inflate;
 pub mod isa;
 pub mod isa_ops;
 pub mod lift;
