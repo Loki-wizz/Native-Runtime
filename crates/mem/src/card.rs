@@ -100,6 +100,10 @@ pub(crate) fn device() -> Option<ID3D12Device3> {
     DEVICE.lock().unwrap().as_ref().and_then(|d| d.0.cast().ok())
 }
 
+pub(crate) fn device0() -> Option<ID3D12Device> {
+    DEVICE.lock().unwrap().as_ref().map(|d| d.0.clone())
+}
+
 /// The card heaps behind the write-only pool: (address, heap, the buffer over the whole heap).
 pub fn write_only_heaps() -> Vec<(usize, ID3D12Heap, ID3D12Resource)> {
     POOL.lock().unwrap().as_ref().map(|p| p.heaps.0.clone()).unwrap_or_default()
@@ -120,18 +124,18 @@ fn parts(size: usize) -> Vec<(usize, usize)> {
     (0..n).map(|i| (i * each, if i + 1 == n { size - i * each } else { each })).collect()
 }
 
-fn reserve_at(va: usize, len: usize) -> bool {
+pub(crate) fn reserve_at(va: usize, len: usize) -> bool {
     unsafe { VirtualAlloc2(None, Some(va as _), len, MEM_RESERVE, PAGE_NOACCESS.0, None) as usize == va }
 }
 
-fn release(va: usize) {
+pub(crate) fn release(va: usize) {
     unsafe {
         let _ = VirtualFree(va as _, 0, MEM_RELEASE);
     }
 }
 
 /// Reserve every free range of at least `min` bytes, except `[keep, keep+keep_len)`.
-fn fence(min: usize, keep: usize, keep_len: usize) -> Vec<usize> {
+pub(crate) fn fence(min: usize, keep: usize, keep_len: usize) -> Vec<usize> {
     let mut si = SYSTEM_INFO::default();
     unsafe { GetSystemInfo(&mut si) };
     let (mut va, top) = (si.lpMinimumApplicationAddress as usize, si.lpMaximumApplicationAddress as usize);
@@ -161,7 +165,7 @@ fn fence(min: usize, keep: usize, keep_len: usize) -> Vec<usize> {
     held
 }
 
-fn upload_heap_type(dev: &ID3D12Device) -> D3D12_HEAP_TYPE {
+pub(crate) fn upload_heap_type(dev: &ID3D12Device) -> D3D12_HEAP_TYPE {
     let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
     let ok = unsafe { dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &mut o as *mut _ as _, size_of_val(&o) as u32) }.is_ok();
     if ok && o.GPUUploadHeapSupported.as_bool() { D3D12_HEAP_TYPE_GPU_UPLOAD } else { D3D12_HEAP_TYPE_UPLOAD }
@@ -169,12 +173,12 @@ fn upload_heap_type(dev: &ID3D12Device) -> D3D12_HEAP_TYPE {
 
 /// One heap of `len` bytes, a buffer over all of it, mapped: (heap, buffer, processor address).
 /// Also returns the milliseconds of CreateHeap, CreatePlacedResource and Map.
-fn make_heap(dev: &ID3D12Device, ty: D3D12_HEAP_TYPE, len: usize) -> windows::core::Result<(ID3D12Heap, ID3D12Resource, usize, [f64; 3])> {
+pub(crate) fn make_heap(dev: &ID3D12Device, ty: D3D12_HEAP_TYPE, len: usize, flags: D3D12_HEAP_FLAGS) -> windows::core::Result<(ID3D12Heap, ID3D12Resource, usize, [f64; 3])> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: len as u64,
         Properties: D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() },
         Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        Flags: flags,
     };
     let gpu_upload = ty == D3D12_HEAP_TYPE_GPU_UPLOAD;
     let buf = D3D12_RESOURCE_DESC {
@@ -239,7 +243,7 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
         let fenced = fence(min, lo, hi - lo);
         fence_ms += ms(t);
         n_fenced += fenced.len();
-        let made = make_heap(dev, ty, len);
+        let made = make_heap(dev, ty, len, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
         let t = std::time::Instant::now();
         for f in fenced {
             release(f);
@@ -395,7 +399,7 @@ pub(crate) mod probe {
         for (name, flags) in [("zeroed", D3D12_HEAP_FLAG_NONE), ("CREATE_NOT_ZEROED", D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)] {
             println!("  {name}: free {:.0} ms, fenced {:.0} ms", one(flags, false), one(flags, true));
         }
-        let (_, _, _, tm) = make_heap(&dev, ty, len).unwrap();
+        let (_, _, _, tm) = make_heap(&dev, ty, len, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS).unwrap();
         println!("  make_heap (create/place/map): {:.0}/{:.0}/{:.0} ms", tm[0], tm[1], tm[2]);
     }
 
@@ -413,7 +417,7 @@ pub(crate) mod probe {
             release(hole);
             let f = fence(LINE, hole, len + slack);
             let t = std::time::Instant::now();
-            let r = make_heap(&dev, ty, len);
+            let r = make_heap(&dev, ty, len, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
             let ms = t.elapsed().as_secs_f64() * 1e3;
             for x in f {
                 release(x);
@@ -423,6 +427,42 @@ pub(crate) mod probe {
                 Err(e) => println!("slack {} MiB: {ms:.0} ms, {e}", slack >> 20),
             }
         }
+    }
+
+    /// Which heap sizes land in a fenced hole of their own size (smaller ones the driver may
+    /// cut from memory it already holds).
+    fn small_heaps(warp: bool) {
+        let dev = device(warp);
+        let ty = upload_heap_type(&dev);
+        for len in [64usize << 10, 256 << 10, 1 << 20, 2 << 20, 4 << 20, 16 << 20, 64 << 20, 256 << 20] {
+            let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: WINDOW.0 as _, HighestEndingAddress: (WINDOW.1 - 1) as _, Alignment: LINE };
+            let mut p = [crate::address_requirements(&mut req)];
+            let hole = unsafe { VirtualAlloc2(None, None, len, MEM_RESERVE, PAGE_NOACCESS.0, Some(&mut p)) as usize };
+            release(hole);
+            let f = fence(len, hole, len);
+            let t = std::time::Instant::now();
+            let r = make_heap(&dev, ty, len, D3D12_HEAP_FLAG_NONE);
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            for x in f {
+                release(x);
+            }
+            match r {
+                Ok((.., at, _)) => println!("{} KiB: {ms:.0} ms, {}", len >> 10, if at == hole { "in the hole".to_string() } else { format!("elsewhere ({at:#x})") }),
+                Err(e) => println!("{} KiB: {ms:.0} ms, {e}", len >> 10),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn warp_small_heaps() {
+        small_heaps(true)
+    }
+
+    #[test]
+    #[ignore]
+    fn card_small_heaps() {
+        small_heaps(false)
     }
 
     #[test]
