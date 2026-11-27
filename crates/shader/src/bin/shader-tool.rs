@@ -627,7 +627,8 @@ fn lift(out: &str) -> Result<(), String> {
         let Ok(d) = std::fs::read(dir.join("containers").join(format!("{}.dxbc", f[6]))) else { continue };
         let rootsig = shader::container::chunk(&d, b"PRIV").and_then(|c| shader::rootsig::decode(c, tag).ok());
         let psv_inputs = shader::container::chunk(&d, b"PSV0").and_then(|c| shader::sig::psv(c).ok()).map(|p| p.inputs);
-        envs.insert(f[0].to_string(), shader::lift::Env { rootsig, psv_inputs });
+        let numthreads = shader::container::chunk(&d, b"PSV0").and_then(shader::sig::psv_numthreads);
+        envs.insert(f[0].to_string(), shader::lift::Env { rootsig, psv_inputs, numthreads });
         hash_of.insert(f[0].to_string(), f[6].to_string());
     }
     let no_env = shader::lift::Env::default();
