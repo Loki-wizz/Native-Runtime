@@ -3,12 +3,26 @@
 //! vcc, branches and exports. Each converted program is checked against it: the same inputs
 //! through this and through the converted HLSL on WARP, outputs compared (plan 7's check).
 //!
-//! What it does not know it refuses by name, never guesses. Not yet: memory, descriptors,
+//! What it does not know it refuses by name, never guesses. Not yet: global/flat memory, images,
 //! interpolation, packed math, SDWA/DPP, transcendentals (rcp, rsq, sqrt, exp, log: the console
 //! approximates them, so they need an error bound, not a bit compare).
 //!
-//! Floats follow the programs' float mode: fp32 denormals flush on input and output of
-//! arithmetic (moves and bit operations keep bits); `v_mad_f32` rounds the product, then the sum.
+//! Source of every meaning: AMD's "RDNA 2 Instruction Set Architecture Reference Guide"
+//! (2020-11-30), chapter 12, the instruction of each match arm's name (PDF pages: SOP2 111-115,
+//! SOPK 116-117, SOP1 120-127, SOPC 132, SOPP 133-134, VOP2 140-144, VOP1 146-152, VOPC 162-,
+//! VOP3 178-194; exports 107-108 and 292). Four opcodes the RDNA 2 guide lacks come from AMD's
+//! "RDNA Instruction Set Architecture" guide (2019): v_mac/madmk/madak_f32 (page 143) and
+//! v_mad_f32 (page 178). Nothing is taken from the lifter. Inferred, where the guide is silent
+//! (each marked `inferred` at its arm):
+//! - compare results of inactive lanes are 0;
+//! - `v_bfe_i32` sign-extends from the field width (its pseudocode omits it; the name and
+//!   `s_bfe_i32`'s signext say so);
+//! - `v_mad_f32`/`v_mac_f32`/`madmk`/`madak` round the product, then the sum (the guide gives
+//!   1 ULP accuracy, denormals flushed; the fused forms are separate opcodes);
+//! - fp32 denormals: flushed on input and output of arithmetic, as the programs' float-mode
+//!   words say (census; for graphics stages assumed); moves and bit operations keep bits;
+//! - IEEE mode is off (min/max return the non-NaN operand); a signalling NaN into min/max is
+//!   refused, since IEEE mode would quiet it.
 
 use crate::isa::{Enc, Ext, Inst};
 use std::collections::HashMap;
@@ -72,10 +86,34 @@ impl Export {
     /// Component k of a lane as the f32 bit pattern the target receives; None when disabled.
     pub fn component(&self, lane: usize, k: usize) -> Option<u32> {
         if self.compr {
-            (self.en >> (k / 2 * 2) & 3 != 0).then(|| f16_to_f32(self.data[lane][k / 2] >> (k % 2 * 16) & 0xffff))
+            // EXP, COMPR == 1: EN[0] enables VSRC0 (R low, G high), EN[2] enables VSRC1 (B, A).
+            (self.en >> (k / 2 * 2) & 1 != 0).then(|| f16_to_f32(self.data[lane][k / 2] >> (k % 2 * 16) & 0xffff))
         } else {
             (self.en >> k & 1 == 1).then(|| self.data[lane][k])
         }
+    }
+}
+
+/// Memory as the program sees it: byte ranges at console addresses, supplied by the test.
+/// A read outside every range is refused, never answered with zeros.
+#[derive(Default, Clone)]
+pub struct Memory {
+    ranges: Vec<(u64, Vec<u8>)>,
+}
+
+impl Memory {
+    pub fn map(&mut self, addr: u64, bytes: Vec<u8>) {
+        self.ranges.push((addr, bytes));
+    }
+    pub fn dword(&self, addr: u64) -> Result<u32, String> {
+        self.ranges
+            .iter()
+            .find(|(a, b)| addr >= *a && addr + 4 <= a + b.len() as u64)
+            .map(|(a, b)| {
+                let o = (addr - a) as usize;
+                u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+            })
+            .ok_or_else(|| format!("read of unmapped memory at {addr:#x}"))
     }
 }
 
@@ -92,7 +130,7 @@ fn refuse<T>(why: impl Into<String>) -> Result<T, String> {
 const INLINE_F: [u32; 9] = [0x3f00_0000, 0xbf00_0000, 0x3f80_0000, 0xbf80_0000, 0x4000_0000, 0xc000_0000, 0x4080_0000, 0xc080_0000, 0x3e22_f983];
 
 /// Runs from the first instruction to `s_endpgm`, at most `max_steps` instructions.
-pub fn run(code: &[Inst], mut w: Wave, max_steps: u64) -> Result<Done, String> {
+pub fn run(code: &[Inst], mut w: Wave, mem: &Memory, max_steps: u64) -> Result<Done, String> {
     let at: HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.off, k)).collect();
     let mut exports = Vec::new();
     let mut k = 0usize;
@@ -132,6 +170,8 @@ pub fn run(code: &[Inst], mut w: Wave, max_steps: u64) -> Result<Done, String> {
             Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc => salu(&mut w, i, name).map_err(at_err)?,
             Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vopc => valu(&mut w, i, name).map_err(at_err)?,
             Enc::Exp => exports.push(export(&w, i)),
+            Enc::Smem => smem(&mut w, i, name, mem).map_err(at_err)?,
+            Enc::Mubuf | Enc::Mtbuf => vmem_buffer(&mut w, i, name, mem).map_err(at_err)?,
             _ => return refuse(at_err(format!("{:?} not executed yet", i.enc))),
         }
         k = next;
@@ -187,12 +227,264 @@ fn sdst64(w: &mut Wave, code: u32, v: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// A buffer resource (V#), guide 8.1.8 table 37 (PDF page 74).
+struct Vsharp {
+    base: u64,
+    stride: u64,
+    swizzle: bool,
+    records: u64,
+    dst_sel: [u32; 4],
+    format: u32,
+    index_stride: u64,
+    add_tid: bool,
+    oob: u32,
+}
+
+fn vsharp(w: &Wave, r: u32) -> Vsharp {
+    let d = |k: u32| w.s[(r + k) as usize] as u64;
+    let (d1, d3) = (d(1), d(3));
+    Vsharp {
+        base: d(0) | (d1 & 0xffff) << 32,
+        stride: d1 >> 16 & 0x3fff,
+        swizzle: d1 >> 31 & 1 == 1,
+        records: d(2),
+        dst_sel: [0, 3, 6, 9].map(|k| (d3 >> k & 7) as u32),
+        format: (d3 >> 12 & 0x7f) as u32,
+        index_stride: 8 << (d3 >> 21 & 3),
+        add_tid: d3 >> 23 & 1 == 1,
+        oob: (d3 >> 28 & 3) as u32,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Unorm,
+    Snorm,
+    Uint,
+    Sint,
+    Float,
+}
+
+/// A data format (guide 8.2.8 table 47): (bits per component, components, kind). Formats not
+/// listed are refused.
+fn format(f: u32) -> Option<(u32, u32, Kind)> {
+    use Kind::*;
+    Some(match f {
+        1 => (8, 1, Unorm),
+        2 => (8, 1, Snorm),
+        5 => (8, 1, Uint),
+        6 => (8, 1, Sint),
+        7 => (16, 1, Unorm),
+        8 => (16, 1, Snorm),
+        11 => (16, 1, Uint),
+        12 => (16, 1, Sint),
+        13 => (16, 1, Float),
+        14 => (8, 2, Unorm),
+        15 => (8, 2, Snorm),
+        18 => (8, 2, Uint),
+        19 => (8, 2, Sint),
+        20 => (32, 1, Uint),
+        21 => (32, 1, Sint),
+        22 => (32, 1, Float),
+        23 => (16, 2, Unorm),
+        24 => (16, 2, Snorm),
+        27 => (16, 2, Uint),
+        28 => (16, 2, Sint),
+        29 => (16, 2, Float),
+        56 => (8, 4, Unorm),
+        57 => (8, 4, Snorm),
+        60 => (8, 4, Uint),
+        61 => (8, 4, Sint),
+        62 => (32, 2, Uint),
+        63 => (32, 2, Sint),
+        64 => (32, 2, Float),
+        65 => (16, 4, Unorm),
+        66 => (16, 4, Snorm),
+        69 => (16, 4, Uint),
+        70 => (16, 4, Sint),
+        71 => (16, 4, Float),
+        72 => (32, 3, Uint),
+        73 => (32, 3, Sint),
+        74 => (32, 3, Float),
+        75 => (32, 4, Uint),
+        76 => (32, 4, Sint),
+        77 => (32, 4, Float),
+        _ => return None,
+    })
+}
+
+/// One component of `bits` (8, 16 or 32) to its VGPR value: "float or normalized data is
+/// returned as floats; integer formats are returned as integers" (8.1.3). inferred: UNORM is
+/// x / (2^n - 1), SNORM max(x / (2^(n-1) - 1), -1), as the D3D formats of the same names;
+/// components are packed from the lowest address up.
+fn convert(x: u32, bits: u32, kind: Kind) -> u32 {
+    let max = if bits == 32 { u32::MAX } else { (1u32 << bits) - 1 };
+    let sext = |x: u32| if bits == 32 { x as i32 } else { ((x << (32 - bits)) as i32) >> (32 - bits) };
+    match kind {
+        Kind::Unorm => ((x as f64 / max as f64) as f32).to_bits(),
+        Kind::Snorm => ((sext(x) as f64 / (max >> 1) as f64) as f32).max(-1.0).to_bits(),
+        Kind::Uint => x,
+        Kind::Sint => sext(x) as u32,
+        Kind::Float => if bits == 16 { f16_to_f32(x) } else { x },
+    }
+}
+
+/// Buffer loads, MUBUF and MTBUF (guide 8.1, PDF pages 64-74; fields pages 282-283).
+/// Linear address: base + sgpr_offset + index * stride + offset; swizzled as 8.1.5 gives.
+/// Range checking by OOB_SELECT (table 35): out of range reads 0 (1 where dst_sel is 1);
+/// format loads all or nothing, dword loads per component.
+fn vmem_buffer(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> {
+    if i.f(16, 16) == 1 && i.enc == Enc::Mubuf || i.f(55, 55) == 1 {
+        return refuse("LDS or TFE form");
+    }
+    let (inst_off, offen, idxen) = (i.f(11, 0) as u64, i.f(12, 12) == 1, i.f(13, 13) == 1);
+    let (vaddr, vdata, srsrc) = (i.f(39, 32) as usize, i.f(47, 40) as usize, i.f(52, 48) * 4);
+    let soff = src(w, i, i.f(63, 56), 0)? as u64;
+    let v = vsharp(w, srsrc);
+    let identity = |n: u32| [4u32, 5, 6, 7].map(|s| if s - 4 < n { s } else { 0 });
+    // (VGPRs written, the format of a format or sub-dword load, dst_sel)
+    let (n, fmt, sel): (usize, Option<(u32, u32, Kind)>, [u32; 4]) = match name {
+        "buffer_load_dword" => (1, None, identity(1)),
+        "buffer_load_dwordx2" => (2, None, identity(2)),
+        "buffer_load_dwordx3" => (3, None, identity(3)),
+        "buffer_load_dwordx4" => (4, None, identity(4)),
+        "buffer_load_ubyte" => (1, Some((8, 1, Kind::Uint)), identity(1)),
+        "buffer_load_sbyte" => (1, Some((8, 1, Kind::Sint)), identity(1)),
+        "buffer_load_ushort" => (1, Some((16, 1, Kind::Uint)), identity(1)),
+        "buffer_load_sshort" => (1, Some((16, 1, Kind::Sint)), identity(1)),
+        _ if name.starts_with("buffer_load_format_") || name.starts_with("tbuffer_load_format_") => {
+            let comps = name.rsplit('_').next().unwrap().len();
+            if name.contains("_d16_") || !(1..=4).contains(&comps) {
+                return refuse("not executed yet");
+            }
+            let fcode = if i.enc == Enc::Mtbuf { i.f(25, 19) } else { v.format };
+            let f = format(fcode).ok_or_else(|| format!("data format {fcode} not executed yet"))?;
+            let sel = if i.enc == Enc::Mtbuf { identity(f.1) } else { v.dst_sel };
+            (comps, Some(f), sel)
+        }
+        _ => return refuse("not executed yet"),
+    };
+    // "A resource set to all zeros acts as an unbound texture or buffer (return 0,0,0,0)."
+    let unbound = (0..4).all(|k| w.s[(srsrc + k) as usize] == 0);
+    let exec = w.exec();
+    for lane in 0..w.lanes as usize {
+        if exec >> lane & 1 == 0 {
+            continue;
+        }
+        let index = if idxen { w.v[vaddr][lane] as u64 } else { 0 } + if v.add_tid { lane as u64 & 63 } else { 0 };
+        let offset = if offen { w.v[vaddr + idxen as usize][lane] as u64 } else { 0 } + inst_off;
+        let buffer_offset = if v.swizzle {
+            let es = 4; // element_size is fixed at 4 bytes
+            ((index / v.index_stride) * v.stride + (offset / es) * es) * v.index_stride + (index % v.index_stride) * es + offset % es
+        } else {
+            index * v.stride + offset
+        };
+        let in_range = |extra: u64, payload: u64| -> bool {
+            match v.oob {
+                0 => index < v.records && offset + extra < v.stride,
+                1 => index < v.records,
+                2 => v.records != 0,
+                _ if v.swizzle && v.stride != 0 => index < v.records && offset + extra + payload <= v.stride,
+                // Raw: num_records is reduced by sgpr_offset.
+                _ => soff <= v.records && offset + extra + payload <= v.records - soff,
+            }
+        };
+        let addr = v.base + soff + buffer_offset;
+        let mut out = [0u32; 4];
+        match fmt {
+            None => {
+                for (k, o) in out.iter_mut().enumerate().take(n) {
+                    *o = if unbound || !in_range(4 * k as u64, 4) { 0 } else { mem.dword((addr + 4 * k as u64) & !3)? };
+                }
+            }
+            Some((bits, comps, kind)) => {
+                let ok = !unbound && in_range(0, (bits * comps / 8) as u64);
+                let mut c = [0u32; 4];
+                if ok {
+                    for k in 0..comps as u64 {
+                        let at = addr + k * bits as u64 / 8;
+                        if (at & 3) * 8 + bits as u64 > 32 {
+                            return refuse("a component across a dword boundary");
+                        }
+                        let d = mem.dword(at & !3)?;
+                        let raw = if bits == 32 { d } else { d >> ((at & 3) * 8) & ((1 << bits) - 1) };
+                        c[k as usize] = convert(raw, bits, kind);
+                    }
+                }
+                let one = if matches!(kind, Kind::Uint | Kind::Sint) { 1 } else { 0x3f80_0000 };
+                for k in 0..n {
+                    out[k] = match sel[k] {
+                        0 => 0,
+                        1 => one, // also out of range: "except components with dst_sel = SEL_1"
+                        s @ 4..=7 => if ok { c[(s - 4) as usize] } else { 0 },
+                        s => return refuse(format!("dst_sel {s}")),
+                    };
+                }
+            }
+        }
+        for (k, o) in out.iter().enumerate().take(n) {
+            w.v[vdata + k][lane] = *o;
+        }
+    }
+    Ok(())
+}
+
+/// `(x >> off[4:0]) & ((1 << width) - 1)`, sign-extended from `width` when `signed`. The
+/// vector form takes width[4:0]; the scalar form width[22:16], where 32 and more keep all bits.
+/// Scalar memory reads (guide 7.2.1, PDF page 61; SMEM fields page 255). S_LOAD:
+/// addr = SGPR-pair[base] + OFFSET (signed) + SOFFSET (unsigned), two LSBs ignored.
+/// S_BUFFER_LOAD: the V# in four SGPRs gives base (48 bits), stride and num_records;
+/// addr = (base + OFFSET + SOFFSET) & ~3. Dword k comes from addr + 4k.
+fn smem(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> {
+    let n = match name.trim_start_matches("s_buffer_load_").trim_start_matches("s_load_") {
+        "dword" => 1,
+        "dwordx2" => 2,
+        "dwordx4" => 4,
+        "dwordx8" => 8,
+        "dwordx16" => 16,
+        _ => return refuse("not executed yet"),
+    };
+    let (sbase, sdata) = (i.f(5, 0) * 2, i.f(12, 6));
+    let imm = ((i.f(52, 32) << 11) as i32 >> 11) as i64;
+    let soff = match i.f(63, 57) {
+        125 => 0,
+        c @ (0..=105 | M0) => w.s[c as usize] as u64,
+        c => return refuse(format!("SOFFSET operand code {c}")),
+    };
+    let addr = if name.starts_with("s_buffer_") {
+        if imm < 0 {
+            return refuse("negative OFFSET in a buffer read");
+        }
+        let (d0, d1, d2) = (w.s[sbase as usize] as u64, w.s[sbase as usize + 1] as u64, w.s[sbase as usize + 2] as u64);
+        let base = d0 | (d1 & 0xffff) << 32;
+        let (stride, records) = (d1 >> 16, d2);
+        let off = imm as u64 + soff;
+        // ponytail: the guide's bounds rule for scalar buffer reads (m_size) is not explicit;
+        // a read past num_records bytes is refused until a program shows what it expects.
+        if stride == 0 && off + 4 * n as u64 > records {
+            return refuse(format!("buffer read at {off:#x} + {} past num_records {records:#x}", 4 * n));
+        }
+        if stride != 0 {
+            return refuse("buffer read with a nonzero stride (bounds rule not stated)");
+        }
+        (base + off) & !3
+    } else {
+        let base = w.s[sbase as usize] as u64 | (w.s[sbase as usize + 1] as u64) << 32;
+        (base as i64 + imm) as u64 + soff & !3
+    };
+    for k in 0..n {
+        let v = mem.dword(addr + 4 * k as u64)?;
+        sdst(w, sdata + k, v)?;
+    }
+    Ok(())
+}
+
 fn bfe(x: u32, off: u32, width: u32, signed: bool) -> u32 {
-    let (off, width) = (off & 31, width & 31);
+    let (off, width) = (off & 31, width.min(32));
     if width == 0 {
         return 0;
     }
-    let v = x.wrapping_shr(off) & (u32::MAX >> (32 - width));
+    let v = (x >> off) & (u32::MAX >> (32 - width));
     if signed && width < 32 && v >> (width - 1) & 1 == 1 { v | (u32::MAX << width) } else { v }
 }
 
@@ -385,12 +677,24 @@ fn ftz(x: f32) -> f32 {
     if x.is_subnormal() { 0.0f32.copysign(x) } else { x }
 }
 
-fn fmin(a: f32, b: f32) -> f32 {
-    if a.is_nan() { b } else if b.is_nan() { a } else { a.min(b) }
+fn snan(x: f32) -> bool {
+    x.is_nan() && x.to_bits() & 0x40_0000 == 0
 }
 
-fn fmax(a: f32, b: f32) -> f32 {
-    if a.is_nan() { b } else if b.is_nan() { a } else { a.max(b) }
+/// V_MIN_F32, IEEE mode off: a NaN operand gives the other; -0 is below +0.
+fn fmin(a: f32, b: f32) -> Result<f32, String> {
+    if snan(a) || snan(b) {
+        return refuse("a signalling NaN into min (IEEE mode not known)");
+    }
+    Ok(if a.is_nan() { b } else if b.is_nan() { a } else if a == 0.0 && b == 0.0 { if a.is_sign_negative() { a } else { b } } else if a < b { a } else { b })
+}
+
+/// V_MAX_F32, IEEE mode off: a NaN operand gives the other; +0 is above -0.
+fn fmax(a: f32, b: f32) -> Result<f32, String> {
+    if snan(a) || snan(b) {
+        return refuse("a signalling NaN into max (IEEE mode not known)");
+    }
+    Ok(if a.is_nan() { b } else if b.is_nan() { a } else if a == 0.0 && b == 0.0 { if a.is_sign_positive() { a } else { b } } else if a > b { a } else { b })
 }
 
 /// f32 to f16, rounding toward zero (`v_cvt_pkrtz_f16_f32`); f32 denormals are flushed.
@@ -449,7 +753,10 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
     };
     let is_cmp = i.enc == Enc::Vopc || i.enc == Enc::Vop3 && i.op < 256;
     let float = name.ends_with("_f32") && !name.starts_with("v_cvt_f32_") && name != "v_cvt_pkrtz_f16_f32" || name.starts_with("v_cvt_u32_f32") || name.starts_with("v_cvt_i32_f32") || name == "v_cvt_pkrtz_f16_f32";
-    if !float && (abs != 0 || neg != 0 || omod != 0 || clamp) {
+    // V_MOV_B32 and V_CNDMASK_B32 take abs and neg when their data are floats: sign bit
+    // operations, no flush.
+    let sign_ok = matches!(name, "v_mov_b32" | "v_cndmask_b32") && omod == 0 && !clamp;
+    if !float && !sign_ok && (abs != 0 || neg != 0 || omod != 0 || clamp) {
         return refuse("integer operation with input or output modifiers");
     }
     if name == "v_readfirstlane_b32" {
@@ -471,7 +778,7 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         if exec >> lane & 1 == 0 {
             continue;
         }
-        let r = |k: usize| src(w, i, srcs[k], lane);
+        let r = |k: usize| src(w, i, srcs[k], lane).map(|x| if sign_ok { (x & !((abs >> k & 1) << 31)) ^ ((neg >> k & 1) << 31) } else { x });
         let fa = |k: usize| -> Result<f32, String> {
             let mut x = ftz(f32::from_bits(r(k)?));
             if abs >> k & 1 == 1 {
@@ -575,8 +882,8 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             "v_mul_u32_u24" => (r(0)? & 0xff_ffff).wrapping_mul(r(1)? & 0xff_ffff),
             "v_mul_i32_i24" => ((r(0)? << 8) as i32 >> 8).wrapping_mul((r(1)? << 8) as i32 >> 8) as u32,
             "v_bfm_b32" => (((1u64 << (r(0)? & 31)) - 1) << (r(1)? & 31)) as u32,
-            "v_bfe_u32" => bfe(r(0)?, r(1)?, r(2)?, false),
-            "v_bfe_i32" => bfe(r(0)?, r(1)?, r(2)?, true),
+            "v_bfe_u32" => bfe(r(0)?, r(1)?, r(2)? & 31, false),
+            "v_bfe_i32" => bfe(r(0)?, r(1)?, r(2)? & 31, true), // inferred: the sign extension
             "v_bfi_b32" => {
                 let m = r(0)?;
                 (m & r(1)?) | (!m & r(2)?)
@@ -623,17 +930,25 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                 let (a, b) = (fa(0)?, fa(1)?);
                 fres(if a == 0.0 || b == 0.0 { 0.0 } else { a * b })
             }
-            "v_min_f32" => fres(fmin(fa(0)?, fa(1)?)),
-            "v_max_f32" => fres(fmax(fa(0)?, fa(1)?)),
-            "v_min3_f32" => fres(fmin(fmin(fa(0)?, fa(1)?), fa(2)?)),
-            "v_max3_f32" => fres(fmax(fmax(fa(0)?, fa(1)?), fa(2)?)),
+            "v_min_f32" => fres(fmin(fa(0)?, fa(1)?)?),
+            "v_max_f32" => fres(fmax(fa(0)?, fa(1)?)?),
+            "v_min3_f32" => fres(fmin(fmin(fa(0)?, fa(1)?)?, fa(2)?)?),
+            "v_max3_f32" => fres(fmax(fmax(fa(0)?, fa(1)?)?, fa(2)?)?),
             "v_med3_f32" => {
+                // With a NaN: min3. Else the max of the two that are not the max3.
                 let (a, b, c) = (fa(0)?, fa(1)?, fa(2)?);
-                if a.is_nan() || b.is_nan() || c.is_nan() {
-                    return refuse("v_med3_f32 with a NaN source");
-                }
-                fres(fmin(fmax(a, b), fmax(fmin(a, b), c)))
+                let m3 = fmax(fmax(a, b)?, c)?;
+                fres(if a.is_nan() || b.is_nan() || c.is_nan() {
+                    fmin(fmin(a, b)?, c)?
+                } else if m3 == a {
+                    fmax(b, c)?
+                } else if m3 == b {
+                    fmax(a, c)?
+                } else {
+                    fmax(a, b)?
+                })
             }
+            // inferred for the four mad forms: product rounded, then the sum.
             "v_mad_f32" => fres(ftz(fa(0)? * fa(1)?) + fa(2)?),
             "v_fma_f32" => fres(fa(0)?.mul_add(fa(1)?, fa(2)?)),
             "v_mac_f32" => fres(ftz(fa(0)? * fa(1)?) + ftz(f32::from_bits(w.v[dst as usize][lane]))),
@@ -647,8 +962,9 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             "v_trunc_f32" => fres(fa(0)?.trunc()),
             "v_rndne_f32" => fres(fa(0)?.round_ties_even()),
             "v_fract_f32" => {
+                // D = S0 + -floor(S0), as the guide writes it (no clamp below 1 is stated).
                 let x = fa(0)?;
-                fres(if x.is_infinite() { f32::NAN } else { (x - x.floor()).min(f32::from_bits(0x3f7f_ffff)) })
+                fres(x + -x.floor())
             }
             "v_cvt_pkrtz_f16_f32" => f32_to_f16_rtz(fa(0)?.to_bits()) | f32_to_f16_rtz(fa(1)?.to_bits()) << 16,
             _ => return refuse("not executed yet"),
@@ -656,7 +972,7 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         out[lane] = v;
     }
     if is_cmp {
-        // Inactive lanes read 0. A v_cmpx writes exec only.
+        // A v_cmpx writes exec only (VOPC: EXEC[threadId] = ...). inferred: inactive lanes read 0.
         if name.starts_with("v_cmpx_") {
             w.set_mask(EXEC, mask_out);
         } else {
