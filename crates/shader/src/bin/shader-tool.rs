@@ -1,6 +1,8 @@
 //! shader-tool: offline steps of the converter.
 //!   shader-tool extract        pack -> program containers under cache_dir()\shader
 //!   shader-tool census <out>   the gate 0 census of those containers, as markdown
+//!   shader-tool lift <out>     lift every container, compile with DXC on all threads, report
+//!   shader-tool dis <key>      one container: stage, instructions (offset, words, name), layout bytes
 
 use shader::pack::{Exe, Pack, Sites};
 use shader::store::{self, Store};
@@ -11,7 +13,9 @@ fn main() {
     let r = match args.get(1).map(|s| s.as_str()) {
         Some("extract") => extract(),
         Some("census") if args.len() == 3 => census(&args[2]),
-        _ => Err("usage: shader-tool extract | census <out.md>".into()),
+        Some("dis") if args.len() == 3 => dis(&args[2]),
+        Some("lift") if args.len() == 3 => lift(&args[2]),
+        _ => Err("usage: shader-tool extract | census <out.md> | dis <key> | lift <out.md>".into()),
     };
     if let Err(e) = r {
         host::log!("shader-tool: {e}");
@@ -78,5 +82,93 @@ fn census(out: &str) -> Result<(), String> {
     let progs = load_programs()?;
     std::fs::write(out, shader::census::report(&progs)).map_err(|e| format!("{out}: {e}"))?;
     host::log!("census of {} programs written to {out}", progs.len());
+    Ok(())
+}
+
+fn dis(key: &str) -> Result<(), String> {
+    let b = std::fs::read(shader::programs_dir().join(format!("{key}.prog"))).map_err(|e| e.to_string())?;
+    let p = store::Program::from_bytes(&b)?;
+    println!("stage {} ({}), code {} bytes, layout {} bytes", p.stage, shader::census::STAGES[p.stage as usize], p.code.len(), p.layout.len());
+    let code = shader::isa::decode(&p.code).map_err(|e| format!("{e:?}"))?;
+    for i in &code {
+        let w: Vec<String> = i.w.iter().map(|w| format!("{w:08x}")).collect();
+        println!("{:6x}  {:<36} {}", i.off, w.join(" "), shader::census::form(i));
+    }
+    for (k, part) in std::iter::once(&p.layout).chain(p.extra.iter()).enumerate() {
+        println!("{} ({} bytes):", if k == 0 { "layout".to_string() } else { format!("extra {k}") }, part.len());
+        for (o, c) in part.chunks(16).enumerate() {
+            println!("  {:4x}  {}", o * 16, c.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" "));
+        }
+    }
+    Ok(())
+}
+
+fn lift(out: &str) -> Result<(), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let progs = load_programs()?;
+    let dir = host::paths::cache_dir().join("shader");
+    for d in ["hlsl", "dxil"] {
+        std::fs::create_dir_all(dir.join(d)).map_err(|e| e.to_string())?;
+    }
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<(usize, Result<(), String>)>> = Mutex::new(Vec::new());
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| {
+                let dxc = shader::dxc::Dxc::new();
+                loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((key, p)) = progs.get(k) else { break };
+                    let r = shader::lift::lift(key, p).and_then(|l| {
+                        std::fs::write(dir.join("hlsl").join(format!("{key}.hlsl")), &l.hlsl).map_err(|e| e.to_string())?;
+                        let d = dxc.as_ref().map_err(|e| e.clone())?;
+                        let obj = d.compile(&l.hlsl, l.profile, shader::lift::DXC_ARGS).map_err(|e| format!("DXC: {}", e.lines().next().unwrap_or("")))?;
+                        std::fs::write(dir.join("dxil").join(format!("{key}.dxil")), obj).map_err(|e| e.to_string())
+                    });
+                    results.lock().unwrap().push((k, r));
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap();
+    results.sort_by_key(|r| r.0);
+    let mut reasons: std::collections::BTreeMap<String, Vec<&str>> = Default::default();
+    let mut lifted = 0;
+    for (k, r) in &results {
+        match r {
+            Ok(()) => lifted += 1,
+            Err(e) => {
+                // Group by reason with register numbers and names kept: they are the work sheet.
+                let g = if e.starts_with("reads input register") { "reads input register (inputs need the pipeline's input registers)".to_string() } else { e.clone() };
+                reasons.entry(g).or_default().push(&progs[*k].0);
+            }
+        }
+    }
+    let refused = results.len() - lifted;
+    let mut o = format!("# Lifter, slice 1 (lane D)
+
+Made by `shader-tool lift`. Regenerate, do not edit.
+
+- programs: {}
+- lifted, compiled and validated by DXC: {lifted}
+- refused: {refused}
+- semantically checked (WARP or processor against the console program): 0 (no check exists yet)
+- DXC: {} with {}
+
+## Refusals by reason
+
+| reason | programs | e.g. |
+|---|---|---|
+", results.len(), "1.9.2602.17 (PIX 2611.19 Agility SDK)", shader::lift::DXC_ARGS.join(" "));
+    let mut rv: Vec<_> = reasons.into_iter().collect();
+    rv.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+    for (why, ks) in rv {
+        o.push_str(&format!("| {} | {} | {} |
+", why.replace('|', "/"), ks.len(), ks.iter().take(2).copied().collect::<Vec<_>>().join(" ")));
+    }
+    std::fs::write(out, o).map_err(|e| e.to_string())?;
+    host::log!("lift: {lifted} lifted and compiled, {refused} refused, report {out}");
     Ok(())
 }
