@@ -1,6 +1,7 @@
 //! stream: DirectStorage's objects, the streaming pool's two windows, arrival to the card, texture layout.
 
 pub mod bcpack;
+pub mod card;
 pub mod dstorage;
 pub mod inflate;
 pub mod layout;

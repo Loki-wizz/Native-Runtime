@@ -20,6 +20,7 @@ name = "gfx"
 version = "0.0.0"
 dependencies = [
  "host",
+ "mem",
  "windows",
 ]
 
@@ -57,7 +58,9 @@ dependencies = [
 name = "rt"
 version = "0.0.0"
 dependencies = [
+ "gfx",
  "host",
+ "mem",
  "windows",
 ]
 
@@ -73,7 +76,10 @@ dependencies = [
 name = "stream"
 version = "0.0.0"
 dependencies = [
+ "gfx",
  "host",
+ "mem",
+ "windows",
 ]
 
 [[package]]

@@ -173,7 +173,13 @@ pub struct DsFile {
     file: File,
     /// The identity a repeated request is told by.
     id: u64,
+    /// A pack of stored ray-tracing structures (`*_bvh*`): counted apart for gate 3, since
+    /// they stream through the pool and its budget even when `rt` rebuilds from descriptions.
+    bvh: bool,
 }
+
+static BVH_REQUESTS: host::Counter = host::Counter::new("stream: requests from stored ray-tracing structure packs");
+static BVH_BYTES: host::Counter = host::Counter::new("stream: bytes read from stored ray-tracing structure packs");
 
 fn file_vt() -> &'static VTable {
     FILE_VT.get_or_init(|| {
@@ -213,10 +219,11 @@ extern "system" fn open_file(_this: *mut c_void, path: *const u16, riid: *const 
         std::slice::from_raw_parts(path, n)
     };
     let p = host_path(wide);
+    let bvh = p.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("_bvh"));
     static NEXT_ID: AtomicU32 = AtomicU32::new(1);
     match File::open(&p) {
         Ok(file) => {
-            unsafe { *out = make(file_vt(), DsFile { file, id: u64::from(NEXT_ID.fetch_add(1, Ordering::Relaxed)) }) };
+            unsafe { *out = make(file_vt(), DsFile { file, id: u64::from(NEXT_ID.fetch_add(1, Ordering::Relaxed)), bvh }) };
             S_OK
         }
         Err(e) => {
@@ -325,6 +332,10 @@ extern "system" fn enqueue_request(this: *mut c_void, req: *const Request) {
     if r.options & OPT_MEMORY == 0 && r.source != 0 {
         let f = &unsafe { obj::<DsFile>(r.source as *mut c_void) }.inner;
         note_request(f.id, r.offset, u64::from(r.source_size));
+        if f.bvh {
+            BVH_REQUESTS.hit();
+            BVH_BYTES.add(u64::from(r.source_size));
+        }
     }
     let seq = {
         let mut o = q.order.lock().unwrap();
@@ -571,7 +582,8 @@ mod tests {
         z.extend_from_slice(&inflate::adler32(&data).to_be_bytes());
         let mut file_bytes = b"0123456789".to_vec();
         file_bytes.extend_from_slice(&z);
-        let path = std::env::temp_dir().join(format!("stream-ds-test-{}.bin", std::process::id()));
+        // The name marks it as a stored ray-tracing structure pack, so the gate-3 count fires.
+        let path = std::env::temp_dir().join(format!("stream-ds-test-{}_bvh4.bin", std::process::id()));
         std::fs::write(&path, &file_bytes).unwrap();
         let wide: Vec<u16> = path.as_os_str().encode_wide_z();
 
@@ -626,6 +638,7 @@ mod tests {
             assert!(out1 == data && out2 == data);
             let hr: extern "system" fn(*mut c_void, u32) -> Hr = std::mem::transmute(slot(status, 0x20));
             assert_eq!(hr(status, 0), S_OK);
+            assert!(BVH_REQUESTS.get() >= 2 && BVH_BYTES.get() >= 10 + z.len() as u64);
 
             // A failing request is reported by the next status, and the queue goes on.
             let mut short = vec![0u8; 100];

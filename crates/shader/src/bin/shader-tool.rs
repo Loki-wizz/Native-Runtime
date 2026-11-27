@@ -93,9 +93,25 @@ fn dis(key: &str) -> Result<(), String> {
     let p = store::Program::from_bytes(&b)?;
     println!("stage {} ({}), code {} bytes, layout {} bytes", p.stage, shader::census::STAGES[p.stage as usize], p.code.len(), p.layout.len());
     let code = shader::isa::decode(&p.code).map_err(|e| format!("{e:?}"))?;
+    let mu = shader::mask::classify(&code);
     for i in &code {
         let w: Vec<String> = i.w.iter().map(|w| format!("{w:08x}")).collect();
-        println!("{:6x}  {:<36} {}", i.off, w.join(" "), shader::census::form(i));
+        let flag = if mu.data_at.contains(&i.off) {
+            "   <- (iii) mask as data".to_string()
+        } else if mu.maybe_at.contains(&i.off) {
+            // A mask on some paths only: show which writes reach each scalar source.
+            let r: Vec<String> = shader::mask::scalar_sources(i)
+                .iter()
+                .map(|&r| {
+                    let at: Vec<String> = shader::mask::reaching_writes(&code, i.off, r).iter().map(|&o| if o == u32::MAX { "input".into() } else { format!("{o:x}") }).collect();
+                    format!("s{r} from {}", at.join(","))
+                })
+                .collect();
+            format!("   <- (iii?) mask on some paths; {}", r.join("; "))
+        } else {
+            String::new()
+        };
+        println!("{:6x}  {:<36} {}{flag}", i.off, w.join(" "), shader::census::form(i));
     }
     for (k, part) in std::iter::once(&p.layout).chain(p.extra.iter()).enumerate() {
         println!("{} ({} bytes):", if k == 0 { "layout".to_string() } else { format!("extra {k}") }, part.len());

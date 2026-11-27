@@ -2,47 +2,31 @@
 //!
 //! The builder DLL the game ships is never loaded. Its 7 imported names (C++ members of
 //! `XboxBvhBuilder`; on x64 a member takes `this` as its first argument) are answered here.
-//! The game's objects (its device, its lists) are `gfx`'s, and its addresses are `mem`'s homes:
-//! until those are on `main`, `attach` takes a `Provider` that resolves them.
+//! The game's objects (its device, its lists) are `gfx`'s, and its GPU addresses are `mem`'s
+//! homes; the answers resolve them there and call the core in `at`, which takes the real objects.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use windows::core::HRESULT;
 use windows::Win32::Graphics::Direct3D12::*;
 
 pub mod builder;
-pub use builder::{BatchedDesc2, Builder, GeometryEntry, INSTANCE_ENTRY};
+pub use builder::{BatchedDesc2, Builder, GeometryEntry, Home, INSTANCE_ENTRY};
 
-/// What `rt` needs from the lanes below it, handed down as values.
-pub struct Provider {
-    /// The real device behind the game's device object.
-    pub device: fn(*mut c_void) -> Option<ID3D12Device5>,
-    /// The real list behind the game's list object.
-    pub list: fn(*mut c_void) -> Option<ID3D12GraphicsCommandList4>,
-    /// The home of `bytes` bytes at a game GPU address: the real GPU address the card reads
-    /// them at. This call is the bind: bytes that arrived there may be sent to the card now.
-    pub home: fn(u64, u64) -> Option<u64>,
-    /// Called after `rt` set its own compute root signature and pipeline on the game's list,
-    /// so the list's owner can put the game's back.
-    pub restore_compute: fn(*mut c_void),
-}
-
-static PROVIDER: OnceLock<Provider> = OnceLock::new();
 static CURRENT: AtomicPtr<Mutex<Builder>> = AtomicPtr::new(std::ptr::null_mut());
 static KNOBS: host::Counter = host::Counter::new("rt: console builder knob (64-bit Morton codes) with no PC meaning");
+static SHORT_HOME: host::Counter = host::Counter::new("rt: home shorter than the range a build reads");
 
-/// Hand `rt` its provider. The first one stays.
-pub fn attach(p: Provider) -> bool {
-    PROVIDER.set(p).is_ok()
-}
-
-fn provider() -> &'static Provider {
-    match PROVIDER.get() {
-        Some(p) => p,
-        None => host::stop!("rt: no provider attached (gfx and mem not wired)"),
+/// `bytes` bytes at game GPU address `game`, where the card reads them (`mem`'s home).
+pub fn mem_home(game: u64, bytes: u64) -> Option<u64> {
+    let h = mem::home(game)?;
+    if h.contiguous < bytes {
+        SHORT_HOME.hit();
+        return None;
     }
+    Some(h.gpu)
 }
 
 fn with<R>(f: impl FnOnce(&mut Builder) -> R) -> R {
@@ -65,15 +49,11 @@ pub fn instance_table(game: u64) -> Option<u64> {
 pub fn geometry_table() -> u64 {
     with(|b| b.geometry_table())
 }
-/// Buffers to release once the card is past every list recorded so far.
-pub fn drain_retired() -> Vec<ID3D12Resource> {
-    with(|b| b.drain_retired())
-}
 
 unsafe fn list(p: *mut c_void) -> ID3D12GraphicsCommandList4 {
-    match (provider().list)(p) {
+    match gfx::real_list4(p) {
         Some(l) => l,
-        None => host::stop!("rt: a list the provider does not know"),
+        None => host::stop!("rt: a list that is not one of gfx's"),
     }
 }
 
@@ -81,17 +61,10 @@ unsafe fn list(p: *mut c_void) -> ID3D12GraphicsCommandList4 {
 // its first 0x18 bytes and nothing else, so we keep one pointer there and zero the rest.
 
 unsafe extern "system" fn ctor(this: *mut c_void, device: *mut c_void, _no_validation: bool) -> *mut c_void {
-    let dev = match (provider().device)(device) {
-        Some(d) => d,
-        None => host::stop!("rt: the builder's device is not one the provider knows"),
-    };
-    let b = Box::into_raw(Box::new(Mutex::new(Builder::new(dev))));
-    let words = this as *mut *mut c_void;
-    words.write(b as *mut c_void);
-    words.add(1).write(std::ptr::null_mut());
-    words.add(2).write(std::ptr::null_mut());
-    CURRENT.store(b, Ordering::Release);
-    host::log!("rt: builder made");
+    match gfx::real_device5(device) {
+        Some(d) => at::make(this, d),
+        None => host::stop!("rt: the builder's device is not gfx's"),
+    }
     this
 }
 
@@ -117,12 +90,15 @@ unsafe extern "system" fn build_batched(this: *mut c_void, game_list: *mut c_voi
     if count == 0 || descs.is_null() {
         return;
     }
-    let l = list(game_list);
-    let home = provider().home;
-    let patched = this_builder(this).build_batched(&l, std::slice::from_raw_parts(descs, count as usize), &home);
-    if patched {
-        (provider().restore_compute)(game_list);
+    if at::build(this, &list(game_list), std::slice::from_raw_parts(descs, count as usize), &mem_home) {
+        gfx::restore_compute(game_list);
     }
+    release(this);
+}
+
+/// Buffers no longer ours go to gfx, which releases them once the card is past the lists so far.
+unsafe fn release(this: *mut c_void) {
+    gfx::release_after_recorded(this_builder(this).drain_retired());
 }
 
 unsafe extern "system" fn prebuild(this: *mut c_void, inputs: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, _stream: *const c_void, out: *mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO) {
@@ -135,17 +111,44 @@ unsafe extern "system" fn prebuild(this: *mut c_void, inputs: *const D3D12_BUILD
 }
 
 unsafe extern "system" fn copy(this: *mut c_void, game_list: *mut c_void, dest: u64, src: u64, mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) {
-    let l = list(game_list);
-    this_builder(this).copy(&l, dest, src, mode);
+    at::copy(this, &list(game_list), dest, src, mode);
+    release(this);
 }
 
 unsafe extern "system" fn rehydrate(this: *mut c_void, game_list: *mut c_void, count: u32, descs: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, blobs: *const u64) -> HRESULT {
     if count == 0 || descs.is_null() {
         return HRESULT(0);
     }
-    let l = list(game_list);
-    let home = provider().home;
-    this_builder(this).rehydrate(&l, std::slice::from_raw_parts(descs, count as usize), blobs, &home)
+    let hr = at::rehydrate(this, &list(game_list), std::slice::from_raw_parts(descs, count as usize), blobs, &mem_home);
+    release(this);
+    hr
+}
+
+/// The answers' core, on real objects: what the exports call once gfx has resolved the game's
+/// device or list. Public so the proofs can drive it on the software renderer.
+pub mod at {
+    use super::*;
+
+    /// The constructor: one pointer to our builder in the game's object, the rest zeroed.
+    pub unsafe fn make(this: *mut c_void, dev: ID3D12Device5) {
+        let b = Box::into_raw(Box::new(Mutex::new(Builder::new(dev))));
+        let words = this as *mut *mut c_void;
+        words.write(b as *mut c_void);
+        words.add(1).write(std::ptr::null_mut());
+        words.add(2).write(std::ptr::null_mut());
+        CURRENT.store(b, Ordering::Release);
+        host::log!("rt: builder made");
+    }
+    /// One batched build call; true when the list's compute state must be put back.
+    pub unsafe fn build(this: *mut c_void, list: &ID3D12GraphicsCommandList4, descs: &[BatchedDesc2], home: Home) -> bool {
+        this_builder(this).build_batched(list, descs, home)
+    }
+    pub unsafe fn copy(this: *mut c_void, list: &ID3D12GraphicsCommandList4, dest: u64, src: u64, mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) {
+        this_builder(this).copy(list, dest, src, mode)
+    }
+    pub unsafe fn rehydrate(this: *mut c_void, list: &ID3D12GraphicsCommandList4, descs: &[D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC], blobs: *const u64, home: Home) -> HRESULT {
+        this_builder(this).rehydrate(list, descs, blobs, home)
+    }
 }
 
 unsafe extern "system" fn morton64(_this: *mut c_void, _on: bool) {
