@@ -138,7 +138,17 @@ pub fn resource_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> Resource
     let (va, len) = (va as usize, (len as usize).div_ceil(PAGE) * PAGE);
     let r = match crate::region_at(va) {
         Some(r) if r.what == "write-only placeholder area" && va + len <= r.base + r.size => r,
-        _ => return ResourceHome::InPlace,
+        _ => {
+            // Whole inside a range already on the card (the graphics heap's one buffer): its home.
+            let pieces = PIECES.lock().unwrap();
+            return match pieces.range(..=va).next_back().filter(|(&b, p)| va + len <= b + p.len) {
+                Some((&b, p)) => {
+                    IN_PIECE.hit();
+                    piece_home(p, b, va)
+                }
+                None => ResourceHome::InPlace,
+            };
+        }
     };
     MADE.hit();
     let targets = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
