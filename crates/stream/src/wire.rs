@@ -117,9 +117,28 @@ fn on_gpu_use(u: gfx::GpuUse) {
                 l.pool.describe(id, gpu, len, &at, c);
             }
             c.describing = false;
+            let late = c.take_deferred();
             report(l);
+            if !late.is_empty() {
+                crate::dstorage::on_worker(Box::new(move || send_late(late)));
+            }
         }
     }
+}
+
+/// Texture ranges whose bytes came before their description, sent from a stream worker if
+/// their bytes are still all there.
+fn send_late(late: Vec<(u64, u64, u64)>) {
+    let mut g = LIVE.lock().unwrap();
+    let Some(l) = live(&mut g) else { return };
+    let Some(c) = l.card.as_mut() else { return };
+    for (range, gpu, len) in late {
+        if l.pool.complete(gpu, len) {
+            // SAFETY: every block of the range is mapped, so the window holds its bytes.
+            c.send(range, gpu, unsafe { std::slice::from_raw_parts(at(gpu), len as usize) });
+        }
+    }
+    report(l);
 }
 
 /// A DirectStorage completion wrote `len` bytes at `va`.

@@ -225,7 +225,7 @@ impl Pool {
     }
 
     /// Every 4 KiB block of the span is in the GPU view and has its bytes.
-    fn complete(&self, gpu: u64, len: u64) -> bool {
+    pub fn complete(&self, gpu: u64, len: u64) -> bool {
         let (lo, hi) = (gpu - self.gpu_base, gpu - self.gpu_base + len);
         (lo / BLOCK..hi.div_ceil(BLOCK)).all(|b| {
             let t = self.tiles[(b * BLOCK / TILE) as usize];
