@@ -1,0 +1,286 @@
+//! Physical pages as pages of sections, mapped as section views into real Windows placeholders,
+//! exactly where and when the game maps them.
+//!
+//! One `XMemAllocatePhysicalPages` call is one pagefile-backed section, committed whole (SEC_COMMIT,
+//! so a Direct3D 12 heap can later be opened over it). A page's number is its index in one
+//! process-wide index space, shifted left by 4: the game stores `page >> 4` in 21-bit fields
+//! and uses 0 for "no page" (exe: X-73, X-76), so indices start at 1 and stay below 2^21.
+
+use std::collections::BTreeMap;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::Threading::GetCurrentProcess;
+
+pub const PAGE: usize = 0x10000;
+/// The game packs `page >> 4` into 21 bits: a real limit of the game's own encoding.
+const INDEX_LIMIT: u64 = 1 << 21;
+
+pub(crate) const SPLIT: VIRTUAL_FREE_TYPE = VIRTUAL_FREE_TYPE(0x8000 | 0x2); // MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER
+const COALESCE: VIRTUAL_FREE_TYPE = VIRTUAL_FREE_TYPE(0x8000 | 0x1); // MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS
+
+static SECTIONS_MADE: host::Counter = host::Counter::new("mem: physical-page sections made");
+static PAGES_MAPPED: host::Counter = host::Counter::new("mem: pages mapped");
+static PAGES_UNMAPPED: host::Counter = host::Counter::new("mem: pages unmapped");
+static VIEWS_SPLIT: host::Counter = host::Counter::new("mem: views split by a partial unmap");
+static INDICES_REUSED: host::Counter = host::Counter::new("mem: page-number ranges reused after a free");
+
+/// A map or unmap, as lane E (`stream`) and anyone else listening sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapEvent {
+    /// `len` bytes at `va` now show `section`'s bytes from `offset`.
+    Mapped { va: usize, len: usize, section: usize, offset: u64 },
+    /// `len` bytes at `va` show no page any more.
+    Unmapped { va: usize, len: usize },
+}
+
+struct Section {
+    handle: usize,
+    first: u64,
+    pages: u64,
+    /// Pages not yet freed by the game.
+    live: u64,
+    /// Views still showing it (Windows keeps the section alive for them; we keep the handle to remap).
+    views: u64,
+    flags: u64,
+}
+
+#[derive(Clone, Copy)]
+struct View {
+    len: usize,
+    section: usize,
+    offset: u64,
+}
+
+pub(crate) struct Pages {
+    sections: Vec<Option<Section>>,
+    by_first: BTreeMap<u64, usize>,
+    free: BTreeMap<u64, u64>,
+    next: u64,
+    views: BTreeMap<usize, View>,
+}
+
+fn process() -> HANDLE {
+    unsafe { GetCurrentProcess() }
+}
+
+/// Cut `[va, va+len)` out of the placeholder holding it, as a placeholder of its own.
+/// Fails harmlessly when the range already is one.
+pub(crate) fn split(va: usize, len: usize) -> bool {
+    unsafe { VirtualFree(va as _, len, SPLIT).is_ok() }
+}
+
+impl Pages {
+    pub(crate) const fn new() -> Self {
+        Self { sections: Vec::new(), by_first: BTreeMap::new(), free: BTreeMap::new(), next: 1, views: BTreeMap::new() }
+    }
+
+    /// Make `count` pages: one section. Returns their numbers.
+    pub(crate) fn alloc(&mut self, flags: u64, count: u64) -> Option<Vec<u64>> {
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        // ponytail: first fit over unmerged freed ranges; merge neighbours if the game churns page allocations.
+        let reuse = self.free.iter().find(|(_, &n)| n >= count).map(|(&f, &n)| (f, n));
+        let first = match reuse {
+            Some((f, n)) => {
+                self.free.remove(&f);
+                if n > count {
+                    self.free.insert(f + count, n - count);
+                }
+                INDICES_REUSED.hit();
+                f
+            }
+            None => {
+                if self.next + count > INDEX_LIMIT {
+                    host::log!("mem: XMemAllocatePhysicalPages: {count} pages past the game's 21-bit page numbers ({} in use)", self.next - 1);
+                    host::stop!("mem: physical pages past the game's 21-bit page-number field");
+                }
+                let f = self.next;
+                self.next += count;
+                f
+            }
+        };
+        let bytes = count * PAGE as u64;
+        let h = unsafe {
+            CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE | SEC_COMMIT, (bytes >> 32) as u32, bytes as u32, None)
+        };
+        let h = match h {
+            Ok(h) => h,
+            Err(e) => {
+                host::log!("mem: XMemAllocatePhysicalPages: a section of {} MiB refused by Windows: {e}", bytes >> 20);
+                self.free.insert(first, count);
+                return None;
+            }
+        };
+        SECTIONS_MADE.hit();
+        let id = self.sections.len();
+        if self.sections.len() == self.sections.capacity() {
+            crate::GROWTH.hit();
+        }
+        self.sections.push(Some(Section { handle: h.0 as usize, first, pages: count, live: count, views: 0, flags }));
+        self.by_first.insert(first, id);
+        Some((first..first + count).map(|i| i << 4).collect())
+    }
+
+    /// A page number back to (section, byte offset).
+    pub(crate) fn lookup(&self, page: u64) -> Option<(usize, u64)> {
+        if page == 0 || page & 0xf != 0 {
+            return None;
+        }
+        let i = page >> 4;
+        let (_, &id) = self.by_first.range(..=i).next_back()?;
+        let s = self.sections[id].as_ref()?;
+        (i < s.first + s.pages).then(|| (id, (i - s.first) * PAGE as u64))
+    }
+
+    /// The game frees pages (any subset, any order). A section goes when its last page goes.
+    pub(crate) fn free(&mut self, pages: &[u64]) -> usize {
+        let mut unknown = 0;
+        for &p in pages {
+            let Some((id, _)) = self.lookup(p) else {
+                unknown += 1;
+                continue;
+            };
+            let s = self.sections[id].as_mut().unwrap();
+            s.live -= 1;
+            if s.live == 0 {
+                self.by_first.remove(&s.first);
+                self.free.insert(s.first, s.pages);
+                if s.views == 0 {
+                    self.close(id);
+                }
+            }
+        }
+        unknown
+    }
+
+    fn close(&mut self, id: usize) {
+        if let Some(s) = self.sections[id].take() {
+            unsafe {
+                let _ = CloseHandle(HANDLE(s.handle as _));
+            }
+        }
+    }
+
+    pub(crate) fn section_handle(&self, id: usize) -> Option<HANDLE> {
+        self.sections.get(id)?.as_ref().map(|s| HANDLE(s.handle as _))
+    }
+
+    pub(crate) fn section_flags(&self, id: usize) -> Option<u64> {
+        self.sections.get(id)?.as_ref().map(|s| s.flags)
+    }
+
+    /// What backs `va`: (section, byte offset), if a page is mapped there.
+    pub(crate) fn page_at(&self, va: usize) -> Option<(usize, u64)> {
+        let (&b, v) = self.views.range(..=va).next_back()?;
+        (va < b + v.len).then(|| (v.section, v.offset + (va - b) as u64))
+    }
+
+    /// Like `page_at`, with the bytes left in the view from `va` (contiguous in the section).
+    pub(crate) fn view_at(&self, va: usize) -> Option<(usize, u64, usize)> {
+        let (&b, v) = self.views.range(..=va).next_back()?;
+        (va < b + v.len).then(|| (v.section, v.offset + (va - b) as u64, b + v.len - va))
+    }
+
+    pub(crate) fn section_pages(&self, id: usize) -> Option<u64> {
+        self.sections.get(id)?.as_ref().map(|s| s.pages)
+    }
+
+    pub(crate) fn mapped_bytes_in(&self, base: usize, size: usize) -> usize {
+        self.views.range(base..base + size).map(|(_, v)| v.len).sum()
+    }
+
+    /// Map `pages` at `va`, one 64 KiB page each, replacing whatever was there.
+    pub(crate) fn map(&mut self, va: usize, pages: &[u64], ev: &mut Vec<MapEvent>) -> bool {
+        self.unmap(va, pages.len() * PAGE, ev);
+        let mut i = 0;
+        while i < pages.len() {
+            let Some((sec, off)) = self.lookup(pages[i]) else {
+                host::log!("mem: map at {:#x}: page {:#x} is not one of ours", va + i * PAGE, pages[i]);
+                return false;
+            };
+            // One view for a run of consecutive pages of one section.
+            let mut n = 1;
+            while i + n < pages.len() && self.lookup(pages[i + n]) == Some((sec, off + (n * PAGE) as u64)) {
+                n += 1;
+            }
+            if !self.map_run(va + i * PAGE, n * PAGE, sec, off, ev) {
+                return false;
+            }
+            i += n;
+        }
+        if !pages.is_empty() {
+            PAGES_MAPPED.add(pages.len() as u64);
+        }
+        true
+    }
+
+    fn map_run(&mut self, va: usize, len: usize, sec: usize, off: u64, ev: &mut Vec<MapEvent>) -> bool {
+        let h = self.section_handle(sec).unwrap();
+        let try_map = || unsafe {
+            MapViewOfFile3(h, Some(process()), Some(va as _), off, len, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE.0, None).Value as usize == va
+        };
+        let ok = try_map() || (split(va, len) && try_map());
+        if !ok {
+            if len > PAGE {
+                // The range spans placeholders cut earlier: page by page always fits.
+                return (0..len / PAGE).all(|k| self.map_run(va + k * PAGE, PAGE, sec, off + (k * PAGE) as u64, ev));
+            }
+            host::log!("mem: MapViewOfFile3 at {va:#x} refused: {:?}", unsafe { GetLastError() });
+            return false;
+        }
+        self.views.insert(va, View { len, section: sec, offset: off });
+        self.sections[sec].as_mut().unwrap().views += 1;
+        ev.push(MapEvent::Mapped { va, len, section: sec, offset: off });
+        true
+    }
+
+    /// Unmap `[va, va+len)`. Views reaching outside it are cut: the parts outside are mapped again.
+    pub(crate) fn unmap(&mut self, va: usize, len: usize, ev: &mut Vec<MapEvent>) {
+        let end = va + len;
+        let hit: Vec<(usize, View)> = self
+            .views
+            .range(..end)
+            .rev()
+            .take_while(|(&b, v)| b + v.len > va)
+            .map(|(&b, &v)| (b, v))
+            .collect();
+        for (b, v) in hit {
+            self.views.remove(&b);
+            unsafe {
+                if let Err(e) = UnmapViewOfFile2(process(), MEMORY_MAPPED_VIEW_ADDRESS { Value: b as _ }, MEM_PRESERVE_PLACEHOLDER) {
+                    host::log!("mem: UnmapViewOfFile2 at {b:#x}: {e}");
+                }
+            }
+            let (lo, hi) = (b.max(va), (b + v.len).min(end));
+            PAGES_UNMAPPED.add(((hi - lo) / PAGE) as u64);
+            ev.push(MapEvent::Unmapped { va: lo, len: hi - lo });
+            let s = self.sections[v.section].as_mut().unwrap();
+            s.views -= 1;
+            // Keep the section open while we re-map the kept parts.
+            if b < va || b + v.len > end {
+                VIEWS_SPLIT.hit();
+                if b < va {
+                    self.map_run(b, va - b, v.section, v.offset, ev);
+                }
+                if b + v.len > end {
+                    self.map_run(end, b + v.len - end, v.section, v.offset + (end - b) as u64, ev);
+                }
+            }
+            let s = self.sections[v.section].as_ref().unwrap();
+            if s.live == 0 && s.views == 0 {
+                self.close(v.section);
+            }
+        }
+    }
+
+    /// Put the placeholder pieces of `[base, base+size)` back together once nothing is mapped in it,
+    /// so the game's own `VirtualFree(base, 0, MEM_RELEASE)` frees the whole region.
+    pub(crate) fn coalesce(&self, base: usize, size: usize) {
+        if self.views.range(base..base + size).next().is_none() {
+            unsafe {
+                let _ = VirtualFree(base as _, size, COALESCE);
+            }
+        }
+    }
+}
