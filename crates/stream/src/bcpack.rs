@@ -1320,7 +1320,9 @@ mod tests {
                 let (widths, per, block) = layout(bc).unwrap();
                 lanes::<false>(&t, widths, per, blocks, &mut Slice(&src, 0), &mut got).unwrap();
                 assert_eq!(got, recs.concat(), "BC{bc}, {blocks} blocks, one lane at a time");
-                lanes::<true>(&t, widths, per, blocks, &mut Slice(&src, 0), &mut got).unwrap();
+                if wide::available() {
+                    lanes::<true>(&t, widths, per, blocks, &mut Slice(&src, 0), &mut got).unwrap();
+                }
                 assert_eq!(got, recs.concat(), "BC{bc}, {blocks} blocks");
                 let mut dst = vec![0u8; blocks * block];
                 decode(bc, &src, &mut dst, &t).unwrap();
@@ -1400,22 +1402,28 @@ mod tests {
             eprintln!("{k}: {n} real chunks, {bytes} bytes, bit for bit, {:.1} MB/s out on one thread", *bytes as f64 / secs / 1e6);
         }
         assert_eq!(per.len(), kinds.len());
-        // Every case on every processor thread at once: one request per thread, as the workers run.
+        // Every case on many threads at once, one request a thread and a buffer each, as the
+        // workers run: what a worker gets while all decode (the plan's 12 MB/s was such a figure).
         let srcs: Vec<(u8, Vec<u8>, usize)> = cases.iter().map(|c| (c.kind[2..].parse().unwrap(), c.source(), c.dst_len)).collect();
-        let threads = std::thread::available_parallelism().unwrap().get();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let s = std::time::Instant::now();
-        std::thread::scope(|sc| {
-            for _ in 0..threads {
-                sc.spawn(|| loop {
-                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((bc, src, n)) = srcs.get(k % srcs.len()).filter(|_| k < 4 * srcs.len()) else { break };
-                    decode(*bc, src, &mut vec![0u8; *n], t).unwrap();
-                });
-            }
-        });
-        let bytes: usize = 4 * srcs.iter().map(|c| c.2).sum::<usize>();
-        let secs = s.elapsed().as_secs_f64();
-        eprintln!("all formats on {threads} threads: {:.0} MB/s out ({:.1} MB/s a thread)", bytes as f64 / secs / 1e6, bytes as f64 / secs / 1e6 / threads as f64);
+        let most = srcs.iter().map(|c| c.2).max().unwrap();
+        for threads in [16, std::thread::available_parallelism().unwrap().get()] {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let s = std::time::Instant::now();
+            std::thread::scope(|sc| {
+                for _ in 0..threads {
+                    sc.spawn(|| {
+                        let mut dst = vec![0u8; most];
+                        loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((bc, src, n)) = srcs.get(k % srcs.len()).filter(|_| k < 4 * srcs.len()) else { break };
+                            decode(*bc, src, &mut dst[..*n], t).unwrap();
+                        }
+                    });
+                }
+            });
+            let bytes: usize = 4 * srcs.iter().map(|c| c.2).sum::<usize>();
+            let secs = s.elapsed().as_secs_f64();
+            eprintln!("all formats on {threads} threads: {:.0} MB/s out ({:.1} MB/s a thread)", bytes as f64 / secs / 1e6, bytes as f64 / secs / 1e6 / threads as f64);
+        }
     }
 }

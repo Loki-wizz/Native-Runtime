@@ -42,7 +42,7 @@ impl Pattern {
             }
         }
         let has = |want: Bit| bits.iter().filter(|&&b| b == want).count() == 1;
-        if !bpe.is_power_of_two() || !(0..nx).all(|k| has(Bit::X(k))) || !(0..ny).all(|k| has(Bit::Y(k))) {
+        if bits.len() > 24 || !bpe.is_power_of_two() || !(0..nx).all(|k| has(Bit::X(k))) || !(0..ny).all(|k| has(Bit::Y(k))) {
             return None;
         }
         let (bw, bh) = (1usize << nx, 1usize << ny);
@@ -51,7 +51,7 @@ impl Pattern {
                 .map(|v| {
                     bits.iter()
                         .enumerate()
-                        .filter(|(_, &b)| (0..8).any(|k| b == axis(k) && v >> k & 1 != 0))
+                        .filter(|(_, &b)| (0..32).any(|k| b == axis(k) && v >> k & 1 != 0))
                         .fold(0, |acc, (i, _)| acc | 1 << i)
                 })
                 .collect()

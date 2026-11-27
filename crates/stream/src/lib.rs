@@ -123,4 +123,31 @@ mod real {
             bytes_out as f64 / took.as_secs_f64() / 1e6
         );
     }
+
+    /// Plain zlib entries of the .rpf packs, found by their header on 16-byte lines (the
+    /// table that would place them is encrypted): every candidate that decodes must carry a
+    /// good Adler-32, and the packs must hold many.
+    #[test]
+    fn rpf_entries_inflate() {
+        let Some(cases) = super::cases::load("rpf_entries_inflate", &["rpfscan"]) else {
+            return;
+        };
+        let mut dst = vec![0u8; 16 << 20];
+        for c in &cases {
+            let src = c.source();
+            let (mut good, mut bytes) = (0, 0);
+            for at in (0..src.len().saturating_sub(2)).step_by(16) {
+                if src[at] != 0x78 || src[at + 1] != 0xda {
+                    continue;
+                }
+                // A false header fails to decode or fails its checksum; zlib() checks both.
+                if let Ok((_, n)) = super::inflate::zlib(&src[at..], &mut dst) {
+                    good += 1;
+                    bytes += n;
+                }
+            }
+            eprintln!("{}: {good} zlib entries in the first {} bytes, {bytes} bytes out, each with a good Adler-32", c.file.display(), c.src_len);
+            assert!(good > 500, "{}: only {good} entries", c.file.display());
+        }
+    }
 }

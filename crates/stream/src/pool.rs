@@ -36,7 +36,13 @@ struct Range {
     gpu: u64,
     len: u64,
     sent: bool,
+    /// A tile under it got another page after the description.
+    remapped: bool,
 }
+
+/// Whether the game describes a range again after its tiles get new pages is not read yet;
+/// until it is, a send of a range described before such a remap is counted by name.
+static STALE_SENDS: host::Counter = host::Counter::new("stream: range sent after a remap without a new description");
 
 pub struct Pool {
     gpu_base: u64,
@@ -93,6 +99,11 @@ impl Pool {
                 t = Tile { page, cpu: false, gpu: false, arrived: false };
                 self.page_tile[page as usize] = i as u32;
                 self.drop_ranges(i as u32, card);
+                for id in self.by_tile.get(&(i as u32)).into_iter().flatten() {
+                    if let Some(r) = self.ranges.get_mut(id) {
+                        r.remapped = true;
+                    }
+                }
             }
             match view {
                 View::Both => (t.cpu, t.gpu) = (true, true),
@@ -180,7 +191,9 @@ impl Pool {
         for t in self.tiles_of(gpu, len) {
             self.by_tile.entry(t).or_default().push(id);
         }
-        self.ranges.insert(id, Range { gpu, len, sent: false });
+        // ponytail: ranges and by_tile only grow; drop a range at its resource's release once
+        // gfx reports releases.
+        self.ranges.insert(id, Range { gpu, len, sent: false, remapped: false });
         self.try_send(id, cpu_view, card);
     }
 
@@ -195,6 +208,9 @@ impl Pool {
         let (gpu, len) = (r.gpu, r.len);
         // SAFETY: every tile of the range is mapped, so the processor window holds its bytes.
         let bytes = unsafe { std::slice::from_raw_parts(cpu_view(gpu), len as usize) };
+        if r.remapped {
+            STALE_SENDS.hit();
+        }
         card.send(id, gpu, bytes);
         self.ranges.get_mut(&id).unwrap().sent = true;
         self.sends += 1;
@@ -265,5 +281,7 @@ mod tests {
         pool.unmap(0, 3, View::Both, &mut card);
         assert_eq!((pool.system_pages, pool.graphics_pages), (0, 1));
         assert_eq!((pool.sends, pool.sent_bytes), (4, 2 * TILE + 300));
+        // Range 2 was sent once after tile 4 got page 11 with no new description.
+        assert_eq!(STALE_SENDS.get(), 1);
     }
 }
