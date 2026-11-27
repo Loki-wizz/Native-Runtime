@@ -470,8 +470,18 @@ pub(crate) mod probe {
         let dev = device(warp);
         let ty = upload_heap_type(&dev);
         let len = 1100 << 20;
+        // A fenced case keeps one hole of the heap's size free (with no hole it can only fail: the
+        // first version of this probe did that, out of memory, on the card too).
         let one = |flags: D3D12_HEAP_FLAGS, fenced: bool| {
-            let f = if fenced { fence(len, 0, 0) } else { Vec::new() };
+            let f = if fenced {
+                let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: WINDOW.0 as _, HighestEndingAddress: (WINDOW.1 - 1) as _, Alignment: LINE };
+                let mut p = [crate::address_requirements(&mut req)];
+                let hole = unsafe { VirtualAlloc2(None, None, len + SLACK, MEM_RESERVE, PAGE_NOACCESS.0, Some(&mut p)) as usize };
+                release(hole);
+                fence(len, hole, len + SLACK)
+            } else {
+                Vec::new()
+            };
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: len as u64,
                 Properties: D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() },
@@ -528,7 +538,7 @@ pub(crate) mod probe {
     fn small_heaps(warp: bool) {
         let dev = device(warp);
         let ty = upload_heap_type(&dev);
-        for len in [64usize << 10, 256 << 10, 1 << 20, 2 << 20, 4 << 20, 16 << 20, 64 << 20, 256 << 20] {
+        for len in [64usize << 10, 256 << 10, 1 << 20, 2 << 20, 4 << 20, 16 << 20, 24 << 20, 32 << 20, 48 << 20, 64 << 20, 256 << 20] {
             let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: WINDOW.0 as _, HighestEndingAddress: (WINDOW.1 - 1) as _, Alignment: LINE };
             let mut p = [crate::address_requirements(&mut req)];
             let hole = unsafe { VirtualAlloc2(None, None, len, MEM_RESERVE, PAGE_NOACCESS.0, Some(&mut p)) as usize };
