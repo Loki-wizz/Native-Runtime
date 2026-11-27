@@ -7,8 +7,22 @@
 //! interpolation, packed math, SDWA/DPP, transcendentals (rcp, rsq, sqrt, exp, log: the console
 //! approximates them, so they need an error bound, not a bit compare).
 //!
-//! Floats follow the programs' float mode: fp32 denormals flush on input and output of
-//! arithmetic (moves and bit operations keep bits); `v_mad_f32` rounds the product, then the sum.
+//! Source of every meaning: AMD's "RDNA 2 Instruction Set Architecture Reference Guide"
+//! (2020-11-30), chapter 12, the instruction of each match arm's name (PDF pages: SOP2 111-115,
+//! SOPK 116-117, SOP1 120-127, SOPC 132, SOPP 133-134, VOP2 140-144, VOP1 146-152, VOPC 162-,
+//! VOP3 178-194; exports 107-108 and 292). Four opcodes the RDNA 2 guide lacks come from AMD's
+//! "RDNA Instruction Set Architecture" guide (2019): v_mac/madmk/madak_f32 (page 143) and
+//! v_mad_f32 (page 178). Nothing is taken from the lifter. Inferred, where the guide is silent
+//! (each marked `inferred` at its arm):
+//! - compare results of inactive lanes are 0;
+//! - `v_bfe_i32` sign-extends from the field width (its pseudocode omits it; the name and
+//!   `s_bfe_i32`'s signext say so);
+//! - `v_mad_f32`/`v_mac_f32`/`madmk`/`madak` round the product, then the sum (the guide gives
+//!   1 ULP accuracy, denormals flushed; the fused forms are separate opcodes);
+//! - fp32 denormals: flushed on input and output of arithmetic, as the programs' float-mode
+//!   words say (census; for graphics stages assumed); moves and bit operations keep bits;
+//! - IEEE mode is off (min/max return the non-NaN operand); a signalling NaN into min/max is
+//!   refused, since IEEE mode would quiet it.
 
 use crate::isa::{Enc, Ext, Inst};
 use std::collections::HashMap;
@@ -72,7 +86,8 @@ impl Export {
     /// Component k of a lane as the f32 bit pattern the target receives; None when disabled.
     pub fn component(&self, lane: usize, k: usize) -> Option<u32> {
         if self.compr {
-            (self.en >> (k / 2 * 2) & 3 != 0).then(|| f16_to_f32(self.data[lane][k / 2] >> (k % 2 * 16) & 0xffff))
+            // EXP, COMPR == 1: EN[0] enables VSRC0 (R low, G high), EN[2] enables VSRC1 (B, A).
+            (self.en >> (k / 2 * 2) & 1 != 0).then(|| f16_to_f32(self.data[lane][k / 2] >> (k % 2 * 16) & 0xffff))
         } else {
             (self.en >> k & 1 == 1).then(|| self.data[lane][k])
         }
@@ -187,12 +202,14 @@ fn sdst64(w: &mut Wave, code: u32, v: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// `(x >> off[4:0]) & ((1 << width) - 1)`, sign-extended from `width` when `signed`. The
+/// vector form takes width[4:0]; the scalar form width[22:16], where 32 and more keep all bits.
 fn bfe(x: u32, off: u32, width: u32, signed: bool) -> u32 {
-    let (off, width) = (off & 31, width & 31);
+    let (off, width) = (off & 31, width.min(32));
     if width == 0 {
         return 0;
     }
-    let v = x.wrapping_shr(off) & (u32::MAX >> (32 - width));
+    let v = (x >> off) & (u32::MAX >> (32 - width));
     if signed && width < 32 && v >> (width - 1) & 1 == 1 { v | (u32::MAX << width) } else { v }
 }
 
@@ -385,12 +402,24 @@ fn ftz(x: f32) -> f32 {
     if x.is_subnormal() { 0.0f32.copysign(x) } else { x }
 }
 
-fn fmin(a: f32, b: f32) -> f32 {
-    if a.is_nan() { b } else if b.is_nan() { a } else { a.min(b) }
+fn snan(x: f32) -> bool {
+    x.is_nan() && x.to_bits() & 0x40_0000 == 0
 }
 
-fn fmax(a: f32, b: f32) -> f32 {
-    if a.is_nan() { b } else if b.is_nan() { a } else { a.max(b) }
+/// V_MIN_F32, IEEE mode off: a NaN operand gives the other; -0 is below +0.
+fn fmin(a: f32, b: f32) -> Result<f32, String> {
+    if snan(a) || snan(b) {
+        return refuse("a signalling NaN into min (IEEE mode not known)");
+    }
+    Ok(if a.is_nan() { b } else if b.is_nan() { a } else if a == 0.0 && b == 0.0 { if a.is_sign_negative() { a } else { b } } else if a < b { a } else { b })
+}
+
+/// V_MAX_F32, IEEE mode off: a NaN operand gives the other; +0 is above -0.
+fn fmax(a: f32, b: f32) -> Result<f32, String> {
+    if snan(a) || snan(b) {
+        return refuse("a signalling NaN into max (IEEE mode not known)");
+    }
+    Ok(if a.is_nan() { b } else if b.is_nan() { a } else if a == 0.0 && b == 0.0 { if a.is_sign_positive() { a } else { b } } else if a > b { a } else { b })
 }
 
 /// f32 to f16, rounding toward zero (`v_cvt_pkrtz_f16_f32`); f32 denormals are flushed.
@@ -449,7 +478,10 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
     };
     let is_cmp = i.enc == Enc::Vopc || i.enc == Enc::Vop3 && i.op < 256;
     let float = name.ends_with("_f32") && !name.starts_with("v_cvt_f32_") && name != "v_cvt_pkrtz_f16_f32" || name.starts_with("v_cvt_u32_f32") || name.starts_with("v_cvt_i32_f32") || name == "v_cvt_pkrtz_f16_f32";
-    if !float && (abs != 0 || neg != 0 || omod != 0 || clamp) {
+    // V_MOV_B32 and V_CNDMASK_B32 take abs and neg when their data are floats: sign bit
+    // operations, no flush.
+    let sign_ok = matches!(name, "v_mov_b32" | "v_cndmask_b32") && omod == 0 && !clamp;
+    if !float && !sign_ok && (abs != 0 || neg != 0 || omod != 0 || clamp) {
         return refuse("integer operation with input or output modifiers");
     }
     if name == "v_readfirstlane_b32" {
@@ -471,7 +503,7 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         if exec >> lane & 1 == 0 {
             continue;
         }
-        let r = |k: usize| src(w, i, srcs[k], lane);
+        let r = |k: usize| src(w, i, srcs[k], lane).map(|x| if sign_ok { (x & !((abs >> k & 1) << 31)) ^ ((neg >> k & 1) << 31) } else { x });
         let fa = |k: usize| -> Result<f32, String> {
             let mut x = ftz(f32::from_bits(r(k)?));
             if abs >> k & 1 == 1 {
@@ -575,8 +607,8 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             "v_mul_u32_u24" => (r(0)? & 0xff_ffff).wrapping_mul(r(1)? & 0xff_ffff),
             "v_mul_i32_i24" => ((r(0)? << 8) as i32 >> 8).wrapping_mul((r(1)? << 8) as i32 >> 8) as u32,
             "v_bfm_b32" => (((1u64 << (r(0)? & 31)) - 1) << (r(1)? & 31)) as u32,
-            "v_bfe_u32" => bfe(r(0)?, r(1)?, r(2)?, false),
-            "v_bfe_i32" => bfe(r(0)?, r(1)?, r(2)?, true),
+            "v_bfe_u32" => bfe(r(0)?, r(1)?, r(2)? & 31, false),
+            "v_bfe_i32" => bfe(r(0)?, r(1)?, r(2)? & 31, true), // inferred: the sign extension
             "v_bfi_b32" => {
                 let m = r(0)?;
                 (m & r(1)?) | (!m & r(2)?)
@@ -623,17 +655,25 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                 let (a, b) = (fa(0)?, fa(1)?);
                 fres(if a == 0.0 || b == 0.0 { 0.0 } else { a * b })
             }
-            "v_min_f32" => fres(fmin(fa(0)?, fa(1)?)),
-            "v_max_f32" => fres(fmax(fa(0)?, fa(1)?)),
-            "v_min3_f32" => fres(fmin(fmin(fa(0)?, fa(1)?), fa(2)?)),
-            "v_max3_f32" => fres(fmax(fmax(fa(0)?, fa(1)?), fa(2)?)),
+            "v_min_f32" => fres(fmin(fa(0)?, fa(1)?)?),
+            "v_max_f32" => fres(fmax(fa(0)?, fa(1)?)?),
+            "v_min3_f32" => fres(fmin(fmin(fa(0)?, fa(1)?)?, fa(2)?)?),
+            "v_max3_f32" => fres(fmax(fmax(fa(0)?, fa(1)?)?, fa(2)?)?),
             "v_med3_f32" => {
+                // With a NaN: min3. Else the max of the two that are not the max3.
                 let (a, b, c) = (fa(0)?, fa(1)?, fa(2)?);
-                if a.is_nan() || b.is_nan() || c.is_nan() {
-                    return refuse("v_med3_f32 with a NaN source");
-                }
-                fres(fmin(fmax(a, b), fmax(fmin(a, b), c)))
+                let m3 = fmax(fmax(a, b)?, c)?;
+                fres(if a.is_nan() || b.is_nan() || c.is_nan() {
+                    fmin(fmin(a, b)?, c)?
+                } else if m3 == a {
+                    fmax(b, c)?
+                } else if m3 == b {
+                    fmax(a, c)?
+                } else {
+                    fmax(a, b)?
+                })
             }
+            // inferred for the four mad forms: product rounded, then the sum.
             "v_mad_f32" => fres(ftz(fa(0)? * fa(1)?) + fa(2)?),
             "v_fma_f32" => fres(fa(0)?.mul_add(fa(1)?, fa(2)?)),
             "v_mac_f32" => fres(ftz(fa(0)? * fa(1)?) + ftz(f32::from_bits(w.v[dst as usize][lane]))),
@@ -647,8 +687,9 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             "v_trunc_f32" => fres(fa(0)?.trunc()),
             "v_rndne_f32" => fres(fa(0)?.round_ties_even()),
             "v_fract_f32" => {
+                // D = S0 + -floor(S0), as the guide writes it (no clamp below 1 is stated).
                 let x = fa(0)?;
-                fres(if x.is_infinite() { f32::NAN } else { (x - x.floor()).min(f32::from_bits(0x3f7f_ffff)) })
+                fres(x + -x.floor())
             }
             "v_cvt_pkrtz_f16_f32" => f32_to_f16_rtz(fa(0)?.to_bits()) | f32_to_f16_rtz(fa(1)?.to_bits()) << 16,
             _ => return refuse("not executed yet"),
@@ -656,7 +697,7 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         out[lane] = v;
     }
     if is_cmp {
-        // Inactive lanes read 0. A v_cmpx writes exec only.
+        // A v_cmpx writes exec only (VOPC: EXEC[threadId] = ...). inferred: inactive lanes read 0.
         if name.starts_with("v_cmpx_") {
             w.set_mask(EXEC, mask_out);
         } else {

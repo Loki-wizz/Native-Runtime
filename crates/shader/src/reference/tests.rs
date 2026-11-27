@@ -118,3 +118,18 @@ fn f16_conversions_round_toward_zero_and_are_exact_back() {
         assert_eq!(f32_to_f16_rtz(f16_to_f32(h)), h, "{h:#x}");
     }
 }
+
+#[test]
+fn guide_cases_min_zeros_fract_med3_nan_and_a_full_scalar_field() {
+    // v1 = +0, v2 = -0 (bfrev of 1), v3 = -2^-30, v4 = NaN ; s3 = 0x00200000 (offset 0, width 32)
+    let mut p = vec![vop1("v_mov_b32", 1, 128), vop1("v_bfrev_b32", 2, 129), vop1("v_mov_b32", 3, 255), 0xb080_0000, vop1("v_mov_b32", 4, 255), 0x7fc0_0000];
+    p.extend([vop2("v_min_f32", 5, V + 1, 2), vop2("v_min_f32", 6, V + 2, 1), vop2("v_max_f32", 7, V + 1, 2)]);
+    p.push(vop1("v_fract_f32", 8, V + 3));
+    p.extend(vop3("v_med3_f32", 9, [V + 4, V + 1, 128 + 5]));
+    p.extend([sop1("s_mov_b32", 3, 255), 0x0020_0000, sop1("s_mov_b32", 4, 255), 0xdead_beef, sop2("s_bfe_u32", 5, 4, 3), sopp("s_endpgm", 0)]);
+    let d = exec_prog(&p, Wave::new(32));
+    assert_eq!((d.wave.v[5][0], d.wave.v[6][0], d.wave.v[7][0]), (0x8000_0000, 0x8000_0000, 0), "min keeps -0, max keeps +0");
+    assert_eq!(d.wave.v[8][0], 0x3f80_0000, "fract(-2^-30) = -2^-30 + 1, rounded to 1.0");
+    assert_eq!(d.wave.v[9][0], 0, "med3 with a NaN is min3: min(+0, 5)");
+    assert_eq!(d.wave.s[5], 0xdead_beef, "a scalar field of width 32 keeps every bit");
+}
