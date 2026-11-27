@@ -1229,8 +1229,18 @@ fn fma_mix(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let neg = i.f(63, 61);
     let mut a = Vec::new();
     for k in 0..3 {
-        let x = c.src(i.f(40 + 9 * k, 32 + 9 * k), i.lit)?;
-        let v = if hi >> k & 1 == 1 { format!("f16tof32({x} >> {}u)", 16 * (opsel >> k & 1)) } else { format!("ftz(asfloat({x}))") };
+        let code = i.f(40 + 9 * k, 32 + 9 * k);
+        let x = c.src(code, i.lit)?;
+        // Guide 6.2 (operands 240-248): inline floats are half-precision values for an f16
+        // source (OPSEL then has nothing to select; inferred).
+        const HALF: [u32; 9] = [0x3800, 0xb800, 0x3c00, 0xbc00, 0x4000, 0xc000, 0x4400, 0xc400, 0x3118];
+        let v = if hi >> k & 1 == 1 && (240..=248).contains(&code) {
+            format!("f16tof32(0x{:04x}u)", HALF[(code - 240) as usize])
+        } else if hi >> k & 1 == 1 {
+            format!("f16tof32({x} >> {}u)", 16 * (opsel >> k & 1))
+        } else {
+            format!("ftz(asfloat({x}))")
+        };
         let v = if abs >> k & 1 == 1 { format!("abs({v})") } else { v };
         a.push(if neg >> k & 1 == 1 { format!("(-{v})") } else { v });
     }
@@ -1452,6 +1462,85 @@ fn vopc(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     Ok(())
 }
 
+/// TBUFFER_LOAD_FORMAT_X..XYZW through a vertex-buffer slot (RDNA 2 guide 13.6 MTBUF fields:
+/// DFMT 25:19 in Table 47's numbering; 8.1 linear addressing; Table 35 index range). The element
+/// is converted per its format; components the format lacks read 0 (x, y, z) or 1 (w), the
+/// canonical expansion of 8.2.5. UNORM is x / (2^n - 1), correctly rounded (inferred).
+fn mtbuf(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    let name = i.name().unwrap();
+    let n: u32 = match name {
+        "tbuffer_load_format_x" => 1,
+        "tbuffer_load_format_xy" => 2,
+        "tbuffer_load_format_xyz" => 3,
+        "tbuffer_load_format_xyzw" => 4,
+        _ => return refuse(format!("memory: {name} (not lifted yet)")),
+    };
+    let (off12, offen, idxen, dfmt) = (i.f(11, 0), i.f(12, 12) == 1, i.f(13, 13) == 1, i.f(25, 19));
+    let (vaddr, vdata, srsrc, tfe, soff) = (i.f(39, 32), i.f(47, 40), i.f(52, 48) * 4, i.f(55, 55) == 1, i.f(63, 56));
+    if tfe {
+        return refuse(format!("{name} with tfe"));
+    }
+    // (component count, decode of component k from dwords w0_/w1_, the default for w).
+    let (comps, float): (u32, bool) = match dfmt {
+        1 | 5 => (1, dfmt == 1),
+        14 => (2, true),
+        56 => (4, true),
+        71 => (4, true),
+        20 | 22 => (1, dfmt == 22),
+        29 => (2, true),
+        64 => (2, true),
+        74 => (3, true),
+        77 => (4, true),
+        _ => return refuse(format!("{name} with data format {dfmt}")),
+    };
+    let comp = |k: u32| -> String {
+        match dfmt {
+            1 | 14 | 56 => format!("asuint((precise float)((w0_ >> {}u) & 0xffu) / 255.0f)", 8 * k),
+            5 => "(w0_ & 0xffu)".to_string(),
+            71 => format!("asuint(f16tof32(w{}_ >> {}u))", k / 2, 16 * (k % 2)),
+            29 => format!("asuint(f16tof32(w0_ >> {}u))", 16 * k),
+            20 | 22 => "w0_".to_string(),
+            _ => format!("w{k}_"),
+        }
+    };
+    let Some(Sym::VbDesc(slot, 0)) = c.sym.get(&srsrc).copied() else {
+        return refuse(format!("{name} through s{srsrc}, not a vertex-buffer slot"));
+    };
+    if !idxen {
+        return refuse(format!("{name} from a vertex buffer without an index"));
+    }
+    let idx = c.src(256 + vaddr, None)?;
+    let mut off = format!("{off12}u");
+    if offen {
+        off = format!("{off} + {}", c.src(256 + vaddr + 1, None)?);
+    }
+    if soff != 0x7d {
+        off = format!("{off} + {}", c.src(soff, None)?);
+    }
+    // Dwords the element needs: 1 for formats up to 4 bytes, else one per 32-bit component
+    // (16_16_16_16 is two).
+    let words = match dfmt {
+        71 | 64 => 2,
+        74 => 3,
+        77 => 4,
+        _ => 1,
+    };
+    let mut loads = String::new();
+    for k in 0..words {
+        write!(loads, " w{k}_ = vb_bytes(b_, a_ + {}u);", 4 * k).unwrap();
+    }
+    writeln!(c.body, "    {{ uint4 vb_ = lane_c_vb[{slot}]; uint w0_ = 0u, w1_ = 0u, w2_ = 0u, w3_ = 0u; bool in_ = {idx} < (vb_.z == 0u ? vb_.w : vb_.w / vb_.z); if (in_) {{ ByteAddressBuffer b_ = ResourceDescriptorHeap[vb_.x]; uint a_ = vb_.y + {idx} * vb_.z + {off};{loads} }}").unwrap();
+    let one = if float { "0x3f800000u" } else { "1u" };
+    for k in 0..n {
+        let d = c.vdst(vdata + k);
+        let v = if k < comps { comp(k) } else if k == 3 { one.to_string() } else { "0u".to_string() };
+        // Out of range: the whole element reads 0 (guide Table 35 note 1).
+        writeln!(c.body, "      {d} = in_ ? {v} : 0u;").unwrap();
+    }
+    writeln!(c.body, "    }}").unwrap();
+    Ok(())
+}
+
 /// Interpolation: attribute N becomes input ATTR{N} (interpolated) or ATTRFLAT{N} (read with
 /// v_interp_mov from the provoking vertex). The weights must be persp_center in v0/v1.
 fn vintrp(c: &mut Ctx, i: &Inst, weights_ok: bool) -> Result<(), String> {
@@ -1598,6 +1687,8 @@ bool amd_class(uint s, uint e, uint f, uint emax, uint quiet, uint m) {\n\
 }\n\
 bool amd_class32(uint x, uint m) { return amd_class(x >> 31, (x >> 23) & 0xffu, x & 0x7fffffu, 0xffu, 0x400000u, m); }\n\
 bool amd_class16(uint x, uint m) { return amd_class((x >> 15) & 1u, (x >> 10) & 0x1fu, x & 0x3ffu, 0x1fu, 0x200u, m); }\n\
+// 32 bits starting at any byte address of a raw view (vertex data need not be dword aligned).\n\
+uint vb_bytes(ByteAddressBuffer b, uint a) { uint s = (a & 3u) * 8u; uint lo = b.Load(a & ~3u); if (s == 0u) return lo; return (lo >> s) | (b.Load((a & ~3u) + 4u) << (32u - s)); }\n\
 float amd_max(float a, float b) { if (isnan(a)) return b; if (isnan(b)) return a; if (a == 0.0f && b == 0.0f) return asfloat(asuint(a) & asuint(b)); return a > b ? a : b; }\n";
 
 pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
@@ -1780,10 +1871,11 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
             Enc::Exp => export(&mut c, i, p.stage)?,
             Enc::Vopc => vopc(&mut c, i)?,
             Enc::Mubuf => mubuf(&mut c, i)?,
+            Enc::Mtbuf => mtbuf(&mut c, i)?,
             Enc::Mimg if name == "image_store" => mimg_store(&mut c, i)?,
             Enc::Mimg if name == "image_load" => mimg_load(&mut c, i)?,
             Enc::Mimg => mimg(&mut c, i, p.stage)?,
-            Enc::Mtbuf | Enc::Ds | Enc::Flat | Enc::Global | Enc::Scratch => {
+            Enc::Ds | Enc::Flat | Enc::Global | Enc::Scratch => {
                 return refuse(format!("memory: {name} (resource layout not lifted yet)"))
             }
             Enc::Vop3p if name.starts_with("v_fma_mix") => fma_mix(&mut c, i)?,
