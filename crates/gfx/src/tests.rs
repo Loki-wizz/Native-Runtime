@@ -274,7 +274,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob2 = blob2.unwrap();
     let mut root_table: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob2.GetBufferPointer(), blob2.GetBufferSize(), &NO_IID, &mut root_table).is_ok());
-    assert_eq!(pre(root_table).root.get(), Some(&roots::RootInfo { remainder: Some(1), facts: Some(2), starts: None, table: vec![None, None, None] }), "the remainder table follows the game's one parameter");
+    assert_eq!(pre(root_table).root.get(), Some(&roots::RootInfo { remainder: Some(2), facts: Some(3), starts: Some(1), table: vec![Some(0), None, None, None] }), "the remainder table follows the game's one parameter");
     // A constant buffer 4 bytes off the 16-byte line: a raw view, its remainder in the table, carried by a copy.
     let fake = 0x5000_0000_0000usize;
     let cbuf = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -388,8 +388,11 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert_eq!(views::facts(table + 13 * 32), [3, 4, 16, 64, 0, 0x1688, 1, 0]);
     call!(dev, 24, fn(u32, usize, usize, u32), 1, ring + 5 * 32, table + 13 * 32, 0);
     assert_eq!(views::facts(ring + 5 * 32)[..4], [3, 4, 16, 64]);
-    // A raw view over the whole of it (X-216) is cut at its first part's end.
-    assert_eq!(split_view(split, 0, 2048, 4), (parts[0].as_raw(), 0, 1024));
+    // A raw view over the whole of it (X-216) is cut at its first part's end; a typed view's
+    // start off the 16-byte line keeps the difference as its remainder.
+    let (real0, off0, left0) = part_at(split, 0);
+    assert_eq!((real0, raw_span(off0, left0, 8192)), (parts[0].as_raw(), (0, 1024, 0)));
+    assert_eq!(raw_span(4100, 4092, 64), (1024, 17, 4));
     // A resource over two in-place parts (lane B from acd8b66: every graphics-heap part in place).
     let made_inplace = wrap(Kind::Resource, parts[0].clone()) as P;
     pre(made_inplace).at.store(0x5300_0000_0000, Relaxed);

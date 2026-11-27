@@ -1096,6 +1096,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
 }
 
 unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let game = h.ptr;
     views::set_remainder(h.ptr, 0);
     let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
     views::set_facts(h.ptr, srv_facts(rd, unsafe { desc.as_ref() }));
@@ -1103,19 +1104,22 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
     let h = dest(h);
     unsafe {
         let (v, r) = pc::<ID3D12Device>(this);
-        if is_split(res) && !desc.is_null() && (*desc).ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
-            let mut d = *desc;
-            let f = d.Format.0 as u32;
-            let b = &mut d.Anonymous.Buffer;
-            let elem = if b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { buffer_elem(f) };
-            let (real, first, n) = split_view(res, b.FirstElement, b.NumElements, elem);
-            (b.FirstElement, b.NumElements) = (first, n);
-            return (v.CreateShaderResourceView)(r, real, &d, h);
+        if !desc.is_null() && (*desc).ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
+            if res.is_null() {
+                return (v.CreateShaderResourceView)(r, res, &raw_srv(0, 0), h);
+            }
+            let b = (*desc).Anonymous.Buffer;
+            let elem = srv_elem(&*desc);
+            let (real, off, left) = part_at(res, b.FirstElement * elem);
+            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
+            set_view_remainder(game, rem);
+            return (v.CreateShaderResourceView)(r, real, &raw_srv(first, n), h);
         }
         (v.CreateShaderResourceView)(r, real_of(res), desc, h)
     }
 }
 unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let game = h.ptr;
     views::set_remainder(h.ptr, 0);
     let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
     views::set_facts(h.ptr, uav_facts(rd, unsafe { desc.as_ref() }));
@@ -1126,14 +1130,19 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
         if is_split(counter) {
             host::stop!("gfx: a view counter in a split resource");
         }
-        if is_split(res) && !desc.is_null() && (*desc).ViewDimension == D3D12_UAV_DIMENSION_BUFFER {
-            let mut d = *desc;
-            let f = d.Format.0 as u32;
-            let b = &mut d.Anonymous.Buffer;
-            let elem = if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { buffer_elem(f) };
-            let (real, first, n) = split_view(res, b.FirstElement, b.NumElements, elem);
-            (b.FirstElement, b.NumElements) = (first, n);
-            return (v.CreateUnorderedAccessView)(r, real, real_of(counter), &d, h);
+        if !desc.is_null() && (*desc).ViewDimension == D3D12_UAV_DIMENSION_BUFFER {
+            if res.is_null() {
+                return (v.CreateUnorderedAccessView)(r, res, std::ptr::null_mut(), &raw_uav(0, 0), h);
+            }
+            if !counter.is_null() {
+                host::stop!("gfx: a buffer view with a counter (a raw view has none)");
+            }
+            let b = (*desc).Anonymous.Buffer;
+            let elem = uav_elem(&*desc);
+            let (real, off, left) = part_at(res, b.FirstElement * elem);
+            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
+            set_view_remainder(game, rem);
+            return (v.CreateUnorderedAccessView)(r, real, std::ptr::null_mut(), &raw_uav(first, n), h);
         }
         (v.CreateUnorderedAccessView)(r, real_of(res), real_of(counter), desc, h)
     }
@@ -1516,23 +1525,6 @@ fn buffer_elem(format: u32) -> u64 {
     })
 }
 
-/// A buffer view over a split resource: the part it lies in, its first element there and its
-/// element count. A view past its part's end (X-216: the game's raw view over the whole graphics
-/// heap buffer) cannot be one Direct3D 12 view: it is cut at the part's end, a counted stub.
-fn split_view(res: *mut c_void, first: u64, n: u32, elem: u64) -> (*mut c_void, u64, u32) {
-    let (r, off, left) = part_at(res, first * elem);
-    if off % elem != 0 {
-        host::log!("gfx: a view of {elem}-byte elements at part offset {off:#x}");
-        host::stop!("gfx: a buffer view of a split resource off its element line in the part");
-    }
-    let mut n = n;
-    if left < n as u64 * elem {
-        host::log!("gfx: a view of {n} x {elem} bytes from element {first} of a resource over several homes: cut to its part's {left} bytes");
-        host::stub!("gfx: a buffer view across a resource's homes (cut at the first part's end)");
-        n = (left / elem) as u32;
-    }
-    (r, off / elem, n)
-}
 
 /// Whether `n` bytes at `p` can be read (committed, readable), to log what a pointer argument holds.
 #[allow(dead_code)]
@@ -1598,22 +1590,6 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64) -> AtHome {
     }
 }
 
-/// A buffer view's elements moved onto its home: (first element in the home's buffer, count, cut
-/// to what the home holds, a counted stub).
-fn buffer_at(home: &mem::GpuHome, addr: u64, first: u64, n: u32, elem: u64) -> (u64, u32) {
-    let off = home.offset + first * elem;
-    if off % elem != 0 {
-        host::log!("gfx: a view at {addr:#x}: home offset {:#x}, {elem}-byte elements", home.offset);
-        host::stop!("gfx: a view at a GPU address off its element line in its home");
-    }
-    let room = home.contiguous.saturating_sub(first * elem) / elem;
-    if n as u64 > room {
-        host::log!("gfx: a view at {addr:#x} of {n} x {elem} bytes: cut to its home's {room} elements");
-        host::stub!("gfx: a view at a GPU address past its home's end (cut at the home's end)");
-        return (off / elem, room as u32);
-    }
-    (off / elem, n)
-}
 
 // exe: X-334, X-335
 /// Slot 70: (device, D3D12_RESOURCE_DESC* of what lies at the address, the standard 40-byte SRV
@@ -1626,15 +1602,16 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
     let _shown = Shown(h.ptr);
     let h = dest(h);
     let dev = unsafe { typed::<ID3D12Device>(this) };
-    let (r, mut v) = unsafe { (*res, *view) };
+    let (r, v) = unsafe { (*res, *view) };
     views::set_facts(game, srv_facts(Some(r), Some(&v)));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
     match home_at(&r, addr) {
         AtHome::Buffer(home) => {
-            let b = unsafe { &mut v.Anonymous.Buffer };
-            let elem = if b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { buffer_elem(v.Format.0 as u32) };
-            (b.FirstElement, b.NumElements) = buffer_at(&home, addr, b.FirstElement, b.NumElements, elem);
-            unsafe { dev.CreateShaderResourceView(&home.resource, Some(&v), h) }
+            let b = unsafe { v.Anonymous.Buffer };
+            let elem = srv_elem(&v);
+            let (first, n, rem) = raw_span(home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem), b.NumElements as u64 * elem);
+            set_view_remainder(game, rem);
+            unsafe { dev.CreateShaderResourceView(&home.resource, Some(&raw_srv(first, n)), h) }
         }
         AtHome::Texture(t) => unsafe { dev.CreateShaderResourceView(&t, Some(&v), h) },
     }
@@ -1652,19 +1629,20 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
     let _shown = Shown(h.ptr);
     let h = dest(h);
     let dev = unsafe { typed::<ID3D12Device>(this) };
-    let (mut r, mut v) = unsafe { (*res, *view) };
+    let (mut r, v) = unsafe { (*res, *view) };
     r.Flags.0 &= 0x5ff; // the console's 0x20000 (X-213) has no PC meaning
     views::set_facts(game, uav_facts(Some(r), Some(&v)));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
     match home_at(&r, addr) {
         AtHome::Buffer(home) => {
-            let b = unsafe { &mut v.Anonymous.Buffer };
+            let b = unsafe { v.Anonymous.Buffer };
             if b.CounterOffsetInBytes != 0 {
                 host::stop!("gfx: an unordered view at a GPU address with a counter");
             }
-            let elem = if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { buffer_elem(v.Format.0 as u32) };
-            (b.FirstElement, b.NumElements) = buffer_at(&home, addr, b.FirstElement, b.NumElements, elem);
-            unsafe { dev.CreateUnorderedAccessView(&home.resource, None, Some(&v), h) }
+            let elem = uav_elem(&v);
+            let (first, n, rem) = raw_span(home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem), b.NumElements as u64 * elem);
+            set_view_remainder(game, rem);
+            unsafe { dev.CreateUnorderedAccessView(&home.resource, None, Some(&raw_uav(first, n)), h) }
         }
         AtHome::Texture(t) => unsafe { dev.CreateUnorderedAccessView(&t, None, Some(&v), h) },
     }
@@ -1689,6 +1667,67 @@ unsafe extern "system" fn probe<const S: usize>(a: usize, b: usize, c: usize, d:
 static STREAMED: host::Counter = host::Counter::new("gfx: slot-133 textures that are stream's (its home at the address)");
 static STREAMED_BARRIERS: host::Counter = host::Counter::new("gfx: barriers dropped on streamed textures (they stay common)");
 
+// --- Buffer views (agreed with lane D) ----------------------------------------------------------
+// The console's programs read every buffer through its descriptor at byte offsets, as they read
+// constants, so every buffer view is a raw view over its bytes, its start aligned down to 16 with
+// the 0, 4, 8 or 12 bytes in the remainder table; the view's stride, count and format go to the
+// facts table, from which converted shaders index and convert themselves.
+
+static RAW_VIEWS: host::Counter = host::Counter::new("gfx: buffer views made raw over their bytes (with remainder and facts)");
+
+/// A buffer view's element bytes (raw 4, structured its stride, typed its format's).
+fn srv_elem(v: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
+    let b = unsafe { v.Anonymous.Buffer };
+    if b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { buffer_elem(v.Format.0 as u32) }
+}
+fn uav_elem(v: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> u64 {
+    let b = unsafe { v.Anonymous.Buffer };
+    if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { buffer_elem(v.Format.0 as u32) }
+}
+
+/// The raw view over `bytes` from byte `off` of a real buffer with `left` bytes from there: its
+/// first 4-byte element, element count and remainder. A view past `left` (X-216: the game's raw
+/// view over the whole graphics heap buffer, which spans several homes) is cut there, a counted
+/// stub.
+fn raw_span(off: u64, left: u64, bytes: u64) -> (u64, u32, u32) {
+    let rem = off % 16;
+    if rem % 4 != 0 {
+        host::log!("gfx: a buffer view at byte {off:#x} of its buffer");
+        host::stop!("gfx: a buffer view off the 4-byte line (no raw view reaches it)");
+    }
+    let mut bytes = bytes;
+    if bytes > left {
+        host::log!("gfx: a buffer view of {bytes} bytes cut to the {left} its home holds");
+        host::stub!("gfx: a buffer view past its home's end (cut at the home's end)");
+        bytes = left;
+    }
+    RAW_VIEWS.hit();
+    ((off - rem) / 4, (rem + bytes).div_ceil(4).max(1) as u32, rem as u32)
+}
+fn raw_srv(first: u64, n: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+    }
+}
+fn raw_uav(first: u64, n: u32) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, NumElements: n, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW } },
+    }
+}
+/// A buffer view's remainder at its game handle; off 16 bytes it needs a slot of the view table.
+fn set_view_remainder(game: usize, rem: u32) {
+    if rem != 0 && in_heaps(game).is_some() {
+        host::log!("gfx: a buffer view {rem} bytes off the 16-byte line, in an ordinary heap");
+        host::stop!("gfx: a buffer view off the 16-byte line outside the view table (no remainder slot)");
+    }
+    views::set_remainder(game, rem);
+}
+
 static MADE_AT: host::Counter = host::Counter::new("gfx: resources made at a game address (slot 133)");
 
 // exe: X-210, X-212, X-214, X-216, X-217
@@ -1707,7 +1746,8 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     let len = unsafe { dev.GetResourceAllocationInfo2(0, 1, &d, None) }.SizeInBytes;
     if let Some(&(lo, hi, f)) = GPU_USE.get() {
         if (lo..hi).contains(&va) {
-            f(if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { GpuUse::Buffer { va, len: d.Width } } else { GpuUse::Texture { va, desc: d } });
+            // The game's own description (console layout and flags: stream places the levels by them).
+            f(if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { GpuUse::Buffer { va, len: d.Width } } else { GpuUse::Texture { va, desc: unsafe { *desc } } });
         }
     }
     let mut real = std::ptr::null_mut();
@@ -2219,7 +2259,7 @@ fn table_start(s: *mut c_void, root: u32, h: u64) -> Option<(u32, u32, u32)> {
     let k = (*info.table.get(root as usize)?)?;
     let Some(start) = views::get().and_then(|v| v.table_start(h)) else {
         host::log!("gfx: a table of constant buffers bound at {h:#x}");
-        host::stop!("gfx: a table of constant buffers outside the view table (no remainder slots)");
+        host::stop!("gfx: a view table bound outside the game's view table (no remainder or facts slots)");
     };
     Some((info.starts?, k, start))
 }
