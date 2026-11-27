@@ -492,9 +492,13 @@ fn proc_address(h: usize, name: &str) -> usize {
 // Patch sites: `<crate>.patches.txt` files in the sites folder (other files there are each
 // crate's own data), one site a line:
 //   name  rva  length  fnv1a64-of-the-original-bytes  [replacement]   # ledger id
-// The replacement is hex bytes of the same length, or `jmp` (an absolute jump, length 14 or
-// more, to the export a crate hands over as dll "site", name = the site's name). A site with
-// no replacement is checked only. Any mismatch stops the start.
+// The replacement is hex bytes of the same length; or `jmp` (an absolute jump, length 14 or
+// more, to the export a crate hands over as dll "site", name = the site's name); or
+// `call-hook` on a 5-byte `call rel32`: the call goes to a stub of ours that calls the
+// original function with the same four register arguments, then the crate's "site" export as
+// `extern "system" fn(returned, rcx, rdx, r8, r9)`, and returns what the original returned.
+// Only for functions with no stack arguments. A site with no replacement is checked only.
+// Any mismatch stops the start.
 
 struct Site {
     name: String,
@@ -549,8 +553,25 @@ fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
     let mut n = 0;
     for s in sites {
         let Some(with) = &s.with else { continue };
-        let bytes: Vec<u8> = if with == "jmp" {
-            let Some(&to) = h.ours.get(&("site".to_string(), s.name.clone())) else {
+        let bytes: Vec<u8> = if with == "call-hook" {
+            let Some(&hook) = h.ours.get(&("site.dll".to_string(), s.name.clone())) else {
+                crate::stop_now(&format!("host: site {} asks for a call hook, and no crate hands over \"site\" {}", s.name, s.name))
+            };
+            let at = img.base + s.rva;
+            if s.len != 5 || rd::<u8>(at) != 0xe8 {
+                crate::stop_now(&format!("host: site {} is not a 5-byte call", s.name));
+            }
+            let target = (at as i64 + 5 + rd::<i32>(at + 1) as i64) as usize;
+            let stub = hook_stub(img, target, hook);
+            let rel = stub as i64 - (at as i64 + 5);
+            if rel != rel as i32 as i64 {
+                crate::stop_now(&format!("host: site {}: no stub within reach of a call", s.name));
+            }
+            let mut b = vec![0xe8];
+            b.extend((rel as i32).to_le_bytes());
+            b
+        } else if with == "jmp" {
+            let Some(&to) = h.ours.get(&("site.dll".to_string(), s.name.clone())) else {
                 crate::stop_now(&format!("host: site {} asks for a jump, and no crate hands over \"site\" {}", s.name, s.name))
             };
             if s.len < 14 {
@@ -571,6 +592,77 @@ fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
         n += 1;
     }
     n
+}
+
+// A call hook: `call victory_hook_common` with r11 = [original, hook]. It keeps the four
+// argument registers, calls the original, then the hook (returned, rcx, rdx, r8, r9), and
+// returns what the original returned. It has unwind information, so exceptions pass it.
+std::arch::global_asm!(
+    ".globl victory_hook_common",
+    ".p2align 4",
+    ".seh_proc victory_hook_common",
+    "victory_hook_common:",
+    "push rcx", ".seh_pushreg rcx", "push rdx", ".seh_pushreg rdx",
+    "push r8", ".seh_pushreg r8", "push r9", ".seh_pushreg r9",
+    "push r11", ".seh_pushreg r11",
+    "sub rsp, 0x30", ".seh_stackalloc 0x30",
+    ".seh_endprologue",
+    "call qword ptr [r11]",
+    "mov [rsp+0x28], rax",
+    "mov r11, [rsp+0x30]",
+    "mov rcx, rax",
+    "mov rdx, [rsp+0x50]",
+    "mov r8, [rsp+0x48]",
+    "mov r9, [rsp+0x40]",
+    "mov rax, [rsp+0x38]",
+    "mov [rsp+0x20], rax",
+    "call qword ptr [r11+8]",
+    "mov rax, [rsp+0x28]",
+    "add rsp, 0x58",
+    "ret",
+    ".seh_endproc",
+);
+extern "C" {
+    fn victory_hook_common();
+}
+
+/// A 24-byte stub within reach of a rel32 call from the image: `mov r11, info; jmp common`.
+fn hook_stub(img: &Image, target: usize, hook: usize) -> usize {
+    static NEAR: Mutex<(usize, usize)> = Mutex::new((0, 0));
+    let mut page = NEAR.lock().unwrap_or_else(|e| e.into_inner());
+    if page.0 == 0 || page.1 + 24 > 0x10000 {
+        let mut at = (img.base + img.size + 0xffff) & !0xffff;
+        let p = loop {
+            let p = unsafe { VirtualAlloc(at, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) };
+            if p != 0 || at > img.base + 0x7000_0000 {
+                break p;
+            }
+            at += 0x10000;
+        };
+        if p == 0 {
+            crate::stop_now("host: no memory near the exe for call hooks");
+        }
+        *page = (p, 0);
+    }
+    let info = Box::leak(Box::new([target, hook]));
+    let at = page.0 + page.1;
+    page.1 += 24;
+    let mut code = [0u8; 24];
+    code[..2].copy_from_slice(&[0x49, 0xbb]);
+    code[2..10].copy_from_slice(&(info.as_ptr() as u64).to_le_bytes());
+    code[10..16].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+    code[16..].copy_from_slice(&(victory_hook_common as *const () as u64).to_le_bytes());
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, 24) };
+    at
+}
+
+/// An export of the game's exe (by name or "#ordinal"), once it is mapped.
+pub(crate) fn exe_export(name: &str) -> Option<usize> {
+    let base = EXE_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    Image::at(base).export(name)?.ok()
 }
 
 // ---------------------------------------------------------------------------------------
@@ -615,6 +707,7 @@ pub(crate) fn run(tables: &[Exports]) -> ! {
         log!("host: {applied} patch sites applied{}", if relocs > 0 { format!("; exe relocated, {relocs} fixups") } else { String::new() });
         h.load(&name, &exe, img, Some(exe_tls)).unwrap_or_else(|e| crate::stop_now(&format!("host: {name}: {e}")))
     };
+    EXE_BASE.store(exe_mod.img.base, Ordering::Release);
     if dry {
         log!("host: dry run: everything mapped and bound, no game code run");
         crate::stop_counts();

@@ -37,6 +37,18 @@ unsafe extern "system" fn notice(_: *mut c_void, reason: u32, _: *mut c_void) {
 #[link_section = ".CRT$XLB"]
 static NOTICE: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = notice;
 
+/// A call the tests hook: `testee_caller` reaches `testee_target` through a 5-byte call.
+#[inline(never)]
+#[no_mangle]
+extern "system" fn testee_target(a: usize, b: usize, c: usize) -> usize {
+    std::hint::black_box(a + b * 10 + c * 100)
+}
+#[inline(never)]
+#[no_mangle]
+extern "system" fn testee_caller() -> usize {
+    testee_target(std::hint::black_box(1), std::hint::black_box(2), std::hint::black_box(3)) + 1
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -52,6 +64,15 @@ fn in_slot_zero() -> bool {
 }
 
 fn main() {
+    let base = unsafe { &__ImageBase as *const u8 as usize };
+    if std::env::var_os("TESTEE_PRINT").is_some() {
+        println!("testee: target {:#x} caller {:#x}", testee_target as *const () as usize - base, testee_caller as *const () as usize - base);
+        return;
+    }
+    if std::env::var_os("TESTEE_HOOK").is_some() {
+        println!("testee: hooked call gave {}", testee_caller());
+        return;
+    }
     assert!(in_slot_zero(), "the exe's TLS block is slot 0 on the entry thread");
     assert_eq!(SEEN.load(Ordering::SeqCst), 1 << 1, "only the process start notice before main");
     assert_eq!(unsafe { GetModuleHandleW(std::ptr::null()) }, unsafe { &__ImageBase as *const u8 as usize }, "GetModuleHandle(NULL) is this image");

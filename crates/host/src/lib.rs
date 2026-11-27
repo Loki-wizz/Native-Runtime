@@ -121,6 +121,12 @@ pub fn unwritten(what: &str, name: &str) -> *const c_void {
     bind::make_thunk(what, name, 0, 0) as *const c_void
 }
 
+/// An export of the game's exe (by name, or "#ordinal"), once host has mapped it; None
+/// before. For example the exe's allocation hook table, `__XMemAllocationHooks__`.
+pub fn exe_export(name: &str) -> Option<usize> {
+    bind::exe_export(name)
+}
+
 /// Something not written yet that the game cannot survive.
 #[macro_export]
 macro_rules! stop {

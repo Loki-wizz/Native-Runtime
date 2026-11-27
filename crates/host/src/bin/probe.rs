@@ -5,7 +5,15 @@ unsafe extern "system" fn answer(x: u32) -> u32 {
     x + 1
 }
 
-static TABLE: [host::Export; 1] = [host::Export { dll: "xtest.dll", name: "XTestAnswer", addr: answer as *const std::ffi::c_void }];
+/// The tests' call hook: what the hooked call returned and its arguments.
+unsafe extern "system" fn hook(ret: usize, a: usize, b: usize, c: usize, _d: usize) {
+    println!("probe: hook saw {ret} {a} {b} {c}");
+}
+
+static TABLE: [host::Export; 2] = [
+    host::Export { dll: "xtest.dll", name: "XTestAnswer", addr: answer as *const std::ffi::c_void },
+    host::Export { dll: "site", name: "testee_call", addr: hook as *const std::ffi::c_void },
+];
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" {

@@ -107,6 +107,38 @@ fn patch_sites_are_checked_by_hash() {
     }
 }
 
+/// A call-hook site: the hook sees the original's result and arguments, the caller still gets
+/// the original's result. The site is found in the test exe's own file.
+#[test]
+fn a_call_hook_site_runs_the_hook_after_the_original() {
+    let (_, out, err) = probe("hook-find", TESTEE, &[("TESTEE_PRINT", "1")]);
+    let line = out.lines().find(|l| l.starts_with("testee: target")).unwrap_or_else(|| panic!("{out}\n{err}"));
+    let w: Vec<usize> = line.split_whitespace().filter_map(|x| usize::from_str_radix(x.trim_start_matches("0x"), 16).ok().filter(|_| x.starts_with("0x"))).collect();
+    let (target, caller) = (w[0], w[1]);
+    let file = std::fs::read(TESTEE).unwrap();
+    let rd32 = |o: usize| u32::from_le_bytes(file[o..o + 4].try_into().unwrap()) as usize;
+    let e = rd32(0x3c);
+    let (nsec, opt) = (u16::from_le_bytes([file[e + 6], file[e + 7]]) as usize, u16::from_le_bytes([file[e + 20], file[e + 21]]) as usize);
+    let off = |rva: usize| (0..nsec).map(|i| e + 24 + opt + 40 * i).find_map(|s| {
+        let (va, raw, ptr) = (rd32(s + 12), rd32(s + 16), rd32(s + 20));
+        (rva >= va && rva < va + raw).then(|| rva - va + ptr)
+    }).unwrap();
+    let site = (caller..caller + 96).find(|&r| {
+        let o = off(r);
+        file[o] == 0xe8 && (r as i64 + 5 + i32::from_le_bytes(file[o + 1..o + 5].try_into().unwrap()) as i64) as usize == target
+    }).expect("the call in testee_caller");
+    let o = off(site);
+    let fnv = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3));
+    let dir = scratch("hook-files");
+    std::fs::write(dir.join("test.patches.txt"), format!("testee_call {site:#x} 5 {:016x} call-hook\n", fnv(&file[o..o + 5]))).unwrap();
+    let sites = dir.display().to_string();
+    let (code, out, err) = probe("hook", TESTEE, &[("TESTEE_HOOK", "1"), ("VICTORY_SITES", sites.as_str())]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("probe: hook saw 321 1 2 3"), "{out}\n{err}");
+    assert!(out.contains("testee: hooked call gave 322"), "{out}\n{err}");
+    assert!(err.contains("1 patch sites applied"), "{err}");
+}
+
 /// The game's exe, mapped and bound short of the entry call: no game code runs.
 #[test]
 fn the_game_exe_maps_and_binds_short_of_its_entry() {
