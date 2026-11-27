@@ -97,6 +97,9 @@ struct Ctx {
     slot_remap: bool,
     /// Vertex parameter exports written (attribute numbers).
     vparams: BTreeSet<u32>,
+    /// Vector registers with only their low half defined (v_fma_mixlo_f16 into a fresh
+    /// register): reading them whole is refused until the high half is written.
+    half: BTreeSet<u32>,
 }
 
 /// A scalar register is about to take a number: it stops being a symbol or a known constant.
@@ -166,6 +169,9 @@ impl Ctx {
             255 => format!("0x{:08x}u", lit.ok_or("literal missing")?),
             256..=511 => {
                 let v = code - 256;
+                if self.half.contains(&v) {
+                    return refuse(format!("reads v{v} with only its low half written"));
+                }
                 if !self.written_v.contains(&v) {
                     return refuse(format!("reads input register v{v}"));
                 }
@@ -792,6 +798,43 @@ fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// V_FMA_MIX_F32 / MIXLO_F16 / MIXHI_F16 (RDNA 2 guide): D = fma(S0, S1, S2) in f32, each source
+/// f32 (op_sel_hi bit 0) or the f16 half op_sel picks (bit 1); neg_hi is abs for these ops. The
+/// f16 forms round the f32 result to f16 (nearest even) into one half, keeping the other.
+fn fma_mix(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    let name = i.name().unwrap();
+    let (dst, abs, opsel, clamp) = (i.f(7, 0), i.f(10, 8), i.f(13, 11), i.f(15, 15) == 1);
+    let hi = i.f(60, 59) | i.f(14, 14) << 2;
+    let neg = i.f(63, 61);
+    let mut a = Vec::new();
+    for k in 0..3 {
+        let x = c.src(i.f(40 + 9 * k, 32 + 9 * k), i.lit)?;
+        let v = if hi >> k & 1 == 1 { format!("f16tof32({x} >> {}u)", 16 * (opsel >> k & 1)) } else { format!("ftz(asfloat({x}))") };
+        let v = if abs >> k & 1 == 1 { format!("abs({v})") } else { v };
+        a.push(if neg >> k & 1 == 1 { format!("(-{v})") } else { v });
+    }
+    let f = format!("amd_fma({}, {}, {})", a[0], a[1], a[2]);
+    let f = if clamp { format!("saturate({f})") } else { f };
+    let d = format!("v{dst}");
+    let e = match name {
+        "v_fma_mix_f32" => format!("asuint((precise float)({f}))"),
+        "v_fma_mixlo_f16" if !c.written_v.contains(&dst) => {
+            c.half.insert(dst);
+            format!("f16rne(asuint((precise float)({f})))")
+        }
+        "v_fma_mixlo_f16" => format!("({d} & 0xffff0000u) | f16rne(asuint((precise float)({f})))"),
+        "v_fma_mixhi_f16" if c.half.remove(&dst) || c.written_v.contains(&dst) => format!("({d} & 0xffffu) | (f16rne(asuint((precise float)({f}))) << 16)"),
+        "v_fma_mixhi_f16" => return refuse(format!("v_fma_mixhi_f16 into v{dst}, whose low half is not written")),
+        _ => return refuse(format!("{name} not lifted yet")),
+    };
+    if name == "v_fma_mix_f32" {
+        c.half.remove(&dst);
+    }
+    let d = c.vdst(dst);
+    writeln!(c.body, "    {d} = {e};").unwrap();
+    Ok(())
+}
+
 /// Interpolation: attribute N becomes input ATTR{N} (interpolated) or ATTRFLAT{N} (read with
 /// v_interp_mov from the provoking vertex). The weights must be persp_center in v0/v1.
 fn vintrp(c: &mut Ctx, i: &Inst, weights_ok: bool) -> Result<(), String> {
@@ -884,6 +927,19 @@ uint f16rtz(uint x) {\n\
     return s | (uint(h) << 10) | (m >> 13);\n\
 }\n\
 uint pkrtz(uint a, uint b) { return f16rtz(a) | (f16rtz(b) << 16); }\n\
+// f32 to f16, round to nearest even; f16 denormals kept, fp32 denormals are already flushed.\n\
+uint f16rne(uint x) {\n\
+    uint s = (x >> 16) & 0x8000u, e = (x >> 23) & 0xffu, m = (x & 0x7fffffu) | 0x800000u;\n\
+    if (e == 0xffu) return s | ((x & 0x7fffffu) != 0u ? 0x7e00u : 0x7c00u);\n\
+    if (e == 0u) return s;\n\
+    int h = int(e) - 112;\n\
+    if (h >= 31) return s | 0x7c00u;\n\
+    uint sh = h > 0 ? 13u : uint(14 - h);\n\
+    if (sh > 24u) return s;\n\
+    uint q = m >> sh, rem = m & ((1u << sh) - 1u), hf = 1u << (sh - 1u);\n\
+    if (rem > hf || (rem == hf && (q & 1u) != 0u)) q += 1u;\n\
+    return h > 0 ? s | ((uint(h) << 10) + q - 0x400u) : s | q;\n\
+}\n\
 // Bit-field extracts (RDNA 2 guide, S_BFE/V_BFE): width 0 gives 0, width >= 32 the rest.\n\
 uint bfe_u(uint x, uint off, uint width) { if (width == 0u) return 0u; uint v = x >> off; return width >= 32u ? v : v & ((1u << width) - 1u); }\n\
 uint bfe_i(uint x, uint off, uint width) { if (width == 0u) return 0u; if (width >= 32u) return asuint(asint(x) >> off); uint v = bfe_u(x, off, width); uint s = 32u - width; return asuint(asint(v << s) >> s); }\n\
@@ -918,7 +974,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
         sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
-        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new() };
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new() };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
@@ -1031,6 +1087,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
             Enc::Mtbuf | Enc::Ds | Enc::Flat | Enc::Global | Enc::Scratch => {
                 return refuse(format!("memory: {name} (resource layout not lifted yet)"))
             }
+            Enc::Vop3p if name.starts_with("v_fma_mix") => fma_mix(&mut c, i)?,
             Enc::Vop3p => return refuse(format!("{name} (packed math not lifted yet)")),
         }
     }
@@ -1182,6 +1239,73 @@ mod tests {
         }
         // The tie correction must have been exercised (without it those cases round twice).
         assert!(NUDGES.with(|n| n.get()) > 100, "nudges {}", NUDGES.with(|n| n.get()));
+    }
+
+    // f16rne's steps, in Rust, against the nearest f16 found by search (ties to even mantissa),
+    // over random f32 bit patterns and every f16 value and midpoint.
+    #[test]
+    fn f16rne_rounds_to_nearest_even() {
+        fn f16rne(x: u32) -> u32 {
+            let (s, e, m) = ((x >> 16) & 0x8000, (x >> 23) & 0xff, (x & 0x7f_ffff) | 0x80_0000);
+            if e == 0xff {
+                return s | if x & 0x7f_ffff != 0 { 0x7e00 } else { 0x7c00 };
+            }
+            if e == 0 {
+                return s;
+            }
+            let h = e as i32 - 112;
+            if h >= 31 {
+                return s | 0x7c00;
+            }
+            let sh = if h > 0 { 13 } else { (14 - h) as u32 };
+            if sh > 24 {
+                return s;
+            }
+            let (mut q, rem, hf) = (m >> sh, m & ((1 << sh) - 1), 1 << (sh - 1));
+            if rem > hf || (rem == hf && q & 1 != 0) {
+                q += 1;
+            }
+            if h > 0 { s | (((h as u32) << 10) + q - 0x400) } else { s | q }
+        }
+        let val = |h: u32| -> f64 {
+            let (e, m) = ((h >> 10) & 0x1f, (h & 0x3ff) as f64);
+            if e == 0 { m * 2f64.powi(-24) } else { (1.0 + m / 1024.0) * 2f64.powi(e as i32 - 15) }
+        };
+        let want = |x: f32| -> u32 {
+            let s = if x.is_sign_negative() { 0x8000 } else { 0 };
+            let a = (x as f64).abs();
+            // Largest finite f16 is 0x7bff; at or past halfway to 2^16 it rounds to infinity.
+            if a >= 65520.0 {
+                return s | 0x7c00;
+            }
+            let (mut k, mut top) = (0u32, 0x7c00u32);
+            while top - k > 1 {
+                let mid = (k + top) / 2;
+                if val(mid) <= a { k = mid } else { top = mid }
+            }
+            let (lo, hi) = (val(k), val(k + 1));
+            let up = a - lo > hi - a || (a - lo == hi - a && k & 1 == 1);
+            s | if up { k + 1 } else { k }
+        };
+        let mut xs: Vec<f32> = Vec::new();
+        for h in 0..0x7c00u32 {
+            xs.push(val(h) as f32);
+            xs.push(((val(h) + val(h + 1)) / 2.0) as f32);
+        }
+        let mut r: u64 = 0x1234_5678_9abc_def1;
+        for _ in 0..20_000 {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            let x = f32::from_bits(r as u32 & 0x7fff_ffff);
+            if x.is_finite() && x.is_normal() && x < 70000.0 {
+                xs.push(x);
+                xs.push(-x);
+            }
+        }
+        for x in xs {
+            assert_eq!(f16rne(x.to_bits()), want(x), "{x:e}");
+        }
     }
 
     #[test]
