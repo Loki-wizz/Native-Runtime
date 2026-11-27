@@ -361,6 +361,10 @@ struct Pre {
     fence: OnceLock<ID3D12Fence>,
     signalled: AtomicU64,
     waiting: Mutex<Vec<(u64, Arc<Held>)>>,
+    /// Queues: the worker that keeps this queue's work in order behind a held submit (slot 74).
+    worker: OnceLock<Worker>,
+    /// Lists: submissions of this list queued on a worker, not yet given to the real queue.
+    queued: AtomicU64,
     /// Queues: fences this queue waits on before its next execute (`wait_before_next_submits`).
     waits: Mutex<Vec<(ID3D12Fence, u64)>>,
     /// Queues: the timestamps that time each submission (lane A's meter).
@@ -1992,7 +1996,7 @@ fn caller() -> usize {
 }
 
 static MEMORY_WAITS: host::Counter = host::Counter::new("gfx: GPU waits on memory (list slot 74), kept at submit");
-static MEMORY_WAITS_BLOCKED: host::Counter = host::Counter::new("gfx: submits held for a memory wait the processor had not yet opened");
+static MEMORY_WAITS_BLOCKED: host::Counter = host::Counter::new("gfx: submits held on a queue worker for a gate the processor had not yet opened");
 
 // exe: X-441, X-442, X-443
 /// List slot 74: (list, address, u32 compare 7 = greater or equal, u64 value, u32 1): the card
@@ -2005,11 +2009,72 @@ unsafe extern "system" fn list_wait_memory(this: *mut c_void, at: usize, op: u32
         host::log!("gfx: a memory wait with compare {op} at {at:#x} for {value}");
         host::stop!("gfx: a memory wait with a compare other than greater-or-equal");
     }
+    if MEMORY_WAITS.get() == 1 {
+        host::log!("gfx: first gate wait recorded on thread {}", unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
+    }
     pre(this).memory_waits.lock().unwrap().push((at, value));
 }
 
-/// Hold the submit until the u64 at `at` reaches `value` (a processor write opens it).
-fn wait_memory(at: usize, value: u64) {
+/// A queue's worker (X-441..443): the card's wait on a gate the processor opens later is waited
+/// here, off the game's threads, and everything after it on that queue (submits, signals) follows
+/// in order. Lists go to the real queue as the game closed them; nothing is recorded again.
+struct Worker {
+    tx: Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
+    pending: AtomicU64,
+}
+
+fn worker(q: *mut c_void) -> &'static Worker {
+    pre(q).worker.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::Builder::new().name("gfx queue worker".into()).spawn(move || {
+            for job in rx {
+                job();
+            }
+        }).unwrap();
+        host::log!("gfx: a queue worker started (a submit waits on a gate)");
+        Worker { tx: Mutex::new(tx), pending: AtomicU64::new(0) }
+    })
+}
+
+/// Whether the queue has work held on its worker (later work must follow it).
+fn queued_work(q: *mut c_void) -> bool {
+    pre(q).worker.get().is_some_and(|w| w.pending.load(Acquire) > 0)
+}
+
+/// Run `f` now, or (when `hold` or something is held already) on the queue's worker, in order.
+fn in_order(q: *mut c_void, hold: bool, f: impl FnOnce() + Send + 'static) {
+    if !hold && !queued_work(q) {
+        return f();
+    }
+    let w = worker(q);
+    w.pending.fetch_add(1, AcqRel);
+    QUEUED_WORK.hit();
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+        f();
+        w.pending.fetch_sub(1, AcqRel);
+    });
+    w.tx.lock().unwrap().send(job).unwrap();
+}
+
+/// On a game thread: wait until the queue's held work is done (a present or page mapping hands
+/// us game memory that does not outlive the call). A wait of ours, metered as such.
+fn drain_queue(q: *mut c_void) {
+    if !queued_work(q) {
+        return;
+    }
+    let start = std::time::Instant::now();
+    while queued_work(q) {
+        std::thread::yield_now();
+    }
+    QUEUE_DRAINS.hit();
+    host::meter::wait_ours(start.elapsed().as_secs_f64() * 1000.0);
+}
+
+static QUEUED_WORK: host::Counter = host::Counter::new("gfx: queue work kept in order on a queue worker (behind a held submit)");
+static QUEUE_DRAINS: host::Counter = host::Counter::new("gfx: game calls that waited for a queue worker to finish (ours)");
+
+/// On the queue's worker: wait until the u64 at `at` reaches `value` (the processor opens it).
+fn wait_gate(at: usize, value: u64) {
     let p = at as *const std::sync::atomic::AtomicU64;
     if unsafe { &*p }.load(Acquire) >= value {
         return;
@@ -2018,11 +2083,14 @@ fn wait_memory(at: usize, value: u64) {
     let start = std::time::Instant::now();
     while unsafe { &*p }.load(Acquire) < value {
         if start.elapsed() > std::time::Duration::from_secs(10) {
-            host::log!("gfx: a memory wait at {at:#x} for {value} still reads {} after 10 s", unsafe { &*p }.load(Acquire));
-            host::stop!("gfx: a submit's memory wait never opened (written by the card, or by this thread later?)");
+            host::log!("gfx: a gate at {at:#x} for {value} still reads {} after 10 s", unsafe { &*p }.load(Acquire));
+            host::stop!("gfx: a submit's gate never opened in 10 s (written by the card, or never?)");
         }
         std::thread::yield_now();
     }
+    // The console's card waits the same; not our time.
+    host::meter::count("gfx: submits held for their gate", 1, false);
+    host::meter::count("gfx: gate wait, microseconds", start.elapsed().as_micros() as u64, false);
 }
 
 static LIST_MARKERS: host::Counter = host::Counter::new("gfx: GPU breadcrumb markers (list slot 71; not written: nothing reads them)");
@@ -2291,7 +2359,31 @@ unsafe extern "system" fn dev_create_command_signature(this: *mut c_void, desc: 
 /// frame bookkeeping; the lists go to the real queue as they are.
 // exe: X-122
 unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const *mut c_void, _token: u64, _flags: u32) {
-    let game = unsafe { std::slice::from_raw_parts(lists, n as usize) };
+    let game: Vec<usize> = unsafe { std::slice::from_raw_parts(lists, n as usize) }.iter().map(|&l| l as usize).collect();
+    let gates: Vec<(usize, u64)> = game.iter().flat_map(|&l| std::mem::take(&mut *pre(l as *mut c_void).memory_waits.lock().unwrap())).collect();
+    let q = this as usize;
+    if gates.is_empty() && !queued_work(this) {
+        return submit(q, &game);
+    }
+    for &l in &game {
+        pre(l as *mut c_void).queued.fetch_add(1, AcqRel);
+    }
+    in_order(this, true, move || {
+        for &(at, value) in &gates {
+            wait_gate(at, value);
+        }
+        submit(q, &game);
+        for &l in &game {
+            pre(l as *mut c_void).queued.fetch_sub(1, AcqRel);
+        }
+    });
+}
+
+/// The game's lists to the real queue (after their gates, on the worker when one is held).
+fn submit(this: usize, game: &[usize]) {
+    let this = this as *mut c_void;
+    let game: Vec<*mut c_void> = game.iter().map(|&l| l as *mut c_void).collect();
+    let game = &game[..];
     let mut real: Vec<*mut c_void> = game.iter().map(|&l| real_of(l)).collect();
     let q = pre(this);
     let fence = q.fence.get().unwrap();
@@ -2308,12 +2400,10 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
         let (v, r) = pc::<ID3D12CommandQueue>(this);
         // The graphics heap's chunks handed out since the last submit, copied to their ring places
         // first; they belong to the value signalled after these lists (lane B).
+        // ponytail: behind a held submit this runs on the worker, so chunks the game hands out for
+        // later lists meanwhile go with this value; a block is reused after it, not theirs (a ring
+        // wrap inside that window would be early; mem owning chunks per submit is the fix).
         mem::ring_flush(fence, q.signalled.load(Relaxed) + 1);
-        for &l in game {
-            for (at, value) in std::mem::take(&mut *pre(l).memory_waits.lock().unwrap()) {
-                wait_memory(at, value);
-            }
-        }
         for (f, value) in std::mem::take(&mut *q.waits.lock().unwrap()) {
             let hr = (v.Wait)(r, f.as_raw(), value);
             if hr.is_err() {
@@ -2357,7 +2447,8 @@ static PAGE_UNMAPS: host::Counter = host::Counter::new("gfx: streaming pages unm
 /// mappings after each batch it maps on the processor; the return is not read. Each entry maps
 /// one pool page ({1, pool page index, 1}) or unmaps a run ({2, 0, count}) at the next place in
 /// the region. Answered inline through mem, whose map events reach stream (agreed with lanes B, E).
-unsafe extern "system" fn queue_page_mappings(_this: *mut c_void, n: u32, regions: *const PageRegion, pool: u64, _pool_pages: u32, _zero: u64) -> HRESULT {
+unsafe extern "system" fn queue_page_mappings(this: *mut c_void, n: u32, regions: *const PageRegion, pool: u64, _pool_pages: u32, _zero: u64) -> HRESULT {
+    drain_queue(this);
     if PAGE_POOL.get().is_none_or(|&(va, _)| va != pool) {
         host::log!("gfx: page mappings for pool {pool:#x}, registered {:?}", PAGE_POOL.get());
         host::stop!("gfx: page mappings for a pool slot 74 did not register");
@@ -2416,10 +2507,16 @@ fn opened(list: *mut c_void) {
 // exe: X-125
 /// Slot 16: Signal(fence, value).
 unsafe extern "system" fn queue_signal(this: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
-    unsafe {
-        let (v, r) = pc::<ID3D12CommandQueue>(this);
-        (v.Signal)(r, real_of(fence), value)
-    }
+    let (q, f) = (this as usize, fence as usize);
+    in_order(this, false, move || unsafe {
+        let (v, r) = pc::<ID3D12CommandQueue>(q as *mut c_void);
+        let hr = (v.Signal)(r, real_of(f as *mut c_void), value);
+        if hr.is_err() {
+            host::log!("gfx: a queue signal failed {hr:?}");
+            host::stop!("gfx: the game's queue signal failed");
+        }
+    });
+    S_OK
 }
 // exe: C-01#15
 /// Slot 18: GetTimestampFrequency(&frequency).

@@ -135,6 +135,9 @@ struct Plane {
 // exe: X-124
 /// Queue slot 32: (plane count, planes, parameters).
 pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes: *const u8, _params: *const c_void) -> HRESULT {
+    // ponytail: behind a held submit the present waits here (ours, metered); keeping it on the
+    // queue's worker needs the planes copied out of the game's call.
+    crate::drain_queue(queue);
     if n == 0 {
         EMPTY_PRESENTS.hit();
         return S_OK;
