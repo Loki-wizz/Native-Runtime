@@ -23,7 +23,7 @@ static OURS: host::Counter = host::Counter::new("mem: residue: our own writes to
 
 /// Our own program's image: (base, size). A write from there is ours (stream's DirectStorage
 /// worker filling a re-used page at the game's address), not the game's residue.
-fn our_image() -> (usize, usize) {
+pub(crate) fn our_image() -> (usize, usize) {
     static IMAGE: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
     *IMAGE.get_or_init(|| {
         let mut m = windows::Win32::System::Memory::MEMORY_BASIC_INFORMATION::default();

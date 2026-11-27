@@ -248,6 +248,39 @@ fn free_range(va: usize, len: usize) {
 }
 
 /// Move `[va, va+len)` of a placeholder onto a GPU upload heap mapped at `va`, its bytes carried.
+/// With `VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=1`: once the graphics heap's last three parts are all
+/// mapped, the one buffer the game reads them through (exe: X-416) moves onto one GPU upload heap
+/// at the game's own address, bytes carried, as a placeholder piece does: the processor's writes
+/// land in card memory and the card reads it there. Off (the default) it stays in place, PC memory.
+/// Whether it is right depends on how much the processor reads it (`VICTORY_MEM_WATCH`); the card
+/// takes a heap at a chosen address below 4 GiB (`card_low_heap`). Once; a refusal stays in place.
+pub(crate) fn graphics_heap_mapped() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.load(std::sync::atomic::Ordering::Acquire) || !*ON.get_or_init(|| std::env::var("VICTORY_MEM_GRAPHICS_HEAP_ON_CARD").as_deref() == Ok("1")) {
+        return;
+    }
+    let regions = crate::regions();
+    let part = |what: &str| regions.iter().find(|r| r.what == what).cloned();
+    let (Some(t), Some(c)) = (part("graphics heap part (tables and constants)"), part("graphics heap part (cached)")) else { return };
+    let (lo, hi) = (t.base, c.base + c.size);
+    if crate::state().pages.mapped_bytes_in(lo, hi - lo) != hi - lo || DONE.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    match to_upload(lo, hi - lo) {
+        Ok((heap, buffer)) => {
+            crate::set_home(lo, hi - lo, &buffer, 0);
+            PIECES.lock().unwrap().insert(lo, Piece { len: hi - lo, heap, buffer });
+            GRAPHICS_HEAP_ON_CARD.hit();
+            host::log!("mem: the graphics heap's {} MiB at {lo:#x} moved onto a GPU upload heap at the game's address in {:.0} ms", (hi - lo) >> 20, t0.elapsed().as_secs_f64() * 1e3);
+        }
+        Err(why) => host::log!("mem: the graphics heap's {} MiB at {lo:#x} stays in place: {why}", (hi - lo) >> 20),
+    }
+}
+
+static GRAPHICS_HEAP_ON_CARD: host::Counter = host::Counter::new("mem: the graphics heap's one buffer moved onto a GPU upload heap");
+
 fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), String> {
     let dev = crate::card::device0().ok_or("no device yet")?;
     let ty = crate::card::upload_heap_type(&dev);
@@ -317,6 +350,52 @@ mod probe {
     use crate::{MAPS_UNDER_CARD, PAGE};
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Dxgi::*;
+
+    /// The graphics heap's one buffer onto a GPU upload heap at the game's address (switch on):
+    /// a small graphics heap below 4 GiB, its parts mapped out of order, markers carried.
+    #[test]
+    #[ignore]
+    fn warp_graphics_heap_on_card() {
+        unsafe { std::env::set_var("VICTORY_MEM_GRAPHICS_HEAP_ON_CARD", "1") };
+        let dev: ID3D12Device = unsafe {
+            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let mut d: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&f.EnumWarpAdapter::<IDXGIAdapter>().unwrap(), D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+            d.unwrap()
+        };
+        crate::attach_device(&dev);
+        const M: usize = 1 << 20;
+        let gh = crate::virtual_alloc(0, 48 * M, 0x42000, 0x7, 0x1);
+        assert!(gh != 0 && gh + 48 * M <= 1 << 32);
+        for (at, len) in [(0, 8 * M), (8 * M, 8 * M), (16 * M, 16 * M)] {
+            assert!(crate::pages::split(gh + at, len));
+        }
+        let parts = [(0, 8 * M, 0x1004), (8 * M, 8 * M, 0x8404), (16 * M, 16 * M, 0x2404), (32 * M, 16 * M, 0x2004)];
+        for &(at, len, p) in &parts {
+            assert_eq!(crate::virtual_alloc(gh + at, len, 0x20406000, 0x27, p), gh + at);
+        }
+        let mut n = (48 * M / PAGE) as u64;
+        let mut pg = vec![0u64; n as usize];
+        assert_eq!(unsafe { crate::allocate_physical_pages(0x280, &mut n, pg.as_mut_ptr()) }, 1);
+        // The game's order: cached, write-combined, the first part, then the tables last.
+        let mut used = 0;
+        for i in [3, 2, 0, 1] {
+            let (at, len, _) = parts[i];
+            let k = len / PAGE;
+            if i == 1 {
+                unsafe { *((gh + 32 * M + 8) as *mut u64) = 0xcafe }; // written before the move
+            }
+            assert!(crate::map_pages(gh + at, &pg[used..used + k]));
+            used += k;
+        }
+        let h = crate::home((gh + 8 * M) as u64).expect("a home");
+        assert_eq!(h.contiguous, 40 * M as u64, "one buffer over the last three parts");
+        assert_eq!(unsafe { h.resource.GetDesc() }.Width, 40 * M as u64);
+        assert_eq!(GRAPHICS_HEAP_ON_CARD.get(), 1, "moved");
+        assert_eq!(unsafe { *((gh + 32 * M + 8) as *const u64) }, 0xcafe, "bytes carried");
+        assert_eq!(crate::home((gh + 32 * M + 8) as u64).map(|x| x.offset), Some(24 * M as u64 + 8));
+        assert!(crate::home(gh as u64).is_some_and(|x| x.contiguous == 8 * M as u64), "the first part stays in place");
+    }
 
     #[test]
     #[ignore]
