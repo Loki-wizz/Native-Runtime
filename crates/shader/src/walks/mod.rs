@@ -13,8 +13,12 @@
 //! committed hit plus `rt`'s per-instance and per-geometry tables.
 //!
 //! This module is the recogniser: per program, its walk sites, each site's instance-mask test
-//! (the mask the ray query passes) and its hit form (first accepted hit, or closest). The
-//! emitter follows once the lifter carries compute programs with control flow.
+//! (the mask the ray query passes) and its hit form (first accepted hit, or closest). `emit`
+//! writes a region as a ray query; the region's registers are named by hand until the
+//! recogniser finds them.
+
+mod emit;
+pub use emit::{emit, Region, DECLS};
 
 use crate::isa::{Enc, Inst};
 use std::collections::BTreeSet;
