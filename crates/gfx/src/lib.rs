@@ -740,6 +740,9 @@ fn build(k: usize) -> Box<[usize]> {
             (126, list_shading_rate as *const () as usize),
             (127, list_shading_rate_image as *const () as usize),
             (128, list_slot128 as *const () as usize),
+            (75, list_slot75 as *const () as usize),
+            (101, list_clear_bracket as *const () as usize),
+            (142, list_quad_sample_mask as *const () as usize),
             (71, list_slot71 as *const () as usize),
             (72, list_timestamp_to as *const () as usize),
             (74, list_wait_memory as *const () as usize),
@@ -3227,6 +3230,36 @@ unsafe extern "system" fn list_shading_rate_image(this: *mut c_void, image: *mut
         Err(_) => host::stop!("gfx: a shading-rate image on a list without ID3D12GraphicsCommandList5"),
     }
 }
+static SLOT75: host::Counter = host::Counter::new("gfx: list slot 75 (a pixel-program flag bit, meaning open: X-528), not done");
+static CLEAR_BRACKETS: host::Counter = host::Counter::new("gfx: clear-batch brackets (list slot 101), nothing to do on the PC");
+static QUAD_MASKS: host::Counter = host::Counter::new("gfx: per-quad sample masks set (list slot 142, a screen-door fade): not done, draws stay opaque");
+
+// exe: X-528 (open)
+/// List slot 75: (u8 flag), bit 46 of the pixel program object's flags, sent when it changes.
+// ponytail: not done; its meaning is open with lane X.
+unsafe extern "system" fn list_slot75(_this: *mut c_void, flag: u32) {
+    if SLOT75.hit() <= 2 {
+        host::log!("gfx: list slot 75 flag {flag:#x} (not done, X-528 open)");
+    }
+}
+// exe: X-529
+/// List slot 101: (2, 1) before and (2, 0) after a batch of three or more clears: the console's
+/// bracket; Direct3D 12 needs nothing.
+unsafe extern "system" fn list_clear_bracket(_this: *mut c_void, _kind: u32, _on: u32) {
+    CLEAR_BRACKETS.hit();
+}
+// exe: X-530
+/// List slot 142: (u64 mask), samples kept per 2x2 pixel quad (the AMD sample-mask layout, 16
+/// bits a pixel), all ones = none: the game's screen-door fade. Direct3D 12 has no per-pixel
+/// mask, so the draws stay opaque, a named gap counted when a mask other than all ones is set.
+// ponytail: the faithful form is a discard in the converted pixel program from (x&1, y&1)'s bits.
+unsafe extern "system" fn list_quad_sample_mask(_this: *mut c_void, mask: u64) {
+    if mask != u64::MAX {
+        QUAD_MASKS.hit();
+        host::meter::count("gfx: screen-door fades drawn opaque (list slot 142)", 1, true);
+    }
+}
+
 static SHADING_RATES: host::Counter = host::Counter::new("gfx: shading rates and rate images set (list slots 126, 127)");
 static VRS_GROUPS: host::Counter = host::Counter::new("gfx: console shading-rate group records (list slot 128: no Direct3D 12 form, not done)");
 
