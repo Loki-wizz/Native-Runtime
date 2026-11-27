@@ -1,0 +1,194 @@
+//! The per-submission ring for the graphics heap (PLAN section 5). The game hands out chunks of
+//! the heap's tables-and-constants part from its own allocator (no interface call: a patch at
+//! its refill function calls `chunk_handed`). Each chunk gets its place in processor-writable
+//! card memory at once, so `gfx` can bind the place's GPU address while the game records
+//! (`ring_address`). At each queue execute `ring_flush` copies every chunk handed out since the
+//! last flush, now complete, into its place, and the blocks it wrote belong to that queue's
+//! fence value. A block is written again only when every fence value that used it has passed,
+//! and a new block is made when none is free (counted). Agreed with lane C.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use windows::Win32::Graphics::Direct3D12::*;
+
+/// A block's size; a chunk larger than this gets a block of its own size.
+const BLOCK: usize = 64 << 20;
+/// Constant-buffer placement: every chunk starts on the 256-byte line.
+const ALIGN: usize = 256;
+
+struct Block {
+    /// Keeps the block (and its heap) alive; the card reads it by address.
+    _res: ID3D12Resource,
+    cpu: usize,
+    gpu: u64,
+    len: usize,
+    used: usize,
+    /// Chunks with a place here not yet flushed.
+    unflushed: usize,
+    /// The submissions that read it: (fence, value).
+    owners: Vec<(ID3D12Fence, u64)>,
+}
+
+impl Block {
+    fn free(&mut self) -> bool {
+        self.owners.retain(|(f, v)| unsafe { f.GetCompletedValue() } < *v);
+        self.unflushed == 0 && self.owners.is_empty()
+    }
+}
+
+struct Chunk {
+    len: usize,
+    block: usize,
+    off: usize,
+    flushed: bool,
+}
+
+struct Ring {
+    blocks: Vec<Block>,
+    cur: Option<usize>,
+    /// The latest chunk handed out at each game address.
+    chunks: BTreeMap<usize, Chunk>,
+    /// Handed out since the last flush.
+    pending: Vec<usize>,
+}
+unsafe impl Send for Ring {}
+
+static RING: Mutex<Ring> = Mutex::new(Ring { blocks: Vec::new(), cur: None, chunks: BTreeMap::new(), pending: Vec::new() });
+static HANDED: host::Counter = host::Counter::new("mem: graphics heap chunks handed out");
+static COPIED: host::Counter = host::Counter::new("mem: ring bytes copied at submissions");
+static BLOCKS: host::Counter = host::Counter::new("mem: ring blocks made (growth)");
+static NO_DEVICE: host::Counter = host::Counter::new("mem: graphics heap chunks handed out before the device");
+static LATE_BINDS: host::Counter = host::Counter::new("mem: ring addresses asked for a chunk already flushed (its later writes are not on the card)");
+
+/// A place for `len` bytes, in a block no submission still reads.
+fn place(r: &mut Ring, len: usize) -> Option<(usize, usize)> {
+    if let Some(i) = r.cur {
+        let b = &r.blocks[i];
+        if b.used.next_multiple_of(ALIGN) + len <= b.len {
+            return Some((i, b.used.next_multiple_of(ALIGN)));
+        }
+    }
+    let i = match (0..r.blocks.len()).find(|&i| Some(i) != r.cur && r.blocks[i].len >= len && r.blocks[i].free()) {
+        Some(i) => i,
+        None => {
+            let Some(dev) = crate::card::device0() else {
+                NO_DEVICE.hit();
+                return None;
+            };
+            let size = len.max(BLOCK).next_multiple_of(crate::PAGE);
+            let ty = crate::card::upload_heap_type(&dev);
+            let (_, res, cpu, _) = match crate::card::make_heap(&dev, ty, size, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS) {
+                Ok(h) => h,
+                Err(e) => {
+                    host::log!("mem: ring block of {} MiB refused: {e}", size >> 20);
+                    return None;
+                }
+            };
+            BLOCKS.hit();
+            crate::GROWTH.hit();
+            let gpu = unsafe { res.GetGPUVirtualAddress() };
+            r.blocks.push(Block { _res: res, cpu, gpu, len: size, used: 0, unflushed: 0, owners: Vec::new() });
+            r.blocks.len() - 1
+        }
+    };
+    r.blocks[i].used = 0;
+    r.cur = Some(i);
+    Some((i, 0))
+}
+
+/// The game handed out a chunk of `len` bytes at `va` (from the patch at its refill function).
+pub fn chunk_handed(va: usize, len: usize) {
+    HANDED.hit();
+    let mut r = RING.lock().unwrap();
+    let Some((block, off)) = place(&mut r, len) else { return };
+    let b = &mut r.blocks[block];
+    b.used = off + len;
+    b.unflushed += 1;
+    if let Some(old) = r.chunks.insert(va, Chunk { len, block, off, flushed: false }) {
+        if !old.flushed {
+            r.blocks[old.block].unflushed -= 1;
+        }
+    }
+    r.pending.push(va);
+}
+
+/// The GPU address the card reads game address `va` of a handed-out chunk at.
+pub fn ring_address(va: usize) -> Option<u64> {
+    let r = RING.lock().unwrap();
+    let (&base, c) = r.chunks.range(..=va).next_back().filter(|(&b, c)| va < b + c.len)?;
+    if c.flushed {
+        LATE_BINDS.hit();
+    }
+    Some(r.blocks[c.block].gpu + (c.off + va - base) as u64)
+}
+
+/// Before a queue executes the game's lists: copy every chunk handed out since the last flush
+/// into its place; the blocks written belong to `value` of `fence` (signalled after the lists).
+pub fn ring_flush(fence: &ID3D12Fence, value: u64) {
+    let mut r = RING.lock().unwrap();
+    let r = &mut *r;
+    let mut owned = Vec::new();
+    for va in std::mem::take(&mut r.pending) {
+        let Some(c) = r.chunks.get_mut(&va) else { continue };
+        if c.flushed {
+            continue;
+        }
+        let b = &mut r.blocks[c.block];
+        unsafe { std::ptr::copy_nonoverlapping(va as *const u8, (b.cpu + c.off) as *mut u8, c.len) };
+        COPIED.add(c.len as u64);
+        c.flushed = true;
+        b.unflushed -= 1;
+        owned.push(c.block);
+    }
+    owned.sort_unstable();
+    owned.dedup();
+    for i in owned {
+        r.blocks[i].owners.push((fence.clone(), value));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One process-wide ring, so one test: a place at hand-out, the copy at the flush, a block
+    /// reused only after its fence passes, growth while it has not.
+    #[test]
+    fn chunks_reach_the_card_at_the_flush_and_blocks_wait_for_their_fence() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        let dev: ID3D12Device = unsafe {
+            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let mut d: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&f.EnumWarpAdapter::<IDXGIAdapter>().unwrap(), D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+            d.unwrap()
+        };
+        crate::attach_device(&dev);
+        let fence: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let mut heap = vec![0u8; 48 << 20];
+        let va = heap.as_mut_ptr() as usize;
+        chunk_handed(va, 4096);
+        let g = ring_address(va + 16).unwrap();
+        heap[16] = 0x42; // written after the hand-out, before the flush
+        ring_flush(&fence, 1);
+        let cpu = {
+            let r = RING.lock().unwrap();
+            let c = &r.chunks[&va];
+            assert_eq!(r.blocks[c.block].gpu + c.off as u64 + 16, g);
+            r.blocks[c.block].cpu + c.off
+        };
+        assert_eq!(unsafe { *((cpu + 16) as *const u8) }, 0x42);
+        assert_eq!(LATE_BINDS.get(), 0);
+        ring_address(va);
+        assert_eq!(LATE_BINDS.get(), 1, "a bind after the flush is counted");
+        // A 40 MiB chunk fits the first block; the second does not, and that block is still read.
+        let made = BLOCKS.get();
+        chunk_handed(va + 8192, 40 << 20);
+        chunk_handed(va + 8192, 40 << 20);
+        assert_eq!(BLOCKS.get(), made + 1, "block 1 is still read by fence value 1");
+        ring_flush(&fence, 2);
+        unsafe { fence.Signal(2) }.unwrap();
+        chunk_handed(va, 40 << 20);
+        assert_eq!(BLOCKS.get(), made + 1, "fence passed: a block comes back");
+    }
+}
