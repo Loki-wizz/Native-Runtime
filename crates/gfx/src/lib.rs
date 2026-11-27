@@ -331,6 +331,8 @@ struct Pre {
     placed: AtomicUsize,
     /// Resources made at a game address (slot 133): that address, told to `mem` at release.
     at: AtomicU64,
+    /// Committed card resources: the bytes taken from the title's allocation hook at `at` (0: none).
+    hooked: AtomicU64,
     /// Resources laid over several homes (slot 133, `mem::resource_spans`): one real resource each.
     parts: OnceLock<Vec<Part>>,
     /// Lists: the game's last graphics root signature.
@@ -729,7 +731,11 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
                     mem::clear_home((at + p.offset) as usize, p.len as usize);
                 }
             }
-            if at != 0 {
+            let hooked = pre(this).hooked.load(Relaxed);
+            if hooked != 0 {
+                mem::clear_home(at as usize, hooked as usize);
+                mem::xmem_free(at as *mut c_void, COMMITTED_ATTRS);
+            } else if at != 0 {
                 mem::resource_released(at);
             }
             let k = (*o).kind;
@@ -1191,6 +1197,35 @@ unsafe extern "system" fn dev_allocation_info(out: *mut D3D12_RESOURCE_ALLOCATIO
     out
 }
 
+// exe: X-338, X-339, X-340, X-341
+/// The console runtime takes a committed resource's memory through the title's allocation hook
+/// with these attributes; the game's callback serves them from its own 64 MiB block per frame
+/// set and traps unless the frame resources used it up (budget left under 2 MiB).
+const COMMITTED_ATTRS: u64 = (0x80 << 16) | 0x8000;
+static HOOKED: host::Counter = host::Counter::new("gfx: committed card resources given memory through the title's allocation hook");
+
+/// A committed card resource gets its address the console's way: its PC size from the hook,
+/// then the address answers as the resource's (slot 11) with the real resource as its home.
+fn hook_memory(heap: D3D12_HEAP_TYPE, size: u64) -> Option<(usize, u64)> {
+    if heap != D3D12_HEAP_TYPE_DEFAULT {
+        return None;
+    }
+    let va = mem::xmem_alloc(size as usize, COMMITTED_ATTRS) as usize;
+    if va == 0 {
+        host::log!("gfx: the allocation hook gave no memory for a committed resource of {size} bytes");
+        host::stop!("gfx: the title's allocation hook refused a committed resource");
+    }
+    HOOKED.hit();
+    Some((va, size))
+}
+fn give_hooked(o: *mut Obj, real: &ID3D12Resource, hooked: Option<(usize, u64)>) {
+    if let Some((va, size)) = hooked {
+        mem::set_home(va, size as usize, real, 0);
+        pre(o as *mut c_void).at.store(va as u64, Relaxed);
+        pre(o as *mut c_void).hooked.store(size, Relaxed);
+    }
+}
+
 // exe: C-01#14
 unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, desc: *const D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, clear: *const D3D12_CLEAR_VALUE, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     note(Kind::Resource, riid);
@@ -1205,7 +1240,12 @@ unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const 
             d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, unsafe { (*props).Type.0 }, flags.0);
         return hr;
     }
-    unsafe { *out = wrap(Kind::Resource, ID3D12Resource::from_raw(real)) as *mut c_void };
+    let size = unsafe { typed::<ID3D12Device>(this).GetResourceAllocationInfo(0, &[*desc]) }.SizeInBytes;
+    let hooked = hook_memory(unsafe { (*props).Type }, size);
+    let res = unsafe { ID3D12Resource::from_raw(real) };
+    let o = wrap(Kind::Resource, res.clone());
+    give_hooked(o, &res, hooked);
+    unsafe { *out = o as *mut c_void };
     S_OK
 }
 
@@ -1253,7 +1293,11 @@ unsafe extern "system" fn dev_create_committed3(this: *mut c_void, props: *const
             d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, p.Type.0, layout.0);
         return hr;
     }
-    unsafe { *out = wrap(Kind::Resource, ID3D12Resource::from_raw(real)) as *mut c_void };
+    let hooked = hook_memory(p.Type, unsafe { dev.GetResourceAllocationInfo2(0, 1, &d, None) }.SizeInBytes);
+    let res = unsafe { ID3D12Resource::from_raw(real) };
+    let o = wrap(Kind::Resource, res.clone());
+    give_hooked(o, &res, hooked);
+    unsafe { *out = o as *mut c_void };
     S_OK
 }
 

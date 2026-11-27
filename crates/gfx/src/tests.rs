@@ -179,6 +179,10 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default()
     };
     let surface = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &tex, D3D12_RESOURCE_STATE_COMMON);
+    // X-339..X-341: a committed card resource takes its address from the title's allocation hook;
+    // that address is its GPU address, with the real resource as its home.
+    let sva = call!(surface, 11, fn() -> u64,);
+    assert!(HOOKED.get() >= 1 && mem::home(sva).is_some_and(|h| h.resource == real_resource(surface).unwrap() && h.offset == 0));
     let pitch = w as u64 * 4;
     let buf = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: pitch * h as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
