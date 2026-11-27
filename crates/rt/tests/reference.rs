@@ -794,6 +794,9 @@ fn lifted_pairs_agree_with_the_reference_executor() {
         };
         let want = expected(&pd, &pl.outputs).unwrap_or_else(|e| panic!("{pk}: {e}"));
         // The pair on WARP: the wrappers must keep the lifted stages' signatures.
+        if std::env::var_os("REF_TRACE").is_some() {
+            eprintln!("pair {vk} {pk}");
+        }
         let vs_src = vertex_pair_stage(&vl.hlsl);
         let vs = dxc.compile(&vs_src, vl.profile, shader::lift::DXC_ARGS).unwrap_or_else(|e| panic!("{vk}: {e}"));
         let vs_own = dxc.compile(&vl.hlsl, vl.profile, shader::lift::DXC_ARGS).unwrap();
