@@ -258,6 +258,16 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob2 = blob2.unwrap();
     let mut root_table: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob2.GetBufferPointer(), blob2.GetBufferSize(), &NO_IID, &mut root_table).is_ok());
+    assert_eq!(pre(root_table).remainder_param.load(Relaxed), 2, "the remainder table follows the game's one parameter");
+    // A constant buffer 4 bytes off the 16-byte line: a raw view, its remainder in the table, carried by a copy.
+    let fake = 0x5000_0000_0000usize;
+    mem::set_home(fake, 0x1000, &real_resource(upload).unwrap(), 0);
+    call!(dev, 17, fn(*const (u64, u32), usize), &((fake + 0x104) as u64, 64u32), table + 10 * 32);
+    call!(dev, 17, fn(*const (u64, u32), usize), &((fake + 0x200) as u64, 64u32), table + 11 * 32);
+    assert_eq!((views::remainder(table + 10 * 32), views::remainder(table + 11 * 32)), (4, 0));
+    call!(dev, 24, fn(u32, usize, usize, u32), 1, ring + 4 * 32, table + 10 * 32, 0);
+    assert_eq!(views::remainder(ring + 4 * 32), 4, "a descriptor copy carries the remainder");
+    mem::clear_home(fake, 0x1000);
 
     let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
     for frame in 1..=2u64 {
