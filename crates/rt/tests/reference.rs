@@ -27,7 +27,7 @@ fn inputs(hlsl: &str) -> Vec<(String, String)> {
 
 /// The test value of attribute n, channel c, at vertex k.
 fn attr_value(n: usize, c: usize, k: usize) -> f32 {
-    (n as f32 + 1.0) * 0.375 + c as f32 * 1.25 - k as f32 * 2.5 - 0.0625
+    ((n as f32 + 1.0) * 0.375 + c as f32 * 1.25 - k as f32 * 2.5 - 0.0625) * 1.1
 }
 
 /// The pixel stage's compiled input signature: (semantic name, index, register), from DXC's
@@ -437,10 +437,10 @@ fn declared(hlsl: &str) -> Vec<(String, char, u32, u32)> {
         .collect()
 }
 
-/// A buffer's test contents: small multiples of 1/4 plus the buffer's number, so values are
-/// exact floats (no NaN, no denormals) and differ between buffers and dwords.
+/// A buffer's test contents: floats near the buffer's number, no NaN or denormals, with full
+/// mantissas (times 1.1) so narrowing and rounding are exercised; distinct per buffer and dword.
 fn pattern(n: usize, bytes: usize) -> Vec<u8> {
-    (0..bytes / 4).flat_map(|k| ((n * 64 + k % 61) as f32 * 0.25 + 1.0).to_bits().to_le_bytes()).collect()
+    (0..bytes / 4).flat_map(|k| (((n * 64 + k % 61) as f32 * 0.25 + 1.0) * 1.1).to_bits().to_le_bytes()).collect()
 }
 
 /// What a lifted program reads besides its inputs, given the same data on both sides: each
@@ -710,6 +710,6 @@ VS:
     }
     assert!(bad.is_empty(), "{bad:#?}");
     // A floor, so "unchecked" can never quietly swallow the programs that were checked before.
-    assert!(checked >= 247, "checked {checked} programs, fewer than the 247 checked before");
+    assert!(checked >= 270, "checked {checked} programs, fewer than the 270 checked before");
     assert!(checked_vs >= 60, "checked {checked_vs} vertex programs, fewer than the 60 checked before");
 }

@@ -3,9 +3,9 @@
 //! vcc, branches and exports. Each converted program is checked against it: the same inputs
 //! through this and through the converted HLSL on WARP, outputs compared (plan 7's check).
 //!
-//! What it does not know it refuses by name, never guesses. Not yet: flat and scratch memory, stores, atomics, LDS, filtered or mipmapped sampling, 16-bit interpolation,
-//! interpolation, packed math, SDWA/DPP, transcendentals (rcp, rsq, sqrt, exp, log: the console
-//! approximates them, so they need an error bound, not a bit compare).
+//! What it does not know it refuses by name, never guesses. Not yet: flat and scratch memory,
+//! stores, atomics, LDS, filtered or mipmapped sampling, 16-bit interpolation, and packed math
+//! other than the fma_mix forms.
 //!
 //! Source of every meaning: AMD's "RDNA 2 Instruction Set Architecture Reference Guide"
 //! (2020-11-30), chapter 12, the instruction of each match arm's name (PDF pages: SOP2 111-115,
@@ -254,6 +254,7 @@ pub fn run_regions(code: &[Inst], mut w: Wave, mem: &Memory, regions: &[WalkRegi
             Enc::Vop1 | Enc::Vop3 if name == "v_nop" => {}
             Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc => salu(&mut w, i, name).map_err(at_err)?,
             Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vopc => valu(&mut w, i, name).map_err(at_err)?,
+            Enc::Vop3p => vop3p(&mut w, i, name).map_err(at_err)?,
             Enc::Exp => exports.push(export(&w, i)),
             Enc::Vintrp => vintrp(&mut w, i, name, mem).map_err(at_err)?,
             Enc::Smem => smem(&mut w, i, name, mem).map_err(at_err)?,
@@ -1099,6 +1100,94 @@ pub fn f16_to_f32(h: u32) -> u32 {
         (0x1f, _) => s | 0x7fc0_0000 | m << 13,
         _ => s | (e + 112) << 23 | m << 13,
     }
+}
+
+/// V_FMA_MIX_F32, V_FMA_MIXLO_F16, V_FMA_MIXHI_F16 (guide 12.10 VOP3P opcodes 32-34, PDF pages
+/// 174-175; fields 13.3.5, page 272-273): "a single MAD operation on a mixture of 16- and 32-bit
+/// inputs" (6.7). Per source, {OPSEL_HI, OPSEL}: 0 or 1 = the 32-bit value, 2 = an f16 in bits
+/// 15:0, 3 = an f16 in bits 31:16. NEG negates a source; for the mix forms NEG_HI is an absolute
+/// value. CLMP clamps the result to [0, 1].
+/// inferred: OPSEL_HI's bits by field name (bit 59 source 0, bit 60 source 1, OPSEL_HI2 bit 14
+/// source 2; the table's description line names them otherwise and reads garbled); the sum is
+/// fused, rounded once to the result's size, to nearest even; f16 denormals are kept, f32
+/// sources and results flushed as elsewhere; MIXLO/MIXHI keep the other half of the
+/// destination; float inline constants into an f16 source are refused (their f16 form is not
+/// in the guide).
+fn vop3p(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
+    let out = match name {
+        "v_fma_mix_f32" => 0,
+        "v_fma_mixlo_f16" => 1,
+        "v_fma_mixhi_f16" => 2,
+        _ => return refuse("not executed yet"),
+    };
+    let (dst, neg_hi, opsel, clamp, neg) = (i.f(7, 0) as usize, i.f(10, 8), i.f(13, 11), i.f(15, 15) == 1, i.f(63, 61));
+    let opsel_hi = i.f(59, 59) | i.f(60, 60) << 1 | i.f(14, 14) << 2;
+    let srcs = [i.f(40, 32), i.f(49, 41), i.f(58, 50)];
+    let exec = w.exec();
+    let mut tainted = 0u64;
+    for &c in &srcs {
+        if c >= 256 {
+            tainted |= w.approx[(c - 256) as usize];
+        }
+    }
+    for lane in 0..w.lanes as usize {
+        if exec >> lane & 1 == 0 {
+            continue;
+        }
+        let mut x = [0f64; 3];
+        for k in 0..3 {
+            let raw = src(w, i, srcs[k], lane)?;
+            let v = if opsel_hi >> k & 1 == 0 {
+                ftz(f32::from_bits(raw))
+            } else {
+                if (240..=248).contains(&srcs[k]) {
+                    return refuse("a float inline constant into an f16 source");
+                }
+                f32::from_bits(f16_to_f32(if opsel >> k & 1 == 1 { raw >> 16 } else { raw & 0xffff }))
+            } as f64;
+            let v = if neg_hi >> k & 1 == 1 { v.abs() } else { v };
+            x[k] = if neg >> k & 1 == 1 { -v } else { v };
+        }
+        // The product of two values of at most 24 significant bits is exact in f64.
+        // ponytail: the f64 sum can round before the final rounding (a double rounding on rare
+        // ties); exact sum via two-sum if a disagreement ever points here.
+        let mut r = x[0] * x[1] + x[2];
+        if clamp {
+            if r.is_nan() {
+                return refuse("clamp of a NaN");
+            }
+            r = r.clamp(0.0, 1.0);
+        }
+        let d = &mut w.v[dst][lane];
+        *d = match out {
+            0 => ftz(r as f32).to_bits(),
+            1 => *d & 0xffff_0000 | f64_to_f16(r),
+            _ => *d & 0xffff | f64_to_f16(r) << 16,
+        };
+    }
+    w.approx[dst] = (w.approx[dst] & !exec) | (tainted & exec);
+    Ok(())
+}
+
+/// f64 to f16, rounding to nearest even; f16 subnormals kept, overflow to infinity.
+fn f64_to_f16(x: f64) -> u32 {
+    let s = if x.is_sign_negative() { 0x8000 } else { 0 };
+    let a = x.abs();
+    if a.is_nan() {
+        return s | 0x7e00;
+    }
+    if a < 2f64.powi(-14) {
+        return s | (a * 2f64.powi(24)).round_ties_even() as u32; // 0x400 is the smallest normal
+    }
+    let mut e = ((a.to_bits() >> 52) as i32) - 1023;
+    let mut m = ((a / 2f64.powi(e) - 1.0) * 1024.0).round_ties_even() as u32;
+    if m == 1024 {
+        (e, m) = (e + 1, 0);
+    }
+    if e > 15 {
+        return s | 0x7c00;
+    }
+    s | ((e + 15) as u32) << 10 | m
 }
 
 fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
