@@ -166,6 +166,8 @@ fn presents_give_a_line_a_second_and_a_scorecard_at_exit() {
     assert!(json.contains("\"card\": 0.000") && json.contains("\"processor\": 1.000"), "20 ms of card in 25 ms frames: {json}");
     assert!(json.contains("\"process_processor_ms_per_s\": ") && !json.contains("\"process_processor_ms_per_s\": null"), "{json}");
     assert!(json.contains("\"within_5_percent\": true"), "steady 25 ms frames settle: {json}");
+    assert!(json.contains("\"left_out\": { \"total\": 120, \"frames\": 59, \"complete\": false }") && json.contains("\"probe pipelines made\": 60"), "named counts: {json}");
+    assert!(err.lines().any(|l| l.starts_with("sec 1: ") && l.contains("counts [probe draws skipped ")), "{err}");
     assert!(dir.join("m.score.md").is_file());
 }
 
