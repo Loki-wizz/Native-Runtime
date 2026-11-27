@@ -23,12 +23,16 @@ static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 static START: Once = Once::new();
 
 static NO_CARD: host::Counter = host::Counter::new("stream: card sends before the device (dropped)");
+static PAGES_SENT: host::Counter = host::Counter::new("stream: graphics pages fully arrived and sent to the card (the card reads only its copies from then on)");
 static ARRIVED_OUTSIDE: host::Counter = host::Counter::new("stream: bytes arrived outside the pool's windows");
 
 /// Tells mem the pool's figures for the loader's budget word: system pages held, and bytes
 /// stream has copied to the card.
-fn report(l: &Live) {
+fn report(l: &mut Live) {
     mem::set_streamed(l.pool.system_pages * TILE, l.card.as_ref().map_or(0, |c| c.on_card));
+    // ponytail: counted only; each page goes to mem::graphics_page_sent (lane B, c31ee2c) once
+    // that is on main.
+    PAGES_SENT.add(l.pool.take_sent_pages().len() as u64);
 }
 
 /// A card that is not there yet: nothing is described before the device, so this only counts.
