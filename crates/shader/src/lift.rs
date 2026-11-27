@@ -106,6 +106,8 @@ struct Ctx {
     statics: Vec<crate::rootsig::Sampler>,
     /// Threads in a compute group (0 for other stages): lane exchange needs whole rows.
     group: u32,
+    /// The compute program's wave size (32 or 64; 0 unknown).
+    wave: u32,
     /// Vector registers with only their low half defined (v_fma_mixlo_f16 into a fresh
     /// register): reading them whole is refused until the high half is written.
     half: BTreeSet<u32>,
@@ -256,6 +258,40 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         let base = if x16 { "((gi & ~31u) | (~gi & 16u))" } else { "(gi & ~15u)" };
         let d = c.vdst(dst);
         writeln!(c.body, "    {d} = lane_x[{base} | {sel}];").unwrap();
+        return Ok(());
+    }
+    // V_SWAP_B32 (RDNA 2 guide 12.8): tmp = D; D = S0; S0 = tmp (S0 a VGPR).
+    if name == "v_swap_b32" && i.enc == Enc::Vop1 && i.ext == Ext::None {
+        let (dst, s0) = (i.f(24, 17), i.f(8, 0));
+        if s0 < 256 {
+            return refuse("v_swap_b32 with a scalar source");
+        }
+        let (a, b) = (c.src(256 + dst, None)?, c.src(s0, None)?);
+        let (d0, d1) = (c.vdst(dst), c.vdst(s0 - 256));
+        writeln!(c.body, "    {{ uint t_ = {a}; {d0} = {b}; {d1} = t_; }}").unwrap();
+        return Ok(());
+    }
+    // V_READLANE_B32 (RDNA 2 guide 12.12): an SGPR takes S0 of lane S1 mod the wave size,
+    // whatever exec holds. Through the lane exchange: the wave's first thread is gi rounded down
+    // to the wave size.
+    if name == "v_readlane_b32" && i.enc == Enc::Vop3 {
+        if i.f(15, 8) != 0 || i.f(63, 59) != 0 {
+            return refuse(format!("{name} with modifiers"));
+        }
+        let (d, s0, s1) = (i.f(7, 0), i.f(40, 32), i.f(49, 41));
+        if s0 < 256 || d > 105 {
+            return refuse(format!("{name} from a non-VGPR or into a special register"));
+        }
+        if c.wave == 0 || c.group % c.wave != 0 {
+            return refuse(format!("{name}: wave size unknown or the group is not whole waves"));
+        }
+        let (v, l) = (c.src(s0, None)?, c.src(s1, i.lit)?);
+        let wv = c.wave;
+        exchange(c, name, &v, wv)?;
+        clobber(c, d)?;
+        c.written_s.insert(d);
+        c.max_s = c.max_s.max(d);
+        writeln!(c.body, "    s{d} = lane_x[(gi & ~{}u) | ({l} & {}u)];", wv - 1, wv - 1).unwrap();
         return Ok(());
     }
     if matches!(name, "v_lshrrev_b64" | "v_lshlrev_b64") && i.enc == Enc::Vop3 {
@@ -925,6 +961,9 @@ fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
         "image_sample_lz" => (false, Some(false)),
         "image_sample_l" => (false, Some(true)),
         "image_sample_b" if stage == PIXEL => (true, None),
+        // Gather of one component (the DMASK bit) of the 2x2 texels at level 0; texel order as
+        // D3D's Gather (not in the guide; inferred: the console compiles HLSL Gather to it).
+        "image_gather4_lz" => (false, Some(false)),
         _ => return refuse(format!("memory: {name} (not lifted yet)")),
     };
     if unorm | r128 | tfe | lwe | a16 | d16 != 0 {
@@ -982,7 +1021,12 @@ fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
         }
         x => return refuse(format!("{name}: sampler s{ssamp} is {x:?}")),
     };
+    let gather = name == "image_gather4_lz";
+    if gather && dmask.count_ones() != 1 {
+        return refuse(format!("{name} with DMASK {dmask:#x}"));
+    }
     let call = match (bias, lod) {
+        _ if gather => format!("Gather{}(q_, {uv})", ["Red", "Green", "Blue", "Alpha"][dmask.trailing_zeros() as usize]),
         (false, None) => format!("Sample(q_, {uv})"),
         (true, None) => format!("SampleBias(q_, {uv}, {})", a[0]),
         (_, Some(false)) => format!("SampleLevel(q_, {uv}, 0.0f)"),
@@ -995,6 +1039,66 @@ fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
         Some(hd) => writeln!(c.body, "    {{ float4 r_ = 0.0f; if ({hd} != 0xffffffffu) {{ {tex}<float4> t_ = ResourceDescriptorHeap[{hd}]; SamplerState q_ = {q}; r_ = t_.{call}; }}").unwrap(),
         None => writeln!(c.body, "    {{ SamplerState q_ = {q}; float4 r_ = {t}.{call};").unwrap(),
     }
+    let mut k = 0;
+    for ch in 0..4 {
+        if gather || dmask >> ch & 1 == 1 {
+            let d = c.vdst(vdata + k);
+            writeln!(c.body, "      {d} = asuint(r_.{});", ["x", "y", "z", "w"][ch]).unwrap();
+            k += 1;
+        }
+    }
+    writeln!(c.body, "    }}").unwrap();
+    Ok(())
+}
+
+/// IMAGE_LOAD (RDNA 2 guide 12.17: the element at the view's largest mip level, converted as the
+/// resource's format says; no sampler). Unsigned integer address x, y, z or slice by DIM;
+/// DMASK picks the components returned to consecutive VGPRs.
+/// ponytail: read as float4, right for float and normalized formats (see mimg_store).
+fn mimg_load(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    let name = i.name().unwrap();
+    let (nsa, dim, dmask) = (i.f(2, 1), i.f(5, 3), i.f(11, 8));
+    let (r128, tfe, lwe) = (i.f(15, 15), i.f(16, 16), i.f(17, 17));
+    let (vaddr, vdata, srsrc, a16, d16) = (i.f(39, 32), i.f(47, 40), i.f(52, 48) * 4, i.f(62, 62), i.f(63, 63));
+    if r128 | tfe | lwe | a16 | d16 != 0 {
+        return refuse(format!("{name} with r128, tfe, lwe, a16 or d16"));
+    }
+    let (tex, n) = match dim {
+        0 => ("Texture1D", 1),
+        1 => ("Texture2D", 2),
+        2 => ("Texture3D", 3),
+        4 => ("Texture1DArray", 2),
+        5 => ("Texture2DArray", 3),
+        _ => return refuse(format!("{name} of dimension {dim}")),
+    };
+    let regs: Vec<u32> = if nsa == 0 { (0..n).map(|k| vaddr + k).collect() } else { std::iter::once(vaddr).chain((0..n - 1).map(|k| i.w[2 + k as usize / 4] >> (8 * (k % 4)) & 0xff)).collect() };
+    let mut a = Vec::new();
+    for r in regs {
+        a.push(format!("int({})", c.src(256 + r, None)?));
+    }
+    let at = format!("int{}({}, 0)", n + 1, a.join(", "));
+    let t = match c.sym.get(&srsrc).copied() {
+        Some(Sym::Desc(b, 0)) if c.bindings[b].kind == 0x300 => {
+            let bind = c.bindings[b].clone();
+            let (_, space, _) = range_of(c, &bind, Range::Srv)?;
+            let n = format!("tx{}_{}", bind.register, space);
+            let decl = format!("{tex}<float4> {n} : register(t{}, space{space});", bind.register);
+            if c.decls.iter().any(|d| d.contains(&format!(" {n} :")) && *d != decl) {
+                return refuse(format!("{name}: t{} space{space} used as two image types", bind.register));
+            }
+            if !c.decls.contains(&decl) {
+                c.decls.push(decl);
+            }
+            writeln!(c.body, "    {{ float4 r_ = {n}.Load({at});").unwrap();
+            n
+        }
+        Some(Sym::HeapDesc(h, 0, false)) => {
+            writeln!(c.body, "    {{ float4 r_ = 0.0f; if (hd{h} != 0xffffffffu) {{ {tex}<float4> t_ = ResourceDescriptorHeap[hd{h}]; r_ = t_.Load({at}); }}").unwrap();
+            String::new()
+        }
+        x => return refuse(format!("{name}: image descriptor s{srsrc} is {x:?}")),
+    };
+    let _ = t;
     let mut k = 0;
     for ch in 0..4 {
         if dmask >> ch & 1 == 1 {
@@ -1317,7 +1421,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
         sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
-        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0 };
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0 };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
@@ -1392,9 +1496,6 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
         if r1 >> 16 & 3 != 0 || r1 >> 23 & 1 != 0 || r1 >> 21 & 1 != 1 {
             return refuse(format!("compute float mode {:#x} (fp32 denormals kept, IEEE mode or no DX10 clamp)", r1 >> 12 & 0xff));
         }
-        if r2 >> 10 & 1 != 0 {
-            return refuse("compute program reading its thread-group size register (tg_size_en)");
-        }
         let mut r = r2 >> 1 & 0x1f;
         for (k, ch) in ["x", "y", "z"].iter().enumerate() {
             if r2 >> (7 + k) & 1 == 1 {
@@ -1405,11 +1506,25 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
                 r += 1;
             }
         }
+        // tg_size_en: {first_wave, 6'h0, wave_id_in_group[4:0], 2'h0, ordered_append_term[11:0],
+        // threadgroup_size_in_waves[5:0]} (guide 3.12). The ordered-append term is 0 here
+        // (ordered append is not lifted); first_wave is taken as the group's first wave.
+        if r2 >> 10 & 1 != 0 {
+            let wv = if w(4) >> 20 & 1 == 1 { 32 } else { 64 };
+            let n = nt[0] * nt[1] * nt[2];
+            c.sym.remove(&r);
+            c.written_s.insert(r);
+            c.max_s = c.max_s.max(r);
+            writeln!(c.body, "    s{r} = ((gi / {wv}u == 0u) ? 0x80000000u : 0u) | ((gi / {wv}u) << 20) | {}u;", n.div_ceil(wv)).unwrap();
+        }
         for k in 0..=(r2 >> 11 & 3).min(2) {
             let d = c.vdst(k);
             writeln!(c.body, "    {d} = tid.{};", ["x", "y", "z"][k as usize]).unwrap();
         }
         c.group = nt[0] * nt[1] * nt[2];
+        // Wave size: dispatch blob word 4 bit 20 is set for every program the structurer proves
+        // wave32 (1,479) and clear for every one it proves wave64 (781); data-fitted, inferred.
+        c.wave = if w(4) >> 20 & 1 == 1 { 32 } else { 64 };
         Some(nt)
     } else {
         None
@@ -1466,6 +1581,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
             Enc::Vopc => return refuse("vector compare (writes vcc or exec)"),
             Enc::Mubuf => mubuf(&mut c, i)?,
             Enc::Mimg if name == "image_store" => mimg_store(&mut c, i)?,
+            Enc::Mimg if name == "image_load" => mimg_load(&mut c, i)?,
             Enc::Mimg => mimg(&mut c, i, p.stage)?,
             Enc::Mtbuf | Enc::Ds | Enc::Flat | Enc::Global | Enc::Scratch => {
                 return refuse(format!("memory: {name} (resource layout not lifted yet)"))
