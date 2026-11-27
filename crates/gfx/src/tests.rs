@@ -58,7 +58,7 @@ fn transition(res: P, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATE
 #[test]
 fn the_game_start_runs_through_our_tables_on_warp() {
     use_warp();
-    let _window = hidden_window();
+    let window = hidden_window();
 
     // The import, found by name the way the binder finds it.
     let e = exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").expect("device creation exported");
@@ -72,6 +72,12 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     // The game reads this byte in place and skips a device method when it is 0.
     assert_eq!(unsafe { *(dev as *const u8).add(0x18) }, 0);
     assert!(device().is_some());
+    assert_eq!(present::window(), window, "the window found at device creation is the game's");
+    // QueryInterface answers the device's own family with itself.
+    let mut same: P = std::ptr::null_mut();
+    assert!(call!(dev, 0, fn(*const GUID, *mut P) -> HRESULT, &ID3D12Device11::IID, &mut same).is_ok());
+    assert_eq!(same, dev);
+    call!(dev, 2, fn() -> u32,);
 
     // Queues: slot 8 for the direct queue, slot 48 for the four compute queues.
     let mut queue: P = std::ptr::null_mut();
@@ -122,6 +128,14 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     }
     let rtv = call!(rtv_heap, 9, fn() -> usize,);
     assert_ne!(rtv, 0);
+    // The setup's own view heap ({0, 3128, 0, 1}) and its timestamp query heap (slot 39).
+    let mut views: P = std::ptr::null_mut();
+    let d = [0u32, 0xc38, 0, 1];
+    assert!(call!(dev, 14, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &d, &NO_IID, &mut views).is_ok());
+    let view0 = call!(views, 9, fn() -> usize,);
+    let mut qh: P = std::ptr::null_mut();
+    let d = [2u32, 64, 1];
+    assert!(call!(dev, 39, fn(*const [u32; 3], *const GUID, *mut P) -> HRESULT, &d, &NO_IID, &mut qh).is_ok());
     for (stride, ty) in [(16u32, 0u32), (20, 1), (12, 0x69), (12, 2), (12, 10)] {
         let arg = [ty, 0, 0, 0];
         #[repr(C)]
@@ -154,6 +168,11 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     unsafe { std::slice::from_raw_parts_mut(p, (pitch / 4 * h as u64) as usize).fill(0xff20_8040) };
     call!(upload, 9, fn(u32, *const D3D12_RANGE), 0, std::ptr::null());
     call!(dev, 20, fn(P, *const c_void, usize), surface, std::ptr::null(), rtv);
+    let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+    };
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), surface, &srv, view0);
 
     let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
     for frame in 1..=2u64 {

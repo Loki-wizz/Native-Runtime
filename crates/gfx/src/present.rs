@@ -23,6 +23,10 @@ static TOKEN: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn set_window(w: HWND) {
     WINDOW.store(w.0 as isize, Relaxed);
 }
+#[cfg(test)]
+pub(crate) fn window() -> HWND {
+    HWND(WINDOW.load(Relaxed) as *mut c_void)
+}
 
 pub static PRESENTS: host::Counter = host::Counter::new("gfx: presents");
 static EARLY_WAITS: host::Counter = host::Counter::new("gfx: frame waits before the first present (answered at once)");
