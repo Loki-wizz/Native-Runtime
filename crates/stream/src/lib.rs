@@ -6,6 +6,7 @@ pub mod dstorage;
 pub mod inflate;
 pub mod layout;
 pub mod pool;
+pub mod wire;
 
 use std::ffi::c_void;
 
@@ -25,6 +26,8 @@ static EXPORTS: [host::Export; 3] = [
 
 /// The console-only imports this crate answers, for the binder in `host`.
 pub fn exports() -> host::Exports {
+    // The pool listens to mem's map events from the start (it exists once mem has both windows).
+    wire::start();
     &EXPORTS
 }
 
