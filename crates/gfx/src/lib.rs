@@ -2089,6 +2089,7 @@ fn drain_queue(q: *mut c_void) {
     host::meter::wait_ours(start.elapsed().as_secs_f64() * 1000.0);
 }
 
+static RESETS_WAITED: host::Counter = host::Counter::new("gfx: list resets that waited for their queued submission (ours)");
 static QUEUED_WORK: host::Counter = host::Counter::new("gfx: queue work kept in order on a queue worker (behind a held submit)");
 static QUEUE_DRAINS: host::Counter = host::Counter::new("gfx: game calls that waited for a queue worker to finish (ours)");
 
@@ -2659,6 +2660,16 @@ unsafe extern "system" fn list_close(this: *mut c_void) -> HRESULT {
     }
 }
 unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipeline: *mut c_void) -> HRESULT {
+    // A submission of this list still on a queue worker must reach the real queue first (a real
+    // list may be reset only once executed). A wait of ours, metered.
+    if pre(this).queued.load(Acquire) > 0 {
+        let start = std::time::Instant::now();
+        while pre(this).queued.load(Acquire) > 0 {
+            std::thread::yield_now();
+        }
+        RESETS_WAITED.hit();
+        host::meter::wait_ours(start.elapsed().as_secs_f64() * 1000.0);
+    }
     opened(this);
     let p = pre(this);
     // A reset ends the last recording: submitted (its holds went to the queue) or discarded.
