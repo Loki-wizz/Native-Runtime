@@ -1,0 +1,216 @@
+//! Runs over the real extracted programs (`programs_dir()`), skipped when the cache is absent.
+//! `cargo test --release -p shader structure::corpus -- --ignored --nocapture`.
+
+use super::ops::*;
+use crate::isa::{decode, Inst};
+use crate::store::{Program, COMPUTE};
+use std::collections::BTreeMap;
+
+/// Every program in the cache: (key, program, decoded code), compute only when `compute`.
+pub fn programs(compute: bool) -> Vec<(String, Program, Vec<Inst>)> {
+    let dir = crate::programs_dir();
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        eprintln!("skipped: no programs at {}", dir.display());
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().is_none_or(|x| x != "prog") {
+            continue;
+        }
+        let Ok(prog) = Program::from_bytes(&std::fs::read(&p).unwrap()) else { continue };
+        if compute && prog.stage != COMPUTE {
+            continue;
+        }
+        let Ok(code) = decode(&prog.code) else { continue };
+        out.push((p.file_stem().unwrap().to_string_lossy().into_owned(), prog, code));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// How the compute programs write exec: each writer as "name dst, src0, src1" with registers
+/// generalised, counted, with one example program.
+#[test]
+#[ignore]
+fn survey_exec_writers() {
+    let mut forms: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    let ps = programs(true);
+    for (key, _, code) in &ps {
+        for (k, i) in code.iter().enumerate() {
+            if !writes_exec(i) {
+                continue;
+            }
+            let g = |c: u32| {
+                let s = operand(c, i);
+                if s.starts_with('s') && s[1..].parse::<u32>().is_ok() { "sN".to_string() } else if s.starts_with("lit") { "lit".into() } else { s }
+            };
+            let mut f = name(i).to_string();
+            if let Some((_, d)) = vcmp(i) {
+                f.push_str(&format!(" -> {}", g(d)));
+            } else if let Some(d) = sdst(i) {
+                f.push_str(&format!(" {}", g(d)));
+                f.push_str(&format!(", {}", g(ssrc0(i))));
+                if matches!(i.enc, crate::isa::Enc::Sop2) {
+                    f.push_str(&format!(", {}", g(ssrc1(i))));
+                }
+            }
+            if let Some(n) = code.get(k + 1).filter(|n| branch(n).is_some()) {
+                f.push_str(&format!(" ; {}", name(n)));
+            }
+            let e = forms.entry(f).or_insert((0, key.clone()));
+            e.0 += 1;
+        }
+    }
+    let mut v: Vec<_> = forms.into_iter().collect();
+    v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+    println!("{} compute programs", ps.len());
+    for (f, (n, ex)) in v {
+        println!("{n:7} {f:70} {ex}");
+    }
+}
+
+/// The per-thread graph of every compute program against the console's wave, lane for lane.
+#[test]
+#[ignore]
+fn thread_graphs_match_the_wave() {
+    use crate::census::{facts, Wave};
+    let ps = programs(true);
+    let mut why: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    let mut ok = 0;
+    for (key, _, code) in &ps {
+        let w = facts(code).wave;
+        let (w64, lanes) = match w { Wave::W32 => (false, 32), _ => (true, 64) };
+        let r = super::thread::build(code, w64).map_err(|(w, at)| format!("refused: {w} (at {at:#x})")).and_then(|g| {
+            super::check::compare(code, lanes, 6, |l, seed, cap| super::check::run_graph(&g, code, l, seed, cap)).map(|_| g.nodes.len())
+        });
+        match r {
+            Ok(_) => ok += 1,
+            Err(e) => {
+                let class = e.split(':').next().unwrap().to_string();
+                let class = if class.starts_with("seed") { e.split(": ").nth(1).map(|x| x.split(" is").next().unwrap().replace(|c: char| c.is_ascii_digit(), "#")).unwrap_or(class) } else { e.split(" (at").next().unwrap().to_string() };
+                let en = why.entry(class).or_insert((0, String::new()));
+                en.0 += 1;
+                if en.1.is_empty() {
+                    en.1 = format!("{key}: {e}");
+                }
+            }
+        }
+    }
+    println!("{} compute programs: {ok} match", ps.len());
+    for (c, (n, ex)) in why {
+        println!("{n:6} {c}
+        e.g. {ex}");
+    }
+}
+
+/// One program (STRUCTURE_KEY), with STRUCTURE_DEBUG set for details.
+#[test]
+#[ignore]
+fn one() {
+    use crate::census::{facts, Wave};
+    let key = std::env::var("STRUCTURE_KEY").unwrap_or_default();
+    let p = Program::from_bytes(&std::fs::read(crate::programs_dir().join(format!("{key}.prog"))).unwrap()).unwrap();
+    let code = decode(&p.code).unwrap();
+    let w64 = facts(&code).wave != Wave::W32;
+    match super::check::check(&code, w64, 6) {
+        Ok((t, n)) => {
+            if std::env::var_os("STRUCTURE_DEBUG").is_some() {
+                println!("{t:#?}");
+            }
+            println!("Ok({n})");
+        }
+        Err(e) => {
+            println!("Err({e})");
+            if std::env::var_os("STRUCTURE_DEBUG").is_some() {
+                if let Ok(g) = super::thread::build(&code, w64) {
+                    for (n, x) in g.nodes.iter().enumerate() {
+                        let r = |k: Option<&(usize, bool)>| k.map(|k| format!("{:#x}", code[k.0].off)).unwrap_or_default();
+                        println!("{n:4} act {} [{}..{}] {:?}", x.act, r(x.insts.first()), r(x.insts.last()), x.exit);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The tree of every program (compute only unless STRUCTURE_ALL=1) against the console's
+/// wave, lane for lane, in parallel. STRUCTURE_OUT=<path.md> writes the summary there and the
+/// per-program verdicts beside it (.tsv).
+#[test]
+#[ignore]
+fn trees_match_the_wave() {
+    use crate::census::{facts, Wave};
+    let all = std::env::var_os("STRUCTURE_ALL").is_some();
+    let ps = programs(!all);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new(Vec::new());
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(16);
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| loop {
+                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((key, prog, code)) = ps.get(k) else { break };
+                let f = facts(code);
+                let w64 = f.wave != Wave::W32;
+                let r = super::check::check(code, w64, 4);
+                let waves = r.as_ref().map(|(t, _)| count_wave(t)).unwrap_or(0);
+                results.lock().unwrap().push((key.clone(), prog.stage, format!("{:?}", f.wave), r.map(|(_, n)| n), waves));
+                if k % 200 == 0 {
+                    eprintln!("{k} of {}", ps.len());
+                }
+            });
+        }
+    });
+    let mut rs = results.into_inner().unwrap();
+    rs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut why: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    let (mut ok, mut ok_wave) = (0, 0);
+    let mut tsv = String::from("key\tstage\twave\tverdict\twave_tests\treason\n");
+    for (key, stage, wave, r, waves) in &rs {
+        match r {
+            Ok(_) => {
+                ok += 1;
+                if *waves > 0 {
+                    ok_wave += 1;
+                }
+                tsv.push_str(&format!("{key}\t{stage}\t{wave}\tstructured\t{waves}\t\n"));
+            }
+            Err(e) => {
+                let class = e.split(':').next().unwrap().to_string();
+                let class = if class.starts_with("seed") { format!("mismatch: {}", e.split(": ").nth(1).map(|x| x.split(" is").next().unwrap().replace(|c: char| c.is_ascii_digit(), "#")).unwrap_or(class)) } else { e.split(" (at").next().unwrap().to_string() };
+                tsv.push_str(&format!("{key}\t{stage}\t{wave}\trefused\t\t{e}\n"));
+                let en = why.entry(class).or_insert((0, String::new()));
+                en.0 += 1;
+                if en.1.is_empty() {
+                    en.1 = format!("{key}: {e}");
+                }
+            }
+        }
+    }
+    let mut md = format!("{} programs: {ok} structured and checked lane for lane ({ok_wave} of them ask the wave somewhere)\n\n| programs | reason | example |\n|---|---|---|\n", rs.len());
+    let mut v: Vec<_> = why.into_iter().collect();
+    v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+    for (c, (n, ex)) in v {
+        md.push_str(&format!("| {n} | {c} | {ex} |\n"));
+    }
+    println!("{md}");
+    if let Some(out) = std::env::var_os("STRUCTURE_OUT") {
+        let out = std::path::PathBuf::from(out);
+        std::fs::write(&out, &md).unwrap();
+        std::fs::write(out.with_extension("tsv"), tsv).unwrap();
+    }
+}
+
+fn count_wave(t: &[super::Node]) -> usize {
+    use super::{Node, Test};
+    t.iter()
+        .map(|n| match n {
+            Node::If { test, then, els } => matches!(test, Test::Wave(_)) as usize + count_wave(then) + count_wave(els),
+            Node::Block(b) | Node::Loop(b) => count_wave(b),
+            _ => 0,
+        })
+        .sum()
+}
+
