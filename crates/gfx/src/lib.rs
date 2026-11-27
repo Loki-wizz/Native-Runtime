@@ -258,10 +258,16 @@ pub enum Kind {
     Pipeline,
     CmdSig,
     QueryHeap,
+    /// The console's DXGI chain the game walks once: device, adapter, output. Ours alone.
+    DxgiDevice,
+    DxgiAdapter,
+    DxgiOutput,
 }
-const KINDS: usize = 11;
-const ALL: [Kind; KINDS] = [Kind::Device, Kind::Queue, Kind::Allocator, Kind::List, Kind::Fence, Kind::Heap, Kind::Resource, Kind::RootSig, Kind::Pipeline, Kind::CmdSig, Kind::QueryHeap];
-const NAMES: [&str; KINDS] = ["device", "queue", "allocator", "command list", "fence", "descriptor heap", "resource", "root signature", "pipeline", "command signature", "query heap"];
+const KINDS: usize = 14;
+const ALL: [Kind; KINDS] = [Kind::Device, Kind::Queue, Kind::Allocator, Kind::List, Kind::Fence, Kind::Heap, Kind::Resource, Kind::RootSig, Kind::Pipeline, Kind::CmdSig, Kind::QueryHeap,
+    Kind::DxgiDevice, Kind::DxgiAdapter, Kind::DxgiOutput];
+const NAMES: [&str; KINDS] = ["device", "queue", "allocator", "command list", "fence", "descriptor heap", "resource", "root signature", "pipeline", "command signature", "query heap",
+    "DXGI device", "DXGI adapter", "DXGI output"];
 
 // exe: X-112, C-01#3
 /// What the game holds: this header, then a zeroed tail, because the game reads and writes the
@@ -313,6 +319,10 @@ fn pre<'a>(o: *mut c_void) -> &'a Pre {
 }
 
 fn wrap(kind: Kind, real: impl Interface) -> *mut Obj {
+    wrap_raw(kind, real.into_raw())
+}
+
+fn wrap_raw(kind: Kind, real: *mut c_void) -> *mut Obj {
     unsafe {
         let base = std::alloc::alloc_zeroed(layout(kind));
         if base.is_null() {
@@ -320,7 +330,7 @@ fn wrap(kind: Kind, real: impl Interface) -> *mut Obj {
         }
         (base as *mut Pre).write(Pre::default());
         let p = base.add(PRE) as *mut Obj;
-        p.write(Obj { vt: table(kind), real: real.into_raw(), refs: AtomicU32::new(1), kind });
+        p.write(Obj { vt: table(kind), real, refs: AtomicU32::new(1), kind });
         p
     }
 }
@@ -518,12 +528,15 @@ fn table(k: Kind) -> *const usize {
 fn build(k: usize) -> Box<[usize]> {
     let mut t: Vec<usize> = match k {
         0 => stops!(0), 1 => stops!(1), 2 => stops!(2), 3 => stops!(3), 4 => stops!(4),
-        5 => stops!(5), 6 => stops!(6), 7 => stops!(7), 8 => stops!(8), 9 => stops!(9), _ => stops!(10),
+        5 => stops!(5), 6 => stops!(6), 7 => stops!(7), 8 => stops!(8), 9 => stops!(9), 10 => stops!(10),
+        11 => stops!(11), 12 => stops!(12), _ => stops!(13),
     };
     t[0] = query_interface as *const () as usize;
     t[1] = add_ref as *const () as usize;
     t[2] = release as *const () as usize;
-    t[6] = set_name as *const () as usize;
+    if k < 11 {
+        t[6] = set_name as *const () as usize;
+    }
     let k = ALL[k];
     let slots: &[(usize, usize)] = match k {
         Kind::Device => &[
@@ -585,6 +598,9 @@ fn build(k: usize) -> Box<[usize]> {
         Kind::Heap => &[(9, heap_cpu_start as *const () as usize), (10, heap_gpu_start as *const () as usize)],
         Kind::Resource => &[(8, resource_map as *const () as usize), (9, resource_unmap as *const () as usize), (11, resource_gpu_address as *const () as usize)],
         Kind::RootSig | Kind::Pipeline | Kind::CmdSig | Kind::QueryHeap => &[],
+        Kind::DxgiDevice => &[(7, dxgi_get_adapter as *const () as usize)],
+        Kind::DxgiAdapter => &[(7, dxgi_enum_outputs as *const () as usize)],
+        Kind::DxgiOutput => &[(21, dxgi_refresh_rates as *const () as usize)],
     };
     assert_eq!(t.len(), SLOTS);
     for &(s, f) in slots {
@@ -612,7 +628,7 @@ fn note(kind: Kind, riid: *const GUID) {
 // exe: X-111
 fn answers(kind: Kind, g: &GUID) -> bool {
     use windows::core::IUnknown;
-    let common = [IUnknown::IID, ID3D12Object::IID, ID3D12DeviceChild::IID, ID3D12Pageable::IID];
+    let common: &[GUID] = if (kind as usize) < 11 { &[IUnknown::IID, ID3D12Object::IID, ID3D12DeviceChild::IID, ID3D12Pageable::IID] } else { &[IUnknown::IID] };
     let own: &[GUID] = match kind {
         Kind::Device => &[ID3D12Device::IID, ID3D12Device1::IID, ID3D12Device2::IID, ID3D12Device3::IID, ID3D12Device4::IID, ID3D12Device5::IID, ID3D12Device6::IID,
             ID3D12Device7::IID, ID3D12Device8::IID, ID3D12Device9::IID, ID3D12Device10::IID, ID3D12Device11::IID, ID3D12Device12::IID, ID3D12Device13::IID, ID3D12Device14::IID],
@@ -628,6 +644,9 @@ fn answers(kind: Kind, g: &GUID) -> bool {
         Kind::Pipeline => &[ID3D12PipelineState::IID],
         Kind::CmdSig => &[ID3D12CommandSignature::IID],
         Kind::QueryHeap => &[ID3D12QueryHeap::IID],
+        Kind::DxgiDevice => &[IDXGIObject::IID, IDXGIDevice::IID],
+        Kind::DxgiAdapter => &[IDXGIObject::IID, IDXGIAdapter::IID],
+        Kind::DxgiOutput => &[IDXGIObject::IID, IDXGIOutput::IID],
     };
     common.contains(g) || own.contains(g) || MADE_AS.lock().unwrap().contains(&(kind, *g))
 }
@@ -638,6 +657,11 @@ fn answers(kind: Kind, g: &GUID) -> bool {
 unsafe extern "system" fn query_interface(this: *mut c_void, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let g = unsafe { *riid };
     let kind = unsafe { (*(this as *const Obj)).kind };
+    // exe: C-04#1
+    if kind == Kind::Device && g == IDXGIDevice::IID {
+        unsafe { *out = wrap_raw(Kind::DxgiDevice, std::ptr::null_mut()) as *mut c_void };
+        return S_OK;
+    }
     if !answers(kind, &g) {
         host::log!("gfx: a {} was asked for interface {g:?}", NAMES[kind as usize]);
         host::stop!("gfx: QueryInterface for an interface outside the object's family");
@@ -654,7 +678,9 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     let n = unsafe { (*o).refs.fetch_sub(1, AcqRel) } - 1;
     if n == 0 {
         unsafe {
-            drop(windows::core::IUnknown::from_raw((*o).real));
+            if !(*o).real.is_null() {
+                drop(windows::core::IUnknown::from_raw((*o).real));
+            }
             let k = (*o).kind;
             let base = (o as *mut u8).sub(PRE);
             std::ptr::drop_in_place(base as *mut Pre);
@@ -668,6 +694,36 @@ unsafe extern "system" fn set_name(this: *mut c_void, name: PCWSTR) -> HRESULT {
         let (v, r) = pc::<ID3D12Object>(this);
         (v.SetName)(r, name)
     }
+}
+
+// --- The console's DXGI chain. -----------------------------------------------------------------
+// exe: C-04#1
+// The game asks its device for IDXGIDevice once at start, then GetAdapter (7), EnumOutputs(0) (7)
+// and a console output method (21) that lists the display's refresh rates; it looks for 120 Hz and
+// otherwise uses its 60 Hz rows.
+
+unsafe extern "system" fn dxgi_get_adapter(_this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    unsafe { *out = wrap_raw(Kind::DxgiAdapter, std::ptr::null_mut()) as *mut c_void };
+    S_OK
+}
+unsafe extern "system" fn dxgi_enum_outputs(_this: *mut c_void, i: u32, out: *mut *mut c_void) -> HRESULT {
+    if i != 0 {
+        return DXGI_ERROR_NOT_FOUND;
+    }
+    unsafe { *out = wrap_raw(Kind::DxgiOutput, std::ptr::null_mut()) as *mut c_void };
+    S_OK
+}
+
+static REFRESH_RATES: host::Counter = host::Counter::new("gfx: display refresh rates asked (answered with none: the game takes its 60 Hz rows)");
+
+/// Output slot 21: (format 0, flags 0, count in/out, records of 0x20 bytes, the rate at +8). No
+/// list is given, so the game keeps 60 Hz: the swap chain's pacing is ours either way.
+unsafe extern "system" fn dxgi_refresh_rates(_this: *mut c_void, _format: u32, _flags: u32, count: *mut u32, _records: *mut c_void) -> HRESULT {
+    REFRESH_RATES.hit();
+    if !count.is_null() {
+        unsafe { *count = 0 };
+    }
+    S_OK
 }
 
 // --- Device. --------------------------------------------------------------------------------
