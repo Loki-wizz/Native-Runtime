@@ -25,6 +25,9 @@ pub struct Layout {
     pub bindings: Vec<Binding>,
     /// 0x41 records of other kinds (vertex inputs 0x401, 0x100, 0x002): kept raw, not read yet.
     pub other: Vec<[u32; 8]>,
+    /// Root constants (0x41 kind 0x002): (HLSL register, first user register offset from the
+    /// table base = w5 byte 2). Dword j of the constants is in user register base + offset + j.
+    pub constants: Vec<(u32, u32)>,
     /// 0x42 records, raw.
     pub resources: Vec<[u32; 8]>,
 }
@@ -46,6 +49,7 @@ pub fn parse(b: &[u8]) -> Layout {
                 register: w[3],
                 raw: w,
             }),
+            0x41 if w[1] == 0x002 => l.constants.push((w[3], w[5] >> 16 & 0xff)),
             0x41 => l.other.push(w),
             0x42 => l.resources.push(w),
             _ => {}
