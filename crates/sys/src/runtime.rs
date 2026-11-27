@@ -80,9 +80,48 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
             (22, t::terminate as *const () as usize),
             (29, t::ensure as *const () as usize),
         ]),
+        // Networking (exe: forwarders read, A-05): the connectivity hint and its change notice.
+        "bf2346b2-39af-4658-b5ea-44713c7e83b3" => v.extend([
+            (15, connectivity_hint as *const () as usize),
+            (16, register_change as *const () as usize),
+            (17, unregister_change as *const () as usize),
+        ]),
+        // Not named yet (A-05): a change-notice registration at slot 33.
+        "01acd177-91f9-4763-a38e-ccbb55ce32e0" => v.extend([(33, register_change as *const () as usize)]),
         _ => {}
     }
     v
+}
+
+// The network stays blocked (PLAN section 9): the hint says the network is set up and there
+// is no connectivity, so the game goes on offline instead of waiting for it.
+// XNetworkingConnectivityHint: level, cost, IANA interface type (u32 each), then the flags
+// initialized, approaching data limit, over data limit, roaming.
+static OFFLINE: host::Counter = host::Counter::new("sys: network connectivity asked (answered: set up, no connectivity)");
+unsafe extern "system" fn connectivity_hint(_this: usize, hint: *mut u8) -> i32 {
+    if hint.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    if OFFLINE.hit() == 1 {
+        host::log!("sys: network connectivity asked: set up, no connectivity (the network stays blocked)");
+    }
+    std::ptr::write_bytes(hint, 0, 16);
+    *(hint as *mut u32) = 1; // XNetworkingConnectivityLevelHint::None
+    *hint.add(12) = 1; // networkInitialized
+    0
+}
+static CHANGE_NOTICES: host::Counter = host::Counter::new("sys: change notices registered (never sent)");
+/// A change-notice registration (queue, context, callback, out token): kept, never called,
+/// since nothing it watches ever changes here.
+unsafe extern "system" fn register_change(_this: usize, _queue: usize, _ctx: usize, _cb: usize, token: *mut u64) -> i32 {
+    CHANGE_NOTICES.hit();
+    if !token.is_null() {
+        *token = CHANGE_NOTICES.get();
+    }
+    0
+}
+unsafe extern "system" fn unregister_change(_this: usize, _token: u64, _wait: bool) -> bool {
+    true
 }
 
 /// Slots an unwritten interface gets; a method past them is not a stop but a wild call, so
