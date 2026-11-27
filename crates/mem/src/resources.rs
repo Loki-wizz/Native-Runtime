@@ -2,17 +2,17 @@
 //! bullet). Each gets its home at its making, from its own creation flags:
 //! - a render target, depth target or shader-written resource goes to an ordinary card heap,
 //!   which `gfx` makes (`ResourceHome::Card`; it registers it with `mem::set_home`);
-//! - anything else is written by the processor: its range moves onto a GPU upload heap at the
-//!   game's own address, so the game's stores land in card memory; the bytes its pages held are
-//!   carried over (`ResourceHome::Upload`).
+//! - anything else is written by the processor. The area moves onto the card in pieces: the
+//!   first processor-written resource in a piece moves the whole piece onto one GPU upload heap
+//!   mapped at the game's own address, the pages' bytes carried over, and every later resource
+//!   in the piece is a sub-range of it (`ResourceHome::Upload`). The orchestrator's decision
+//!   (2026-11-27): small resources do not stay in PC memory read over the bus, and a heap lands
+//!   at a chosen address only from about 64 MiB (card probe `card_small_heaps`: 16 MiB and less
+//!   are cut from memory the driver already holds).
 //!
-//! A heap lands at the game's address only when the driver gives it a mapping of its own: on
-//! WARP that is 64 MiB and up; smaller heaps are cut from memory the driver already holds, and
-//! those resources stay in place, counted (`card_small_heaps` gives the card's line).
-//!
-//! **Theory** (gate 5): pages do not move under a live resource. Every page map or unmap that
-//! lands under one is counted; a map into a range now on the card cannot show the page and is a
-//! counted stub.
+//! **Theory** (gate 5): pages do not move under a live resource or a moved piece. Counted: page
+//! maps and unmaps under a live resource; page maps into a moved piece (a stub: the page cannot
+//! show there); pieces moved and bytes carried.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -21,6 +21,9 @@ use windows::Win32::System::Memory::*;
 
 use crate::pages::PAGE;
 use crate::MapEvent;
+
+/// The pieces the placeholder area moves onto the card in, from the start of its region.
+pub(crate) const PIECE: usize = 64 << 20;
 
 #[derive(Clone, Debug)]
 pub enum ResourceHome {
@@ -33,100 +36,158 @@ pub enum ResourceHome {
     InPlace,
 }
 
-struct Live {
-    len: usize,
-    /// False once the game dropped it: an upload range stays on the card for the next resource there.
-    alive: bool,
-    /// The upload heap behind it, when it was moved onto the card.
-    upload: Option<(ID3D12Heap, ID3D12Resource)>,
+/// A piece of a split resource (`resource_spans`): `len` bytes from `offset` in the game's resource.
+#[derive(Clone, Debug)]
+pub struct Span {
+    pub offset: u64,
+    pub len: u64,
+    /// `InPlace` (PC memory; for tables and constants the card reads `mem::ring_address`) or
+    /// `Card` (shader-written: gfx makes a default-heap resource and registers it).
+    pub home: ResourceHome,
 }
-unsafe impl Send for Live {}
 
-static LIVE: Mutex<BTreeMap<usize, Live>> = Mutex::new(BTreeMap::new());
+static SPLIT: host::Counter = host::Counter::new("mem: game resources split over several parts");
+
+/// One game resource laid over several parts of ours with different homes (the graphics heap's
+/// device resource over its tables-and-constants, write-combined and cached parts), for `gfx`
+/// when `resource_made` answers `InPlace`: one resource per span behind the one game object,
+/// views and binds resolved by offset. Each part keeps the home PLAN section 5 gives it: the
+/// tables and constants stay PC memory (the card reads them through the ring), the
+/// write-combined and cached parts are shader-written and live on the card. `None` when the
+/// range lies in one part (or is not all ours). Spans are in address order and cover the range.
+pub fn resource_spans(va: u64, len: u64) -> Option<Vec<Span>> {
+    let (va, len) = (va as usize, len as usize);
+    let mut parts: Vec<crate::Region> = crate::regions().into_iter().filter(|r| r.home == crate::Home::Part && r.base < va + len && r.base + r.size > va).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    parts.sort_by_key(|r| r.base);
+    let mut at = va;
+    let mut spans = Vec::new();
+    for r in &parts {
+        if r.base > at {
+            return None; // a gap no part of ours covers
+        }
+        let end = (r.base + r.size).min(va + len);
+        let home = if r.what == "graphics heap part (write-combined)" || r.what == "graphics heap part (cached)" { ResourceHome::Card } else { ResourceHome::InPlace };
+        spans.push(Span { offset: (at - va) as u64, len: (end - at) as u64, home });
+        at = end;
+    }
+    if at < va + len {
+        return None;
+    }
+    SPLIT.hit();
+    host::log!(
+        "mem: a resource of {} KiB at {va:#x} split over {} parts: {}",
+        len >> 10,
+        spans.len(),
+        spans.iter().map(|s| format!("+{:#x} {} KiB {}", s.offset, s.len >> 10, if matches!(s.home, ResourceHome::Card) { "card" } else { "in place" })).collect::<Vec<_>>().join(", ")
+    );
+    Some(spans)
+}
+
+struct Piece {
+    len: usize,
+    heap: ID3D12Heap,
+    buffer: ID3D12Resource,
+}
+unsafe impl Send for Piece {}
+
+/// Live resources: base -> (length, a target with a card resource of gfx's).
+static LIVE: Mutex<BTreeMap<usize, (usize, bool)>> = Mutex::new(BTreeMap::new());
+/// Pieces moved onto the card: base -> piece. They stay for the game's run.
+static PIECES: Mutex<BTreeMap<usize, Piece>> = Mutex::new(BTreeMap::new());
 
 static MADE: host::Counter = host::Counter::new("mem: placeholder-area resources made");
 static TO_CARD: host::Counter = host::Counter::new("mem: placeholder-area resources homed in a card heap (targets, shader-written)");
-static TO_UPLOAD: host::Counter = host::Counter::new("mem: placeholder-area resources moved onto GPU upload heaps");
-static UPLOAD_FAILED: host::Counter = host::Counter::new("mem: placeholder-area resources the card could not take (stay in place)");
-static DROPPED_ON_CARD: host::Counter = host::Counter::new("mem: placeholder-area resources dropped, their range kept on the card");
+static IN_PIECE: host::Counter = host::Counter::new("mem: placeholder-area resources homed in a piece on the card");
+static PIECES_MOVED: host::Counter = host::Counter::new("mem: placeholder-area pieces moved onto GPU upload heaps");
+pub(crate) static BYTES_CARRIED: host::Counter = host::Counter::new("mem: placeholder-area bytes carried onto the card");
+static UPLOAD_FAILED: host::Counter = host::Counter::new("mem: placeholder-area pieces the card could not take (resources stay in place)");
+static STRADDLES: host::Counter = host::Counter::new("mem: placeholder-area resources reaching past a moved piece (stay in place)");
 static SHARED: host::Counter = host::Counter::new("mem: placeholder-area resources sharing addresses with a live one");
 static MAPS_UNDER: host::Counter = host::Counter::new("mem: page maps and unmaps under a live placeholder-area resource (theory: 0)");
+
+fn piece_home(p: &Piece, base: usize, va: usize) -> ResourceHome {
+    ResourceHome::Upload { heap: p.heap.clone(), buffer: p.buffer.clone(), offset: (va - base) as u64 }
+}
 
 /// The game made a resource of `len` bytes at `va` with `flags`.
 pub fn resource_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> ResourceHome {
     let (va, len) = (va as usize, (len as usize).div_ceil(PAGE) * PAGE);
-    match crate::region_at(va) {
-        Some(r) if r.what == "write-only placeholder area" && va + len <= r.base + r.size => {}
+    let r = match crate::region_at(va) {
+        Some(r) if r.what == "write-only placeholder area" && va + len <= r.base + r.size => r,
         _ => return ResourceHome::InPlace,
-    }
+    };
     MADE.hit();
+    let targets = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let target = flags.0 & targets.0 != 0;
     {
         let mut live = LIVE.lock().unwrap();
-        if let Some((&b, l)) = live.range_mut(..va + len).next_back().filter(|(&b, l)| b + l.len > va) {
-            let inside = va >= b && va + len <= b + l.len;
-            if !l.alive && inside {
-                l.alive = true;
-                let (heap, res) = l.upload.clone().unwrap();
-                return ResourceHome::Upload { heap, buffer: res, offset: (va - b) as u64 };
-            }
+        if let Some((&b, &(l, _))) = live.range(..va + len).next_back().filter(|(&b, &(l, _))| b + l > va) {
             if SHARED.hit() <= 16 {
-                host::log!("mem: a resource of {} KiB at {va:#x} shares addresses with the live one at {b:#x} ({} KiB)", len >> 10, l.len >> 10);
+                host::log!("mem: a resource of {} KiB at {va:#x} shares addresses with the live one at {b:#x} ({} KiB)", len >> 10, l >> 10);
             }
-            return match &l.upload {
-                Some((heap, res)) if inside => ResourceHome::Upload { heap: heap.clone(), buffer: res.clone(), offset: (va - b) as u64 },
-                Some(_) => ResourceHome::InPlace,
-                None => ResourceHome::Card,
-            };
         }
+        live.insert(va, (len, target));
     }
-    let targets = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    if flags.0 & targets.0 != 0 {
+    if target {
         TO_CARD.hit();
-        LIVE.lock().unwrap().insert(va, Live { len, alive: true, upload: None });
         return ResourceHome::Card;
     }
-    match to_upload(va, len) {
-        Ok((heap, res)) => {
-            TO_UPLOAD.hit();
-            crate::set_home(va, len, &res, 0);
-            LIVE.lock().unwrap().insert(va, Live { len, alive: true, upload: Some((heap.clone(), res.clone())) });
-            ResourceHome::Upload { heap, buffer: res, offset: 0 }
+    // In a piece already on the card?
+    {
+        let pieces = PIECES.lock().unwrap();
+        if let Some((&b, p)) = pieces.range(..=va).next_back().filter(|(&b, p)| va < b + p.len) {
+            if va + len <= b + p.len {
+                IN_PIECE.hit();
+                return piece_home(p, b, va);
+            }
+        }
+        if pieces.range(va..va + len).next().is_some() || pieces.range(..va).next_back().is_some_and(|(&b, p)| b + p.len > va) {
+            STRADDLES.hit();
+            host::stub!("mem: a placeholder-area resource reaches past a moved piece (stays in place)");
+            return ResourceHome::InPlace;
+        }
+    }
+    // Move the pieces it touches, as one heap.
+    let lo = r.base + (va - r.base) / PIECE * PIECE;
+    let hi = (r.base + (va + len - r.base).div_ceil(PIECE) * PIECE).min(r.base + r.size);
+    match to_upload(lo, hi - lo) {
+        Ok((heap, buffer)) => {
+            PIECES_MOVED.hit();
+            IN_PIECE.hit();
+            crate::set_home(lo, hi - lo, &buffer, 0);
+            let p = Piece { len: hi - lo, heap, buffer };
+            let home = piece_home(&p, lo, va);
+            PIECES.lock().unwrap().insert(lo, p);
+            home
         }
         Err(why) => {
             if UPLOAD_FAILED.hit() <= 16 {
-                host::log!("mem: placeholder-area resource of {} KiB at {va:#x} stays in place: {why}", len >> 10);
+                host::log!("mem: placeholder-area piece of {} MiB at {lo:#x} stays in place: {why}", (hi - lo) >> 20);
             }
-            LIVE.lock().unwrap().insert(va, Live { len, alive: true, upload: None });
             ResourceHome::InPlace
         }
     }
 }
 
-/// The game dropped the resource made at `va`. A range moved onto the card stays there: the
-/// driver frees a heap's memory only some time after its last reference goes, so the address
-/// cannot be given back at once. The next resource made inside it (the game re-makes its
-/// resources at the same addresses at a settings change) gets the same home.
-// ponytail: a dropped upload range keeps its card memory until a resource is made there again;
-// give it back from a later pass if a count shows dropped ranges piling up.
+/// The game dropped the resource made at `va`. A moved piece stays on the card (the driver
+/// frees a heap's memory only some time after its last reference goes, and the game re-makes
+/// its resources at the same addresses), so only the resource's own record goes; for a target,
+/// gfx's registered home goes too (release gfx's resource first).
 pub fn resource_released(va: u64) {
     let va = va as usize;
-    let mut live = LIVE.lock().unwrap();
-    let Some(l) = live.get_mut(&va) else { return };
-    if l.upload.is_some() {
-        l.alive = false;
-        DROPPED_ON_CARD.hit();
-    } else {
-        let len = l.len;
-        live.remove(&va);
-        drop(live);
-        crate::clear_home(va, len);
+    let gone = LIVE.lock().unwrap().remove(&va);
+    if let Some((_, true)) = gone {
+        crate::homes::clear_home_at(va);
     }
 }
 
-/// Whether `[va, va+len)` is on the card now (a map there cannot show the game's page).
+/// Whether `[va, va+len)` touches a piece on the card (a map there cannot show the game's page).
 pub(crate) fn on_card(va: usize, len: usize) -> bool {
-    let live = LIVE.lock().unwrap();
-    live.range(..va + len).rev().take_while(|(&b, l)| b + l.len > va).any(|(_, l)| l.upload.is_some())
+    let pieces = PIECES.lock().unwrap();
+    pieces.range(..va + len).next_back().is_some_and(|(&b, p)| b + p.len > va)
 }
 
 /// Count every map or unmap that lands under a live resource.
@@ -137,7 +198,7 @@ pub(crate) fn count(ev: &[MapEvent]) {
     }
     for e in ev {
         let (MapEvent::Mapped { va, len, .. } | MapEvent::Unmapped { va, len }) = *e;
-        if live.range(..va + len).next_back().is_some_and(|(&b, l)| b + l.len > va && l.alive) {
+        if live.range(..va + len).next_back().is_some_and(|(&b, &(l, _))| b + l > va) {
             MAPS_UNDER.hit();
         }
     }
@@ -199,6 +260,9 @@ fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), Stri
             for (at, .., b) in &carried {
                 unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), *at as *mut u8, PAGE) };
             }
+            if !carried.is_empty() {
+                BYTES_CARRIED.add((carried.len() * PAGE) as u64);
+            }
             Ok((heap, res))
         }
         other => {
@@ -252,17 +316,21 @@ mod probe {
         assert!(crate::map_pages(ph, &p));
         unsafe { *((ph + PAGE + 24) as *mut u64) = 0xcafe };
 
-        // Processor-written: onto a GPU upload heap at the same address, bytes carried.
+        // A small processor-written resource moves its whole 64 MiB piece onto the card, bytes carried.
+        assert_eq!(PIECE, BIG);
+        let (moved, carried) = (PIECES_MOVED.get(), BYTES_CARRIED.get());
         let t = std::time::Instant::now();
-        let ResourceHome::Upload { heap, buffer, offset } = resource_made(ph as u64, BIG as u64, D3D12_RESOURCE_FLAG_NONE) else { panic!("not moved") };
-        println!("moved onto the card in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
-        assert_eq!(offset, 0);
-        assert!(unsafe { heap.GetDesc() }.SizeInBytes >= BIG as u64);
+        let ResourceHome::Upload { heap, buffer, offset } = resource_made((ph + PAGE) as u64, 2 * PAGE as u64, D3D12_RESOURCE_FLAG_NONE) else { panic!("not moved") };
+        println!("piece moved onto the card in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+        assert_eq!(offset, PAGE as u64);
+        assert_eq!(unsafe { heap.GetDesc() }.SizeInBytes, BIG as u64);
+        assert_eq!((PIECES_MOVED.get(), BYTES_CARRIED.get()), (moved + 1, carried + 8 * PAGE as u64));
         assert_eq!(unsafe { *((ph + PAGE + 24) as *const u64) }, 0xcafe);
         assert_eq!(crate::home(ph as u64).map(|h| h.gpu), Some(unsafe { buffer.GetGPUVirtualAddress() }));
-        assert_eq!(crate::page_at(ph), None, "the game's pages are gone from the range");
-        // A second resource inside it shares its home.
-        assert!(matches!(resource_made((ph + PAGE) as u64, 100, D3D12_RESOURCE_FLAG_NONE), ResourceHome::Upload { offset: 0x10000, .. }));
+        assert_eq!(crate::page_at(ph), None, "the game's pages are gone from the piece");
+        // A later resource in the piece is a sub-range of it: no new heap.
+        assert!(matches!(resource_made((ph + 5 * PAGE) as u64, 100, D3D12_RESOURCE_FLAG_NONE), ResourceHome::Upload { offset: 0x50000, .. }));
+        assert_eq!(PIECES_MOVED.get(), moved + 1);
         drop((heap, buffer));
         // A map into it cannot show the page: counted.
         let before = MAPS_UNDER_CARD.get();
@@ -276,9 +344,9 @@ mod probe {
         assert_eq!(MAPS_UNDER.get(), before + 1, "the map under the target");
 
         // Dropped: the range stays on the card, and the resource made there again gets it back.
-        resource_released(ph as u64);
+        resource_released((ph + PAGE) as u64);
         assert!(on_card(ph, PAGE));
-        assert!(matches!(resource_made(ph as u64, BIG as u64, D3D12_RESOURCE_FLAG_NONE), ResourceHome::Upload { offset: 0, .. }));
+        assert!(matches!(resource_made((ph + PAGE) as u64, 2 * PAGE as u64, D3D12_RESOURCE_FLAG_NONE), ResourceHome::Upload { offset: 0x10000, .. }));
         assert_eq!(unsafe { *((ph + PAGE + 24) as *const u64) }, 0xcafe);
         // A dropped target leaves no trace.
         resource_released((ph + 2 * BIG) as u64);
