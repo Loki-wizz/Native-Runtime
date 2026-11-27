@@ -42,6 +42,15 @@ pub use tree::{Node, Test};
 
 use crate::isa::Inst;
 
+/// A structured program.
+#[derive(Clone, Debug)]
+pub struct Structured {
+    pub body: Vec<Node>,
+    /// Instructions whose scc is the thread's bit of a lane mask (`s_cmp_lg/eq` of a mask with
+    /// 0, or `s_mov` of such an scc): the lifter computes them per thread, not as data.
+    pub lane_scc: std::collections::BTreeSet<usize>,
+}
+
 /// Why a program is not structured, by name, and where.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
@@ -50,7 +59,7 @@ pub struct Refusal {
 }
 
 /// The structured program, checked on synthetic lanes (`seeds` runs that ended).
-pub fn structure(code: &[Inst], w64: bool, seeds: u32) -> Result<Vec<Node>, Refusal> {
+pub fn structure(code: &[Inst], w64: bool, seeds: u32) -> Result<Structured, Refusal> {
     match check::check(code, w64, seeds) {
         Ok((t, _)) => Ok(t),
         Err(e) => {
