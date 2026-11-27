@@ -161,13 +161,27 @@ impl Pool {
     /// Bytes arrived in `pages` (a DirectStorage completion by page list, or the pages under
     /// an address). Their ranges are sent if described and now complete.
     pub fn arrived(&mut self, pages: &[u32], cpu_view: &dyn Fn(u64) -> *const u8, card: &mut impl Card) {
-        let mut touched = Vec::new();
+        let mut tiles = Vec::with_capacity(pages.len());
         for &p in pages {
-            let t = self.page_tile[p as usize];
-            if t == NONE {
-                host::stub!("stream: bytes arrived in a page no tile holds");
-                continue;
+            match self.page_tile.get(p as usize) {
+                Some(&t) if t != NONE => tiles.push(t),
+                _ => host::stub!("stream: bytes arrived in a page no tile holds"),
             }
+        }
+        self.arrived_in(tiles.into_iter(), cpu_view, card);
+    }
+
+    /// Bytes arrived in tiles `tiles` (a completion to an address in either window).
+    pub fn arrived_tiles(&mut self, tiles: std::ops::Range<u32>, cpu_view: &dyn Fn(u64) -> *const u8, card: &mut impl Card) {
+        let n = self.tiles.len() as u32;
+        self.arrived_in(tiles.start.min(n)..tiles.end.min(n), cpu_view, card);
+    }
+
+    // ponytail: arrival is per whole tile, so a partial fill of a tile (or a shared page of
+    // packed small chunks) re-sends every range on it; count such cases if gate 3 shows them.
+    fn arrived_in(&mut self, tiles: impl Iterator<Item = u32>, cpu_view: &dyn Fn(u64) -> *const u8, card: &mut impl Card) {
+        let mut touched = Vec::new();
+        for t in tiles {
             self.tiles[t as usize].arrived = true;
             for &id in self.by_tile.get(&t).into_iter().flatten() {
                 // Only a new arrival clears the sent mark.
@@ -264,6 +278,10 @@ mod tests {
         assert_eq!(card.0.len(), 1);
         pool.describe(2, base + 4 * TILE, 100, &view, &mut card);
         assert_eq!(card.0.len(), 2);
+        // Arrival by address (tiles) counts as arrival by page.
+        pool.arrived_tiles(4..5, &view, &mut card);
+        assert_eq!(card.0.len(), 3);
+        card.0.pop();
         // A new arrival sends again; unmapping from the GPU view frees.
         pool.arrived(&[3], &view, &mut card);
         assert_eq!(card.0[2], "send 2 at 0x700040000, 100 bytes, first 0");
@@ -282,7 +300,7 @@ mod tests {
         assert_eq!(card.0[5], "free 1");
         pool.unmap(0, 3, View::Both, &mut card);
         assert_eq!((pool.system_pages, pool.graphics_pages), (0, 1));
-        assert_eq!((pool.sends, pool.sent_bytes), (4, 2 * TILE + 300));
+        assert_eq!((pool.sends, pool.sent_bytes), (5, 2 * TILE + 400));
         // Range 2 was sent once after tile 4 got page 11 with no new description.
         assert_eq!(STALE_SENDS.get(), 1);
     }
