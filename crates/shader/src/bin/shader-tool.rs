@@ -18,6 +18,7 @@ fn main() {
         Some("ps-inputs") if args.len() == 3 => ps_inputs(&args[2]),
         Some("containers") if args.len() == 3 => containers(&args[2]),
         Some("ps-attrs") if args.len() == 3 => ps_attrs(&args[2]),
+        Some("sgpr-inputs") => sgpr_inputs(),
         _ => Err("usage: shader-tool extract | census <out.md> | dis <key> | lift <out.md> | ps-inputs <out.md>".into()),
     };
     if let Err(e) = r {
@@ -72,6 +73,40 @@ fn extract() -> Result<(), String> {
     host::log!("programs: {} code blobs, {} distinct containers written to {}", list.len(), keys.len(), progs.display());
     host::log!("by stage slot 0..6 and compute: {by_stage:?}");
     host::log!("layouts without a 0x43 hash record: {no_hash}");
+    Ok(())
+}
+
+/// For working out what the user registers hold: per program, the scalar registers it reads
+/// before writing, beside its decoded root signature and its layout blob (hex). Writes
+/// cache\shader\sgpr-inputs.tsv.
+fn sgpr_inputs() -> Result<(), String> {
+    let cache = host::paths::cache_dir().join("shader");
+    let mut rs = std::collections::HashMap::new();
+    for l in std::fs::read_to_string(cache.join("rootsigs.tsv")).map_err(|e| e.to_string())?.lines().skip(1) {
+        let f: Vec<&str> = l.splitn(3, '\t').collect();
+        rs.insert((f[0].to_string(), f[1].to_string()), f[2].to_string());
+    }
+    let mut by_key: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for l in std::fs::read_to_string(cache.join("containers.tsv")).map_err(|e| e.to_string())?.lines().skip(1) {
+        let f: Vec<&str> = l.split('\t').collect();
+        for k in f[5].split(',').filter(|k| !k.is_empty()) {
+            let r = rs.get(&(f[0].to_string(), f[1].to_string())).cloned().unwrap_or_default();
+            let v = by_key.entry(k.to_string()).or_default();
+            if !v.contains(&r) {
+                v.push(r);
+            }
+        }
+    }
+    let mut o = String::from("key\tstage\tinputs\trootsigs\tlayout\n");
+    for (key, p) in load_programs()? {
+        let code = shader::isa::decode(&p.code).map_err(|e| format!("{e:?}"))?;
+        let ins: Vec<String> = shader::sin::inputs(&code).iter().map(|r| if *r == 124 { "m0".into() } else { format!("s{r}") }).collect();
+        let lay: String = p.layout.iter().map(|b| format!("{b:02x}")).collect();
+        let r = by_key.get(&key).map(|v| v.join(" | ")).unwrap_or_default();
+        writeln!(o, "{key}\t{}\t{}\t{r}\t{lay}", p.stage, ins.join(",")).unwrap();
+    }
+    std::fs::write(cache.join("sgpr-inputs.tsv"), o).map_err(|e| e.to_string())?;
+    host::log!("sgpr-inputs.tsv written");
     Ok(())
 }
 
@@ -462,6 +497,17 @@ fn lift(out: &str) -> Result<(), String> {
         }
     }
     let refused = results.len() - lifted;
+    // Per program: key, stage, outcome (validated / compiled / the refusal reason).
+    let mut per = String::from("key\tstage\tresult\n");
+    for (k, r) in &results {
+        let res = match r {
+            Ok(true) => "validated".to_string(),
+            Ok(false) => "compiled".to_string(),
+            Err(e) => e.replace('\t', " "),
+        };
+        per.push_str(&format!("{}\t{}\t{res}\n", progs[*k].0, progs[*k].1.stage));
+    }
+    std::fs::write(dir.join("lift.tsv"), per).map_err(|e| e.to_string())?;
     let mut o = format!("# Lifter, slice 1 (lane D)
 
 Made by `shader-tool lift`. Regenerate, do not edit.
