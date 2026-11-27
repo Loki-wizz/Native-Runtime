@@ -172,15 +172,16 @@ fn the_boot_sequence_is_answered_without_a_stop() {
     unsafe { *(mem::page_bytes(sp[5]).unwrap().add(16) as *mut u64) = 0x5eed };
     assert_eq!(unsafe { *((v("gpu") + 3 * PAGE + 16) as *const u64) }, 0x5eed);
     assert_eq!(unsafe { *((lin + 5 * PAGE + 16) as *const u64) }, 0x5eed);
-    // The device resource the game lays over the graphics heap's last three parts: split by part,
-    // each part in place (coherent PC memory, as on the console; card-only homes wait on B-04).
-    let (p2, end) = (v("p2"), v("p4") + size("p4"));
+    // The device resource the game lays over the graphics heap's last three parts (exe: X-416):
+    // one home, the heap's pages laid out in one section by address, so no split.
+    let (gh, p2, end) = (v("gh"), v("p2"), v("p4") + size("p4"));
     assert!(matches!(mem::resource_made(p2 as u64, (end - p2) as u64, Default::default()), mem::ResourceHome::InPlace));
-    let spans = mem::resource_spans(p2 as u64, (end - p2) as u64).expect("not split");
-    assert!(mem::resource_spans(p2 as u64, 4096).is_none(), "one part is not split");
-    let shape: Vec<(u64, u64, bool)> = spans.iter().map(|s| (s.offset, s.len, matches!(s.home, mem::ResourceHome::Card))).collect();
-    let (s2, s3) = (size("p2") as u64, size("p3") as u64);
-    assert_eq!(shape, [(0, s2, false), (s2, s3, false), (s2 + s3, size("p4") as u64, false)]);
+    assert!(mem::resource_spans(p2 as u64, (end - p2) as u64).is_none(), "one home: not split");
+    let (sec, off) = mem::page_at(p2).expect("p2 mapped");
+    assert_eq!(off as usize, p2 - gh);
+    for va in [gh, v("p3"), v("p4"), end - PAGE] {
+        assert_eq!(mem::page_at(va), Some((sec, (va - gh) as u64)), "the graphics heap in address order at {va:#x}");
+    }
     let line = mem::memory_line();
     println!("{line}");
     for (name, c) in host::counters() {
