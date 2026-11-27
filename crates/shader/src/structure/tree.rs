@@ -3,7 +3,7 @@
 //! reached by leaving a block that ends just before it; a back edge continues the loop its
 //! target heads). An irreducible graph is refused by name.
 
-use super::thread::{Cond, Exit, Graph};
+use super::thread::{Act, Cond, Exit, Graph};
 
 /// An if's test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,8 +18,9 @@ pub enum Test {
 
 #[derive(Clone, Debug)]
 pub enum Node {
-    /// Instructions run in order: (index into the decoded code, the thread is active).
-    Code(Vec<(usize, bool)>),
+    /// Instructions run in order: (index into the decoded code, whether the thread is active
+    /// there: on, off, or its `act` bit at run time).
+    Code(Vec<(usize, Act)>),
     If { test: Test, then: Vec<Node>, els: Vec<Node> },
     /// A block: `Break(n)` to it leaves it.
     Block(Vec<Node>),
@@ -58,7 +59,8 @@ fn succ(g: &Graph, n: usize) -> Vec<usize> {
     }
 }
 
-pub fn structure(g: &Graph) -> Result<Vec<Node>, &'static str> {
+/// The tree, or the graph nodes of a cycle with more than one entry (an irreducible part).
+pub fn structure(g: &Graph) -> Result<Vec<Node>, Vec<usize>> {
     let n = g.nodes.len();
     // Reverse postorder from the entry (node 0).
     let mut order = Vec::new();
@@ -125,7 +127,26 @@ pub fn structure(g: &Graph) -> Result<Vec<Node>, &'static str> {
         for &p in &preds[v] {
             if rpo[p] >= rpo[v] {
                 if !dominates(v, p) {
-                    return Err("irreducible control flow");
+                    if std::env::var_os("STRUCTURE_DEBUG").is_some() {
+                        let first = |n: usize| g.nodes[n].insts.first().map(|x| x.0).unwrap_or(usize::MAX);
+                        eprintln!("irreducible: edge node {p} (inst {}, act {:?}) -> node {v} (inst {}, act {:?})", first(p), g.nodes[p].act, first(v), g.nodes[v].act);
+                    }
+                    // The cycle: what v reaches that also reaches p.
+                    let mut fwd = vec![false; n];
+                    let mut stack = vec![v];
+                    while let Some(x) = stack.pop() {
+                        if !std::mem::replace(&mut fwd[x], true) {
+                            stack.extend(succ(g, x));
+                        }
+                    }
+                    let mut back = vec![false; n];
+                    let mut stack = vec![p];
+                    while let Some(x) = stack.pop() {
+                        if !std::mem::replace(&mut back[x], true) {
+                            stack.extend(preds[x].iter().copied());
+                        }
+                    }
+                    return Err((0..n).filter(|&x| fwd[x] && back[x]).collect());
                 }
                 header[v] = true;
             }
