@@ -10,3 +10,4 @@
 //! launch registers: those are read from the programs and marked inferred.
 
 pub mod census;
+pub mod emit;
