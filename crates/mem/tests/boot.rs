@@ -170,15 +170,15 @@ fn the_boot_sequence_is_answered_without_a_stop() {
     unsafe { *(mem::page_bytes(sp[5]).unwrap().add(16) as *mut u64) = 0x5eed };
     assert_eq!(unsafe { *((v("gpu") + 3 * PAGE + 16) as *const u64) }, 0x5eed);
     assert_eq!(unsafe { *((lin + 5 * PAGE + 16) as *const u64) }, 0x5eed);
-    // The device resource the game lays over the graphics heap's last three parts: split, the
-    // tables and constants in place, the write-combined and cached parts on the card.
+    // The device resource the game lays over the graphics heap's last three parts: split by part,
+    // each part in place (coherent PC memory, as on the console; card-only homes wait on B-04).
     let (p2, end) = (v("p2"), v("p4") + size("p4"));
     assert!(matches!(mem::resource_made(p2 as u64, (end - p2) as u64, Default::default()), mem::ResourceHome::InPlace));
     let spans = mem::resource_spans(p2 as u64, (end - p2) as u64).expect("not split");
     assert!(mem::resource_spans(p2 as u64, 4096).is_none(), "one part is not split");
     let shape: Vec<(u64, u64, bool)> = spans.iter().map(|s| (s.offset, s.len, matches!(s.home, mem::ResourceHome::Card))).collect();
     let (s2, s3) = (size("p2") as u64, size("p3") as u64);
-    assert_eq!(shape, [(0, s2, false), (s2, s3, true), (s2 + s3, size("p4") as u64, true)]);
+    assert_eq!(shape, [(0, s2, false), (s2, s3, false), (s2 + s3, size("p4") as u64, false)]);
     let line = mem::memory_line();
     println!("{line}");
     for (name, c) in host::counters() {
