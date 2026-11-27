@@ -653,7 +653,12 @@ fn dis(key: &str) -> Result<(), String> {
 fn lift(out: &str) -> Result<(), String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
-    let progs = load_programs()?;
+    let mut progs = load_programs()?;
+    // LIFT_ONLY=key,key: lift just those, print each outcome, write no report or table.
+    let only = std::env::var("LIFT_ONLY").ok();
+    if let Some(o) = &only {
+        progs.retain(|(k, _)| o.split(',').any(|x| x == k));
+    }
     let dir = host::paths::cache_dir().join("shader");
     // Each program's root signature and packed input signature, from its container (joined
     // by layout hash).
@@ -679,7 +684,7 @@ fn lift(out: &str) -> Result<(), String> {
     let results: Mutex<Vec<(usize, Result<bool, String>)>> = Mutex::new(Vec::new());
     let used: Mutex<std::collections::BTreeMap<&'static str, usize>> = Mutex::new(Default::default());
     let voids = AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let threads = std::env::var("LIFT_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get().min(8)));
     std::thread::scope(|sc| {
         for _ in 0..threads {
             sc.spawn(|| {
@@ -688,6 +693,10 @@ fn lift(out: &str) -> Result<(), String> {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     let Some((key, p)) = progs.get(k) else { break };
                     let env = envs.get(key.as_str()).unwrap_or(&no_env);
+                    let trace = std::env::var_os("LIFT_TRACE").is_some();
+                    if trace {
+                        eprintln!("start {key}");
+                    }
                     let r = shader::lift::lift_with(key, p, env).and_then(|l| {
                         for o in &l.ops {
                             *used.lock().unwrap().entry(o).or_default() += 1;
@@ -702,6 +711,9 @@ fn lift(out: &str) -> Result<(), String> {
                         std::fs::write(dir.join("dxil").join(format!("{key}.dxil")), obj).map_err(|e| e.to_string())?;
                         Ok(signed)
                     });
+                    if trace {
+                        eprintln!("end {key}");
+                    }
                     results.lock().unwrap().push((k, r));
                 }
             });
@@ -709,6 +721,12 @@ fn lift(out: &str) -> Result<(), String> {
     });
     let mut results = results.into_inner().unwrap();
     results.sort_by_key(|r| r.0);
+    if only.is_some() {
+        for (k, r) in &results {
+            println!("{}	{:?}", progs[*k].0, r);
+        }
+        return Ok(());
+    }
     let mut reasons: std::collections::BTreeMap<String, Vec<&str>> = Default::default();
     let mut lifted = 0;
     // per stage: (programs, compiled, validated)
