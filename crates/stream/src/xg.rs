@@ -17,6 +17,7 @@ static COMPUTERS: host::Counter = host::Counter::new("xg: texture computers made
 static NOT_READ: host::Counter = host::Counter::new("xg: texture computers refused (a description layout does not read)");
 static LAYOUTS: host::Counter = host::Counter::new("xg: layouts filled (slot +0x10)");
 static COPIES: host::Counter = host::Counter::new("xg: levels copied into the console layout (slots +0x40, +0x48)");
+static SEPARATE: host::Counter = host::Counter::new("xg: levels copied into a buffer of their own (+0x48; where the game puts it next is not followed)");
 static TILINGS: host::Counter = host::Counter::new("xg: tilings answered (slot +0x50)");
 
 /// The description XG takes: the 0x34 bytes of D3D12_RESOURCE_DESC (X-390).
@@ -163,6 +164,7 @@ extern "system" fn copy_into(p: *mut c_void, base: *mut u8, plane: u32, sub: u32
         host::stop!("xg: a copy into a plane or subresource the texture does not have");
     };
     write(&c.shape, level, unsafe { base.add(off) }, src, row_pitch as usize);
+    crate::wire::xg_wrote(base as u64, &[sub]);
     S_OK
 }
 
@@ -175,6 +177,7 @@ extern "system" fn copy_level(p: *mut c_void, dst: *mut u8, plane: u32, sub: u32
         host::stop!("xg: a level copy of a plane or subresource the texture does not have");
     };
     write(&c.shape, level, dst, src, row_pitch as usize);
+    SEPARATE.hit();
     S_OK
 }
 
