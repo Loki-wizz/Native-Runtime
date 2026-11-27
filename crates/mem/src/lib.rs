@@ -15,6 +15,7 @@ mod card;
 mod homes;
 mod honest;
 mod pages;
+mod residue;
 mod resources;
 mod ring;
 mod streaming;
@@ -25,6 +26,7 @@ pub use card::{attach_device, write_only_heaps, WINDOW};
 pub use homes::{clear_home, gpu_address, home, set_home, GpuHome};
 pub use pages::{MapEvent, PAGE};
 pub use resources::{resource_made, resource_released, resource_spans, ResourceHome, Span};
+pub use residue::graphics_page_sent;
 pub use ring::{chunk_handed, ring_address, ring_flush, ring_home};
 pub use streaming::{on_pool, pool_page, pool_page_number, pool_windows, PoolEvent, PoolView, PoolWindows};
 
