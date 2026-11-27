@@ -300,7 +300,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
 
     // A game buffer over two of mem's parts (the graphics heap's device resource): two real
     // buffers behind one game object, resolved by offset.
-    let half = D3D12_RESOURCE_DESC { Width: 4096, ..buf };
+    let half = D3D12_RESOURCE_DESC { Width: 4096, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..buf };
     let parts: Vec<ID3D12Resource> = (0..2).map(|_| real_resource(committed(dev, D3D12_HEAP_TYPE_DEFAULT, &half, D3D12_RESOURCE_STATE_COMMON)).unwrap()).collect();
     let split_va = 0x5100_0000_0000u64;
     let split = wrap(Kind::Resource, parts[0].clone()) as P;
@@ -328,6 +328,10 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert_eq!((CBVS_RING.get(), views::remainder(table + 13 * 32)), (ring_before + 1, 4));
     // A raw view over the whole of it (X-216) is cut at its first part's end.
     assert_eq!(split_view(split, 0, 2048, 4), (parts[0].as_raw(), 0, 1024));
+    // A resource over two in-place parts (lane B from acd8b66: every graphics-heap part in place).
+    let made_inplace = wrap(Kind::Resource, parts[0].clone()) as P;
+    pre(made_inplace).at.store(0x5300_0000_0000, Relaxed);
+    let _ = pre(made_inplace).parts.set(parts.iter().enumerate().map(|(i, r)| Part { offset: i as u64 * 4096, len: 4096, res: r.clone(), res_off: 0, card: false }).collect());
     // make_parts as slot 133 calls it: a card part registered as its span's home, an in-place
     // part on its home's buffer at the home's offset; the card home goes with the resource.
     let made_va = 0x5200_0000_0000u64;
@@ -365,6 +369,8 @@ fn the_game_start_runs_through_our_tables_on_warp() {
             call!(list, 15, fn(P, u64, P, u64, u64), split, 4000, upload, 0, 200);
             let b = [transition(split, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)];
             call!(list, 26, fn(u32, *const [usize; 4]), 1, b.as_ptr());
+            // A UAV barrier on a resource whose parts are all in place still reaches every part.
+            call!(list, 26, fn(u32, *const [usize; 4]), 1, [[2usize, made_inplace as usize, 0, 0]].as_ptr());
             release_after_recorded(vec![retired.clone()]);
             assert_eq!(refs(&retired), before + 1);
             // The compute list starts its next recording, as the game's do each frame.

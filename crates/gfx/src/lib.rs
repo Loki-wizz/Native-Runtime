@@ -1767,7 +1767,8 @@ unsafe extern "system" fn list_set_pipeline(this: *mut c_void, p: *mut c_void) {
 /// Slot 26, ResourceBarrier: the barriers with their resources replaced by the real ones.
 unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D12_RESOURCE_BARRIER) {
     // A barrier is 32 bytes: type, flags, then resource pointers at 8 (and 16 for aliasing).
-    // A split resource's barrier is one per card part; its other parts are processor-visible
+    // A split resource's barrier is one per part: a UAV barrier goes to every part (shaders write
+    // the in-place parts too); a transition only to card parts, as the others are processor-visible
     // heaps' buffers shared with other resources, which keep their one state.
     let mut raw: Vec<[usize; 4]> = Vec::with_capacity(n as usize);
     for &w in unsafe { std::slice::from_raw_parts(b as *const [usize; 4], n as usize) } {
@@ -1777,7 +1778,8 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
             host::stop!("gfx: an aliasing barrier on a split resource");
         }
         if !aliasing && is_split(w[1] as *mut c_void) {
-            for p in pre(w[1] as *mut c_void).parts.get().unwrap().iter().filter(|p| p.card) {
+            let uav = w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_UAV.0 as u32;
+            for p in pre(w[1] as *mut c_void).parts.get().unwrap().iter().filter(|p| p.card || uav) {
                 w[1] = p.res.as_raw() as usize;
                 raw.push(w);
             }
