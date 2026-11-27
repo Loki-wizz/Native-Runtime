@@ -59,6 +59,21 @@ impl Dxc {
     }
 }
 
+impl Dxc {
+    /// DXC's text disassembly of a compiled container.
+    pub fn disassemble(&self, obj: &[u8]) -> Result<String, String> {
+        let buf = DxcBuffer { Ptr: obj.as_ptr() as _, Size: obj.len(), Encoding: 0 };
+        unsafe {
+            let r: IDxcResult = self.c.Disassemble(&buf).map_err(|e| format!("dxc: {e}"))?;
+            let mut name = None;
+            let mut t: Option<IDxcBlobUtf8> = None;
+            r.GetOutput(DXC_OUT_DISASSEMBLY, &mut name, &mut t).map_err(|e| e.to_string())?;
+            let t = t.ok_or("dxc: no disassembly")?;
+            Ok(String::from_utf8_lossy(std::slice::from_raw_parts(t.GetStringPointer().0, t.GetStringLength())).into_owned())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

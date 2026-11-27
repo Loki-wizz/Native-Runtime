@@ -20,6 +20,10 @@ pub const VERTEX: u32 = 1;
 pub struct Lifted {
     pub hlsl: String,
     pub profile: &'static str,
+    /// Instruction names the program used (for the report: which emitters are exercised).
+    pub ops: BTreeSet<&'static str>,
+    /// A pixel program with no colour output.
+    pub void: bool,
 }
 
 pub const DXC_ARGS: &[&str] = &["-Gis", "-denorm", "ftz", "-HV", "2021", "-Zi", "-Qembed_debug", "-O3"];
@@ -250,11 +254,16 @@ pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0 };
     let mut ended = false;
+    let mut ops = BTreeSet::new();
     for i in &code {
         if ended {
             return refuse("code after s_endpgm");
         }
         let name = i.name().ok_or_else(|| format!("{:?} opcode {} (undocumented)", i.enc, i.op))?;
+        if i.via_pc {
+            return refuse("code reached by computed jump");
+        }
+        ops.insert(name);
         writeln!(c.body, "#line {} \"console\"", i.off / 4 + 1).unwrap();
         match i.enc {
             Enc::Sopp => match name {
@@ -285,14 +294,17 @@ pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
     let mut h = String::new();
     writeln!(h, "// Lifted from console program {key} ({}). #line = console dword index + 1.", crate::census::STAGES[p.stage as usize]).unwrap();
     h.push_str(PKRTZ);
-    writeln!(h, "struct Out {{").unwrap();
-    for (d, _) in &c.outs {
-        writeln!(h, "    {d}").unwrap();
+    // A pixel program with no colour export (null export only) declares no colour output.
+    let void = c.outs.is_empty();
+    if void {
+        writeln!(h, "void main() {{").unwrap();
+    } else {
+        writeln!(h, "struct Out {{").unwrap();
+        for (d, _) in &c.outs {
+            writeln!(h, "    {d}").unwrap();
+        }
+        writeln!(h, "}};\nOut main() {{\n    Out o = (Out)0;").unwrap();
     }
-    if c.outs.is_empty() {
-        writeln!(h, "    float4 unused : SV_Target0;").unwrap();
-    }
-    writeln!(h, "}};\nOut main() {{\n    Out o = (Out)0;").unwrap();
     for v in &c.written_v {
         writeln!(h, "    uint v{v} = 0u;").unwrap();
     }
@@ -300,10 +312,8 @@ pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
         writeln!(h, "    uint s{s} = 0u;").unwrap();
     }
     h.push_str(&c.body);
-    writeln!(h, "    return o;\n}}").unwrap();
-    // A pixel program that exports nothing to a colour target still needs a declared output;
-    // `unused` stays 0 and its target is the pipeline's concern (null export).
-    Ok(Lifted { hlsl: h, profile: if p.stage == PIXEL { "ps_6_6" } else { "vs_6_6" } })
+    writeln!(h, "{}}}", if void { "" } else { "    return o;\n" }).unwrap();
+    Ok(Lifted { hlsl: h, profile: if p.stage == PIXEL { "ps_6_6" } else { "vs_6_6" }, ops, void })
 }
 
 #[cfg(test)]
@@ -316,15 +326,37 @@ mod tests {
 
     #[test]
     fn lifts_a_constant_pixel_program_and_refuses_an_input_read() {
-        // v_bfrev_b32 v0, 60 ; v_mov_b32 v1, 0 ; exp mrt0 (compr, en 0xc) v1:v0 ; s_endpgm
-        let p = prog(PIXEL, &[0x7e00_70bc, 0x7e02_0280, 0xf800_0c0c, 0x8080_0100, 0xbf81_0000, isa::S_CODE_END]);
+        // Synthetic: v_bfrev_b32 v2, 7 ; v_mov_b32 v3, 1.0 ; exp mrt1 (compr, en 0xc) v2:v3 ; s_endpgm
+        let p = prog(PIXEL, &[0x7e04_7087, 0x7e06_02f2, 0xf800_0c1c, 0x8080_0302, 0xbf81_0000, isa::S_CODE_END]);
         let l = lift("t", &p).unwrap();
-        assert!(l.hlsl.contains("v0 = reversebits(60u);"), "{}", l.hlsl);
-        assert!(l.hlsl.contains("o.o0 = float4(0.0f, 0.0f, f16tof32(v1 >> 0u), f16tof32(v1 >> 16u));"), "{}", l.hlsl);
+        assert!(l.hlsl.contains("v2 = reversebits(7u);"), "{}", l.hlsl);
+        assert!(l.hlsl.contains("v3 = 0x3f800000u;"), "{}", l.hlsl);
+        assert!(l.hlsl.contains("o.o1 = float4(0.0f, 0.0f, f16tof32(v3 >> 0u), f16tof32(v3 >> 16u));"), "{}", l.hlsl);
         let d = crate::dxc::Dxc::new().unwrap();
         d.compile(&l.hlsl, l.profile, DXC_ARGS).unwrap();
+        // Null export only: no colour output is declared.
+        let n = prog(PIXEL, &[0xf800_0890, 0x8080_8080, 0xbf81_0000, isa::S_CODE_END]);
+        let ln = lift("t", &n).unwrap();
+        assert!(ln.hlsl.contains("void main()") && !ln.hlsl.contains("SV_Target"), "{}", ln.hlsl);
+        d.compile(&ln.hlsl, ln.profile, DXC_ARGS).unwrap();
         // v_mov_b32 v0, v5 reads v5 before any write.
         let q = prog(PIXEL, &[0x7e00_0305, 0xbf81_0000, isa::S_CODE_END]);
         assert_eq!(lift("t", &q).err().unwrap(), "reads input register v5");
+    }
+
+    // Plan 7(c): the console's v_mad_f32 rounds the product, then the sum. The DXIL must keep a
+    // separate multiply and add, with no fast-math flags and no fused intrinsic.
+    #[test]
+    fn mad_stays_a_separate_multiply_and_add_in_dxil() {
+        // Synthetic: v_mov_b32 v1, 0.5 ; v_mov_b32 v2, 2.0 ; v_mov_b32 v3, -4.0 ;
+        // v_mad_f32 v4, v1, v2, v3 ; exp mrt0 v4 (en 1) ; s_endpgm
+        let p = prog(PIXEL, &[0x7e02_02f0, 0x7e04_02f4, 0x7e06_02f7, 0xd541_0004, 0x040e_0501, 0xf800_0801, 0x8080_8004, 0xbf81_0000, isa::S_CODE_END]);
+        let l = lift("t", &p).unwrap();
+        let d = crate::dxc::Dxc::new().unwrap();
+        // Constants would fold; make the inputs opaque to the optimiser through a wave intrinsic.
+        let h = l.hlsl.replace("v1 = 0x3f000000u;", "v1 = WaveReadLaneFirst(0x3f000000u);").replace("v2 = 0x40000000u;", "v2 = WaveReadLaneFirst(0x40000000u);").replace("v3 = 0xc0800000u;", "v3 = WaveReadLaneFirst(0xc0800000u);");
+        let dis = d.disassemble(&d.compile(&h, l.profile, DXC_ARGS).unwrap()).unwrap();
+        assert!(dis.contains(" fmul ") && dis.contains(" fadd "), "{dis}");
+        assert!(!dis.contains("fast") && !dis.contains("Fma") && !dis.contains("FMad"), "{dis}");
     }
 }

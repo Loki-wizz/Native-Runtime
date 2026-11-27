@@ -49,6 +49,8 @@ pub struct Inst {
     pub w: Vec<u32>,
     pub ext: Ext,
     pub lit: Option<u32>,
+    /// Reached only through a computed jump (see `decode`).
+    pub via_pc: bool,
 }
 
 impl Inst {
@@ -155,19 +157,16 @@ pub fn trailer(code: &[u8]) -> Vec<u32> {
     w[code_end(&w)..].iter().copied().filter(|&x| x != S_CODE_END).collect()
 }
 
-/// Decode every instruction reachable from the entry: straight on, and to each branch target,
-/// up to the program's `s_code_end` padding. Words no path reaches are data (the programs keep
-/// constant tables after their last `s_endpgm` and read them pc-relative). An encoding or
-/// opcode the guides do not name on a reached path is an error, never skipped. Sorted by offset.
-pub fn decode(code: &[u8]) -> Result<Vec<Inst>, DecodeError> {
-    let words = words(code);
-    let end = code_end(&words);
-    let mut seen = vec![false; end];
-    let mut out = Vec::new();
-    let mut work = vec![0usize];
+fn stops(i: &Inst) -> bool {
+    i.enc == Enc::Sopp && matches!(i.op, 1 | 2 | 27 | 30) || i.enc == Enc::Sop1 && i.op == 32
+}
+
+fn walk(words: &[u32], seen: &mut [bool], out: &mut Vec<Inst>, mut work: Vec<usize>, via_pc: bool) -> Result<(), DecodeError> {
+    let end = seen.len();
     while let Some(mut i) = work.pop() {
         while i < end && !seen[i] {
-            let ins = one(&words[..end], i)?;
+            let mut ins = one(&words[..end], i)?;
+            ins.via_pc = via_pc;
             for k in i..i + ins.w.len() {
                 if seen[k] {
                     return Err(DecodeError { off: k as u32 * 4, word: words[k], why: "paths overlap mid-instruction" });
@@ -177,7 +176,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<Inst>, DecodeError> {
             if let Some(t) = ins.branch_target() {
                 work.push(t as usize / 4);
             }
-            let stop = ins.enc == Enc::Sopp && matches!(ins.op, 1 | 2 | 27 | 30) || ins.enc == Enc::Sop1 && ins.op == 32;
+            let stop = stops(&ins);
             i += ins.w.len();
             out.push(ins);
             if stop {
@@ -186,6 +185,58 @@ pub fn decode(code: &[u8]) -> Result<Vec<Inst>, DecodeError> {
         }
         if i > end {
             return Err(DecodeError { off: end as u32 * 4, word: 0, why: "a path runs into the padding" });
+        }
+    }
+    Ok(())
+}
+
+/// Decode every instruction reachable from the entry: straight on, and to each branch target,
+/// up to the program's `s_code_end` padding. Words no path reaches are data (the programs keep
+/// constant tables after their last `s_endpgm` and read them pc-relative). A program that
+/// jumps by computed pc (`s_setpc_b64`, `s_swappc_b64`) can reach code no branch names (jump
+/// tables of `s_branch`es after an `s_endpgm`): there each unreached range is decoded straight
+/// on, and its longest prefix that decodes and ends in a jump or `s_endpgm` is taken as code
+/// (`via_pc`), the rest as data, until nothing changes. An encoding or opcode the guides do not
+/// name on a reached path is an error, never skipped. Sorted by offset.
+pub fn decode(code: &[u8]) -> Result<Vec<Inst>, DecodeError> {
+    let words = words(code);
+    let end = code_end(&words);
+    let mut seen = vec![false; end];
+    let mut out = Vec::new();
+    walk(&words, &mut seen, &mut out, vec![0], false)?;
+    if out.iter().any(|i| i.enc == Enc::Sop1 && matches!(i.op, 32 | 33)) {
+        loop {
+            let mut seeds = Vec::new();
+            let mut k = 0;
+            while k < end {
+                if seen[k] {
+                    k += 1;
+                    continue;
+                }
+                let (start, mut j, mut good) = (k, k, None);
+                while j < end && !seen[j] {
+                    match one(&words[..end], j) {
+                        Ok(ins) if j + ins.w.len() <= end && (j..j + ins.w.len()).all(|x| !seen[x]) => {
+                            j += ins.w.len();
+                            if stops(&ins) {
+                                good = Some(j);
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                if good.is_some() {
+                    seeds.push(start);
+                }
+                k = j.max(start + 1);
+                while k < end && !seen[k] && good.is_none() {
+                    k += 1;
+                }
+            }
+            if seeds.is_empty() {
+                break;
+            }
+            walk(&words, &mut seen, &mut out, seeds, true)?;
         }
     }
     out.sort_by_key(|i| i.off);
@@ -278,7 +329,7 @@ fn one(words: &[u32], i: usize) -> Result<Inst, DecodeError> {
     }
     let w = words.get(i..i + n).ok_or_else(|| err("instruction runs past the end"))?.to_vec();
     let lit = lit.then(|| w[n - 1]);
-    Ok(Inst { off, enc, op, w, ext, lit })
+    Ok(Inst { off, enc, op, w, ext, lit, via_pc: false })
 }
 
 #[cfg(test)]

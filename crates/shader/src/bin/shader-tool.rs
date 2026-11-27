@@ -113,6 +113,8 @@ fn lift(out: &str) -> Result<(), String> {
     }
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<(usize, Result<(), String>)>> = Mutex::new(Vec::new());
+    let used: Mutex<std::collections::BTreeMap<&'static str, usize>> = Mutex::new(Default::default());
+    let voids = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
     std::thread::scope(|sc| {
         for _ in 0..threads {
@@ -122,6 +124,12 @@ fn lift(out: &str) -> Result<(), String> {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     let Some((key, p)) = progs.get(k) else { break };
                     let r = shader::lift::lift(key, p).and_then(|l| {
+                        for o in &l.ops {
+                            *used.lock().unwrap().entry(o).or_default() += 1;
+                        }
+                        if l.void {
+                            voids.fetch_add(1, Ordering::Relaxed);
+                        }
                         std::fs::write(dir.join("hlsl").join(format!("{key}.hlsl")), &l.hlsl).map_err(|e| e.to_string())?;
                         let d = dxc.as_ref().map_err(|e| e.clone())?;
                         let obj = d.compile(&l.hlsl, l.profile, shader::lift::DXC_ARGS).map_err(|e| format!("DXC: {}", e.lines().next().unwrap_or("")))?;
@@ -156,12 +164,25 @@ Made by `shader-tool lift`. Regenerate, do not edit.
 - refused: {refused}
 - semantically checked (WARP or processor against the console program): 0 (no check exists yet)
 - DXC: {} with {}
+", results.len(), "1.9.2602.17 (PIX 2611.19 Agility SDK)", shader::lift::DXC_ARGS.join(" "));
+    o.push_str(&format!("
+## What the lifted programs use
 
-## Refusals by reason
+Pixel programs with no colour output (null export only, emitted as `void main`): {}. Instructions, by lifted programs using them; an emitter not listed here is not exercised by any lifted program yet.
+
+| instruction | programs |
+|---|---|
+", voids.load(Ordering::Relaxed)));
+    for (n, c) in used.into_inner().unwrap() {
+        o.push_str(&format!("| {n} | {c} |
+"));
+    }
+    o.push_str("
+## Refusals by reason (first reason met in each program)
 
 | reason | programs | e.g. |
 |---|---|---|
-", results.len(), "1.9.2602.17 (PIX 2611.19 Agility SDK)", shader::lift::DXC_ARGS.join(" "));
+");
     let mut rv: Vec<_> = reasons.into_iter().collect();
     rv.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
     for (why, ks) in rv {

@@ -217,6 +217,7 @@ pub fn report(progs: &[(String, Program)]) -> String {
     let mut insts = 0u64;
     let mut trailers: BTreeMap<usize, u64> = BTreeMap::new();
     let (mut data_progs, mut data_total) = (0u64, 0u64);
+    let (mut via_progs, mut via_total) = (0u64, 0u64);
     for (key, p) in progs {
         *trailers.entry(isa::trailer(&p.code).len()).or_default() += 1;
         by_stage[p.stage as usize] += 1;
@@ -242,6 +243,11 @@ pub fn report(progs: &[(String, Program)]) -> String {
             }
         };
         insts += code.len() as u64;
+        let vp = code.iter().filter(|i| i.via_pc).map(|i| i.w.len()).sum::<usize>();
+        if vp > 0 {
+            via_progs += 1;
+            via_total += vp as u64;
+        }
         let dw = isa::data_words(&p.code, &code);
         if dw > 0 {
             data_progs += 1;
@@ -280,6 +286,7 @@ pub fn report(progs: &[(String, Program)]) -> String {
     writeln!(o, "- proof the refusal can fire: the same programs with their first word made an unknown encoding were refused {corrupt_refused} times of {n}").unwrap();
     writeln!(o, "- instructions decoded: {insts}; distinct forms: {}", forms.len()).unwrap();
     writeln!(o, "- branch targets that do not land on an instruction start: {bad_targets}").unwrap();
+    writeln!(o, "- words reached only through computed jumps (jump tables): {via_total} in {via_progs} programs").unwrap();
     writeln!(o, "- words inside the code that no path from the entry reaches (inline constant data): {data_total} in {data_progs} programs").unwrap();
     writeln!(o, "- data after the code's `s_code_end` padding, in non-padding words (words: programs): {}", trailers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(", ")).unwrap();
     for (why, ks) in &refused {
