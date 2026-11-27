@@ -429,6 +429,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert!(real_of(lacking_pipe).is_null() && pre(lacking_pipe).lacks.get().is_some());
     assert_eq!(programs::MISSING_PIPELINES.get(), 1);
 
+    let mut stamp = Box::new(0u64);
     let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
     for frame in 1..=2u64 {
         assert!(call!(alloc, 8, fn() -> HRESULT,).is_ok());
@@ -493,6 +494,8 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         call!(list, 22, fn(u32, *const RECT), 1, &sc);
         let b = [transition(surface, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON)];
         call!(list, 26, fn(u32, *const [usize; 4]), 1, b.as_ptr());
+        // Slot 72 (X-439): an end-of-pipe timestamp to a game address, there once the card is past.
+        assert!(call!(list, 72, fn(usize, usize, usize, u32) -> HRESULT, &mut *stamp as *mut u64 as usize, 0, 0, 1).is_ok());
         assert!(call!(list, 9, fn() -> HRESULT,).is_ok());
 
         // The submission thread's order: a token, the lists, a signal, the frame wait, the present.
@@ -527,6 +530,8 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         unsafe { WaitForSingleObject(event, INFINITE) };
         assert_eq!(call!(fence, 8, fn() -> u64,), frame);
     }
+    // Frame 1's timestamp reached its address at frame 2's submit (after frame 1 completed).
+    assert_ne!(unsafe { std::ptr::read_volatile(&*stamp) }, 0, "the slot-72 timestamp was not copied to its address");
     let mut freq = 0u64;
     assert!(call!(queue, 18, fn(*mut u64) -> HRESULT, &mut freq).is_ok());
     assert!(freq > 0);
