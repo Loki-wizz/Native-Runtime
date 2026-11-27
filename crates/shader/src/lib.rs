@@ -5,6 +5,7 @@ pub mod container;
 pub mod dxc;
 pub mod isa;
 pub mod isa_ops;
+pub mod layout;
 pub mod lift;
 pub mod mask;
 pub mod pack;

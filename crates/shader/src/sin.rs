@@ -116,6 +116,48 @@ pub fn writes(i: &Inst) -> Vec<u32> {
     }
 }
 
+/// Scalar memory loads whose base register pair is still an input (unwritten) when they run:
+/// (base register, immediate byte offset, dwords loaded, buffer load?). These read the tables
+/// the user registers point at.
+pub fn input_loads(code: &[Inst]) -> Vec<(u32, u32, u32, bool)> {
+    // origin[r]: the input register r's value came from (through s_mov copies), if any.
+    let mut origin: [Option<u32>; 128] = std::array::from_fn(|r| Some(r as u32));
+    let mut out = Vec::new();
+    for i in code {
+        let name = i.name().unwrap_or("");
+        if i.enc == Enc::Smem {
+            let base = (i.w[0] & 0x3f) * 2;
+            let n = writes(i).len() as u32;
+            // The low half names the table (the high half is often set to a constant).
+            if let Some(b) = origin[base as usize].filter(|_| n > 0 && i.w[0] >> 14 & 1 == 0) {
+                out.push((b, i.f(52, 32), n, name.starts_with("s_buffer_")));
+            }
+        }
+        let copy = match (i.enc, name) {
+            (Enc::Sop1, "s_mov_b32") => Some((i.w[0] >> 16 & 0x7f, i.w[0] & 0xff, 1)),
+            (Enc::Sop1, "s_mov_b64") => Some((i.w[0] >> 16 & 0x7f, i.w[0] & 0xff, 2)),
+            _ => None,
+        };
+        let src: Vec<Option<u32>> = match copy {
+            Some((_, s, n)) => (0..n).map(|k| if s + k < 128 { origin[(s + k) as usize] } else { None }).collect(),
+            None => vec![],
+        };
+        for r in writes(i) {
+            if r < 128 {
+                origin[r as usize] = None;
+            }
+        }
+        if let Some((d, _, n)) = copy {
+            for k in 0..n {
+                if d + k < 128 {
+                    origin[(d + k) as usize] = src[k as usize];
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Scalar inputs: registers read before any write, in program order (control flow ignored).
 pub fn inputs(code: &[Inst]) -> Vec<u32> {
     let mut written = [false; 128];
