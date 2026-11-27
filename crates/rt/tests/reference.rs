@@ -229,34 +229,101 @@ impl Warp {
     /// numbers the pixel stage writes). Err: the pipeline was refused (linkage).
     /// A root signature of one root descriptor per buffer the lifted program declares, in
     /// order, each over an upload buffer holding `bytes`.
+    /// Textures (`TEX` texels square, RGBA32F) go through one-SRV tables; samplers through the
+    /// directly indexed sampler heap, every slot point-filtered with wrap addressing.
     fn bind(&self, bufs: &[Buf]) -> Bound {
         unsafe {
+            let ranges: Vec<D3D12_DESCRIPTOR_RANGE> = bufs
+                .iter()
+                .map(|b| D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 1, BaseShaderRegister: b.reg, RegisterSpace: b.space, OffsetInDescriptorsFromTableStart: 0 })
+                .collect();
             let params: Vec<D3D12_ROOT_PARAMETER> = bufs
                 .iter()
-                .map(|b| D3D12_ROOT_PARAMETER {
-                    ParameterType: if b.kind == 'b' { D3D12_ROOT_PARAMETER_TYPE_CBV } else { D3D12_ROOT_PARAMETER_TYPE_SRV },
-                    Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: b.reg, RegisterSpace: b.space } },
+                .zip(&ranges)
+                .map(|(b, r)| D3D12_ROOT_PARAMETER {
+                    ParameterType: if b.texture { D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE } else if b.kind == 'b' { D3D12_ROOT_PARAMETER_TYPE_CBV } else { D3D12_ROOT_PARAMETER_TYPE_SRV },
+                    Anonymous: if b.texture {
+                        D3D12_ROOT_PARAMETER_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: r } }
+                    } else {
+                        D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: b.reg, RegisterSpace: b.space } }
+                    },
                     ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
                 })
                 .collect();
-            let rs = D3D12_ROOT_SIGNATURE_DESC { NumParameters: params.len() as u32, pParameters: params.as_ptr(), Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT, ..Default::default() };
+            let flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+            let rs = D3D12_ROOT_SIGNATURE_DESC { NumParameters: params.len() as u32, pParameters: params.as_ptr(), Flags: flags, ..Default::default() };
             let mut blob: Option<ID3DBlob> = None;
             D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
             let blob = blob.unwrap();
             let root = self.dev.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())).unwrap();
-            let mut res = vec![];
-            for b in bufs {
-                let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
-                let mut r: Option<ID3D12Resource> = None;
-                self.dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &buffer_desc(b.bytes.len() as u64), D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r).unwrap();
-                let r = r.unwrap();
-                let mut p = std::ptr::null_mut();
-                r.Map(0, None, Some(&mut p)).unwrap();
-                std::ptr::copy_nonoverlapping(b.bytes.as_ptr(), p as *mut u8, b.bytes.len());
-                r.Unmap(0, None);
-                res.push((b.kind, r));
+            let heap = |ty, n| -> ID3D12DescriptorHeap { self.dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: ty, NumDescriptors: n, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }).unwrap() };
+            let views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, bufs.len().max(1) as u32);
+            let samplers = heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLERS as u32);
+            let sstep = self.dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as usize;
+            for k in 0..SAMPLERS {
+                let d = D3D12_SAMPLER_DESC {
+                    Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+                    AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                    AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                    AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                    MipLODBias: 0.0,
+                    MaxAnisotropy: 1,
+                    ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+                    BorderColor: [0.0; 4],
+                    MinLOD: 0.0,
+                    MaxLOD: f32::MAX,
+                };
+                self.dev.CreateSampler(&d, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: samplers.GetCPUDescriptorHandleForHeapStart().ptr + k * sstep });
             }
-            Bound { root, res }
+            let vstep = self.dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let mut res = vec![];
+            let mut keep = vec![];
+            for (k, b) in bufs.iter().enumerate() {
+                let up = |bytes: u64| {
+                    let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+                    let mut r: Option<ID3D12Resource> = None;
+                    self.dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &buffer_desc(bytes), D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r).unwrap();
+                    let r = r.unwrap();
+                    let mut p = std::ptr::null_mut();
+                    r.Map(0, None, Some(&mut p)).unwrap();
+                    std::ptr::copy_nonoverlapping(b.bytes.as_ptr(), p as *mut u8, b.bytes.len());
+                    r.Unmap(0, None);
+                    r
+                };
+                if !b.texture {
+                    res.push(Slot::Root(b.kind, up(b.bytes.len() as u64)));
+                    continue;
+                }
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: TEX as u64,
+                    Height: TEX,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                };
+                let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let mut t: Option<ID3D12Resource> = None;
+                self.dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut t).unwrap();
+                let t = t.unwrap();
+                let src = up(b.bytes.len() as u64);
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&src),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, Width: TEX, Height: TEX, Depth: 1, RowPitch: 16 * TEX } } },
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&t), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+                self.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                self.transition(&t, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                self.dev.CreateShaderResourceView(&t, None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + k * vstep });
+                res.push(Slot::Table(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: views.GetGPUDescriptorHandleForHeapStart().ptr + (k * vstep) as u64 }));
+                keep.push(t);
+                keep.push(src);
+            }
+            self.submit_and_wait();
+            Bound { root, res, heaps: [Some(views), Some(samplers)], _keep: keep }
         }
     }
 
@@ -398,34 +465,49 @@ struct Buf {
     kind: char,
     reg: u32,
     space: u32,
+    /// A 2D texture of TEX x TEX RGBA32F texels, rows packed, instead of a buffer.
+    texture: bool,
     bytes: Vec<u8>,
+}
+
+/// Texture side and sampler heap size of the check.
+const TEX: u32 = 16;
+const SAMPLERS: usize = 2048;
+
+enum Slot {
+    Root(char, ID3D12Resource),
+    Table(D3D12_GPU_DESCRIPTOR_HANDLE),
 }
 
 struct Bound {
     root: ID3D12RootSignature,
-    res: Vec<(char, ID3D12Resource)>,
+    res: Vec<Slot>,
+    heaps: [Option<ID3D12DescriptorHeap>; 2],
+    _keep: Vec<ID3D12Resource>,
 }
 
 impl Bound {
     fn set(&self, list: &ID3D12GraphicsCommandList) {
         unsafe {
+            list.SetDescriptorHeaps(&self.heaps);
             list.SetGraphicsRootSignature(&self.root);
-            for (k, (kind, r)) in self.res.iter().enumerate() {
-                if *kind == 'b' {
-                    list.SetGraphicsRootConstantBufferView(k as u32, r.GetGPUVirtualAddress());
-                } else {
-                    list.SetGraphicsRootShaderResourceView(k as u32, r.GetGPUVirtualAddress());
+            for (k, s) in self.res.iter().enumerate() {
+                match s {
+                    Slot::Root('b', r) => list.SetGraphicsRootConstantBufferView(k as u32, r.GetGPUVirtualAddress()),
+                    Slot::Root(_, r) => list.SetGraphicsRootShaderResourceView(k as u32, r.GetGPUVirtualAddress()),
+                    Slot::Table(h) => list.SetGraphicsRootDescriptorTable(k as u32, *h),
                 }
             }
         }
     }
 }
 
-/// The lifted program's buffer declarations: `ByteAddressBuffer n : register(tN, spaceS);` and
-/// `cbuffer n : register(bN, spaceS) { ... };`.
+/// The lifted program's buffer and texture declarations: `ByteAddressBuffer n : register(tN,
+/// spaceS);`, `Texture2D<float4> n : register(tN, spaceS);` and `cbuffer n : register(bN,
+/// spaceS) { ... };`.
 fn declared(hlsl: &str) -> Vec<(String, char, u32, u32)> {
     hlsl.lines()
-        .filter(|l| l.starts_with("ByteAddressBuffer ") || l.starts_with("cbuffer "))
+        .filter(|l| l.starts_with("ByteAddressBuffer ") || l.starts_with("cbuffer ") || l.starts_with("Texture2D<float4> "))
         .map(|l| {
             let name = l.split_whitespace().nth(1).unwrap().to_string();
             let r = &l[l.find("register(").unwrap() + 9..];
@@ -446,21 +528,33 @@ fn pattern(n: usize, bytes: usize) -> Vec<u8> {
 /// What a lifted program reads besides its inputs, given the same data on both sides: each
 /// declared buffer over its own pattern; on the console side, each user table's pointer in its
 /// user register, buffer descriptors (V#) at the layout's table dwords pointing at those buffers,
-/// root descriptors' addresses, and root constants in their user registers. Lane C's remainders
-/// and per-table starts are 0, so the host views start where the descriptors do.
+/// root descriptors' addresses, and root constants (small integers: they index heaps) in their
+/// user registers. 2D textures are TEX x TEX RGBA32F on both sides (a T# in the table; an SRV
+/// table on the host); every sampler is point-filtered with wrap addressing (a zeroed sampler
+/// heap; host point samplers), so sampling compares bit for bit. Lane C's remainders and
+/// per-table starts are 0, so the host views start where the descriptors do.
 /// Returns (user registers to set, console memory, the host's buffers).
 fn resources(l: &shader::lift::Lifted, p: &shader::store::Program, env: &shader::lift::Env) -> Result<(Vec<(usize, u32)>, reference::Memory, Vec<Buf>), String> {
     use shader::rootsig::Param;
-    if l.hlsl.contains("Texture") || l.hlsl.contains("DescriptorHeap") || l.hlsl.contains("RWByteAddressBuffer") {
-        return Err("images, heap views or writable buffers (not bound yet)".into());
+    let not_yet: Vec<&str> = [("Texture1D", "1D images"), ("Texture3D", "3D images"), ("Texture2DArray", "image arrays"), ("ResourceDescriptorHeap", "heap views"), ("RWByteAddressBuffer", "writable buffers")].iter().filter(|(k, _)| l.hlsl.contains(k)).map(|(_, n)| *n).collect();
+    if !not_yet.is_empty() {
+        return Err(format!("{} (not bound yet)", not_yet.join(", ")));
     }
     const SIZE: usize = 1 << 16;
     let mut bufs: Vec<Buf> = declared(&l.hlsl)
         .into_iter()
         .enumerate()
         .map(|(n, (name, kind, reg, space))| {
-            let bytes = if name.starts_with("lane_c_") { vec![0; SIZE] } else { pattern(n, SIZE) };
-            Buf { name, kind, reg, space, bytes }
+            let texture = name.starts_with("tx");
+            // Root constants are small integers: programs use them as heap indices.
+            let bytes = if name.starts_with("lane_c_") {
+                vec![0; SIZE]
+            } else if name.starts_with("rc") {
+                (0..SIZE as u32 / 4).flat_map(|j| (1 + (j * 37 + n as u32 * 11) % 61).to_le_bytes()).collect()
+            } else {
+                pattern(n, if texture { 16 * (TEX * TEX) as usize } else { SIZE })
+            };
+            Buf { name, kind, reg, space, texture, bytes }
         })
         .collect();
     let at = |n: usize| 0x10_0000u64 * (n as u64 + 1);
@@ -497,19 +591,40 @@ fn resources(l: &shader::lift::Lifted, p: &shader::store::Program, env: &shader:
     let mut tables = vec![vec![0u8; 4096]; spaces.len()];
     for b in &lay.bindings {
         let Some(&space) = spaces.get(b.table as usize) else { continue };
-        let name = match b.kind {
-            0x302 => format!("cb{}_{space}", b.register),
-            0x300 => format!("tb{}_{space}", b.register),
-            _ => continue,
-        };
-        let Some(n) = index(&bufs, name) else { continue };
-        // Buffer resource (RDNA 2 guide 8.1.8 table 37): base, stride 0, num_records = size,
-        // dst_sel XYZW, format 32_FLOAT, OOB_SELECT 3 (raw).
-        let v = [at(n) as u32, (at(n) >> 32) as u32 & 0xffff, SIZE as u32, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 3 << 28];
         let o = 4 * b.dword as usize;
+        let v: Vec<u32> = if let Some(n) = index(&bufs, format!("tx{}_{space}", b.register)).filter(|_| b.kind == 0x300) {
+            // Image resource (guide 8.2.10 table 45), as the executor reads it: base / 256,
+            // format 77 (32_32_32_32 float), width and height - 1, dst_sel XYZW, levels 0-0,
+            // SW mode 0 (linear).
+            let (base, m) = (at(n) >> 8, (TEX - 1) as u64);
+            let q0 = base | 77 << 52 | (m & 3) << 62;
+            let q1 = m >> 2 | m << 14 | (4 | 5 << 3 | 6 << 6 | 7 << 9) << 32;
+            vec![q0 as u32, (q0 >> 32) as u32, q1 as u32, (q1 >> 32) as u32, 0, 0, 0, 0]
+        } else {
+            let name = match b.kind {
+                0x302 => format!("cb{}_{space}", b.register),
+                0x300 => format!("tb{}_{space}", b.register),
+                _ => continue,
+            };
+            let Some(n) = index(&bufs, name) else { continue };
+            // Buffer resource (RDNA 2 guide 8.1.8 table 37): base, stride 0, num_records = size,
+            // dst_sel XYZW, format 32_FLOAT, OOB_SELECT 3 (raw).
+            vec![at(n) as u32, (at(n) >> 32) as u32 & 0xffff, SIZE as u32, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 3 << 28]
+        };
         for (k, d) in v.iter().enumerate() {
             tables[b.table as usize][o + 4 * k..o + 4 * k + 4].copy_from_slice(&d.to_le_bytes());
         }
+    }
+    if l.hlsl.contains("SamplerDescriptorHeap") {
+        if rs.flags & 0x800 == 0 {
+            return Err("samplers from a heap the root signature does not index".into());
+        }
+        // The heap pointers follow the root parameters' user registers, the view heap first
+        // (as the lifter places them). An all-zero S# is point filtering with wrap addressing
+        // (guide 8.2.11 table 46: filters 0 point, clamp 0 wrap), as the host's samplers are.
+        let r = base + rs.params.iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 }).sum::<u32>() + (rs.flags & 0x400 != 0) as u32;
+        sregs.push((r as usize, 0x2000_0000));
+        mem.map(0x2000_0000, vec![0; 16 * SAMPLERS]);
     }
     for (t, bytes) in tables.into_iter().enumerate() {
         let a = 0x1000_0000 + 0x1_0000 * t as u64;
@@ -560,6 +675,9 @@ fn lifted_programs_agree_with_the_reference_executor() {
     for (key, p) in &progs {
         let env = envs.get(key).unwrap_or(&no_env);
         let Ok(l) = shader::lift::lift_with(key, p, env) else { continue };
+        if std::env::var("REF_HLSL").is_ok_and(|k| k == *key) {
+            eprintln!("{}", l.hlsl);
+        }
         lifted += 1;
         if l.void {
             void += 1;
@@ -710,6 +828,6 @@ VS:
     }
     assert!(bad.is_empty(), "{bad:#?}");
     // A floor, so "unchecked" can never quietly swallow the programs that were checked before.
-    assert!(checked >= 270, "checked {checked} programs, fewer than the 270 checked before");
+    assert!(checked >= 468, "checked {checked} programs, fewer than the 468 checked before");
     assert!(checked_vs >= 60, "checked {checked_vs} vertex programs, fewer than the 60 checked before");
 }
