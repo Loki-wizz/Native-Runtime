@@ -2,6 +2,7 @@
 
 pub mod bcpack;
 pub mod inflate;
+pub mod layout;
 
 use std::ffi::c_void;
 
