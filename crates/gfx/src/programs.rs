@@ -25,6 +25,7 @@ const STAGES: [(usize, &str); 5] = [(0x10, "VS"), (0x28, "PS"), (0x40, "DS"), (0
 
 pub(crate) static PIPELINES: host::Counter = host::Counter::new("gfx: pipelines made (slot 86)");
 pub(crate) static MISSING_PIPELINES: host::Counter = host::Counter::new("gfx: pipelines with a program missing (made with no real pipeline: skip mode)");
+pub(crate) static REFUSED_PIPELINES: host::Counter = host::Counter::new("gfx: pipelines Direct3D 12 refused with converted programs (made with no real pipeline: skip mode)");
 pub(crate) static SKIPPED_DRAWS: host::Counter = host::Counter::new("gfx: draws skipped (program missing)");
 pub(crate) static SKIPPED_DISPATCHES: host::Counter = host::Counter::new("gfx: dispatches skipped (program missing)");
 
@@ -50,6 +51,9 @@ struct Missing {
     first_pipeline: u64,
     pipelines: u64,
     draws: u64,
+    /// Pipelines Direct3D 12 refused with this program converted (a linkage or binding fault in
+    /// the conversion, not a missing one).
+    refused: u64,
 }
 static MISSING: Mutex<Vec<Missing>> = Mutex::new(Vec::new());
 
@@ -69,9 +73,9 @@ fn hex(d: &[u8]) -> String {
 /// Write the work list: `<run>.missing-programs.tsv`, in order of first use.
 fn write_list(m: &[Missing]) {
     let Some(run) = std::env::var_os("VICTORY_RUN") else { return };
-    let mut text = String::from("order\tstage\tcontainer_digest\tcontainer_bytes\tfirst_pipeline\tpipelines\tdraws_skipped\tcache_key\tcontainer_hash\n");
+    let mut text = String::from("order\tstage\tcontainer_digest\tcontainer_bytes\tfirst_pipeline\tpipelines\tdraws_skipped\tcache_key\tcontainer_hash\trefused\n");
     for (i, x) in m.iter().enumerate() {
-        text += &format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", i + 1, x.stage, hex(&x.digest), x.bytes, x.first_pipeline, x.pipelines, x.draws, x.key, x.hash);
+        text += &format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", i + 1, x.stage, hex(&x.digest), x.bytes, x.first_pipeline, x.pipelines, x.draws, x.key, x.hash, x.refused);
     }
     let mut p = host::paths::logs_dir().join(&run);
     p.as_mut_os_string().push(".missing-programs.tsv");
@@ -91,12 +95,14 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
     s[8..16].copy_from_slice(&(real_root as u64).to_le_bytes());
     let mut keep = Vec::new();
     let mut lacks = Vec::new();
+    let mut all = Vec::new();
     for (off, stage) in STAGES {
         let (p, len) = (word(&s, off + 8) as usize, word(&s, off + 16) as usize);
         if p == 0 || len == 0 {
             continue;
         }
         let c = unsafe { std::slice::from_raw_parts(p as *const u8, len) };
+        all.push((stage, digest(c), len, c));
         match converted(c) {
             Some(dxil) => {
                 s[off + 8..off + 16].copy_from_slice(&(dxil.as_ptr() as u64).to_le_bytes());
@@ -115,28 +121,7 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
         }
         MISSING_PIPELINES.hit();
         host::meter::count("gfx: pipelines with a program missing", 1, false);
-        let mut m = MISSING.lock().unwrap();
-        let mut rows = Vec::new();
-        for (stage, d, len, c) in lacks {
-            let i = match m.iter().position(|x| x.digest == d && x.stage == stage) {
-                Some(i) => i,
-                None => {
-                    let key = match shader::cache::keys_for(c).as_slice() {
-                        [k] => k.clone(),
-                        [] => "-".into(),
-                        ks => format!("variants:{}", ks.len()),
-                    };
-                    let hash = shader::container::hash(c).map_or("-".into(), |h| hex(&h));
-                    m.push(Missing { stage, digest: d, bytes: len, key, hash, first_pipeline: n, pipelines: 0, draws: 0 });
-                    m.len() - 1
-                }
-            };
-            m[i].pipelines += 1;
-            rows.push(i);
-        }
-        // Rewritten at each such pipeline (counts exact if the run stops), and at presents.
-        write_list(&m);
-        return Err(Lacks(rows));
+        return Err(record(n, &lacks, false));
     }
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: s.len(), pPipelineStateSubobjectStream: s.as_mut_ptr() as *mut _ };
     let dev2: ID3D12Device2 = dev.cast().unwrap_or_else(|_| host::stop!("gfx: the device has no pipeline streams (ID3D12Device2)"));
@@ -144,9 +129,42 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
         Ok(p) => Ok(p),
         Err(e) => {
             host::log!("gfx: pipeline {n} failed: {e}");
-            host::stop!("gfx: a pipeline Direct3D 12 refused");
+            if !skip_missing() {
+                host::stop!("gfx: a pipeline Direct3D 12 refused");
+            }
+            // Skip mode: as a pipeline lacking its programs, each of them listed as refused.
+            REFUSED_PIPELINES.hit();
+            host::meter::count("gfx: pipelines refused with converted programs", 1, false);
+            Err(record(n, &all, true))
         }
     }
+}
+
+/// Add a pipeline's programs to the work list (as missing, or as converted but refused); their rows.
+fn record(n: u64, progs: &[(&'static str, [u8; 16], usize, &[u8])], refused: bool) -> Lacks {
+    let mut m = MISSING.lock().unwrap();
+    let mut rows = Vec::new();
+    for &(stage, d, len, c) in progs {
+        let i = match m.iter().position(|x| x.digest == d && x.stage == stage) {
+            Some(i) => i,
+            None => {
+                let key = match shader::cache::keys_for(c).as_slice() {
+                    [k] => k.clone(),
+                    [] => "-".into(),
+                    ks => format!("variants:{}", ks.len()),
+                };
+                let hash = shader::container::hash(c).map_or("-".into(), |h| hex(&h));
+                m.push(Missing { stage, digest: d, bytes: len, key, hash, first_pipeline: n, pipelines: 0, draws: 0, refused: 0 });
+                m.len() - 1
+            }
+        };
+        m[i].pipelines += 1;
+        m[i].refused += refused as u64;
+        rows.push(i);
+    }
+    // Rewritten at each such pipeline (counts exact if the run stops), and at presents.
+    write_list(&m);
+    Lacks(rows)
 }
 
 static FRAME_DRAWS: AtomicU64 = AtomicU64::new(0);

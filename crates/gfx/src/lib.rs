@@ -604,6 +604,7 @@ fn build(k: usize) -> Box<[usize]> {
             (61, dev_create_sampler as *const () as usize),
             (74, dev_register_page_pool as *const () as usize),
             (86, dev_create_pipeline as *const () as usize),
+            (67, probe::<67> as *const () as usize),
             (41, dev_create_command_signature as *const () as usize),
             (48, dev_create_queue_console as *const () as usize),
             (73, dev_create_list_console as *const () as usize),
@@ -1216,7 +1217,7 @@ unsafe extern "system" fn dev_allocation_info(out: *mut D3D12_RESOURCE_ALLOCATIO
         .into_iter()
         .map(|d| {
             let d1 = pc_desc1(&D3D12_RESOURCE_DESC1 { Flags: d.Flags, ..Default::default() });
-            D3D12_RESOURCE_DESC { Flags: d1.Flags, ..d }
+            D3D12_RESOURCE_DESC { Flags: d1.Flags, Layout: pc_layout(d.Dimension, d.Layout), ..d }
         })
         .collect();
     unsafe { *out = typed::<ID3D12Device>(this).GetResourceAllocationInfo(0, &ds) };
@@ -1339,6 +1340,10 @@ fn give_hooked(o: *mut Obj, real: &ID3D12Resource, hooked: Option<(usize, u64)>)
 unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, desc: *const D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, clear: *const D3D12_CLEAR_VALUE, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     note(Kind::Resource, riid);
     let mut real = std::ptr::null_mut();
+    let pd = unsafe { *desc };
+    let flags1 = pc_desc1(&D3D12_RESOURCE_DESC1 { Flags: pd.Flags, ..Default::default() }).Flags;
+    let pd = D3D12_RESOURCE_DESC { Flags: flags1, Layout: pc_layout(pd.Dimension, pd.Layout), ..pd };
+    let desc = &pd as *const D3D12_RESOURCE_DESC;
     let hr = unsafe {
         let (v, r) = pc::<ID3D12Device>(this);
         (v.CreateCommittedResource)(r, props, flags, desc, state, clear, &ID3D12Resource::IID, &mut real)
@@ -1378,10 +1383,24 @@ fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
             host::log!("gfx: console resource flags {extra:#x} dropped (no PC meaning)");
         }
     }
-    // exe: X-346..X-349. Console texture layouts are 0x100 | the console's tiling mode; on the PC the
-    // driver picks the layout.
-    let layout = if d.Layout.0 >= 0x100 { D3D12_TEXTURE_LAYOUT_UNKNOWN } else { d.Layout };
-    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(d.Flags.0 & PC_RESOURCE_FLAGS), Layout: layout, ..*d }
+    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(d.Flags.0 & PC_RESOURCE_FLAGS), Layout: pc_layout(d.Dimension, d.Layout), ..*d }
+}
+
+// exe: X-346..X-349
+/// A texture's layout on the PC: the console's (0x100 | its tiling mode, and the small values the
+/// game writes after asking XG) mean its own tiling, which the PC driver chooses itself; a
+/// buffer keeps row-major.
+fn pc_layout(dim: D3D12_RESOURCE_DIMENSION, l: D3D12_TEXTURE_LAYOUT) -> D3D12_TEXTURE_LAYOUT {
+    if dim == D3D12_RESOURCE_DIMENSION_BUFFER || l == D3D12_TEXTURE_LAYOUT_UNKNOWN {
+        return l;
+    }
+    static SEEN: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap();
+    if !seen.contains(&l.0) {
+        seen.push(l.0);
+        host::log!("gfx: console texture layout {:#x} made the driver's choice", l.0);
+    }
+    D3D12_TEXTURE_LAYOUT_UNKNOWN
 }
 
 // exe: X-215
@@ -1569,7 +1588,11 @@ fn tell_gpu_use(u: GpuUse) {
 enum AtHome {
     Buffer(mem::GpuHome),
     Texture(ID3D12Resource),
+    /// Skip mode (diag): a texture view at an address with no texture there, made a null view.
+    NoTexture,
 }
+
+static NULL_TEXTURE_VIEWS: host::Counter = host::Counter::new("gfx: texture views at an address with no texture there (null views: skip mode)");
 
 /// The home of a view at a game address, given the description of what lies there (lane E is
 /// told first for the streaming window).
@@ -1595,8 +1618,13 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64) -> AtHome {
     match mem::home(addr) {
         Some(h) if h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == r.Dimension => AtHome::Texture(h.resource),
         h => {
-            host::log!("gfx: a texture view at {addr:#x} ({}x{} format {}): home {:?}", r.Width, r.Height, r.Format.0, h.map(|h| (h.offset, unsafe { h.resource.GetDesc() }.Dimension.0)));
-            host::stop!("gfx: a texture view at a GPU address whose home is not that texture");
+            host::log!("gfx: a texture view at {addr:#x} ({}x{} format {} layout {:#x}): home {:?}", r.Width, r.Height, r.Format.0, r.Layout.0, h.map(|h| (h.offset, unsafe { h.resource.GetDesc() }.Dimension.0)));
+            if !programs::skip_missing() {
+                host::stop!("gfx: a texture view at a GPU address whose home is not that texture");
+            }
+            NULL_TEXTURE_VIEWS.hit();
+            host::meter::count("gfx: texture views with no texture (null views)", 1, true);
+            AtHome::NoTexture
         }
     }
 }
@@ -1625,6 +1653,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
             unsafe { dev.CreateShaderResourceView(&home.resource, Some(&raw_srv(first, n)), h) }
         }
         AtHome::Texture(t) => unsafe { dev.CreateShaderResourceView(&t, Some(&v), h) },
+        AtHome::NoTexture => unsafe { dev.CreateShaderResourceView(None, Some(&D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format(v.Format), ..v }), h) },
     }
 }
 
@@ -1656,6 +1685,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             unsafe { dev.CreateUnorderedAccessView(&home.resource, None, Some(&raw_uav(first, n)), h) }
         }
         AtHome::Texture(t) => unsafe { dev.CreateUnorderedAccessView(&t, None, Some(&v), h) },
+        AtHome::NoTexture => unsafe { dev.CreateUnorderedAccessView(None, None, Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(v.Format), ..v }), h) },
     }
 }
 
@@ -1733,6 +1763,11 @@ static STREAMED_BARRIERS: host::Counter = host::Counter::new("gfx: barriers drop
 // facts table, from which converted shaders index and convert themselves.
 
 static RAW_VIEWS: host::Counter = host::Counter::new("gfx: buffer views made raw over their bytes (with remainder and facts)");
+
+/// A null view needs a format (a typeless one is refused): the view's own, else R8G8B8A8.
+fn pc_format(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
+    if f.0 == 0 { windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM } else { f }
+}
 
 /// A buffer view's element bytes (raw 4, structured its stride, typed its format's).
 fn srv_elem(v: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
