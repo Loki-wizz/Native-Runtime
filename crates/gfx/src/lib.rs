@@ -1302,14 +1302,12 @@ static ALLOCATION_INFO: host::Counter = host::Counter::new("gfx: resource alloca
 /// resources made there are the PC's.
 unsafe extern "system" fn dev_allocation_info(out: *mut D3D12_RESOURCE_ALLOCATION_INFO, this: *mut c_void, _mask: u32, n: u32, descs: *const D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
     ALLOCATION_INFO.hit();
-    let ds: Vec<D3D12_RESOURCE_DESC> = unsafe { params(descs, n) }
+    let ds1: Vec<D3D12_RESOURCE_DESC1> = unsafe { params(descs, n) }
         .into_iter()
-        .map(|d| {
-            let d1 = pc_desc1(&D3D12_RESOURCE_DESC1 { Flags: d.Flags, Format: d.Format, Dimension: d.Dimension, ..Default::default() });
-            D3D12_RESOURCE_DESC { Flags: d1.Flags, Layout: pc_layout(d.Dimension, d.Layout), ..d }
-        })
+        .map(|d| pc_desc1(&D3D12_RESOURCE_DESC1 { Dimension: d.Dimension, Alignment: d.Alignment, Width: d.Width, Height: d.Height, DepthOrArraySize: d.DepthOrArraySize, MipLevels: d.MipLevels, Format: d.Format, SampleDesc: d.SampleDesc, Layout: d.Layout, Flags: d.Flags, ..Default::default() }))
         .collect();
-    unsafe { *out = typed::<ID3D12Device>(this).GetResourceAllocationInfo(0, &ds) };
+    let ds: Vec<D3D12_RESOURCE_DESC> = ds1.iter().map(|d| GameDesc::of1(d).0).collect();
+    unsafe { *out = allocation_of(typed::<ID3D12Device>(this), &ds1) };
     // A texture stream reads in the console layout: the console's own size (the game packs its
     // textures by it); the rest keep the PC's answer.
     if let (Some(f), [d]) = (CONSOLE_SIZE.get(), unsafe { params(descs, n) }.as_slice()) {
@@ -1515,20 +1513,72 @@ fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
         }
     }
     let mut flags = d.Flags.0 & PC_RESOURCE_FLAGS;
-    // The console's depth and stencil surfaces may also be unordered-access; the PC's may not.
-    // The flag goes (counted); an unordered view of one is then a debug-layer stop by name.
-    if flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 && DEPTH_STENCIL_FORMATS.contains(&d.Format.0) {
-        if DEPTH_UAV_DROPPED.hit() == 1 {
-            host::log!("gfx: a depth or stencil texture (format {}) asked for unordered access: dropped (the PC has none)", d.Format.0);
+    // What this card allows the format (caps): the console lets more formats be targets or be
+    // written by shaders. A flag the format can take directly or through a same-size cast (the
+    // castable list every texture is made with) stays; one it cannot take at all goes, named and
+    // counted per format, and a view that needs it is then a debug-layer stop by name.
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && d.Dimension.0 != 0 {
+        let depth = flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0;
+        for (flag, need, what) in [
+            (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0, "unordered access"),
+            (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0, D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0, "render target"),
+        ] {
+            if flags & flag != 0 && !caps::allows(d.Format, depth, need) {
+                caps::dropped(d.Format, what);
+                flags &= !flag;
+            }
         }
-        flags &= !D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
     }
     D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(flags), Layout: pc_layout(d.Dimension, d.Layout), ..*d }
 }
 
-/// Depth and stencil formats (typeless families and their depth and stencil views).
-const DEPTH_STENCIL_FORMATS: [i32; 10] = [19, 20, 21, 22, 40, 44, 45, 46, 47, 55];
-static DEPTH_UAV_DROPPED: host::Counter = host::Counter::new("gfx: depth or stencil textures asking for unordered access (flag dropped: the PC has none)");
+/// What this card allows each format, asked once per format (CheckFeatureSupport).
+mod caps {
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    static SUPPORT: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
+    static DROPPED: Mutex<Vec<(i32, &'static str)>> = Mutex::new(Vec::new());
+    pub(super) static FLAGS_DROPPED: host::Counter = host::Counter::new("gfx: texture flags a format cannot take on this card, dropped (named per format in the log)");
+
+    fn support1(f: DXGI_FORMAT) -> i32 {
+        let mut g = SUPPORT.lock().unwrap();
+        if let Some(&(_, s)) = g.iter().find(|(k, _)| *k == f.0) {
+            return s;
+        }
+        let mut q = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: f, ..Default::default() };
+        let s = match device() {
+            Some(d) if unsafe { d.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &mut q as *mut _ as *mut c_void, std::mem::size_of_val(&q) as u32) }.is_ok() => q.Support1.0,
+            _ => return -1,
+        };
+        g.push((f.0, s));
+        s
+    }
+
+    /// Whether the card lets `f`, or a format it is made castable to, have `need`.
+    pub(super) fn allows(f: DXGI_FORMAT, depth: bool, need: i32) -> bool {
+        support1(f) & need != 0 || castable_formats(f, depth).into_iter().any(|c| support1(c) & need != 0)
+    }
+
+    pub(super) fn dropped(f: DXGI_FORMAT, what: &'static str) {
+        FLAGS_DROPPED.hit();
+        let mut g = DROPPED.lock().unwrap();
+        if !g.contains(&(f.0, what)) {
+            g.push((f.0, what));
+            host::log!("gfx: format {} cannot be a {what} on this card, directly or by a same-size cast: the flag is dropped", f.0);
+        }
+    }
+}
+
+/// Size and alignment of textures as gfx makes them (with their castable formats), buffers as is.
+fn allocation_of(dev: &ID3D12Device, ds: &[D3D12_RESOURCE_DESC1]) -> D3D12_RESOURCE_ALLOCATION_INFO {
+    let casts: Vec<Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT>> = ds.iter().map(casts).collect();
+    let counts: Vec<u32> = casts.iter().map(|c| c.len() as u32).collect();
+    let ptrs: Vec<*const windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> = casts.iter().map(|c| cast_ptr(c)).collect();
+    match dev.cast::<ID3D12Device12>() {
+        Ok(d12) => unsafe { d12.GetResourceAllocationInfo3(0, ds.len() as u32, ds.as_ptr(), Some(counts.as_ptr()), Some(ptrs.as_ptr()), None) },
+        Err(_) => host::stop!("gfx: no ID3D12Device12 (castable sizes need GetResourceAllocationInfo3)"),
+    }
+}
 
 // exe: X-346..X-349
 /// A texture's layout on the PC: the console's (0x100 | its tiling mode, and the small values the
@@ -1571,7 +1621,7 @@ unsafe extern "system" fn dev_create_committed3(this: *mut c_void, props: *const
             d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, p.Type.0, layout.0);
         return hr;
     }
-    let hooked = hook_memory(p.Type, unsafe { dev.GetResourceAllocationInfo2(0, 1, &d, None) }.SizeInBytes);
+    let hooked = hook_memory(p.Type, allocation_of(&dev.cast().unwrap(), &[d]).SizeInBytes);
     let res = unsafe { ID3D12Resource::from_raw(real) };
     let o = wrap(Kind::Resource, res.clone());
     let _ = pre(o as *mut c_void).game_desc.set(game);
@@ -2312,7 +2362,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
         Ok(d) => d,
         Err(e) => return e.code(),
     };
-    let len = unsafe { dev.GetResourceAllocationInfo2(0, 1, &d, None) }.SizeInBytes;
+    let len = allocation_of(&dev.cast().unwrap(), &[d]).SizeInBytes;
     if let Some(&(lo, hi, f)) = GPU_USE.get() {
         if (lo..hi).contains(&va) {
             // The game's own description (console layout and flags: stream places the levels by them).
@@ -2717,8 +2767,8 @@ unsafe extern "system" fn resource_map(this: *mut c_void, sub: u32, range: *cons
         let r = (!range.is_null()).then(|| unsafe { ((*range).Begin, (*range).End) });
         let arm = if p.streamed.load(Relaxed) { "streamed" } else if p.own_home.load(Relaxed) != 0 { "in-place (own card home)" } else if p.at.load(Relaxed) != 0 { "at an address (card or upload placed)" } else if p.hooked.load(Relaxed) != 0 { "committed (hooked memory)" } else { "committed" };
         let d = p.game_desc.get().map(|g| g.0).unwrap_or_else(|| unsafe { typed::<ID3D12Resource>(this).GetDesc() });
-        host::log!("gfx: the processor maps a texture (subresource {sub}, range {r:x?}) at a game address {:#x}: made {arm}; game desc dim {} {}x{}x{} levels {} format {} layout {:#x} flags {:#x}",
-            p.at.load(Relaxed), d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0, d.Flags.0);
+        host::log!("gfx: the processor maps a texture (subresource {sub}, range {r:x?}, from {:#x}) at a game address {:#x}: made {arm}; game desc dim {} {}x{}x{} levels {} format {} layout {:#x} flags {:#x}",
+            caller(), p.at.load(Relaxed), d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0, d.Flags.0);
         host::stop!("gfx: the processor maps a texture (its bytes are at the console's XG offsets: a conversion is needed, X-393)");
     }
     // A split resource is the game's own memory where the processor reaches it.
