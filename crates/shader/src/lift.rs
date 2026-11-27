@@ -1229,8 +1229,18 @@ fn fma_mix(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let neg = i.f(63, 61);
     let mut a = Vec::new();
     for k in 0..3 {
-        let x = c.src(i.f(40 + 9 * k, 32 + 9 * k), i.lit)?;
-        let v = if hi >> k & 1 == 1 { format!("f16tof32({x} >> {}u)", 16 * (opsel >> k & 1)) } else { format!("ftz(asfloat({x}))") };
+        let code = i.f(40 + 9 * k, 32 + 9 * k);
+        let x = c.src(code, i.lit)?;
+        // Guide 6.2 (operands 240-248): inline floats are half-precision values for an f16
+        // source (OPSEL then has nothing to select; inferred).
+        const HALF: [u32; 9] = [0x3800, 0xb800, 0x3c00, 0xbc00, 0x4000, 0xc000, 0x4400, 0xc400, 0x3118];
+        let v = if hi >> k & 1 == 1 && (240..=248).contains(&code) {
+            format!("f16tof32(0x{:04x}u)", HALF[(code - 240) as usize])
+        } else if hi >> k & 1 == 1 {
+            format!("f16tof32({x} >> {}u)", 16 * (opsel >> k & 1))
+        } else {
+            format!("ftz(asfloat({x}))")
+        };
         let v = if abs >> k & 1 == 1 { format!("abs({v})") } else { v };
         a.push(if neg >> k & 1 == 1 { format!("(-{v})") } else { v });
     }
