@@ -4,7 +4,8 @@
 //! - after the game's parameters come, first, one root constant per table that holds constant
 //!   buffers, in table order, at b0 in REMAINDER_SPACE: the table's host start, so a converted
 //!   shader reads view `i` of the table's remainder at `starts[k] + i`;
-//! - then the remainder table itself, a root SRV at t0 in REMAINDER_SPACE.
+//! - then the remainder table itself, a root SRV at t0 in REMAINDER_SPACE, and the view facts
+//!   table (views.rs, FACT_WORDS per host slot, same index), a root SRV at t1.
 
 use crate::params;
 use crate::views::REMAINDER_SPACE;
@@ -20,6 +21,8 @@ pub const CONSTANT_SPACE: u32 = 1000;
 pub(crate) struct RootInfo {
     /// The remainder table's parameter.
     pub remainder: Option<u32>,
+    /// The view facts table's parameter (t1).
+    pub facts: Option<u32>,
     /// The table starts' root-constant parameter.
     pub starts: Option<u32>,
     /// Per parameter: its place among the starts (the tables that hold constant buffers).
@@ -125,11 +128,13 @@ fn extend(list: Vec<Param>) -> (Vec<D3D12_ROOT_PARAMETER1>, Vec<Vec<D3D12_DESCRI
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         });
     }
-    out.push(D3D12_ROOT_PARAMETER1 {
-        ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
-        Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 0, RegisterSpace: REMAINDER_SPACE, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE } },
-        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-    });
+    for register in [0, 1] {
+        out.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: register, RegisterSpace: REMAINDER_SPACE, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+    }
     (out, keep)
 }
 
@@ -194,7 +199,8 @@ pub(crate) fn info(blob: &[u8]) -> RootInfo {
         for (i, p) in params(r.pParameters, r.NumParameters).iter().enumerate() {
             let mut constants = false;
             match p.ParameterType {
-                D3D12_ROOT_PARAMETER_TYPE_SRV if p.Anonymous.Descriptor.RegisterSpace == REMAINDER_SPACE => info.remainder = Some(i as u32),
+                D3D12_ROOT_PARAMETER_TYPE_SRV if p.Anonymous.Descriptor.RegisterSpace == REMAINDER_SPACE && p.Anonymous.Descriptor.ShaderRegister == 0 => info.remainder = Some(i as u32),
+                D3D12_ROOT_PARAMETER_TYPE_SRV if p.Anonymous.Descriptor.RegisterSpace == REMAINDER_SPACE => info.facts = Some(i as u32),
                 D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS if p.Anonymous.Constants.RegisterSpace == REMAINDER_SPACE => info.starts = Some(i as u32),
                 D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
                     let t = p.Anonymous.DescriptorTable;

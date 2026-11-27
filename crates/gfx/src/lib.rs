@@ -28,7 +28,7 @@ mod roots;
 mod stamps;
 mod views;
 pub use roots::CONSTANT_SPACE;
-pub use views::{copy_descriptor, host_slot_of, set_view_ring, REMAINDER_SPACE};
+pub use views::{copy_descriptor, host_slot_of, set_view_ring, FACT_WORDS, REMAINDER_SPACE};
 #[cfg(test)]
 mod tests;
 
@@ -1061,6 +1061,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     };
     if addr == 0 {
         views::set_remainder(game, 0);
+        views::set_facts(game, [0; FACT_WORDS]);
         return unsafe { dev.CreateShaderResourceView(None, Some(&raw(0, 0)), h) };
     }
     // Constants in the graphics heap's chunks are read from their ring place (lane B, PLAN 5).
@@ -1086,12 +1087,15 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     }
     CBVS.hit();
     views::set_remainder(game, rem);
+    views::set_facts(game, [3, 4, bytes.div_ceil(4), bytes, 0, 0x1688, 1, 0]);
     let d = raw((home.offset - rem as u64) / 4, (rem + bytes).div_ceil(4).max(1));
     unsafe { dev.CreateShaderResourceView(&home.resource, Some(&d), h) };
 }
 
 unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     views::set_remainder(h.ptr, 0);
+    let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
+    views::set_facts(h.ptr, srv_facts(rd, unsafe { desc.as_ref() }));
     let _shown = Shown(h.ptr);
     let h = dest(h);
     unsafe {
@@ -1110,6 +1114,8 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
 }
 unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     views::set_remainder(h.ptr, 0);
+    let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
+    views::set_facts(h.ptr, uav_facts(rd, unsafe { desc.as_ref() }));
     let _shown = Shown(h.ptr);
     let h = dest(h);
     unsafe {
@@ -1436,6 +1442,48 @@ fn format_bytes(f: u32) -> Option<u64> {
         _ => return None,
     })
 }
+/// A shader-resource view's facts (views.rs, agreed with lane D) from its description and its
+/// resource's (either may be missing: a default view, a null view).
+fn srv_facts(r: Option<D3D12_RESOURCE_DESC>, v: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> [u32; FACT_WORDS] {
+    let Some(r) = r else { return [0; FACT_WORDS] };
+    let format = v.map_or(r.Format.0 as u32, |v| v.Format.0 as u32);
+    let map = v.map_or(0x1688, |v| v.Shader4ComponentMapping);
+    if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        let (elem, n, flags) = match v {
+            Some(v) => {
+                let b = unsafe { v.Anonymous.Buffer };
+                let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+                let elem = if raw { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride } else { format_bytes(format).unwrap_or(0) as u32 };
+                (elem, b.NumElements, raw as u32 | ((b.StructureByteStride != 0) as u32) << 1)
+            }
+            None => (1, r.Width as u32, 0),
+        };
+        return [1, elem, n, elem.wrapping_mul(n), format, map, flags, 0];
+    }
+    // The mip fields lead every texture form's union (Texture2DMS has none: zeros).
+    let (most, levels) = v.map_or((0, r.MipLevels as u32), |v| unsafe { std::ptr::read_unaligned(&v.Anonymous as *const _ as *const (u32, u32)) });
+    [2, format, r.Width as u32, r.Height, r.DepthOrArraySize as u32, if levels == u32::MAX { r.MipLevels as u32 - most } else { levels }, most, map]
+}
+/// An unordered-access view's facts (views.rs).
+fn uav_facts(r: Option<D3D12_RESOURCE_DESC>, v: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) -> [u32; FACT_WORDS] {
+    let Some(r) = r else { return [0; FACT_WORDS] };
+    let format = v.map_or(r.Format.0 as u32, |v| v.Format.0 as u32);
+    if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        let (elem, n, flags) = match v {
+            Some(v) => {
+                let b = unsafe { v.Anonymous.Buffer };
+                let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+                let elem = if raw { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride } else { format_bytes(format).unwrap_or(0) as u32 };
+                (elem, b.NumElements, raw as u32 | ((b.StructureByteStride != 0) as u32) << 1)
+            }
+            None => (1, r.Width as u32, 0),
+        };
+        return [0x101, elem, n, elem.wrapping_mul(n), format, 0x1688, flags, 0];
+    }
+    let slice = v.map_or(0, |v| unsafe { std::ptr::read_unaligned(&v.Anonymous as *const _ as *const u32) });
+    [0x102, format, r.Width as u32, r.Height, r.DepthOrArraySize as u32, 1, slice, 0x1688]
+}
+
 fn buffer_elem(format: u32) -> u64 {
     format_bytes(format).unwrap_or_else(|| {
         host::log!("gfx: a typed buffer view of format {format} over a split resource");
@@ -1548,11 +1596,13 @@ fn buffer_at(home: &mem::GpuHome, addr: u64, first: u64, n: u32, elem: u64) -> (
 /// (PLAN section 6) becomes a view over the address's home at the home's offset.
 unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOURCE_DESC, view: *const D3D12_SHADER_RESOURCE_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     VIEWS_AT.hit();
+    let game = h.ptr;
     views::set_remainder(h.ptr, 0);
     let _shown = Shown(h.ptr);
     let h = dest(h);
     let dev = unsafe { typed::<ID3D12Device>(this) };
     let (r, mut v) = unsafe { (*res, *view) };
+    views::set_facts(game, srv_facts(Some(r), Some(&v)));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
     match home_at(&r, addr) {
         AtHome::Buffer(home) => {
@@ -1572,12 +1622,14 @@ static UAVS_AT: host::Counter = host::Counter::new("gfx: unordered-access views 
 /// u64 GPU address.
 unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOURCE_DESC, view: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     UAVS_AT.hit();
+    let game = h.ptr;
     views::set_remainder(h.ptr, 0);
     let _shown = Shown(h.ptr);
     let h = dest(h);
     let dev = unsafe { typed::<ID3D12Device>(this) };
     let (mut r, mut v) = unsafe { (*res, *view) };
     r.Flags.0 &= 0x5ff; // the console's 0x20000 (X-213) has no PC meaning
+    views::set_facts(game, uav_facts(Some(r), Some(&v)));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
     match home_at(&r, addr) {
         AtHome::Buffer(home) => {
@@ -2086,6 +2138,9 @@ unsafe extern "system" fn list_compute_root_signature(this: *mut c_void, s: *mut
         if let (Some(i), Some(va)) = (root_info(s).and_then(|i| i.remainder), views::remainders_va()) {
             (v.SetComputeRootShaderResourceView)(r, i, va);
         }
+        if let (Some(i), Some(va)) = (root_info(s).and_then(|i| i.facts), views::facts_va()) {
+            (v.SetComputeRootShaderResourceView)(r, i, va);
+        }
     }
 }
 // exe: C-01#17
@@ -2095,6 +2150,9 @@ unsafe extern "system" fn list_graphics_root_signature(this: *mut c_void, s: *mu
         let (v, r) = pc::<List>(this);
         (v.SetGraphicsRootSignature)(r, real_of(s));
         if let (Some(i), Some(va)) = (root_info(s).and_then(|i| i.remainder), views::remainders_va()) {
+            (v.SetGraphicsRootShaderResourceView)(r, i, va);
+        }
+        if let (Some(i), Some(va)) = (root_info(s).and_then(|i| i.facts), views::facts_va()) {
             (v.SetGraphicsRootShaderResourceView)(r, i, va);
         }
     }

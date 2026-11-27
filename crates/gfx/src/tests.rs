@@ -264,7 +264,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob2 = blob2.unwrap();
     let mut root_table: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob2.GetBufferPointer(), blob2.GetBufferSize(), &NO_IID, &mut root_table).is_ok());
-    assert_eq!(pre(root_table).root.get(), Some(&roots::RootInfo { remainder: Some(1), starts: None, table: vec![None, None] }), "the remainder table follows the game's one parameter");
+    assert_eq!(pre(root_table).root.get(), Some(&roots::RootInfo { remainder: Some(1), facts: Some(2), starts: None, table: vec![None, None, None] }), "the remainder table follows the game's one parameter");
     // A constant buffer 4 bytes off the 16-byte line: a raw view, its remainder in the table, carried by a copy.
     let fake = 0x5000_0000_0000usize;
     let cbuf = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -287,6 +287,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let before_at = VIEWS_AT.get();
     call!(dev, 70, fn(*const D3D12_RESOURCE_DESC, *const SrvAt, usize), &buf_at, &srv_at, table + 14 * 32);
     assert_eq!(VIEWS_AT.get(), before_at + 1);
+    assert_eq!(views::facts(table + 14 * 32), [1, 4, 64, 256, DXGI_FORMAT_R32_TYPELESS.0 as u32, 0x1688, 1, 0]);
     // Slot 61 (X-350..X-352): the console's sampler description, as the WARP run's first one:
     // linear everywhere, wrap, LOD 0..12, anisotropy 1, no comparison.
     let mut cs = [0u32; 0x54 / 4];
@@ -341,9 +342,9 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob3 = blob3.unwrap();
     let mut root_cbvs: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob3.GetBufferPointer(), blob3.GetBufferSize(), &NO_IID, &mut root_cbvs).is_ok());
-    assert_eq!(pre(root_cbvs).root.get(), Some(&roots::RootInfo { remainder: Some(3), starts: Some(2), table: vec![Some(0), None, None, None] }));
+    assert_eq!(pre(root_cbvs).root.get(), Some(&roots::RootInfo { remainder: Some(3), facts: Some(4), starts: Some(2), table: vec![Some(0), None, None, None, None] }));
     let b3 = unsafe { std::slice::from_raw_parts(blob3.GetBufferPointer() as *const u8, blob3.GetBufferSize()) };
-    assert_eq!(roots::info(b3), roots::RootInfo { remainder: Some(3), starts: Some(2), table: vec![Some(0), None, None, None] });
+    assert_eq!(roots::info(b3), roots::RootInfo { remainder: Some(3), facts: Some(4), starts: Some(2), table: vec![Some(0), None, None, None, None] });
 
     // A game buffer over two of mem's parts (the graphics heap's device resource): two real
     // buffers behind one game object, resolved by offset.
@@ -373,6 +374,10 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let ring_before = CBVS_RING.get();
     call!(dev, 17, fn(*const (u64, u32), usize), &((chunk + 0x14) as u64, 64u32), table + 13 * 32);
     assert_eq!((CBVS_RING.get(), views::remainder(table + 13 * 32)), (ring_before + 1, 4));
+    // The view facts (lane D): a constant buffer of 64 bytes; a copy carries them.
+    assert_eq!(views::facts(table + 13 * 32), [3, 4, 16, 64, 0, 0x1688, 1, 0]);
+    call!(dev, 24, fn(u32, usize, usize, u32), 1, ring + 5 * 32, table + 13 * 32, 0);
+    assert_eq!(views::facts(ring + 5 * 32)[..4], [3, 4, 16, 64]);
     // A raw view over the whole of it (X-216) is cut at its first part's end.
     assert_eq!(split_view(split, 0, 2048, 4), (parts[0].as_raw(), 0, 1024));
     // A resource over two in-place parts (lane B from acd8b66: every graphics-heap part in place).

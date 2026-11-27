@@ -170,6 +170,7 @@ pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
     unsafe { dev.CopyDescriptorsSimple(1, d, s, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     v.publish(&dev, dst);
     set_remainder(dst, remainder(src));
+    set_facts(dst, facts(src));
 }
 
 // --- Constant-buffer remainders (agreed with lane D) -------------------------------------------
@@ -182,7 +183,19 @@ pub const REMAINDER_SPACE: u32 = 900;
 struct Remainders {
     buf: ID3D12Resource,
     ptr: usize,
+    /// The view facts (t1 in REMAINDER_SPACE): FACT_WORDS u32s per host slot.
+    facts: ID3D12Resource,
+    facts_ptr: usize,
 }
+
+/// u32s per host slot in the view facts table (agreed with lane D). What a converted shader needs
+/// of a view that a Direct3D 12 view hides, filled by gfx from the view's description:
+/// word 0: kind (0 none, 1 buffer, 2 texture, 3 constant buffer) | 0x100 for an unordered view;
+/// a buffer: 1 element bytes, 2 element count, 3 byte size, 4 DXGI format, 5 component mapping,
+/// 6 flags (1 raw, 2 structured); a texture: 1 DXGI format, 2 width, 3 height, 4 depth or array
+/// size, 5 mip levels in the view, 6 most detailed mip (an unordered view: its mip slice),
+/// 7 component mapping.
+pub const FACT_WORDS: usize = 8;
 unsafe impl Send for Remainders {}
 unsafe impl Sync for Remainders {}
 static REMAINDERS: OnceLock<Remainders> = OnceLock::new();
@@ -200,8 +213,35 @@ pub(crate) fn make_remainders(dev: &ID3D12Device) -> windows::core::Result<()> {
     let mut ptr = std::ptr::null_mut();
     unsafe { buf.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut ptr)) }?;
     unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, HOST_SLOTS as usize * 4) };
-    let _ = REMAINDERS.set(Remainders { buf, ptr: ptr as usize });
+    let fdesc = D3D12_RESOURCE_DESC { Width: HOST_SLOTS as u64 * FACT_WORDS as u64 * 4, ..desc };
+    let mut facts: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &fdesc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut facts) }?;
+    let facts = facts.unwrap();
+    let mut fptr = std::ptr::null_mut();
+    unsafe { facts.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut fptr)) }?;
+    unsafe { std::ptr::write_bytes(fptr as *mut u8, 0, HOST_SLOTS as usize * FACT_WORDS * 4) };
+    let _ = REMAINDERS.set(Remainders { buf, ptr: ptr as usize, facts, facts_ptr: fptr as usize });
     Ok(())
+}
+
+/// The view facts table's GPU address, for the root SRV at t1.
+pub(crate) fn facts_va() -> Option<u64> {
+    REMAINDERS.get().map(|r| unsafe { r.facts.GetGPUVirtualAddress() })
+}
+
+/// Set the facts of the view at game address `game` (no-op outside the view table).
+pub(crate) fn set_facts(game: usize, f: [u32; FACT_WORDS]) {
+    if let (Some(v), Some(r)) = (get(), REMAINDERS.get()) {
+        if let Some(h) = v.slot_at(game) {
+            unsafe { *(r.facts_ptr as *mut [u32; FACT_WORDS]).add(h as usize) = f };
+        }
+    }
+}
+pub(crate) fn facts(game: usize) -> [u32; FACT_WORDS] {
+    match (get(), REMAINDERS.get()) {
+        (Some(v), Some(r)) => v.slot_at(game).map_or([0; FACT_WORDS], |h| unsafe { *(r.facts_ptr as *const [u32; FACT_WORDS]).add(h as usize) }),
+        _ => [0; FACT_WORDS],
+    }
 }
 
 /// The remainder table's GPU address, for the root SRV.
@@ -244,5 +284,6 @@ pub(crate) unsafe extern "system" fn copy_record(src: usize, off: usize, base: u
 pub(crate) fn copy_remainder(dst: usize, src: usize) {
     if get().is_some_and(|v| v.slot_at(dst).is_some()) {
         set_remainder(dst, remainder(src));
+        set_facts(dst, facts(src));
     }
 }
