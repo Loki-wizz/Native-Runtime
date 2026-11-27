@@ -108,6 +108,8 @@ struct Ctx {
     group: u32,
     /// The compute program's wave size (32 or 64; 0 unknown).
     wave: u32,
+    /// VCC holds a lane mask from a vector compare: each thread's own bit is the HLSL bool vcc_l.
+    vcc: bool,
     /// Vector registers with only their low half defined (v_fma_mixlo_f16 into a fresh
     /// register): reading them whole is refused until the high half is written.
     half: BTreeSet<u32>,
@@ -260,6 +262,29 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         writeln!(c.body, "    {d} = lane_x[{base} | {sel}];").unwrap();
         return Ok(());
     }
+    if name.starts_with("v_cmp") && i.enc == Enc::Vop3 {
+        return vopc(c, i);
+    }
+    // V_CNDMASK_B32 (RDNA 2 guide 12.7): D = VCC ? S1 : S0; in VOP3 the mask is S2 (here only
+    // VCC, held as the thread's own bit vcc_l).
+    if name == "v_cndmask_b32" && i.ext == Ext::None {
+        let (dst, s0, s1, mask) = match i.enc {
+            Enc::Vop2 => (i.f(24, 17), i.f(8, 0), 256 + i.f(16, 9), 106),
+            _ => {
+                if i.f(15, 8) != 0 || i.f(63, 59) != 0 {
+                    return refuse("v_cndmask_b32 with modifiers");
+                }
+                (i.f(7, 0), i.f(40, 32), i.f(49, 41), i.f(58, 50))
+            }
+        };
+        if mask != 106 || !c.vcc {
+            return refuse(format!("v_cndmask_b32 with mask s{mask} (only VCC from a compare is lifted)"));
+        }
+        let (a, b) = (c.src(s0, i.lit)?, c.src(s1, i.lit)?);
+        let d = c.vdst(dst);
+        writeln!(c.body, "    {d} = vcc_l ? {b} : {a};").unwrap();
+        return Ok(());
+    }
     // V_SWAP_B32 (RDNA 2 guide 12.8): tmp = D; D = S0; S0 = tmp (S0 a VGPR).
     if name == "v_swap_b32" && i.enc == Enc::Vop1 && i.ext == Ext::None {
         let (dst, s0) = (i.f(24, 17), i.f(8, 0));
@@ -340,15 +365,15 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         }
         _ => unreachable!(),
     };
-    let float_ops = ["v_add_f32", "v_sub_f32", "v_subrev_f32", "v_mul_f32", "v_mac_f32", "v_mad_f32", "v_madmk_f32", "v_madak_f32", "v_min_f32", "v_max_f32", "v_mul_legacy_f32", "v_floor_f32", "v_ceil_f32", "v_trunc_f32", "v_fract_f32", "v_rndne_f32", "v_fma_f32", "v_fmac_f32", "v_fmamk_f32", "v_fmaak_f32"];
+    let float_ops = ["v_add_f32", "v_sub_f32", "v_subrev_f32", "v_mul_f32", "v_mac_f32", "v_mad_f32", "v_madmk_f32", "v_madak_f32", "v_min_f32", "v_max_f32", "v_mul_legacy_f32", "v_floor_f32", "v_ceil_f32", "v_trunc_f32", "v_fract_f32", "v_rndne_f32", "v_fma_f32", "v_fmac_f32", "v_fmamk_f32", "v_fmaak_f32", "v_min3_f32", "v_max3_f32", "v_log_f32", "v_exp_f32", "v_rcp_f32", "v_rsq_f32", "v_sqrt_f32"];
     let is_float = float_ops.contains(&name);
     if !is_float && (abs != 0 || neg != 0 || omod != 0 || clamp) {
         return refuse(format!("{name} with input or output modifiers"));
     }
     let mut s = Vec::new();
     let nsrc = match (i.enc, name) {
-        (_, "v_mov_b32" | "v_bfrev_b32" | "v_not_b32" | "v_floor_f32" | "v_ceil_f32" | "v_trunc_f32" | "v_fract_f32" | "v_rndne_f32" | "v_cvt_f32_u32" | "v_cvt_f32_i32") => 1,
-        (_, "v_mad_f32" | "v_fma_f32" | "v_lshl_add_u32") => 3,
+        (_, "v_mov_b32" | "v_bfrev_b32" | "v_not_b32" | "v_floor_f32" | "v_ceil_f32" | "v_trunc_f32" | "v_fract_f32" | "v_rndne_f32" | "v_cvt_f32_u32" | "v_cvt_f32_i32" | "v_log_f32" | "v_exp_f32" | "v_rcp_f32" | "v_rsq_f32" | "v_sqrt_f32") => 1,
+        (_, "v_mad_f32" | "v_fma_f32" | "v_lshl_add_u32" | "v_min3_f32" | "v_max3_f32") => 3,
         (_, "v_mac_f32" | "v_fmac_f32") => 2,
         _ => 2,
     };
@@ -448,6 +473,17 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         "v_madmk_f32" => fres(format!("(precise float)({} * {}) + {}", a(0), lit(), a(1)), 0, false),
         "v_madak_f32" => fres(format!("(precise float)({} * {}) + {}", a(0), a(1), lit()), 0, false),
         "v_min_f32" => fres(format!("amd_min({}, {})", a(0), a(1)), omod, clamp),
+        // Transcendentals (guide 12.8 VOP1): 1 ULP on the console, denormals flushed; the HLSL
+        // intrinsics keep the special cases (log(-0) = -inf, rcp(-0) = -inf, ...) but may differ
+        // in the last bits: approximate, checked with a tolerance (lane F's reference).
+        "v_log_f32" => fres(format!("log2({})", a(0)), omod, clamp),
+        "v_exp_f32" => fres(format!("exp2({})", a(0)), omod, clamp),
+        "v_rcp_f32" => fres(format!("(1.0f / {})", a(0)), omod, clamp),
+        "v_rsq_f32" => fres(format!("rsqrt({})", a(0)), omod, clamp),
+        "v_sqrt_f32" => fres(format!("sqrt({})", a(0)), omod, clamp),
+        // V_MIN3/MAX3_F32 (guide 12.12): V_MIN_F32(V_MIN_F32(S0, S1), S2).
+        "v_min3_f32" => fres(format!("amd_min(amd_min({}, {}), {})", a(0), a(1), a(2)), omod, clamp),
+        "v_max3_f32" => fres(format!("amd_max(amd_max({}, {}), {})", a(0), a(1), a(2)), omod, clamp),
         "v_max_f32" => fres(format!("amd_max({}, {})", a(0), a(1)), omod, clamp),
         "v_mul_legacy_f32" => fres(format!("(({0} == 0.0f || {1} == 0.0f) ? 0.0f : {0} * {1})", a(0), a(1)), omod, clamp),
         "v_floor_f32" => fres(format!("floor({})", a(0)), omod, clamp),
@@ -1096,6 +1132,22 @@ fn mimg_load(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             writeln!(c.body, "    {{ float4 r_ = 0.0f; if (hd{h} != 0xffffffffu) {{ {tex}<float4> t_ = ResourceDescriptorHeap[hd{h}]; r_ = t_.Load({at}); }}").unwrap();
             String::new()
         }
+        // A load from a UAV (layout kind 0x303): the RW view's element at the address.
+        Some(Sym::Desc(b, 0)) if c.bindings[b].kind == 0x303 => {
+            let bind = c.bindings[b].clone();
+            let (_, space, _) = range_of(c, &bind, Range::Uav)?;
+            let u = format!("ux{}_{}", bind.register, space);
+            let decl = format!("RW{tex}<float4> {u} : register(u{}, space{space});", bind.register);
+            if c.decls.iter().any(|d| d.contains(&format!(" {u} :")) && *d != decl) {
+                return refuse(format!("{name}: u{} space{space} used as two image types", bind.register));
+            }
+            if !c.decls.contains(&decl) {
+                c.decls.push(decl);
+            }
+            let ua = if n == 1 { a[0].replace("int(", "uint(") } else { format!("uint{n}({})", a.iter().map(|x| x.replace("int(", "uint(")).collect::<Vec<_>>().join(", ")) };
+            writeln!(c.body, "    {{ float4 r_ = {u}[{ua}];").unwrap();
+            u
+        }
         x => return refuse(format!("{name}: image descriptor s{srsrc} is {x:?}")),
     };
     let _ = t;
@@ -1273,6 +1325,78 @@ fn exchange(c: &mut Ctx, name: &str, val: &str, row: u32) -> Result<(), String> 
     Ok(())
 }
 
+/// Vector compares into VCC (RDNA 2 guide 12.6 VOPC, 12.12 in VOP3): D[threadId] = the test;
+/// the result is each thread's own bit, the HLSL bool vcc_l. V_CMPX (writes exec), other
+/// destinations and the 16-bit compares other than CLASS are refused.
+fn vopc(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    let name = i.name().unwrap();
+    if i.ext != Ext::None {
+        return refuse(format!("{name} with {:?}", i.ext));
+    }
+    let (s0, s1, abs, neg) = match i.enc {
+        Enc::Vopc => (i.f(8, 0), 256 + i.f(16, 9), 0, 0),
+        _ => {
+            if i.f(7, 0) != 106 || i.f(15, 15) != 0 || i.f(14, 11) != 0 {
+                return refuse(format!("{name} into s{} (only VCC is lifted)", i.f(7, 0)));
+            }
+            (i.f(40, 32), i.f(49, 41), i.f(10, 8), i.f(63, 61))
+        }
+    };
+    let parts: Vec<&str> = name.split('_').collect();
+    if parts.len() != 4 || parts[1] != "cmp" {
+        return refuse(format!("{name} not lifted yet"));
+    }
+    let (op, ty) = (parts[2], parts[3]);
+    if ty == "f16" && op == "class" && matches!(s0, 240..=248) {
+        return refuse(format!("{name} with an inline float constant (f16 value)"));
+    }
+    let (a, b) = (c.src(s0, i.lit)?, c.src(s1, i.lit)?);
+    if (abs | neg) != 0 && ty != "f32" {
+        return refuse(format!("{name} with modifiers"));
+    }
+    let (fa, fb) = (fmod(&a, abs & 1 == 1, neg & 1 == 1), fmod(&b, abs >> 1 & 1 == 1, neg >> 1 & 1 == 1));
+    let e = match (ty, op) {
+        (_, "f") => "false".to_string(),
+        (_, "t" | "tru") => "true".to_string(),
+        ("f32", "lt") => format!("({fa} < {fb})"),
+        ("f32", "eq") => format!("({fa} == {fb})"),
+        ("f32", "le") => format!("({fa} <= {fb})"),
+        ("f32", "gt") => format!("({fa} > {fb})"),
+        ("f32", "lg") => format!("({fa} < {fb} || {fa} > {fb})"),
+        ("f32", "ge") => format!("({fa} >= {fb})"),
+        ("f32", "o") => format!("(!isnan({fa}) && !isnan({fb}))"),
+        ("f32", "u") => format!("(isnan({fa}) || isnan({fb}))"),
+        ("f32", "nge") => format!("!({fa} >= {fb})"),
+        ("f32", "nlg") => format!("!({fa} < {fb} || {fa} > {fb})"),
+        ("f32", "ngt") => format!("!({fa} > {fb})"),
+        ("f32", "nle") => format!("!({fa} <= {fb})"),
+        ("f32", "neq") => format!("!({fa} == {fb})"),
+        ("f32", "nlt") => format!("!({fa} < {fb})"),
+        ("f32", "class") => format!("amd_class32({a}, {b})"),
+        ("f16", "class") => format!("amd_class16({a} & 0xffffu, {b})"),
+        ("i32" | "u32", _) => {
+            let (x, y) = if ty == "i32" { (format!("asint({a})"), format!("asint({b})")) } else { (a.clone(), b.clone()) };
+            let o = match op {
+                "lt" => "<",
+                "eq" => "==",
+                "le" => "<=",
+                "gt" => ">",
+                "ne" => "!=",
+                "ge" => ">=",
+                _ => return refuse(format!("{name} not lifted yet")),
+            };
+            format!("({x} {o} {y})")
+        }
+        _ => return refuse(format!("{name} not lifted yet")),
+    };
+    if !c.vcc {
+        c.vcc = true;
+        writeln!(c.pre, "    bool vcc_l = false;").unwrap();
+    }
+    writeln!(c.body, "    vcc_l = {e};").unwrap();
+    Ok(())
+}
+
 /// Interpolation: attribute N becomes input ATTR{N} (interpolated) or ATTRFLAT{N} (read with
 /// v_interp_mov from the provoking vertex). The weights must be persp_center in v0/v1.
 fn vintrp(c: &mut Ctx, i: &Inst, weights_ok: bool) -> Result<(), String> {
@@ -1408,6 +1532,17 @@ uint amd_fma_f16(float a, float b, float c) {\n\
     if ((double)f != sm || e != 0.0) f = asfloat(asuint(f) | 1u);\n\
     return f16rne(asuint(f));\n\
 }\n\
+// V_CMP_CLASS (guide 12.6): bit 0 signaling NaN, 1 quiet NaN, 2 -inf, 3 -normal, 4 -denormal,
+// 5 -0, 6 +0, 7 +denormal, 8 +normal, 9 +inf; tested on the raw bits.\n\
+bool amd_class(uint s, uint e, uint f, uint emax, uint quiet, uint m) {\n\
+    uint k;\n\
+    if (e == emax) k = f != 0u ? ((f & quiet) != 0u ? 1u : 0u) : (s != 0u ? 2u : 9u);\n\
+    else if (e == 0u) k = f == 0u ? (s != 0u ? 5u : 6u) : (s != 0u ? 4u : 7u);\n\
+    else k = s != 0u ? 3u : 8u;\n\
+    return (m >> k & 1u) != 0u;\n\
+}\n\
+bool amd_class32(uint x, uint m) { return amd_class(x >> 31, (x >> 23) & 0xffu, x & 0x7fffffu, 0xffu, 0x400000u, m); }\n\
+bool amd_class16(uint x, uint m) { return amd_class((x >> 15) & 1u, (x >> 10) & 0x1fu, x & 0x3ffu, 0x1fu, 0x200u, m); }\n\
 float amd_max(float a, float b) { if (isnan(a)) return b; if (isnan(b)) return a; if (a == 0.0f && b == 0.0f) return asfloat(asuint(a) & asuint(b)); return a > b ? a : b; }\n";
 
 pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
@@ -1421,7 +1556,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
         sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
-        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0 };
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
@@ -1578,7 +1713,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
             Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc => salu(&mut c, i)?,
             Enc::Vop1 | Enc::Vop2 | Enc::Vop3 => valu(&mut c, i)?,
             Enc::Exp => export(&mut c, i, p.stage)?,
-            Enc::Vopc => return refuse("vector compare (writes vcc or exec)"),
+            Enc::Vopc => vopc(&mut c, i)?,
             Enc::Mubuf => mubuf(&mut c, i)?,
             Enc::Mimg if name == "image_store" => mimg_store(&mut c, i)?,
             Enc::Mimg if name == "image_load" => mimg_load(&mut c, i)?,
