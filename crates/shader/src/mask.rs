@@ -32,6 +32,17 @@ pub struct Uses {
     pub lane_reads: u32,
     /// Programs' lane reads of a fixed lane in 32-63 (or a lane chosen by a register).
     pub lane_reads_upper: u32,
+    /// Uses that are (iii) when a register counts as a mask if it is one on any incoming
+    /// path, but not when it must be one on every path: the register holds a mask on some
+    /// paths into the use and data on others.
+    pub maybe_data: u32,
+    pub maybe_ops: BTreeSet<String>,
+    pub maybe_at: Vec<u32>,
+    /// Class (i) uses that depend on lane numbering or on another register's bits, counted so
+    /// they stay visible: a 32-bit compare of one mask half (any lane active in 0-31 or in
+    /// 32-63), and mask logic with a register that holds data (a loaded lane bit pattern).
+    pub half_tests: u32,
+    pub mask_with_data: u32,
 }
 
 fn sgpr(code: u32) -> Option<u32> {
@@ -252,7 +263,6 @@ fn vgprs(i: &Inst) -> (Vec<u32>, Vec<u32>) {
 /// on one path only holds a dead value there). Then every use is classed with the state that
 /// reaches it.
 pub fn classify(code: &[Inst]) -> Uses {
-    let n = code.len();
     let slots = spill_slots(code);
     let swaps = xor_swaps(code);
     let consts = constant_sources(code);
@@ -273,40 +283,69 @@ pub fn classify(code: &[Inst]) -> Uses {
     let lane_reads = reads.len() as u32;
     let lane_reads_upper = reads.iter().filter(|l| l.is_none_or(|l| l >= 32)).count() as u32;
     let width = 128 + slots.len();
-    let index: HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.off, k)).collect();
-    let mut entry: Vec<Option<Vec<bool>>> = vec![None; n];
+    if code.is_empty() {
+        return Uses::default();
+    }
     let mut start = vec![false; width];
     // vcc is an ordinary register pair until a compare or carry writes a mask into it.
     for r in [EXEC, EXEC + 1] {
         start[r as usize] = true;
     }
-    if n == 0 {
-        return Uses::default();
+    let apply = |m: &mut Vec<bool>, k: usize, u: &mut Uses| match swaps.get(&k) {
+        Some(Some((a, b, w))) => swap(m, *a, *b, *w, u),
+        Some(None) => {}
+        None => step(m, &code[k], &slots, &consts, u),
+    };
+    let pass = |all_paths: bool| {
+        let entry = flow(code, &start, all_paths, |m, k| apply(m, k, &mut Uses::default()));
+        let mut u = Uses::default();
+        for k in 0..code.len() {
+            // Code reached by no edge (only by computed jumps) starts from the entry state.
+            let mut m = entry[k].clone().unwrap_or_else(|| start.clone());
+            apply(&mut m, k, &mut u);
+        }
+        u
+    };
+    let mut u = pass(true);
+    let may = pass(false);
+    let must: BTreeSet<u32> = u.data_at.iter().copied().collect();
+    u.maybe_at = may.data_at.iter().copied().filter(|o| !must.contains(o)).collect();
+    u.maybe_data = u.maybe_at.len() as u32;
+    u.maybe_ops = may.data_ops.difference(&u.data_ops).cloned().collect();
+    u.lane_reads = lane_reads;
+    u.lane_reads_upper = lane_reads_upper;
+    u
+}
+
+/// Successors of instruction k: its branch target and its fall-through.
+fn successors(code: &[Inst], index: &HashMap<u32, usize>, k: usize) -> Vec<usize> {
+    let i = &code[k];
+    let mut succ = Vec::new();
+    if let Some(t) = i.branch_target() {
+        succ.extend(index.get(&t).copied());
     }
-    entry[0] = Some(start.clone());
+    let falls = !(i.enc == Enc::Sopp && matches!(i.op, 1 | 2 | 27 | 30)) && !(i.enc == Enc::Sop1 && i.op == 32);
+    if falls && k + 1 < code.len() && code[k + 1].off == i.off + i.len() {
+        succ.push(k + 1);
+    }
+    succ
+}
+
+/// Forward dataflow: the state on entry to each instruction. `all_paths` joins by AND
+/// (a register is a mask where it is one on every incoming path), otherwise by OR.
+fn flow(code: &[Inst], start: &[bool], all_paths: bool, mut apply: impl FnMut(&mut Vec<bool>, usize)) -> Vec<Option<Vec<bool>>> {
+    let index: HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.off, k)).collect();
+    let mut entry: Vec<Option<Vec<bool>>> = vec![None; code.len()];
+    entry[0] = Some(start.to_vec());
     let mut work = vec![0usize];
-    let mut scratch = Uses::default();
     while let Some(k) = work.pop() {
         let mut m = entry[k].clone().unwrap();
-        match swaps.get(&k) {
-            Some(Some((a, b, w))) => swap(&mut m, *a, *b, *w, &mut scratch),
-            Some(None) => {}
-            None => step(&mut m, &code[k], &slots, &consts, &mut scratch),
-        }
-        let i = &code[k];
-        let mut succ = Vec::new();
-        if let Some(t) = i.branch_target() {
-            succ.extend(index.get(&t).copied());
-        }
-        let falls = !(i.enc == Enc::Sopp && matches!(i.op, 1 | 2 | 27 | 30)) && !(i.enc == Enc::Sop1 && i.op == 32);
-        if falls && k + 1 < n && code[k + 1].off == i.off + i.len() {
-            succ.push(k + 1);
-        }
-        for s in succ {
+        apply(&mut m, k);
+        for s in successors(code, &index, k) {
             let merged = match &entry[s] {
                 None => Some(m.clone()),
                 Some(old) => {
-                    let x: Vec<bool> = old.iter().zip(&m).map(|(a, b)| a & b).collect();
+                    let x: Vec<bool> = old.iter().zip(&m).map(|(a, b)| if all_paths { a & b } else { a | b }).collect();
                     (x != *old).then_some(x)
                 }
             };
@@ -316,17 +355,51 @@ pub fn classify(code: &[Inst]) -> Uses {
             }
         }
     }
-    let mut u = Uses { lane_reads, lane_reads_upper, ..Uses::default() };
-    for (k, i) in code.iter().enumerate() {
-        // Code reached by no edge (only by computed jumps) starts from the entry state.
-        let mut m = entry[k].clone().unwrap_or_else(|| start.clone());
-        match swaps.get(&k) {
-            Some(Some((a, b, w))) => swap(&mut m, *a, *b, *w, &mut u),
-            Some(None) => {}
-            None => step(&mut m, i, &slots, &consts, &mut u),
+    entry
+}
+
+/// Scalar registers an instruction reads through its source fields.
+pub fn scalar_sources(i: &Inst) -> Vec<u32> {
+    let w = i.w[0];
+    let f: Vec<u32> = match i.enc {
+        Enc::Sop1 => vec![w & 0xff],
+        Enc::Sop2 | Enc::Sopc => vec![w & 0xff, w >> 8 & 0xff],
+        Enc::Vop1 | Enc::Vop2 | Enc::Vopc => vec![i.f(8, 0)],
+        Enc::Vop3 | Enc::Vop3p => vec![i.f(40, 32), i.f(49, 41), i.f(58, 50)],
+        Enc::Smem => vec![i.f(12, 6)],
+        _ => vec![],
+    };
+    f.into_iter().filter(|&c| sgpr(c).is_some()).collect()
+}
+
+/// The writes of scalar register r that reach the instruction at `off` (searching back
+/// along every path to the nearest write), for checking a use by hand.
+pub fn reaching_writes(code: &[Inst], off: u32, r: u32) -> Vec<u32> {
+    let index: HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.off, k)).collect();
+    let mut preds = vec![Vec::new(); code.len()];
+    for k in 0..code.len() {
+        for s in successors(code, &index, k) {
+            preds[s].push(k);
         }
     }
-    u
+    let Some(&at) = index.get(&off) else { return Vec::new() };
+    let mut seen = vec![false; code.len()];
+    let mut work = preds[at].clone();
+    let mut out = BTreeSet::new();
+    while let Some(k) = work.pop() {
+        if std::mem::replace(&mut seen[k], true) {
+            continue;
+        }
+        if writes(&code[k], r) {
+            out.insert(code[k].off);
+        } else if k == 0 {
+            // Back at the start without a write: the value comes from the program's inputs.
+            out.insert(u32::MAX);
+        } else {
+            work.extend(preds[k].iter().copied());
+        }
+    }
+    out.into_iter().collect()
 }
 
 fn step(mask: &mut [bool], i: &Inst, slots: &HashMap<(u32, u32), usize>, consts: &HashMap<u32, Vec<u32>>, u: &mut Uses) {
@@ -349,6 +422,9 @@ fn step(mask: &mut [bool], i: &Inst, slots: &HashMap<(u32, u32), usize>, consts:
                     Enc::Sop2 => (Some(w >> 16 & 0x7f), vec![w & 0xff, w >> 8 & 0xff]),
                     Enc::Sop1 => (Some(w >> 16 & 0x7f), vec![w & 0xff]),
                     Enc::Sopc => (None, vec![w & 0xff, w >> 8 & 0xff]),
+                    // SOPK: s_cmpk_* only reads its register; s_addk/s_mulk read and write it.
+                    _ if name.starts_with("s_cmpk_") => (None, vec![w >> 16 & 0x7f]),
+                    _ if matches!(name, "s_addk_i32" | "s_mulk_i32") => (Some(w >> 16 & 0x7f), vec![w >> 16 & 0x7f]),
                     _ => (Some(w >> 16 & 0x7f), vec![]),
                 };
                 let ms: Vec<bool> = srcs.iter().map(|&c| is_mask(mask, c)).collect();
@@ -369,6 +445,9 @@ fn step(mask: &mut [bool], i: &Inst, slots: &HashMap<(u32, u32), usize>, consts:
                     if any {
                         if consts_ok {
                             u.control += 1;
+                            if srcs.iter().any(|&c| sgpr(c).is_some() && !is_mask(mask, c)) {
+                                u.mask_with_data += 1;
+                            }
                         } else {
                             u.data += 1;
                             u.data_at.push(i.off);
@@ -384,6 +463,9 @@ fn step(mask: &mut [bool], i: &Inst, slots: &HashMap<(u32, u32), usize>, consts:
                         let konst = |c: u32| matches!(c, 128 | 193) || consts.get(&i.off).is_some_and(|v| v.contains(&c));
                         if srcs.iter().all(|&c| is_mask(mask, c) || konst(c)) {
                             u.control += 1;
+                            if name.ends_with("_u32") {
+                                u.half_tests += 1;
+                            }
                         } else {
                             u.data += 1;
                             u.data_at.push(i.off);
