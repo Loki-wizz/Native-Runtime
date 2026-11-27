@@ -226,8 +226,8 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         "v_ceil_f32" => fres(format!("ceil({})", a(0)), omod, clamp),
         "v_trunc_f32" => fres(format!("trunc({})", a(0)), omod, clamp),
         "v_rndne_f32" => fres(format!("round({})", a(0)), omod, clamp),
-        // RDNA 2 guide, V_FRACT_F32: D = S0 + -floor(S0), no clamp stated.
-        "v_fract_f32" => fres(format!("({0} - floor({0}))", a(0)), omod, clamp),
+        // V_FRACT_F32: S0 - floor(S0), with lane F's reference rule for tiny negatives.
+        "v_fract_f32" => fres(format!("amd_fract({})", a(0)), omod, clamp),
         "v_cvt_pkrtz_f16_f32" => format!("pkrtz({}, {})", s[0], s[1]),
         _ => return refuse(format!("{name} not lifted yet")),
     };
@@ -626,6 +626,9 @@ uint bfe_u(uint x, uint off, uint width) { if (width == 0u) return 0u; uint v = 
 uint bfe_i(uint x, uint off, uint width) { if (width == 0u) return 0u; if (width >= 32u) return asuint(asint(x) >> off); uint v = bfe_u(x, off, width); uint s = 32u - width; return asuint(asint(v << s) >> s); }\n\
 // RDNA 2 guide, V_MIN/MAX_F32 (IEEE mode off): NaN gives the other operand; min(+0,-0) = -0.\n\
 float amd_min(float a, float b) { if (isnan(a)) return b; if (isnan(b)) return a; if (a == 0.0f && b == 0.0f) return asfloat(asuint(a) | asuint(b)); return a < b ? a : b; }\n\
+// Lane F reference (ad8b6c7 thread): x in (-2^-25, 0) gives 1.0, x in [-2^-24, -2^-25] gives\n\
+// 0x3f7fffff. Round-to-nearest x - floor(x) already does both except at x = -2^-25 exactly.\n\
+float amd_fract(float x) { if (asuint(x) == 0xb3000000u) return asfloat(0x3f7fffffu); return x - floor(x); }\n\
 float amd_max(float a, float b) { if (isnan(a)) return b; if (isnan(b)) return a; if (a == 0.0f && b == 0.0f) return asfloat(asuint(a) & asuint(b)); return a > b ? a : b; }\n";
 
 pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
