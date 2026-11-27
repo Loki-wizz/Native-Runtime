@@ -552,7 +552,9 @@ fn resources(l: &shader::lift::Lifted, p: &shader::store::Program, env: &shader:
             } else if name.starts_with("rc") {
                 (0..SIZE as u32 / 4).flat_map(|j| (1 + (j * 37 + n as u32 * 11) % 61).to_le_bytes()).collect()
             } else {
-                pattern(n, if texture { 16 * (TEX * TEX) as usize } else { SIZE })
+                // Texels in [0, 1), so saturated colour paths still see them.
+                let x = pattern(n, if texture { 16 * (TEX * TEX) as usize } else { SIZE });
+                if texture { x.chunks(4).flat_map(|c| (f32::from_le_bytes(c.try_into().unwrap()).fract()).to_le_bytes()).collect() } else { x }
             };
             Buf { name, kind, reg, space, texture, bytes }
         })
@@ -837,6 +839,6 @@ VS:
     eprintln!("known disagreements, reported and awaiting the lift's fix: {}", known.len());
     assert!(bad.is_empty(), "{bad:#?}");
     // A floor, so "unchecked" can never quietly swallow the programs that were checked before.
-    assert!(checked >= 468, "checked {checked} programs, fewer than the 468 checked before");
+    assert!(checked >= 470, "checked {checked} programs, fewer than the 470 checked before");
     assert!(checked_vs >= 60, "checked {checked_vs} vertex programs, fewer than the 60 checked before");
 }
