@@ -10,21 +10,29 @@
 //!   a return into VDST (v0) would clobber a v0 the program reads afterwards (1,278 of 1,279);
 //!   per site three of them and one 90 at one shared offset. An atomic (and, min) agrees
 //!   wherever the slot already holds -1, and differs only on slots no store has written yet.
+//!   Stack geometry (`Form`): the wave-uniform walks address a ring, `pointer & 0x3fc`, the
+//!   pointer stepping by 128 and compared itself for emptiness; the per-lane walks address
+//!   `index << 2`, the index a 9- or 10-bit field of a state register, over a -1 bottom the
+//!   set-up stores before the loop (78 loops; the wave-uniform 319 show no bottom).
 //! - 28: store DATA0 at ADDR + OFFSET0 * 4 and DATA1 at ADDR + OFFSET1 * 4 (two slots). ADDR,
 //!   DATA0 and DATA1 vary and VDST never does; read as one byte offset, 3 uses would be
 //!   unaligned dword accesses; three per wave-uniform site, at the offsets the site's pop uses.
 //! - 90: return the dword at ADDR + OFFSET into VDST and store DATA0 there (the walk's pop).
 //!   DATA0 is the constant -1 in all 397 uses and read by nothing else (a load would leave it
-//!   dead); VDST is always read, first by the walk's continue test (0 < value), and -1 is the
-//!   stack's bottom that the set-up stores before the loop. An or-with-return of -1 is the same
-//!   operation; rivals that leave another value differ only after the stack's ring of eight
-//!   slots per lane wraps, which no program shows statically.
+//!   dead); VDST is always read, first by the walk's continue test (0 < value); in the per-lane
+//!   walks -1 is also the bottom the set-up stores. An or-with-return of -1 is the same
+//!   operation; rivals that leave another value differ only when a slot is read again before
+//!   it is pushed again (a wrapped ring), which no program decides statically.
+//!
+//! Counted statically (per loop and per use), not path by path: balance on every path waits
+//! for lane A's structurer.
 //!
 //! The vector register decoder here reads the operand fields the RDNA 2 guide documents for
 //! each encoding (chapter 13). Widths come from the name's operand types; it is an
 //! approximation for dataflow evidence, not an executor.
 
 use crate::isa::{Enc, Ext, Inst};
+use std::collections::BTreeSet;
 
 /// Registers of a 64-bit operand type: 2, else 1.
 fn width(t: &str) -> u32 {
@@ -285,10 +293,130 @@ pub fn predecessors(succ: &[Vec<usize>]) -> Vec<Vec<usize>> {
     p
 }
 
+/// Whether instruction `k` is a walk's stack set-up store: op 26 outside the walk loops, before
+/// one, storing -1 on every path (the stack's bottom, read by the empty pop's continue test).
+pub fn is_sentinel(code: &[Inst], pred: &[Vec<usize>], loops: &[(u32, u32)], k: usize) -> bool {
+    let i = &code[k];
+    if !(i.enc == Enc::Ds && i.op == 26) || loops.iter().any(|&(t, b)| (t..=b).contains(&i.off)) || !loops.iter().any(|l| l.0 > i.off) {
+        return false;
+    }
+    let (pd, _) = producers(code, pred, k, i.f(47, 40));
+    !pd.is_empty() && pd.iter().all(|&j| code[j].name() == Some("v_mov_b32") && code[j].f(8, 0) == 0xc1)
+}
+
+/// The set-up of sentinel store `k`: the store, the producers of its address and data, and,
+/// grown to a fixed point, every reader of those outside the loops whose own results are read
+/// only by the set-up and the loops (copies of the stack pointer): stack-only work. Second:
+/// whether that is proven, i.e. nothing outside the set-up and the loops reads a register the
+/// set-up writes. Instructions need not be contiguous: scalar work between them stays outside.
+pub fn setup(code: &[Inst], succ: &[Vec<usize>], pred: &[Vec<usize>], loops: &[(u32, u32)], k: usize) -> (BTreeSet<usize>, bool) {
+    let in_loops = |j: usize| loops.iter().any(|&(t, b)| (t..=b).contains(&code[j].off));
+    let i = &code[k];
+    let (pd, _) = producers(code, pred, k, i.f(47, 40));
+    let (pa, _) = producers(code, pred, k, i.f(39, 32));
+    let mut chain: BTreeSet<usize> = pd.iter().chain(&pa).copied().chain([k]).collect();
+    loop {
+        let mut add = vec![];
+        for &j in &chain {
+            for r in vgprs(&code[j]).1 {
+                for &x in forward(code, succ, j, r).1.iter().filter(|&&x| !chain.contains(&x) && !in_loops(x)) {
+                    let w = vgprs(&code[x]).1;
+                    if !w.is_empty() && code[x].enc != Enc::Ds && w.iter().all(|&q| forward(code, succ, x, q).1.iter().all(|&y| chain.contains(&y) || in_loops(y) || y == x)) {
+                        add.push(x);
+                    }
+                }
+            }
+        }
+        if add.iter().all(|x| chain.contains(x)) {
+            break;
+        }
+        chain.extend(add);
+    }
+    let mut alone = true;
+    for &j in &chain {
+        for r in vgprs(&code[j]).1 {
+            for &x in forward(code, succ, j, r).1.iter().filter(|&&x| !chain.contains(&x) && !in_loops(x)) {
+                alone = false;
+                if std::env::var_os("LDS_WHY").is_some() {
+                    eprintln!("set-up register v{r} (written by {:?} at {:x}) read outside the region by {:?} at {:x}", code[j].name(), code[j].off, code[x].name(), code[x].off);
+                }
+            }
+        }
+    }
+    (chain, alone)
+}
+
+/// Per walk loop (`walks::walk_loops`), the byte offsets of its stack set-up: the loop's region
+/// is its span plus these (not a contiguous range), with whether the set-up is proven
+/// stack-only. A sentinel belongs to the first loop after it.
+pub fn walk_setups(code: &[Inst]) -> Vec<((u32, u32), Vec<u32>, bool)> {
+    let succ = successors(code);
+    let pred = predecessors(&succ);
+    let loops = super::walk_loops(code);
+    let mut out: Vec<((u32, u32), Vec<u32>, bool)> = loops.iter().map(|&l| (l, vec![], true)).collect();
+    for k in 0..code.len() {
+        if !is_sentinel(code, &pred, &loops, k) {
+            continue;
+        }
+        let Some(n) = loops.iter().enumerate().filter(|(_, l)| l.0 > code[k].off).min_by_key(|(_, l)| l.0).map(|(n, _)| n) else { continue };
+        let (set, proven) = setup(code, &succ, &pred, &loops, k);
+        out[n].1.extend(set.iter().map(|&j| code[j].off));
+        out[n].1.sort();
+        out[n].2 &= proven;
+    }
+    out
+}
+
+/// The two stack address forms the walks use (inferred from the programs): the wave-uniform
+/// walks' ring, `pointer & 0x3fc` with the pointer stepping by 128; the per-lane walks'
+/// `index << 2`, the index a `w`-bit field (`v_bfe_u32 state, 2, w`) of a state register.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Form {
+    Ring,
+    Indexed(u32),
+}
+
+/// The address form of every push (26) and pop (90) inside the walk loops, in order.
+pub fn stack_forms(code: &[Inst], pred: &[Vec<usize>], loops: &[(u32, u32)]) -> Vec<Option<Form>> {
+    let mut out = vec![];
+    for (k, i) in code.iter().enumerate() {
+        if !(i.enc == Enc::Ds && matches!(i.op, 26 | 90) && loops.iter().any(|&(t, b)| (t..=b).contains(&i.off))) {
+            continue;
+        }
+        let (pa, _) = producers(code, pred, k, i.f(39, 32));
+        let form = |j: usize| -> Option<Form> {
+            let x = &code[j];
+            match x.name()? {
+                "v_and_b32" if x.lit == Some(0x3fc) => Some(Form::Ring),
+                "v_lshlrev_b32" if x.f(8, 0) == 130 => {
+                    let (ip, _) = producers(code, pred, j, x.f(16, 9));
+                    let ws: Option<BTreeSet<u32>> = ip.iter().map(|&q| (code[q].name() == Some("v_bfe_u32") && code[q].f(49, 41) == 130 && (129..=160).contains(&code[q].f(58, 50))).then(|| code[q].f(58, 50) - 128)).collect();
+                    ws.filter(|w| w.len() == 1).map(|w| Form::Indexed(*w.iter().next().unwrap()))
+                }
+                _ => None,
+            }
+        };
+        let fs: Option<BTreeSet<_>> = pa.iter().map(|&j| form(j).map(|f| format!("{f:?}"))).collect();
+        out.push(fs.filter(|f| f.len() == 1).and_then(|_| form(pa[0])));
+    }
+    out
+}
+
+/// One past the largest stack byte a push or pop can reach, from the forms and offsets.
+pub fn stack_end(code: &[Inst], pred: &[Vec<usize>], loops: &[(u32, u32)]) -> Option<u32> {
+    let ops = code.iter().filter(|i| i.enc == Enc::Ds && matches!(i.op, 26 | 90) && loops.iter().any(|&(t, b)| (t..=b).contains(&i.off)));
+    let mut end = 0;
+    for (i, f) in ops.zip(stack_forms(code, pred, loops)) {
+        let off = i.f(15, 8) << 8 | i.f(7, 0);
+        end = end.max(off + match f? { Form::Ring => 0x400, Form::Indexed(w) => 4 << w });
+    }
+    Some(end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     fn ds(i: &Inst, op: u16) -> bool {
         i.enc == Enc::Ds && i.op == op
@@ -304,6 +432,7 @@ mod tests {
         let mut fields: BTreeMap<(u16, &str), BTreeSet<u32>> = BTreeMap::new();
         let mut first_use: BTreeMap<String, usize> = BTreeMap::new();
         let mut pairs: BTreeMap<String, usize> = BTreeMap::new();
+        let mut geom: BTreeMap<String, usize> = BTreeMap::new();
         for (_, code) in &progs {
             let succ = successors(code);
             let pred = predecessors(&succ);
@@ -389,6 +518,42 @@ mod tests {
                 if uniform > 0 {
                     *pairs.entry(format!("op 28 {:?} / ds_wrxchg2_rtn_b64 {:?} (count {})", offs(28), x2, code.iter().filter(|i| i.name() == Some("ds_wrxchg2_rtn_b64") && (t..=b).contains(&i.off)).count())).or_default() += 1;
                 }
+                // Geometry: each push's and pop's address is `pointer & mask`; the pointer steps.
+                for (kk, i) in code.iter().enumerate().filter(|(_, i)| (ds(i, 26) || ds(i, 90)) && (t..=b).contains(&i.off)) {
+                    let (pa, _) = producers(code, &pred, kk, i.f(39, 32));
+                    let g: Vec<String> = pa.iter().map(|&j| {
+                        let x = &code[j];
+                        let lit = x.lit.map(|l| format!("{l:#x}")).unwrap_or_else(|| format!("c{}", x.f(8, 0)));
+                        format!("{}:{lit}", x.name().unwrap_or("?"))
+                    }).collect();
+                    *geom.entry(format!("{} addr from {g:?}", if ds(i, 26) { "push" } else { "pop" })).or_default() += 1;
+                }
+                for (kk, i) in code.iter().enumerate().filter(|(_, i)| ds(i, 90) && (t..=b).contains(&i.off)) {
+                    let (pa, _) = producers(code, &pred, kk, i.f(39, 32));
+                    for &j in &pa {
+                        // The pointer (or index): the address producer's VGPR source.
+                        let x = &code[j];
+                        let srcs: Vec<u32> = vgprs(x).0;
+                        for &pr in &srcs {
+                            let (pp, start) = producers(code, &pred, j, pr);
+                            let outside: Vec<String> = pp.iter().filter(|&&q| !(t..=b).contains(&code[q].off)).map(|&q| format!("{}:{}", code[q].name().unwrap_or("?"), code[q].lit.map(|l| format!("{l:#x}")).unwrap_or_else(|| format!("c{}", code[q].f(8, 0))))).collect();
+                            let inside: Vec<String> = pp.iter().filter(|&&q| (t..=b).contains(&code[q].off)).map(|&q| format!("{}:{}", code[q].name().unwrap_or("?"), code[q].lit.map(|l| format!("{l:#x}")).unwrap_or_else(|| format!("c{}", code[q].f(8, 0))))).collect();
+                            let readers: BTreeSet<&str> = (0..code.len()).filter(|&q| (t..=b).contains(&code[q].off) && vgprs(&code[q]).0.contains(&pr)).map(|q| code[q].name().unwrap_or("?")).collect();
+                            *geom.entry(format!("{} pop pointer v: init {outside:?} steps {inside:?} start-reached {start} readers in loop {readers:?}", if uniform > 0 { "wave-uniform" } else { "per-lane" })).or_default() += 1;
+                        }
+                    }
+                }
+                for (kk, i) in code.iter().enumerate().filter(|(_, i)| (ds(i, 26) || ds(i, 90)) && (t..=b).contains(&i.off) && uniform == 0) {
+                    let (pa, _) = producers(code, &pred, kk, i.f(39, 32));
+                    for &j in &pa {
+                        let idx = code[j].f(16, 9);
+                        let (ip, _) = producers(code, &pred, j, idx);
+                        let d: Vec<String> = ip.iter().map(|&q| { let x = &code[q]; format!("{} {:x?} lit {:?}", x.name().unwrap_or("?"), [x.f(40, 32), x.f(49, 41), x.f(58, 50)], x.lit) }).collect();
+                        *geom.entry(format!("per-lane index from {d:?}")).or_default() += 1;
+                    }
+                }
+                let neg1 = code.iter().enumerate().filter(|(kk, i)| ds(i, 26) && (t..=b).contains(&i.off) && { let (p, _) = producers(code, &pred, *kk, i.f(47, 40)); !p.is_empty() && p.iter().all(|&j| code[j].name() == Some("v_mov_b32") && code[j].f(8, 0) == 0xc1) }).count();
+                *geom.entry(format!("{} loop: in-loop pushes of -1: {neg1}", if uniform > 0 { "wave-uniform" } else { "per-lane" })).or_default() += 1;
                 if offs(26) == offs(90) && offs(26).len() == 1 {
                     *ev.entry("walk loops whose op 26 and op 90 share one offset").or_default() += 1;
                 }
@@ -404,53 +569,24 @@ mod tests {
             let pred = predecessors(&succ);
             let loops = super::super::walk_loops(code);
             let in_loops = |j: usize| loops.iter().any(|&(t, b)| (t..=b).contains(&code[j].off));
-            // The stack's bytes: below 0x800 (an OFFSET of at most 0x400 plus the 0x3fc mask,
-            // as every walk loop uses them).
-            let stack_end = loops.iter().flat_map(|&(t, b)| code.iter().filter(move |i| (ds(i, 26) || ds(i, 90)) && (t..=b).contains(&i.off))).map(|i| (i.f(15, 8) << 8 | i.f(7, 0)) + 0x400).max().unwrap_or(0);
+            // The stack's bytes end where the largest push or pop address can reach (None when
+            // an address has neither stack form).
+            let stack_end = stack_end(code, &pred, &loops);
+            for g in stack_forms(code, &pred, &loops) {
+                *ev.entry(match g { Some(Form::Ring) => "stack addresses pointer & 0x3fc", Some(Form::Indexed(_)) => "stack addresses bfe(state, 2, w) << 2", None => "stack addresses of another form" }).or_default() += 1;
+            }
+            let stack_end = stack_end.unwrap_or(u32::MAX);
             for (k, i) in code.iter().enumerate() {
                 if !(ds(i, 26) || ds(i, 28) || ds(i, 90)) || in_loops(k) {
                     continue;
                 }
-                let (pd, _) = producers(code, &pred, k, i.f(47, 40));
-                let sentinel = ds(i, 26) && loops.iter().any(|l| l.0 > i.off) && !pd.is_empty() && pd.iter().all(|&j| code[j].name() == Some("v_mov_b32") && code[j].f(8, 0) == 0xc1);
-                if !sentinel {
+                if !is_sentinel(code, &pred, &loops, k) {
                     outside_progs.insert(key.clone());
                     *ev.entry("uses of 26, 28, 90 outside every walk region (loop and set-up)").or_default() += 1;
                     continue;
                 }
                 *ev.entry("set-ups (sentinel stores before a walk loop)").or_default() += 1;
-                let (pa, _) = producers(code, &pred, k, i.f(39, 32));
-                let mut chain: BTreeSet<usize> = pd.iter().chain(&pa).copied().chain([k]).collect();
-                // Grow the set-up by its readers outside the loop whose own results are read only
-                // inside set-up and loop (copies of the stack pointer, for one): stack-only work.
-                for _ in 0..4 {
-                    let mut add = vec![];
-                    for &j in &chain {
-                        for r in vgprs(&code[j]).1 {
-                            for &x in forward(code, &succ, j, r).1.iter().filter(|&&x| !chain.contains(&x) && !in_loops(x)) {
-                                let w = vgprs(&code[x]).1;
-                                if !w.is_empty() && code[x].enc != Enc::Ds && w.iter().all(|&q| forward(code, &succ, x, q).1.iter().all(|&y| chain.contains(&y) || in_loops(y) || y == x)) {
-                                    add.push(x);
-                                }
-                            }
-                        }
-                    }
-                    if add.is_empty() {
-                        break;
-                    }
-                    chain.extend(add);
-                }
-                let mut alone = true;
-                for &j in &chain {
-                    for r in vgprs(&code[j]).1 {
-                        for &x in forward(code, &succ, j, r).1.iter().filter(|&&x| !chain.contains(&x) && !in_loops(x)) {
-                            alone = false;
-                            if std::env::var_os("LDS_WHY").is_some() {
-                                eprintln!("set-up register v{r} (written by {:?} at {:x}) read outside the region by {:?} at {:x}", code[j].name(), code[j].off, code[x].name(), code[x].off);
-                            }
-                        }
-                    }
-                }
+                let (_, alone) = setup(code, &succ, &pred, &loops, k);
                 if alone {
                     *ev.entry("set-ups whose registers are read only by the set-up and the walk loops").or_default() += 1;
                 }
@@ -489,6 +625,11 @@ mod tests {
                 eprintln!("wave-uniform loops {v}: {k}");
             }
         }
+        if std::env::var_os("LDS_GEOM").is_some() {
+            for (k, v) in &geom {
+                eprintln!("geom {v}: {k}");
+            }
+        }
         let e = |k: &str| ev.get(k).copied().unwrap_or(0);
         let one = |op: u16, f: &str| fields[&(op, f)].len() == 1;
         // Field shape: the operands each opcode takes (a field that never varies is unused).
@@ -510,6 +651,11 @@ mod tests {
         // Decision 1: the set-ups and what they prove.
         assert_eq!((e("set-ups (sentinel stores before a walk loop)"), e("set-ups whose registers are read only by the set-up and the walk loops")), (78, 76));
         assert_eq!((e("LDS reads outside walk loops proven past the stack"), e("LDS reads outside walk loops not proven apart from the stack"), unproven_lds_progs.len()), (14, 14, 4));
+        // Stack geometry, derived per push and pop from its address's producers.
+        assert_eq!((e("stack addresses pointer & 0x3fc"), e("stack addresses bfe(state, 2, w) << 2"), e("stack addresses of another form")), (1276, 312, 0));
+        // The regions lane A builds: loop span plus set-up offsets, from the public function.
+        let setups: Vec<_> = progs.iter().flat_map(|(_, c)| walk_setups(c)).collect();
+        assert_eq!((setups.len(), setups.iter().filter(|s| !s.1.is_empty()).count(), setups.iter().filter(|s| !s.1.is_empty() && s.2).count()), (397, 78, 76));
         // Decision 3: uses outside every region, refused by name until understood.
         assert_eq!((e("uses of 26, 28, 90 outside every walk region (loop and set-up)"), outside_progs.len()), (16, 8));
 
