@@ -154,7 +154,7 @@ fn lifted_programs_agree_with_the_reference_executor() {
             continue;
         }
         let code = shader::isa::decode(&p.code).unwrap();
-        let done = reference::run(&code, Wave::new(64), 1 << 20).unwrap_or_else(|e| panic!("{key}: reference refuses a lifted program: {e}"));
+        let done = reference::run(&code, Wave::new(64), &reference::Memory::default(), 1 << 20).unwrap_or_else(|e| panic!("{key}: reference refuses a lifted program: {e}"));
         let f = fields(&l.hlsl);
         assert!(!f.is_empty() && f.len() <= 8, "{key}: fields {f:?}");
         let want = expected(&done, &f).unwrap_or_else(|e| panic!("{key}: {e}"));

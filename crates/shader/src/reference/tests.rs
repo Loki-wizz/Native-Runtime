@@ -35,7 +35,7 @@ fn exec_prog(words: &[u32], w: Wave) -> Done {
     words.push(isa::S_CODE_END);
     let bytes: Vec<u8> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
     let code = isa::decode(&bytes).unwrap();
-    run(&code, w, 10_000).unwrap()
+    run(&code, w, &Memory::default(), 10_000).unwrap()
 }
 
 #[test]
@@ -132,4 +132,32 @@ fn guide_cases_min_zeros_fract_med3_nan_and_a_full_scalar_field() {
     assert_eq!(d.wave.v[8][0], 0x3f80_0000, "fract(-2^-30) = -2^-30 + 1, rounded to 1.0");
     assert_eq!(d.wave.v[9][0], 0, "med3 with a NaN is min3: min(+0, 5)");
     assert_eq!(d.wave.s[5], 0xdead_beef, "a scalar field of width 32 keeps every bit");
+}
+
+#[test]
+fn scalar_loads_read_through_a_pointer_and_a_buffer_descriptor() {
+    // s[0:1] = 0x1_0000_0100 (a table); s_load_dwordx4 s[4:7], s[0:1], 0x10 reads a V# from it;
+    // s_buffer_load_dwordx2 s[8:9], s[4:7], 0x8 reads constants through it, with SOFFSET = s10.
+    let smem = |n: &str, d: u32, base: u32, off: u32, soff: u32| [0xf400_0000 | op(Enc::Smem, n) << 18 | d << 6 | base / 2, soff << 25 | off];
+    let mut p = vec![];
+    p.extend(smem("s_load_dwordx4", 4, 0, 0x10, 125));
+    p.extend(smem("s_buffer_load_dwordx2", 8, 4, 0x8, 10));
+    p.push(sopp("s_endpgm", 0));
+    let mut w = Wave::new(32);
+    (w.s[0], w.s[1], w.s[10]) = (0x100, 1, 4);
+    let mut mem = Memory::default();
+    let vsharp = [0x2000u32, 0x0000_0002, 0x40, 0];
+    let mut table = vec![0u8; 0x10];
+    table.extend(vsharp.iter().flat_map(|x| x.to_le_bytes()));
+    mem.map(0x1_0000_0100, table);
+    mem.map(0x2_0000_2000, (0..16u32).flat_map(|x| (0xc000 + x).to_le_bytes()).collect());
+    let mut words = p.clone();
+    words.push(isa::S_CODE_END);
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let d = run(&code, w.clone(), &mem, 100).unwrap();
+    assert_eq!(&d.wave.s[4..8], &vsharp);
+    assert_eq!((d.wave.s[8], d.wave.s[9]), (0xc003, 0xc004), "base 0x2_0000_2000 + 0x8 + 4");
+    // Past num_records (0x40 bytes) is refused, not read as zero.
+    w.s[10] = 0x3c;
+    assert!(run(&code, w, &mem, 100).err().unwrap().contains("past num_records"));
 }

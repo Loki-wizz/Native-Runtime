@@ -3,7 +3,7 @@
 //! vcc, branches and exports. Each converted program is checked against it: the same inputs
 //! through this and through the converted HLSL on WARP, outputs compared (plan 7's check).
 //!
-//! What it does not know it refuses by name, never guesses. Not yet: memory, descriptors,
+//! What it does not know it refuses by name, never guesses. Not yet: vector memory, images,
 //! interpolation, packed math, SDWA/DPP, transcendentals (rcp, rsq, sqrt, exp, log: the console
 //! approximates them, so they need an error bound, not a bit compare).
 //!
@@ -94,6 +94,29 @@ impl Export {
     }
 }
 
+/// Memory as the program sees it: byte ranges at console addresses, supplied by the test.
+/// A read outside every range is refused, never answered with zeros.
+#[derive(Default, Clone)]
+pub struct Memory {
+    ranges: Vec<(u64, Vec<u8>)>,
+}
+
+impl Memory {
+    pub fn map(&mut self, addr: u64, bytes: Vec<u8>) {
+        self.ranges.push((addr, bytes));
+    }
+    pub fn dword(&self, addr: u64) -> Result<u32, String> {
+        self.ranges
+            .iter()
+            .find(|(a, b)| addr >= *a && addr + 4 <= a + b.len() as u64)
+            .map(|(a, b)| {
+                let o = (addr - a) as usize;
+                u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+            })
+            .ok_or_else(|| format!("read of unmapped memory at {addr:#x}"))
+    }
+}
+
 pub struct Done {
     pub wave: Wave,
     pub exports: Vec<Export>,
@@ -107,7 +130,7 @@ fn refuse<T>(why: impl Into<String>) -> Result<T, String> {
 const INLINE_F: [u32; 9] = [0x3f00_0000, 0xbf00_0000, 0x3f80_0000, 0xbf80_0000, 0x4000_0000, 0xc000_0000, 0x4080_0000, 0xc080_0000, 0x3e22_f983];
 
 /// Runs from the first instruction to `s_endpgm`, at most `max_steps` instructions.
-pub fn run(code: &[Inst], mut w: Wave, max_steps: u64) -> Result<Done, String> {
+pub fn run(code: &[Inst], mut w: Wave, mem: &Memory, max_steps: u64) -> Result<Done, String> {
     let at: HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.off, k)).collect();
     let mut exports = Vec::new();
     let mut k = 0usize;
@@ -147,6 +170,7 @@ pub fn run(code: &[Inst], mut w: Wave, max_steps: u64) -> Result<Done, String> {
             Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc => salu(&mut w, i, name).map_err(at_err)?,
             Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vopc => valu(&mut w, i, name).map_err(at_err)?,
             Enc::Exp => exports.push(export(&w, i)),
+            Enc::Smem => smem(&mut w, i, name, mem).map_err(at_err)?,
             _ => return refuse(at_err(format!("{:?} not executed yet", i.enc))),
         }
         k = next;
@@ -204,6 +228,54 @@ fn sdst64(w: &mut Wave, code: u32, v: u64) -> Result<(), String> {
 
 /// `(x >> off[4:0]) & ((1 << width) - 1)`, sign-extended from `width` when `signed`. The
 /// vector form takes width[4:0]; the scalar form width[22:16], where 32 and more keep all bits.
+/// Scalar memory reads (guide 7.2.1, PDF page 61; SMEM fields page 255). S_LOAD:
+/// addr = SGPR-pair[base] + OFFSET (signed) + SOFFSET (unsigned), two LSBs ignored.
+/// S_BUFFER_LOAD: the V# in four SGPRs gives base (48 bits), stride and num_records;
+/// addr = (base + OFFSET + SOFFSET) & ~3. Dword k comes from addr + 4k.
+fn smem(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> {
+    let n = match name.trim_start_matches("s_buffer_load_").trim_start_matches("s_load_") {
+        "dword" => 1,
+        "dwordx2" => 2,
+        "dwordx4" => 4,
+        "dwordx8" => 8,
+        "dwordx16" => 16,
+        _ => return refuse("not executed yet"),
+    };
+    let (sbase, sdata) = (i.f(5, 0) * 2, i.f(12, 6));
+    let imm = ((i.f(52, 32) << 11) as i32 >> 11) as i64;
+    let soff = match i.f(63, 57) {
+        125 => 0,
+        c @ (0..=105 | M0) => w.s[c as usize] as u64,
+        c => return refuse(format!("SOFFSET operand code {c}")),
+    };
+    let addr = if name.starts_with("s_buffer_") {
+        if imm < 0 {
+            return refuse("negative OFFSET in a buffer read");
+        }
+        let (d0, d1, d2) = (w.s[sbase as usize] as u64, w.s[sbase as usize + 1] as u64, w.s[sbase as usize + 2] as u64);
+        let base = d0 | (d1 & 0xffff) << 32;
+        let (stride, records) = (d1 >> 16, d2);
+        let off = imm as u64 + soff;
+        // ponytail: the guide's bounds rule for scalar buffer reads (m_size) is not explicit;
+        // a read past num_records bytes is refused until a program shows what it expects.
+        if stride == 0 && off + 4 * n as u64 > records {
+            return refuse(format!("buffer read at {off:#x} + {} past num_records {records:#x}", 4 * n));
+        }
+        if stride != 0 {
+            return refuse("buffer read with a nonzero stride (bounds rule not stated)");
+        }
+        (base + off) & !3
+    } else {
+        let base = w.s[sbase as usize] as u64 | (w.s[sbase as usize + 1] as u64) << 32;
+        (base as i64 + imm) as u64 + soff & !3
+    };
+    for k in 0..n {
+        let v = mem.dword(addr + 4 * k as u64)?;
+        sdst(w, sdata + k, v)?;
+    }
+    Ok(())
+}
+
 fn bfe(x: u32, off: u32, width: u32, signed: bool) -> u32 {
     let (off, width) = (off & 31, width.min(32));
     if width == 0 {
