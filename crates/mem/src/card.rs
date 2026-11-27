@@ -45,7 +45,8 @@ struct Pool {
 static DEVICE: Mutex<Option<Dev>> = Mutex::new(None);
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
 
-/// The game's write-only pool request: an address at the top of the window, PC memory for now.
+/// The game's write-only pool request: an address at the top of the window. With the device
+/// already handed down the pool goes straight onto the card; else PC memory stands there for now.
 pub(crate) fn write_only_pool(size: usize) -> usize {
     let size = size.div_ceil(LINE) * LINE;
     let mut pool = POOL.lock().unwrap();
@@ -54,19 +55,23 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
     }
     let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: WINDOW.0 as _, HighestEndingAddress: (WINDOW.1 - 1) as _, Alignment: LINE };
     let mut p = [crate::address_requirements(&mut req)];
-    let base = unsafe { VirtualAlloc2(None, None, size, MEM_RESERVE | MEM_COMMIT | VIRTUAL_ALLOCATION_TYPE(0x100000), PAGE_READWRITE.0, Some(&mut p)) as usize };
+    let dev = DEVICE.lock().unwrap().as_ref().map(|d| d.0.clone());
+    // Only the address is needed when the card takes the pool at once: no stand-in, nothing to carry.
+    let ty = if dev.is_some() { MEM_RESERVE } else { MEM_RESERVE | MEM_COMMIT };
+    let base = unsafe { VirtualAlloc2(None, None, size, ty | VIRTUAL_ALLOCATION_TYPE(0x100000), PAGE_READWRITE.0, Some(&mut p)) as usize };
     if base == 0 {
         return 0;
     }
     *pool = Some(Pool { base, size, heaps: Heaps(Vec::new()), card: false });
-    if let Some(d) = DEVICE.lock().unwrap().as_ref() {
-        place(&d.0, pool.as_mut().unwrap());
+    if let Some(d) = dev {
+        place(&d, pool.as_mut().unwrap(), true);
     }
     base
 }
 
-/// `gfx` calls this with the real device when the game creates it. The pool moves onto the card
-/// now (or at its own call, if the device comes first).
+/// `gfx` calls this once with the real device, at its D3D12ConfigureVirtualMemoryX answer, before
+/// any XMem call (exe: X-74, X-77); the write-only pool then goes onto the card at its own call.
+/// Called after the pool, it moves the pool onto the card now.
 ///
 /// Hazard: between freeing the stand-in and the driver's mapping, another thread's allocation of
 /// a heap's size or more fails (the fence), and one that lands in the freed range makes the
@@ -76,7 +81,7 @@ pub fn attach_device(dev: &ID3D12Device) {
     *DEVICE.lock().unwrap() = Some(Dev(dev.clone()));
     if let Some(p) = POOL.lock().unwrap().as_mut() {
         if p.heaps.0.is_empty() {
-            place(dev, p);
+            place(dev, p, false);
         }
     }
 }
@@ -189,14 +194,15 @@ fn make_heap(dev: &ID3D12Device, ty: D3D12_HEAP_TYPE, len: usize) -> windows::co
     }
 }
 
-fn place(dev: &ID3D12Device, pool: &mut Pool) {
+/// `fresh`: the range is only reserved (nothing written yet, nothing to carry over).
+fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
     let (base, size) = (pool.base, pool.size);
     let ty = upload_heap_type(dev);
     if ty != D3D12_HEAP_TYPE_GPU_UPLOAD {
         host::log!("mem: write-only pool: this adapter has no GPU upload heaps; upload heaps in PC memory");
     }
     // What the game wrote before the device came, carried over once.
-    let blocks: Vec<(usize, Vec<u8>)> = (0..size / crate::PAGE)
+    let blocks: Vec<(usize, Vec<u8>)> = (0..if fresh { 0 } else { size / crate::PAGE })
         .filter_map(|i| {
             let b = unsafe { std::slice::from_raw_parts((base + i * crate::PAGE) as *const u8, crate::PAGE) };
             b.iter().any(|&x| x != 0).then(|| (i * crate::PAGE, b.to_vec()))
@@ -284,15 +290,22 @@ pub(crate) mod probe {
         }
     }
 
-    fn run(warp: bool) {
+    /// `device_first`: the order lane C uses (the device at D3D12ConfigureVirtualMemoryX, then the
+    /// pool); else the pool first and the move later, with the game's bytes carried over.
+    fn run(warp: bool, device_first: bool) {
         let size = 2200 << 20;
+        if device_first {
+            attach_device(&device(warp));
+        }
         let base = write_only_pool(size);
         assert!(base >= WINDOW.0 && base + size <= WINDOW.1 && base % LINE == 0, "pool at {base:#x}");
         unsafe {
             *(base as *mut u64) = 0x5151;
             *((base + size - 8) as *mut u64) = 0x7777;
         }
-        attach_device(&device(warp));
+        if !device_first {
+            attach_device(&device(warp));
+        }
         println!("{}", pool_line());
         let h = write_only_heaps();
         assert!(!h.is_empty(), "the pool stayed in PC memory: {}", pool_line());
@@ -324,12 +337,18 @@ pub(crate) mod probe {
     #[test]
     #[ignore]
     fn warp() {
-        run(true)
+        run(true, true)
+    }
+
+    #[test]
+    #[ignore]
+    fn warp_device_late() {
+        run(true, false)
     }
 
     #[test]
     #[ignore]
     fn card() {
-        run(false)
+        run(false, true)
     }
 }
