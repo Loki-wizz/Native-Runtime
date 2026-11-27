@@ -366,6 +366,8 @@ struct Pre {
     waiting: Mutex<Vec<(u64, Arc<Held>)>>,
     /// Queues: the worker that keeps this queue's work in order behind a held submit (slot 74).
     worker: OnceLock<Worker>,
+    /// Lists: timestamp pages this recording wrote (slot 72); queues: those submitted, by value.
+    stamp_pages: Mutex<Vec<(u64, StampPage)>>,
     /// Lists: submissions of this list queued on a worker, not yet given to the real queue.
     queued: AtomicU64,
     /// Queues: fences this queue waits on before its next execute (`wait_before_next_submits`).
@@ -539,6 +541,7 @@ pub fn release_after_recorded(items: Vec<ID3D12Resource>) {
 fn drain() {
     for &q in QUEUES.lock().unwrap().iter() {
         let p = pre(q as *mut c_void);
+        deliver_stamps(p);
         let mut waiting = p.waiting.lock().unwrap();
         if !waiting.is_empty() {
             let done = unsafe { p.fence.get().unwrap().GetCompletedValue() };
@@ -2114,7 +2117,7 @@ fn wait_gate(at: usize, value: u64) {
 }
 
 static LIST_MARKERS: host::Counter = host::Counter::new("gfx: GPU breadcrumb markers (list slot 71; not written: nothing reads them)");
-static LIST_TIMESTAMPS: host::Counter = host::Counter::new("gfx: end-of-pipe timestamps to a game address (list slot 72; not written: they read as 0)");
+static LIST_TIMESTAMPS: host::Counter = host::Counter::new("gfx: end-of-pipe timestamps to a game address (list slot 72)");
 
 // exe: X-438
 /// List slot 71: (list, address, u32 value, 0, u32 mode 0), a 32-bit marker into the frame's
@@ -2126,12 +2129,84 @@ unsafe extern "system" fn list_slot71(_this: *mut c_void, _at: usize, _value: u3
 
 // exe: X-439, X-440
 /// List slot 72: (list, address, 0, 0, u32 mode 1), an end-of-pipe timestamp written to a query
-/// object's slot (query kind 2).
-// ponytail: not written, the game reads a GPU time of 0; the faithful form is a TIMESTAMP query
-// resolved to a readback page and copied to the address at the list's fence.
-unsafe extern "system" fn list_timestamp_to(_this: *mut c_void, _at: usize, _x: usize, _y: usize, _mode: u32) -> HRESULT {
+/// object's slot (query kind 2): a TIMESTAMP query resolved to a read-back page of the list's,
+/// and its 8 bytes copied to the address once the submission has completed.
+unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, _x: usize, _y: usize, _mode: u32) -> HRESULT {
     LIST_TIMESTAMPS.hit();
+    let (v, r) = unsafe { pc::<List>(this) };
+    if unsafe { (v.base__.GetType)(r) } == D3D12_COMMAND_LIST_TYPE_COPY {
+        host::stop!("gfx: a timestamp to an address on a copy list (copy-queue timestamps not checked)");
+    }
+    let mut pages = pre(this).stamp_pages.lock().unwrap();
+    if pages.last().is_none_or(|(_, s)| s.outs.len() as u32 == STAMPS_PER_PAGE) {
+        match StampPage::new() {
+            Some(s) => pages.push((0, s)),
+            None => host::stop!("gfx: a timestamp page could not be made"),
+        }
+    }
+    let s = &mut pages.last_mut().unwrap().1;
+    let i = s.outs.len() as u32;
+    s.outs.push(at);
+    unsafe {
+        (v.EndQuery)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, i);
+        (v.ResolveQueryData)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, i, 1, s.back.as_raw(), i as u64 * 8);
+    }
     S_OK
+}
+
+const STAMPS_PER_PAGE: u32 = 64;
+
+/// Timestamps of one recording: a query heap, the read-back buffer they resolve to, and the game
+/// address each one goes to.
+struct StampPage {
+    heap: ID3D12QueryHeap,
+    back: ID3D12Resource,
+    outs: Vec<usize>,
+}
+
+impl StampPage {
+    fn new() -> Option<StampPage> {
+        let dev = device()?;
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        unsafe { dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: STAMPS_PER_PAGE, NodeMask: 0 }, &mut heap) }.ok()?;
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: STAMPS_PER_PAGE as u64 * 8, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+        };
+        let mut back: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back) }.ok()?;
+        STAMP_PAGES.hit();
+        Some(StampPage { heap: heap?, back: back?, outs: Vec::new() })
+    }
+}
+
+static STAMP_PAGES: host::Counter = host::Counter::new("gfx: timestamp pages made (list slot 72)");
+static STAMPS_DELIVERED: host::Counter = host::Counter::new("gfx: timestamps copied to their game address after their submission");
+
+/// Copy the timestamps of every completed submission of this queue to their game addresses.
+fn deliver_stamps(q: &Pre) {
+    let Some(fence) = q.fence.get() else { return };
+    let mut pages = q.stamp_pages.lock().unwrap();
+    if pages.is_empty() {
+        return;
+    }
+    let done = unsafe { fence.GetCompletedValue() };
+    pages.retain(|(value, s)| {
+        if *value > done {
+            return true;
+        }
+        let mut p = std::ptr::null_mut();
+        let n = s.outs.len();
+        if unsafe { s.back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: n * 8 }), Some(&mut p)) }.is_ok() {
+            for (i, &at) in s.outs.iter().enumerate() {
+                unsafe { std::ptr::write_unaligned(at as *mut u64, std::ptr::read((p as *const u64).add(i))) };
+            }
+            unsafe { s.back.Unmap(0, Some(&D3D12_RANGE::default())) };
+            STAMPS_DELIVERED.add(n as u64);
+        }
+        false
+    });
 }
 
 #[allow(dead_code)]
@@ -2448,6 +2523,7 @@ fn submit(this: usize, game: &[usize]) {
         for &l in game {
             open.retain(|&o| o != l as usize);
             waiting.extend(std::mem::take(&mut *pre(l).held.lock().unwrap()).into_iter().map(|h| (value, h)));
+            q.stamp_pages.lock().unwrap().extend(std::mem::take(&mut *pre(l).stamp_pages.lock().unwrap()).into_iter().map(|(_, s)| (value, s)));
         }
     }
     drain();
@@ -2682,6 +2758,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
         d.vbs = Default::default();
     }
     p.memory_waits.lock().unwrap().clear();
+    p.stamp_pages.lock().unwrap().clear();
     let hr = unsafe {
         let (v, r) = pc::<List>(this);
         (v.Reset)(r, real_of(alloc), real_of(pipeline))
