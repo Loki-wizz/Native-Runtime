@@ -16,7 +16,16 @@ unsafe extern "system" fn present() {
     host::meter::present();
 }
 
-static TABLE: [host::Export; 3] = [
+unsafe extern "system" fn hook2(ret: usize, _a: usize, _b: usize, _c: usize, _d: usize) {
+    println!("probe: second hook saw {ret}");
+}
+unsafe extern "system" fn inline(a: usize, b: usize, c: usize, _d: usize) {
+    println!("probe: inline saw {a} {b} {c}");
+}
+
+static TABLE: [host::Export; 5] = [
+    host::Export { dll: "site", name: "testee_call2", addr: hook2 as *const std::ffi::c_void },
+    host::Export { dll: "site", name: "testee_inline", addr: inline as *const std::ffi::c_void },
     host::Export { dll: "xtest.dll", name: "XTestPresent", addr: present as *const std::ffi::c_void },
     host::Export { dll: "xtest.dll", name: "XTestAnswer", addr: answer as *const std::ffi::c_void },
     host::Export { dll: "site", name: "testee_call", addr: hook as *const std::ffi::c_void },
