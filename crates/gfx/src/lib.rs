@@ -28,6 +28,8 @@ mod present;
 mod programs;
 mod roots;
 mod stamps;
+mod textures;
+pub use textures::castable_formats;
 mod views;
 pub use roots::CONSTANT_SPACE;
 pub use views::{copy_descriptor, host_slot_of, set_view_ring, FACT_WORDS, REMAINDER_SPACE};
