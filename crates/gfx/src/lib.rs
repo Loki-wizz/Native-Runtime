@@ -642,6 +642,10 @@ fn build(k: usize) -> Box<[usize]> {
             (36, list_graphics_table as *const () as usize),
             (41, list_compute_root_cbv as *const () as usize),
             (42, list_graphics_root_cbv as *const () as usize),
+            (43, list_compute_root_srv as *const () as usize),
+            (44, list_graphics_root_srv as *const () as usize),
+            (45, list_compute_root_uav as *const () as usize),
+            (46, list_graphics_root_uav as *const () as usize),
             (34, list_graphics_root_signature as *const () as usize),
             (50, list_render_targets as *const () as usize),
             (51, list_clear_depth as *const () as usize),
@@ -2362,6 +2366,9 @@ unsafe extern "system" fn list_compute_root_signature(this: *mut c_void, s: *mut
         if let (Some(i), Some(va)) = (root_info(s).and_then(|i| i.facts), views::facts_va()) {
             (v.SetComputeRootShaderResourceView)(r, i, va);
         }
+        if let (Some(i), Some(va)) = (root_info(s).and_then(|i| i.slots), views::slot_table_va()) {
+            (v.SetComputeRootShaderResourceView)(r, i, va);
+        }
     }
 }
 // exe: C-01#17
@@ -2374,6 +2381,9 @@ unsafe extern "system" fn list_graphics_root_signature(this: *mut c_void, s: *mu
             (v.SetGraphicsRootShaderResourceView)(r, i, va);
         }
         if let (Some(i), Some(va)) = (root_info(s).and_then(|i| i.facts), views::facts_va()) {
+            (v.SetGraphicsRootShaderResourceView)(r, i, va);
+        }
+        if let (Some(i), Some(va)) = (root_info(s).and_then(|i| i.slots), views::slot_table_va()) {
             (v.SetGraphicsRootShaderResourceView)(r, i, va);
         }
     }
@@ -2438,6 +2448,32 @@ fn root_view_address(addr: u64) -> u64 {
         host::stop!("gfx: a root constant buffer off the 4-byte line");
     }
     home.gpu
+}
+/// Slots 43-46, SetCompute/GraphicsRootShaderResourceView and ...UnorderedAccessView(root,
+/// address): the game's address made the card address of its home (the ring place first).
+unsafe extern "system" fn list_compute_root_srv(this: *mut c_void, root: u32, addr: u64) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.SetComputeRootShaderResourceView)(r, root, root_view_address(addr))
+    }
+}
+unsafe extern "system" fn list_graphics_root_srv(this: *mut c_void, root: u32, addr: u64) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.SetGraphicsRootShaderResourceView)(r, root, root_view_address(addr))
+    }
+}
+unsafe extern "system" fn list_compute_root_uav(this: *mut c_void, root: u32, addr: u64) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.SetComputeRootUnorderedAccessView)(r, root, root_view_address(addr))
+    }
+}
+unsafe extern "system" fn list_graphics_root_uav(this: *mut c_void, root: u32, addr: u64) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.SetGraphicsRootUnorderedAccessView)(r, root, root_view_address(addr))
+    }
 }
 /// Slots 41/42, SetCompute/GraphicsRootConstantBufferView(root, address): raw root SRVs (roots.rs).
 unsafe extern "system" fn list_compute_root_cbv(this: *mut c_void, root: u32, addr: u64) {
