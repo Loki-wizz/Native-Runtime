@@ -157,6 +157,8 @@ fn loops(code: &[Inst]) -> Vec<(u32, u32)> {
 }
 
 /// The walk sites of one program, in code order.
+// exe: X-220, X-221 (intersect and instance-step counts), X-222 (the instance word at +48),
+// X-223, X-224 (the literal-mask sites); X-225 (the other forms) is inferred.
 pub fn sites(code: &[Inst]) -> Vec<Site> {
     let lp = loops(code);
     let bvh: Vec<usize> = (0..code.len()).filter(|&k| is_bvh(&code[k])).collect();
