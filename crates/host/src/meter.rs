@@ -103,9 +103,15 @@ fn meter() -> std::sync::MutexGuard<'static, Option<Meter>> {
     METER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+/// Presents so far (the frame number recorded input is played back by).
+pub fn presents() -> u64 {
+    PRESENTS.load(Ordering::Relaxed)
+}
+
 /// One present the player sees.
 pub fn present() {
-    static PRESENTS: AtomicU64 = AtomicU64::new(0);
     let now = Instant::now();
     {
         let mut g = meter();
