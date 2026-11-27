@@ -59,6 +59,8 @@ pub fn use_warp() {
 }
 
 static DEBUG_ERRORS: host::Counter = host::Counter::new("gfx: debug layer errors");
+static DEBUG_OOM: host::Counter = host::Counter::new("gfx: debug layer out-of-memory errors (returned to the caller as E_OUTOFMEMORY, not stopped)");
+static DEBUG_WARNINGS: host::Counter = host::Counter::new("gfx: debug layer warnings");
 static DEBUG_LAYER: AtomicBool = AtomicBool::new(false);
 
 /// Errors and corruption messages the debug layer reported. Meaningful only when
@@ -76,6 +78,19 @@ pub(crate) fn last_debug_error() -> String {
     LAST_DEBUG_ERROR.lock().unwrap().clone()
 }
 
+thread_local! {
+    static EXPECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with the debug layer's errors on this thread counted, not stopped: calls whose refusal
+/// gfx handles itself (pipelines in skip mode, the test's deliberate bad resource).
+pub fn errors_expected<T>(f: impl FnOnce() -> T) -> T {
+    let was = EXPECTED.replace(true);
+    let r = f();
+    EXPECTED.set(was);
+    r
+}
+
 unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D12_MESSAGE_SEVERITY, id: D3D12_MESSAGE_ID, text: PCSTR, _x: *mut c_void) {
     let text = unsafe { text.to_string() }.unwrap_or_default();
     let bad = sev == D3D12_MESSAGE_SEVERITY_ERROR || sev == D3D12_MESSAGE_SEVERITY_CORRUPTION;
@@ -85,6 +100,20 @@ unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D1
     }
     if bad || sev == D3D12_MESSAGE_SEVERITY_WARNING {
         host::log!("d3d12 {} {}: {}", if bad { "ERROR" } else { "warning" }, id.0, text);
+    }
+    if sev == D3D12_MESSAGE_SEVERITY_WARNING {
+        DEBUG_WARNINGS.hit();
+    }
+    // The debug layer runs in diag builds only: an error there stops the run at the call that
+    // made it, before it can turn into a device removal.
+    // Out of memory is returned to the caller as E_OUTOFMEMORY, and callers handle it (mem's
+    // probes and ring blocks): counted and logged, not stopped.
+    if bad && text.contains("Returning E_OUTOFMEMORY") {
+        DEBUG_OOM.hit();
+        return;
+    }
+    if bad && !EXPECTED.get() {
+        host::stop!("gfx: a debug-layer error (the d3d12 ERROR line before)");
     }
 }
 
@@ -680,6 +709,7 @@ fn build(k: usize) -> Box<[usize]> {
             (132, list_cache_control as *const () as usize),
             (139, list_slot139 as *const () as usize),
             (32, list_descriptor_heaps as *const () as usize),
+            (71, list_slot71 as *const () as usize),
         ],
         Kind::Fence => &[(8, fence_completed as *const () as usize), (9, fence_set_event as *const () as usize), (10, fence_signal as *const () as usize)],
         Kind::Heap => &[(9, heap_cpu_start as *const () as usize), (10, heap_gpu_start as *const () as usize)],
@@ -1692,18 +1722,21 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64) -> AtHome {
         Format: r.Format, SampleDesc: r.SampleDesc, Layout: r.Layout, Flags: r.Flags, ..Default::default()
     };
     tell_gpu_use(GpuUse::Texture { va: addr, desc: desc1 });
-    let texture_home = |h: &Option<mem::GpuHome>| h.as_ref().is_some_and(|h| h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == r.Dimension);
+    // An address inside any texture's home (gfx's render targets over pool memory, stream's own)
+    // is that texture's: stream is not told (agreed with lane E), and a view that does not match
+    // it is a named misfit below.
+    let in_texture = |h: &Option<mem::GpuHome>| h.as_ref().is_some_and(|h| unsafe { h.resource.GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
     // Outside the streaming window too (a texture the processor writes, console tiled): stream
     // makes the card texture and its home (agreed with lane E).
     if let Some(&(lo, hi, f)) = GPU_USE.get() {
-        if !(lo..hi).contains(&addr) && !texture_home(&mem::home(addr)) {
+        if !(lo..hi).contains(&addr) && !in_texture(&mem::home(addr)) {
             f(GpuUse::Texture { va: addr, desc: desc1 });
         }
     }
     match mem::home(addr) {
         Some(h) if h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == r.Dimension => AtHome::Texture(h.resource),
         h => {
-            host::log!("gfx: a texture view at {addr:#x} ({}x{} format {} layout {:#x}): home {:?}", r.Width, r.Height, r.Format.0, r.Layout.0, h.map(|h| (h.offset, unsafe { h.resource.GetDesc() }.Dimension.0)));
+            host::log!("gfx: a texture view at {addr:#x} (dim {} {}x{}x{} levels {} format {} layout {:#x}): home (offset, dim, contiguous) {:?}", r.Dimension.0, r.Width, r.Height, r.DepthOrArraySize, r.MipLevels, r.Format.0, r.Layout.0, h.map(|h| (h.offset, unsafe { h.resource.GetDesc() }.Dimension.0, h.contiguous)));
             if !programs::skip_missing() {
                 host::stop!("gfx: a texture view at a GPU address whose home is not that texture");
             }
@@ -1714,6 +1747,32 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64) -> AtHome {
     }
 }
 
+
+static VIEW_MISFITS: host::Counter = host::Counter::new("gfx: views at an address whose texture is of another kind (null views: skip mode)");
+
+/// Whether a view's dimension fits the texture at its address (Direct3D 12 removes the device
+/// for one that does not): 1D views over 1D, 2D (and cube, with 6 slices) over 2D, 3D over 3D.
+/// A misfit is a named stop, or (skip mode) a null view, counted.
+fn view_fits(t: &ID3D12Resource, view: i32, uav: bool, addr: u64) -> bool {
+    let d = unsafe { t.GetDesc() };
+    let (res, slices) = (d.Dimension.0, d.DepthOrArraySize);
+    let fits = match (uav, view) {
+        (_, 2 | 3) => res == 2,
+        (false, 4..=7) | (true, 4..=7) => res == 3,
+        (false, 9 | 10) => res == 3 && slices >= 6,
+        (_, 8) => res == 4,
+        _ => false,
+    };
+    if !fits {
+        host::log!("gfx: a {} view of dimension {view} at {addr:#x} over a texture of dimension {res} ({}x{}x{slices})", if uav { "UAV" } else { "SRV" }, d.Width, d.Height);
+        if !programs::skip_missing() {
+            host::stop!("gfx: a view at a GPU address over a texture of another kind");
+        }
+        VIEW_MISFITS.hit();
+        host::meter::count("gfx: views over a texture of another kind (null views)", 1, true);
+    }
+    fits
+}
 
 // exe: X-334, X-335
 /// Slot 70: (device, D3D12_RESOURCE_DESC* of what lies at the address, the standard 40-byte SRV
@@ -1737,8 +1796,8 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
             set_view_remainder(game, rem);
             unsafe { dev.CreateShaderResourceView(&home.resource, Some(&raw_srv(first, n)), h) }
         }
-        AtHome::Texture(t) => unsafe { dev.CreateShaderResourceView(&t, Some(&v), h) },
-        AtHome::NoTexture => unsafe { dev.CreateShaderResourceView(None, Some(&D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format(v.Format), ..v }), h) },
+        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, false, addr) => unsafe { dev.CreateShaderResourceView(&t, Some(&v), h) },
+        _ => unsafe { dev.CreateShaderResourceView(None, Some(&D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format(v.Format), ..v }), h) },
     }
 }
 
@@ -1769,8 +1828,8 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             set_view_remainder(game, rem);
             unsafe { dev.CreateUnorderedAccessView(&home.resource, None, Some(&raw_uav(first, n)), h) }
         }
-        AtHome::Texture(t) => unsafe { dev.CreateUnorderedAccessView(&t, None, Some(&v), h) },
-        AtHome::NoTexture => unsafe { dev.CreateUnorderedAccessView(None, None, Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(v.Format), ..v }), h) },
+        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, true, addr) => unsafe { dev.CreateUnorderedAccessView(&t, None, Some(&v), h) },
+        _ => unsafe { dev.CreateUnorderedAccessView(None, None, Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(v.Format), ..v }), h) },
     }
 }
 
@@ -1913,7 +1972,31 @@ unsafe extern "system" fn probe_pipeline(_this: *mut c_void, desc: *const [u64; 
 /// A slot the game reaches whose arguments the ledger does not give yet: the first call logs its
 /// six argument words and what each readable one points at, then stops (a request to lane X).
 #[allow(dead_code)]
+/// The game's return address (the frame above ours), for the log.
+#[inline(always)]
+fn caller() -> usize {
+    let mut f = [std::ptr::null_mut(); 1];
+    unsafe { windows::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(1, &mut f, None) };
+    f[0] as usize
+}
+
+static LIST_SLOT71: host::Counter = host::Counter::new("gfx: command-list slot 71 calls, answered S_OK and not done (theory: a value written to a GPU address; C-15 open)");
+
+// C-15 (open: lane X): list slot 71: (list, a game address, 0, 0, 0xffffffff00000000). Theory: a
+// value or label written to the address by the card; a counted no-op until the ledger says. The
+// first calls log their return address and the bytes at the address.
+unsafe extern "system" fn list_slot71(_this: *mut c_void, at: usize, c: usize, d: usize, e: usize) -> HRESULT {
+    let n = LIST_SLOT71.hit();
+    if n <= 4 {
+        let q: Vec<u64> = if readable(at, 128) { (0..16).map(|k| unsafe { std::ptr::read_unaligned((at as *const u64).add(k)) }).collect() } else { Vec::new() };
+        host::log!("gfx: list slot 71 call {n} from {:#x}: ({at:#x}, {c:#x}, {d:#x}, {e:#x}); bytes at the address {q:x?}", caller());
+    }
+    S_OK
+}
+
+#[allow(dead_code)]
 unsafe extern "system" fn probe<const S: usize>(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) {
+    host::log!("gfx: slot {S} called from {:#x}", caller());
     for (i, w) in [a, b, c, d, e, f].into_iter().enumerate() {
         if readable(w, 128) {
             let q: Vec<u64> = (0..16).map(|k| unsafe { std::ptr::read_unaligned((w as *const u64).add(k)) }).collect();
