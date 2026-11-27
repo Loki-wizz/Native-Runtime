@@ -120,6 +120,7 @@ fn transition(res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_
     }
 }
 
+// exe: C-01#15
 /// One plane of the console's present, as the game fills it (0x48 bytes each).
 #[repr(C)]
 struct Plane {
@@ -131,6 +132,7 @@ struct Plane {
     color_space: u32,
 }
 
+// exe: C-01#15
 /// Queue slot 32: (plane count, planes, parameters).
 pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes: *const u8, _params: *const c_void) -> HRESULT {
     if n == 0 {
@@ -208,6 +210,7 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT) -> windows:
     }
 }
 
+// exe: C-01#12
 /// Device slot 78: (output, interval length in microseconds, intervals per frame, flags).
 /// Recorded and logged; the frame rate is the game's own (PLAN section 6).
 pub(crate) unsafe extern "system" fn set_frame_interval(_dev: *mut c_void, _output: *mut c_void, length_us: u32, period: u32, flags: u32) -> HRESULT {
@@ -215,12 +218,14 @@ pub(crate) unsafe extern "system" fn set_frame_interval(_dev: *mut c_void, _outp
     S_OK
 }
 
+// exe: X-119, C-01#12
 /// Device slot 79: (event type, offset in microseconds, output, flags). Logged.
 pub(crate) unsafe extern "system" fn schedule_frame_event(_dev: *mut c_void, ty: u32, offset_us: u32, _output: *mut c_void, flags: u32) -> HRESULT {
     host::log!("gfx: frame event {ty} scheduled at {offset_us} us, flags {flags:#x}");
     S_OK
 }
 
+// exe: C-01#13
 /// Device slot 80: (event type, timeout in ms, output, flags, token out). The game asks with a
 /// zero timeout only for the next frame's token, and waits with a timeout before it presents:
 /// that wait is the swap chain's frame-latency wait.
@@ -242,6 +247,7 @@ pub(crate) unsafe extern "system" fn wait_frame_event(_dev: *mut c_void, _ty: u3
     S_OK
 }
 
+// exe: C-01#13
 /// Device slot 81: (token, kinds, count in/out, records). No statistics yet: count 0, counted.
 pub(crate) unsafe extern "system" fn frame_statistics(_dev: *mut c_void, _token: u64, _kinds: u32, count: *mut u32, _out: *mut c_void) -> HRESULT {
     FRAME_STATS.hit();

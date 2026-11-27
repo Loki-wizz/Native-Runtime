@@ -72,6 +72,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     // The game reads this byte in place and skips a device method when it is 0.
     assert_eq!(unsafe { *(dev as *const u8).add(0x18) }, 0);
     assert!(device().is_some());
+    assert!(real_device5(dev).is_some());
     assert_eq!(present::window(), window, "the window found at device creation is the game's");
     // QueryInterface answers the device's own family with itself.
     let mut same: P = std::ptr::null_mut();
@@ -93,11 +94,13 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     // An allocator and a list per type, as the setup makes them: slots 9, 73, then the list's 132, 131, 9.
     let mut alloc: P = std::ptr::null_mut();
     let mut list: P = std::ptr::null_mut();
+    let mut compute: (P, P) = (std::ptr::null_mut(), std::ptr::null_mut());
     for (ty, d) in [(0u32, [0u32, 2, 1, 0]), (2, [2, 2, 1, 0])] {
         let mut a: P = std::ptr::null_mut();
         let mut l: P = std::ptr::null_mut();
         assert!(call!(dev, 9, fn(u32, *const GUID, *mut P) -> HRESULT, ty, &NO_IID, &mut a).is_ok());
         assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &d, a, std::ptr::null_mut(), &NO_IID, &mut l).is_ok());
+        assert!(real_list4(l).is_some());
         // The game writes packets in place only while its write pointer is below the end.
         let w = l as *const u64;
         assert!(unsafe { *w.add(3) >= *w.add(6) });
@@ -106,6 +109,8 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
         if ty == 0 {
             (alloc, list) = (a, l);
+        } else {
+            compute = (a, l);
         }
     }
 
@@ -174,10 +179,38 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     };
     call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), surface, &srv, view0);
 
+    // A root signature from the PC serializer, for the compute state rt puts back.
+    let ser: unsafe extern "system" fn(*const D3D12_VERSIONED_ROOT_SIGNATURE_DESC, *mut Option<ID3DBlob>, *mut Option<ID3DBlob>) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12SerializeVersionedRootSignature").unwrap().addr) };
+    let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_1, ..Default::default() };
+    let mut blob: Option<ID3DBlob> = None;
+    assert!(unsafe { ser(&rs_desc, &mut blob, std::ptr::null_mut()) }.is_ok());
+    let blob = blob.unwrap();
+    let mut root: P = std::ptr::null_mut();
+    assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob.GetBufferPointer(), blob.GetBufferSize(), &NO_IID, &mut root).is_ok());
+    // Something rt retires while the list records: it must live until that list's submission is done.
+    let retired = real_resource(upload).unwrap();
+    let refs = |r: &ID3D12Resource| unsafe {
+        let v = Interface::vtable(r);
+        (v.base__.base__.base__.base__.AddRef)(r.as_raw());
+        (v.base__.base__.base__.base__.Release)(r.as_raw())
+    };
+    let before = refs(&retired);
+
     let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
     for frame in 1..=2u64 {
         assert!(call!(alloc, 8, fn() -> HRESULT,).is_ok());
         assert!(call!(list, 10, fn(P, P) -> HRESULT, alloc, std::ptr::null_mut()).is_ok());
+        if frame == 1 {
+            call!(list, 33, fn(P), root);
+            restore_compute(list);
+            release_after_recorded(vec![retired.clone()]);
+            assert_eq!(refs(&retired), before + 1);
+            // The compute list starts its next recording, as the game's do each frame.
+            assert!(call!(compute.0, 8, fn() -> HRESULT,).is_ok());
+            assert!(call!(compute.1, 10, fn(P, P) -> HRESULT, compute.0, std::ptr::null_mut()).is_ok());
+            assert!(call!(compute.1, 9, fn() -> HRESULT,).is_ok());
+        }
         let b = [transition(surface, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)];
         call!(list, 26, fn(u32, *const [usize; 4]), 1, b.as_ptr());
         #[repr(C)]
@@ -203,6 +236,8 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         let lists = [list];
         call!(queue, 35, fn(u32, *const P, u64, u32), 1, lists.as_ptr(), token, 3);
         assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, frame).is_ok());
+        // Held through frame 1's submission; released at the next submission after it finished.
+        assert_eq!(refs(&retired), if frame == 1 { before + 1 } else { before });
         let mut t2 = 0u64;
         assert!(call!(dev, 80, fn(u32, u32, P, u32, *mut u64) -> HRESULT, 2, INFINITE, std::ptr::null_mut(), 0, &mut t2).is_ok());
         let res = [surface];
