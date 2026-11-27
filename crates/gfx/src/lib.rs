@@ -374,6 +374,8 @@ struct Pre {
     streamed: AtomicBool,
     /// Slot-133 textures over game memory kept in place: the bytes of the home gfx registered at `at`.
     own_home: AtomicU64,
+    /// Resources: the game's own description (console layout and flags), for GetDesc.
+    game_desc: OnceLock<GameDesc>,
     /// Committed card resources: the bytes taken from the title's allocation hook at `at` (0: none).
     hooked: AtomicU64,
     /// Pipelines made without a real one (a program missing, skip mode): what they lack.
@@ -382,6 +384,8 @@ struct Pre {
     parts: OnceLock<Vec<Part>>,
     /// Lists: the vertex buffers and draw-constant page (draw.rs).
     draw: Mutex<draw::DrawState>,
+    /// Lists: the memory waits recorded (slot 74): (address, value), kept at submit.
+    memory_waits: Mutex<Vec<(usize, u64)>>,
     /// Lists: the game's last graphics root signature.
     graphics_root: AtomicPtr<c_void>,
     /// Root signatures: where our parameters are (roots.rs).
@@ -711,10 +715,12 @@ fn build(k: usize) -> Box<[usize]> {
             (32, list_descriptor_heaps as *const () as usize),
             (71, list_slot71 as *const () as usize),
             (72, list_timestamp_to as *const () as usize),
+            (74, list_wait_memory as *const () as usize),
+            (146, list_enhanced_barriers as *const () as usize),
         ],
         Kind::Fence => &[(8, fence_completed as *const () as usize), (9, fence_set_event as *const () as usize), (10, fence_signal as *const () as usize)],
         Kind::Heap => &[(9, heap_cpu_start as *const () as usize), (10, heap_gpu_start as *const () as usize)],
-        Kind::Resource => &[(8, resource_map as *const () as usize), (9, resource_unmap as *const () as usize), (11, resource_gpu_address as *const () as usize)],
+        Kind::Resource => &[(8, resource_map as *const () as usize), (9, resource_unmap as *const () as usize), (10, resource_desc as *const () as usize), (11, resource_gpu_address as *const () as usize)],
         Kind::RootSig | Kind::Pipeline | Kind::CmdSig | Kind::QueryHeap => &[],
         Kind::DxgiDevice => &[(7, dxgi_get_adapter as *const () as usize)],
         Kind::DxgiAdapter => &[(7, dxgi_enum_outputs as *const () as usize)],
@@ -1449,6 +1455,7 @@ unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const 
     note(Kind::Resource, riid);
     let mut real = std::ptr::null_mut();
     let pd = unsafe { *desc };
+    let game = GameDesc(pd);
     let flags1 = pc_desc1(&D3D12_RESOURCE_DESC1 { Flags: pd.Flags, ..Default::default() }).Flags;
     let pd = D3D12_RESOURCE_DESC { Flags: flags1, Layout: pc_layout(pd.Dimension, pd.Layout), ..pd };
     let desc = &pd as *const D3D12_RESOURCE_DESC;
@@ -1466,6 +1473,7 @@ unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const 
     let hooked = hook_memory(unsafe { (*props).Type }, size);
     let res = unsafe { ID3D12Resource::from_raw(real) };
     let o = wrap(Kind::Resource, res.clone());
+    let _ = pre(o as *mut c_void).game_desc.set(game);
     give_hooked(o, &res, hooked);
     unsafe { *out = o as *mut c_void };
     S_OK
@@ -1517,6 +1525,7 @@ fn pc_layout(dim: D3D12_RESOURCE_DIMENSION, l: D3D12_TEXTURE_LAYOUT) -> D3D12_TE
 /// The game uses it for its upload and read-back buffers.
 unsafe extern "system" fn dev_create_committed3(this: *mut c_void, props: *const D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, desc: *const D3D12_RESOURCE_DESC1, layout: D3D12_BARRIER_LAYOUT, clear: *const D3D12_CLEAR_VALUE, session: *mut c_void, ncast: u32, cast: *const windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     note(Kind::Resource, riid);
+    let game = GameDesc::of1(unsafe { &*desc });
     let d = pc_desc1(unsafe { &*desc });
     let mut p = unsafe { *props };
     p.CreationNodeMask = 0;
@@ -1535,6 +1544,7 @@ unsafe extern "system" fn dev_create_committed3(this: *mut c_void, props: *const
     let hooked = hook_memory(p.Type, unsafe { dev.GetResourceAllocationInfo2(0, 1, &d, None) }.SizeInBytes);
     let res = unsafe { ID3D12Resource::from_raw(real) };
     let o = wrap(Kind::Resource, res.clone());
+    let _ = pre(o as *mut c_void).game_desc.set(game);
     give_hooked(o, &res, hooked);
     unsafe { *out = o as *mut c_void };
     S_OK
@@ -1981,6 +1991,40 @@ fn caller() -> usize {
     f[0] as usize
 }
 
+static MEMORY_WAITS: host::Counter = host::Counter::new("gfx: GPU waits on memory (list slot 74), kept at submit");
+static MEMORY_WAITS_BLOCKED: host::Counter = host::Counter::new("gfx: submits held for a memory wait the processor had not yet opened");
+
+// exe: X-441, X-442, X-443
+/// List slot 74: (list, address, u32 compare 7 = greater or equal, u64 value, u32 1): the card
+/// waits until the u64 at the address reaches the value. The processor opens it (the frame gate:
+/// the end-of-frame flush writes the frame counter), so the submit holding the list waits for it
+/// on the processor before the lists go to the queue.
+unsafe extern "system" fn list_wait_memory(this: *mut c_void, at: usize, op: u32, value: u64, _x: u32) {
+    MEMORY_WAITS.hit();
+    if op != 7 {
+        host::log!("gfx: a memory wait with compare {op} at {at:#x} for {value}");
+        host::stop!("gfx: a memory wait with a compare other than greater-or-equal");
+    }
+    pre(this).memory_waits.lock().unwrap().push((at, value));
+}
+
+/// Hold the submit until the u64 at `at` reaches `value` (a processor write opens it).
+fn wait_memory(at: usize, value: u64) {
+    let p = at as *const std::sync::atomic::AtomicU64;
+    if unsafe { &*p }.load(Acquire) >= value {
+        return;
+    }
+    MEMORY_WAITS_BLOCKED.hit();
+    let start = std::time::Instant::now();
+    while unsafe { &*p }.load(Acquire) < value {
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            host::log!("gfx: a memory wait at {at:#x} for {value} still reads {} after 10 s", unsafe { &*p }.load(Acquire));
+            host::stop!("gfx: a submit's memory wait never opened (written by the card, or by this thread later?)");
+        }
+        std::thread::yield_now();
+    }
+}
+
 static LIST_MARKERS: host::Counter = host::Counter::new("gfx: GPU breadcrumb markers (list slot 71; not written: nothing reads them)");
 static LIST_TIMESTAMPS: host::Counter = host::Counter::new("gfx: end-of-pipe timestamps to a game address (list slot 72; not written: they read as 0)");
 
@@ -2194,6 +2238,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     pre(o as *mut c_void).at.store(va, Relaxed);
     pre(o as *mut c_void).streamed.store(is_streamed, Relaxed);
     pre(o as *mut c_void).own_home.store(own_home, Relaxed);
+    let _ = pre(o as *mut c_void).game_desc.set(GameDesc::of1(unsafe { &*desc }));
     if let Some(ps) = parts {
         let _ = pre(o as *mut c_void).parts.set(ps);
     }
@@ -2264,6 +2309,11 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
         // The graphics heap's chunks handed out since the last submit, copied to their ring places
         // first; they belong to the value signalled after these lists (lane B).
         mem::ring_flush(fence, q.signalled.load(Relaxed) + 1);
+        for &l in game {
+            for (at, value) in std::mem::take(&mut *pre(l).memory_waits.lock().unwrap()) {
+                wait_memory(at, value);
+            }
+        }
         for (f, value) in std::mem::take(&mut *q.waits.lock().unwrap()) {
             let hr = (v.Wait)(r, f.as_raw(), value);
             if hr.is_err() {
@@ -2501,6 +2551,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
         d.reset();
         d.vbs = Default::default();
     }
+    p.memory_waits.lock().unwrap().clear();
     let hr = unsafe {
         let (v, r) = pc::<List>(this);
         (v.Reset)(r, real_of(alloc), real_of(pipeline))
@@ -2742,6 +2793,121 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
         (v.ResourceBarrier)(r, raw.len() as u32, raw.as_ptr() as *const D3D12_RESOURCE_BARRIER)
     }
 }
+/// A game resource description (plain data).
+#[derive(Clone, Copy)]
+struct GameDesc(D3D12_RESOURCE_DESC);
+unsafe impl Send for GameDesc {}
+unsafe impl Sync for GameDesc {}
+impl GameDesc {
+    fn of1(d: &D3D12_RESOURCE_DESC1) -> Self {
+        GameDesc(D3D12_RESOURCE_DESC { Dimension: d.Dimension, Alignment: d.Alignment, Width: d.Width, Height: d.Height, DepthOrArraySize: d.DepthOrArraySize, MipLevels: d.MipLevels, Format: d.Format, SampleDesc: d.SampleDesc, Layout: d.Layout, Flags: d.Flags })
+    }
+}
+
+static RESOURCE_DESCS: host::Counter = host::Counter::new("gfx: resource descriptions asked (resource slot 10)");
+
+/// Resource slot 10, GetDesc(this, return buffer) -> the buffer: the game's own description (its
+/// console layout and flags), or the real one for a resource made from a standard description.
+unsafe extern "system" fn resource_desc(this: *mut c_void, out: *mut D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_DESC {
+    RESOURCE_DESCS.hit();
+    let d = match pre(this).game_desc.get() {
+        Some(g) => g.0,
+        None => unsafe { typed::<ID3D12Resource>(this).GetDesc() },
+    };
+    unsafe { *out = d };
+    out
+}
+
+static CONSOLE_LAYOUTS: host::Counter = host::Counter::new("gfx: console barrier layout 31 taken as COMMON (theory; C-18 open)");
+
+/// A texture barrier layout: Direct3D 12's own (0..=30, UNDEFINED), or the console's 31 (seen
+/// after a render target with no access after it), taken as COMMON until the ledger says.
+fn console_layout(l: u32) -> u32 {
+    match l {
+        0..=30 | u32::MAX => l,
+        31 => {
+            CONSOLE_LAYOUTS.hit();
+            0
+        }
+        _ => {
+            host::log!("gfx: a barrier layout {l}");
+            host::stop!("gfx: a console barrier layout gfx does not know");
+        }
+    }
+}
+
+static ENHANCED_BARRIERS: host::Counter = host::Counter::new("gfx: enhanced barriers (list slot 146)");
+
+// exe: X-444, X-445
+/// List slot 146: Barrier(group count, D3D12_BARRIER_GROUP*), the standard enhanced barriers
+/// (groups {type, count, pointer}; texture entries 0x40 bytes with the resource at +0x18, buffer
+/// entries 0x28 with it at +0x10). Resources become the real ones as in slot 26: a streamed
+/// texture's barriers are stream's (dropped), a split buffer's go to each of its card parts.
+unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, groups: *const [u64; 2]) {
+    // Entries copied as words: globals 2, textures 8 (resource word 3), buffers 5 (resource word 2, then
+    // offset and size); a group is {u32 type, u32 count, pointer}.
+    let groups = unsafe { std::slice::from_raw_parts(groups, n as usize) };
+    let mut lists: Vec<(u32, u32, Vec<u64>)> = Vec::new();
+    for g in groups {
+        let (ty, count, at) = (g[0] as u32, (g[0] >> 32) as u32, g[1] as *const u64);
+        let (words, res) = match ty {
+            0 => (2, usize::MAX),
+            1 => (8, 3),
+            2 => (5, 2),
+            t => {
+                host::log!("gfx: an enhanced barrier group of type {t}");
+                host::stop!("gfx: an enhanced barrier group of a type Direct3D 12 does not have");
+            }
+        };
+        let src = unsafe { std::slice::from_raw_parts(at, words * count as usize) };
+        let mut v = Vec::with_capacity(src.len());
+        for e in src.chunks(words) {
+            if ENHANCED_BARRIERS.get() < 32 {
+                let w: Vec<u32> = e.iter().flat_map(|&q| [q as u32, (q >> 32) as u32]).collect();
+                host::log!("gfx: enhanced barrier type {ty}: {w:x?}");
+            }
+            if ty == 0 {
+                v.extend_from_slice(e);
+                continue;
+            }
+            let o = e[res] as *mut c_void;
+            if ty == 1 && kind_of(o) == Some(Kind::Resource) && pre(o).streamed.load(Relaxed) {
+                STREAMED_BARRIERS.hit();
+                continue;
+            }
+            if ty == 2 && is_split(o) {
+                for p in pre(o).parts.get().unwrap().iter().filter(|p| p.card) {
+                    let mut e = e.to_vec();
+                    (e[2], e[3], e[4]) = (p.res.as_raw() as u64, 0, u64::MAX);
+                    v.extend_from_slice(&e);
+                }
+                continue;
+            }
+            let mut e = e.to_vec();
+            e[res] = real_of(o) as u64;
+            if ty == 1 {
+                // LayoutBefore and LayoutAfter: word 2's halves.
+                let (lo, hi) = (console_layout(e[2] as u32), console_layout((e[2] >> 32) as u32));
+                e[2] = lo as u64 | (hi as u64) << 32;
+            }
+            v.extend_from_slice(&e);
+        }
+        let k = (v.len() / words) as u32;
+        if k > 0 {
+            lists.push((ty, k, v));
+        }
+    }
+    let out: Vec<[u64; 2]> = lists.iter().map(|(ty, k, v)| [*ty as u64 | (*k as u64) << 32, v.as_ptr() as u64]).collect();
+    ENHANCED_BARRIERS.add(lists.iter().map(|l| l.1 as u64).sum());
+    if out.is_empty() {
+        return;
+    }
+    match unsafe { typed::<List>(this) }.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(l) => unsafe { (Interface::vtable(&l).Barrier)(l.as_raw(), out.len() as u32, out.as_ptr() as *const D3D12_BARRIER_GROUP) },
+        Err(_) => host::stop!("gfx: enhanced barriers on a list without ID3D12GraphicsCommandList7"),
+    }
+}
+
 unsafe extern "system" fn list_compute_root_signature(this: *mut c_void, s: *mut c_void) {
     pre(this).compute_root.store(s, Relaxed);
     unsafe {
