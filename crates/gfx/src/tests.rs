@@ -552,6 +552,20 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert_eq!((sw as i32, sh as i32), (shown_w, shown_h));
     drop(pr);
 
+    // Format caps: a 16-bit colour texture the console lets shaders write keeps its flag through
+    // a same-size cast (sized with its castable list, no debug-layer error); a stencil family,
+    // which no cast can write, loses it.
+    {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_B5G5R5A1_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() };
+        let pd = pc_desc1(&d);
+        assert_ne!(pd.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0, 0, "B5G5R5A1 lost unordered access");
+        assert!(allocation_of(&device().unwrap(), &[pd]).SizeInBytes > 0);
+        let s = pc_desc1(&D3D12_RESOURCE_DESC1 { Format: DXGI_FORMAT_R32G8X24_TYPELESS, ..d });
+        assert_eq!(s.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0, 0, "a stencil family kept unordered access");
+    }
+
     // Prove the zero: no debug-layer error so far, and the counter fires on a real one.
     if debug_layer_on() {
         assert_eq!(debug_errors(), 0, "debug layer errors in the start sequence (see the log)");
