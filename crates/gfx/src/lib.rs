@@ -1616,6 +1616,7 @@ unsafe extern "system" fn list_type(this: *mut c_void) -> D3D12_COMMAND_LIST_TYP
     }
 }
 unsafe extern "system" fn list_close(this: *mut c_void) -> HRESULT {
+    cursor_unmoved(this);
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.Close)(r)
@@ -1637,19 +1638,41 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     }
     hr
 }
+/// The list's (write pointer, end) if either moved from our zero.
+fn cursor_moved(list: *const u8) -> Option<(u64, u64)> {
+    let (w, e) = unsafe { (*(list.add(0x18) as *const u64), *(list.add(0x30) as *const u64)) };
+    (w != 0 || e != 0).then_some((w, e))
+}
+static CURSOR_CHECKS: host::Counter = host::Counter::new("gfx: list draws, dispatches and closes with the packet cursor checked unmoved");
+
+// exe: X-230
+/// The game writes root binds straight into a list's own buffer while its write pointer (+0x18)
+/// is below its end (+0x30), and calls our table methods only when the buffer is full. Ours stay
+/// equal (zero), so every bind takes the method path; this check at each draw, dispatch and close
+/// proves the game never wrote in place (a bind written there would be lost without a stop).
+fn cursor_unmoved(list: *mut c_void) {
+    if let Some((w, e)) = cursor_moved(list as *const u8) {
+        host::log!("gfx: list packet cursor {w:#x}, end {e:#x}");
+        host::stop!("gfx: the game wrote packets into a list in place (its binds would be lost)");
+    }
+    CURSOR_CHECKS.hit();
+}
 unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, first: u32, first_inst: u32) {
+    cursor_unmoved(this);
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.DrawInstanced)(r, verts, insts, first, first_inst)
     }
 }
 unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: u32, first: u32, base: i32, first_inst: u32) {
+    cursor_unmoved(this);
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.DrawIndexedInstanced)(r, idx, insts, first, base, first_inst)
     }
 }
 unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+    cursor_unmoved(this);
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.Dispatch)(r, x, y, z)

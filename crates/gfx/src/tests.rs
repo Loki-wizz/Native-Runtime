@@ -419,6 +419,13 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert!(call!(queue, 18, fn(*mut u64) -> HRESULT, &mut freq).is_ok());
     assert!(freq > 0);
     assert_eq!(present::PRESENTS.get(), 2);
+    // X-230: every draw, dispatch and close found the list's packet cursor where we left it, and
+    // the check sees a cursor the game moved.
+    assert!(CURSOR_CHECKS.get() >= 4, "cursor checks: {}", CURSOR_CHECKS.get());
+    let mut fake = [0u64; 8];
+    assert_eq!(cursor_moved(fake.as_ptr() as *const u8), None);
+    fake[3] = 0x40;
+    assert_eq!(cursor_moved(fake.as_ptr() as *const u8), Some((0x40, 0)));
     assert!(stamps::TIMED.get() >= 1, "a submission timed on the card");
     // The shown part of the swap chain is the game's rectangle.
     let pr = present::PRESENTER.lock().unwrap();
