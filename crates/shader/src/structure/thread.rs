@@ -92,6 +92,9 @@ pub struct Abs {
     pub scc: Option<B>,
     /// Unknowns decided on this path.
     pub facts: BTreeMap<u32, bool>,
+    /// Mask registers that are data on some path here (a join of a mask with data): their
+    /// value is not surely a lane mask.
+    pub mixed: std::collections::BTreeSet<u32>,
 }
 
 impl Abs {
@@ -187,6 +190,10 @@ pub struct Graph {
     /// on it that follow read: a thread off on one side of a lane split cannot poll the
     /// threads on the other side.
     pub wave_votes: std::collections::BTreeSet<(usize, u32)>,
+    /// (instruction, register): a lane mask read as data (`s_bcnt1 s, exec`, `s_ff1`,
+    /// `s_add_u32 s, s[mask], -1`, a compare other than with 0): the input is the wave's whole
+    /// mask (WaveActiveBallot of the thread's bit), not the thread's bit.
+    pub mask_data: std::collections::BTreeSet<(usize, u32)>,
 }
 
 pub type Refuse = (&'static str, u32);
@@ -272,6 +279,10 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
         } else {
             let mut b = a.clone();
             let lane = transfer(&mut b, i, k, w64)?;
+            // A register written here is what this instruction made it.
+            for r in may_write(i) {
+                b.mixed.remove(&r);
+            }
             let n = next(k)?;
             let keep = a.act != Act::Off || vmask_dst(i).is_some_and(|d| d != EXEC) || super::sim::vscalar_dst(i).is_some() || !vector(i);
             let inst = keep.then_some((k, a.act));
@@ -299,7 +310,7 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
         }
     };
     let mut state: HashMap<(usize, Act), Abs> = HashMap::new();
-    let mut s0 = Abs { act: Act::On, bits: BTreeMap::new(), scc: None, facts: BTreeMap::new() };
+    let mut s0 = Abs { act: Act::On, bits: BTreeMap::new(), scc: None, facts: BTreeMap::new(), mixed: Default::default() };
     normalise(&mut s0, live.get(0));
     state.insert((0, Act::On), s0);
     let mut work = vec![(0usize, Act::On)];
@@ -433,10 +444,29 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
     // Where scc carries a lane bit rather than data.
     let mut lane_scc = std::collections::BTreeSet::new();
     let mut wave_scc = std::collections::BTreeSet::new();
+    let mut mask_data = std::collections::BTreeSet::new();
     for (k, a) in &at {
         let i = &code[*k];
         let n = name(i);
         let mask = |c: u32| c == SCC && a.scc.is_some() || c < 128 && c != 125 && a.get(c).is_some();
+        // Scalar ops whose result is data, not a mask (bitwise ops, moves and selects of
+        // masks give masks; saveexec forms write exec; mask compares with 0 are lane tests).
+        if matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopc) && !whole_wave(i) && !quad_helpers(i) {
+            let base = n.trim_start_matches("s_").rsplit_once('_').map(|x| x.0).unwrap_or("");
+            let masky = matches!(base, "and" | "or" | "xor" | "andn2" | "orn2" | "andn1" | "orn1" | "nand" | "nor" | "xnor" | "mov" | "not" | "cselect" | "cmov" | "wqm" | "quadmask")
+                || n.contains("saveexec")
+                || n.contains("wrexec")
+                || i.enc == Enc::Sopc && (n.starts_with("s_cmp_lg_") || n.starts_with("s_cmp_eq_")) && (ssrc0(i) == 128 || ssrc1(i) == 128)
+                || n.starts_with("s_bitcmp");
+            if !masky {
+                let srcs = if i.enc == Enc::Sop1 { vec![ssrc0(i)] } else { vec![ssrc0(i), ssrc1(i)] };
+                for c in srcs {
+                    if c < 128 && c != 125 && mask(c) && !a.mixed.contains(&c) {
+                        mask_data.insert((*k, c));
+                    }
+                }
+            }
+        }
         if i.enc == Enc::Sopc && (n.starts_with("s_cmp_lg_") || n.starts_with("s_cmp_eq_")) && (ssrc1(i) == 128 && mask(ssrc0(i)) || ssrc0(i) == 128 && mask(ssrc1(i))) {
             lane_scc.insert(*k);
         }
@@ -489,7 +519,7 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
             }
         }
     }
-    Ok(Graph { nodes, lane_scc, wave_scc, wave_any_at, wave_votes })
+    Ok(Graph { nodes, lane_scc, wave_scc, wave_any_at, wave_votes, mask_data })
 }
 
 enum IExit {
@@ -590,6 +620,16 @@ fn transfer(a: &mut Abs, i: &Inst, k: usize, w64: bool) -> Result<Option<Option<
             let d = sdst(i).unwrap();
             let wide = wide(i);
             if (d == EXEC || d == EXEC + 1 || n.contains("exec")) && wide != w64 {
+                if w64 && !n.contains("exec") {
+                    // Wave64, one half of exec written by a 32-bit op (`s_mov_b32 exec_lo, ..`):
+                    // the threads of that half take its bits, the others keep theirs; the
+                    // thread's bit depends on its lane.
+                    a.renew(kk);
+                    if i.enc == Enc::Sop2 || base_of(n) == "not" {
+                        a.scc = None;
+                    }
+                    return Ok(set_exec(a, B::Var(kk, false)));
+                }
                 return Err(("an exec write of the other wave width", i.off));
             }
             let base = n.trim_start_matches("s_").rsplit_once('_').map(|x| x.0).unwrap_or("");
@@ -773,6 +813,8 @@ fn normalise(a: &mut Abs, live: Option<&std::collections::BTreeSet<u32>>) {
     a.scc = a.scc.map(res);
     if let Some(l) = live {
         a.bits.retain(|r, _| l.contains(r) || l.contains(&(r + 1)));
+        let bits = &a.bits;
+        a.mixed.retain(|r| bits.contains_key(r));
         if !l.contains(&SCC) {
             a.scc = None;
         }
@@ -807,13 +849,22 @@ pub(super) fn writes_scc(i: &Inst) -> bool {
     i.enc == Enc::Sopc || n.starts_with("s_cmpk") || n.contains("saveexec") || n.contains("wrexec") || i.enc == Enc::Sop2 && !n.starts_with("s_cselect") && !n.starts_with("s_bfm") && !n.starts_with("s_pack") && !n.starts_with("s_mul_")
 }
 
+fn base_of(n: &str) -> &str {
+    n.trim_start_matches("s_").rsplit_once('_').map(|x| x.0).unwrap_or("")
+}
+
 /// What two paths into one instruction both know.
 fn join(a: &Abs, b: &Abs) -> Abs {
     let mut bits = BTreeMap::new();
+    let mut mixed: std::collections::BTreeSet<u32> = a.mixed.union(&b.mixed).copied().collect();
     for (&r, &x) in a.bits.iter().chain(b.bits.iter()) {
         let y = match (a.bits.get(&r), b.bits.get(&r)) {
             (Some(p), Some(q)) if p == q => *p,
-            _ => B::Top,
+            (Some(_), Some(_)) => B::Top,
+            _ => {
+                mixed.insert(r);
+                B::Top
+            }
         };
         let _ = x;
         bits.insert(r, y);
@@ -824,7 +875,8 @@ fn join(a: &Abs, b: &Abs) -> Abs {
         _ => Some(B::Top),
     };
     let facts = a.facts.iter().filter(|(v, x)| b.facts.get(v) == Some(x)).map(|(v, x)| (*v, *x)).collect();
-    Abs { act: a.act, bits, scc, facts }
+    mixed.retain(|r| bits.contains_key(r));
+    Abs { act: a.act, bits, scc, facts, mixed }
 }
 
 /// Does a thread that is inactive at `start` (state `a`) stay inactive on every path until it
