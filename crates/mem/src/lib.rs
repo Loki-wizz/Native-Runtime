@@ -17,6 +17,7 @@ mod pages;
 mod resources;
 mod ring;
 mod streaming;
+mod watch;
 
 pub use budget::set_streamed;
 pub use card::{attach_device, write_only_heaps, WINDOW};
@@ -163,6 +164,7 @@ fn fire(ev: Vec<MapEvent>) {
     drop(l);
     streaming::translate(&ev);
     resources::count(&ev);
+    watch::mapped(&ev);
 }
 
 impl State {
