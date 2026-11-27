@@ -3,7 +3,7 @@
 //! vcc, branches and exports. Each converted program is checked against it: the same inputs
 //! through this and through the converted HLSL on WARP, outputs compared (plan 7's check).
 //!
-//! What it does not know it refuses by name, never guesses. Not yet: vector memory, images,
+//! What it does not know it refuses by name, never guesses. Not yet: global/flat memory, images,
 //! interpolation, packed math, SDWA/DPP, transcendentals (rcp, rsq, sqrt, exp, log: the console
 //! approximates them, so they need an error bound, not a bit compare).
 //!
@@ -171,6 +171,7 @@ pub fn run(code: &[Inst], mut w: Wave, mem: &Memory, max_steps: u64) -> Result<D
             Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vopc => valu(&mut w, i, name).map_err(at_err)?,
             Enc::Exp => exports.push(export(&w, i)),
             Enc::Smem => smem(&mut w, i, name, mem).map_err(at_err)?,
+            Enc::Mubuf | Enc::Mtbuf => vmem_buffer(&mut w, i, name, mem).map_err(at_err)?,
             _ => return refuse(at_err(format!("{:?} not executed yet", i.enc))),
         }
         k = next;
@@ -222,6 +223,208 @@ fn sdst64(w: &mut Wave, code: u32, v: u64) -> Result<(), String> {
         }
         125 => {}
         _ => return refuse(format!("64-bit destination operand code {code}")),
+    }
+    Ok(())
+}
+
+/// A buffer resource (V#), guide 8.1.8 table 37 (PDF page 74).
+struct Vsharp {
+    base: u64,
+    stride: u64,
+    swizzle: bool,
+    records: u64,
+    dst_sel: [u32; 4],
+    format: u32,
+    index_stride: u64,
+    add_tid: bool,
+    oob: u32,
+}
+
+fn vsharp(w: &Wave, r: u32) -> Vsharp {
+    let d = |k: u32| w.s[(r + k) as usize] as u64;
+    let (d1, d3) = (d(1), d(3));
+    Vsharp {
+        base: d(0) | (d1 & 0xffff) << 32,
+        stride: d1 >> 16 & 0x3fff,
+        swizzle: d1 >> 31 & 1 == 1,
+        records: d(2),
+        dst_sel: [0, 3, 6, 9].map(|k| (d3 >> k & 7) as u32),
+        format: (d3 >> 12 & 0x7f) as u32,
+        index_stride: 8 << (d3 >> 21 & 3),
+        add_tid: d3 >> 23 & 1 == 1,
+        oob: (d3 >> 28 & 3) as u32,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Unorm,
+    Snorm,
+    Uint,
+    Sint,
+    Float,
+}
+
+/// A data format (guide 8.2.8 table 47): (bits per component, components, kind). Formats not
+/// listed are refused.
+fn format(f: u32) -> Option<(u32, u32, Kind)> {
+    use Kind::*;
+    Some(match f {
+        1 => (8, 1, Unorm),
+        2 => (8, 1, Snorm),
+        5 => (8, 1, Uint),
+        6 => (8, 1, Sint),
+        7 => (16, 1, Unorm),
+        8 => (16, 1, Snorm),
+        11 => (16, 1, Uint),
+        12 => (16, 1, Sint),
+        13 => (16, 1, Float),
+        14 => (8, 2, Unorm),
+        15 => (8, 2, Snorm),
+        18 => (8, 2, Uint),
+        19 => (8, 2, Sint),
+        20 => (32, 1, Uint),
+        21 => (32, 1, Sint),
+        22 => (32, 1, Float),
+        23 => (16, 2, Unorm),
+        24 => (16, 2, Snorm),
+        27 => (16, 2, Uint),
+        28 => (16, 2, Sint),
+        29 => (16, 2, Float),
+        56 => (8, 4, Unorm),
+        57 => (8, 4, Snorm),
+        60 => (8, 4, Uint),
+        61 => (8, 4, Sint),
+        62 => (32, 2, Uint),
+        63 => (32, 2, Sint),
+        64 => (32, 2, Float),
+        65 => (16, 4, Unorm),
+        66 => (16, 4, Snorm),
+        69 => (16, 4, Uint),
+        70 => (16, 4, Sint),
+        71 => (16, 4, Float),
+        72 => (32, 3, Uint),
+        73 => (32, 3, Sint),
+        74 => (32, 3, Float),
+        75 => (32, 4, Uint),
+        76 => (32, 4, Sint),
+        77 => (32, 4, Float),
+        _ => return None,
+    })
+}
+
+/// One component of `bits` (8, 16 or 32) to its VGPR value: "float or normalized data is
+/// returned as floats; integer formats are returned as integers" (8.1.3). inferred: UNORM is
+/// x / (2^n - 1), SNORM max(x / (2^(n-1) - 1), -1), as the D3D formats of the same names;
+/// components are packed from the lowest address up.
+fn convert(x: u32, bits: u32, kind: Kind) -> u32 {
+    let max = if bits == 32 { u32::MAX } else { (1u32 << bits) - 1 };
+    let sext = |x: u32| if bits == 32 { x as i32 } else { ((x << (32 - bits)) as i32) >> (32 - bits) };
+    match kind {
+        Kind::Unorm => ((x as f64 / max as f64) as f32).to_bits(),
+        Kind::Snorm => ((sext(x) as f64 / (max >> 1) as f64) as f32).max(-1.0).to_bits(),
+        Kind::Uint => x,
+        Kind::Sint => sext(x) as u32,
+        Kind::Float => if bits == 16 { f16_to_f32(x) } else { x },
+    }
+}
+
+/// Buffer loads, MUBUF and MTBUF (guide 8.1, PDF pages 64-74; fields pages 282-283).
+/// Linear address: base + sgpr_offset + index * stride + offset; swizzled as 8.1.5 gives.
+/// Range checking by OOB_SELECT (table 35): out of range reads 0 (1 where dst_sel is 1);
+/// format loads all or nothing, dword loads per component.
+fn vmem_buffer(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> {
+    if i.f(16, 16) == 1 && i.enc == Enc::Mubuf || i.f(55, 55) == 1 {
+        return refuse("LDS or TFE form");
+    }
+    let (inst_off, offen, idxen) = (i.f(11, 0) as u64, i.f(12, 12) == 1, i.f(13, 13) == 1);
+    let (vaddr, vdata, srsrc) = (i.f(39, 32) as usize, i.f(47, 40) as usize, i.f(52, 48) * 4);
+    let soff = src(w, i, i.f(63, 56), 0)? as u64;
+    let v = vsharp(w, srsrc);
+    let identity = |n: u32| [4u32, 5, 6, 7].map(|s| if s - 4 < n { s } else { 0 });
+    // (VGPRs written, the format of a format or sub-dword load, dst_sel)
+    let (n, fmt, sel): (usize, Option<(u32, u32, Kind)>, [u32; 4]) = match name {
+        "buffer_load_dword" => (1, None, identity(1)),
+        "buffer_load_dwordx2" => (2, None, identity(2)),
+        "buffer_load_dwordx3" => (3, None, identity(3)),
+        "buffer_load_dwordx4" => (4, None, identity(4)),
+        "buffer_load_ubyte" => (1, Some((8, 1, Kind::Uint)), identity(1)),
+        "buffer_load_sbyte" => (1, Some((8, 1, Kind::Sint)), identity(1)),
+        "buffer_load_ushort" => (1, Some((16, 1, Kind::Uint)), identity(1)),
+        "buffer_load_sshort" => (1, Some((16, 1, Kind::Sint)), identity(1)),
+        _ if name.starts_with("buffer_load_format_") || name.starts_with("tbuffer_load_format_") => {
+            let comps = name.rsplit('_').next().unwrap().len();
+            if name.contains("_d16_") || !(1..=4).contains(&comps) {
+                return refuse("not executed yet");
+            }
+            let fcode = if i.enc == Enc::Mtbuf { i.f(25, 19) } else { v.format };
+            let f = format(fcode).ok_or_else(|| format!("data format {fcode} not executed yet"))?;
+            let sel = if i.enc == Enc::Mtbuf { identity(f.1) } else { v.dst_sel };
+            (comps, Some(f), sel)
+        }
+        _ => return refuse("not executed yet"),
+    };
+    // "A resource set to all zeros acts as an unbound texture or buffer (return 0,0,0,0)."
+    let unbound = (0..4).all(|k| w.s[(srsrc + k) as usize] == 0);
+    let exec = w.exec();
+    for lane in 0..w.lanes as usize {
+        if exec >> lane & 1 == 0 {
+            continue;
+        }
+        let index = if idxen { w.v[vaddr][lane] as u64 } else { 0 } + if v.add_tid { lane as u64 & 63 } else { 0 };
+        let offset = if offen { w.v[vaddr + idxen as usize][lane] as u64 } else { 0 } + inst_off;
+        let buffer_offset = if v.swizzle {
+            let es = 4; // element_size is fixed at 4 bytes
+            ((index / v.index_stride) * v.stride + (offset / es) * es) * v.index_stride + (index % v.index_stride) * es + offset % es
+        } else {
+            index * v.stride + offset
+        };
+        let in_range = |extra: u64, payload: u64| -> bool {
+            match v.oob {
+                0 => index < v.records && offset + extra < v.stride,
+                1 => index < v.records,
+                2 => v.records != 0,
+                _ if v.swizzle && v.stride != 0 => index < v.records && offset + extra + payload <= v.stride,
+                // Raw: num_records is reduced by sgpr_offset.
+                _ => soff <= v.records && offset + extra + payload <= v.records - soff,
+            }
+        };
+        let addr = v.base + soff + buffer_offset;
+        let mut out = [0u32; 4];
+        match fmt {
+            None => {
+                for (k, o) in out.iter_mut().enumerate().take(n) {
+                    *o = if unbound || !in_range(4 * k as u64, 4) { 0 } else { mem.dword((addr + 4 * k as u64) & !3)? };
+                }
+            }
+            Some((bits, comps, kind)) => {
+                let ok = !unbound && in_range(0, (bits * comps / 8) as u64);
+                let mut c = [0u32; 4];
+                if ok {
+                    for k in 0..comps as u64 {
+                        let at = addr + k * bits as u64 / 8;
+                        if (at & 3) * 8 + bits as u64 > 32 {
+                            return refuse("a component across a dword boundary");
+                        }
+                        let d = mem.dword(at & !3)?;
+                        let raw = if bits == 32 { d } else { d >> ((at & 3) * 8) & ((1 << bits) - 1) };
+                        c[k as usize] = convert(raw, bits, kind);
+                    }
+                }
+                let one = if matches!(kind, Kind::Uint | Kind::Sint) { 1 } else { 0x3f80_0000 };
+                for k in 0..n {
+                    out[k] = match sel[k] {
+                        0 => 0,
+                        1 => one, // also out of range: "except components with dst_sel = SEL_1"
+                        s @ 4..=7 => if ok { c[(s - 4) as usize] } else { 0 },
+                        s => return refuse(format!("dst_sel {s}")),
+                    };
+                }
+            }
+        }
+        for (k, o) in out.iter().enumerate().take(n) {
+            w.v[vdata + k][lane] = *o;
+        }
     }
     Ok(())
 }

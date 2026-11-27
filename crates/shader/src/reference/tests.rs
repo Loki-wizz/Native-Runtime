@@ -161,3 +161,42 @@ fn scalar_loads_read_through_a_pointer_and_a_buffer_descriptor() {
     w.s[10] = 0x3c;
     assert!(run(&code, w, &mem, 100).err().unwrap().contains("past num_records"));
 }
+
+#[test]
+fn buffer_loads_fetch_typed_vertices_and_range_check() {
+    let mubuf = |n: &str, vdata: u32, vaddr: u32, srsrc: u32, soff: u32, idxen: u32, offen: u32, off: u32| [0xe000_0000 | op(Enc::Mubuf, n) << 18 | idxen << 13 | offen << 12 | off, soff << 24 | (srsrc / 4) << 16 | vdata << 8 | vaddr];
+    let mtbuf = |n: &str, dfmt: u32, vdata: u32, vaddr: u32, srsrc: u32| {
+        let o = op(Enc::Mtbuf, n);
+        [0xe800_0000 | dfmt << 19 | (o & 7) << 16 | 1 << 13, 128 << 24 | (o >> 3) << 21 | (srsrc / 4) << 16 | vdata << 8 | vaddr]
+    };
+    let mut p = vec![];
+    // Vertex fetch: index v0, stride 4, 8_8_8_8_UNORM (56) from the instruction.
+    p.extend(mtbuf("tbuffer_load_format_xyzw", 56, 1, 0, 4));
+    // The same buffer through the V#'s own format (22, 32_FLOAT) and dst_sel (X, 1, 0, 0).
+    p.extend(mubuf("buffer_load_format_xy", 5, 0, 8, 128, 1, 0, 0));
+    // An untyped dword at offset v8 (offen) + 4 through a raw V# (stride 0, 12 bytes, OOB 3).
+    p.extend(mubuf("buffer_load_dword", 7, 8, 12, 128, 0, 1, 4));
+    p.push(sopp("s_endpgm", 0));
+    let mut w = Wave::new(32);
+    for l in 0..32 {
+        w.v[0][l] = l as u32;
+        w.v[8][l] = 4 * l as u32;
+    }
+    // s[4:7]: base 0x3000, stride 4, 3 records, OOB_SELECT 0. s[8:11]: the same with format
+    // 22 and dst_sel x = R (4), y = 1.
+    w.s[4..8].copy_from_slice(&[0x3000, 4 << 16, 3, 0]);
+    w.s[8..12].copy_from_slice(&[0x3000, 4 << 16, 3, 4 | 1 << 3 | 22 << 12]);
+    w.s[12..16].copy_from_slice(&[0x3000, 0, 12, 3 << 28]);
+    let mut mem = Memory::default();
+    mem.map(0x3000, vec![0, 0x80, 0xff, 0x33, 1, 2, 3, 4, 0, 0, 0x80, 0x3f, 9, 9, 9, 9]);
+    let mut words = p.clone();
+    words.push(isa::S_CODE_END);
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let d = run(&code, w, &mem, 100).unwrap();
+    let v = |r: usize, l: usize| d.wave.v[r][l];
+    assert_eq!([v(1, 0), v(2, 0), v(3, 0), v(4, 0)], [0, (128.0f32 / 255.0).to_bits(), 1.0f32.to_bits(), (51.0f32 / 255.0).to_bits()]);
+    assert_eq!([v(1, 3), v(2, 3), v(3, 3), v(4, 3)], [0; 4], "index 3 of 3 records is out of range");
+    assert_eq!((v(5, 2), v(6, 2)), (1.0f32.to_bits(), 1.0f32.to_bits()), "R as 32_FLOAT, then the constant 1");
+    assert_eq!((v(5, 5), v(6, 5)), (0, 1.0f32.to_bits()), "out of range: 0, but dst_sel 1 still gives 1");
+    assert_eq!((v(7, 0), v(7, 1), v(7, 2)), (0x0403_0201, 0x3f80_0000, 0), "raw: dwords at 4 and 8; 12 + 4 > 12 bytes is out");
+}
