@@ -271,6 +271,11 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
             }
         }
     }
+    // The driver's first heap under a fenced address space waits once (about 15 s on the card,
+    // measured by the first_heap probes; not size, not zeroing). Named so a run reads it as load time.
+    if let Some(first) = heap_ms.first().filter(|h| h[0] > 1000.0) {
+        host::log!("mem: the driver's one-time wait under a fenced address space: {:.0} ms (load time)", first[0]);
+    }
     host::log!(
         "mem: write-only pool placement: carry-over scan {scan_ms:.0} ms; fence of {n_fenced} ranges {fence_ms:.0} ms, released in {unfence_ms:.0} ms; heaps (create, place, map) ms: {}",
         heap_ms.iter().map(|h| format!("{:.0}/{:.0}/{:.0}", h[0], h[1], h[2])).collect::<Vec<_>>().join(", ")
@@ -470,8 +475,18 @@ pub(crate) mod probe {
         let dev = device(warp);
         let ty = upload_heap_type(&dev);
         let len = 1100 << 20;
+        // A fenced case keeps one hole of the heap's size free (with no hole it can only fail: the
+        // first version of this probe did that, out of memory, on the card too).
         let one = |flags: D3D12_HEAP_FLAGS, fenced: bool| {
-            let f = if fenced { fence(len, 0, 0) } else { Vec::new() };
+            let f = if fenced {
+                let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: WINDOW.0 as _, HighestEndingAddress: (WINDOW.1 - 1) as _, Alignment: LINE };
+                let mut p = [crate::address_requirements(&mut req)];
+                let hole = unsafe { VirtualAlloc2(None, None, len + SLACK, MEM_RESERVE, PAGE_NOACCESS.0, Some(&mut p)) as usize };
+                release(hole);
+                fence(len, hole, len + SLACK)
+            } else {
+                Vec::new()
+            };
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: len as u64,
                 Properties: D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() },
@@ -528,7 +543,7 @@ pub(crate) mod probe {
     fn small_heaps(warp: bool) {
         let dev = device(warp);
         let ty = upload_heap_type(&dev);
-        for len in [64usize << 10, 256 << 10, 1 << 20, 2 << 20, 4 << 20, 16 << 20, 64 << 20, 256 << 20] {
+        for len in [64usize << 10, 256 << 10, 1 << 20, 2 << 20, 4 << 20, 16 << 20, 24 << 20, 32 << 20, 48 << 20, 64 << 20, 256 << 20] {
             let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: WINDOW.0 as _, HighestEndingAddress: (WINDOW.1 - 1) as _, Alignment: LINE };
             let mut p = [crate::address_requirements(&mut req)];
             let hole = unsafe { VirtualAlloc2(None, None, len, MEM_RESERVE, PAGE_NOACCESS.0, Some(&mut p)) as usize };

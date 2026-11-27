@@ -22,7 +22,7 @@ pub use budget::set_streamed;
 pub use card::{attach_device, write_only_heaps, WINDOW};
 pub use homes::{clear_home, gpu_address, home, set_home, GpuHome};
 pub use pages::{MapEvent, PAGE};
-pub use resources::{resource_made, resource_released, ResourceHome};
+pub use resources::{resource_made, resource_released, resource_spans, ResourceHome, Span};
 pub use ring::{chunk_handed, ring_address, ring_flush};
 pub use streaming::{on_pool, pool_page, pool_windows, PoolEvent, PoolView, PoolWindows};
 
@@ -331,9 +331,22 @@ unsafe extern "system" fn map_physical_pages_scatter(vas: *const u64, count: u32
 type AllocFn = unsafe extern "system" fn(usize, u64) -> *mut c_void;
 type FreeFn = unsafe extern "system" fn(*mut c_void, u64);
 
+/// Entry `i` of the hook table: handed down, or read from the title's export once the exe is
+/// mapped (a table of relocated pointers: entry 0 alloc, 1 free; exe: X-5, X-252).
+fn hook(i: usize) -> usize {
+    let h = HOOKS[i].load(Ordering::Acquire);
+    if h != 0 {
+        return h;
+    }
+    let Some(table) = host::exe_export("__XMemAllocationHooks__") else { return 0 };
+    let t = table as *const usize;
+    set_allocation_hooks(unsafe { *t }, unsafe { *t.add(1) });
+    HOOKS[i].load(Ordering::Acquire)
+}
+
 /// The console's XMemAlloc goes through the title's exported hook table (exe: B-01.9, X-5).
 unsafe extern "system" fn alloc(size: usize, attrs: u64) -> *mut c_void {
-    match HOOKS[0].load(Ordering::Acquire) {
+    match hook(0) {
         0 => {
             if ALLOC_BEFORE_HOOKS.hit() == 1 {
                 host::log!("mem: XMemAlloc before the hook table was handed down: XMemAllocDefault, from {:#x}", caller());
@@ -345,7 +358,7 @@ unsafe extern "system" fn alloc(size: usize, attrs: u64) -> *mut c_void {
 }
 
 unsafe extern "system" fn free(p: *mut c_void, attrs: u64) {
-    match HOOKS[1].load(Ordering::Acquire) {
+    match hook(1) {
         0 => unsafe { free_default(p, attrs) },
         f => unsafe { std::mem::transmute::<usize, FreeFn>(f)(p, attrs) },
     }
@@ -437,8 +450,9 @@ pub fn exports() -> host::Exports {
 
 // ---- for host, gfx and stream ----
 
-/// `host` hands down the title's exported `__XMemAllocationHooks__` entries 0 (alloc) and 1 (free)
-/// once the exe is mapped (exe: B-01.9). Until then XMemAlloc goes to XMemAllocDefault, counted.
+/// Set the hook table's entries 0 (alloc) and 1 (free) by hand (tests). Otherwise mem reads the
+/// title's `__XMemAllocationHooks__` itself at the first call once the exe is mapped (exe: B-01.9);
+/// before that XMemAlloc goes to XMemAllocDefault, counted.
 pub fn set_allocation_hooks(alloc: usize, free: usize) {
     HOOKS[0].store(alloc, Ordering::Release);
     HOOKS[1].store(free, Ordering::Release);

@@ -14,9 +14,12 @@ use std::sync::Mutex;
 
 mod bind;
 mod crash;
+pub mod inflate;
 pub mod meter;
 pub mod paths;
+mod overlay;
 mod pe;
+mod stills;
 
 /// One console-only import answered by a crate of ours.
 pub struct Export {

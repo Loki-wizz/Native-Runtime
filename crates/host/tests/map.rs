@@ -19,6 +19,7 @@ fn probe(name: &str, exe: &str, env: &[(&str, &str)]) -> (i32, String, String) {
         .env("VICTORY_SITES", dir.join("sites"))
         .env("VICTORY_CACHE", dir.join("cache"))
         .env_remove("VICTORY_RUN")
+        .env("VICTORY_OVERLAY", "0")
         .envs(env.iter().copied())
         .output()
         .unwrap();
@@ -158,12 +159,34 @@ fn presents_give_a_line_a_second_and_a_scorecard_at_exit() {
     let logs = dir.display().to_string();
     let (code, out, err) = probe("meter", TESTEE, &[("TESTEE_PRESENT", "1"), ("VICTORY_RUN", "m"), ("VICTORY_LOGS", logs.as_str())]);
     assert_eq!(code, 0, "{out}\n{err}");
-    assert!(err.lines().any(|l| l.starts_with("sec 1: ") && l.contains("frames, frame ms median")), "{err}");
+    assert!(err.lines().any(|l| l.starts_with("sec 1: ") && l.contains("frames, frame ms median") && l.contains("process processor ms/s")), "{err}");
     let json = std::fs::read_to_string(dir.join("m.score.json")).unwrap_or_else(|e| panic!("{e}\n{err}"));
     assert!(json.contains("\"frames\": 59"), "{json}");
     assert!(json.contains("\"card_reports\": 60"), "{json}");
     assert!(json.contains("\"card\": 0.000") && json.contains("\"processor\": 1.000"), "20 ms of card in 25 ms frames: {json}");
+    assert!(json.contains("\"process_processor_ms_per_s\": ") && !json.contains("\"process_processor_ms_per_s\": null"), "{json}");
+    assert!(json.contains("\"within_5_percent\": true"), "steady 25 ms frames settle: {json}");
     assert!(dir.join("m.score.md").is_file());
+}
+
+/// Stills: the process's window at the presents asked for, as BMPs in `<run>-stills`.
+#[test]
+fn stills_of_the_window_at_fixed_presents() {
+    let dir = scratch("stills-logs");
+    let logs = dir.display().to_string();
+    let (code, out, err) = probe("stills", TESTEE, &[("TESTEE_PRESENT", "1"), ("TESTEE_WINDOW", "1"), ("VICTORY_OVERLAY", "1"), ("VICTORY_STILLS", "10,30"), ("VICTORY_RUN", "s"), ("VICTORY_LOGS", logs.as_str())]);
+    assert_eq!(code, 0, "{out}
+{err}");
+    for n in ["00010", "00030"] {
+        let b = std::fs::read(dir.join("s-stills").join(format!("frame-{n}.bmp"))).unwrap_or_else(|e| panic!("{e}
+{err}"));
+        let (w, h) = (i32::from_le_bytes(b[18..22].try_into().unwrap()), -i32::from_le_bytes(b[22..26].try_into().unwrap()));
+        assert_eq!((w, h, b.len()), (64, 48, 54 + 64 * 48 * 4), "{err}");
+        let mid = 54 + ((24 * 64 + 32) * 4) as usize;
+        assert_eq!(&b[mid..mid + 3], &[0, 0, 255], "the window's red, as blue-green-red: {err}");
+    }
+    assert!(!dir.join("s-stills").join("frame-00020.bmp").exists());
+    assert!(err.contains("host: overlay on"), "the overlay is up, and the stills left it out: {err}");
 }
 
 /// The game's exe, mapped and bound short of the entry call: no game code runs.

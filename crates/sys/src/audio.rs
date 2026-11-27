@@ -3,8 +3,7 @@
 //! object and the XApu and XDsp connections; every call succeeds, every block it writes is
 //! real memory, and nothing sounds. Its voice commands are answered with the results it
 //! handles, so its 256 voice ids come back. exe: X-260..X-266 (lane X, request A-06); the
-//! result for each command is inferred there. ApuMapApuAddress and the AcpHal object's other
-//! slots stay loud stops.
+//! result for each command is inferred there. The AcpHal object's other slots stay loud stops.
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
@@ -160,13 +159,26 @@ pub(crate) unsafe extern "system" fn apu_dequeue(_h: usize, rec: *mut u32) -> i3
     0
 }
 
-// ApuIsVirtualAddressValid(address, alignment) -> yes; ApuMapVirtualAddress(address) -> the
-// hardware address the game only stores (X-261).
+// ApuIsVirtualAddressValid(address, alignment) -> yes; ApuMapVirtualAddress(address) -> a
+// "hardware address" the game stores (X-261) and may turn back into the pointer with
+// ApuMapApuAddress(u32) -> pointer or null, which it checks (X-296). Each pointer gets its own
+// number, so the way back is exact.
+static MAPPED: Mutex<(Vec<usize>, Option<std::collections::HashMap<usize, u32>>)> = Mutex::new((Vec::new(), None));
 pub(crate) unsafe extern "system" fn is_valid(_p: usize, _align: u32) -> i32 {
     1
 }
 pub(crate) unsafe extern "system" fn map_virtual(p: usize) -> u32 {
-    p as u32
+    let mut g = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    let (all, by) = &mut *g;
+    *by.get_or_insert_with(Default::default).entry(p).or_insert_with(|| {
+        all.push(p);
+        all.len() as u32 * 0x1000
+    })
+}
+pub(crate) unsafe extern "system" fn map_apu(a: u32) -> usize {
+    let g = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    let i = (a / 0x1000) as usize;
+    if a % 0x1000 == 0 && i >= 1 { g.0.get(i - 1).copied().unwrap_or(0) } else { 0 }
 }
 
 // chad.dll, the DSP: connect (.., out handle), activate (0 is success), the rest succeed.
@@ -186,6 +198,16 @@ pub(crate) unsafe extern "system" fn dsp_ok(_a: usize, _b: usize, _c: usize, _d:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_addresses_map_back_exactly() {
+        unsafe {
+            let (a, b) = (map_virtual(0x1_2345_0000), map_virtual(0x2_2345_0000));
+            assert_ne!(a, b, "same low 32 bits, different numbers");
+            assert_eq!(map_virtual(0x1_2345_0000), a);
+            assert_eq!((map_apu(a), map_apu(b), map_apu(7)), (0x1_2345_0000, 0x2_2345_0000, 0));
+        }
+    }
 
     #[test]
     fn every_voice_command_gets_the_results_the_game_handles() {

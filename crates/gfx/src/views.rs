@@ -119,6 +119,10 @@ impl Views {
     pub(crate) fn host_cpu(&self, game: usize) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         self.slot_of(game).map(|s| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + self.host_slot(s) as usize * self.incr })
     }
+    /// The host slot behind a game address in the table.
+    pub(crate) fn slot_at(&self, game: usize) -> Option<u32> {
+        self.slot_of(game).map(|s| self.host_slot(s))
+    }
     /// After a write into the mirror at a game address: show it to the card.
     pub(crate) fn publish(&self, dev: &ID3D12Device, game: usize) {
         if let Some(s) = self.slot_of(game) {
@@ -130,6 +134,10 @@ impl Views {
     /// The host GPU handle for a table bound at a game GPU handle (the game's GPU handles equal
     /// its CPU addresses here: slot 10 answers the same start as slot 9). Tables are ring slots
     /// (X-240); a table anywhere else would not be contiguous on the host.
+    /// The host slot a table bound at a game address starts at (a ring slot), for the remainders.
+    pub(crate) fn table_start(&self, game: u64) -> Option<u32> {
+        self.in_ring(self.slot_of(game as usize)?)
+    }
     pub(crate) fn host_table(&self, game: u64) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         let s = self.slot_of(game as usize)?;
         match self.in_ring(s) {
@@ -161,6 +169,59 @@ pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
     };
     unsafe { dev.CopyDescriptorsSimple(1, d, s, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     v.publish(&dev, dst);
+    set_remainder(dst, remainder(src));
+}
+
+// --- Constant-buffer remainders (agreed with lane D) -------------------------------------------
+// Every constant buffer is a raw buffer view over its home, its start aligned down to 16 bytes.
+// The 0, 4, 8 or 12 bytes it was aligned down by sit in one u32 per host slot, which converted
+// shaders add to every constant read. The table is a root SRV the game's root signatures get as
+// their last parameter, at register t0 in this space.
+pub const REMAINDER_SPACE: u32 = 900;
+
+struct Remainders {
+    buf: ID3D12Resource,
+    ptr: usize,
+}
+unsafe impl Send for Remainders {}
+unsafe impl Sync for Remainders {}
+static REMAINDERS: OnceLock<Remainders> = OnceLock::new();
+
+/// Make the remainder table (one u32 per host slot, in processor-written card memory).
+pub(crate) fn make_remainders(dev: &ID3D12Device) -> windows::core::Result<()> {
+    let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: HOST_SLOTS as u64 * 4, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+    };
+    let mut buf: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buf) }?;
+    let buf = buf.unwrap();
+    let mut ptr = std::ptr::null_mut();
+    unsafe { buf.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut ptr)) }?;
+    unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, HOST_SLOTS as usize * 4) };
+    let _ = REMAINDERS.set(Remainders { buf, ptr: ptr as usize });
+    Ok(())
+}
+
+/// The remainder table's GPU address, for the root SRV.
+pub(crate) fn remainders_va() -> Option<u64> {
+    REMAINDERS.get().map(|r| unsafe { r.buf.GetGPUVirtualAddress() })
+}
+
+/// Set the remainder of the view at game address `game` (no-op outside the view table).
+pub(crate) fn set_remainder(game: usize, rem: u32) {
+    if let (Some(v), Some(r)) = (get(), REMAINDERS.get()) {
+        if let Some(h) = v.slot_at(game) {
+            unsafe { *(r.ptr as *mut u32).add(h as usize) = rem };
+        }
+    }
+}
+pub(crate) fn remainder(game: usize) -> u32 {
+    match (get(), REMAINDERS.get()) {
+        (Some(v), Some(r)) => v.slot_at(game).map_or(0, |h| unsafe { *(r.ptr as *const u32).add(h as usize) }),
+        _ => 0,
+    }
 }
 
 static RECORDS: host::Counter = host::Counter::new("gfx: inlined descriptor copies (the game's six sites)");
@@ -177,4 +238,11 @@ pub(crate) unsafe extern "system" fn copy_record(src: usize, off: usize, base: u
     RECORDS.hit();
     unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, RECORD) };
     unsafe { copy_descriptor(dst, src) };
+}
+
+/// A descriptor copy between game addresses carries the constant remainder.
+pub(crate) fn copy_remainder(dst: usize, src: usize) {
+    if get().is_some_and(|v| v.slot_at(dst).is_some()) {
+        set_remainder(dst, remainder(src));
+    }
 }
