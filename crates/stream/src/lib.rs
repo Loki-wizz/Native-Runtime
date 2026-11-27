@@ -3,25 +3,18 @@
 pub mod bcpack;
 pub mod card;
 pub mod dstorage;
-pub mod inflate;
 pub mod layout;
 pub mod pool;
 pub mod wire;
+mod xg;
 
 use std::ffi::c_void;
-
-extern "system" fn xg_create_texture_computer() -> i32 {
-    host::stop!("stream: XGCreateTextureComputer")
-}
-extern "system" fn xg_suggest_swizzle_mode() -> i32 {
-    host::stop!("stream: XGSuggestSwizzleMode")
-}
 
 // exe: X-101 (the three console-only imports of this crate)
 static EXPORTS: [host::Export; 3] = [
     host::Export { dll: "XCRDAPI.dll", name: "DStorageGetFactory", addr: dstorage::get_factory as *const c_void },
-    host::Export { dll: "xg_xs.dll", name: "XGCreateTextureComputer", addr: xg_create_texture_computer as *const c_void },
-    host::Export { dll: "xg_xs.dll", name: "XGSuggestSwizzleMode", addr: xg_suggest_swizzle_mode as *const c_void },
+    host::Export { dll: "xg_xs.dll", name: "XGCreateTextureComputer", addr: xg::create_texture_computer as *const c_void },
+    host::Export { dll: "xg_xs.dll", name: "XGSuggestSwizzleMode", addr: xg::suggest_swizzle_mode as *const c_void },
 ];
 
 /// The console-only imports this crate answers, for the binder in `host`.
@@ -113,7 +106,7 @@ mod real {
             let src = c.source();
             let mut dst = vec![0u8; c.dst_len];
             let t = std::time::Instant::now();
-            let r = super::inflate::zlib(&src, &mut dst);
+            let r = host::inflate::zlib(&src, &mut dst);
             took += t.elapsed();
             assert_eq!(r, Ok((c.src_len, c.dst_len)), "{} {} at {}", c.kind, c.file.display(), c.offset);
             bytes_in += c.src_len;
@@ -162,7 +155,7 @@ mod real {
                     continue;
                 }
                 // A false header fails to decode or fails its checksum; zlib() checks both.
-                if let Ok((_, n)) = super::inflate::zlib(&src[at..], &mut dst) {
+                if let Ok((_, n)) = host::inflate::zlib(&src[at..], &mut dst) {
                     good += 1;
                     bytes += n;
                 }

@@ -37,6 +37,10 @@ pub(crate) struct Views {
     next: AtomicU32,
     /// The ring's game slots [lo, hi), once known.
     ring: OnceLock<(usize, usize)>,
+    /// The slot table (t2 in REMAINDER_SPACE, agreed with lane D): one u32 per game slot, the host
+    /// slot behind it (u32::MAX: none yet), for programs that index the view heap directly.
+    slot_table: ID3D12Resource,
+    slot_ptr: usize,
 }
 
 static VIEWS: OnceLock<Views> = OnceLock::new();
@@ -51,6 +55,17 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
     let d = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: HOST_SLOTS, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
     let host: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&d) }?;
     let mirror: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, ..d }) }?;
+    let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let tdesc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: slots as u64 * 4, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+    };
+    let mut table: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &tdesc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut table) }?;
+    let slot_table = table.unwrap();
+    let mut slot_ptr = std::ptr::null_mut();
+    unsafe { slot_table.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut slot_ptr)) }?;
+    unsafe { std::ptr::write_bytes(slot_ptr as *mut u8, 0xff, slots * 4) };
     let v = Views {
         base,
         slots,
@@ -63,6 +78,8 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
         map: (0..slots).map(|_| AtomicU32::new(0)).collect(),
         next: AtomicU32::new(0),
         ring: OnceLock::new(),
+        slot_table,
+        slot_ptr: slot_ptr as usize,
     };
     if VIEWS.set(v).is_err() {
         host::stop!("gfx: a second placed view heap");
@@ -82,6 +99,9 @@ pub fn set_view_ring(lo: usize, bytes: usize) {
     }
     if v.ring.set((a, b)).is_err() {
         host::stop!("gfx: the view ring named twice");
+    }
+    for s in a..b {
+        unsafe { *(v.slot_ptr as *mut u32).add(s) = v.in_ring(s).unwrap() };
     }
     host::log!("gfx: view ring = game slots [{a}, {b}) -> host slots [{}, {HOST_SLOTS})", HOST_SLOTS - (b - a) as u32);
 }
@@ -110,6 +130,7 @@ impl Views {
         match self.map[s].compare_exchange(0, n + 1, AcqRel, Acquire) {
             Ok(_) => {
                 PERSISTENT.hit();
+                unsafe { *(self.slot_ptr as *mut u32).add(s) = n };
                 n
             }
             Err(other) => other - 1,
@@ -150,6 +171,29 @@ impl Views {
     }
 }
 
+/// A view of gfx's own in a persistent host slot (lane D's heap-indexed programs read it): its
+/// host slot.
+pub(crate) fn own_view(res: &ID3D12Resource, d: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Option<u32> {
+    let v = get()?;
+    let dev = crate::device()?;
+    let n = v.next.fetch_add(1, Relaxed);
+    let cap = HOST_SLOTS - v.ring.get().map_or(0, |(a, b)| (b - a) as u32);
+    if n >= cap {
+        host::stop!("gfx: more live views than the driver's 1,000,000 host slots hold");
+    }
+    let at = n as usize * v.incr;
+    unsafe {
+        dev.CreateShaderResourceView(res, Some(d), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.mirror_cpu + at });
+        dev.CopyDescriptorsSimple(1, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.host_cpu + at }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.mirror_cpu + at }, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+    Some(n)
+}
+
+/// The slot table's GPU address, for the root SRV at t2.
+pub(crate) fn slot_table_va() -> Option<u64> {
+    get().map(|v| unsafe { v.slot_table.GetGPUVirtualAddress() })
+}
+
 /// The host slot behind a game slot, for the converted shaders' remap (lane D).
 pub fn host_slot_of(game_slot: usize) -> Option<u32> {
     let v = get()?;
@@ -170,6 +214,7 @@ pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
     unsafe { dev.CopyDescriptorsSimple(1, d, s, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     v.publish(&dev, dst);
     set_remainder(dst, remainder(src));
+    set_facts(dst, facts(src));
 }
 
 // --- Constant-buffer remainders (agreed with lane D) -------------------------------------------
@@ -182,7 +227,19 @@ pub const REMAINDER_SPACE: u32 = 900;
 struct Remainders {
     buf: ID3D12Resource,
     ptr: usize,
+    /// The view facts (t1 in REMAINDER_SPACE): FACT_WORDS u32s per host slot.
+    facts: ID3D12Resource,
+    facts_ptr: usize,
 }
+
+/// u32s per host slot in the view facts table (agreed with lane D). What a converted shader needs
+/// of a view that a Direct3D 12 view hides, filled by gfx from the view's description:
+/// word 0: kind (0 none, 1 buffer, 2 texture, 3 constant buffer) | 0x100 for an unordered view;
+/// a buffer: 1 element bytes, 2 element count, 3 byte size, 4 DXGI format, 5 component mapping,
+/// 6 flags (1 raw, 2 structured); a texture: 1 DXGI format, 2 width, 3 height, 4 depth or array
+/// size, 5 mip levels in the view, 6 most detailed mip (an unordered view: its mip slice),
+/// 7 component mapping.
+pub const FACT_WORDS: usize = 8;
 unsafe impl Send for Remainders {}
 unsafe impl Sync for Remainders {}
 static REMAINDERS: OnceLock<Remainders> = OnceLock::new();
@@ -200,8 +257,35 @@ pub(crate) fn make_remainders(dev: &ID3D12Device) -> windows::core::Result<()> {
     let mut ptr = std::ptr::null_mut();
     unsafe { buf.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut ptr)) }?;
     unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, HOST_SLOTS as usize * 4) };
-    let _ = REMAINDERS.set(Remainders { buf, ptr: ptr as usize });
+    let fdesc = D3D12_RESOURCE_DESC { Width: HOST_SLOTS as u64 * FACT_WORDS as u64 * 4, ..desc };
+    let mut facts: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &fdesc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut facts) }?;
+    let facts = facts.unwrap();
+    let mut fptr = std::ptr::null_mut();
+    unsafe { facts.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut fptr)) }?;
+    unsafe { std::ptr::write_bytes(fptr as *mut u8, 0, HOST_SLOTS as usize * FACT_WORDS * 4) };
+    let _ = REMAINDERS.set(Remainders { buf, ptr: ptr as usize, facts, facts_ptr: fptr as usize });
     Ok(())
+}
+
+/// The view facts table's GPU address, for the root SRV at t1.
+pub(crate) fn facts_va() -> Option<u64> {
+    REMAINDERS.get().map(|r| unsafe { r.facts.GetGPUVirtualAddress() })
+}
+
+/// Set the facts of the view at game address `game` (no-op outside the view table).
+pub(crate) fn set_facts(game: usize, f: [u32; FACT_WORDS]) {
+    if let (Some(v), Some(r)) = (get(), REMAINDERS.get()) {
+        if let Some(h) = v.slot_at(game) {
+            unsafe { *(r.facts_ptr as *mut [u32; FACT_WORDS]).add(h as usize) = f };
+        }
+    }
+}
+pub(crate) fn facts(game: usize) -> [u32; FACT_WORDS] {
+    match (get(), REMAINDERS.get()) {
+        (Some(v), Some(r)) => v.slot_at(game).map_or([0; FACT_WORDS], |h| unsafe { *(r.facts_ptr as *const [u32; FACT_WORDS]).add(h as usize) }),
+        _ => [0; FACT_WORDS],
+    }
 }
 
 /// The remainder table's GPU address, for the root SRV.
@@ -244,5 +328,12 @@ pub(crate) unsafe extern "system" fn copy_record(src: usize, off: usize, base: u
 pub(crate) fn copy_remainder(dst: usize, src: usize) {
     if get().is_some_and(|v| v.slot_at(dst).is_some()) {
         set_remainder(dst, remainder(src));
+        set_facts(dst, facts(src));
     }
+}
+
+#[cfg(test)]
+/// A slot-table entry, for the tests.
+pub(crate) fn slot_table_entry(s: usize) -> u32 {
+    get().map_or(u32::MAX, |v| unsafe { *(v.slot_ptr as *const u32).add(s) })
 }

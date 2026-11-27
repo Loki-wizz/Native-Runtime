@@ -44,7 +44,16 @@ struct Section {
     flags: u64,
     /// mem's own view of the whole section (0 until first asked), for `page_bytes`.
     own: usize,
+    /// Where each page sits in the section when not at its own index (`lay_out`): page i at slot
+    /// `slot[i]` (`NO_SLOT`: not placed yet, at its own index).
+    slot: Option<Vec<u32>>,
+    /// Mapped at least once (a section is laid out only before its first map).
+    mapped: bool,
 }
+
+const NO_SLOT: u32 = u32::MAX;
+static LAID_OUT: host::Counter = host::Counter::new("mem: pages laid out in their section by the address they are mapped at (the graphics heap)");
+static NOT_LAID_OUT: host::Counter = host::Counter::new("mem: pages that could not be laid out by address (mapped before, or a slot taken)");
 
 #[derive(Clone, Copy)]
 struct View {
@@ -119,7 +128,7 @@ impl Pages {
         if self.sections.len() == self.sections.capacity() {
             crate::GROWTH.hit();
         }
-        self.sections.push(Some(Section { handle: h.0 as usize, first, pages: count, live: count, views: 0, flags, own: 0 }));
+        self.sections.push(Some(Section { handle: h.0 as usize, first, pages: count, live: count, views: 0, flags, own: 0, slot: None, mapped: false }));
         self.by_first.insert(first, id);
         Some((first..first + count).map(|i| i << 4).collect())
     }
@@ -132,7 +141,42 @@ impl Pages {
         let i = page >> 4;
         let (_, &id) = self.by_first.range(..=i).next_back()?;
         let s = self.sections[id].as_ref()?;
-        (i < s.first + s.pages).then(|| (id, (i - s.first) * PAGE as u64))
+        let k = i.checked_sub(s.first).filter(|&k| k < s.pages)?;
+        let at = s.slot.as_ref().map_or(k, |v| if v[k as usize] == NO_SLOT { k } else { v[k as usize] as u64 });
+        Some((id, at * PAGE as u64))
+    }
+
+    /// Before `pages` are mapped at `va`: place each in its section at `va`'s offset from `base`,
+    /// so a section the size of the reservation `[base, base+size)` holds its pages in the
+    /// reservation's address order (the graphics heap: the game maps its one page set into five
+    /// parts in an order of its own and reads three parts as one buffer, exe: X-75, X-416).
+    /// Only a section never mapped before and exactly the reservation's size.
+    pub(crate) fn lay_out(&mut self, va: usize, pages: &[u64], base: usize, size: usize) {
+        for (n, &p) in pages.iter().enumerate() {
+            let Some((id, _)) = self.lookup(p) else { continue };
+            let s = self.sections[id].as_mut().unwrap();
+            if s.pages as usize * PAGE != size {
+                continue;
+            }
+            if s.slot.is_none() {
+                if s.mapped || s.own != 0 {
+                    NOT_LAID_OUT.hit();
+                    continue;
+                }
+                s.slot = Some(vec![NO_SLOT; s.pages as usize]);
+            }
+            let k = ((p >> 4) - s.first) as usize;
+            let want = ((va + n * PAGE - base) / PAGE) as u32;
+            let v = s.slot.as_mut().unwrap();
+            if v[k] == NO_SLOT {
+                if v.contains(&want) {
+                    NOT_LAID_OUT.hit();
+                    continue;
+                }
+                v[k] = want;
+                LAID_OUT.hit();
+            }
+        }
     }
 
     /// The game frees pages (any subset, any order). A section goes when its last page goes.
@@ -181,10 +225,19 @@ impl Pages {
         (va < b + v.len).then(|| (v.section, v.offset + (va - b) as u64))
     }
 
-    /// Like `page_at`, with the bytes left in the view from `va` (contiguous in the section).
+    /// Like `page_at`, with the bytes from `va` that stay contiguous in both the address space
+    /// and the section, across adjacent views.
     pub(crate) fn view_at(&self, va: usize) -> Option<(usize, u64, usize)> {
         let (&b, v) = self.views.range(..=va).next_back()?;
-        (va < b + v.len).then(|| (v.section, v.offset + (va - b) as u64, b + v.len - va))
+        if va >= b + v.len {
+            return None;
+        }
+        let (sec, off) = (v.section, v.offset + (va - b) as u64);
+        let mut end = b + v.len;
+        while let Some(n) = self.views.get(&end).filter(|n| n.section == sec && n.offset == off + (end - va) as u64) {
+            end += n.len;
+        }
+        Some((sec, off, end - va))
     }
 
     /// A processor pointer to a page's bytes, through mem's own view of its whole section
@@ -207,6 +260,46 @@ impl Pages {
         self.sections.get(id)?.as_ref().map(|s| s.pages)
     }
 
+    /// Live page bytes by the kind of the region each section shows in (`kind_at(va)`, 1..=4),
+    /// and the live bytes of sections shown nowhere.
+    pub(crate) fn bytes_by_kind(&self, kind_at: impl Fn(usize) -> Option<usize>) -> ([usize; 4], usize) {
+        let mut kind = vec![0usize; self.sections.len()];
+        for (&va, v) in &self.views {
+            if kind[v.section] == 0 {
+                kind[v.section] = kind_at(va).unwrap_or(0);
+            }
+        }
+        let (mut by, mut nowhere) = ([0usize; 4], 0);
+        for (id, s) in self.sections.iter().enumerate() {
+            let Some(s) = s else { continue };
+            let b = s.live as usize * PAGE;
+            match kind[id] {
+                k @ 1..=4 => by[k - 1] += b,
+                _ => nowhere += b,
+            }
+        }
+        (by, nowhere)
+    }
+
+    /// The views in `[lo, hi)`: (address, length).
+    pub(crate) fn views_in(&self, lo: usize, hi: usize) -> Vec<(usize, usize)> {
+        if hi <= lo {
+            return Vec::new();
+        }
+        self.views.range(lo..hi).map(|(&va, v)| (va, v.len)).collect()
+    }
+
+    /// Every address at which byte `offset` of section `id` shows now.
+    pub(crate) fn views_of(&self, id: usize, offset: u64) -> Vec<usize> {
+        self.views.iter().filter(|(_, v)| v.section == id && offset >= v.offset && offset < v.offset + v.len as u64).map(|(&va, v)| va + (offset - v.offset) as usize).collect()
+    }
+
+    /// The game page number of page `i` of section `id`.
+    pub(crate) fn page_number(&self, id: usize, i: u64) -> Option<u64> {
+        let s = self.sections.get(id)?.as_ref()?;
+        (i < s.pages).then(|| (s.first + i) << 4)
+    }
+
     pub(crate) fn mapped_bytes_in(&self, base: usize, size: usize) -> usize {
         self.views.range(base..base + size).map(|(_, v)| v.len).sum()
     }
@@ -220,6 +313,9 @@ impl Pages {
                 host::log!("mem: map at {:#x}: page {:#x} is not one of ours", va + i * PAGE, pages[i]);
                 return false;
             };
+            if let Some(s) = self.sections[sec].as_mut() {
+                s.mapped = true;
+            }
             // One view for a run of consecutive pages of one section.
             let mut n = 1;
             while i + n < pages.len() && self.lookup(pages[i + n]) == Some((sec, off + (n * PAGE) as u64)) {

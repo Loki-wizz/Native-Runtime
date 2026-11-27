@@ -13,18 +13,22 @@
 mod budget;
 mod card;
 mod homes;
+mod honest;
 mod pages;
+mod residue;
 mod resources;
 mod ring;
 mod streaming;
+mod watch;
 
 pub use budget::set_streamed;
 pub use card::{attach_device, write_only_heaps, WINDOW};
 pub use homes::{clear_home, gpu_address, home, set_home, GpuHome};
 pub use pages::{MapEvent, PAGE};
 pub use resources::{resource_made, resource_released, resource_spans, ResourceHome, Span};
-pub use ring::{chunk_handed, ring_address, ring_flush};
-pub use streaming::{on_pool, pool_page, pool_windows, PoolEvent, PoolView, PoolWindows};
+pub use residue::graphics_page_sent;
+pub use ring::{chunk_handed, ring_address, ring_flush, ring_home};
+pub use streaming::{on_pool, pool_page, pool_page_number, pool_windows, PoolEvent, PoolView, PoolWindows};
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -163,6 +167,7 @@ fn fire(ev: Vec<MapEvent>) {
     drop(l);
     streaming::translate(&ev);
     resources::count(&ev);
+    watch::mapped(&ev);
 }
 
 impl State {
@@ -290,7 +295,15 @@ fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
                 host::stub!("mem: a page map into a range now on the card (the page is not shown there)");
                 return true;
             }
-            Some(p) => s.pages.map(va, p, &mut ev),
+            Some(p) => {
+                // The graphics heap's parts: their pages laid out in one section by address.
+                if s.region(va, PAGE).is_some_and(|r| r.home == Part) {
+                    if let Some(gh) = s.regions.iter().find(|r| r.home == Placeholder && va >= r.base && va < r.base + r.size).cloned() {
+                        s.pages.lay_out(va, p, gh.base, gh.size);
+                    }
+                }
+                s.pages.map(va, p, &mut ev)
+            }
             None => {
                 s.pages.unmap(va, count * PAGE, &mut ev);
                 if let Some(r) = s.region(va, count * PAGE).cloned() {
@@ -301,6 +314,9 @@ fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
         }
     };
     fire(ev);
+    if ok && pages.is_some() {
+        resources::graphics_heap_mapped();
+    }
     ok
 }
 
@@ -331,9 +347,22 @@ unsafe extern "system" fn map_physical_pages_scatter(vas: *const u64, count: u32
 type AllocFn = unsafe extern "system" fn(usize, u64) -> *mut c_void;
 type FreeFn = unsafe extern "system" fn(*mut c_void, u64);
 
+/// Entry `i` of the hook table: handed down, or read from the title's export once the exe is
+/// mapped (a table of relocated pointers: entry 0 alloc, 1 free; exe: X-5, X-252).
+fn hook(i: usize) -> usize {
+    let h = HOOKS[i].load(Ordering::Acquire);
+    if h != 0 {
+        return h;
+    }
+    let Some(table) = host::exe_export("__XMemAllocationHooks__") else { return 0 };
+    let t = table as *const usize;
+    set_allocation_hooks(unsafe { *t }, unsafe { *t.add(1) });
+    HOOKS[i].load(Ordering::Acquire)
+}
+
 /// The console's XMemAlloc goes through the title's exported hook table (exe: B-01.9, X-5).
 unsafe extern "system" fn alloc(size: usize, attrs: u64) -> *mut c_void {
-    match HOOKS[0].load(Ordering::Acquire) {
+    match hook(0) {
         0 => {
             if ALLOC_BEFORE_HOOKS.hit() == 1 {
                 host::log!("mem: XMemAlloc before the hook table was handed down: XMemAllocDefault, from {:#x}", caller());
@@ -345,7 +374,7 @@ unsafe extern "system" fn alloc(size: usize, attrs: u64) -> *mut c_void {
 }
 
 unsafe extern "system" fn free(p: *mut c_void, attrs: u64) {
-    match HOOKS[1].load(Ordering::Acquire) {
+    match hook(1) {
         0 => unsafe { free_default(p, attrs) },
         f => unsafe { std::mem::transmute::<usize, FreeFn>(f)(p, attrs) },
     }
@@ -437,8 +466,9 @@ pub fn exports() -> host::Exports {
 
 // ---- for host, gfx and stream ----
 
-/// `host` hands down the title's exported `__XMemAllocationHooks__` entries 0 (alloc) and 1 (free)
-/// once the exe is mapped (exe: B-01.9). Until then XMemAlloc goes to XMemAllocDefault, counted.
+/// Set the hook table's entries 0 (alloc) and 1 (free) by hand (tests). Otherwise mem reads the
+/// title's `__XMemAllocationHooks__` itself at the first call once the exe is mapped (exe: B-01.9);
+/// before that XMemAlloc goes to XMemAllocDefault, counted.
 pub fn set_allocation_hooks(alloc: usize, free: usize) {
     HOOKS[0].store(alloc, Ordering::Release);
     HOOKS[1].store(free, Ordering::Release);
@@ -500,6 +530,34 @@ pub fn region_at(va: usize) -> Option<Region> {
 
 pub fn regions() -> Vec<Region> {
     state().regions.clone()
+}
+
+/// What memory holds now, by kind (plan 17.2, gate 4).
+pub(crate) struct Figures {
+    /// PC memory held by kind 1..=4: commits, and live pages by the region they show in.
+    pub pc: [usize; 4],
+    /// Live pages shown in no region (e.g. under a piece moved onto the card).
+    pub pages_nowhere: usize,
+    /// Kind 2 on GPU upload heaps: the write-only pool (and whether it is card memory), the
+    /// placeholder area's pieces, the ring's blocks.
+    pub pool: (usize, bool),
+    pub pieces: usize,
+    pub ring: usize,
+}
+
+pub(crate) fn figures() -> Figures {
+    let pool = card::pool_bytes();
+    let (pieces, ring) = (resources::piece_bytes(), ring::block_bytes());
+    let s = state();
+    let (mut pc, pages_nowhere) = s.pages.bytes_by_kind(|va| s.region(va, 1).map(|r| r.kind as usize));
+    for r in &s.regions {
+        match r.home {
+            Plain => pc[r.kind as usize - 1] += r.size,
+            WriteOnlyPool if pool.0 == 0 => pc[r.kind as usize - 1] += r.size,
+            _ => {}
+        }
+    }
+    Figures { pc, pages_nowhere, pool, pieces, ring }
 }
 
 /// The memory line (gate 4): reserved and held bytes by kind. Only the four kinds can appear.

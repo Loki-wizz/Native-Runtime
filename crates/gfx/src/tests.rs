@@ -97,6 +97,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
 
     // Queues: slot 8 for the direct queue, slot 48 for the four compute queues.
     let mut queue: P = std::ptr::null_mut();
+    let mut cqueue: P = std::ptr::null_mut();
     let d = [0u32, 0, 0, 1];
     assert!(call!(dev, 8, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &d, &NO_IID, &mut queue).is_ok());
     assert!(direct_queue().is_some());
@@ -104,6 +105,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         let mut q: P = std::ptr::null_mut();
         let d = [2u32, 0, k, (k == 0) as u32];
         assert!(call!(dev, 48, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &d, &NO_IID, &mut q).is_ok());
+        cqueue = q;
     }
 
     // An allocator and a list per type, as the setup makes them: slots 9, 73, then the list's 132, 131, 9.
@@ -177,6 +179,20 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default()
     };
     let surface = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &tex, D3D12_RESOURCE_STATE_COMMON);
+    // X-339..X-341: a committed card resource takes its address from the title's allocation hook;
+    // that address is its GPU address, with the real resource as its home.
+    let sva = call!(surface, 11, fn() -> u64,);
+    assert!(HOOKED.get() >= 1 && mem::home(sva).is_some_and(|h| h.resource == real_resource(surface).unwrap() && h.offset == 0));
+    // Slot 133 at an address whose home is a texture (stream's, lane E): that texture, its game
+    // barriers dropped; the console layout (0x100 | tiling mode, X-346) is the PC's choice.
+    let tex1 = D3D12_RESOURCE_DESC1 {
+        Dimension: tex.Dimension, Width: tex.Width, Height: tex.Height, DepthOrArraySize: 1, MipLevels: 1, Format: tex.Format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default()
+    };
+    assert_eq!(pc_desc1(&tex1).Layout, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+    let mut streamed: P = std::ptr::null_mut();
+    assert!(call!(dev, 133, fn(u64, *const D3D12_RESOURCE_DESC1, i32, *const c_void, *const GUID, *mut P) -> HRESULT, sva, &tex1, -1, std::ptr::null(), &NO_IID, &mut streamed).is_ok());
+    assert!(real_resource(streamed) == real_resource(surface) && pre(streamed).streamed.load(Relaxed));
     let pitch = w as u64 * 4;
     let buf = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: pitch * h as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
@@ -242,6 +258,11 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     call!(dev, 24, fn(u32, usize, usize, u32), 2, ring + 32, table + 7 * 32, 0);
     call!(dev, 17, fn(*const (u64, u32), usize), std::ptr::null(), table + 9 * 32);
     assert_eq!(host_slot_of((ring - table) / 32), Some(1_000_000 - 262_144));
+    // The slot table (t2 space 900): ring slots and written persistent slots give their host slot,
+    // a slot never written gives u32::MAX.
+    assert_eq!(views::slot_table_entry((ring - table) / 32), 1_000_000 - 262_144);
+    assert_eq!(views::slot_table_entry(7), host_slot_of(7).unwrap());
+    assert_eq!(views::slot_table_entry(100), u32::MAX);
     // A root signature with one two-view table, bound from the ring.
     let range = D3D12_DESCRIPTOR_RANGE1 { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 3, ..Default::default() };
     let param = D3D12_ROOT_PARAMETER1 {
@@ -258,7 +279,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob2 = blob2.unwrap();
     let mut root_table: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob2.GetBufferPointer(), blob2.GetBufferSize(), &NO_IID, &mut root_table).is_ok());
-    assert_eq!(pre(root_table).root.get(), Some(&roots::RootInfo { remainder: Some(1), starts: None, table: vec![None, None] }), "the remainder table follows the game's one parameter");
+    assert_eq!(pre(root_table).root.get(), Some(&roots::RootInfo { draw: Some(2), remainder: Some(3), facts: Some(4), slots: Some(5), starts: Some(1), table: vec![Some(0), None, None, None, None, None] }), "the remainder table follows the game's one parameter");
     // A constant buffer 4 bytes off the 16-byte line: a raw view, its remainder in the table, carried by a copy.
     let fake = 0x5000_0000_0000usize;
     let cbuf = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -268,6 +289,50 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert_eq!((views::remainder(table + 10 * 32), views::remainder(table + 11 * 32)), (4, 0));
     call!(dev, 24, fn(u32, usize, usize, u32), 1, ring + 4 * 32, table + 10 * 32, 0);
     assert_eq!(views::remainder(ring + 4 * 32), 4, "a descriptor copy carries the remainder");
+    // Slot 70 (X-335): a view at a GPU address, the address after the standard 40-byte
+    // description; they land on the address's home at its offset.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SrvAt(D3D12_SHADER_RESOURCE_VIEW_DESC, u64, u32, u64, u32);
+    let buf_at = D3D12_RESOURCE_DESC { Width: 256, ..buf };
+    let srv_at = SrvAt(D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 64, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+    }, (fake + 0x100) as u64, 0x40, 0, 0);
+    let before_at = VIEWS_AT.get();
+    call!(dev, 70, fn(*const D3D12_RESOURCE_DESC, *const SrvAt, usize), &buf_at, &srv_at, table + 14 * 32);
+    assert_eq!(VIEWS_AT.get(), before_at + 1);
+    assert_eq!(views::facts(table + 14 * 32), [1, 4, 64, 256, DXGI_FORMAT_R32_TYPELESS.0 as u32, 0x1688, 1, 0]);
+    // Slot 61 (X-350..X-352): the console's sampler description, as the WARP run's first one:
+    // linear everywhere, wrap, LOD 0..12, anisotropy 1, no comparison.
+    let mut cs = [0u32; 0x54 / 4];
+    cs[1] = 1;
+    cs[2] = 1;
+    cs[3] = 2;
+    cs[4] = 2;
+    cs[6] = 1;
+    cs[7] = 1;
+    cs[8] = 1;
+    cs[10] = 12.0f32.to_bits();
+    cs[13] = 1;
+    cs[16] = 1;
+    let sd = console_sampler(cs.as_ptr() as *const u8);
+    assert_eq!((sd.Filter, sd.AddressU, sd.MaxLOD, sd.MaxAnisotropy, sd.ComparisonFunc), (D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP, 12.0, 1, D3D12_COMPARISON_FUNC_NEVER));
+    cs[1] = 3;
+    cs[5] = 2;
+    assert_eq!(console_sampler(cs.as_ptr() as *const u8).Filter, D3D12_FILTER_MAXIMUM_ANISOTROPIC);
+    cs[1] = 2;
+    cs[2] = 2;
+    cs[3] = 1;
+    cs[5] = 0;
+    cs[16] = 4;
+    assert_eq!(console_sampler(cs.as_ptr() as *const u8).Filter, D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT);
+    // Slot 25 in the console's return form (X-113): return buffer, then the device.
+    let mut info = D3D12_RESOURCE_ALLOCATION_INFO::default();
+    let tex25 = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAGS(0x300005), ..tex };
+    let f25: unsafe extern "system" fn(*mut D3D12_RESOURCE_ALLOCATION_INFO, P, u32, u32, *const D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_ALLOCATION_INFO = unsafe { transmute(slot(dev, 25)) };
+    assert_eq!(unsafe { f25(&mut info, dev, 1, 1, &tex25) }, &mut info as *mut _);
+    assert!(info.SizeInBytes >= tex.Width * tex.Height as u64 * 4 && info.Alignment >= 4096, "{info:?}");
     // A version 1.0 signature with a table of constant buffers and a root one: both become SRVs in
     // CONSTANT_SPACE, the table's host start gets a root constant before the remainder table.
     let cbv_range = D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_CBV, NumDescriptors: 2, ..Default::default() };
@@ -292,9 +357,77 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob3 = blob3.unwrap();
     let mut root_cbvs: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob3.GetBufferPointer(), blob3.GetBufferSize(), &NO_IID, &mut root_cbvs).is_ok());
-    assert_eq!(pre(root_cbvs).root.get(), Some(&roots::RootInfo { remainder: Some(3), starts: Some(2), table: vec![Some(0), None, None, None] }));
+    assert_eq!(pre(root_cbvs).root.get(), Some(&roots::RootInfo { draw: Some(3), remainder: Some(4), facts: Some(5), slots: Some(6), starts: Some(2), table: vec![Some(0), None, None, None, None, None, None] }));
     let b3 = unsafe { std::slice::from_raw_parts(blob3.GetBufferPointer() as *const u8, blob3.GetBufferSize()) };
-    assert_eq!(roots::info(b3), roots::RootInfo { remainder: Some(3), starts: Some(2), table: vec![Some(0), None, None, None] });
+    assert_eq!(roots::info(b3), roots::RootInfo { draw: Some(3), remainder: Some(4), facts: Some(5), slots: Some(6), starts: Some(2), table: vec![Some(0), None, None, None, None, None, None] });
+
+    // A game buffer over two of mem's parts (the graphics heap's device resource): two real
+    // buffers behind one game object, resolved by offset.
+    let half = D3D12_RESOURCE_DESC { Width: 4096, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..buf };
+    let parts: Vec<ID3D12Resource> = (0..2).map(|_| real_resource(committed(dev, D3D12_HEAP_TYPE_DEFAULT, &half, D3D12_RESOURCE_STATE_COMMON)).unwrap()).collect();
+    let split_va = 0x5100_0000_0000u64;
+    let split = wrap(Kind::Resource, parts[0].clone()) as P;
+    pre(split).at.store(split_va, Relaxed);
+    let _ = pre(split).parts.set(parts.iter().enumerate().map(|(i, r)| Part { offset: i as u64 * 4096, len: 4096, res: r.clone(), res_off: 0, card: true }).collect());
+    assert_eq!(call!(split, 11, fn() -> u64,), split_va, "a resource at a game address answers that address");
+    let mut mapped: *mut c_void = std::ptr::null_mut();
+    assert!(call!(split, 8, fn(u32, *const D3D12_RANGE, *mut *mut c_void) -> HRESULT, 0, std::ptr::null(), &mut mapped).is_ok());
+    assert_eq!(mapped as u64, split_va);
+    assert_eq!(part_at(split, 4100), (parts[1].as_raw(), 4, 4092));
+    // A raw view in the second part.
+    let raw_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 1024, NumElements: 16, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+    };
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), split, &raw_srv, table + 12 * 32);
+    // (X-416: constants in the graphics heap stay at the game's offsets in its home, no ring place.)
+    call!(dev, 17, fn(*const (u64, u32), usize), &((fake + 0x114) as u64, 64u32), table + 13 * 32);
+    assert_eq!(views::remainder(table + 13 * 32), 4);
+    // The view facts (lane D): a constant buffer of 64 bytes; a copy carries them.
+    assert_eq!(views::facts(table + 13 * 32), [3, 4, 16, 64, 0, 0x1688, 1, 0]);
+    call!(dev, 24, fn(u32, usize, usize, u32), 1, ring + 5 * 32, table + 13 * 32, 0);
+    assert_eq!(views::facts(ring + 5 * 32)[..4], [3, 4, 16, 64]);
+    // A raw view over its first part; a typed view's
+    // start off the 16-byte line keeps the difference as its remainder.
+    let (real0, off0, left0) = part_at(split, 0);
+    assert_eq!((real0, raw_span(off0, left0, 4096)), (parts[0].as_raw(), (0, 1024, 0)));
+    assert_eq!(raw_span(4100, 4092, 64), (1024, 17, 4));
+    // A resource over two in-place parts (lane B from acd8b66: every graphics-heap part in place).
+    let made_inplace = wrap(Kind::Resource, parts[0].clone()) as P;
+    pre(made_inplace).at.store(0x5300_0000_0000, Relaxed);
+    let _ = pre(made_inplace).parts.set(parts.iter().enumerate().map(|(i, r)| Part { offset: i as u64 * 4096, len: 4096, res: r.clone(), res_off: 0, card: false }).collect());
+    // make_parts as slot 133 calls it: a card part registered as its span's home, an in-place
+    // part on its home's buffer at the home's offset; the card home goes with the resource.
+    let made_va = 0x5200_0000_0000u64;
+    mem::set_home(made_va as usize, 4096, &parts[1], 512);
+    let spans = [mem::Span { offset: 0, len: 4096, home: mem::ResourceHome::InPlace }, mem::Span { offset: 4096, len: 8192, home: mem::ResourceHome::Card }];
+    let dev10: ID3D12Device10 = device().unwrap().cast().unwrap();
+    let ps = make_parts(&dev10, made_va, &D3D12_RESOURCE_DESC1 { Width: 12288, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..rb }, D3D12_BARRIER_LAYOUT_UNDEFINED, &spans).unwrap();
+    assert_eq!((ps[0].res.as_raw(), ps[0].res_off, ps[0].card), (parts[1].as_raw(), 512, false));
+    assert!(ps[1].card && unsafe { ps[1].res.GetDesc() }.Width == 8192);
+    assert_eq!(mem::home(made_va + 4096).map(|h| (h.resource.as_raw(), h.offset)), Some((ps[1].res.as_raw(), 0)));
+    let made = wrap(Kind::Resource, ps[0].res.clone()) as P;
+    pre(made).at.store(made_va, Relaxed);
+    let _ = pre(made).parts.set(ps);
+    call!(made, 2, fn() -> u32,);
+    assert!(mem::home(made_va + 4096).is_none(), "a card part's home goes with its resource");
+    mem::clear_home(made_va as usize, 4096);
+
+    // Slot 86 (X-160) in diag skip mode: a stream whose vertex program is not converted gives a
+    // game pipeline with no real one; draws with it are skipped and counted, the program listed.
+    unsafe { std::env::set_var("VICTORY_MISSING_PROGRAMS", "skip") };
+    assert!(programs::skip_missing());
+    let mut container = b"DXBC".to_vec();
+    container.extend((0u8..16).collect::<Vec<_>>());
+    container.extend([0u8; 12]);
+    let mut stream = [0u64; 0x2b0 / 8];
+    stream[1] = root_table as u64;
+    (stream[2], stream[3], stream[4]) = (1, container.as_ptr() as u64, container.len() as u64);
+    let sdesc = [0x2b0u64, stream.as_ptr() as u64];
+    let mut lacking_pipe: P = std::ptr::null_mut();
+    assert!(call!(dev, 86, fn(*const [u64; 2], *const GUID, *mut P) -> HRESULT, &sdesc, &NO_IID, &mut lacking_pipe).is_ok());
+    assert!(real_of(lacking_pipe).is_null() && pre(lacking_pipe).lacks.get().is_some());
+    assert_eq!(programs::MISSING_PIPELINES.get(), 1);
 
     let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
     for frame in 1..=2u64 {
@@ -303,19 +436,44 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         if frame == 2 {
             call!(list, 34, fn(P), root_table);
             call!(list, 36, fn(u32, u64), 0, ring as u64);
+            // Lane D's vertex fetch: a vertex buffer at a game address, then the draw constants
+            // (b1 space 900) with a raw view of the buffer it lives in.
+            let vbv = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: (fake + 0x100) as u64, SizeInBytes: 64, StrideInBytes: 16 };
+            call!(list, 48, fn(u32, u32, *const D3D12_VERTEX_BUFFER_VIEW), 0, 1, &vbv);
+            assert!(pre(list).draw.lock().unwrap().vbs[0].size == 64);
+            draw_constants(list, 7, 7);
+            assert_eq!((draw::DRAW_CONSTANTS.get(), draw::OWN_VIEWS.get()), (1, 1));
             call!(list, 34, fn(P), root_cbvs);
             call!(list, 36, fn(u32, u64), 0, (ring + 4 * 32) as u64);
             call!(list, 42, fn(u32, u64), 1, (fake + 0x200) as u64);
+            // A draw with the pipeline that lacks its program: skipped, counted.
+            call!(list, 25, fn(P), lacking_pipe);
+            call!(list, 12, fn(u32, u32, u32, u32), 3, 1, 0, 0);
+            assert_eq!((programs::SKIPPED_DRAWS.get(), programs::missing_rows()), (1, vec![("VS", 1, 1)]));
         }
         if frame == 1 {
             call!(list, 33, fn(P), root);
             restore_compute(list);
+            // A copy across the split resource's two parts, between barriers that become one per part.
+            let b = [transition(split, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)];
+            call!(list, 26, fn(u32, *const [usize; 4]), 1, b.as_ptr());
+            call!(list, 15, fn(P, u64, P, u64, u64), split, 4000, upload, 0, 200);
+            let b = [transition(split, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)];
+            call!(list, 26, fn(u32, *const [usize; 4]), 1, b.as_ptr());
+            let dropped = STREAMED_BARRIERS.get();
+            let b = [transition(streamed, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)];
+            call!(list, 26, fn(u32, *const [usize; 4]), 1, b.as_ptr());
+            assert_eq!(STREAMED_BARRIERS.get(), dropped + 1);
+            // A UAV barrier on a resource whose parts are all in place still reaches every part.
+            call!(list, 26, fn(u32, *const [usize; 4]), 1, [[2usize, made_inplace as usize, 0, 0]].as_ptr());
             release_after_recorded(vec![retired.clone()]);
             assert_eq!(refs(&retired), before + 1);
             // The compute list starts its next recording, as the game's do each frame.
             assert!(call!(compute.0, 8, fn() -> HRESULT,).is_ok());
             assert!(call!(compute.1, 10, fn(P, P) -> HRESULT, compute.0, std::ptr::null_mut()).is_ok());
             assert!(call!(compute.1, 9, fn() -> HRESULT,).is_ok());
+            // A compute submission: timed with a compute list of ours.
+            call!(cqueue, 35, fn(u32, *const P, u64, u32), 1, &compute.1, 0, 0);
         }
         let b = [transition(surface, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)];
         call!(list, 26, fn(u32, *const [usize; 4]), 1, b.as_ptr());
@@ -327,6 +485,8 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         let b = [transition(surface, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)];
         call!(list, 26, fn(u32, *const [usize; 4]), 1, b.as_ptr());
         call!(list, 50, fn(u32, *const usize, i32, *const usize), 1, &rtv, 0, std::ptr::null());
+        // Slot 52 (X-398): the game's clear pass clears the target through its handle.
+        call!(list, 52, fn(usize, *const [f32; 4], u32, *const c_void), rtv, &[0.0, 0.0, 0.0, 1.0], 0, std::ptr::null());
         let vp = D3D12_VIEWPORT { Width: w as f32, Height: h as f32, MaxDepth: 1.0, ..Default::default() };
         call!(list, 21, fn(u32, *const D3D12_VIEWPORT), 1, &vp);
         let sc = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
@@ -371,6 +531,14 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert!(call!(queue, 18, fn(*mut u64) -> HRESULT, &mut freq).is_ok());
     assert!(freq > 0);
     assert_eq!(present::PRESENTS.get(), 2);
+    // X-230: every draw, dispatch and close found the list's packet cursor where we left it, and
+    // the check sees a cursor the game moved.
+    assert!(CURSOR_CHECKS.get() >= 4, "cursor checks: {}", CURSOR_CHECKS.get());
+    let mut fake = [0u64; 8];
+    assert_eq!(cursor_moved(fake.as_ptr() as *const u8), None);
+    fake[3] = 0x40;
+    assert_eq!(cursor_moved(fake.as_ptr() as *const u8), Some((0x40, 0)));
+    assert!(stamps::TIMED.get() >= 1, "a submission timed on the card");
     // The shown part of the swap chain is the game's rectangle.
     let pr = present::PRESENTER.lock().unwrap();
     let mut sw = 0;
@@ -385,8 +553,8 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         let bad = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 0, Height: 0, ..tex };
         let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let mut out: P = std::ptr::null_mut();
-        let _ = call!(dev, 27, fn(*const D3D12_HEAP_PROPERTIES, D3D12_HEAP_FLAGS, *const D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, *const D3D12_CLEAR_VALUE, *const GUID, *mut P) -> HRESULT,
-            &props, D3D12_HEAP_FLAG_NONE, &bad, D3D12_RESOURCE_STATE_COMMON, std::ptr::null(), &NO_IID, &mut out);
+        let _ = crate::errors_expected(|| call!(dev, 27, fn(*const D3D12_HEAP_PROPERTIES, D3D12_HEAP_FLAGS, *const D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, *const D3D12_CLEAR_VALUE, *const GUID, *mut P) -> HRESULT,
+            &props, D3D12_HEAP_FLAG_NONE, &bad, D3D12_RESOURCE_STATE_COMMON, std::ptr::null(), &NO_IID, &mut out));
         assert!(debug_errors() > 0, "the debug-layer counter did not fire on a bad resource");
     } else {
         host::log!("gfx test: no debug layer on this machine: the error count was not checked");

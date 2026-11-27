@@ -32,8 +32,9 @@ pub fn scan(entry: &[u8], w: &Wrap) -> Vec<(usize, Vec<u8>)> {
         if entry[o..o + 2] == m && entry[o + 2] == w.deflate && entry[o + 3] == 0 {
             let (st, un) = (u32at(entry, o + 4).unwrap() as usize, u32at(entry, o + 8).unwrap() as usize);
             if st > 0 && o + 12 + st <= entry.len() && un > 0 {
-                if let Ok(d) = crate::inflate::raw(&entry[o + 12..o + 12 + st]) {
-                    if d.len() == un && d.starts_with(b"DXBC") {
+                let mut d = vec![0u8; un];
+                if let Ok((_, n)) = host::inflate::inflate(&entry[o + 12..o + 12 + st], &mut d) {
+                    if n == un && d.starts_with(b"DXBC") {
                         out.push((o, d));
                         o += 12 + st;
                         continue;
@@ -44,6 +45,39 @@ pub fn scan(entry: &[u8], w: &Wrap) -> Vec<(usize, Vec<u8>)> {
         o += 1;
     }
     out
+}
+
+/// Unwrapped DXBC containers in a file (the exe embeds some): "DXBC", total size at +24, and a
+/// HASH chunk that parses inside that size.
+pub fn scan_raw(data: &[u8]) -> Vec<(usize, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut o = 0;
+    while let Some(p) = data[o..].windows(4).position(|w| w == b"DXBC") {
+        let s = o + p;
+        let size = u32at(data, s + 24).unwrap_or(0) as usize;
+        match data.get(s..s + size) {
+            Some(d) if size >= 32 && hash(d).is_some() => {
+                out.push((s, d.to_vec()));
+                o = s + size;
+            }
+            _ => o = s + 4,
+        }
+    }
+    out
+}
+
+/// The console compiler's part inside the stripped DXIL chunk: the XBCH block's zlib stream
+/// inflated (it starts "FSSM"). Located by searching for "XBCH" (data-fitted: the DXIL chunk
+/// has an XDAT directory whose entry points at it); the stream follows its 24-byte header.
+pub fn fssm(d: &[u8]) -> Option<Vec<u8>> {
+    let c = chunk(d, b"DXIL")?;
+    let x = c.windows(4).position(|w| w == b"XBCH")?;
+    let size = u32at(c, x + 16)? as usize;
+    let z = c.get(x + 24..)?;
+    let mut out = vec![0u8; size];
+    // zlib: 2-byte header, raw deflate, adler32.
+    let (_, n) = host::inflate::inflate(z.get(2..)?, &mut out).ok()?;
+    (n == size).then_some(out)
 }
 
 /// The name record just before a wrapper, where there is one: {u8 length counting the NUL,

@@ -1,20 +1,26 @@
 //! shader: the converter from console GPU machine code to HLSL and DXC, and its disk cache.
 
+pub mod cache;
+pub mod link;
 pub mod census;
 pub mod container;
 pub mod dxc;
-pub mod inflate;
 pub mod isa;
 pub mod isa_ops;
+pub mod layout;
 pub mod lift;
 pub mod mask;
 pub mod pack;
 pub mod psin;
 pub mod rootsig;
+pub mod sig;
+pub mod sin;
 pub mod store;
 pub mod structure;
 /// Lane F's walks (ray tracing); lane D does not edit this folder.
 pub mod walks;
+/// Lane F's reference executor (console programs on the processor); lane D does not edit this folder.
+pub mod reference;
 
 /// The console-only imports this crate answers, for the binder in `host`.
 pub fn exports() -> host::Exports {

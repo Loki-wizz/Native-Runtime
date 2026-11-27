@@ -14,21 +14,28 @@ struct Live {
     gpu: u64,
     window: u64,
     card: Option<D3dCard>,
-    /// Range ids by (address, length): a range is one bound span.
-    ids: HashMap<(u64, u64), u64>,
+    /// Range ids by (address, length, a texture's): a range is one bound span or one texture
+    /// level's (or tail's) bytes.
+    ids: HashMap<(u64, u64, bool), u64>,
 }
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 static START: Once = Once::new();
 
 static NO_CARD: host::Counter = host::Counter::new("stream: card sends before the device (dropped)");
-static TEXTURES: host::Counter = host::Counter::new("stream: textures described in the GPU window (not sent: no console tile pattern yet)");
+static PAGES_SENT: host::Counter = host::Counter::new("stream: graphics pages fully arrived and sent to the card (the card reads only its copies from then on)");
 static ARRIVED_OUTSIDE: host::Counter = host::Counter::new("stream: bytes arrived outside the pool's windows");
 
 /// Tells mem the pool's figures for the loader's budget word: system pages held, and bytes
 /// stream has copied to the card.
-fn report(l: &Live) {
+fn report(l: &mut Live) {
     mem::set_streamed(l.pool.system_pages * TILE, l.card.as_ref().map_or(0, |c| c.on_card));
+    // From here the card reads only its copies: a processor write to these pages is residue
+    // (mem's census, VICTORY_MEM_RESIDUE=1).
+    for page in l.pool.take_sent_pages() {
+        PAGES_SENT.hit();
+        mem::graphics_page_sent(page);
+    }
 }
 
 /// A card that is not there yet: nothing is described before the device, so this only counts.
@@ -42,7 +49,10 @@ impl Card for NoCard {
 }
 
 pub fn start() {
-    START.call_once(|| mem::on_pool(on_pool));
+    START.call_once(|| {
+        mem::on_pool(on_pool);
+        gfx::on_console_size(console_size);
+    });
 }
 
 /// The pool exists from the first event on, when both windows and the pages do.
@@ -93,16 +103,87 @@ fn on_gpu_use(u: gfx::GpuUse) {
             let mut g = LIVE.lock().unwrap();
             let Some(l) = live(&mut g) else { return };
             let n = l.ids.len() as u64;
-            let id = *l.ids.entry((va, len)).or_insert(n);
+            let id = *l.ids.entry((va, len, false)).or_insert(n);
             match l.card.as_mut() {
                 Some(c) => l.pool.describe(id, va, len, &at, c),
                 None => l.pool.describe(id, va, len, &at, &mut NoCard),
             }
             report(l);
         }
-        gfx::GpuUse::Texture { .. } => {
-            TEXTURES.hit();
+        gfx::GpuUse::Texture { va, desc } => {
+            let mut g = LIVE.lock().unwrap();
+            let Some(l) = live(&mut g) else { return };
+            let Some(c) = l.card.as_mut() else {
+                host::stub!("stream: a texture described before the device (no card texture)");
+                return;
+            };
+            // Outside the window: a texture the game writes itself (gfx asks for any texture
+            // view whose address has no texture home).
+            if !(l.gpu..l.gpu + l.window).contains(&va) {
+                c.texture_written(va, &desc);
+                report(l);
+                return;
+            }
+            let ids = &mut l.ids;
+            let ranges = c.texture(va, &desc, &mut |gpu, len| {
+                let n = ids.len() as u64;
+                *ids.entry((gpu, len, true)).or_insert(n)
+            });
+            c.describing = true;
+            for (gpu, len, id) in ranges {
+                l.pool.describe(id, gpu, len, &at, c);
+            }
+            c.describing = false;
+            let late = c.take_deferred();
+            report(l);
+            if !late.is_empty() {
+                crate::dstorage::on_worker(Box::new(move || send_late(late)));
+            }
         }
+    }
+}
+
+static SIZES: host::Counter = host::Counter::new("stream: texture sizes answered in the console layout (the game places textures by them)");
+
+/// The bytes and alignment of a texture in the console layout, for gfx's answer to the
+/// game's size questions (GetResourceAllocationInfo): the console's driver answers with this
+/// size, and the game places textures by it. None for a texture gfx makes itself (render
+/// target, depth, unordered access), a buffer, or a layout not read here (gfx then answers the
+/// PC's size). Layout 0 reads as 4KB_S, as at a texture's description (counted there).
+pub fn console_size(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1) -> Option<(u64, u64)> {
+    if d.Flags.0 & 7 != 0 || d.Dimension.0 < 2 {
+        return None;
+    }
+    let layout = if d.Layout.0 == 0 { 0x105 } else { d.Layout.0 as u32 };
+    let s = crate::layout::console_size(d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0 as u32, layout, d.SampleDesc.Count)?;
+    SIZES.hit();
+    Some(s)
+}
+
+/// Texture ranges whose bytes came before their description, sent from a stream worker if
+/// their bytes are still all there.
+fn send_late(late: Vec<(u64, u64, u64)>) {
+    let mut g = LIVE.lock().unwrap();
+    let Some(l) = live(&mut g) else { return };
+    let Some(c) = l.card.as_mut() else { return };
+    for (range, gpu, len) in late {
+        if l.pool.complete(gpu, len) {
+            // SAFETY: every block of the range is mapped, so the window holds its bytes.
+            c.send(range, gpu, unsafe { std::slice::from_raw_parts(at(gpu), len as usize) });
+        }
+    }
+    report(l);
+}
+
+static XG_UNMATCHED: host::Counter = host::Counter::new("xg: copies into an address with no processor-written card texture (written before its view, or another address than the view's)");
+
+/// The XG computer wrote subresources `subs` of the texture at `base` (its +0x40 copy): a
+/// card texture there is converted again.
+pub fn xg_wrote(base: u64, subs: &[u32]) {
+    let mut g = LIVE.lock().unwrap();
+    let rewritten = live(&mut g).and_then(|l| l.card.as_mut()).is_some_and(|c| c.rewrite(base, subs));
+    if !rewritten {
+        XG_UNMATCHED.hit();
     }
 }
 
@@ -118,22 +199,22 @@ pub fn arrived_at(va: u64, len: u64) {
         ARRIVED_OUTSIDE.add(len);
         return;
     };
-    let (first, end) = ((va - base) / TILE, (va - base + len).div_ceil(TILE));
     match l.card.as_mut() {
-        Some(c) => l.pool.arrived_tiles(first as u32..end as u32, &at, c),
-        None => l.pool.arrived_tiles(first as u32..end as u32, &at, &mut NoCard),
+        Some(c) => l.pool.arrived_span(va - base, len, &at, c),
+        None => l.pool.arrived_span(va - base, len, &at, &mut NoCard),
     }
     report(l);
 }
 
-/// A DirectStorage completion wrote whole or partial pages, by the game's page numbers.
-pub fn arrived_pages(pages: &[u64]) {
+/// A DirectStorage completion wrote `len` bytes into pages, by the game's page numbers, from
+/// byte `off` of the first.
+pub fn arrived_pages(pages: &[u64], off: u64, len: u64) {
     let idx: Vec<u32> = pages.iter().filter_map(|&p| mem::pool_page(p)).collect();
     let mut g = LIVE.lock().unwrap();
     let Some(l) = live(&mut g) else { return };
     match l.card.as_mut() {
-        Some(c) => l.pool.arrived(&idx, &at, c),
-        None => l.pool.arrived(&idx, &at, &mut NoCard),
+        Some(c) => l.pool.arrived(&idx, off, len, &at, c),
+        None => l.pool.arrived(&idx, off, len, &at, &mut NoCard),
     }
     report(l);
 }
@@ -195,7 +276,7 @@ mod tests {
             z.extend_from_slice(&(!(c.len() as u16)).to_le_bytes());
             z.extend_from_slice(c);
         }
-        z.extend_from_slice(&crate::inflate::adler32(&data).to_be_bytes());
+        z.extend_from_slice(&host::inflate::adler32(&data).to_be_bytes());
         let list = [p[1], p[2]];
         let r = crate::dstorage::Request::to_page_list(1 | 1 << 21 | 1 << 22, list.as_ptr() as u64, 0x100, data.len() as u32, z.as_ptr() as u64, z.len() as u32);
         assert_eq!(crate::dstorage::run_now(&r), 0);

@@ -279,9 +279,10 @@ impl Pack {
         let mut o = 0;
         for (i, &(st, un)) in e.chunks.iter().enumerate() {
             let part = raw.get(o..o + st).ok_or("pack: chunk outside the entry")?;
-            let d = crate::inflate::zlib(part).map_err(|x| format!("chunk {i}: {x}"))?;
-            if d.len() != un {
-                return Err(format!("pack: chunk {i} inflates to {} bytes, record says {un}", d.len()));
+            let mut d = vec![0u8; un];
+            let (_, n) = host::inflate::zlib(part, &mut d).map_err(|x| format!("chunk {i}: {x}"))?;
+            if n != un {
+                return Err(format!("pack: chunk {i} inflates to {n} bytes, record says {un}"));
             }
             out.extend(d);
             o += st;

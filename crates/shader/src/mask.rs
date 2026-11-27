@@ -137,7 +137,7 @@ fn xor_swaps(code: &[Inst]) -> HashMap<usize, Option<(u32, u32, u32)>> {
 }
 
 /// Does the instruction write scalar register r (as part of its destination)?
-fn writes(i: &Inst, r: u32) -> bool {
+pub fn writes(i: &Inst, r: u32) -> bool {
     let w = i.w[0];
     let hit = |d: u32| d == r || d + 1 == r || d == r + 1;
     match i.enc {
@@ -340,8 +340,10 @@ pub fn classify(code: &[Inst]) -> Uses {
     u
 }
 
-/// Successors of instruction k: its branch target and its fall-through.
-fn successors(code: &[Inst], index: &HashMap<u32, usize>, k: usize) -> Vec<usize> {
+/// Successors of instruction k: its branch target and its fall-through (`index`: offset -> k).
+/// No successor after s_endpgm (and variants), s_branch fall-through, or s_setpc; computed
+/// jumps (s_setpc/s_swappc targets) are not followed.
+pub fn successors(code: &[Inst], index: &HashMap<u32, usize>, k: usize) -> Vec<usize> {
     let i = &code[k];
     let mut succ = Vec::new();
     if let Some(t) = i.branch_target() {

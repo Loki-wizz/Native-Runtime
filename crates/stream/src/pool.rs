@@ -1,11 +1,13 @@
 //! The streaming pool's bookkeeping (plan section 5): which page backs each 64 KiB tile of
 //! the two windows and in which views, system pages and graphics pages counted apart, and the
 //! bytes of each described range sent to the card once, at the later of arrival and
-//! description. `mem` answers the map calls and tells us of them; the card is behind `Card`.
+//! description. Arrival is kept per 4 KiB block (the chunk table's unit, X-342), so a range is
+//! complete only when its own blocks have arrived, not a neighbour's on the same tile. `mem` answers the map calls and tells us of them; the card is behind `Card`.
 
 use std::collections::HashMap;
 
 pub const TILE: u64 = 64 << 10;
+pub const BLOCK: u64 = 4 << 10;
 const NONE: u32 = u32::MAX;
 
 /// The card side: `gfx` answers it once its device is there.
@@ -30,8 +32,8 @@ struct Tile {
     page: u32,
     cpu: bool,
     gpu: bool,
-    /// Bytes have arrived since the tile was mapped.
-    arrived: bool,
+    /// The 4 KiB blocks bytes have arrived in since the tile was mapped, one bit each.
+    arrived: u16,
 }
 
 struct Range {
@@ -59,12 +61,15 @@ pub struct Pool {
     pub graphics_pages: u64,
     pub sends: u64,
     pub sent_bytes: u64,
+    /// Graphics pages whose every block has arrived and whose every range has been sent since:
+    /// from here the card reads its copies and never these pages (for mem's residue census).
+    sent_pages: Vec<u32>,
 }
 
 impl Pool {
     /// The GPU window's base and size, and the pool's page count, as the game made them.
     pub fn new(gpu_base: u64, window: u64, pages: u32) -> Pool {
-        let blank = Tile { page: NONE, cpu: false, gpu: false, arrived: false };
+        let blank = Tile { page: NONE, cpu: false, gpu: false, arrived: 0 };
         Pool {
             gpu_base,
             tiles: vec![blank; (window / TILE) as usize],
@@ -75,6 +80,7 @@ impl Pool {
             graphics_pages: 0,
             sends: 0,
             sent_bytes: 0,
+            sent_pages: Vec::new(),
         }
     }
 
@@ -98,7 +104,7 @@ impl Pool {
                 if t.page != NONE {
                     self.page_tile[t.page as usize] = NONE;
                 }
-                t = Tile { page, cpu: false, gpu: false, arrived: false };
+                t = Tile { page, cpu: false, gpu: false, arrived: 0 };
                 self.page_tile[page as usize] = i as u32;
                 self.drop_ranges(i as u32, card);
                 for id in self.by_tile.get(&(i as u32)).into_iter().flatten() {
@@ -135,7 +141,7 @@ impl Pool {
                 if t.page != NONE {
                     self.page_tile[t.page as usize] = NONE;
                 }
-                t = Tile { page: NONE, cpu: false, gpu: false, arrived: false };
+                t = Tile { page: NONE, cpu: false, gpu: false, arrived: 0 };
             }
             self.tiles[i] = t;
             self.count(t, 1);
@@ -158,37 +164,46 @@ impl Pool {
         first as u32..(gpu - self.gpu_base + len).div_ceil(TILE) as u32
     }
 
-    /// Bytes arrived in `pages` (a DirectStorage completion by page list, or the pages under
-    /// an address). Their ranges are sent if described and now complete.
-    pub fn arrived(&mut self, pages: &[u32], cpu_view: &dyn Fn(u64) -> *const u8, card: &mut impl Card) {
-        let mut tiles = Vec::with_capacity(pages.len());
-        for &p in pages {
+    /// `len` bytes arrived in `pages` (a DirectStorage completion by page list), from byte
+    /// `off` of the first page on. Their ranges are sent if described and now complete.
+    pub fn arrived(&mut self, pages: &[u32], off: u64, len: u64, cpu_view: &dyn Fn(u64) -> *const u8, card: &mut impl Card) {
+        let mut spans = Vec::with_capacity(pages.len());
+        for (k, &p) in pages.iter().enumerate() {
+            let (lo, hi) = ((k as u64 * TILE).max(off), ((k as u64 + 1) * TILE).min(off + len));
             match self.page_tile.get(p as usize) {
-                Some(&t) if t != NONE => tiles.push(t),
+                Some(&t) if t != NONE && lo < hi => spans.push((t, lo - k as u64 * TILE, hi - k as u64 * TILE)),
+                Some(&t) if t != NONE => {}
                 _ => host::stub!("stream: bytes arrived in a page no tile holds"),
             }
         }
-        self.arrived_in(tiles.into_iter(), cpu_view, card);
+        self.arrived_in(spans, cpu_view, card);
     }
 
-    /// Bytes arrived in tiles `tiles` (a completion to an address in either window).
-    pub fn arrived_tiles(&mut self, tiles: std::ops::Range<u32>, cpu_view: &dyn Fn(u64) -> *const u8, card: &mut impl Card) {
-        let n = self.tiles.len() as u32;
-        self.arrived_in(tiles.start.min(n)..tiles.end.min(n), cpu_view, card);
+    /// `len` bytes arrived at byte `off` of the windows (a completion to an address in either).
+    pub fn arrived_span(&mut self, off: u64, len: u64, cpu_view: &dyn Fn(u64) -> *const u8, card: &mut impl Card) {
+        let end = (off + len).min(self.tiles.len() as u64 * TILE);
+        let spans = (off / TILE..end.div_ceil(TILE)).map(|t| (t as u32, off.max(t * TILE) - t * TILE, end.min((t + 1) * TILE) - t * TILE)).collect();
+        self.arrived_in(spans, cpu_view, card);
     }
 
-    // ponytail: arrival is per whole tile, so a partial fill of a tile (or a shared page of
-    // packed small chunks) re-sends every range on it; count such cases if gate 3 shows them.
-    fn arrived_in(&mut self, tiles: impl Iterator<Item = u32>, cpu_view: &dyn Fn(u64) -> *const u8, card: &mut impl Card) {
+    /// Spans (tile, first byte, end byte in the tile) arrived: their blocks are marked, and the
+    /// ranges over them are sent again.
+    fn arrived_in(&mut self, spans: Vec<(u32, u64, u64)>, cpu_view: &dyn Fn(u64) -> *const u8, card: &mut impl Card) {
         let mut touched = Vec::new();
-        for t in tiles {
-            self.tiles[t as usize].arrived = true;
+        for (t, lo, hi) in spans {
+            // A block counts as arrived once any of its bytes do: texture levels and chunks are
+            // whole blocks (X-342); a buffer's partial block is filled by its own request.
+            let blocks = (lo / BLOCK..hi.div_ceil(BLOCK)).fold(0u16, |m, b| m | 1 << b);
+            self.tiles[t as usize].arrived |= blocks;
+            let at = self.gpu_base + t as u64 * TILE;
             for &id in self.by_tile.get(&t).into_iter().flatten() {
-                // Only a new arrival clears the sent mark.
+                // Only a new arrival clears the sent mark, and only on the ranges it lands in.
                 if let Some(r) = self.ranges.get_mut(&id) {
-                    r.sent = false;
+                    if r.gpu < at + hi && at + lo < r.gpu + r.len {
+                        r.sent = false;
+                        touched.push(id);
+                    }
                 }
-                touched.push(id);
             }
         }
         touched.sort_unstable();
@@ -213,12 +228,18 @@ impl Pool {
         self.try_send(id, cpu_view, card);
     }
 
+    /// Every 4 KiB block of the span is in the GPU view and has its bytes.
+    pub fn complete(&self, gpu: u64, len: u64) -> bool {
+        let (lo, hi) = (gpu - self.gpu_base, gpu - self.gpu_base + len);
+        (lo / BLOCK..hi.div_ceil(BLOCK)).all(|b| {
+            let t = self.tiles[(b * BLOCK / TILE) as usize];
+            t.gpu && t.arrived >> (b % (TILE / BLOCK)) & 1 != 0
+        })
+    }
+
     fn try_send(&mut self, id: u64, cpu_view: &dyn Fn(u64) -> *const u8, card: &mut impl Card) {
         let Some(r) = self.ranges.get(&id) else { return };
-        if r.sent || !self.tiles_of(r.gpu, r.len).all(|t| {
-            let t = self.tiles[t as usize];
-            t.gpu && t.arrived
-        }) {
+        if r.sent || !self.complete(r.gpu, r.len) {
             return;
         }
         let (gpu, len) = (r.gpu, r.len);
@@ -231,6 +252,19 @@ impl Pool {
         self.ranges.get_mut(&id).unwrap().sent = true;
         self.sends += 1;
         self.sent_bytes += len;
+        // The card copy is made from the processor's bytes before `send` returns.
+        for t in self.tiles_of(gpu, len) {
+            let tile = self.tiles[t as usize];
+            let all_sent = self.by_tile.get(&t).into_iter().flatten().all(|r| self.ranges.get(r).is_some_and(|r| r.sent));
+            if tile.gpu && tile.arrived == u16::MAX && all_sent {
+                self.sent_pages.push(tile.page);
+            }
+        }
+    }
+
+    /// The pages found fully sent since the last call (the game's page indexes in the pool).
+    pub fn take_sent_pages(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.sent_pages)
     }
 }
 
@@ -264,26 +298,26 @@ mod tests {
         // Described before its bytes: nothing goes.
         pool.describe(1, base + TILE, 2 * TILE, &view, &mut card);
         assert!(card.0.is_empty());
-        pool.arrived(&[9], &view, &mut card);
+        pool.arrived(&[9], 0, TILE, &view, &mut card);
         assert!(card.0.is_empty());
         mem[TILE as usize] = 7;
         let view = |gpu: u64| -> *const u8 { mem[(gpu - base) as usize..].as_ptr() };
-        pool.arrived(&[2], &view, &mut card);
+        pool.arrived(&[2], 0, TILE, &view, &mut card);
         assert_eq!(card.0, ["send 1 at 0x700010000, 131072 bytes, first 7"]);
         // A second description of the same range sends nothing.
         pool.describe(1, base + TILE, 2 * TILE, &view, &mut card);
         // Bytes first, description later: sent at the description.
         pool.map(4, &[3], View::Gpu, &mut card);
-        pool.arrived(&[3], &view, &mut card);
+        pool.arrived(&[3], 0, TILE, &view, &mut card);
         assert_eq!(card.0.len(), 1);
         pool.describe(2, base + 4 * TILE, 100, &view, &mut card);
         assert_eq!(card.0.len(), 2);
-        // Arrival by address (tiles) counts as arrival by page.
-        pool.arrived_tiles(4..5, &view, &mut card);
+        // Arrival by address counts as arrival by page.
+        pool.arrived_span(4 * TILE, 100, &view, &mut card);
         assert_eq!(card.0.len(), 3);
         card.0.pop();
         // A new arrival sends again; unmapping from the GPU view frees.
-        pool.arrived(&[3], &view, &mut card);
+        pool.arrived(&[3], 0, TILE, &view, &mut card);
         assert_eq!(card.0[2], "send 2 at 0x700040000, 100 bytes, first 0");
         pool.unmap(4, 1, View::Gpu, &mut card);
         assert_eq!(card.0[3], "free 2");
@@ -292,7 +326,7 @@ mod tests {
         pool.map(4, &[11], View::Gpu, &mut card);
         pool.describe(2, base + 4 * TILE, 100, &view, &mut card);
         assert_eq!(card.0.len(), 4);
-        pool.arrived(&[11], &view, &mut card);
+        pool.arrived(&[11], 0, TILE, &view, &mut card);
         assert_eq!(card.0.len(), 5);
         // Leaving only the GPU view turns a graphics page into a system page.
         pool.unmap(1, 2, View::Gpu, &mut card);
@@ -303,5 +337,38 @@ mod tests {
         assert_eq!((pool.sends, pool.sent_bytes), (5, 2 * TILE + 400));
         // Range 2 was sent once after tile 4 got page 11 with no new description.
         assert_eq!(STALE_SENDS.get(), 1);
+    }
+
+    /// Two ranges share a tile, a block apart; bytes for one do not make the other complete,
+    /// and a later arrival into the second re-sends only it. A page list's bytes run on from an
+    /// offset in its first page into the next.
+    #[test]
+    fn neighbours_on_a_tile_arrive_apart() {
+        let base = 0x7_0000_0000u64;
+        let mem = vec![0u8; 4 * TILE as usize];
+        let view = |gpu: u64| -> *const u8 { mem[(gpu - base) as usize..].as_ptr() };
+        let mut pool = Pool::new(base, 4 * TILE, 8);
+        let mut card = Log::default();
+        pool.map(0, &[1, 6], View::Gpu, &mut card);
+        pool.describe(1, base, 3 * BLOCK, &view, &mut card);
+        pool.describe(2, base + 3 * BLOCK, 2 * BLOCK, &view, &mut card);
+        pool.arrived(&[1], 0, 3 * BLOCK, &view, &mut card);
+        assert_eq!(card.0, ["send 1 at 0x700000000, 12288 bytes, first 0"]);
+        pool.arrived(&[1], 3 * BLOCK, BLOCK, &view, &mut card);
+        assert_eq!(card.0.len(), 1, "half of range 2 is not range 2");
+        pool.arrived(&[1], 4 * BLOCK, 10, &view, &mut card);
+        assert_eq!(card.0[1], "send 2 at 0x700003000, 8192 bytes, first 0");
+        // A range across the tile edge, filled by one page list from the last block of page 1.
+        pool.describe(3, base + 15 * BLOCK, 2 * BLOCK, &view, &mut card);
+        pool.arrived(&[1, 6], 15 * BLOCK, 2 * BLOCK, &view, &mut card);
+        assert_eq!(card.0[2], "send 3 at 0x70000f000, 8192 bytes, first 0");
+        assert_eq!(card.0.len(), 3, "ranges 1 and 2 were not touched");
+        // Page 6 has only its first block: not fully sent. Page 1: its other blocks arrive, so
+        // every block is there and its three ranges are sent; reported once range 3 goes again.
+        assert!(pool.take_sent_pages().is_empty());
+        pool.arrived(&[1], 5 * BLOCK, 10 * BLOCK, &view, &mut card);
+        assert!(pool.take_sent_pages().is_empty(), "no range over the new blocks: nothing sent, nothing reported");
+        pool.arrived(&[1], 15 * BLOCK, BLOCK, &view, &mut card);
+        assert_eq!(pool.take_sent_pages(), [1]);
     }
 }

@@ -1,0 +1,343 @@
+//! The console's texture-layout library (xg_xs.dll), answered from the same GFX10 rules
+//! `layout` reads streamed textures with, so what the game computes and what stream converts
+//! agree. exe: X-101 (the two imports), X-389..X-396 (their shapes, as lane X read them).
+
+use std::ffi::c_void;
+
+use windows::Win32::Graphics::Direct3D12::*;
+
+use crate::layout::{self, Shape};
+
+type Hr = i32;
+const S_OK: Hr = 0;
+const E_INVALIDARG: Hr = 0x8007_0057u32 as i32;
+
+static SUGGESTED: host::Counter = host::Counter::new("xg: swizzle modes suggested (4KB_S: the game's streamed textures are all 4KB_S, inferred)");
+static COMPUTERS: host::Counter = host::Counter::new("xg: texture computers made");
+static NOT_READ: host::Counter = host::Counter::new("xg: texture computers refused (a description layout does not read)");
+static LAYOUTS: host::Counter = host::Counter::new("xg: layouts filled (slot +0x10)");
+static COPIES: host::Counter = host::Counter::new("xg: levels copied into the console layout (slots +0x40, +0x48)");
+static SEPARATE: host::Counter = host::Counter::new("xg: levels copied into a buffer of their own (+0x48; where the game puts it next is not followed)");
+static TILINGS: host::Counter = host::Counter::new("xg: tilings answered (slot +0x50)");
+
+/// The description XG takes: the 0x34 bytes of D3D12_RESOURCE_DESC (X-390).
+unsafe fn desc(d: *const c_void) -> D3D12_RESOURCE_DESC {
+    unsafe { std::ptr::read_unaligned(d.cast()) }
+}
+
+fn shape(d: &D3D12_RESOURCE_DESC) -> Option<Shape> {
+    Shape::of(d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0 as u32, d.Layout.0 as u32, d.SampleDesc.Count)
+}
+
+/// exe: X-389. `HRESULT (desc being built, 0, u32* Layout)`: called only when the texture's
+/// header leaves the mode to XG; XG writes the final Layout itself. 4KB_S (0x105): the mode
+/// every streamed texture of the game's is in.
+pub extern "system" fn suggest_swizzle_mode(d: *const c_void, _flags: u32, out: *mut u32) -> Hr {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    if SUGGESTED.hit() <= 4 && !d.is_null() {
+        let d = unsafe { desc(d) };
+        host::log!("xg: mode suggested for dim {} {}x{}x{} levels {} format {} flags {:#x}: 4KB_S", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0);
+    }
+    unsafe { *out = 0x105 };
+    S_OK
+}
+
+#[repr(C)]
+struct Computer {
+    vtbl: *const [*const c_void; 16],
+    shape: Shape,
+    format: u32,
+}
+
+macro_rules! slot_stop {
+    ($name:literal) => {{
+        extern "system" fn f() -> Hr {
+            host::stop!($name)
+        }
+        f as *const c_void
+    }};
+}
+
+struct VTable([*const c_void; 16]);
+unsafe impl Sync for VTable {}
+
+// exe: X-391, X-392: +0x08 Release, +0x10 the layout, +0x40 and +0x48 copies into the layout,
+// +0x50 the tiling.
+static VTBL: VTable = VTable([
+    slot_stop!("xg: texture computer slot +0x00"),
+    release as *const c_void,
+    get_layout as *const c_void,
+    slot_stop!("xg: texture computer slot +0x18"),
+    slot_stop!("xg: texture computer slot +0x20"),
+    slot_stop!("xg: texture computer slot +0x28"),
+    slot_stop!("xg: texture computer slot +0x30"),
+    slot_stop!("xg: texture computer slot +0x38"),
+    copy_into as *const c_void,
+    copy_level as *const c_void,
+    tiling as *const c_void,
+    slot_stop!("xg: texture computer slot +0x58"),
+    slot_stop!("xg: texture computer slot +0x60"),
+    slot_stop!("xg: texture computer slot +0x68"),
+    slot_stop!("xg: texture computer slot +0x70"),
+    slot_stop!("xg: texture computer slot +0x78"),
+]);
+
+/// exe: X-377, X-390. `HRESULT (desc, computer** out)`.
+pub extern "system" fn create_texture_computer(d: *const c_void, out: *mut *mut c_void) -> Hr {
+    if d.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    let d = unsafe { desc(d) };
+    let Some(shape) = shape(&d) else {
+        NOT_READ.hit();
+        host::log!("xg: computer for dim {} {}x{}x{} levels {} format {} layout {:#x} samples {}: not read", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0, d.SampleDesc.Count);
+        host::stop!("xg: a texture computer for a description whose layout is not read");
+    };
+    COMPUTERS.hit();
+    let c = Box::new(Computer { vtbl: &VTBL.0, shape, format: d.Format.0 as u32 });
+    unsafe { *out = Box::into_raw(c).cast() };
+    S_OK
+}
+
+unsafe fn this<'a>(p: *mut c_void) -> &'a Computer {
+    unsafe { &*p.cast::<Computer>() }
+}
+
+extern "system" fn release(p: *mut c_void) -> u32 {
+    drop(unsafe { Box::from_raw(p.cast::<Computer>()) });
+    0
+}
+
+/// The layout struct's places (X-378, X-393): planes from +0x18, 0x6c8 apart; a plane is a
+/// 0x38-byte header (+0x10: the slice stride) and 15 level entries of 0x70 (+0x00 size, +0x08
+/// offset in the slice, +0x10 2D slice size, +0x1c row pitch).
+const PLANE: usize = 0x18;
+const PLANE_BYTES: usize = 0x6c8;
+const LEVEL: usize = 0x38;
+const LEVEL_BYTES: usize = 0x70;
+
+/// Fills plane 0 of the layout (the game reads no other field; the rest is zero).
+extern "system" fn get_layout(p: *mut c_void, out: *mut u8) -> Hr {
+    let c = unsafe { this(p) };
+    LAYOUTS.hit();
+    let s = &c.shape;
+    unsafe {
+        std::ptr::write_bytes(out, 0, PLANE + PLANE_BYTES);
+        let plane = out.add(PLANE);
+        plane.add(0x10).cast::<u64>().write_unaligned(s.slice as u64);
+        for (i, l) in s.levels.iter().enumerate().take(15) {
+            let e = plane.add(LEVEL + i * LEVEL_BYTES);
+            e.cast::<u64>().write_unaligned(l.len as u64);
+            e.add(0x08).cast::<u64>().write_unaligned(l.start as u64);
+            e.add(0x10).cast::<u64>().write_unaligned(l.len as u64);
+            e.add(0x1c).cast::<u32>().write_unaligned(s.row_pitch(i as u32) as u32);
+        }
+    }
+    S_OK
+}
+
+/// A subresource's level, slice and the level span's offset from the texture's base.
+fn place(s: &Shape, sub: u32) -> Option<(usize, usize)> {
+    let (slice, level) = (sub / s.mips, sub % s.mips);
+    (slice < s.arrays).then(|| (level as usize, slice as usize * s.slice + s.levels[level as usize].start))
+}
+
+/// Writes linear `src` (`pitch` bytes a row of elements, `plane` bytes a plane of a volume)
+/// as level `level` at `dst`, the start of that level's span.
+fn write(s: &Shape, level: usize, dst: *mut u8, src: *const u8, pitch: usize, plane: usize) {
+    let l = &s.levels[level];
+    let src = unsafe { std::slice::from_raw_parts(src, (l.d - 1) * plane + (l.h.max(1) - 1) * pitch + l.w * s.pattern.bpe) };
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst, l.len) };
+    layout::tile_level(s.pattern, l, src, pitch, plane, dst);
+    COPIES.hit();
+}
+
+/// +0x40 (X-391): (texture base, plane 0, subresource, linear source, row pitch, slice pitch):
+/// the subresource written into its place in the whole texture. The row pitch is the bytes
+/// of a row of elements (block rows for BC: inferred from the game's x4).
+extern "system" fn copy_into(p: *mut c_void, base: *mut u8, plane: u32, sub: u32, src: *const u8, row_pitch: u32, slice_pitch: u32) -> Hr {
+    let c = unsafe { this(p) };
+    let Some((level, off)) = place(&c.shape, sub).filter(|_| plane == 0) else {
+        host::log!("xg: copy of plane {plane} subresource {sub} into a texture of {} levels x {} slices", c.shape.mips, c.shape.arrays);
+        host::stop!("xg: a copy into a plane or subresource the texture does not have");
+    };
+    write(&c.shape, level, unsafe { base.add(off) }, src, row_pitch as usize, slice_pitch as usize);
+    crate::wire::xg_wrote(base as u64, &[sub]);
+    S_OK
+}
+
+/// +0x48 (X-391): (the level's own buffer, plane 0, subresource, 0, linear source, row pitch,
+/// slice pitch): the level written at the buffer's start (the buffer is the level's size).
+extern "system" fn copy_level(p: *mut c_void, dst: *mut u8, plane: u32, sub: u32, _zero: usize, src: *const u8, row_pitch: u32, slice_pitch: u32) -> Hr {
+    let c = unsafe { this(p) };
+    let Some((level, _)) = place(&c.shape, sub).filter(|_| plane == 0) else {
+        host::log!("xg: level copy of plane {plane} subresource {sub} into a texture of {} levels x {} slices", c.shape.mips, c.shape.arrays);
+        host::stop!("xg: a level copy of a plane or subresource the texture does not have");
+    };
+    write(&c.shape, level, dst, src, row_pitch as usize, slice_pitch as usize);
+    SEPARATE.hit();
+    S_OK
+}
+
+/// +0x50 (X-392): GetResourceTiling's shape, in 64 KiB tiles: the tail block is the packed
+/// levels, the others one entry each. A texture whose blocks are not 64 KiB has no tiling.
+extern "system" fn tiling(p: *mut c_void, total: *mut u32, packed: *mut D3D12_PACKED_MIP_INFO, tile: *mut D3D12_TILE_SHAPE, count: *mut u32, first: u32, out: *mut D3D12_SUBRESOURCE_TILING) -> Hr {
+    let c = unsafe { this(p) };
+    let s = &c.shape;
+    let pat = s.pattern;
+    if pat.block_bytes() != 64 << 10 {
+        host::log!("xg: tiling asked of a texture with {}-byte blocks", pat.block_bytes());
+        host::stop!("xg: a tiling of a texture whose blocks are not 64 KiB");
+    }
+    TILINGS.hit();
+    let tiles = |bytes: usize| (bytes >> 16) as u32;
+    let standard = s.levels.iter().filter(|l| l.tail.is_none()).count();
+    let in_tail = s.levels.len() - standard;
+    let k = if s.bc { 4 } else { 1 };
+    unsafe {
+        if !total.is_null() {
+            *total = tiles(s.slice) * s.arrays;
+        }
+        if !packed.is_null() {
+            *packed = D3D12_PACKED_MIP_INFO { NumStandardMips: standard as u8, NumPackedMips: in_tail as u8, NumTilesForPackedMips: u32::from(in_tail > 0), StartTileIndexInOverallResource: 0 };
+        }
+        if !tile.is_null() {
+            *tile = D3D12_TILE_SHAPE { WidthInTexels: (pat.bw * k) as u32, HeightInTexels: (pat.bh * k) as u32, DepthInTexels: 1 };
+        }
+        if !count.is_null() && !out.is_null() {
+            let want = (*count).min(s.mips * s.arrays - first.min(s.mips * s.arrays));
+            for j in 0..want {
+                let sub = first + j;
+                let (level, off) = place(s, sub).unwrap();
+                let l = &s.levels[level];
+                *out.add(j as usize) = if l.tail.is_some() {
+                    D3D12_SUBRESOURCE_TILING { WidthInTiles: 0, HeightInTiles: 0, DepthInTiles: 0, StartTileIndexInOverallResource: u32::MAX }
+                } else {
+                    D3D12_SUBRESOURCE_TILING { WidthInTiles: l.w.div_ceil(pat.bw) as u32, HeightInTiles: l.h.div_ceil(pat.bh) as u16, DepthInTiles: 1, StartTileIndexInOverallResource: tiles(off) }
+                };
+            }
+            *count = want;
+        }
+    }
+    S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    fn bc1(w: u64, h: u32, mips: u16, layout: i32) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: mips,
+            Format: DXGI_FORMAT_BC1_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT(layout),
+            ..Default::default()
+        }
+    }
+
+    unsafe fn slot<F>(c: *mut c_void, at: usize) -> F {
+        unsafe { std::mem::transmute_copy(&(*(*c.cast::<*const [*const c_void; 16]>()))[at / 8]) }
+    }
+
+    /// As the game uses it: the layout's level offsets and sizes are the chain stream reads
+    /// streamed bytes with; a level copied in with +0x40 at its offset reads back through
+    /// `layout` as the same linear rows; +0x48 writes the same bytes into a level-sized buffer.
+    #[test]
+    fn the_computer_agrees_with_the_streamed_layout() {
+        let mut mode = 0u32;
+        let d = bc1(256, 256, 9, 0);
+        assert_eq!(suggest_swizzle_mode((&d as *const D3D12_RESOURCE_DESC).cast(), 0, &mut mode), S_OK);
+        assert_eq!(mode, 0x105);
+        let d = bc1(256, 256, 9, mode as i32);
+        let mut c = std::ptr::null_mut();
+        assert_eq!(create_texture_computer((&d as *const D3D12_RESOURCE_DESC).cast(), &mut c), S_OK);
+        let mut lay = vec![0u8; PLANE + PLANE_BYTES];
+        unsafe {
+            let get: extern "system" fn(*mut c_void, *mut u8) -> Hr = slot(c, 0x10);
+            assert_eq!(get(c, lay.as_mut_ptr()), S_OK);
+        }
+        let at = |o: usize| u64::from_le_bytes(lay[o..o + 8].try_into().unwrap());
+        let level = |i: usize, f: usize| PLANE + LEVEL + i * LEVEL_BYTES + f;
+        let (levels, slice) = layout::chain(layout::console(5, 8).unwrap(), 64, 64, 9).unwrap();
+        assert_eq!(at(PLANE + 0x10), slice as u64);
+        for (i, l) in levels.iter().enumerate() {
+            assert_eq!((at(level(i, 0)), at(level(i, 8))), (l.len as u64, l.start as u64), "level {i}");
+        }
+        // Level 0 is 64 x 64 elements in 32-element-wide blocks: a 256-byte pitch.
+        assert_eq!(u32::from_le_bytes(lay[level(0, 0x1c)..][..4].try_into().unwrap()), 64 * 8);
+
+        let mut tex = vec![0u8; slice];
+        let mut seed = 7u32;
+        let lin: Vec<Vec<u8>> = levels
+            .iter()
+            .map(|l| {
+                (0..l.w * l.h * 8)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        (seed >> 24) as u8
+                    })
+                    .collect()
+            })
+            .collect();
+        unsafe {
+            let copy: extern "system" fn(*mut c_void, *mut u8, u32, u32, *const u8, u32, u32) -> Hr = slot(c, 0x40);
+            for (i, l) in levels.iter().enumerate() {
+                assert_eq!(copy(c, tex.as_mut_ptr(), 0, i as u32, lin[i].as_ptr(), (l.w * 8) as u32, 0), S_OK);
+            }
+        }
+        let p = layout::console(5, 8).unwrap();
+        for (i, l) in levels.iter().enumerate() {
+            let mut back = vec![0u8; l.w * l.h * 8];
+            layout::detile_level(p, l, &tex[l.start..l.start + l.len], &mut back, l.w * 8, 0);
+            assert!(back == lin[i], "level {i} round trip");
+        }
+        // +0x48: level 1 into its own buffer.
+        let l1 = &levels[1];
+        let mut own = vec![0u8; l1.len];
+        unsafe {
+            let copy: extern "system" fn(*mut c_void, *mut u8, u32, u32, usize, *const u8, u32, u32) -> Hr = slot(c, 0x48);
+            assert_eq!(copy(c, own.as_mut_ptr(), 0, 1, 0, lin[1].as_ptr(), (l1.w * 8) as u32, 0), S_OK);
+        }
+        assert!(own == tex[l1.start..l1.start + l1.len]);
+        unsafe {
+            let rel: extern "system" fn(*mut c_void) -> u32 = slot(c, 0x08);
+            rel(c);
+        }
+    }
+
+    /// +0x50 on a 64 KiB texture (the game's tiled textures are 0x10a, X-348): one entry per
+    /// level outside the tail, tile starts from the level offsets, the tail as the packed
+    /// levels at tile 0.
+    #[test]
+    fn a_64k_tiling() {
+        let d = bc1(2048, 2048, 12, 0x10a);
+        let mut c = std::ptr::null_mut();
+        assert_eq!(create_texture_computer((&d as *const D3D12_RESOURCE_DESC).cast(), &mut c), S_OK);
+        let s = shape(&d).unwrap();
+        let (mut total, mut packed, mut tile, mut count) = (0u32, D3D12_PACKED_MIP_INFO::default(), D3D12_TILE_SHAPE::default(), 16u32);
+        let mut subs = [D3D12_SUBRESOURCE_TILING::default(); 16];
+        unsafe {
+            let f: extern "system" fn(*mut c_void, *mut u32, *mut D3D12_PACKED_MIP_INFO, *mut D3D12_TILE_SHAPE, *mut u32, u32, *mut D3D12_SUBRESOURCE_TILING) -> Hr = slot(c, 0x50);
+            assert_eq!(f(c, &mut total, &mut packed, &mut tile, &mut count, 0, subs.as_mut_ptr()), S_OK);
+        }
+        assert_eq!(total as usize, s.slice >> 16);
+        // 64 KiB of 8-byte elements: 128 x 64 elements, 512 x 256 texels.
+        assert_eq!((tile.WidthInTexels, tile.HeightInTexels), (512, 256));
+        assert_eq!(count, 12);
+        assert_eq!(packed.NumStandardMips as usize + packed.NumPackedMips as usize, 12);
+        assert_eq!((subs[0].WidthInTiles, subs[0].HeightInTiles, subs[0].StartTileIndexInOverallResource as usize), (4, 8, s.levels[0].start >> 16));
+        assert_eq!(subs[11].StartTileIndexInOverallResource, u32::MAX);
+        unsafe {
+            let rel: extern "system" fn(*mut c_void) -> u32 = slot(c, 0x08);
+            rel(c);
+        }
+    }
+}

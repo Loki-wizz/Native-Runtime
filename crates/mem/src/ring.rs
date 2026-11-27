@@ -6,6 +6,10 @@
 //! last flush, now complete, into its place, and the blocks it wrote belong to that queue's
 //! fence value. A block is written again only when every fence value that used it has passed,
 //! and a new block is made when none is free (counted). Agreed with lane C.
+//!
+//! The ring carries only chunks (exe: X-304). The descriptor-slot parts the processor writes
+//! directly (free list, raw views, table fills) are not fed through it: they stay coherent PC
+//! memory, read in place through `mem::home`, so every such write is seen without a copy.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -17,8 +21,8 @@ const BLOCK: usize = 64 << 20;
 const ALIGN: usize = 256;
 
 struct Block {
-    /// Keeps the block (and its heap) alive; the card reads it by address.
-    _res: ID3D12Resource,
+    /// The buffer over the block (keeps its heap alive).
+    res: ID3D12Resource,
     cpu: usize,
     gpu: u64,
     len: usize,
@@ -54,6 +58,16 @@ struct Ring {
 unsafe impl Send for Ring {}
 
 static RING: Mutex<Ring> = Mutex::new(Ring { blocks: Vec::new(), cur: None, chunks: BTreeMap::new(), pending: Vec::new() });
+
+/// Bytes of the ring's blocks (GPU upload heaps).
+pub(crate) fn block_bytes() -> usize {
+    RING.lock().unwrap().blocks.iter().map(|b| b.len).sum()
+}
+
+/// The blocks' processor addresses and lengths.
+pub(crate) fn block_ranges() -> Vec<(usize, usize)> {
+    RING.lock().unwrap().blocks.iter().map(|b| (b.cpu, b.len)).collect()
+}
 static HANDED: host::Counter = host::Counter::new("mem: graphics heap chunks handed out");
 static COPIED: host::Counter = host::Counter::new("mem: ring bytes copied at submissions");
 static BLOCKS: host::Counter = host::Counter::new("mem: ring blocks made (growth)");
@@ -87,7 +101,7 @@ fn place(r: &mut Ring, len: usize) -> Option<(usize, usize)> {
             BLOCKS.hit();
             crate::GROWTH.hit();
             let gpu = unsafe { res.GetGPUVirtualAddress() };
-            r.blocks.push(Block { _res: res, cpu, gpu, len: size, used: 0, unflushed: 0, owners: Vec::new() });
+            r.blocks.push(Block { res, cpu, gpu, len: size, used: 0, unflushed: 0, owners: Vec::new() });
             r.blocks.len() - 1
         }
     };
@@ -116,7 +130,10 @@ pub fn chunk_handed(va: usize, len: usize) {
 /// exe: X-248): the pop returned a chunk record or 0; the chunk is at record + 0x10 and is
 /// [the chunk size word] bytes long (exe: X-249, X-250).
 pub(crate) unsafe extern "system" fn chunk_popped(record: usize, _rcx: usize, _rdx: usize, _r8: usize, _r9: usize) {
-    if record == 0 {
+    // Off unless asked (VICTORY_MEM_RING=1): the graphics heap is one in-place home at the game's
+    // offsets (exe: X-416), which the card reads directly; the ring's places would be other addresses.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if record == 0 || !*ON.get_or_init(|| std::env::var("VICTORY_MEM_RING").as_deref() == Ok("1")) {
         return;
     }
     static SIZE_AT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
@@ -128,14 +145,22 @@ pub(crate) unsafe extern "system" fn chunk_popped(record: usize, _rcx: usize, _r
     chunk_handed(record + 0x10, len);
 }
 
-/// The GPU address the card reads game address `va` of a handed-out chunk at.
-pub fn ring_address(va: usize) -> Option<u64> {
+/// The place of game address `va` of a handed-out chunk: the block's buffer, the offset in it, the
+/// GPU address, and the bytes to the chunk's end (for raw buffer views, which take a resource).
+pub fn ring_home(va: usize) -> Option<crate::GpuHome> {
     let r = RING.lock().unwrap();
     let (&base, c) = r.chunks.range(..=va).next_back().filter(|(&b, c)| va < b + c.len)?;
     if c.flushed {
         LATE_BINDS.hit();
     }
-    Some(r.blocks[c.block].gpu + (c.off + va - base) as u64)
+    let b = &r.blocks[c.block];
+    let offset = (c.off + va - base) as u64;
+    Some(crate::GpuHome { resource: b.res.clone(), offset, gpu: b.gpu + offset, contiguous: (base + c.len - va) as u64 })
+}
+
+/// The GPU address the card reads game address `va` of a handed-out chunk at.
+pub fn ring_address(va: usize) -> Option<u64> {
+    ring_home(va).map(|h| h.gpu)
 }
 
 /// Before a queue executes the game's lists: copy every chunk handed out since the last flush
@@ -184,7 +209,10 @@ mod tests {
         let mut heap = vec![0u8; 48 << 20];
         let va = heap.as_mut_ptr() as usize;
         chunk_handed(va, 4096);
-        let g = ring_address(va + 16).unwrap();
+        let h = ring_home(va + 16).unwrap();
+        assert_eq!((h.offset % ALIGN as u64, h.contiguous), (16, 4096 - 16));
+        assert_eq!(unsafe { h.resource.GetGPUVirtualAddress() } + h.offset, h.gpu);
+        let g = h.gpu;
         heap[16] = 0x42; // written after the hand-out, before the flush
         ring_flush(&fence, 1);
         let cpu = {
