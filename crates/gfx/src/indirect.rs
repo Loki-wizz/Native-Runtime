@@ -387,6 +387,81 @@ mod tests {
         assert_eq!(held.len(), 1);
     }
 
+    /// What SV_VertexID holds on an adapter (WARP or the card): a Draw from start vertex 5 and a
+    /// DrawIndexed with base vertex 7 over indices 0..3; and whether it has Shader Model 6.8
+    /// (SV_StartVertexLocation, lane D). Run: `cargo test -p gfx --lib indirect::tests::card_vertex_ids -- --ignored --nocapture`.
+    fn vertex_ids(warp: bool) {
+        let dev: ID3D12Device = unsafe {
+            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let a: IDXGIAdapter = if warp { f.EnumWarpAdapter().unwrap() } else { f.EnumAdapters(0).unwrap() };
+            let mut d: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+            d.unwrap()
+        };
+        let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL(0x68) };
+        let ok = unsafe { dev.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &mut sm as *mut _ as _, size_of_val(&sm) as u32) }.is_ok();
+        println!("highest shader model: {:#x} (query {})", sm.HighestShaderModel.0, if ok { "ok" } else { "refused" });
+        let vs = compile("struct O { float4 p : SV_Position; nointerpolation uint v : V; };
+O main(uint id : SV_VertexID) { O o; o.p = float4(0, 0, 0, 1); o.v = id; return o; }", s!("vs_5_1"));
+        let ps = compile("RWStructuredBuffer<uint> u : register(u0);
+struct I { float4 p : SV_Position; nointerpolation uint v : V; };
+float4 main(I i) : SV_Target { InterlockedAdd(u[i.v], 1); return 0; }", s!("ps_5_1"));
+        let rs = root(&dev, &[param(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, 0, D3D12_SHADER_VISIBILITY_ALL)]);
+        let mut pd = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: unsafe { std::mem::transmute_copy(&rs) },
+            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr() as _, BytecodeLength: vs.len() },
+            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr() as _, BytecodeLength: ps.len() },
+            SampleMask: u32::MAX, PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT, NumRenderTargets: 0,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default()
+        };
+        pd.RasterizerState = D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ForcedSampleCount: 1, ..Default::default() };
+        let pso: ID3D12PipelineState = unsafe { dev.CreateGraphicsPipelineState(&pd) }.unwrap();
+        let q: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }) }.unwrap();
+        let al: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let l: ID3D12GraphicsCommandList = unsafe { dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &al, None) }.unwrap();
+        let uav = buffer(&dev, D3D12_HEAP_TYPE_DEFAULT, 512, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let ib = upload(&dev, bytemuck(&[0u32, 1, 2, 3]));
+        let rb = buffer(&dev, D3D12_HEAP_TYPE_READBACK, 512, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        unsafe {
+            l.SetGraphicsRootSignature(&rs);
+            l.SetPipelineState(&pso);
+            l.RSSetViewports(&[D3D12_VIEWPORT { Width: 1.0, Height: 1.0, MaxDepth: 1.0, ..Default::default() }]);
+            l.RSSetScissorRects(&[windows::Win32::Foundation::RECT { right: 1, bottom: 1, ..Default::default() }]);
+            l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+            l.SetGraphicsRootUnorderedAccessView(0, uav.GetGPUVirtualAddress());
+            l.DrawInstanced(4, 1, 5, 0);
+            l.SetGraphicsRootUnorderedAccessView(0, uav.GetGPUVirtualAddress() + 256);
+            l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW { BufferLocation: ib.GetGPUVirtualAddress(), SizeInBytes: 16, Format: DXGI_FORMAT_R32_UINT }));
+            l.DrawIndexedInstanced(4, 1, 0, 7, 0);
+            l.ResourceBarrier(&[transition(&uav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            l.CopyBufferRegion(&rb, 0, &uav, 0, 512);
+            l.Close().unwrap();
+            q.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+            let f: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            q.Signal(&f, 1).unwrap();
+            let e = CreateEventW(None, false, false, None).unwrap();
+            f.SetEventOnCompletion(1, e).unwrap();
+            WaitForSingleObject(e, INFINITE);
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).unwrap();
+            let got = std::slice::from_raw_parts(p as *const u32, 128);
+            let ids = |at: usize| (0..64).filter(|&i| got[at + i] != 0).collect::<Vec<_>>();
+            println!("SV_VertexID: Draw(4, start 5) -> {:?}; DrawIndexed(indices 0..3, base 7) -> {:?}", ids(0), ids(64));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn warp_vertex_ids() {
+        vertex_ids(true)
+    }
+
+    #[test]
+    #[ignore]
+    fn card_vertex_ids() {
+        vertex_ids(false)
+    }
+
     fn bytemuck(w: &[u32]) -> &[u8] {
         unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 4) }
     }
