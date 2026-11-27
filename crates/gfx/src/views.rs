@@ -130,6 +130,9 @@ impl Views {
         match self.map[s].compare_exchange(0, n + 1, AcqRel, Acquire) {
             Ok(_) => {
                 PERSISTENT.hit();
+                // X-506..508 watch: slots the game hands out itself from a ring gfx does not
+                // know would show here as a steady rise per frame.
+                host::meter::count("gfx: game view slots outside the known ring given a host slot", 1, false);
                 unsafe { *(self.slot_ptr as *mut u32).add(s) = n };
                 n
             }

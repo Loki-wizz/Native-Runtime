@@ -737,6 +737,7 @@ fn build(k: usize) -> Box<[usize]> {
             (39, list_compute_constants as *const () as usize),
             (40, list_graphics_constants as *const () as usize),
             (70, list_depth_bounds as *const () as usize),
+            (126, probe::<1126> as *const () as usize),
             (71, list_slot71 as *const () as usize),
             (72, list_timestamp_to as *const () as usize),
             (74, list_wait_memory as *const () as usize),
@@ -1025,6 +1026,10 @@ unsafe extern "system" fn dev_create_heap(this: *mut c_void, desc: *const D3D12_
 /// game's address, over the host heap beside it.
 #[allow(dead_code)]
 unsafe fn make_placed(this: *mut c_void, d: &D3D12_DESCRIPTOR_HEAP_DESC, base: usize, out: *mut *mut c_void) -> HRESULT {
+    // X-506..508 watch: the game rewriting or making again its view table object.
+    if VIEW_TABLES.hit() > 1 {
+        host::log!("gfx: the game's view table placed a second time (at {base:#x}, {} slots)", d.NumDescriptors);
+    }
     match views::make(unsafe { typed::<ID3D12Device>(this) }, base, d.NumDescriptors as usize) {
         Ok(v) => {
             let end = base + d.NumDescriptors as usize * views::RECORD;
@@ -2002,6 +2007,10 @@ fn root_key(o: *mut c_void) -> u64 {
     pre(o).root_key.get().copied().unwrap_or(0)
 }
 
+static VIEW_TABLES: host::Counter = host::Counter::new("gfx: the game's view table placed (more than 1: made again, X-506..508 watch)");
+static HEAP_WIDE_VIEWS: host::Counter = host::Counter::new("gfx: buffer views of 256 MiB or more (the whole graphics heap, X-416; X-506..508 watch)");
+static HEAP_WIDE: host::Counter = host::Counter::new("gfx: buffers of 256 MiB or more made at a game address (the heap-wide one; more than 1: made again, X-506..508 watch)");
+
 static CACHED_COMPUTE: host::Counter = host::Counter::new("gfx: compute pipelines asked from the game's cached descriptions (slot 67: answered failed, the game falls back to slot 62)");
 
 // exe: X-411, X-412, X-413, X-414, X-415
@@ -2404,6 +2413,10 @@ fn uav_elem(v: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> u64 {
 /// The raw view over `bytes` from byte `off` of a real buffer with `left` bytes from there: its
 /// first 4-byte element, element count and remainder. A view past `left` is a named stop.
 fn raw_span(off: u64, left: u64, bytes: u64) -> (u64, u32, u32) {
+    // X-506..508 watch: views over the whole graphics heap (X-416), counted; the first logged.
+    if bytes >= 1 << 28 && HEAP_WIDE_VIEWS.hit() <= 2 {
+        host::log!("gfx: a heap-wide buffer view: {} MiB at byte {off:#x} of its home", bytes >> 20);
+    }
     let rem = off % 16;
     if rem % 4 != 0 {
         host::log!("gfx: a buffer view at byte {off:#x} of its buffer");
@@ -2553,6 +2566,12 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     }
     if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && unsafe { (*desc).Flags.0 } & 0x20000 != 0 {
         RING_HINTS.lock().unwrap().push(va);
+    }
+    // X-506..508 watch: the game's resource over the whole graphics heap made again (a reset or
+    // teardown of the heap object would make it anew).
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && d.Width >= 1 << 28 {
+        let k = HEAP_WIDE.hit();
+        host::log!("gfx: heap-wide buffer {k} at {va:#x}, {} MiB", d.Width >> 20);
     }
     let o = wrap(Kind::Resource, unsafe { ID3D12Resource::from_raw(real) });
     pre(o as *mut c_void).at.store(va, Relaxed);

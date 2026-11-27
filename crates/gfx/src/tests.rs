@@ -566,6 +566,11 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         assert_eq!(s.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0, 0, "a stencil family kept unordered access");
     }
 
+    // The heap-wide view watch (X-506..508) fires on a view of 256 MiB or more.
+    let before = HEAP_WIDE_VIEWS.get();
+    let _ = raw_span(0, 1 << 30, 1 << 28);
+    assert_eq!(HEAP_WIDE_VIEWS.get(), before + 1);
+
     // Prove the zero: no debug-layer error so far, and the counter fires on a real one.
     if debug_layer_on() {
         assert_eq!(debug_errors(), 0, "debug layer errors in the start sequence (see the log)");
