@@ -104,6 +104,8 @@ struct Ctx {
     exchange: bool,
     /// The root signature's static samplers.
     statics: Vec<crate::rootsig::Sampler>,
+    /// Threads in a compute group (0 for other stages): lane exchange needs whole rows.
+    group: u32,
     /// Vector registers with only their low half defined (v_fma_mixlo_f16 into a fresh
     /// register): reading them whole is refused until the high half is written.
     half: BTreeSet<u32>,
@@ -226,7 +228,8 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     // SDWA (VOP1/VOP2): the extension dword selects a byte or word of each source (zero or sign
     // extended) and where the result goes (RDNA 2 guide, SDWA fields).
     let sdwa = i.ext == Ext::Sdwa && matches!(i.enc, Enc::Vop1 | Enc::Vop2);
-    if i.ext != Ext::None && !sdwa {
+    let dpp = i.ext == Ext::Dpp16 && matches!(i.enc, Enc::Vop1 | Enc::Vop2);
+    if i.ext != Ext::None && !sdwa && !dpp {
         return refuse(format!("{name} with {:?}", i.ext));
     }
     if sdwa && matches!(name, "v_mac_f32" | "v_fmac_f32") {
@@ -235,6 +238,26 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     // V_LSHRREV_B64 / V_LSHLREV_B64 (RDNA 2 guide 12.12): D.u64 = S1.u64 >> (or <<) S0.u[5:0];
     // VOP3 only, no modifiers. A 64-bit source is a register pair or an inline integer (sign
     // extended); a literal is refused.
+    // V_PERMLANE16_B32 / V_PERMLANEX16_B32 (RDNA 2 guide 12.12): lanesel = {S2, S1}; lane i of a
+    // row takes S0 from lane lanesel[4i+3:4i] of the same row (X16: of the other row of the
+    // pair). OP_SEL[0]/[1] are FI and BOUND_CTRL, which change nothing when all lanes are present.
+    if matches!(name, "v_permlane16_b32" | "v_permlanex16_b32") && i.enc == Enc::Vop3 {
+        if i.f(14, 13) != 0 || i.f(10, 8) != 0 || i.f(63, 59) != 0 || i.f(15, 15) != 0 {
+            return refuse(format!("{name} with modifiers"));
+        }
+        let (dst, s0, s1, s2) = (i.f(7, 0), i.f(40, 32), i.f(49, 41), i.f(58, 50));
+        if s0 < 256 {
+            return refuse(format!("{name} with a scalar first source"));
+        }
+        let (v, a, b) = (c.src(s0, None)?, c.src(s1, i.lit)?, c.src(s2, i.lit)?);
+        let x16 = name == "v_permlanex16_b32";
+        exchange(c, name, &v, if x16 { 32 } else { 16 })?;
+        let sel = format!("((((gi & 15u) < 8u) ? {a} : {b}) >> ((gi & 7u) * 4u) & 15u)");
+        let base = if x16 { "((gi & ~31u) | (~gi & 16u))" } else { "(gi & ~15u)" };
+        let d = c.vdst(dst);
+        writeln!(c.body, "    {d} = lane_x[{base} | {sel}];").unwrap();
+        return Ok(());
+    }
     if matches!(name, "v_lshrrev_b64" | "v_lshlrev_b64") && i.enc == Enc::Vop3 {
         if i.f(15, 8) != 0 || i.f(63, 59) != 0 {
             return refuse(format!("{name} with modifiers or opsel"));
@@ -254,6 +277,15 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     }
     // Operands as (dst vgpr, [src codes], abs, neg, omod, clamp).
     let (dst, srcs, abs, neg, omod, clamp): (u32, Vec<u32>, u32, u32, u32, bool) = match i.enc {
+        // DPP16 fields (RDNA 2 guide 13.3.9 Table 90): src0 39:32, ctrl 48:40, FI 50, BC 51,
+        // src0 neg/abs 52/53, src1 neg/abs 54/55, bank mask 59:56, row mask 63:60.
+        _ if dpp => {
+            let mut v = vec![256 + i.f(39, 32)];
+            if i.enc == Enc::Vop2 {
+                v.push(256 + i.f(16, 9));
+            }
+            (i.f(24, 17), v, i.f(53, 53) | i.f(55, 55) << 1, i.f(52, 52) | i.f(54, 54) << 1, 0, false)
+        }
         _ if sdwa => {
             let s0 = if i.f(55, 55) == 1 { i.f(39, 32) } else { 256 + i.f(39, 32) };
             let mut v = vec![s0];
@@ -291,6 +323,42 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     }
     if s.len() < nsrc {
         return refuse(format!("{name} not lifted yet"));
+    }
+    // DPP16: src0 comes from another lane of the row (Table 91, DPP_CTRL). Out of the row (row
+    // shifts), BOUND_CTRL 1 reads 0 and 0 leaves the destination unwritten.
+    let mut dpp_keep: Option<String> = None;
+    if dpp {
+        if matches!(name, "v_mac_f32" | "v_fmac_f32") {
+            return refuse(format!("{name} with Dpp16"));
+        }
+        if i.f(63, 60) != 0xf || i.f(59, 56) != 0xf {
+            return refuse(format!("{name}: DPP row or bank mask"));
+        }
+        let (ctrl, bc) = (i.f(48, 40), i.f(51, 51) == 1);
+        let k = ctrl & 15;
+        let (from, valid) = match ctrl {
+            0x000..=0x0ff => (format!("((gi & ~3u) | ({ctrl}u >> ((gi & 3u) * 2u) & 3u))"), None),
+            0x101..=0x10f => (format!("(gi + {k}u)"), Some(format!("((gi & 15u) < {}u)", 16 - k))),
+            0x111..=0x11f => (format!("(gi - {k}u)"), Some(format!("((gi & 15u) >= {k}u)"))),
+            0x121..=0x12f => (format!("(((gi & 15u) >= {k}u) ? gi - {k}u : gi + {}u)", 16 - k), None),
+            0x140 => ("((gi & ~15u) | (15u - (gi & 15u)))".to_string(), None),
+            0x141 => ("((gi & ~7u) | (7u - (gi & 7u)))".to_string(), None),
+            _ => return refuse(format!("{name}: DPP control {ctrl:#x}")),
+        };
+        let v0 = s[0].clone();
+        exchange(c, name, &v0, 16)?;
+        let fetch = match &valid {
+            Some(ok) => format!("({ok} ? lane_x[{from}] : 0u)"),
+            None => format!("lane_x[{from}]"),
+        };
+        writeln!(c.body, "    {{ uint dpp_ = {fetch};").unwrap();
+        s[0] = "dpp_".to_string();
+        if let (Some(ok), false) = (valid, bc) {
+            if !c.written_v.contains(&dst) {
+                return refuse(format!("{name}: DPP leaves v{dst} unwritten out of the row, and it has no value"));
+            }
+            dpp_keep = Some(ok);
+        }
     }
     if sdwa {
         for k in 0..s.len() {
@@ -375,8 +443,15 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             _ => return refuse(format!("{name}: SDWA dst_unused {unused} (sign extend)")),
         }
     };
+    let expr = match dpp_keep {
+        Some(ok) => format!("({ok} ? {expr} : v{dst})"),
+        None => expr,
+    };
     let d = c.vdst(dst);
     writeln!(c.body, "    {d} = {expr};").unwrap();
+    if dpp {
+        writeln!(c.body, "    }}").unwrap();
+    }
     Ok(())
 }
 
@@ -1077,6 +1152,23 @@ fn mimg_store(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     Ok(())
 }
 
+/// Lane exchange: every thread of the group writes `val` at its flat index and reads lane
+/// `from` (an HLSL expression of gi). The console's lanes are the flat thread index mod the wave
+/// size (threads fill waves in flat order; inferred, the standard layout), and the 16-lane rows
+/// DPP16 and permlane work in never cross a wave, so wave32 and wave64 agree. Needs every thread
+/// present: outside branches, in a compute group of whole rows.
+fn exchange(c: &mut Ctx, name: &str, val: &str, row: u32) -> Result<(), String> {
+    if c.group == 0 || c.group % row != 0 {
+        return refuse(format!("{name}: lane exchange outside a compute group of whole {row}-lane rows"));
+    }
+    if !c.cond.is_empty() {
+        return refuse(format!("{name}: lane exchange inside a branch"));
+    }
+    c.exchange = true;
+    writeln!(c.body, "    GroupMemoryBarrierWithGroupSync(); lane_x[gi] = {val}; GroupMemoryBarrierWithGroupSync();").unwrap();
+    Ok(())
+}
+
 /// Interpolation: attribute N becomes input ATTR{N} (interpolated) or ATTRFLAT{N} (read with
 /// v_interp_mov from the provoking vertex). The weights must be persp_center in v0/v1.
 fn vintrp(c: &mut Ctx, i: &Inst, weights_ok: bool) -> Result<(), String> {
@@ -1225,7 +1317,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
         sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
-        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new() };
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0 };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
@@ -1317,6 +1409,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
             let d = c.vdst(k);
             writeln!(c.body, "    {d} = tid.{};", ["x", "y", "z"][k as usize]).unwrap();
         }
+        c.group = nt[0] * nt[1] * nt[2];
         Some(nt)
     } else {
         None
