@@ -76,7 +76,10 @@ dependencies = [
 name = "stream"
 version = "0.0.0"
 dependencies = [
+ "gfx",
  "host",
+ "mem",
+ "windows",
 ]
 
 [[package]]
