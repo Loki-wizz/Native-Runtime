@@ -643,7 +643,7 @@ fn build(k: usize) -> Box<[usize]> {
             (35, queue_execute as *const () as usize),
             (31, queue_page_mappings as *const () as usize),
         ],
-        Kind::Allocator => &[(8, allocator_reset as *const () as usize)],
+        Kind::Allocator => &[(8, allocator_reset as *const () as usize), (9, allocator_slot9 as *const () as usize)],
         Kind::List => &[
             (8, list_type as *const () as usize),
             (9, list_close as *const () as usize),
@@ -1804,6 +1804,18 @@ unsafe extern "system" fn dev_cached_compute(_this: *mut c_void, _desc: *const u
         unsafe { *out = std::ptr::null_mut() };
     }
     E_FAIL
+}
+
+static ALLOCATOR_SLOT9: host::Counter = host::Counter::new("gfx: command-allocator slot 9 calls answered S_OK and ignored (theory: a callback registration; C-13 open)");
+
+// C-13 (open: lane X): allocator slot 9, a console extra past Reset: (allocator, an exe
+// function, a struct, 0, 10,000,000, 1). Theory: it registers a callback the console runtime
+// calls later; answered S_OK, the callback never called, counted until the ledger says.
+unsafe extern "system" fn allocator_slot9(_this: *mut c_void, f: usize, _s: usize, _a: usize, _b: usize, _c: usize) -> HRESULT {
+    if ALLOCATOR_SLOT9.hit() == 1 {
+        host::log!("gfx: allocator slot 9 (callback {f:#x}) answered S_OK and ignored (C-13 open)");
+    }
+    S_OK
 }
 
 static CACHED_GRAPHICS: host::Counter = host::Counter::new("gfx: graphics pipelines asked from the game's cached descriptions (slot 57: answered failed, the game falls back to slot 86)");

@@ -46,7 +46,10 @@ impl Card for NoCard {
 }
 
 pub fn start() {
-    START.call_once(|| mem::on_pool(on_pool));
+    START.call_once(|| {
+        mem::on_pool(on_pool);
+        gfx::on_console_size(console_size);
+    });
 }
 
 /// The pool exists from the first event on, when both windows and the pages do.
