@@ -16,7 +16,7 @@ use std::sync::Mutex;
 /// Console-only DLLs: never loaded from Windows even where this PC has a DLL of that name
 /// (GameInput, the app-state notices and the game runtime exist on desktop Windows with
 /// other meanings). The builder DLL is here so that it is never loaded (PLAN section 4).
-/// exe: names from the import tables, and xgameruntime from the exe's strings (request A-02).
+/// exe: X-101 (verified), the app notices X-103 (open), xgameruntime A-02; list A-03.
 const CONSOLE: &[&str] = &[
     "xmem.dll", "d3d12_xs.dll", "xg_xs.dll", "xcrdapi.dll", "chad.dll", "xapu.dll", "acphal.dll",
     "gameinput.dll", "xgameruntime.dll", "xboxbvhbuilder.dll",
