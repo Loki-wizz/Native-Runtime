@@ -343,6 +343,8 @@ struct Pre {
     /// Textures `stream` made for a streamed address (slot 133): only stream writes them, and they
     /// stay in the common layout, so the game's barriers on them are dropped (agreed with lane E).
     streamed: AtomicBool,
+    /// Slot-133 textures over game memory kept in place: the bytes of the home gfx registered at `at`.
+    own_home: AtomicU64,
     /// Committed card resources: the bytes taken from the title's allocation hook at `at` (0: none).
     hooked: AtomicU64,
     /// Pipelines made without a real one (a program missing, skip mode): what they lack.
@@ -623,6 +625,7 @@ fn build(k: usize) -> Box<[usize]> {
             (67, dev_cached_compute as *const () as usize),
             (62, dev_create_compute as *const () as usize),
             (57, dev_cached_graphics as *const () as usize),
+            (108, dev_allocation_info1 as *const () as usize),
             (41, dev_create_command_signature as *const () as usize),
             (48, dev_create_queue_console as *const () as usize),
             (73, dev_create_list_console as *const () as usize),
@@ -769,6 +772,10 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
                 }
             }
             let hooked = pre(this).hooked.load(Relaxed);
+            let own = pre(this).own_home.load(Relaxed);
+            if own != 0 {
+                mem::clear_home(at as usize, own as usize);
+            }
             if hooked != 0 {
                 mem::clear_home(at as usize, hooked as usize);
                 mem::xmem_free(at as *mut c_void, COMMITTED_ATTRS);
@@ -1356,6 +1363,22 @@ fn give_hooked(o: *mut Obj, real: &ID3D12Resource, hooked: Option<(usize, u64)>)
     }
 }
 
+// C-12 (open: lane X to confirm; WARP probe): slot 25's form with a per-resource array after the
+// count and descriptions, GetResourceAllocationInfo1: (return buffer, device, mask, count,
+// D3D12_RESOURCE_DESC array, D3D12_RESOURCE_ALLOCATION_INFO1 array or null) -> return buffer.
+unsafe extern "system" fn dev_allocation_info1(out: *mut D3D12_RESOURCE_ALLOCATION_INFO, this: *mut c_void, mask: u32, n: u32, descs: *const D3D12_RESOURCE_DESC, infos: *mut D3D12_RESOURCE_ALLOCATION_INFO1) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
+    if n != 1 {
+        host::log!("gfx: slot 108 with {n} descriptions");
+        host::stop!("gfx: slot 108 with several descriptions (their stride is not confirmed: C-12)");
+    }
+    let r = unsafe { dev_allocation_info(out, this, mask, n, descs) };
+    if !infos.is_null() {
+        let a = unsafe { *out };
+        unsafe { *infos = D3D12_RESOURCE_ALLOCATION_INFO1 { Offset: 0, Alignment: a.Alignment, SizeInBytes: a.SizeInBytes } };
+    }
+    r
+}
+
 // exe: C-01#14
 unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, desc: *const D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, clear: *const D3D12_CLEAR_VALUE, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     note(Kind::Resource, riid);
@@ -1828,6 +1851,7 @@ unsafe extern "system" fn probe<const S: usize>(a: usize, b: usize, c: usize, d:
     host::stop!("gfx: a device slot probed for its arguments (see the log line before)");
 }
 
+static IN_PLACE_TEXTURES: host::Counter = host::Counter::new("gfx: slot-133 textures over in-place game memory given a card texture as home");
 static STREAMED: host::Counter = host::Counter::new("gfx: slot-133 textures that are stream's (its home at the address)");
 static STREAMED_BARRIERS: host::Counter = host::Counter::new("gfx: barriers dropped on streamed textures (they stay common)");
 
@@ -1921,6 +1945,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     }
     let mut real = std::ptr::null_mut();
     let mut parts = None;
+    let mut own_home = 0u64;
     // A streamed texture: `stream` made it at the use above and registered it as the address's home.
     let streamed = match mem::home(va) {
         Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == d.Dimension => Some(h.resource),
@@ -1966,6 +1991,18 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
                 }
                 Err(e) => e.code(),
             },
+            // A texture over game memory mem keeps in place (the write-only pool: targets the
+            // game makes there): a card texture of ours as the address's home, gone at release.
+            None if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && mem::home(va).is_some() => {
+                IN_PLACE_TEXTURES.hit();
+                let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut real) };
+                if hr.is_ok() {
+                    mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
+                    own_home = len;
+                }
+                hr
+            }
             None => match mem::home(va) {
             // A buffer inside one home: that home's buffer from the address's offset.
             Some(h) if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && h.contiguous >= d.Width => {
@@ -1991,6 +2028,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     let o = wrap(Kind::Resource, unsafe { ID3D12Resource::from_raw(real) });
     pre(o as *mut c_void).at.store(va, Relaxed);
     pre(o as *mut c_void).streamed.store(is_streamed, Relaxed);
+    pre(o as *mut c_void).own_home.store(own_home, Relaxed);
     if let Some(ps) = parts {
         let _ = pre(o as *mut c_void).parts.set(ps);
     }
