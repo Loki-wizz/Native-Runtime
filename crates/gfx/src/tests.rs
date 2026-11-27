@@ -553,8 +553,8 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         let bad = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 0, Height: 0, ..tex };
         let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let mut out: P = std::ptr::null_mut();
-        let _ = call!(dev, 27, fn(*const D3D12_HEAP_PROPERTIES, D3D12_HEAP_FLAGS, *const D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, *const D3D12_CLEAR_VALUE, *const GUID, *mut P) -> HRESULT,
-            &props, D3D12_HEAP_FLAG_NONE, &bad, D3D12_RESOURCE_STATE_COMMON, std::ptr::null(), &NO_IID, &mut out);
+        let _ = crate::errors_expected(|| call!(dev, 27, fn(*const D3D12_HEAP_PROPERTIES, D3D12_HEAP_FLAGS, *const D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, *const D3D12_CLEAR_VALUE, *const GUID, *mut P) -> HRESULT,
+            &props, D3D12_HEAP_FLAG_NONE, &bad, D3D12_RESOURCE_STATE_COMMON, std::ptr::null(), &NO_IID, &mut out));
         assert!(debug_errors() > 0, "the debug-layer counter did not fire on a bad resource");
     } else {
         host::log!("gfx test: no debug layer on this machine: the error count was not checked");
