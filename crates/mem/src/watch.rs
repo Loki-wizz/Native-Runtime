@@ -9,6 +9,13 @@
 //! counted), a write is counted and leaves it writable; the access then runs. Each second the
 //! counts go to the log and the meter as KB a frame, and every part is made inaccessible again.
 //! Off, nothing is touched.
+//!
+//! When a range moves onto card memory (`moving` before its bytes are carried, `moved` after),
+//! the carry's own reads are not counted and the range stays watched on the card: re-armed each
+//! second as a whole. If Windows will not change the protection of the card heap's mapping the
+//! watch cannot see it, and says so (a counter and one log line) instead of reading 0; then the
+//! fallback run (`VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=0`) measures the same processor accesses in
+//! PC memory, since where the bytes live does not change what the game reads.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Once;
@@ -30,6 +37,9 @@ static RANGES: [(AtomicUsize, AtomicUsize); 3] = [const { (AtomicUsize::new(0), 
 /// 4 KiB pages first touched this second: [part][read 0, write 1][source].
 static TOUCHED: [[[AtomicU64; 3]; 2]; 3] = [const { [const { [const { AtomicU64::new(0) }; 3] }; 2] }; 3];
 static LOGGED: AtomicU64 = AtomicU64::new(0);
+/// Ranges now on card memory, watched whole: (address, length).
+static CARD: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+static CARD_BLIND: host::Counter = host::Counter::new("mem: watch: card-memory ranges Windows would not protect (the watch cannot see them)");
 
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -62,6 +72,33 @@ pub(crate) fn arm(i: usize, base: usize, size: usize, va: usize, len: usize) {
     RANGES[i].0.store(base, Ordering::Release);
     RANGES[i].1.store(base + size, Ordering::Release);
     protect(va, len, PAGE_NOACCESS);
+}
+
+/// `[va, va+len)` is about to be carried onto card memory: open its watched views, so the carry's
+/// reads are not counted.
+pub(crate) fn moving(va: usize, len: usize) {
+    if !on() {
+        return;
+    }
+    let views = crate::state().pages.views_in(va, va + len);
+    for (v, l) in views {
+        protect(v, l, PAGE_READWRITE);
+    }
+}
+
+/// `[va, va+len)` now lives in a card heap mapped there: watch it whole from now on.
+pub(crate) fn moved(va: usize, len: usize) {
+    if !on() || (0..3).all(|i| va + len <= RANGES[i].0.load(Ordering::Acquire) || va >= RANGES[i].1.load(Ordering::Acquire)) {
+        return;
+    }
+    CARD.lock().unwrap().push((va, len));
+    arm_card(va, len);
+}
+
+fn arm_card(va: usize, len: usize) {
+    if !protect(va, len, PAGE_NOACCESS) && CARD_BLIND.hit() == 1 {
+        host::log!("mem: watch: Windows would not protect the card heap at {va:#x} ({} MiB): {:?}; this range is not watched (read its accesses with VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=0)", len >> 20, unsafe { windows::Win32::Foundation::GetLastError() });
+    }
 }
 
 fn protect(va: usize, len: usize, p: PAGE_PROTECTION_FLAGS) -> bool {
@@ -170,6 +207,10 @@ fn rearm() {
     for (va, len) in views {
         protect(va, len, PAGE_NOACCESS);
     }
+    let card = CARD.lock().unwrap().clone();
+    for (va, len) in card {
+        arm_card(va, len);
+    }
 }
 
 #[cfg(test)]
@@ -198,5 +239,62 @@ mod tests {
         unsafe { windows::Win32::System::SystemInformation::GetSystemInfo((va + 2 * SYS_PAGE) as *mut _) };
         assert_eq!(TOUCHED[2][1][2].load(Ordering::Relaxed), other + 1);
         assert!(second(10).contains("cached: reads"), "the line");
+    }
+
+    /// A range moved onto the card is watched whole, re-armed each second with the rest.
+    #[test]
+    fn a_moved_range_is_rearmed_whole() {
+        let len = 2 * SYS_PAGE;
+        let va = unsafe { VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        arm(0, va, len, va, len);
+        CARD.lock().unwrap().push((va, len));
+        let at = |k: usize| TOUCHED[0][k][1].load(Ordering::Relaxed);
+        let r = at(0);
+        let _ = unsafe { std::ptr::read_volatile(va as *const u64) };
+        assert_eq!(at(0), r + 1);
+        let _ = unsafe { std::ptr::read_volatile(va as *const u64) };
+        assert_eq!(at(0), r + 1, "once until re-armed");
+        rearm();
+        let _ = unsafe { std::ptr::read_volatile(va as *const u64) };
+        assert_eq!(at(0), r + 2, "re-armed with the views: counted again");
+        CARD.lock().unwrap().retain(|c| c.0 != va);
+    }
+
+    /// On the card (the orchestrator's probe): whether the watch sees a GPU upload heap's pages,
+    /// as the graphics heap's are after the move. Passes when a read and a write of a card page are
+    /// counted; fails naming "cannot see" when Windows refuses to protect the mapping.
+    /// `cargo test -p mem --release --offline card_watch_sees_card_pages -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn card_watch_sees_card_pages() {
+        watch_sees_gpu_upload_pages(false)
+    }
+
+    /// The same on WARP's GPU upload heaps (PC memory underneath, so only the card's run settles it).
+    #[test]
+    #[ignore]
+    fn warp_watch_sees_gpu_upload_pages() {
+        watch_sees_gpu_upload_pages(true)
+    }
+
+    fn watch_sees_gpu_upload_pages(warp: bool) {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let dev = crate::card::probe::device(warp);
+        assert_eq!(crate::card::upload_heap_type(&dev), D3D12_HEAP_TYPE_GPU_UPLOAD, "no GPU upload heaps on this adapter");
+        let len = 1 << 20;
+        let (_heap, _res, at, _) = crate::card::make_heap(&dev, D3D12_HEAP_TYPE_GPU_UPLOAD, len, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS).unwrap();
+        let mut m = MEMORY_BASIC_INFORMATION::default();
+        unsafe { VirtualQuery(Some(at as _), &mut m, size_of_val(&m)) };
+        println!("the GPU upload heap's mapping: protection {:#x}, type {:#x}", m.Protect.0, m.Type.0);
+        arm(1, at, len, at, len);
+        unsafe { VirtualQuery(Some(at as _), &mut m, size_of_val(&m)) };
+        assert_eq!(m.Protect, PAGE_NOACCESS, "the watch cannot see card memory: Windows will not protect a GPU upload heap's mapping");
+        let at_ = |k: usize| TOUCHED[1][k][1].load(Ordering::Relaxed);
+        let (r, w) = (at_(0), at_(1));
+        let _ = unsafe { std::ptr::read_volatile(at as *const u32) };
+        unsafe { std::ptr::write_volatile((at + SYS_PAGE) as *mut u32, 7) };
+        assert_eq!((at_(0), at_(1)), (r + 1, w + 1), "a read and a write of card pages counted");
+        assert_eq!(unsafe { std::ptr::read_volatile((at + SYS_PAGE) as *const u32) }, 7);
+        println!("the watch sees card pages: a read and a write counted");
     }
 }

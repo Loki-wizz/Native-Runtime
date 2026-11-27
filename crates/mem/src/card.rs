@@ -222,6 +222,62 @@ pub(crate) fn make_heap(dev: &ID3D12Device, ty: D3D12_HEAP_TYPE, len: usize, fla
     }
 }
 
+/// Commits the card reads and the processor only writes (the "write-only commit, uncached"
+/// class): each on its own GPU upload heap from the start, card memory as a PC game keeps its
+/// upload data, with nothing to carry. Kept for the run.
+static COMMITS: Mutex<Vec<Heaps>> = Mutex::new(Vec::new());
+static COMMIT_ON_CARD: host::Counter = host::Counter::new("mem: write-only uncached commits made on GPU upload heaps (card memory)");
+static COMMIT_IN_PC: host::Counter = host::Counter::new("mem: write-only uncached commits left in PC memory (slow form: no device, no GPU upload heaps, or the =0 fallback)");
+
+/// Whether the commit at `base` lives on a GPU upload heap.
+pub(crate) fn commit_on_card_at(base: usize) -> bool {
+    COMMITS.lock().unwrap().iter().any(|h| h.0.first().is_some_and(|x| x.0 == base))
+}
+
+/// A processor-written, card-read commit of `size` bytes on a GPU upload heap: its address, or
+/// None (then the caller commits PC memory). Below 4 GiB when asked, fenced as the pool is.
+/// `VICTORY_MEM_UNCACHED_ON_CARD=0` is the fallback that keeps PC memory.
+pub(crate) fn commit_on_card(size: usize, below_4g: bool) -> Option<usize> {
+    let made = (|| {
+        if std::env::var("VICTORY_MEM_UNCACHED_ON_CARD").as_deref() == Ok("0") {
+            return None;
+        }
+        let dev = device0()?;
+        if upload_heap_type(&dev) != D3D12_HEAP_TYPE_GPU_UPLOAD {
+            return None;
+        }
+        let len = size.div_ceil(crate::PAGE) * crate::PAGE;
+        let (heap, res, at) = if below_4g {
+            let mut req = MEM_ADDRESS_REQUIREMENTS { HighestEndingAddress: 0xFFFF_FFFFusize as _, Alignment: crate::PAGE, ..Default::default() };
+            let mut p = [crate::address_requirements(&mut req)];
+            let hole = unsafe { VirtualAlloc2(None, None, len, MEM_RESERVE, PAGE_NOACCESS.0, Some(&mut p)) as usize };
+            if hole == 0 {
+                return None;
+            }
+            release(hole);
+            let f = fence(len, hole, len);
+            let r = make_heap(&dev, D3D12_HEAP_TYPE_GPU_UPLOAD, len, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
+            for x in f {
+                release(x);
+            }
+            let (heap, res, at, _) = r.ok()?;
+            if at != hole {
+                host::log!("mem: a write-only uncached commit's card heap mapped at {at:#x}, not below 4 GiB at {hole:#x}");
+                return None;
+            }
+            (heap, res, at)
+        } else {
+            let (heap, res, at, _) = make_heap(&dev, D3D12_HEAP_TYPE_GPU_UPLOAD, len, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS).ok()?;
+            (heap, res, at)
+        };
+        crate::set_home(at, len, &res, 0);
+        COMMITS.lock().unwrap().push(Heaps(vec![(at, heap, res)]));
+        Some(at)
+    })();
+    if made.is_some() { COMMIT_ON_CARD.hit() } else { COMMIT_IN_PC.hit() };
+    made
+}
+
 /// `fresh`: the range is only reserved (nothing written yet, nothing to carry over).
 fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
     let (base, size) = (pool.base, pool.size);
@@ -347,7 +403,7 @@ pub(crate) mod probe {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Dxgi::*;
 
-    fn device(warp: bool) -> ID3D12Device {
+    pub(crate) fn device(warp: bool) -> ID3D12Device {
         unsafe {
             let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
             let a: IDXGIAdapter = if warp { f.EnumWarpAdapter().unwrap() } else { f.EnumAdapters(0).unwrap() };
@@ -606,6 +662,36 @@ pub(crate) mod probe {
         println!("heap type {ty:?}, {} MiB below 4 GiB: {ms:.0} ms, {}", len >> 20, if at == hole { format!("in the hole at {at:#x}") } else { format!("elsewhere ({at:#x}, hole {hole:#x})") });
         println!("its GPU address {:#x}; a processor read {:.0} MB/s", unsafe { res.GetGPUVirtualAddress() }, crate::honest::read_rate(at, 16 << 10));
         assert_eq!(at, hole, "the heap did not land at the chosen address below 4 GiB");
+    }
+
+    /// The "write-only commit, uncached" class lands on a GPU upload heap with a card home wherever
+    /// the adapter has GPU upload heaps (the card; WARP on current Windows), else PC memory.
+    fn uncached_commit(warp: bool) {
+        let dev = device(warp);
+        let gpu_upload = upload_heap_type(&dev) == D3D12_HEAP_TYPE_GPU_UPLOAD;
+        attach_device(&dev);
+        let va = crate::virtual_alloc(0, 1 << 20, 0x20401000, 0x283, 0x42404);
+        assert_ne!(va, 0);
+        unsafe { std::ptr::write_volatile(va as *mut u32, 0x1234) };
+        let on_card = commit_on_card_at(va);
+        let h = crate::home(va as u64).expect("a home");
+        println!("on card: {on_card}; home GPU address {:#x}, {} bytes contiguous", h.gpu, h.contiguous);
+        assert_eq!(on_card, gpu_upload, "on a GPU upload heap wherever the adapter has them");
+        assert_eq!(unsafe { std::ptr::read_volatile(va as *const u32) }, 0x1234);
+        assert_ne!(h.gpu, 0);
+    }
+
+    #[test]
+    #[ignore]
+    fn warp_uncached_commit() {
+        uncached_commit(true)
+    }
+
+    /// `cargo test -p mem --release --offline card::probe::card_uncached_commit -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn card_uncached_commit() {
+        uncached_commit(false)
     }
 
     #[test]

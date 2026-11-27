@@ -227,6 +227,8 @@ pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, f
     }
     let base = match c.home {
         Placeholder => reserve(size, flags & FLAG_32BIT != 0, true),
+        // Processor-written, card-read: card memory from the start (a GPU upload heap).
+        Plain if c.what == "write-only commit, uncached" => card::commit_on_card(size, flags & FLAG_32BIT != 0).unwrap_or_else(|| reserve(size, flags & FLAG_32BIT != 0, false)),
         Plain => reserve(size, flags & FLAG_32BIT != 0, false),
         WriteOnlyPool => card::write_only_pool(size),
         Part => {
@@ -547,11 +549,13 @@ pub(crate) struct Figures {
 
 pub(crate) fn figures() -> Figures {
     let pool = card::pool_bytes();
-    let (pieces, ring) = (resources::piece_bytes(), ring::block_bytes());
+    let (mut pieces, ring) = (resources::piece_bytes(), ring::block_bytes());
     let s = state();
     let (mut pc, pages_nowhere) = s.pages.bytes_by_kind(|va| s.region(va, 1).map(|r| r.kind as usize));
     for r in &s.regions {
         match r.home {
+            // A commit on its own card heap counts with the card pieces.
+            Plain if card::commit_on_card_at(r.base) => pieces += r.size,
             Plain => pc[r.kind as usize - 1] += r.size,
             WriteOnlyPool if pool.0 == 0 => pc[r.kind as usize - 1] += r.size,
             _ => {}
