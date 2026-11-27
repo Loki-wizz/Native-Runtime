@@ -71,7 +71,6 @@ struct Host {
     windows: HashMap<String, usize>,
     pseudo: HashMap<String, usize>,
     made: HashMap<(String, String), usize>,
-    thunk_page: (usize, usize),
 }
 
 static HOST: Mutex<Option<Host>> = Mutex::new(None);
@@ -102,6 +101,7 @@ std::arch::global_asm!(
     "sub rsp, 0x68",
     "movdqu [rsp+0x20], xmm0", "movdqu [rsp+0x30], xmm1", "movdqu [rsp+0x40], xmm2", "movdqu [rsp+0x50], xmm3",
     "mov rcx, r11",
+    "lea rdx, [rsp+0x88]",
     "call {ft}",
     "movdqu xmm0, [rsp+0x20]", "movdqu xmm1, [rsp+0x30]", "movdqu xmm2, [rsp+0x40]", "movdqu xmm3, [rsp+0x50]",
     "add rsp, 0x68",
@@ -113,13 +113,16 @@ extern "C" {
     fn victory_thunk_common();
 }
 
-extern "C" fn first_touch(t: &Thunk) -> usize {
+extern "C" fn first_touch(t: &Thunk, caller: *const u64) -> usize {
     let err = unsafe { GetLastError() };
     if !t.touched.swap(true, Ordering::AcqRel) && CENSUS.load(Ordering::Relaxed) {
         let n = TOUCHES.fetch_add(1, Ordering::Relaxed) + 1;
         log!("census {n:>5} {}!{}", t.dll, t.name);
     }
     if t.target == 0 {
+        // The caller's return address sits where the thunk was entered.
+        let (ret, rsp) = unsafe { (*caller, caller as u64 + 8) };
+        log!("  called from {}", crate::crash::stack_from(ret, rsp, 10).join(" <- "));
         crate::stop_now(&format!("unwritten import {}!{}", t.dll, t.name));
     }
     if t.slot != 0 {
@@ -127,6 +130,33 @@ extern "C" fn first_touch(t: &Thunk) -> usize {
     }
     unsafe { SetLastError(err) };
     t.target
+}
+
+/// A generated thunk: logs its first touch in the census, then jumps to `target` (and writes
+/// it into `slot` if one is given), or stops naming itself when `target` is 0.
+pub(crate) fn make_thunk(dll: &str, name: &str, target: usize, slot: usize) -> usize {
+    // ponytail: thunks live in read-write-execute pages so one can be added while others
+    // run; a few hundred exist in a run.
+    const PAGE: usize = 0x10000;
+    static NEXT: Mutex<(usize, usize)> = Mutex::new((0, 0));
+    let mut page = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+    if page.0 == 0 || page.1 + 24 > PAGE {
+        let p = unsafe { VirtualAlloc(0, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) };
+        if p == 0 {
+            crate::stop_now("host: no memory for import thunks");
+        }
+        *page = (p, 0);
+    }
+    let info = Box::leak(Box::new(Thunk { dll: dll.into(), name: name.into(), target, slot, touched: AtomicBool::new(false) }));
+    let at = page.0 + page.1;
+    page.1 += 24;
+    let mut code = [0u8; 24];
+    code[..2].copy_from_slice(&[0x49, 0xbb]);
+    code[2..10].copy_from_slice(&(info as *const Thunk as u64).to_le_bytes());
+    code[10..16].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+    code[16..].copy_from_slice(&(victory_thunk_common as *const () as u64).to_le_bytes());
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, 24) };
+    at
 }
 
 fn executable(addr: usize) -> bool {
@@ -137,26 +167,7 @@ fn executable(addr: usize) -> bool {
 
 impl Host {
     fn thunk(&mut self, dll: &str, name: &str, target: usize, slot: usize) -> usize {
-        // ponytail: thunks live in read-write-execute pages so one can be added while others
-        // run; a few hundred exist in a run.
-        const PAGE: usize = 0x10000;
-        if self.thunk_page.0 == 0 || self.thunk_page.1 + 24 > PAGE {
-            let p = unsafe { VirtualAlloc(0, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) };
-            if p == 0 {
-                crate::stop_now("host: no memory for import thunks");
-            }
-            self.thunk_page = (p, 0);
-        }
-        let info = Box::leak(Box::new(Thunk { dll: dll.into(), name: name.into(), target, slot, touched: AtomicBool::new(false) }));
-        let at = self.thunk_page.0 + self.thunk_page.1;
-        self.thunk_page.1 += 24;
-        let mut code = [0u8; 24];
-        code[..2].copy_from_slice(&[0x49, 0xbb]);
-        code[2..10].copy_from_slice(&(info as *const Thunk as u64).to_le_bytes());
-        code[10..16].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
-        code[16..].copy_from_slice(&(victory_thunk_common as *const () as u64).to_le_bytes());
-        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, 24) };
-        at
+        make_thunk(dll, name, target, slot)
     }
 
     fn pseudo(&mut self, dll: &str) -> usize {
@@ -355,7 +366,7 @@ extern "system" {
 }
 
 /// Part of the game's exe assumes its TLS slot is 0, as it always is for an exe under
-/// Windows' own loader (exe: A-04; measured: gate 0 crashed reading slot 0). Slot 0 is our
+/// Windows' own loader (exe: X-190..X-193, verified: 18,742 slot-0 reads in 8,722 functions). Slot 0 is our
 /// program's. So the exe's stand-in slot k is made and on every thread the pointers in
 /// slots 0 and k trade places: slot 0 holds the game's block, slot k ours. Our program's
 /// index word becomes k and the game's 0. Threads alive now are swapped here (before any
@@ -585,7 +596,7 @@ pub(crate) fn run(tables: &[Exports]) -> ! {
     log!("host: {} console-only imports answered by our crates{}", ours.len(), if census { "; census on" } else { "" });
     *host() = Some(Host {
         census, ours, mods: Vec::new(), pending: Vec::new(), tail: None, windows: HashMap::new(),
-        pseudo: HashMap::new(), made: HashMap::new(), thunk_page: (0, 0),
+        pseudo: HashMap::new(), made: HashMap::new(),
     });
     let name = norm(&exe.to_string_lossy());
     let exe_mod = {

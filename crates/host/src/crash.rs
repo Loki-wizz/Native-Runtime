@@ -194,25 +194,44 @@ unsafe extern "system" fn reporter(_: *mut c_void) -> u32 {
     }
     let c = ctx.0.as_ptr() as usize;
     log!("  rcx {:#x} rdx {:#x} r8 {:#x} r9 {:#x} rax {:#x} rsp {:#x}", rd::<u64>(c + 0x80), rd::<u64>(c + 0x88), rd::<u64>(c + 0xb8), rd::<u64>(c + 0xc0), rd::<u64>(c + 0x78), rd::<u64>(c + RSP));
-    for i in 0..24 {
+    for (i, f) in walk(&mut ctx, 24).into_iter().enumerate() {
+        log!("  {i:>2} {f}");
+    }
+    crate::stop_counts();
+    crate::exit(code)
+}
+
+/// Up to `n` frames, unwound through every registered table from `ctx`.
+fn walk(ctx: &mut Context, n: usize) -> Vec<String> {
+    let c = ctx.0.as_mut_ptr() as usize;
+    let mut out = Vec::new();
+    for _ in 0..n {
         let rip = rd::<u64>(c + RIP);
         if rip == 0 {
             break;
         }
-        log!("  {i:>2} {}", place(rip as usize));
+        out.push(place(rip as usize));
         let mut base = 0u64;
-        let f = RtlLookupFunctionEntry(rip, &mut base, 0);
+        let f = unsafe { RtlLookupFunctionEntry(rip, &mut base, 0) };
         if f == 0 {
             let rsp = rd::<u64>(c + RSP);
             wr(c + RIP, rd::<u64>(rsp as usize));
             wr(c + RSP, rsp + 8);
         } else {
             let (mut data, mut frame) = (0usize, 0u64);
-            RtlVirtualUnwind(0, base, rip, f, &mut ctx, &mut data, &mut frame, 0);
+            unsafe { RtlVirtualUnwind(0, base, rip, f, ctx, &mut data, &mut frame, 0) };
         }
     }
-    crate::stop_counts();
-    crate::exit(code)
+    out
+}
+
+/// The stack above a return address: best effort, since only rip and rsp are known (a frame
+/// that keeps a frame pointer may end the walk early).
+pub(crate) fn stack_from(rip: u64, rsp: u64, n: usize) -> Vec<String> {
+    let mut ctx = Context([0; 1232]);
+    wr(ctx.0.as_mut_ptr() as usize + RIP, rip);
+    wr(ctx.0.as_mut_ptr() as usize + RSP, rsp);
+    walk(&mut ctx, n)
 }
 
 #[cfg(test)]

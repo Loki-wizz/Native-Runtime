@@ -114,6 +114,13 @@ macro_rules! stub {
     }};
 }
 
+/// A function address the game may call that stops loudly, naming `what!name`, when it is
+/// called (and shows in the census at its first touch): for methods of interfaces nobody has
+/// written yet, handed out where the game expects a table of functions.
+pub fn unwritten(what: &str, name: &str) -> *const c_void {
+    bind::make_thunk(what, name, 0, 0) as *const c_void
+}
+
 /// Something not written yet that the game cannot survive.
 #[macro_export]
 macro_rules! stop {
