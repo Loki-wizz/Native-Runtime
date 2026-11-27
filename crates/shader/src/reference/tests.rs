@@ -386,3 +386,31 @@ fn dpp_moves_data_between_lanes_of_a_row() {
     assert_eq!((d.wave.v[3][0], d.wave.v[3][1], d.wave.v[3][16], d.wave.v[3][17]), (99, 0, 99, 16));
     assert_eq!((d.wave.v[4][0], d.wave.v[4][15], d.wave.v[4][16]), (15, 0, 99), "row 1 masked");
 }
+
+#[test]
+fn a_walk_region_is_answered_by_the_scene() {
+    use crate::walks::{Hit, Mask, Region};
+    // The region spans an undecodable stand-in (DS op 90) and is skipped whole:
+    //   0x0 v_mov_b32 v7, 0x7 (a marker before) ; 0x4 [region: the DS word, 8 bytes] ;
+    //   0xc v_add_nc_u32 v9, 1, v7 (after) ; s_endpgm
+    let ds90 = [0xd800_0000 | 90 << 17, 0];
+    let p = [vop1("v_mov_b32", 7, 128 + 7), ds90[0], ds90[1], vop2("v_add_nc_u32", 9, 129, 7), sopp("s_endpgm", 0)];
+    let scene = scene::Scene {
+        instances: vec![scene::Instance { transform: [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 5.], id: 3, mask: 0x01, flags: 0, geometries: vec![vec![[[-1., -1., 0.], [-1., 2., 0.], [2., -1., 0.]]]] }],
+    };
+    let region = Region { mask: Mask::Known(0xff), hit: Hit::Closest, origin: [V, V + 1, V + 2], dir: [V + 3, V + 4, V + 5], tmin: None, tmax: V + 6, flags: None, hit_out: Some(V + 7), instance: Some(V + 8), geometry: None, primitive: None, bary: None };
+    let mut w = Wave::new(32);
+    let b = |x: f32| x.to_bits();
+    for l in 0..2 {
+        // lane 0 hits at t = 5 (z = 5 plane), lane 1 misses (x = 3).
+        (w.v[0][l], w.v[1][l], w.v[2][l], w.v[3][l], w.v[4][l], w.v[5][l], w.v[6][l]) = (b(l as f32 * 3.0), 0, 0, 0, 0, b(1.0), b(100.0));
+    }
+    w.set_mask(EXEC, 3);
+    let mut words = p.to_vec();
+    words.push(isa::S_CODE_END);
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let r = [WalkRegion { entry: 4, exit: 0xc, region: &region, scene: &scene }];
+    let d = run_regions(&code, w, &Memory::default(), &r, 100).unwrap();
+    assert_eq!((d.wave.v[7][0], d.wave.v[6][0], d.wave.v[9][0]), (1, b(5.0), 2), "hit: t = 5, then the code after");
+    assert_eq!((d.wave.v[7][1], d.wave.v[6][1], d.wave.v[9][1]), (0, b(100.0), 1), "miss: extent kept");
+}
