@@ -87,6 +87,7 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
 /// worker threads.
 pub fn attach_device(dev: &ID3D12Device) {
     *DEVICE.lock().unwrap() = Some(Dev(dev.clone()));
+    crate::budget::start(dev);
     if let Some(p) = POOL.lock().unwrap().as_mut() {
         if p.heaps.0.is_empty() {
             place(dev, p, false);
@@ -301,6 +302,14 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
         if ty == D3D12_HEAP_TYPE_GPU_UPLOAD { "GPU upload" } else { "upload" },
         blocks.len()
     );
+    // Under pressure streamed textures give way first, never the pool (PLAN section 5).
+    if let Ok(d1) = windows::core::Interface::cast::<ID3D12Device1>(dev) {
+        let objs: Vec<Option<ID3D12Pageable>> = heaps.iter().map(|(_, h, _)| windows::core::Interface::cast(h).ok()).collect();
+        let pri = vec![D3D12_RESIDENCY_PRIORITY_HIGH; objs.len()];
+        if let Err(e) = unsafe { d1.SetResidencyPriority(objs.len() as u32, objs.as_ptr(), pri.as_ptr()) } {
+            host::log!("mem: write-only pool: residency priority not set: {e}");
+        }
+    }
     pool.heaps = Heaps(heaps);
     pool.card = ty == D3D12_HEAP_TYPE_GPU_UPLOAD;
 }
