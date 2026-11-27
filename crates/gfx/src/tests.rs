@@ -414,6 +414,22 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert!(mem::home(made_va + 4096).is_none(), "a card part's home goes with its resource");
     mem::clear_home(made_va as usize, 4096);
 
+    // Slot 86 (X-160) in diag skip mode: a stream whose vertex program is not converted gives a
+    // game pipeline with no real one; draws with it are skipped and counted, the program listed.
+    unsafe { std::env::set_var("VICTORY_MISSING_PROGRAMS", "skip") };
+    assert!(programs::skip_missing());
+    let mut container = b"DXBC".to_vec();
+    container.extend((0u8..16).collect::<Vec<_>>());
+    container.extend([0u8; 12]);
+    let mut stream = [0u64; 0x2b0 / 8];
+    stream[1] = root_table as u64;
+    (stream[2], stream[3], stream[4]) = (1, container.as_ptr() as u64, container.len() as u64);
+    let sdesc = [0x2b0u64, stream.as_ptr() as u64];
+    let mut lacking_pipe: P = std::ptr::null_mut();
+    assert!(call!(dev, 86, fn(*const [u64; 2], *const GUID, *mut P) -> HRESULT, &sdesc, &NO_IID, &mut lacking_pipe).is_ok());
+    assert!(real_of(lacking_pipe).is_null() && pre(lacking_pipe).lacks.get().is_some());
+    assert_eq!(programs::MISSING_PIPELINES.get(), 1);
+
     let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
     for frame in 1..=2u64 {
         assert!(call!(alloc, 8, fn() -> HRESULT,).is_ok());
@@ -424,6 +440,10 @@ fn the_game_start_runs_through_our_tables_on_warp() {
             call!(list, 34, fn(P), root_cbvs);
             call!(list, 36, fn(u32, u64), 0, (ring + 4 * 32) as u64);
             call!(list, 42, fn(u32, u64), 1, (fake + 0x200) as u64);
+            // A draw with the pipeline that lacks its program: skipped, counted.
+            call!(list, 25, fn(P), lacking_pipe);
+            call!(list, 12, fn(u32, u32, u32, u32), 3, 1, 0, 0);
+            assert_eq!((programs::SKIPPED_DRAWS.get(), programs::missing_rows()), (1, vec![("VS", 1, 1)]));
         }
         if frame == 1 {
             call!(list, 33, fn(P), root);
