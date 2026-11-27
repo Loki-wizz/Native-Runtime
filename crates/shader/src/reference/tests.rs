@@ -270,3 +270,77 @@ fn point_sampling_reads_texels_through_t_and_s_descriptors() {
     assert_eq!((d.wave.v[10][1], d.wave.v[11][1]), (u(4 * 16 + 1), u(255 - 4)), "x wraps to 0, y clamps to 1: texel 4");
     assert_eq!((d.wave.v[12][0], d.wave.v[12][1]), (b(1.0), b(0.0)), "0.3 < 96/255 passes, 0.4 does not");
 }
+
+/// REF_TALLY=<program key>: which instructions of a program the reference refuses, run one at a
+/// time on an empty wave (memory refusals mean the instruction itself is executed).
+#[test]
+fn tally_refusals_of_a_program() {
+    let Ok(key) = std::env::var("REF_TALLY") else { return };
+    let p = crate::store::Program::from_bytes(&std::fs::read(crate::programs_dir().join(format!("{key}.prog"))).unwrap()).unwrap();
+    let code = isa::decode(&p.code).unwrap();
+    let end = isa::decode(&[sopp("s_endpgm", 0), isa::S_CODE_END].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let mut refused = std::collections::BTreeMap::<String, usize>::new();
+    for i in &code {
+        if i.enc == Enc::Sopp {
+            continue;
+        }
+        let mut one = i.clone();
+        one.off = 0;
+        let mut e = end[0].clone();
+        e.off = one.len();
+        if let Err(why) = run(&[one, e], Wave::new(64), &Memory::default(), 4) {
+            if !why.contains("unmapped") && !why.contains("no parameters") {
+                *refused.entry(why.split(" at ").next().unwrap().to_string() + " | " + why.rsplit(": ").next().unwrap()).or_default() += 1;
+            }
+        }
+    }
+    for (k, n) in &refused {
+        eprintln!("{n:5}  {k}");
+    }
+}
+
+#[test]
+fn lane_reads_and_writes_bit_counts_and_wide_shifts() {
+    // v1 = lane id. s2 = 5 ; v_readlane_b32 s3, v1, s2 ; v_writelane_b32 v4, s2, 7 ;
+    // v_mbcnt_lo_u32_b32 v5, -1, 0 ; s_bcnt1_i32_b32 s6, 0xcccccccc ; s_cmpk_gt_u32 s6, 15 ;
+    // v_lshlrev_b64 v[8:9], 36, v[1:2] (v2 = 0) ; s_pack_lh_b32_b16 s7, s2, 0xabcd1234
+    let mut p = vec![sop1("s_mov_b32", 2, 128 + 5)];
+    p.extend(vop3("v_readlane_b32", 3, [V + 1, 2, 0]));
+    p.extend(vop3("v_writelane_b32", 4, [2, 128 + 7, 0]));
+    p.extend(vop3("v_mbcnt_lo_u32_b32", 5, [193, 128, 0]));
+    p.extend([sop1("s_bcnt1_i32_b32", 6, 255), 0xcccc_cccc, 0xb000_0000 | op(Enc::Sopk, "s_cmpk_gt_u32") << 23 | 6 << 16 | 15]);
+    p.extend(vop3("v_lshlrev_b64", 8, [128 + 36, V + 1, 0]));
+    p.extend([sop2("s_pack_lh_b32_b16", 7, 2, 255), 0xabcd_1234, sopp("s_endpgm", 0)]);
+    let mut w = Wave::new(32);
+    for l in 0..32 {
+        w.v[1][l] = l as u32;
+    }
+    w.set_mask(EXEC, 0xffff_fff0);
+    let d = exec_prog(&p, w);
+    assert_eq!(d.wave.s[3], 5, "readlane ignores exec");
+    assert_eq!((d.wave.v[4][7], d.wave.v[4][8]), (5, 0), "writelane writes lane 7 only");
+    assert_eq!((d.wave.v[5][4], d.wave.v[5][20]), (4, 20), "mbcnt of all ones: the lane's position");
+    assert_eq!((d.wave.s[6], d.wave.scc), (16, true));
+    assert_eq!((d.wave.v[8][6], d.wave.v[9][6]), (0, 6 << 4), "6 << 36");
+    assert_eq!(d.wave.s[7], 0xabcd_0005);
+}
+
+#[test]
+fn global_loads_through_a_vgpr_pair_or_an_sgpr_base() {
+    let glob = |n: &str, vdst: u32, addr: u32, saddr: u32, off: i32| [0xdc00_0000 | op(Enc::Global, n) << 18 | 2 << 14 | (off as u32 & 0xfff), vdst << 24 | saddr << 16 | addr];
+    let mut p = vec![];
+    p.extend(glob("global_load_dwordx2", 4, 0, 125, -8)); // v[0:1] = address
+    p.extend(glob("global_load_sbyte", 6, 2, 10, 3)); // s[10:11] + v2 + 3
+    p.push(sopp("s_endpgm", 0));
+    let mut w = Wave::new(32);
+    (w.v[0][0], w.v[1][0], w.v[2][0], w.s[10], w.s[11]) = (0x108, 1, 8, 0x100, 1);
+    w.set_mask(EXEC, 1);
+    let mut mem = Memory::default();
+    mem.map(0x1_0000_0100, vec![1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0x80]);
+    let mut words = p.clone();
+    words.push(isa::S_CODE_END);
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let d = run(&code, w, &mem, 100).unwrap();
+    assert_eq!((d.wave.v[4][0], d.wave.v[5][0]), (1, 2), "0x1_0000_0108 - 8");
+    assert_eq!(d.wave.v[6][0], 0xffff_ff80, "byte 0x80 at 0x1_0000_010b, sign-extended");
+}
