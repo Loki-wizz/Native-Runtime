@@ -28,7 +28,7 @@ mod roots;
 mod stamps;
 mod views;
 pub use roots::CONSTANT_SPACE;
-pub use views::{copy_descriptor, host_slot_of, set_view_ring, REMAINDER_SPACE};
+pub use views::{copy_descriptor, host_slot_of, set_view_ring, FACT_WORDS, REMAINDER_SPACE};
 #[cfg(test)]
 mod tests;
 
@@ -331,6 +331,9 @@ struct Pre {
     placed: AtomicUsize,
     /// Resources made at a game address (slot 133): that address, told to `mem` at release.
     at: AtomicU64,
+    /// Textures `stream` made for a streamed address (slot 133): only stream writes them, and they
+    /// stay in the common layout, so the game's barriers on them are dropped (agreed with lane E).
+    streamed: AtomicBool,
     /// Committed card resources: the bytes taken from the title's allocation hook at `at` (0: none).
     hooked: AtomicU64,
     /// Resources laid over several homes (slot 133, `mem::resource_spans`): one real resource each.
@@ -596,6 +599,8 @@ fn build(k: usize) -> Box<[usize]> {
             (71, dev_uav_at as *const () as usize),
             (25, dev_allocation_info as *const () as usize),
             (61, dev_create_sampler as *const () as usize),
+            (74, dev_register_page_pool as *const () as usize),
+            (86, probe_pipeline as *const () as usize),
             (41, dev_create_command_signature as *const () as usize),
             (48, dev_create_queue_console as *const () as usize),
             (73, dev_create_list_console as *const () as usize),
@@ -1060,6 +1065,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     };
     if addr == 0 {
         views::set_remainder(game, 0);
+        views::set_facts(game, [0; FACT_WORDS]);
         return unsafe { dev.CreateShaderResourceView(None, Some(&raw(0, 0)), h) };
     }
     // Constants in the graphics heap's chunks are read from their ring place (lane B, PLAN 5).
@@ -1085,30 +1091,39 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     }
     CBVS.hit();
     views::set_remainder(game, rem);
+    views::set_facts(game, [3, 4, bytes.div_ceil(4), bytes, 0, 0x1688, 1, 0]);
     let d = raw((home.offset - rem as u64) / 4, (rem + bytes).div_ceil(4).max(1));
     unsafe { dev.CreateShaderResourceView(&home.resource, Some(&d), h) };
 }
 
 unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let game = h.ptr;
     views::set_remainder(h.ptr, 0);
+    let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
+    views::set_facts(h.ptr, srv_facts(rd, unsafe { desc.as_ref() }));
     let _shown = Shown(h.ptr);
     let h = dest(h);
     unsafe {
         let (v, r) = pc::<ID3D12Device>(this);
-        if is_split(res) && !desc.is_null() && (*desc).ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
-            let mut d = *desc;
-            let f = d.Format.0 as u32;
-            let b = &mut d.Anonymous.Buffer;
-            let elem = if b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { buffer_elem(f) };
-            let (real, first, n) = split_view(res, b.FirstElement, b.NumElements, elem);
-            (b.FirstElement, b.NumElements) = (first, n);
-            return (v.CreateShaderResourceView)(r, real, &d, h);
+        if !desc.is_null() && (*desc).ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
+            if res.is_null() {
+                return (v.CreateShaderResourceView)(r, res, &raw_srv(0, 0), h);
+            }
+            let b = (*desc).Anonymous.Buffer;
+            let elem = srv_elem(&*desc);
+            let (real, off, left) = part_at(res, b.FirstElement * elem);
+            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
+            set_view_remainder(game, rem);
+            return (v.CreateShaderResourceView)(r, real, &raw_srv(first, n), h);
         }
         (v.CreateShaderResourceView)(r, real_of(res), desc, h)
     }
 }
 unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let game = h.ptr;
     views::set_remainder(h.ptr, 0);
+    let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
+    views::set_facts(h.ptr, uav_facts(rd, unsafe { desc.as_ref() }));
     let _shown = Shown(h.ptr);
     let h = dest(h);
     unsafe {
@@ -1116,14 +1131,19 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
         if is_split(counter) {
             host::stop!("gfx: a view counter in a split resource");
         }
-        if is_split(res) && !desc.is_null() && (*desc).ViewDimension == D3D12_UAV_DIMENSION_BUFFER {
-            let mut d = *desc;
-            let f = d.Format.0 as u32;
-            let b = &mut d.Anonymous.Buffer;
-            let elem = if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { buffer_elem(f) };
-            let (real, first, n) = split_view(res, b.FirstElement, b.NumElements, elem);
-            (b.FirstElement, b.NumElements) = (first, n);
-            return (v.CreateUnorderedAccessView)(r, real, real_of(counter), &d, h);
+        if !desc.is_null() && (*desc).ViewDimension == D3D12_UAV_DIMENSION_BUFFER {
+            if res.is_null() {
+                return (v.CreateUnorderedAccessView)(r, res, std::ptr::null_mut(), &raw_uav(0, 0), h);
+            }
+            if !counter.is_null() {
+                host::stop!("gfx: a buffer view with a counter (a raw view has none)");
+            }
+            let b = (*desc).Anonymous.Buffer;
+            let elem = uav_elem(&*desc);
+            let (real, off, left) = part_at(res, b.FirstElement * elem);
+            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
+            set_view_remainder(game, rem);
+            return (v.CreateUnorderedAccessView)(r, real, std::ptr::null_mut(), &raw_uav(first, n), h);
         }
         (v.CreateUnorderedAccessView)(r, real_of(res), real_of(counter), desc, h)
     }
@@ -1196,6 +1216,25 @@ unsafe extern "system" fn dev_allocation_info(out: *mut D3D12_RESOURCE_ALLOCATIO
         host::log!("gfx: allocation of dim {} {}x{}x{} levels {} format {} flags {:#x}: {} bytes, alignment {:#x}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, a.SizeInBytes, a.Alignment);
     }
     out
+}
+
+/// The streaming page pool the game registered (slot 74): its address and 64 KiB page count.
+static PAGE_POOL: OnceLock<(u64, u32)> = OnceLock::new();
+
+// exe: X-361, X-362, X-363, X-364, X-365
+/// Slot 74: (device, pool address, page count, out index) -> HRESULT, once: the game names its
+/// streaming page pool. The game never reads the index (0) and traps on a failure. The pool's
+/// mappings arrive later through the copy queue's slot 31, by the pool's address.
+unsafe extern "system" fn dev_register_page_pool(_this: *mut c_void, va: u64, pages: u32, out: *mut u32) -> HRESULT {
+    if PAGE_POOL.set((va, pages)).is_err() {
+        host::log!("gfx: a second page pool at {va:#x} ({pages} pages)");
+        host::stop!("gfx: the streaming page pool registered twice");
+    }
+    host::log!("gfx: streaming page pool at {va:#x}, {pages} pages of 64 KiB");
+    if !out.is_null() {
+        unsafe { *out = 0 };
+    }
+    S_OK
 }
 
 static SAMPLERS_MADE: host::Counter = host::Counter::new("gfx: samplers made from the console's description (slot 61)");
@@ -1329,7 +1368,10 @@ fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
             host::log!("gfx: console resource flags {extra:#x} dropped (no PC meaning)");
         }
     }
-    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(d.Flags.0 & PC_RESOURCE_FLAGS), ..*d }
+    // exe: X-346..X-349. Console texture layouts are 0x100 | the console's tiling mode; on the PC the
+    // driver picks the layout.
+    let layout = if d.Layout.0 >= 0x100 { D3D12_TEXTURE_LAYOUT_UNKNOWN } else { d.Layout };
+    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(d.Flags.0 & PC_RESOURCE_FLAGS), Layout: layout, ..*d }
 }
 
 // exe: X-215
@@ -1435,6 +1477,48 @@ fn format_bytes(f: u32) -> Option<u64> {
         _ => return None,
     })
 }
+/// A shader-resource view's facts (views.rs, agreed with lane D) from its description and its
+/// resource's (either may be missing: a default view, a null view).
+fn srv_facts(r: Option<D3D12_RESOURCE_DESC>, v: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> [u32; FACT_WORDS] {
+    let Some(r) = r else { return [0; FACT_WORDS] };
+    let format = v.map_or(r.Format.0 as u32, |v| v.Format.0 as u32);
+    let map = v.map_or(0x1688, |v| v.Shader4ComponentMapping);
+    if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        let (elem, n, flags) = match v {
+            Some(v) => {
+                let b = unsafe { v.Anonymous.Buffer };
+                let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+                let elem = if raw { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride } else { format_bytes(format).unwrap_or(0) as u32 };
+                (elem, b.NumElements, raw as u32 | ((b.StructureByteStride != 0) as u32) << 1)
+            }
+            None => (1, r.Width as u32, 0),
+        };
+        return [1, elem, n, elem.wrapping_mul(n), format, map, flags, 0];
+    }
+    // The mip fields lead every texture form's union (Texture2DMS has none: zeros).
+    let (most, levels) = v.map_or((0, r.MipLevels as u32), |v| unsafe { std::ptr::read_unaligned(&v.Anonymous as *const _ as *const (u32, u32)) });
+    [2, format, r.Width as u32, r.Height, r.DepthOrArraySize as u32, if levels == u32::MAX { r.MipLevels as u32 - most } else { levels }, most, map]
+}
+/// An unordered-access view's facts (views.rs).
+fn uav_facts(r: Option<D3D12_RESOURCE_DESC>, v: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) -> [u32; FACT_WORDS] {
+    let Some(r) = r else { return [0; FACT_WORDS] };
+    let format = v.map_or(r.Format.0 as u32, |v| v.Format.0 as u32);
+    if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        let (elem, n, flags) = match v {
+            Some(v) => {
+                let b = unsafe { v.Anonymous.Buffer };
+                let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+                let elem = if raw { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride } else { format_bytes(format).unwrap_or(0) as u32 };
+                (elem, b.NumElements, raw as u32 | ((b.StructureByteStride != 0) as u32) << 1)
+            }
+            None => (1, r.Width as u32, 0),
+        };
+        return [0x101, elem, n, elem.wrapping_mul(n), format, 0x1688, flags, 0];
+    }
+    let slice = v.map_or(0, |v| unsafe { std::ptr::read_unaligned(&v.Anonymous as *const _ as *const u32) });
+    [0x102, format, r.Width as u32, r.Height, r.DepthOrArraySize as u32, 1, slice, 0x1688]
+}
+
 fn buffer_elem(format: u32) -> u64 {
     format_bytes(format).unwrap_or_else(|| {
         host::log!("gfx: a typed buffer view of format {format} over a split resource");
@@ -1442,23 +1526,6 @@ fn buffer_elem(format: u32) -> u64 {
     })
 }
 
-/// A buffer view over a split resource: the part it lies in, its first element there and its
-/// element count. A view past its part's end (X-216: the game's raw view over the whole graphics
-/// heap buffer) cannot be one Direct3D 12 view: it is cut at the part's end, a counted stub.
-fn split_view(res: *mut c_void, first: u64, n: u32, elem: u64) -> (*mut c_void, u64, u32) {
-    let (r, off, left) = part_at(res, first * elem);
-    if off % elem != 0 {
-        host::log!("gfx: a view of {elem}-byte elements at part offset {off:#x}");
-        host::stop!("gfx: a buffer view of a split resource off its element line in the part");
-    }
-    let mut n = n;
-    if left < n as u64 * elem {
-        host::log!("gfx: a view of {n} x {elem} bytes from element {first} of a resource over several homes: cut to its part's {left} bytes");
-        host::stub!("gfx: a buffer view across a resource's homes (cut at the first part's end)");
-        n = (left / elem) as u32;
-    }
-    (r, off / elem, n)
-}
 
 /// Whether `n` bytes at `p` can be read (committed, readable), to log what a pointer argument holds.
 #[allow(dead_code)]
@@ -1524,22 +1591,6 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64) -> AtHome {
     }
 }
 
-/// A buffer view's elements moved onto its home: (first element in the home's buffer, count, cut
-/// to what the home holds, a counted stub).
-fn buffer_at(home: &mem::GpuHome, addr: u64, first: u64, n: u32, elem: u64) -> (u64, u32) {
-    let off = home.offset + first * elem;
-    if off % elem != 0 {
-        host::log!("gfx: a view at {addr:#x}: home offset {:#x}, {elem}-byte elements", home.offset);
-        host::stop!("gfx: a view at a GPU address off its element line in its home");
-    }
-    let room = home.contiguous.saturating_sub(first * elem) / elem;
-    if n as u64 > room {
-        host::log!("gfx: a view at {addr:#x} of {n} x {elem} bytes: cut to its home's {room} elements");
-        host::stub!("gfx: a view at a GPU address past its home's end (cut at the home's end)");
-        return (off / elem, room as u32);
-    }
-    (off / elem, n)
-}
 
 // exe: X-334, X-335
 /// Slot 70: (device, D3D12_RESOURCE_DESC* of what lies at the address, the standard 40-byte SRV
@@ -1547,18 +1598,21 @@ fn buffer_at(home: &mem::GpuHome, addr: u64, first: u64, n: u32, elem: u64) -> (
 /// (PLAN section 6) becomes a view over the address's home at the home's offset.
 unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOURCE_DESC, view: *const D3D12_SHADER_RESOURCE_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     VIEWS_AT.hit();
+    let game = h.ptr;
     views::set_remainder(h.ptr, 0);
     let _shown = Shown(h.ptr);
     let h = dest(h);
     let dev = unsafe { typed::<ID3D12Device>(this) };
-    let (r, mut v) = unsafe { (*res, *view) };
+    let (r, v) = unsafe { (*res, *view) };
+    views::set_facts(game, srv_facts(Some(r), Some(&v)));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
     match home_at(&r, addr) {
         AtHome::Buffer(home) => {
-            let b = unsafe { &mut v.Anonymous.Buffer };
-            let elem = if b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { buffer_elem(v.Format.0 as u32) };
-            (b.FirstElement, b.NumElements) = buffer_at(&home, addr, b.FirstElement, b.NumElements, elem);
-            unsafe { dev.CreateShaderResourceView(&home.resource, Some(&v), h) }
+            let b = unsafe { v.Anonymous.Buffer };
+            let elem = srv_elem(&v);
+            let (first, n, rem) = raw_span(home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem), b.NumElements as u64 * elem);
+            set_view_remainder(game, rem);
+            unsafe { dev.CreateShaderResourceView(&home.resource, Some(&raw_srv(first, n)), h) }
         }
         AtHome::Texture(t) => unsafe { dev.CreateShaderResourceView(&t, Some(&v), h) },
     }
@@ -1571,25 +1625,49 @@ static UAVS_AT: host::Counter = host::Counter::new("gfx: unordered-access views 
 /// u64 GPU address.
 unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOURCE_DESC, view: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     UAVS_AT.hit();
+    let game = h.ptr;
     views::set_remainder(h.ptr, 0);
     let _shown = Shown(h.ptr);
     let h = dest(h);
     let dev = unsafe { typed::<ID3D12Device>(this) };
-    let (mut r, mut v) = unsafe { (*res, *view) };
+    let (mut r, v) = unsafe { (*res, *view) };
     r.Flags.0 &= 0x5ff; // the console's 0x20000 (X-213) has no PC meaning
+    views::set_facts(game, uav_facts(Some(r), Some(&v)));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
     match home_at(&r, addr) {
         AtHome::Buffer(home) => {
-            let b = unsafe { &mut v.Anonymous.Buffer };
+            let b = unsafe { v.Anonymous.Buffer };
             if b.CounterOffsetInBytes != 0 {
                 host::stop!("gfx: an unordered view at a GPU address with a counter");
             }
-            let elem = if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { buffer_elem(v.Format.0 as u32) };
-            (b.FirstElement, b.NumElements) = buffer_at(&home, addr, b.FirstElement, b.NumElements, elem);
-            unsafe { dev.CreateUnorderedAccessView(&home.resource, None, Some(&v), h) }
+            let elem = uav_elem(&v);
+            let (first, n, rem) = raw_span(home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem), b.NumElements as u64 * elem);
+            set_view_remainder(game, rem);
+            unsafe { dev.CreateUnorderedAccessView(&home.resource, None, Some(&raw_uav(first, n)), h) }
         }
         AtHome::Texture(t) => unsafe { dev.CreateUnorderedAccessView(&t, None, Some(&v), h) },
     }
+}
+
+/// Slot 86 (X-160), until it is written: log the first pipeline stream's subobjects and what its
+/// stage fields point at, then stop.
+unsafe extern "system" fn probe_pipeline(_this: *mut c_void, desc: *const [u64; 2], _riid: *const GUID, _out: *mut *mut c_void) -> HRESULT {
+    let [size, ptr] = unsafe { *desc };
+    host::log!("gfx: pipeline stream of {size:#x} bytes at {ptr:#x}");
+    if readable(ptr as usize, size as usize) {
+        let w: Vec<u64> = (0..size as usize / 8).map(|k| unsafe { std::ptr::read_unaligned((ptr as *const u64).add(k)) }).collect();
+        host::log!("gfx: stream words {:x?}", w);
+        for (stage, off) in [("VS", 0x10usize), ("PS", 0x28), ("DS", 0x40), ("HS", 0x58), ("GS", 0x70)] {
+            let (p, n) = (w[off / 8 + 1] as usize, w[off / 8 + 2]);
+            if readable(p, 128) {
+                let q: Vec<u64> = (0..16).map(|k| unsafe { std::ptr::read_unaligned((p as *const u64).add(k)) }).collect();
+                host::log!("gfx: {stage} field {p:#x} len {n:#x} -> {:x?}", q);
+            } else {
+                host::log!("gfx: {stage} field {p:#x} len {n:#x}");
+            }
+        }
+    }
+    host::stop!("gfx: device slot 86 (pipelines) probed: the stream is in the log");
 }
 
 /// A slot the game reaches whose arguments the ledger does not give yet: the first call logs its
@@ -1606,6 +1684,70 @@ unsafe extern "system" fn probe<const S: usize>(a: usize, b: usize, c: usize, d:
     }
     host::log!("gfx: device slot {S} probed (arguments above)");
     host::stop!("gfx: a device slot probed for its arguments (see the log line before)");
+}
+
+static STREAMED: host::Counter = host::Counter::new("gfx: slot-133 textures that are stream's (its home at the address)");
+static STREAMED_BARRIERS: host::Counter = host::Counter::new("gfx: barriers dropped on streamed textures (they stay common)");
+
+// --- Buffer views (agreed with lane D) ----------------------------------------------------------
+// The console's programs read every buffer through its descriptor at byte offsets, as they read
+// constants, so every buffer view is a raw view over its bytes, its start aligned down to 16 with
+// the 0, 4, 8 or 12 bytes in the remainder table; the view's stride, count and format go to the
+// facts table, from which converted shaders index and convert themselves.
+
+static RAW_VIEWS: host::Counter = host::Counter::new("gfx: buffer views made raw over their bytes (with remainder and facts)");
+
+/// A buffer view's element bytes (raw 4, structured its stride, typed its format's).
+fn srv_elem(v: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
+    let b = unsafe { v.Anonymous.Buffer };
+    if b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { buffer_elem(v.Format.0 as u32) }
+}
+fn uav_elem(v: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> u64 {
+    let b = unsafe { v.Anonymous.Buffer };
+    if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { buffer_elem(v.Format.0 as u32) }
+}
+
+/// The raw view over `bytes` from byte `off` of a real buffer with `left` bytes from there: its
+/// first 4-byte element, element count and remainder. A view past `left` (X-216: the game's raw
+/// view over the whole graphics heap buffer, which spans several homes) is cut there, a counted
+/// stub.
+fn raw_span(off: u64, left: u64, bytes: u64) -> (u64, u32, u32) {
+    let rem = off % 16;
+    if rem % 4 != 0 {
+        host::log!("gfx: a buffer view at byte {off:#x} of its buffer");
+        host::stop!("gfx: a buffer view off the 4-byte line (no raw view reaches it)");
+    }
+    let mut bytes = bytes;
+    if bytes > left {
+        host::log!("gfx: a buffer view of {bytes} bytes cut to the {left} its home holds");
+        host::stub!("gfx: a buffer view past its home's end (cut at the home's end)");
+        bytes = left;
+    }
+    RAW_VIEWS.hit();
+    ((off - rem) / 4, (rem + bytes).div_ceil(4).max(1) as u32, rem as u32)
+}
+fn raw_srv(first: u64, n: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+    }
+}
+fn raw_uav(first: u64, n: u32) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, NumElements: n, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW } },
+    }
+}
+/// A buffer view's remainder at its game handle; off 16 bytes it needs a slot of the view table.
+fn set_view_remainder(game: usize, rem: u32) {
+    if rem != 0 && in_heaps(game).is_some() {
+        host::log!("gfx: a buffer view {rem} bytes off the 16-byte line, in an ordinary heap");
+        host::stop!("gfx: a buffer view off the 16-byte line outside the view table (no remainder slot)");
+    }
+    views::set_remainder(game, rem);
 }
 
 static MADE_AT: host::Counter = host::Counter::new("gfx: resources made at a game address (slot 133)");
@@ -1626,12 +1768,25 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     let len = unsafe { dev.GetResourceAllocationInfo2(0, 1, &d, None) }.SizeInBytes;
     if let Some(&(lo, hi, f)) = GPU_USE.get() {
         if (lo..hi).contains(&va) {
-            f(if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { GpuUse::Buffer { va, len: d.Width } } else { GpuUse::Texture { va, desc: d } });
+            // The game's own description (console layout and flags: stream places the levels by them).
+            f(if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { GpuUse::Buffer { va, len: d.Width } } else { GpuUse::Texture { va, desc: unsafe { *desc } } });
         }
     }
     let mut real = std::ptr::null_mut();
     let mut parts = None;
-    let hr = match mem::resource_made(va, len, d.Flags) {
+    // A streamed texture: `stream` made it at the use above and registered it as the address's home.
+    let streamed = match mem::home(va) {
+        Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == d.Dimension => Some(h.resource),
+        _ => None,
+    };
+    let is_streamed = streamed.is_some();
+    let hr = match streamed {
+        Some(t) => {
+            STREAMED.hit();
+            real = t.into_raw();
+            S_OK
+        }
+        None => match mem::resource_made(va, len, d.Flags) {
         mem::ResourceHome::Card => {
             let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
             let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut real) };
@@ -1677,6 +1832,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             }
             },
         },
+        },
     };
     if hr.is_err() {
         host::log!("gfx: resource at {va:#x} failed {hr:?}: dim {} {}x{}x{} format {} flags {:#x} layout {}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Flags.0, layout.0);
@@ -1687,6 +1843,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     }
     let o = wrap(Kind::Resource, unsafe { ID3D12Resource::from_raw(real) });
     pre(o as *mut c_void).at.store(va, Relaxed);
+    pre(o as *mut c_void).streamed.store(is_streamed, Relaxed);
     if let Some(ps) = parts {
         let _ = pre(o as *mut c_void).parts.set(ps);
     }
@@ -2058,6 +2215,10 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
         if aliasing && (is_split(w[1] as *mut c_void) || is_split(w[2] as *mut c_void)) {
             host::stop!("gfx: an aliasing barrier on a split resource");
         }
+        if !aliasing && kind_of(w[1] as *mut c_void) == Some(Kind::Resource) && pre(w[1] as *mut c_void).streamed.load(Relaxed) {
+            STREAMED_BARRIERS.hit();
+            continue;
+        }
         if !aliasing && is_split(w[1] as *mut c_void) {
             let uav = w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_UAV.0 as u32;
             for p in pre(w[1] as *mut c_void).parts.get().unwrap().iter().filter(|p| p.card || uav) {
@@ -2085,6 +2246,9 @@ unsafe extern "system" fn list_compute_root_signature(this: *mut c_void, s: *mut
         if let (Some(i), Some(va)) = (root_info(s).and_then(|i| i.remainder), views::remainders_va()) {
             (v.SetComputeRootShaderResourceView)(r, i, va);
         }
+        if let (Some(i), Some(va)) = (root_info(s).and_then(|i| i.facts), views::facts_va()) {
+            (v.SetComputeRootShaderResourceView)(r, i, va);
+        }
     }
 }
 // exe: C-01#17
@@ -2094,6 +2258,9 @@ unsafe extern "system" fn list_graphics_root_signature(this: *mut c_void, s: *mu
         let (v, r) = pc::<List>(this);
         (v.SetGraphicsRootSignature)(r, real_of(s));
         if let (Some(i), Some(va)) = (root_info(s).and_then(|i| i.remainder), views::remainders_va()) {
+            (v.SetGraphicsRootShaderResourceView)(r, i, va);
+        }
+        if let (Some(i), Some(va)) = (root_info(s).and_then(|i| i.facts), views::facts_va()) {
             (v.SetGraphicsRootShaderResourceView)(r, i, va);
         }
     }
@@ -2114,7 +2281,7 @@ fn table_start(s: *mut c_void, root: u32, h: u64) -> Option<(u32, u32, u32)> {
     let k = (*info.table.get(root as usize)?)?;
     let Some(start) = views::get().and_then(|v| v.table_start(h)) else {
         host::log!("gfx: a table of constant buffers bound at {h:#x}");
-        host::stop!("gfx: a table of constant buffers outside the view table (no remainder slots)");
+        host::stop!("gfx: a view table bound outside the game's view table (no remainder or facts slots)");
     };
     Some((info.starts?, k, start))
 }
