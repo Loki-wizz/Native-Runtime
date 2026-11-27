@@ -617,6 +617,7 @@ fn build(k: usize) -> Box<[usize]> {
             (18, queue_timestamp_frequency as *const () as usize),
             (32, present::present as *const () as usize),
             (35, queue_execute as *const () as usize),
+            (31, queue_page_mappings as *const () as usize),
         ],
         Kind::Allocator => &[(8, allocator_reset as *const () as usize)],
         Kind::List => &[
@@ -1968,6 +1969,72 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
         }
     }
     drain();
+}
+
+/// One region of a page-mapping call (X-375): a run of 64 KiB pages in the streaming GPU window.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct PageRegion {
+    va: u64,
+    count: u32,
+    entries: *const [u32; 3],
+}
+const POOL_PAGE: usize = 64 << 10;
+static PAGE_MAPS: host::Counter = host::Counter::new("gfx: streaming pages mapped (copy queue slot 31)");
+static PAGE_UNMAPS: host::Counter = host::Counter::new("gfx: streaming pages unmapped (copy queue slot 31)");
+
+// exe: X-374, X-375
+/// Queue slot 31: (queue, region count, regions, pool address, pool pages, 0), the streamer's page
+/// mappings after each batch it maps on the processor; the return is not read. Each entry maps
+/// one pool page ({1, pool page index, 1}) or unmaps a run ({2, 0, count}) at the next place in
+/// the region. Answered inline through mem, whose map events reach stream (agreed with lanes B, E).
+unsafe extern "system" fn queue_page_mappings(_this: *mut c_void, n: u32, regions: *const PageRegion, pool: u64, _pool_pages: u32, _zero: u64) -> HRESULT {
+    if PAGE_POOL.get().is_none_or(|&(va, _)| va != pool) {
+        host::log!("gfx: page mappings for pool {pool:#x}, registered {:?}", PAGE_POOL.get());
+        host::stop!("gfx: page mappings for a pool slot 74 did not register");
+    }
+    for r in unsafe { params(regions, n) } {
+        let mut va = r.va as usize;
+        let mut run: Vec<u64> = Vec::new();
+        let mut run_va = va;
+        let flush = |run: &mut Vec<u64>, at: usize| {
+            if !run.is_empty() {
+                if !mem::map_pages(at, run) {
+                    host::log!("gfx: mapping {} pool pages at {at:#x} failed", run.len());
+                    host::stop!("gfx: mem refused a streaming page mapping");
+                }
+                PAGE_MAPS.add(run.len() as u64);
+                run.clear();
+            }
+        };
+        for e in unsafe { params(r.entries, r.count) } {
+            match e {
+                [1, idx, 1] => {
+                    let Some(page) = mem::pool_page_number(idx) else {
+                        host::log!("gfx: pool page index {idx} at {va:#x}");
+                        host::stop!("gfx: a page mapping past the streaming pool");
+                    };
+                    if run.is_empty() {
+                        run_va = va;
+                    }
+                    run.push(page);
+                    va += POOL_PAGE;
+                }
+                [2, 0, count] => {
+                    flush(&mut run, run_va);
+                    mem::unmap_pages(va, count as usize * POOL_PAGE / mem::PAGE);
+                    PAGE_UNMAPS.add(count as u64);
+                    va += count as usize * POOL_PAGE;
+                }
+                e => {
+                    host::log!("gfx: page mapping entry {e:?}");
+                    host::stop!("gfx: a page mapping entry of an unknown form");
+                }
+            }
+        }
+        flush(&mut run, run_va);
+    }
+    S_OK
 }
 
 /// A list is recording from its creation or reset until it is submitted.

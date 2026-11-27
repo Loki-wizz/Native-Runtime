@@ -113,14 +113,13 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
             host::stop!("gfx: a pipeline whose program is not converted yet (diag: VICTORY_MISSING_PROGRAMS=skip)");
         }
         MISSING_PIPELINES.hit();
+        host::meter::count("gfx: pipelines with a program missing", 1, false);
         let mut m = MISSING.lock().unwrap();
         let mut rows = Vec::new();
-        let mut new = false;
         for (stage, d, len) in lacks {
             let i = match m.iter().position(|x| x.digest == d && x.stage == stage) {
                 Some(i) => i,
                 None => {
-                    new = true;
                     m.push(Missing { stage, digest: d, bytes: len, first_pipeline: n, pipelines: 0, draws: 0 });
                     m.len() - 1
                 }
@@ -128,9 +127,8 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
             m[i].pipelines += 1;
             rows.push(i);
         }
-        if new {
-            write_list(&m);
-        }
+        // Rewritten at each such pipeline (counts exact if the run stops), and at presents.
+        write_list(&m);
         return Err(Lacks(rows));
     }
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: s.len(), pPipelineStateSubobjectStream: s.as_mut_ptr() as *mut _ };
@@ -149,12 +147,16 @@ static FRAME_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 
 /// A draw or dispatch skipped with a pipeline that lacks programs.
 pub(crate) fn skipped(lacks: &Lacks, dispatch: bool) {
+    // Lane A's meter: work the console did that this frame did not (left out), per second and in
+    // the scorecard's completeness row.
     if dispatch {
         SKIPPED_DISPATCHES.hit();
         FRAME_DISPATCHES.fetch_add(1, Relaxed);
+        host::meter::count("gfx: dispatches skipped (program missing)", 1, true);
     } else {
         SKIPPED_DRAWS.hit();
         FRAME_DRAWS.fetch_add(1, Relaxed);
+        host::meter::count("gfx: draws skipped (program missing)", 1, true);
     }
     let mut m = MISSING.lock().unwrap();
     for &i in &lacks.0 {
