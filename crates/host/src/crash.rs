@@ -1,0 +1,225 @@
+//! The crash reporter: anything that would end the process leaves a loud named line, the
+//! place as module+offset (ours by symbol), the thread, a short stack, then the counters,
+//! as a STOP does. The report is written by a thread of ours, so a fault on an exhausted
+//! stack still reports.
+//!
+//! Caught: every exception no handler takes (our top-level filter; the game's own filter is
+//! kept but never installed over ours); first-chance faults inside our own program's code,
+//! which never expects one; stack overflow anywhere; a Rust panic (its hook).
+
+use crate::pe::*;
+use crate::log;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct Context([u8; 1232]);
+const RSP: usize = 0x98;
+const RIP: usize = 0xf8;
+
+#[repr(C)]
+struct Pointers {
+    record: *const u8,
+    context: *const Context,
+}
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+extern "system" {
+    fn SetUnhandledExceptionFilter(f: Option<unsafe extern "system" fn(*const Pointers) -> i32>) -> usize;
+    fn AddVectoredExceptionHandler(first: u32, f: unsafe extern "system" fn(*const Pointers) -> i32) -> usize;
+    fn CreateEventW(attr: usize, manual: i32, initial: i32, name: *const u16) -> isize;
+    fn SetEvent(h: isize) -> i32;
+    fn GetCurrentThreadId() -> u32;
+    fn GetModuleHandleExW(flags: u32, addr: usize, out: *mut usize) -> i32;
+    fn RtlLookupFunctionEntry(pc: u64, base: *mut u64, history: usize) -> usize;
+    fn RtlVirtualUnwind(kind: u32, base: u64, pc: u64, entry: usize, ctx: *mut Context, data: *mut usize, frame: *mut u64, ptrs: usize) -> usize;
+    fn Sleep(ms: u32);
+}
+
+static REQUEST: AtomicUsize = AtomicUsize::new(0);
+static CLAIMED: AtomicBool = AtomicBool::new(false);
+static WHO: AtomicU32 = AtomicU32::new(0);
+static WHY: AtomicU32 = AtomicU32::new(0);
+static GAME_FILTER: AtomicUsize = AtomicUsize::new(0);
+static OUR_IMAGE: AtomicUsize = AtomicUsize::new(0);
+static OUR_SIZE: AtomicUsize = AtomicUsize::new(0);
+static mut EVENT: isize = 0;
+static mut RECORD: [u8; 152] = [0; 152];
+static mut CONTEXT: Context = Context([0; 1232]);
+
+/// Install the filter, the first-chance watch, the panic hook and the reporting thread.
+pub(crate) fn install() {
+    unsafe {
+        EVENT = CreateEventW(0, 0, 0, std::ptr::null());
+        let me = GetModuleHandleW(std::ptr::null());
+        OUR_IMAGE.store(me, Ordering::Relaxed);
+        OUR_SIZE.store(rd::<u32>(me + rd::<u32>(me + 0x3c) as usize + 24 + 56) as usize, Ordering::Relaxed);
+        CreateThread(0, 1 << 20, reporter, std::ptr::null_mut(), 0, std::ptr::null_mut());
+        SetUnhandledExceptionFilter(Some(unhandled));
+        AddVectoredExceptionHandler(1, first_chance);
+    }
+    std::panic::set_hook(Box::new(|info| {
+        let t = std::thread::current();
+        log!("PANIC on thread {} ({}): {info}", unsafe { GetCurrentThreadId() }, t.name().unwrap_or("unnamed"));
+        log!("{}", std::backtrace::Backtrace::force_capture());
+        crate::stop_counts();
+    }));
+}
+
+/// The game's SetUnhandledExceptionFilter: kept, never installed over ours. Returns the
+/// filter the game set before, as Windows would.
+pub(crate) unsafe extern "system" fn set_unhandled_exception_filter(f: usize) -> usize {
+    GAME_FILTER.swap(f, Ordering::AcqRel)
+}
+
+unsafe extern "system" fn unhandled(p: *const Pointers) -> i32 {
+    report(p, 0)
+}
+
+unsafe extern "system" fn first_chance(p: *const Pointers) -> i32 {
+    let code: u32 = rd((*p).record as usize);
+    let at: usize = rd((*p).record as usize + 0x10);
+    let ours = at.wrapping_sub(OUR_IMAGE.load(Ordering::Relaxed)) < OUR_SIZE.load(Ordering::Relaxed);
+    let fault = matches!(code, 0xc000_0005 | 0xc000_001d | 0xc000_0094 | 0xc000_0096 | 0xc000_0006);
+    if code == 0xc000_00fd || (ours && fault) {
+        return report(p, 1);
+    }
+    0 // EXCEPTION_CONTINUE_SEARCH
+}
+
+/// Hand the fault to the reporting thread and wait for it to end the process.
+unsafe fn report(p: *const Pointers, first: u32) -> i32 {
+    if CLAIMED.swap(true, Ordering::AcqRel) {
+        loop {
+            Sleep(u32::MAX);
+        }
+    }
+    std::ptr::copy_nonoverlapping((*p).record, std::ptr::addr_of_mut!(RECORD) as *mut u8, 152);
+    CONTEXT = *(*p).context;
+    WHO.store(GetCurrentThreadId(), Ordering::Relaxed);
+    WHY.store(first, Ordering::Relaxed);
+    REQUEST.store(1, Ordering::Release);
+    SetEvent(EVENT);
+    loop {
+        Sleep(u32::MAX);
+    }
+}
+
+fn code_name(c: u32) -> &'static str {
+    match c {
+        0xc000_0005 => "access violation",
+        0xc000_00fd => "stack overflow",
+        0xc000_001d => "illegal instruction",
+        0xc000_0094 => "integer divide by zero",
+        0xc000_0096 => "privileged instruction",
+        0xc000_0006 => "in-page error",
+        0x8000_0003 => "breakpoint (int3: a trap the code asked for)",
+        0xc000_0409 => "stack buffer overrun / fail fast",
+        0xe06d_7363 => "C++ exception nobody caught",
+        0xc000_0374 => "heap corruption",
+        _ => "exception",
+    }
+}
+
+/// `module+offset`, by symbol for our own program.
+pub(crate) fn place(addr: usize) -> String {
+    if let Some(s) = crate::bind::mapped_place(addr) {
+        return s;
+    }
+    let mut m = 0;
+    if addr != 0 && unsafe { GetModuleHandleExW(6, addr, &mut m) } != 0 {
+        let mut buf = [0u16; 260];
+        let n = unsafe { GetModuleFileNameW(m, buf.as_mut_ptr(), 260) } as usize;
+        let path = String::from_utf16_lossy(&buf[..n]);
+        let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
+        let sym = if m == OUR_IMAGE.load(Ordering::Relaxed) { symbol(addr).map(|s| format!(" {s}")).unwrap_or_default() } else { String::new() };
+        return format!("{name}+{:#x}{sym}", addr - m);
+    }
+    format!("{addr:#x}")
+}
+
+fn symbol(addr: usize) -> Option<String> {
+    type Init = unsafe extern "system" fn(isize, *const u16, i32) -> i32;
+    type FromAddr = unsafe extern "system" fn(isize, u64, *mut u64, *mut u8) -> i32;
+    static READY: AtomicUsize = AtomicUsize::new(0);
+    unsafe {
+        let mut h = READY.load(Ordering::Relaxed);
+        if h == 0 {
+            let w: Vec<u16> = "dbghelp.dll\0".encode_utf16().collect();
+            h = LoadLibraryExW(w.as_ptr(), 0, 0x800);
+            if h == 0 {
+                return None;
+            }
+            let init = GetProcAddress(h, b"SymInitializeW\0".as_ptr());
+            if init == 0 {
+                return None;
+            }
+            std::mem::transmute::<usize, Init>(init)(GetCurrentProcess(), std::ptr::null(), 1);
+            READY.store(h, Ordering::Relaxed);
+        }
+        let f = GetProcAddress(h, b"SymFromAddrW\0".as_ptr());
+        if f == 0 {
+            return None;
+        }
+        let mut info = [0u64; 80];
+        let b = info.as_mut_ptr() as *mut u8;
+        wr(b as usize, 88u32); // SizeOfStruct
+        wr(b as usize + 80, 256u32); // MaxNameLen
+        let mut disp = 0u64;
+        if std::mem::transmute::<usize, FromAddr>(f)(GetCurrentProcess(), addr as u64, &mut disp, b) == 0 {
+            return None;
+        }
+        let len = rd::<u32>(b as usize + 76) as usize;
+        let name = String::from_utf16_lossy(std::slice::from_raw_parts((b as usize + 84) as *const u16, len.min(256)));
+        Some(format!("({name}+{disp:#x})"))
+    }
+}
+
+unsafe extern "system" fn reporter(_: *mut c_void) -> u32 {
+    while REQUEST.load(Ordering::Acquire) == 0 {
+        WaitForSingleObject(EVENT, u32::MAX);
+    }
+    let rec = std::ptr::addr_of!(RECORD) as usize;
+    let (code, at, n) = (rd::<u32>(rec), rd::<usize>(rec + 0x10), rd::<u32>(rec + 0x18));
+    let mut ctx = CONTEXT;
+    let how = if WHY.load(Ordering::Relaxed) == 1 { "first chance" } else { "nobody handled it" };
+    log!("CRASH {} ({code:#010x}) at {} on thread {} ({how})", code_name(code), place(at), WHO.load(Ordering::Relaxed));
+    if code == 0xc000_0005 && n >= 2 {
+        let kind = match rd::<usize>(rec + 0x20) { 0 => "read", 1 => "write", 8 => "execute", _ => "touch" };
+        log!("  {kind} of {:#x}", rd::<usize>(rec + 0x28));
+    }
+    if code == 0xe06d_7363 && n >= 3 {
+        log!("  C++ object {:#x}, type information at {}", rd::<usize>(rec + 0x28), place(rd::<usize>(rec + 0x30)));
+    }
+    let c = ctx.0.as_ptr() as usize;
+    log!("  rcx {:#x} rdx {:#x} r8 {:#x} r9 {:#x} rax {:#x} rsp {:#x}", rd::<u64>(c + 0x80), rd::<u64>(c + 0x88), rd::<u64>(c + 0xb8), rd::<u64>(c + 0xc0), rd::<u64>(c + 0x78), rd::<u64>(c + RSP));
+    for i in 0..24 {
+        let rip = rd::<u64>(c + RIP);
+        if rip == 0 {
+            break;
+        }
+        log!("  {i:>2} {}", place(rip as usize));
+        let mut base = 0u64;
+        let f = RtlLookupFunctionEntry(rip, &mut base, 0);
+        if f == 0 {
+            let rsp = rd::<u64>(c + RSP);
+            wr(c + RIP, rd::<u64>(rsp as usize));
+            wr(c + RSP, rsp + 8);
+        } else {
+            let (mut data, mut frame) = (0usize, 0u64);
+            RtlVirtualUnwind(0, base, rip, f, &mut ctx, &mut data, &mut frame, 0);
+        }
+    }
+    crate::stop_counts();
+    crate::exit(code)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn places_name_our_own_code_by_module() {
+        let p = super::place(super::place as *const () as usize);
+        assert!(p.contains(".exe+0x"), "{p}");
+    }
+}
