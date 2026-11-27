@@ -595,6 +595,7 @@ fn build(k: usize) -> Box<[usize]> {
             (70, dev_view_at as *const () as usize),
             (71, dev_uav_at as *const () as usize),
             (25, dev_allocation_info as *const () as usize),
+            (61, probe::<61> as *const () as usize),
             (41, dev_create_command_signature as *const () as usize),
             (48, dev_create_queue_console as *const () as usize),
             (73, dev_create_list_console as *const () as usize),
