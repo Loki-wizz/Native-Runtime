@@ -270,6 +270,25 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert_eq!((views::remainder(table + 10 * 32), views::remainder(table + 11 * 32)), (4, 0));
     call!(dev, 24, fn(u32, usize, usize, u32), 1, ring + 4 * 32, table + 10 * 32, 0);
     assert_eq!(views::remainder(ring + 4 * 32), 4, "a descriptor copy carries the remainder");
+    // Slot 70 (X-335): a view at a GPU address, the address after the standard 40-byte
+    // description; they land on the address's home at its offset.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SrvAt(D3D12_SHADER_RESOURCE_VIEW_DESC, u64, u32, u64, u32);
+    let buf_at = D3D12_RESOURCE_DESC { Width: 256, ..buf };
+    let srv_at = SrvAt(D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 64, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+    }, (fake + 0x100) as u64, 0x40, 0, 0);
+    let before_at = VIEWS_AT.get();
+    call!(dev, 70, fn(*const D3D12_RESOURCE_DESC, *const SrvAt, usize), &buf_at, &srv_at, table + 14 * 32);
+    assert_eq!(VIEWS_AT.get(), before_at + 1);
+    // Slot 25 in the console's return form (X-113): return buffer, then the device.
+    let mut info = D3D12_RESOURCE_ALLOCATION_INFO::default();
+    let tex25 = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAGS(0x300005), ..tex };
+    let f25: unsafe extern "system" fn(*mut D3D12_RESOURCE_ALLOCATION_INFO, P, u32, u32, *const D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_ALLOCATION_INFO = unsafe { transmute(slot(dev, 25)) };
+    assert_eq!(unsafe { f25(&mut info, dev, 1, 1, &tex25) }, &mut info as *mut _);
+    assert!(info.SizeInBytes >= tex.Width * tex.Height as u64 * 4 && info.Alignment >= 4096, "{info:?}");
     // A version 1.0 signature with a table of constant buffers and a root one: both become SRVs in
     // CONSTANT_SPACE, the table's host start gets a root constant before the remainder table.
     let cbv_range = D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_CBV, NumDescriptors: 2, ..Default::default() };
