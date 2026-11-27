@@ -449,6 +449,7 @@ fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
 
 pub(crate) fn run(tables: &[Exports]) -> ! {
     unsafe { std::ptr::read_volatile(&THREAD_NOTICE) };
+    crate::crash::install();
     let census = std::env::var("VICTORY_CENSUS").as_deref() == Ok("1");
     let dry = std::env::var("VICTORY_DRY").as_deref() == Ok("1");
     CENSUS.store(census, Ordering::Relaxed);
@@ -535,7 +536,18 @@ const OVERRIDES: &[(&str, fn() -> usize)] = &[
     ("RegCloseKey", || reg_close_key as *const () as usize),
     ("_CxxThrowException", || cxx_throw as *const () as usize),
     ("DisableThreadLibraryCalls", || disable_thread_library_calls as *const () as usize),
+    ("SetUnhandledExceptionFilter", || crate::crash::set_unhandled_exception_filter as *const () as usize),
 ];
+
+/// `module+offset` for an address inside an image we mapped. Never waits: a crash may come
+/// while the binder holds its lock.
+pub(crate) fn mapped_place(a: usize) -> Option<String> {
+    let find = |m: &Module| (a >= m.img.base && a < m.img.base + m.img.size).then(|| format!("{}+{:#x}", m.name, a - m.img.base));
+    match HOST.try_lock() {
+        Ok(g) => g.as_ref()?.mods.iter().find_map(|m| find(m)),
+        Err(_) => live().find_map(find),
+    }
+}
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" {

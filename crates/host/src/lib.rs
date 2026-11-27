@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 mod bind;
+mod crash;
 pub mod paths;
 mod pe;
 

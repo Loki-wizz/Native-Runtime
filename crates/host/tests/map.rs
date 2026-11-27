@@ -71,6 +71,16 @@ fn an_unwritten_import_stops_loudly_when_touched() {
 }
 
 #[test]
+fn a_crash_leaves_a_named_report() {
+    let (code, out, err) = probe("crash", TESTEE, &[("TESTEE_CRASH", "1")]);
+    assert_eq!(code as u32, 0xc000_0005, "{out}
+{err}");
+    assert!(err.contains("CRASH access violation (0xc0000005) at testee.exe+0x"), "{err}");
+    assert!(err.contains("  write of 0x8"), "{err}");
+    assert!(err.lines().any(|l| l.starts_with("   1 ")), "a stack: {err}");
+}
+
+#[test]
 fn the_census_lists_first_touches_in_order() {
     let (code, out, err) = probe("census", TESTEE, &[("VICTORY_CENSUS", "1")]);
     assert_eq!(code, 0, "{out}\n{err}");

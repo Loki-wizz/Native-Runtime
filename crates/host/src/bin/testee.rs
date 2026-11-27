@@ -77,6 +77,9 @@ fn main() {
         println!("testee: dll ok");
     }
     println!("testee: exe {}", std::env::current_exe().unwrap().display());
+    if std::env::var_os("TESTEE_CRASH").is_some() {
+        unsafe { std::ptr::write_volatile(std::hint::black_box(8usize) as *mut u32, 1) };
+    }
     if std::env::var_os("TESTEE_MISSING").is_some() {
         unsafe { XTestMissing() };
     }
