@@ -3,7 +3,7 @@
 //! vcc, branches and exports. Each converted program is checked against it: the same inputs
 //! through this and through the converted HLSL on WARP, outputs compared (plan 7's check).
 //!
-//! What it does not know it refuses by name, never guesses. Not yet: global/flat memory, images,
+//! What it does not know it refuses by name, never guesses. Not yet: global/flat memory, images, 16-bit interpolation,
 //! interpolation, packed math, SDWA/DPP, transcendentals (rcp, rsq, sqrt, exp, log: the console
 //! approximates them, so they need an error bound, not a bit compare).
 //!
@@ -99,6 +99,10 @@ impl Export {
 #[derive(Default, Clone)]
 pub struct Memory {
     ranges: Vec<(u64, Vec<u8>)>,
+    /// Pixel parameters, per attribute and channel: (P0, P10, P20) as f32 bits, for the one
+    /// primitive the wave covers. inferred: the guide leaves the parameters' LDS layout to the
+    /// hardware (10.4.2), so they are supplied by value, not as LDS bytes.
+    pub params: Vec<[[u32; 3]; 4]>,
 }
 
 impl Memory {
@@ -170,6 +174,7 @@ pub fn run(code: &[Inst], mut w: Wave, mem: &Memory, max_steps: u64) -> Result<D
             Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc => salu(&mut w, i, name).map_err(at_err)?,
             Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vopc => valu(&mut w, i, name).map_err(at_err)?,
             Enc::Exp => exports.push(export(&w, i)),
+            Enc::Vintrp => vintrp(&mut w, i, name, mem).map_err(at_err)?,
             Enc::Smem => smem(&mut w, i, name, mem).map_err(at_err)?,
             Enc::Mubuf | Enc::Mtbuf => vmem_buffer(&mut w, i, name, mem).map_err(at_err)?,
             _ => return refuse(at_err(format!("{:?} not executed yet", i.enc))),
@@ -223,6 +228,37 @@ fn sdst64(w: &mut Wave, code: u32, v: u64) -> Result<(), String> {
         }
         125 => {}
         _ => return refuse(format!("64-bit destination operand code {code}")),
+    }
+    Ok(())
+}
+
+/// Parameter interpolation, VINTRP (guide 10.4.2, PDF pages 102-103; fields page 279;
+/// V_INTERP_* page 175): P1: D = P10 * I + P0; P2: D = P20 * J + D; MOV: D = {P10, P20, P0}[S].
+/// M0 holds {new_prim_mask[15:1], lds_param_offset}; a wave over more than one primitive (a
+/// nonzero mask) is refused. inferred: p1 and p2 round the product, then the sum.
+fn vintrp(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> {
+    let (vsrc, chan, attr, vdst) = (i.f(7, 0) as usize, i.f(9, 8) as usize, i.f(15, 10) as usize, i.f(25, 18) as usize);
+    if w.s[M0 as usize] >> 16 & 0x7fff != 0 {
+        return refuse("more than one primitive in the wave (new_prim_mask)");
+    }
+    let p = mem.params.get(attr).ok_or_else(|| format!("no parameters for attribute {attr}"))?[chan];
+    let f = |x: u32| ftz(f32::from_bits(x));
+    let exec = w.exec();
+    for lane in 0..w.lanes as usize {
+        if exec >> lane & 1 == 0 {
+            continue;
+        }
+        w.v[vdst][lane] = match name {
+            "v_interp_mov_f32" => match vsrc {
+                0 => p[1],
+                1 => p[2],
+                2 => p[0],
+                _ => return refuse(format!("parameter select {vsrc}")),
+            },
+            "v_interp_p1_f32" => ftz(ftz(f(p[1]) * f(w.v[vsrc][lane])) + f(p[0])).to_bits(),
+            "v_interp_p2_f32" => ftz(ftz(f(p[2]) * f(w.v[vsrc][lane])) + f(w.v[vdst][lane])).to_bits(),
+            _ => return refuse("not executed yet"),
+        };
     }
     Ok(())
 }

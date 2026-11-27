@@ -200,3 +200,27 @@ fn buffer_loads_fetch_typed_vertices_and_range_check() {
     assert_eq!((v(5, 5), v(6, 5)), (0, 1.0f32.to_bits()), "out of range: 0, but dst_sel 1 still gives 1");
     assert_eq!((v(7, 0), v(7, 1), v(7, 2)), (0x0403_0201, 0x3f80_0000, 0), "raw: dwords at 4 and 8; 12 + 4 > 12 bytes is out");
 }
+
+#[test]
+fn interpolation_reads_parameters_and_interpolates() {
+    // m0 = 0 ; v_interp_mov_f32 v1, p0, attr1.z ; v_interp_p1_f32 v2, v0, attr0.x ;
+    // v_interp_p2_f32 v2, v3, attr0.x ; s_endpgm  (v0 = I, v3 = J)
+    let vintrp = |o: u32, vdst: u32, attr: u32, chan: u32, vsrc: u32| 0xc800_0000 | vdst << 18 | o << 16 | attr << 10 | chan << 8 | vsrc;
+    let p = [sop1("s_mov_b32", M0, 128), vintrp(2, 1, 1, 2, 2), vintrp(0, 2, 0, 0, 0), vintrp(1, 2, 0, 0, 3), sopp("s_endpgm", 0)];
+    let mut mem = Memory::default();
+    let b = |x: f32| x.to_bits();
+    mem.params = vec![[[b(1.0), b(2.0), b(4.0)], [0; 3], [0; 3], [0; 3]], [[0; 3], [0; 3], [b(7.5), b(0.5), b(0.25)], [0; 3]]];
+    let mut w = Wave::new(32);
+    (w.v[0][0], w.v[3][0]) = (b(0.25), b(0.5));
+    let mut words = p.to_vec();
+    words.push(isa::S_CODE_END);
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let d = run(&code, w.clone(), &mem, 100).unwrap();
+    assert_eq!(d.wave.v[1][0], b(7.5), "mov p0");
+    assert_eq!(d.wave.v[2][0], b(1.0 + 2.0 * 0.25 + 4.0 * 0.5), "P0 + P10 I + P20 J");
+    w.s[M0 as usize] = 1 << 16;
+    let mut q = p;
+    q[0] = vop1("v_mov_b32", 9, 128);
+    let code = isa::decode(&q.iter().chain([&isa::S_CODE_END]).flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    assert!(run(&code, w, &mem, 100).err().unwrap().contains("new_prim_mask"));
+}
