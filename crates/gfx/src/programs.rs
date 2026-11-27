@@ -33,11 +33,9 @@ pub(crate) fn skip_missing() -> bool {
     cfg!(debug_assertions) && std::env::var("VICTORY_MISSING_PROGRAMS").is_ok_and(|v| v == "skip")
 }
 
-/// The converted program for a stage's container.
-// ponytail: no lookup yet; lane D is giving one (bytecode -> DXIL from its cache). Until then
-// every program is missing.
-fn converted(_container: &[u8]) -> Option<Vec<u8>> {
-    None
+/// The converted program for a stage's container (lane D's cache, keyed by the container's HASH).
+fn converted(container: &[u8]) -> Option<std::sync::Arc<[u8]>> {
+    shader::cache::dxil_for(container)
 }
 
 /// A missing program, as the work list writes it.
@@ -45,6 +43,10 @@ struct Missing {
     stage: &'static str,
     digest: [u8; 16],
     bytes: usize,
+    /// Lane D's key, or why there is none ("variants:N" until D-04, "-" not in the store).
+    key: String,
+    /// The container's HASH chunk (lane D's store layout hash), hex.
+    hash: String,
     first_pipeline: u64,
     pipelines: u64,
     draws: u64,
@@ -67,10 +69,9 @@ fn hex(d: &[u8]) -> String {
 /// Write the work list: `<run>.missing-programs.tsv`, in order of first use.
 fn write_list(m: &[Missing]) {
     let Some(run) = std::env::var_os("VICTORY_RUN") else { return };
-    let mut text = String::from("order\tstage\tcontainer_digest\tcontainer_bytes\tfirst_pipeline\tpipelines\tdraws_skipped\tcache_key\trecord_hash\n");
+    let mut text = String::from("order\tstage\tcontainer_digest\tcontainer_bytes\tfirst_pipeline\tpipelines\tdraws_skipped\tcache_key\tcontainer_hash\n");
     for (i, x) in m.iter().enumerate() {
-        // The cache key and record hash come from lane D's index once its lookup exists.
-        text += &format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t-\t-\n", i + 1, x.stage, hex(&x.digest), x.bytes, x.first_pipeline, x.pipelines, x.draws);
+        text += &format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", i + 1, x.stage, hex(&x.digest), x.bytes, x.first_pipeline, x.pipelines, x.draws, x.key, x.hash);
     }
     let mut p = host::paths::logs_dir().join(&run);
     p.as_mut_os_string().push(".missing-programs.tsv");
@@ -102,12 +103,12 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
                 s[off + 16..off + 24].copy_from_slice(&(dxil.len() as u64).to_le_bytes());
                 keep.push(dxil);
             }
-            None => lacks.push((stage, digest(c), len)),
+            None => lacks.push((stage, digest(c), len, c)),
         }
     }
     if !lacks.is_empty() {
         if !skip_missing() {
-            for (stage, d, len) in &lacks {
+            for (stage, d, len, _) in &lacks {
                 host::log!("gfx: pipeline {n}: {stage} program not converted (container {}, {len} bytes)", hex(d));
             }
             host::stop!("gfx: a pipeline whose program is not converted yet (diag: VICTORY_MISSING_PROGRAMS=skip)");
@@ -116,11 +117,17 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
         host::meter::count("gfx: pipelines with a program missing", 1, false);
         let mut m = MISSING.lock().unwrap();
         let mut rows = Vec::new();
-        for (stage, d, len) in lacks {
+        for (stage, d, len, c) in lacks {
             let i = match m.iter().position(|x| x.digest == d && x.stage == stage) {
                 Some(i) => i,
                 None => {
-                    m.push(Missing { stage, digest: d, bytes: len, first_pipeline: n, pipelines: 0, draws: 0 });
+                    let key = match shader::cache::keys_for(c).as_slice() {
+                        [k] => k.clone(),
+                        [] => "-".into(),
+                        ks => format!("variants:{}", ks.len()),
+                    };
+                    let hash = shader::container::hash(c).map_or("-".into(), |h| hex(&h));
+                    m.push(Missing { stage, digest: d, bytes: len, key, hash, first_pipeline: n, pipelines: 0, draws: 0 });
                     m.len() - 1
                 }
             };
