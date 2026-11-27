@@ -23,6 +23,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW, GWL_STYLE, WS_CAPTION};
 
+mod draw;
 mod present;
 mod programs;
 mod roots;
@@ -348,6 +349,8 @@ struct Pre {
     lacks: OnceLock<programs::Lacks>,
     /// Resources laid over several homes (slot 133, `mem::resource_spans`): one real resource each.
     parts: OnceLock<Vec<Part>>,
+    /// Lists: the vertex buffers and draw-constant page (draw.rs).
+    draw: Mutex<draw::DrawState>,
     /// Lists: the game's last graphics root signature.
     graphics_root: AtomicPtr<c_void>,
     /// Root signatures: where our parameters are (roots.rs).
@@ -466,6 +469,12 @@ pub static HELD: host::Counter = host::Counter::new("gfx: resources held for rel
 /// Hand gfx resources that must outlive every list recorded so far. They are released when every
 /// list made or reset before this call has been submitted and completed, and every queue has
 /// finished what it was given before this call. Nothing is waited for.
+/// A resource the list's recording uses: held until the list's submission completes.
+pub(crate) fn hold_with_list(list: *mut c_void, r: ID3D12Resource) {
+    HELD.hit();
+    pre(list).held.lock().unwrap().push(Arc::new(Held(vec![r])));
+}
+
 pub fn release_after_recorded(items: Vec<ID3D12Resource>) {
     if items.is_empty() {
         return;
@@ -657,6 +666,8 @@ fn build(k: usize) -> Box<[usize]> {
             (45, list_compute_root_uav as *const () as usize),
             (46, list_graphics_root_uav as *const () as usize),
             (34, list_graphics_root_signature as *const () as usize),
+            (47, list_index_buffer as *const () as usize),
+            (48, list_vertex_buffers as *const () as usize),
             (50, list_render_targets as *const () as usize),
             (51, list_clear_depth as *const () as usize),
             (52, list_clear_target as *const () as usize),
@@ -2275,6 +2286,11 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     p.held.lock().unwrap().clear();
     p.compute_root.store(std::ptr::null_mut(), Relaxed);
     p.pipeline.store(pipeline, Relaxed);
+    {
+        let mut d = p.draw.lock().unwrap();
+        d.reset();
+        d.vbs = Default::default();
+    }
     let hr = unsafe {
         let (v, r) = pc::<List>(this);
         (v.Reset)(r, real_of(alloc), real_of(pipeline))
@@ -2289,6 +2305,66 @@ fn cursor_moved(list: *const u8) -> Option<(u64, u64)> {
     let (w, e) = unsafe { (*(list.add(0x18) as *const u64), *(list.add(0x30) as *const u64)) };
     (w != 0 || e != 0).then_some((w, e))
 }
+/// Before a draw: the converted vertex programs' constants (draw.rs), when the signature has them.
+fn draw_constants(list: *mut c_void, s2: u32, v0_bias: u32) {
+    let Some(i) = root_info(pre(list).graphics_root.load(Relaxed)).and_then(|r| r.draw) else { return };
+    let at = draw::constants(list, &mut pre(list).draw.lock().unwrap(), s2, v0_bias);
+    if let Some(at) = at {
+        unsafe {
+            let (v, r) = pc::<List>(list);
+            (v.SetGraphicsRootConstantBufferView)(r, i, at)
+        }
+    }
+}
+
+/// A game address the card reads (index and vertex buffers): its home's card address.
+fn card_address(addr: u64) -> u64 {
+    if addr == 0 {
+        return 0;
+    }
+    match mem::ring_home(addr as usize).or_else(|| mem::home(addr)) {
+        Some(h) => h.gpu,
+        None => {
+            host::log!("gfx: a buffer bound at {addr:#x} has no home");
+            host::stop!("gfx: an index or vertex buffer at an address with no home");
+        }
+    }
+}
+
+// exe: C-01#17 (list slots 47, 48 = Direct3D 12's 43, 44)
+/// Slot 47, IASetIndexBuffer: the index buffer at its home (input assembly stays real: a
+/// DrawIndexed program's vertex index is the raw index).
+unsafe extern "system" fn list_index_buffer(this: *mut c_void, v: *const D3D12_INDEX_BUFFER_VIEW) {
+    let real = (!v.is_null()).then(|| {
+        let mut d = unsafe { *v };
+        d.BufferLocation = card_address(d.BufferLocation);
+        d
+    });
+    unsafe {
+        let (vt, r) = pc::<List>(this);
+        (vt.IASetIndexBuffer)(r, real.as_ref().map_or(std::ptr::null(), |d| d as *const _))
+    }
+}
+/// Slot 48, IASetVertexBuffers(start, count, views): kept for the draw constants (draw.rs), and
+/// bound at their homes for the input layout the stream declares.
+unsafe extern "system" fn list_vertex_buffers(this: *mut c_void, start: u32, n: u32, views: *const D3D12_VERTEX_BUFFER_VIEW) {
+    let vs = if views.is_null() { vec![D3D12_VERTEX_BUFFER_VIEW::default(); n as usize] } else { unsafe { params(views, n) } };
+    {
+        let mut d = pre(this).draw.lock().unwrap();
+        for (k, v) in vs.iter().enumerate() {
+            let slot = start as usize + k;
+            if slot < draw::SLOTS {
+                d.vbs[slot] = draw::Vb { addr: v.BufferLocation, size: v.SizeInBytes, stride: v.StrideInBytes };
+            }
+        }
+    }
+    let real: Vec<D3D12_VERTEX_BUFFER_VIEW> = vs.iter().map(|v| D3D12_VERTEX_BUFFER_VIEW { BufferLocation: card_address(v.BufferLocation), ..*v }).collect();
+    unsafe {
+        let (vt, r) = pc::<List>(this);
+        (vt.IASetVertexBuffers)(r, start, n, real.as_ptr())
+    }
+}
+
 static CURSOR_CHECKS: host::Counter = host::Counter::new("gfx: list draws, dispatches and closes with the packet cursor checked unmoved");
 
 // exe: X-230
@@ -2308,6 +2384,7 @@ unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, f
     if let Some(l) = lacking(this) {
         return programs::skipped(l, false);
     }
+    draw_constants(this, first, first);
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.DrawInstanced)(r, verts, insts, first, first_inst)
@@ -2318,6 +2395,7 @@ unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: 
     if let Some(l) = lacking(this) {
         return programs::skipped(l, false);
     }
+    draw_constants(this, base as u32, 0);
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.DrawIndexedInstanced)(r, idx, insts, first, base, first_inst)
