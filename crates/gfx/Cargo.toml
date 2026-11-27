@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 host.workspace = true
+mem.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

@@ -78,6 +78,7 @@ static REAL_DEVICE: OnceLock<ID3D12Device> = OnceLock::new();
 /// ConfigureVirtualMemoryX, which runs before its memory pools are taken (X-74, X-77), or its
 /// device creation.
 fn the_device() -> windows::core::Result<ID3D12Device> {
+    panics_stop();
     static MAKING: Mutex<()> = Mutex::new(());
     let _one = MAKING.lock().unwrap();
     if let Some(d) = REAL_DEVICE.get() {
@@ -85,46 +86,75 @@ fn the_device() -> windows::core::Result<ID3D12Device> {
     }
     let d = make_device()?;
     let _ = REAL_DEVICE.set(d.clone());
+    // mem places the game's write-only pool on card heaps at its own call (lane B).
+    host::log!("gfx: device step: handed to mem ...");
+    mem::attach_device(&d);
+    host::log!("gfx: device step: handed to mem done");
     Ok(d)
+}
+
+/// A panic in our code on one of the game's threads would unwind into the game's own exception
+/// filters and end the process with no word. Name it and stop instead (rule 7).
+fn panics_stop() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            host::log!("gfx: PANIC {info}");
+            before(info);
+            host::stop_now("gfx: a panic in our code");
+        }));
+    });
+}
+
+/// One step of device creation, logged before and after so a failing call is named.
+fn step<T>(what: &str, f: impl FnOnce() -> windows::core::Result<T>) -> windows::core::Result<T> {
+    host::log!("gfx: device step: {what} ...");
+    let r = f();
+    match &r {
+        Ok(_) => host::log!("gfx: device step: {what} done"),
+        Err(e) => host::log!("gfx: device step: {what} failed: {e}"),
+    }
+    r
 }
 
 fn make_device() -> windows::core::Result<ID3D12Device> {
     unsafe {
         // Diag builds and tests: the debug layer, its messages into our log (PLAN 16 A).
-        if cfg!(debug_assertions) {
+        // `VICTORY_DEBUG_LAYER=0` leaves it off (for isolating a failure).
+        if cfg!(debug_assertions) && std::env::var("VICTORY_DEBUG_LAYER").as_deref() != Ok("0") {
             let mut debug: Option<ID3D12Debug> = None;
-            match D3D12GetDebugInterface(&mut debug) {
+            match step("debug interface", || D3D12GetDebugInterface(&mut debug)) {
                 Ok(()) => {
-                    debug.unwrap().EnableDebugLayer();
-                    DEBUG_LAYER.store(true, Relaxed);
+                    if let Some(d) = debug {
+                        host::log!("gfx: device step: enable debug layer ...");
+                        d.EnableDebugLayer();
+                        host::log!("gfx: device step: enable debug layer done");
+                        DEBUG_LAYER.store(true, Relaxed);
+                    }
                 }
-                Err(e) => host::log!("gfx: no debug layer ({e})"),
+                Err(_) => host::log!("gfx: no debug layer"),
             }
         }
         let mut dev: Option<ID3D12Device> = None;
         if WARP.load(Relaxed) || std::env::var_os("VICTORY_WARP").is_some() {
-            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            let a: IDXGIAdapter = f.EnumWarpAdapter()?;
-            D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut dev)?;
-            host::log!("gfx: device on WARP");
+            let f: IDXGIFactory4 = step("DXGI factory", || CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)))?;
+            let a: IDXGIAdapter = step("WARP adapter", || f.EnumWarpAdapter())?;
+            step("D3D12CreateDevice on WARP", || D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut dev))?;
         } else {
-            D3D12CreateDevice(None::<&windows::core::IUnknown>, D3D_FEATURE_LEVEL_12_0, &mut dev)?;
-            host::log!("gfx: device on the default adapter");
+            step("D3D12CreateDevice on the default adapter", || D3D12CreateDevice(None::<&windows::core::IUnknown>, D3D_FEATURE_LEVEL_12_0, &mut dev))?;
         }
-        let dev = dev.unwrap();
+        let Some(dev) = dev else {
+            host::stop!("gfx: D3D12CreateDevice succeeded with no device");
+        };
         if DEBUG_LAYER.load(Relaxed) {
-            match dev.cast::<ID3D12InfoQueue1>() {
-                Ok(q) => {
-                    let mut cookie = 0;
-                    if let Err(e) = q.RegisterMessageCallback(Some(on_debug_message), D3D12_MESSAGE_CALLBACK_FLAG_NONE, std::ptr::null_mut(), &mut cookie) {
-                        host::log!("gfx: debug messages not routed to the log ({e})");
-                        DEBUG_LAYER.store(false, Relaxed);
-                    }
-                }
-                Err(e) => {
-                    host::log!("gfx: debug messages not routed to the log ({e})");
-                    DEBUG_LAYER.store(false, Relaxed);
-                }
+            let routed = step("debug messages into the log", || {
+                let q = dev.cast::<ID3D12InfoQueue1>()?;
+                let mut cookie = 0;
+                q.RegisterMessageCallback(Some(on_debug_message), D3D12_MESSAGE_CALLBACK_FLAG_NONE, std::ptr::null_mut(), &mut cookie)
+            });
+            if routed.is_err() {
+                DEBUG_LAYER.store(false, Relaxed);
             }
         }
         Ok(dev)
@@ -176,7 +206,6 @@ static CONFIGURE_VM: host::Counter = host::Counter::new("gfx: D3D12ConfigureVirt
 /// game takes its memory pools, long before it makes its device. A PC device has no such window
 /// (the address window is `mem`'s), but the pools need the real device to be placed at their own
 /// calls, so the device is made here. Logged and counted.
-// ponytail: mem::attach_device(&dev) goes here once lane B's entry point is on main.
 unsafe extern "system" fn configure_virtual_memory(desc: *const u32) -> HRESULT {
     if CONFIGURE_VM.hit() == 1 && !desc.is_null() {
         let w = unsafe { std::slice::from_raw_parts(desc, 4) };

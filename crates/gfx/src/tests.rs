@@ -297,3 +297,11 @@ fn every_unwritten_slot_is_a_distinct_named_stop() {
     let d = unsafe { std::slice::from_raw_parts(table(Kind::Device), SLOTS) };
     assert_ne!(d[200], t[200]);
 }
+
+#[test]
+fn device_creation_fits_the_games_stack() {
+    // The game's entry thread has the exe's 1 MiB stack; test threads have 2 MiB.
+    use_warp();
+    let ok = std::thread::Builder::new().stack_size(1 << 20).spawn(|| make_device().is_ok()).unwrap().join().unwrap();
+    assert!(ok);
+}
