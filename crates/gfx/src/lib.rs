@@ -643,7 +643,7 @@ fn build(k: usize) -> Box<[usize]> {
             (35, queue_execute as *const () as usize),
             (31, queue_page_mappings as *const () as usize),
         ],
-        Kind::Allocator => &[(8, allocator_reset as *const () as usize)],
+        Kind::Allocator => &[(8, allocator_reset as *const () as usize), (9, allocator_slot9 as *const () as usize)],
         Kind::List => &[
             (8, list_type as *const () as usize),
             (9, list_close as *const () as usize),
@@ -678,6 +678,8 @@ fn build(k: usize) -> Box<[usize]> {
             (52, list_clear_target as *const () as usize),
             (131, list_cache_control as *const () as usize),
             (132, list_cache_control as *const () as usize),
+            (139, list_slot139 as *const () as usize),
+            (32, list_descriptor_heaps as *const () as usize),
         ],
         Kind::Fence => &[(8, fence_completed as *const () as usize), (9, fence_set_event as *const () as usize), (10, fence_signal as *const () as usize)],
         Kind::Heap => &[(9, heap_cpu_start as *const () as usize), (10, heap_gpu_start as *const () as usize)],
@@ -1804,6 +1806,47 @@ unsafe extern "system" fn dev_cached_compute(_this: *mut c_void, _desc: *const u
         unsafe { *out = std::ptr::null_mut() };
     }
     E_FAIL
+}
+
+static ALLOCATOR_SLOT9: host::Counter = host::Counter::new("gfx: command-allocator slot 9 calls (the game's command-memory provider, not called: list memory is the host's)");
+
+// exe: X-432, X-433
+/// Allocator slot 9: (allocator, callback, context), the allocator's command-memory provider. The
+/// host's lists have their own memory and the list cursors stay 0 (X-230), so the provider is never
+/// called; the return is not read.
+unsafe extern "system" fn allocator_slot9(_this: *mut c_void, _f: usize, _context: usize) -> HRESULT {
+    ALLOCATOR_SLOT9.hit();
+    S_OK
+}
+
+static LIST_SLOT139: host::Counter = host::Counter::new("gfx: command-list slot 139 calls (Reset with a flags word)");
+
+// exe: X-434, X-435
+/// List slot 139: (list, allocator, pipeline 0, flags 0), the console's Reset with a flags word; a
+/// failure int3s in the game.
+unsafe extern "system" fn list_slot139(this: *mut c_void, alloc: *mut c_void, pipeline: *mut c_void, flags: usize) -> HRESULT {
+    LIST_SLOT139.hit();
+    if flags != 0 {
+        host::log!("gfx: list slot 139 flags {flags:#x}");
+        host::stop!("gfx: a list reset with console flags (X-435 saw only 0)");
+    }
+    unsafe { list_reset(this, alloc, pipeline) }
+}
+
+static LIST_HEAPS: host::Counter = host::Counter::new("gfx: SetDescriptorHeaps calls (list slot 32)");
+
+/// List slot 32 = SetDescriptorHeaps (Direct3D 12's 28, +4): (list, count, heap objects). The
+/// game's view heap object holds the host heap (make_placed), so the reals pass as they are.
+unsafe extern "system" fn list_descriptor_heaps(this: *mut c_void, n: u32, heaps: *const *mut c_void) {
+    LIST_HEAPS.hit();
+    let real: Vec<*mut c_void> = unsafe { params(heaps, n) }.iter().map(|&h| real_of(h)).collect();
+    if real.iter().any(|h| h.is_null()) {
+        host::stop!("gfx: SetDescriptorHeaps with a heap object of no real heap");
+    }
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.SetDescriptorHeaps)(r, n, real.as_ptr());
+    }
 }
 
 static CACHED_GRAPHICS: host::Counter = host::Counter::new("gfx: graphics pipelines asked from the game's cached descriptions (slot 57: answered failed, the game falls back to slot 86)");
