@@ -47,6 +47,8 @@ struct S<'a> {
     children: Vec<Vec<usize>>,
     merge: Vec<bool>,
     header: Vec<bool>,
+    /// For a loop exit placed after its loop: that loop's header.
+    exit_of: Vec<Option<usize>>,
 }
 
 fn succ(g: &Graph, n: usize) -> Vec<usize> {
@@ -152,11 +154,36 @@ pub fn structure(g: &Graph) -> Result<Vec<Node>, Vec<usize>> {
             }
         }
     }
+    // Loop exits go after their loop, not nested in it (so a loop and what precedes it form
+    // one run of siblings): each node outside the natural loop whose immediate dominator is
+    // inside it becomes a follow block placed at the outermost loop it leaves.
+    let mut exit_of: Vec<Option<usize>> = vec![None; n];
+    for &h in order.iter().filter(|&&h| header[h]) {
+        let mut body = vec![false; n];
+        body[h] = true;
+        let mut stack: Vec<usize> = preds[h].iter().copied().filter(|&p| rpo[p] >= rpo[h]).collect();
+        while let Some(x) = stack.pop() {
+            if !std::mem::replace(&mut body[x], true) {
+                stack.extend(preds[x].iter().copied());
+            }
+        }
+        for v in 0..n {
+            // Outside the loop with its immediate dominator inside: entered only from the loop
+            // (an exit, or where exits meet).
+            if !body[v] && rpo[v] != usize::MAX && v != 0 && body[idom[v]] {
+                // Headers come in reverse postorder, so the outermost loop is seen first.
+                if exit_of[v].is_none() {
+                    exit_of[v] = Some(h);
+                    merge[v] = true;
+                }
+            }
+        }
+    }
     let mut children = vec![Vec::new(); n];
     for &v in order.iter().skip(1) {
-        children[idom[v]].push(v);
+        children[exit_of[v].unwrap_or(idom[v])].push(v);
     }
-    let s = S { g, rpo, idom, children, merge, header };
+    let s = S { g, rpo, idom, children, merge, header, exit_of };
     let _ = &s.idom;
     let mut ctx = Vec::new();
     Ok(s.tree(0, &mut ctx))
@@ -180,13 +207,27 @@ impl S<'_> {
         // Outermost block first: the merge child reached last.
         ys.sort_by_key(|&y| std::cmp::Reverse(self.rpo[y]));
         if self.header[x] {
-            ctx.push(Frame::LoopHeadedBy(x));
-            let body = self.within(x, &ys, ctx);
-            ctx.pop();
-            vec![Node::Loop(body)]
+            let (outs, ins): (Vec<usize>, Vec<usize>) = ys.into_iter().partition(|&y| self.exit_of[y] == Some(x));
+            self.looped(x, &outs, &ins, ctx)
         } else {
             self.within(x, &ys, ctx)
         }
+    }
+
+    /// The loop headed by x inside the follow blocks of its exits.
+    fn looped(&self, x: usize, outs: &[usize], ins: &[usize], ctx: &mut Vec<Frame>) -> Vec<Node> {
+        if let Some((&y, rest)) = outs.split_first() {
+            ctx.push(Frame::BlockFollowedBy(y));
+            let inner = self.looped(x, rest, ins, ctx);
+            ctx.pop();
+            let mut v = vec![Node::Block(inner)];
+            v.extend(self.tree(y, ctx));
+            return v;
+        }
+        ctx.push(Frame::LoopHeadedBy(x));
+        let body = self.within(x, ins, ctx);
+        ctx.pop();
+        vec![Node::Loop(body)]
     }
 
     fn within(&self, x: usize, ys: &[usize], ctx: &mut Vec<Frame>) -> Vec<Node> {

@@ -123,6 +123,13 @@ fn one() {
         }
         Err(e) => {
             println!("Err({e})");
+            if std::env::var_os("STRUCTURE_TREE").is_some() {
+                if let Ok(st) = super::check::structured(&code, w64) {
+                    println!("TREE {:?}", st.body);
+                    println!("LANE_SCC {:?}", st.lane_scc);
+                    println!("VOTES {:?}", st.wave_votes);
+                }
+            }
             if let Ok(f) = std::env::var("STRUCTURE_TESTS") {
                 let f = u32::from_str_radix(&f, 16).unwrap();
                 if let Ok(g) = super::thread::build(&code, w64) {
@@ -137,7 +144,6 @@ fn one() {
                             println!("node {n} act {:?}: {:?}", x.act, x.exit);
                         }
                     }
-                    println!("lane_scc has 0x2204: {}, 0x226c: {}", g.lane_scc.iter().any(|&k| code[k].off == 0x2204), g.lane_scc.iter().any(|&k| code[k].off == 0x226c));
                 }
             }
             if std::env::var_os("STRUCTURE_DEBUG").is_some() {
@@ -172,7 +178,9 @@ fn trees_match_the_wave() {
                 let f = facts(code);
                 let w64 = f.wave != Wave::W32;
                 let t0 = std::time::Instant::now();
-                let r = super::check::check(code, w64, 4);
+                let r = std::panic::catch_unwind(|| super::check::check(code, w64, 4)).unwrap_or_else(|e| {
+                    Err(format!("panicked: {}", e.downcast_ref::<&str>().copied().or(e.downcast_ref::<String>().map(|s| s.as_str())).unwrap_or("?")))
+                });
                 if t0.elapsed().as_secs() > 20 {
                     eprintln!("slow: {key} {:.0} s", t0.elapsed().as_secs_f64());
                 }
@@ -235,3 +243,22 @@ fn count_wave(t: &[super::Node]) -> usize {
         .sum()
 }
 
+
+/// Structure every program without checking (fast): which ones panic or are refused.
+#[test]
+#[ignore]
+fn trees_build() {
+    use crate::census::{facts, Wave};
+    let mut bad = 0;
+    for (key, _, code) in programs(std::env::var_os("STRUCTURE_ALL").is_none()) {
+        let w64 = facts(&code).wave != Wave::W32;
+        match std::panic::catch_unwind(|| super::check::structured(&code, w64)) {
+            Ok(_) => {}
+            Err(e) => {
+                bad += 1;
+                println!("{key}: panicked: {}", e.downcast_ref::<&str>().copied().or(e.downcast_ref::<String>().map(|s| s.as_str())).unwrap_or("?"));
+            }
+        }
+    }
+    println!("{bad} panicked");
+}
