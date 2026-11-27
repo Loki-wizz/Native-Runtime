@@ -17,6 +17,7 @@ fn main() {
         Some("lift") if args.len() == 3 => lift(&args[2]),
         Some("ps-inputs") if args.len() == 3 => ps_inputs(&args[2]),
         Some("containers") if args.len() == 3 => containers(&args[2]),
+        Some("ps-attrs") if args.len() == 3 => ps_attrs(&args[2]),
         _ => Err("usage: shader-tool extract | census <out.md> | dis <key> | lift <out.md> | ps-inputs <out.md>".into()),
     };
     if let Err(e) = r {
@@ -71,6 +72,100 @@ fn extract() -> Result<(), String> {
     host::log!("programs: {} code blobs, {} distinct containers written to {}", list.len(), keys.len(), progs.display());
     host::log!("by stage slot 0..6 and compute: {by_stage:?}");
     host::log!("layouts without a 0x43 hash record: {no_hash}");
+    Ok(())
+}
+
+/// Test how a pixel program's interpolation attributes map to its container's input
+/// signature: every (attribute, channel) a v_interp reads must lie in an input element when
+/// attributes are numbered by the PSV packed row (hypothesis "row") or by the order of
+/// non-system inputs (hypothesis "order"); flat inputs must be read only by v_interp_mov.
+fn ps_attrs(out: &str) -> Result<(), String> {
+    use shader::{container, isa::Enc, sig};
+    let cache = host::paths::cache_dir().join("shader");
+    let index = std::fs::read_to_string(cache.join("index.tsv")).map_err(|e| e.to_string())?;
+    let (mut n, mut no_container, mut no_psv) = (0u64, 0u64, 0u64);
+    let (mut row_ok, mut order_ok, mut flat_ok, mut uses_interp, mut flat_only_ok) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut alpha_ok, mut flat_last_ok) = (0u64, 0u64);
+    let mut modes = std::collections::BTreeMap::<u32, u64>::new();
+    let mut bad = Vec::new();
+    for l in index.lines().skip(1) {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f[2] != "0" {
+            continue;
+        }
+        n += 1;
+        let Ok(d) = std::fs::read(cache.join("containers").join(format!("{}.dxbc", f[6]))) else {
+            no_container += 1;
+            continue;
+        };
+        let Some(psv) = container::chunk(&d, b"PSV0").and_then(|c| sig::psv(c).ok()) else {
+            no_psv += 1;
+            continue;
+        };
+        let b = std::fs::read(shader::programs_dir().join(format!("{}.prog", f[0]))).map_err(|e| e.to_string())?;
+        let code = shader::isa::decode(&store::Program::from_bytes(&b)?.code).map_err(|e| format!("{e:?}"))?;
+        // (attribute, channel, is a mov)
+        let mut used = std::collections::BTreeSet::new();
+        for i in &code {
+            match (i.enc, i.name()) {
+                (Enc::Vintrp, _) => {
+                    used.insert((i.f(15, 10), i.f(9, 8), i.op == 2));
+                }
+                (Enc::Vop3, Some(nm)) if nm.starts_with("v_interp_") => {
+                    let s0 = i.f(40, 32);
+                    used.insert((s0 & 0x3f, s0 >> 6 & 3, false));
+                }
+                _ => {}
+            }
+        }
+        if used.is_empty() {
+            continue;
+        }
+        uses_interp += 1;
+        // Non-system inputs (semantic kind 0 = arbitrary), in signature order.
+        let arb: Vec<&sig::Packed> = psv.inputs.iter().filter(|p| p.kind == 0).collect();
+        for p in &arb {
+            *modes.entry(p.interpolation).or_default() += 1;
+        }
+        let inside = |p: &sig::Packed, base: u32, a: u32, c: u32| a >= base && a < base + p.rows && c >= p.start_col && c < p.start_col + p.cols;
+        let by_row = |a: u32, c: u32| arb.iter().find(|p| inside(p, p.start_row, a, c)).copied();
+        // Packed: the rows the non-system inputs occupy, renumbered from 0 in row order.
+        let rows: std::collections::BTreeSet<u32> = arb.iter().flat_map(|p| p.start_row..p.start_row + p.rows).collect();
+        let rank = |r: u32| rows.iter().position(|&x| x == r).unwrap_or(0) as u32;
+        let order_base: Vec<u32> = arb.iter().map(|p| rank(p.start_row)).collect();
+        let by_order = |a: u32, c: u32| arb.iter().zip(&order_base).find(|(p, &b)| inside(p, b, a, c)).map(|x| *x.0);
+        let r = used.iter().all(|&(a, c, _)| by_row(a, c).is_some());
+        let o = used.iter().all(|&(a, c, _)| by_order(a, c).is_some());
+        let fl = used.iter().all(|&(a, c, mov)| by_order(a, c).is_none_or(|p| (p.interpolation == 1) == mov));
+        let flat_only = used.iter().all(|&(a, c, mov)| by_order(a, c).is_none_or(|p| p.interpolation != 1 || mov));
+        row_ok += r as u64;
+        // Orderings by semantic: packed rows renumbered in the order of each key.
+        let fits = |key: &dyn Fn(&sig::Packed) -> (u32, String, u32)| {
+            let mut by: Vec<&sig::Packed> = arb.clone();
+            by.sort_by_key(|p| key(p));
+            let mut seen: Vec<u32> = Vec::new();
+            for p in &by { for r in p.start_row..p.start_row + p.rows { if !seen.contains(&r) { seen.push(r); } } }
+            let at = |p: &sig::Packed| seen.iter().position(|&x| x == p.start_row).unwrap() as u32;
+            used.iter().all(|&(a, c, _)| arb.iter().any(|p| inside(p, at(p), a, c)))
+        };
+        alpha_ok += fits(&|p| (0, p.name.clone(), p.indexes.first().copied().unwrap_or(0))) as u64;
+        flat_last_ok += fits(&|p| ((p.interpolation == 1) as u32, p.name.clone(), p.indexes.first().copied().unwrap_or(0))) as u64;
+        order_ok += o as u64;
+        flat_ok += (o && fl) as u64;
+        flat_only_ok += (o && flat_only) as u64;
+        if !o && bad.len() < 15 {
+            let ins: Vec<String> = arb.iter().map(|p| format!("{}{} row {} col {}+{} mode {}", p.name, p.indexes.first().copied().unwrap_or(0), p.start_row, p.start_col, p.cols, p.interpolation)).collect();
+            bad.push(format!("{}: used {used:?}; inputs [{}]", f[0], ins.join("; ")));
+        }
+    }
+    let mut o = format!("# Pixel interpolation attributes against the container signature (lane D)\n\nMade by `shader-tool ps-attrs`. Regenerate, do not edit.\n\n- pixel programs: {n}; without a container: {no_container}; container without a readable PSV0: {no_psv}\n- programs that interpolate: {uses_interp}\n- every used (attribute, channel) inside an input element, attributes numbered by PSV packed row: {row_ok}\n- the same, numbered by packed row among the rows of non-system inputs (shared rows count once): {order_ok}\n- numbered by packed row in (name, index) order: {alpha_ok}; in (flat last, name, index) order: {flat_last_ok}
+- by order, and flat (constant) inputs read only by v_interp_mov, interpolated ones only by p1/p2: {flat_ok}
+- by order, and flat inputs read only by v_interp_mov (interpolated inputs may also be read by mov): {flat_only_ok}\n\nInterpolation modes of non-system inputs (elements): {modes:?} (1 constant, 2 linear, 3 centroid, 4 noperspective, 5 noperspective centroid, 6 sample, 7 noperspective sample)\n\nFirst programs not fitting \"order\":\n\n");
+    for b in &bad {
+        writeln!(o, "- {b}").unwrap();
+    }
+    std::fs::write(out, o).map_err(|e| format!("{out}: {e}"))?;
+    host::log!("ps-attrs written to {out}");
     Ok(())
 }
 
@@ -313,7 +408,8 @@ fn lift(out: &str) -> Result<(), String> {
         std::fs::create_dir_all(dir.join(d)).map_err(|e| e.to_string())?;
     }
     let next = AtomicUsize::new(0);
-    let results: Mutex<Vec<(usize, Result<(), String>)>> = Mutex::new(Vec::new());
+    // Ok(validated): compiled by DXC; validated = signed by the dxil.dll validator (non-zero digest).
+    let results: Mutex<Vec<(usize, Result<bool, String>)>> = Mutex::new(Vec::new());
     let used: Mutex<std::collections::BTreeMap<&'static str, usize>> = Mutex::new(Default::default());
     let voids = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
@@ -334,7 +430,9 @@ fn lift(out: &str) -> Result<(), String> {
                         std::fs::write(dir.join("hlsl").join(format!("{key}.hlsl")), &l.hlsl).map_err(|e| e.to_string())?;
                         let d = dxc.as_ref().map_err(|e| e.clone())?;
                         let obj = d.compile(&l.hlsl, l.profile, shader::lift::DXC_ARGS).map_err(|e| format!("DXC: {}", e.lines().next().unwrap_or("")))?;
-                        std::fs::write(dir.join("dxil").join(format!("{key}.dxil")), obj).map_err(|e| e.to_string())
+                        let signed = obj.get(4..20).is_some_and(|d| d.iter().any(|&b| b != 0));
+                        std::fs::write(dir.join("dxil").join(format!("{key}.dxil")), obj).map_err(|e| e.to_string())?;
+                        Ok(signed)
                     });
                     results.lock().unwrap().push((k, r));
                 }
@@ -345,9 +443,17 @@ fn lift(out: &str) -> Result<(), String> {
     results.sort_by_key(|r| r.0);
     let mut reasons: std::collections::BTreeMap<String, Vec<&str>> = Default::default();
     let mut lifted = 0;
+    // per stage: (programs, compiled, validated)
+    let mut by_stage = [[0usize; 3]; 8];
     for (k, r) in &results {
+        let st = progs[*k].1.stage as usize;
+        by_stage[st][0] += 1;
+        if let Ok(v) = r {
+            by_stage[st][1] += 1;
+            by_stage[st][2] += *v as usize;
+        }
         match r {
-            Ok(()) => lifted += 1,
+            Ok(_) => lifted += 1,
             Err(e) => {
                 // Group by reason with register numbers and names kept: they are the work sheet.
                 let g = if e.starts_with("reads input register") { "reads input register (inputs need the pipeline's input registers)".to_string() } else { e.clone() };
@@ -366,6 +472,12 @@ Made by `shader-tool lift`. Regenerate, do not edit.
 - semantically checked (WARP or processor against the console program): 0 (no check exists yet)
 - DXC: {} with {}
 ", results.len(), "1.9.2602.17 (PIX 2611.19 Agility SDK)", shader::lift::DXC_ARGS.join(" "));
+    o.push_str("\n## By stage\n\nCompiled = DXC produced an object; validated = the dxil.dll validator signed it (non-zero container digest); checked = run on WARP or the processor against the console program (no check exists yet).\n\n| stage | programs | compiled | validated | checked on WARP |\n|---|---|---|---|---|\n");
+    for (s, c) in by_stage.iter().enumerate() {
+        if c[0] > 0 {
+            o.push_str(&format!("| {} | {} | {} | {} | 0 |\n", shader::census::STAGES[s], c[0], c[1], c[2]));
+        }
+    }
     o.push_str(&format!("
 ## What the lifted programs use
 
