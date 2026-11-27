@@ -252,17 +252,24 @@ fn containers(out: &str) -> Result<(), String> {
     let (mut tables, mut consts, mut srvs, mut uavs, mut samplers) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut seen = std::collections::HashSet::new();
     let mut keys_with = std::collections::HashSet::new();
+    // shaders.rpf entries 1 and 2 (wrapped), then the exe's own unwrapped containers.
+    let mut sources: Vec<(String, Vec<u8>)> = Vec::new();
     for e in [1usize, 2] {
         let data = std::fs::read(cache.join(format!("entry{e}.bin"))).map_err(|x| x.to_string())?;
         if data.get(..4).map(|m| u32::from_le_bytes(m.try_into().unwrap())) != Some(sgd) {
             return Err(format!("entry {e} is not an SGD5 file"));
         }
-        for (o, d) in container::scan(&data, &wrap) {
+        sources.push((e.to_string(), data));
+    }
+    sources.push(("exe".to_string(), std::fs::read(host::paths::exe()).map_err(|x| format!("exe: {x}"))?));
+    for (e, data) in &sources {
+        let found = if e == "exe" { container::scan_raw(data) } else { container::scan(data, &wrap) };
+        for (o, d) in found {
             n += 1;
             let h = container::hash(&d).map(|h| h.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap_or_else(|| "-".into());
             let k = container::kind(&d).map(|(k, a, b)| format!("{k} {a}.{b}")).unwrap_or_else(|| "?".into());
             *kinds.entry(k.clone()).or_default() += 1;
-            let name = container::name_before(&data, o).unwrap_or_default();
+            let name = container::name_before(data, o).unwrap_or_default();
             named += !name.is_empty() as u64;
             let keys = by_hash.get(&h).cloned().unwrap_or_default();
             joined += !keys.is_empty() as u64;
@@ -296,7 +303,7 @@ fn containers(out: &str) -> Result<(), String> {
     std::fs::write(cache.join("rootsigs.tsv"), rs_tsv).map_err(|e| e.to_string())?;
     let programs = index.lines().count() - 1;
     let mut o = format!(
-        "# Shader containers (lane D)\n\nMade by `shader-tool containers`. Regenerate, do not edit. Source: the SGD5 entries 1 and 2 of shaders.rpf (exe: X-280..X-287).\n\n- containers: {n} (distinct HASH values: {})\n- with a name record before them: {named}\n- joined to a program (HASH = layout hash): {joined}; programs with at least one container: {} of {programs}\n- root signatures decoded: {} (refused: {})\n- parameters: {tables} tables, {consts} root constants, {srvs} root SRVs, {uavs} root UAVs; {samplers} static samplers\n\nKinds (DXIL program version):\n\n| kind | containers |\n|---|---|\n",
+        "# Shader containers (lane D)\n\nMade by `shader-tool containers`. Regenerate, do not edit. Source: the SGD5 entries 1 and 2 of shaders.rpf (exe: X-280..X-287), then the unwrapped containers inside the exe (entry `exe`).\n\n- containers: {n} (distinct HASH values: {})\n- with a name record before them: {named}\n- joined to a program (HASH = layout hash): {joined}; programs with at least one container: {} of {programs}\n- root signatures decoded: {} (refused: {})\n- parameters: {tables} tables, {consts} root constants, {srvs} root SRVs, {uavs} root UAVs; {samplers} static samplers\n\nKinds (DXIL program version):\n\n| kind | containers |\n|---|---|\n",
         seen.len(),
         keys_with.len(),
         n - bad.len() as u64,
