@@ -14,6 +14,7 @@ use std::sync::Mutex;
 
 mod bind;
 mod crash;
+pub mod meter;
 pub mod paths;
 mod pe;
 
@@ -94,6 +95,7 @@ pub(crate) fn stop_counts() {
 /// End the process at once. Not `process::exit`: once game code has run, the shared C
 /// runtime's exit list belongs to a live game and must not run under it.
 pub(crate) fn exit(code: u32) -> ! {
+    meter::scorecard();
     unsafe { pe::TerminateProcess(pe::GetCurrentProcess(), code) };
     std::process::abort()
 }

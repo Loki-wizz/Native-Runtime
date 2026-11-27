@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 extern "system" {
     fn XTestAnswer(x: u32) -> u32;
     fn XTestMissing() -> u32;
+    fn XTestPresent();
 }
 
 #[link(name = "kernel32")]
@@ -67,6 +68,14 @@ fn main() {
     let base = unsafe { &__ImageBase as *const u8 as usize };
     if std::env::var_os("TESTEE_PRINT").is_some() {
         println!("testee: target {:#x} caller {:#x}", testee_target as *const () as usize - base, testee_caller as *const () as usize - base);
+        return;
+    }
+    if std::env::var_os("TESTEE_PRESENT").is_some() {
+        for _ in 0..60 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            unsafe { XTestPresent() };
+        }
+        println!("testee: presented");
         return;
     }
     if std::env::var_os("TESTEE_HOOK").is_some() {

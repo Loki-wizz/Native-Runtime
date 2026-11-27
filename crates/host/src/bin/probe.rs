@@ -10,7 +10,14 @@ unsafe extern "system" fn hook(ret: usize, a: usize, b: usize, c: usize, _d: usi
     println!("probe: hook saw {ret} {a} {b} {c}");
 }
 
-static TABLE: [host::Export; 2] = [
+/// A present: the meter hears of it, with a card time of 20 ms.
+unsafe extern "system" fn present() {
+    host::meter::card(20.0, false);
+    host::meter::present();
+}
+
+static TABLE: [host::Export; 3] = [
+    host::Export { dll: "xtest.dll", name: "XTestPresent", addr: present as *const std::ffi::c_void },
     host::Export { dll: "xtest.dll", name: "XTestAnswer", addr: answer as *const std::ffi::c_void },
     host::Export { dll: "site", name: "testee_call", addr: hook as *const std::ffi::c_void },
 ];

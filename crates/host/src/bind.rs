@@ -470,6 +470,9 @@ unsafe extern "system" fn thread_notice(_: *mut c_void, reason: u32, _: *mut c_v
     if !LIVE.load(Ordering::Acquire) || !matches!(reason, 0 | 2 | 3) {
         return;
     }
+    if reason == 0 {
+        crate::meter::scorecard(); // the process ends through the game's own exit
+    }
     for m in live() {
         for &cb in &m.tls_callbacks {
             std::mem::transmute::<usize, Notice>(cb)(m.img.base, reason, 0);
@@ -689,6 +692,7 @@ pub(crate) fn run(tables: &[Exports]) -> ! {
     // Before any thread of ours is made: the swap of TLS slots covers only threads alive now.
     let exe_tls = take_slot_zero(&img).unwrap_or_else(|e| crate::stop_now(&format!("host: exe: {e}")));
     crate::crash::install();
+    crate::meter::start();
     log!("host: {}: mapped at {:#x} (preferred {:#x}), {} patch sites checked", exe.display(), img.base, img.preferred, sites.len());
 
     let mut ours = HashMap::new();

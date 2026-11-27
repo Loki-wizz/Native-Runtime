@@ -139,6 +139,22 @@ fn a_call_hook_site_runs_the_hook_after_the_original() {
     assert!(err.contains("1 patch sites applied"), "{err}");
 }
 
+/// The instruments: a line a second while presents come, a scorecard when the exe ends
+/// through its own exit.
+#[test]
+fn presents_give_a_line_a_second_and_a_scorecard_at_exit() {
+    let dir = scratch("meter-logs");
+    let logs = dir.display().to_string();
+    let (code, out, err) = probe("meter", TESTEE, &[("TESTEE_PRESENT", "1"), ("VICTORY_RUN", "m"), ("VICTORY_LOGS", logs.as_str())]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(err.lines().any(|l| l.starts_with("sec 1: ") && l.contains("frames, frame ms median")), "{err}");
+    let json = std::fs::read_to_string(dir.join("m.score.json")).unwrap_or_else(|e| panic!("{e}\n{err}"));
+    assert!(json.contains("\"frames\": 59"), "{json}");
+    assert!(json.contains("\"card_reports\": 60"), "{json}");
+    assert!(json.contains("\"card\": 0.000") && json.contains("\"processor\": 1.000"), "20 ms of card in 25 ms frames: {json}");
+    assert!(dir.join("m.score.md").is_file());
+}
+
 /// The game's exe, mapped and bound short of the entry call: no game code runs.
 #[test]
 fn the_game_exe_maps_and_binds_short_of_its_entry() {
