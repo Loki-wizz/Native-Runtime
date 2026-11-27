@@ -63,6 +63,10 @@ static SPLIT: host::Counter = host::Counter::new("mem: game resources split over
 /// Spans are in address order and cover the range.
 pub fn resource_spans(va: u64, len: u64) -> Option<Vec<Span>> {
     let (va, len) = (va as usize, len as usize);
+    // One home already covers it (the graphics heap laid out by address): nothing to split.
+    if crate::state().pages.view_at(va).is_some_and(|(_, _, left)| left >= len) {
+        return None;
+    }
     let mut parts: Vec<crate::Region> = crate::regions().into_iter().filter(|r| r.home == crate::Home::Part && r.base < va + len && r.base + r.size > va).collect();
     if parts.len() < 2 {
         return None;

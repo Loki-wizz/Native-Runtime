@@ -295,7 +295,15 @@ fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
                 host::stub!("mem: a page map into a range now on the card (the page is not shown there)");
                 return true;
             }
-            Some(p) => s.pages.map(va, p, &mut ev),
+            Some(p) => {
+                // The graphics heap's parts: their pages laid out in one section by address.
+                if s.region(va, PAGE).is_some_and(|r| r.home == Part) {
+                    if let Some(gh) = s.regions.iter().find(|r| r.home == Placeholder && va >= r.base && va < r.base + r.size).cloned() {
+                        s.pages.lay_out(va, p, gh.base, gh.size);
+                    }
+                }
+                s.pages.map(va, p, &mut ev)
+            }
             None => {
                 s.pages.unmap(va, count * PAGE, &mut ev);
                 if let Some(r) = s.region(va, count * PAGE).cloned() {
