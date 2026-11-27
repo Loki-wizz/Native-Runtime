@@ -1585,6 +1585,7 @@ unsafe extern "system" fn resource_unmap(this: *mut c_void, sub: u32, range: *co
         (v.Unmap)(r, sub, range)
     }
 }
+// exe: X-210, X-216
 /// Slot 11: on the console a resource's GPU address is its processor address. A resource made
 /// at a game address answers that address (the game passes it on, and gfx and `mem` find its
 /// home from it); any other answers its real card address.
