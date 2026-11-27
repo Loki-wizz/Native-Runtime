@@ -15,9 +15,17 @@ The plan is `C:\Claude\Victory 30FPS Playable\scratch\port\PLAN.md`. It is final
 - Anything not written yet is `host::stub!("crate: name")` if the game survives it, `host::stop!("crate: name")` if it does not. Never a silent zero or a silent success. A zero in a log counts only beside a `Counter` that can fire.
 - Nothing of ours refuses the game for a capacity of ours: it grows, and a `Counter` counts the growth.
 
+## Which crate may depend on which
+`host` <- `mem` <- `gfx` <- `stream`, `rt`. `shader` depends on `host` only; `gfx` may depend on `shader` (pipelines from the cache). `stream` and `rt` may also depend on `mem`. Never the other way: a lower crate that needs something from a higher one takes it as a value handed down at a call (for example `gfx` hands `mem` the real device when the game creates it). The orchestrator adds any other edge.
+
+## Reporting
+The orchestrator sees the first 400 characters of the last message of your turn. So end a turn only at a commit or a blocker, and start that message with: your lane, the commit hash, what it proves, and what you need from the orchestrator or another lane (or "nothing"). Do not end a turn to ask whether to continue: continue. A question you can settle from the plan, the exe or Windows' documentation you settle yourself, and say so in the commit message.
+
 ## What never enters this repository
 - Game files, bytes from them, decompiler output, byte patterns, addresses or offsets in the game's code or data. Not in code, comments, tests or commit messages.
 - Game-derived data our code needs at run time (patch sites with their hashes, addresses, constant tables carried over as data) lives in `host::paths::sites_dir()`, one file per crate, loaded at run time. Notes go in `scratch\port\`.
+- Allowed in code, because they are the platform's interface and not the game's bytes: the names of imported functions and DLLs, the slot numbers and argument layouts of the console's interfaces, documented constants of file formats and of the console GPU's instruction set.
+- Public documentation of a standard (Direct3D 12, PE, zlib, the GPU family's published instruction encoding) may be read and written from. Source code of other projects may not be copied or followed.
 - Code from the old layer or any downloaded project: not as a dependency, a copy or a design reference. The single exception is plan rule 1(b), which names its files.
 - Nothing is pushed or published.
 
