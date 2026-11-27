@@ -1034,11 +1034,17 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             return refuse("SDWA on a compare, or with clamp or omod");
         }
         Some(i.f(63, 32))
+    } else if i.ext == Ext::Dpp16 {
+        if !matches!(i.enc, Enc::Vop1 | Enc::Vop2) {
+            return refuse("DPP on a compare");
+        }
+        None
     } else if i.ext != Ext::None {
         return refuse(format!("with {:?}", i.ext));
     } else {
         None
     };
+    let dpp = (i.ext == Ext::Dpp16).then(|| i.f(63, 32));
     // Operands: (dst, srcs, abs, neg, omod, clamp, sdst of the VOP3b and compare forms).
     let vop3b = matches!(name, "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32");
     let (dst, srcs, abs, neg, omod, clamp, sd) = match i.enc {
@@ -1054,7 +1060,13 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         }
         _ => unreachable!(),
     };
-    let (srcs, abs, neg) = match sdwa {
+    let (srcs, abs, neg) = match (sdwa, dpp) {
+        (None, Some(x)) => {
+            let mut v = srcs;
+            v[0] = 256 + (x & 0xff);
+            (v, (x >> 21 & 1) | (x >> 23 & 1) << 1, (x >> 20 & 1) | (x >> 22 & 1) << 1)
+        }
+        _ => match sdwa {
         Some(x) => {
             let mut v = srcs;
             v[0] = (x & 0xff) + if x >> 23 & 1 == 1 { 0 } else { 256 };
@@ -1064,7 +1076,44 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             (v, (x >> 21 & 1) | (x >> 29 & 1) << 1, (x >> 20 & 1) | (x >> 28 & 1) << 1)
         }
         None => (srcs, abs, neg),
+        },
     };
+    // DPP16 (guide 13.3.9 tables 90-91, PDF pages 276-277): SRC0 comes from another lane of the
+    // same row of 16 (quad permute, row shift left/right, rotate right, mirror, half mirror).
+    // Out of range: BC = 1 writes (inferred: with a source of 0), BC = 0 leaves the lane. An
+    // inactive source lane reads 0 unless FI. BANK_MASK and ROW_MASK disable destination lanes.
+    // Other DPP_CTRL values are refused.
+    let mut dpp_src = [None::<u32>; 64];
+    let mut dpp_write = u64::MAX;
+    if let Some(x) = dpp {
+        let (ctrl, fi, bc, bank, row) = (x >> 8 & 0x1ff, x >> 18 & 1 == 1, x >> 19 & 1 == 1, x >> 24 & 0xf, x >> 28 & 0xf);
+        let exec = w.exec();
+        for n in 0..w.lanes as usize {
+            let c = (ctrl & 0xf) as usize;
+            let from = match ctrl {
+                0..=0xff => Some((n & 0x3c) + (ctrl as usize >> (n % 4 * 2) & 3)),
+                0x101..=0x10f => ((n & 0xf) < 16 - c).then(|| n + c),
+                0x111..=0x11f => ((n & 0xf) >= c).then(|| n - c),
+                0x121..=0x12f => Some(if (n & 0xf) >= c { n - c } else { n + 16 - c }),
+                0x140 => Some((n & !0xf) + 15 - (n & 0xf)),
+                0x141 => Some((n & !7) + 7 - (n & 7)),
+                _ => return refuse(format!("DPP_CTRL {ctrl:#x}")),
+            };
+            let src0 = (srcs[0] - 256) as usize;
+            dpp_src[n] = match from {
+                None if bc => Some(0),
+                None => {
+                    dpp_write &= !(1 << n);
+                    None
+                }
+                Some(s) if exec >> s & 1 == 0 && !fi => Some(0),
+                Some(s) => Some(w.v[src0][s]),
+            };
+            if bank >> (n >> 2 & 3) & 1 == 0 || row >> (n >> 4) & 1 == 0 {
+                dpp_write &= !(1 << n);
+            }
+        }
+    }
     let sel = |x: u32, sel: u32, sext: bool| -> Result<u32, String> {
         let (sh, bits) = match sel {
             0..=3 => (8 * sel, 8),
@@ -1137,7 +1186,8 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             continue;
         }
         let r = |k: usize| -> Result<u32, String> {
-            let x = src(w, i, srcs[k], lane).map(|x| if sign_ok { (x & !((abs >> k & 1) << 31)) ^ ((neg >> k & 1) << 31) } else { x })?;
+            let x = if dpp.is_some() && k == 0 { Ok(dpp_src[lane].unwrap_or(0)) } else { src(w, i, srcs[k], lane) };
+            let x = x.map(|x| if sign_ok { (x & !((abs >> k & 1) << 31)) ^ ((neg >> k & 1) << 31) } else { x })?;
             match sdwa {
                 Some(d) if k < 2 => sel(x, d >> (16 + 8 * k as u32) & 7, d >> (19 + 8 * k as u32) & 1 == 1),
                 _ => Ok(x),
@@ -1365,6 +1415,7 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             return refuse("SDWA sub-dword select on a float operation");
         }
     }
+    let exec = exec & dpp_write;
     let transcendental = matches!(name, "v_rcp_f32" | "v_rsq_f32" | "v_sqrt_f32" | "v_exp_f32" | "v_log_f32" | "v_sin_f32" | "v_cos_f32");
     let mut tainted = if transcendental { u64::MAX } else { 0 };
     for &c in &srcs {
