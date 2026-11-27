@@ -12,7 +12,7 @@
 //! (ours) are replaced by the real objects they stand for.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{Interface, BOOL, GUID, HRESULT, PCSTR, PCWSTR};
@@ -24,6 +24,8 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW, GWL_STYLE, WS_CAPTION};
 
 mod present;
+mod views;
+pub use views::{copy_descriptor, host_slot_of, set_view_ring};
 #[cfg(test)]
 mod tests;
 
@@ -39,6 +41,8 @@ static EXPORTS: &[host::Export] = &[
     host::Export { dll: "d3d12_xs.dll", name: "D3D12XboxCreateDevice", addr: create_device as *const c_void },
     host::Export { dll: "d3d12_xs.dll", name: "D3D12ConfigureVirtualMemoryX", addr: configure_virtual_memory as *const c_void },
     host::Export { dll: "d3d12_xs.dll", name: "D3D12SerializeVersionedRootSignature", addr: serialize_root_signature as *const c_void },
+    // exe: X-241. The six inlined descriptor copies (sites in gfx.patches.txt).
+    host::Export { dll: "site", name: "gfx_copy_record", addr: views::copy_record as *const c_void },
 ];
 
 static WARP: AtomicBool = AtomicBool::new(false);
@@ -155,6 +159,7 @@ fn make_device() -> windows::core::Result<ID3D12Device> {
             host::stop!("gfx: the device has no enhanced barriers (ID3D12Device10): the game's layouts cannot be answered");
         }
         host::log!("gfx: enhanced barriers supported");
+        host::log!("gfx: view descriptor size on this device: {} (the game is answered 32)", dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV));
         if DEBUG_LAYER.load(Relaxed) {
             let routed = step("debug messages into the log", || {
                 let q = dev.cast::<ID3D12InfoQueue1>()?;
@@ -202,6 +207,11 @@ unsafe extern "system" fn create_device(_adapter: *mut c_void, _params: *const c
     host::log!("gfx: the game's window is {:?}", w.0);
     present::set_window(w);
     let o = wrap(Kind::Device, dev);
+    // exe: X-112, X-253
+    // The game reads this byte: when it is set, the game makes its constant-buffer views and its
+    // single descriptor copies through device slots 17 and 24 instead of writing console records
+    // itself, so they reach the host heap.
+    unsafe { *(o as *mut u8).add(0x18) = 1 };
     let _ = DEVICE.compare_exchange(std::ptr::null_mut(), o, AcqRel, Acquire);
     unsafe { *out = o as *mut c_void };
     S_OK
@@ -258,15 +268,21 @@ pub enum Kind {
     Pipeline,
     CmdSig,
     QueryHeap,
+    /// The console's DXGI chain the game walks once: device, adapter, output. Ours alone.
+    DxgiDevice,
+    DxgiAdapter,
+    DxgiOutput,
 }
-const KINDS: usize = 11;
-const ALL: [Kind; KINDS] = [Kind::Device, Kind::Queue, Kind::Allocator, Kind::List, Kind::Fence, Kind::Heap, Kind::Resource, Kind::RootSig, Kind::Pipeline, Kind::CmdSig, Kind::QueryHeap];
-const NAMES: [&str; KINDS] = ["device", "queue", "allocator", "command list", "fence", "descriptor heap", "resource", "root signature", "pipeline", "command signature", "query heap"];
+const KINDS: usize = 14;
+const ALL: [Kind; KINDS] = [Kind::Device, Kind::Queue, Kind::Allocator, Kind::List, Kind::Fence, Kind::Heap, Kind::Resource, Kind::RootSig, Kind::Pipeline, Kind::CmdSig, Kind::QueryHeap,
+    Kind::DxgiDevice, Kind::DxgiAdapter, Kind::DxgiOutput];
+const NAMES: [&str; KINDS] = ["device", "queue", "allocator", "command list", "fence", "descriptor heap", "resource", "root signature", "pipeline", "command signature", "query heap",
+    "DXGI device", "DXGI adapter", "DXGI output"];
 
 // exe: X-112, C-01#3
 /// What the game holds: this header, then a zeroed tail, because the game reads and writes the
-/// console object's own fields in place. Seen: a device's byte at +0x18 (0: the game uses its own
-/// defaults instead of asking a device method); a list's packet write pointer at +0x18 and its end
+/// console object's own fields in place. Seen: a device's byte at +0x18 (set: the game asks device
+/// methods instead of writing descriptor records itself); a list's packet write pointer at +0x18 and its end
 /// at +0x30 (equal, so the game never writes packets into the list itself and always calls the
 /// method), and 32 bytes of state the game stores into a list at +0x544.
 #[repr(C)]
@@ -305,6 +321,10 @@ struct Pre {
     waiting: Mutex<Vec<(u64, Arc<Held>)>>,
     /// Queues: fences this queue waits on before its next execute (`wait_before_next_submits`).
     waits: Mutex<Vec<(ID3D12Fence, u64)>>,
+    /// Heaps: the game address of a placed view heap (0: an ordinary heap).
+    placed: AtomicUsize,
+    /// Resources made at a game address (slot 133): that address, told to `mem` at release.
+    at: AtomicU64,
 }
 const PRE: usize = std::mem::size_of::<Pre>();
 
@@ -313,6 +333,10 @@ fn pre<'a>(o: *mut c_void) -> &'a Pre {
 }
 
 fn wrap(kind: Kind, real: impl Interface) -> *mut Obj {
+    wrap_raw(kind, real.into_raw())
+}
+
+fn wrap_raw(kind: Kind, real: *mut c_void) -> *mut Obj {
     unsafe {
         let base = std::alloc::alloc_zeroed(layout(kind));
         if base.is_null() {
@@ -320,7 +344,7 @@ fn wrap(kind: Kind, real: impl Interface) -> *mut Obj {
         }
         (base as *mut Pre).write(Pre::default());
         let p = base.add(PRE) as *mut Obj;
-        p.write(Obj { vt: table(kind), real: real.into_raw(), refs: AtomicU32::new(1), kind });
+        p.write(Obj { vt: table(kind), real, refs: AtomicU32::new(1), kind });
         p
     }
 }
@@ -447,11 +471,11 @@ fn drain() {
 
 /// A use of a GPU address in the streaming window, told to `stream` before the address's home
 /// is looked up (lane E): a bound buffer range, or a texture made over an address with the
-/// game's 14-word console resource description.
+/// game's resource description (D3D12_RESOURCE_DESC1, X-212).
 #[derive(Clone, Copy, Debug)]
 pub enum GpuUse {
     Buffer { va: u64, len: u64 },
-    Texture { va: u64, desc: [u32; 14] },
+    Texture { va: u64, desc: D3D12_RESOURCE_DESC1 },
 }
 static GPU_USE: OnceLock<(u64, u64, fn(GpuUse))> = OnceLock::new();
 
@@ -518,12 +542,15 @@ fn table(k: Kind) -> *const usize {
 fn build(k: usize) -> Box<[usize]> {
     let mut t: Vec<usize> = match k {
         0 => stops!(0), 1 => stops!(1), 2 => stops!(2), 3 => stops!(3), 4 => stops!(4),
-        5 => stops!(5), 6 => stops!(6), 7 => stops!(7), 8 => stops!(8), 9 => stops!(9), _ => stops!(10),
+        5 => stops!(5), 6 => stops!(6), 7 => stops!(7), 8 => stops!(8), 9 => stops!(9), 10 => stops!(10),
+        11 => stops!(11), 12 => stops!(12), _ => stops!(13),
     };
     t[0] = query_interface as *const () as usize;
     t[1] = add_ref as *const () as usize;
     t[2] = release as *const () as usize;
-    t[6] = set_name as *const () as usize;
+    if k < 11 {
+        t[6] = set_name as *const () as usize;
+    }
     let k = ALL[k];
     let slots: &[(usize, usize)] = match k {
         Kind::Device => &[
@@ -533,6 +560,7 @@ fn build(k: usize) -> Box<[usize]> {
             (14, dev_create_heap as *const () as usize),
             (15, dev_increment_size as *const () as usize),
             (16, dev_create_root_signature as *const () as usize),
+            (17, dev_create_cbv as *const () as usize),
             (18, dev_create_srv as *const () as usize),
             (19, dev_create_uav as *const () as usize),
             (20, dev_create_rtv as *const () as usize),
@@ -543,6 +571,7 @@ fn build(k: usize) -> Box<[usize]> {
             (36, dev_create_fence as *const () as usize),
             (39, dev_create_query_heap as *const () as usize),
             (127, dev_create_committed3 as *const () as usize),
+            (133, dev_create_at as *const () as usize),
             (41, dev_create_command_signature as *const () as usize),
             (48, dev_create_queue_console as *const () as usize),
             (73, dev_create_list_console as *const () as usize),
@@ -576,6 +605,8 @@ fn build(k: usize) -> Box<[usize]> {
             (25, list_set_pipeline as *const () as usize),
             (26, list_barrier as *const () as usize),
             (33, list_compute_root_signature as *const () as usize),
+            (35, list_compute_table as *const () as usize),
+            (36, list_graphics_table as *const () as usize),
             (34, list_graphics_root_signature as *const () as usize),
             (50, list_render_targets as *const () as usize),
             (131, list_cache_control as *const () as usize),
@@ -585,6 +616,9 @@ fn build(k: usize) -> Box<[usize]> {
         Kind::Heap => &[(9, heap_cpu_start as *const () as usize), (10, heap_gpu_start as *const () as usize)],
         Kind::Resource => &[(8, resource_map as *const () as usize), (9, resource_unmap as *const () as usize), (11, resource_gpu_address as *const () as usize)],
         Kind::RootSig | Kind::Pipeline | Kind::CmdSig | Kind::QueryHeap => &[],
+        Kind::DxgiDevice => &[(7, dxgi_get_adapter as *const () as usize)],
+        Kind::DxgiAdapter => &[(7, dxgi_enum_outputs as *const () as usize)],
+        Kind::DxgiOutput => &[(21, dxgi_refresh_rates as *const () as usize)],
     };
     assert_eq!(t.len(), SLOTS);
     for &(s, f) in slots {
@@ -612,7 +646,7 @@ fn note(kind: Kind, riid: *const GUID) {
 // exe: X-111
 fn answers(kind: Kind, g: &GUID) -> bool {
     use windows::core::IUnknown;
-    let common = [IUnknown::IID, ID3D12Object::IID, ID3D12DeviceChild::IID, ID3D12Pageable::IID];
+    let common: &[GUID] = if (kind as usize) < 11 { &[IUnknown::IID, ID3D12Object::IID, ID3D12DeviceChild::IID, ID3D12Pageable::IID] } else { &[IUnknown::IID] };
     let own: &[GUID] = match kind {
         Kind::Device => &[ID3D12Device::IID, ID3D12Device1::IID, ID3D12Device2::IID, ID3D12Device3::IID, ID3D12Device4::IID, ID3D12Device5::IID, ID3D12Device6::IID,
             ID3D12Device7::IID, ID3D12Device8::IID, ID3D12Device9::IID, ID3D12Device10::IID, ID3D12Device11::IID, ID3D12Device12::IID, ID3D12Device13::IID, ID3D12Device14::IID],
@@ -628,6 +662,9 @@ fn answers(kind: Kind, g: &GUID) -> bool {
         Kind::Pipeline => &[ID3D12PipelineState::IID],
         Kind::CmdSig => &[ID3D12CommandSignature::IID],
         Kind::QueryHeap => &[ID3D12QueryHeap::IID],
+        Kind::DxgiDevice => &[IDXGIObject::IID, IDXGIDevice::IID],
+        Kind::DxgiAdapter => &[IDXGIObject::IID, IDXGIAdapter::IID],
+        Kind::DxgiOutput => &[IDXGIObject::IID, IDXGIOutput::IID],
     };
     common.contains(g) || own.contains(g) || MADE_AS.lock().unwrap().contains(&(kind, *g))
 }
@@ -638,6 +675,11 @@ fn answers(kind: Kind, g: &GUID) -> bool {
 unsafe extern "system" fn query_interface(this: *mut c_void, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let g = unsafe { *riid };
     let kind = unsafe { (*(this as *const Obj)).kind };
+    // exe: X-275, X-276, X-277
+    if kind == Kind::Device && g == IDXGIDevice::IID {
+        unsafe { *out = wrap_raw(Kind::DxgiDevice, std::ptr::null_mut()) as *mut c_void };
+        return S_OK;
+    }
     if !answers(kind, &g) {
         host::log!("gfx: a {} was asked for interface {g:?}", NAMES[kind as usize]);
         host::stop!("gfx: QueryInterface for an interface outside the object's family");
@@ -654,7 +696,14 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     let n = unsafe { (*o).refs.fetch_sub(1, AcqRel) } - 1;
     if n == 0 {
         unsafe {
-            drop(windows::core::IUnknown::from_raw((*o).real));
+            if !(*o).real.is_null() {
+                drop(windows::core::IUnknown::from_raw((*o).real));
+            }
+            // Our resource goes first, then mem may reuse its range (lane B).
+            let at = pre(this).at.load(Relaxed);
+            if at != 0 {
+                mem::resource_released(at);
+            }
             let k = (*o).kind;
             let base = (o as *mut u8).sub(PRE);
             std::ptr::drop_in_place(base as *mut Pre);
@@ -668,6 +717,36 @@ unsafe extern "system" fn set_name(this: *mut c_void, name: PCWSTR) -> HRESULT {
         let (v, r) = pc::<ID3D12Object>(this);
         (v.SetName)(r, name)
     }
+}
+
+// --- The console's DXGI chain. -----------------------------------------------------------------
+// exe: X-275, X-276, X-277
+// The game asks its device for IDXGIDevice once at start, then GetAdapter (7), EnumOutputs(0) (7)
+// and a console output method (21) that lists the display's refresh rates; it looks for 120 Hz and
+// otherwise uses its 60 Hz rows.
+
+unsafe extern "system" fn dxgi_get_adapter(_this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    unsafe { *out = wrap_raw(Kind::DxgiAdapter, std::ptr::null_mut()) as *mut c_void };
+    S_OK
+}
+unsafe extern "system" fn dxgi_enum_outputs(_this: *mut c_void, i: u32, out: *mut *mut c_void) -> HRESULT {
+    if i != 0 {
+        return DXGI_ERROR_NOT_FOUND;
+    }
+    unsafe { *out = wrap_raw(Kind::DxgiOutput, std::ptr::null_mut()) as *mut c_void };
+    S_OK
+}
+
+static REFRESH_RATES: host::Counter = host::Counter::new("gfx: display refresh rates asked (answered with none: the game takes its 60 Hz rows)");
+
+/// Output slot 21 (GetDisplayModeList1 by shape: DXGI_MODE_DESC1 records, the rate numerator at +8). No
+/// list is given, so the game keeps 60 Hz: the swap chain's pacing is ours either way.
+unsafe extern "system" fn dxgi_refresh_rates(_this: *mut c_void, _format: u32, _flags: u32, count: *mut u32, _records: *mut c_void) -> HRESULT {
+    REFRESH_RATES.hit();
+    if !count.is_null() {
+        unsafe { *count = 0 };
+    }
+    S_OK
 }
 
 // --- Device. --------------------------------------------------------------------------------
@@ -746,6 +825,7 @@ unsafe extern "system" fn dev_create_list_console(this: *mut c_void, desc: *cons
         let hr = give(Kind::List, r, out, "a command list");
         if hr.is_ok() {
             opened(*out);
+            set_heaps(*out);
         }
         hr
     }
@@ -757,24 +837,68 @@ unsafe extern "system" fn dev_create_heap(this: *mut c_void, desc: *const D3D12_
     let mut d = unsafe { *desc };
     d.NodeMask = 0;
     host::log!("gfx: descriptor heap of type {} with {} slots, flags {}", d.Type.0, d.NumDescriptors, d.Flags.0);
-    if d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && d.NumDescriptors > 1_000_000 {
-        host::stop!("gfx: a view heap past the driver's 1,000,000 slots: the game-slot to host-slot remap is not written");
+    if d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && d.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE && d.NumDescriptors > 1_000_000 {
+        // exe: X-231, X-252
+        // The game steers the runtime's allocation for this heap to its own memory: ask the way
+        // the console runtime does (attributes: the descriptor-heap allocator, 0x80, kind 4), and
+        // the game's callback answers its address.
+        let bytes = d.NumDescriptors as usize * views::RECORD;
+        let base = mem::xmem_alloc(bytes, (0x80 << 16) | 4) as usize;
+        if base == 0 {
+            host::stop!("gfx: the game's allocation hook gave no memory for its view heap");
+        }
+        host::log!("gfx: the placed view heap's memory from the game's hook: {base:#x}, {bytes} bytes");
+        return unsafe { make_placed(this, &d, base, out) };
     }
     let dev = unsafe { typed::<ID3D12Device>(this) };
     let r = unsafe { dev.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&d) };
     if let Ok(h) = &r {
+        if d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && d.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE {
+            let _ = SAMPLERS.compare_exchange(std::ptr::null_mut(), h.as_raw(), AcqRel, Acquire);
+        }
         let start = unsafe { h.GetCPUDescriptorHandleForHeapStart() }.ptr;
-        let size = unsafe { dev.GetDescriptorHandleIncrementSize(d.Type) } as usize * d.NumDescriptors as usize;
-        HEAPS.lock().unwrap().push((start, start + size));
+        let real = unsafe { dev.GetDescriptorHandleIncrementSize(d.Type) } as usize;
+        let step = game_step(d.Type, real);
+        HEAPS.lock().unwrap().push(Range { start, end: start + step * d.NumDescriptors as usize, step, real });
     }
     unsafe { give(Kind::Heap, r, out, "a descriptor heap") }
 }
 
 // exe: X-117, C-01#8
-/// The game's descriptor handles are the real ones for now: a heap's start, plus slot times this.
+/// The game's view heap placed at its own memory (X-231): a heap object whose starts are the
+/// game's address, over the host heap beside it.
+#[allow(dead_code)]
+unsafe fn make_placed(this: *mut c_void, d: &D3D12_DESCRIPTOR_HEAP_DESC, base: usize, out: *mut *mut c_void) -> HRESULT {
+    match views::make(unsafe { typed::<ID3D12Device>(this) }, base, d.NumDescriptors as usize) {
+        Ok(v) => {
+            let end = base + d.NumDescriptors as usize * views::RECORD;
+            match RING_HINTS.lock().unwrap().iter().find(|&&a| (base..end).contains(&(a as usize))) {
+                Some(&a) => views::set_view_ring(a as usize, end - a as usize),
+                None => host::log!("gfx: no buffer marks the view table's ring yet"),
+            }
+            let o = wrap(Kind::Heap, v.host.clone());
+            pre(o as *mut c_void).placed.store(base, Relaxed);
+            unsafe { *out = o as *mut c_void };
+            S_OK
+        }
+        Err(e) => {
+            host::log!("gfx: the host view heap failed: {e}");
+            e.code()
+        }
+    }
+}
+
+// exe: X-241
+/// The increment the game is told. View records are the console's 32 bytes (the game copies them at
+/// slot * 32 and sizes its own table with this); a device's real size may differ (WARP's is 64),
+/// so game handles in view heaps are translated slot by slot. Other heap types use the real size.
+fn game_step(ty: D3D12_DESCRIPTOR_HEAP_TYPE, real: usize) -> usize {
+    if ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV { views::RECORD } else { real }
+}
+
 unsafe extern "system" fn dev_increment_size(this: *mut c_void, ty: D3D12_DESCRIPTOR_HEAP_TYPE) -> u32 {
     if ty.0 < 4 {
-        unsafe { typed::<ID3D12Device>(this).GetDescriptorHandleIncrementSize(ty) }
+        game_step(ty, unsafe { typed::<ID3D12Device>(this).GetDescriptorHandleIncrementSize(ty) } as usize) as u32
     } else {
         // The game asks for a fifth heap type at start and keeps no answer.
         host::stub!("gfx: increment size of console heap type 4 (answered 0)");
@@ -789,44 +913,139 @@ unsafe extern "system" fn dev_create_root_signature(this: *mut c_void, node: u32
     unsafe { give(Kind::RootSig, typed::<ID3D12Device>(this).CreateRootSignature::<ID3D12RootSignature>(0, b), out, "a root signature") }
 }
 
-/// The CPU ranges of the descriptor heaps the game made through us (slot 14).
-static HEAPS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// A descriptor heap the game made through us (slot 14): its real start, the end of its game
+/// handles, the game's step and the real one.
+struct Range {
+    start: usize,
+    end: usize,
+    step: usize,
+    real: usize,
+}
+static HEAPS: Mutex<Vec<Range>> = Mutex::new(Vec::new());
+
+/// The real handle behind a game handle in one of our ordinary heaps.
+fn in_heaps(h: usize) -> Option<usize> {
+    HEAPS.lock().unwrap().iter().find(|r| (r.start..r.end).contains(&h)).map(|r| r.start + (h - r.start) / r.step * r.real)
+}
 
 // exe: C-01#8
 /// A descriptor handle must be inside one of our heaps. The game's big view table is its own
 /// memory (sized from our increment, never made through slot 14): a handle there is a game slot,
 /// and the game-slot to host-slot remap (PLAN section 6) is not written yet.
-fn ours(h: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    if !HEAPS.lock().unwrap().iter().any(|&(a, b)| (a..b).contains(&h.ptr)) {
-        host::log!("gfx: descriptor handle {:#x} is in none of our heaps", h.ptr);
-        host::stop!("gfx: a view written into the game's own descriptor memory: the game-slot remap is not written");
+fn dest(h: D3D12_CPU_DESCRIPTOR_HANDLE) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    if let Some(r) = in_heaps(h.ptr) {
+        return D3D12_CPU_DESCRIPTOR_HANDLE { ptr: r };
+    }
+    if let Some(r) = views::get().and_then(|v| v.host_cpu(h.ptr)) {
+        return r;
+    }
+    host::log!("gfx: descriptor handle {:#x} is in none of our heaps", h.ptr);
+    host::stop!("gfx: a descriptor handle outside our heaps and the game's view table");
+}
+
+/// A write at a game handle in the view table, shown to the card when the writing call ends.
+struct Shown(usize);
+impl Drop for Shown {
+    fn drop(&mut self) {
+        if in_heaps(self.0).is_none() {
+            if let (Some(v), Some(dev)) = (views::get(), device()) {
+                v.publish(&dev, self.0);
+            }
+        }
+    }
+}
+
+/// The shader-visible sampler heap the game made (its tables bind real handles, X-235).
+static SAMPLERS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Direct3D 12 binds tables only from the heaps set on the list: the host view heap and the
+/// game's shader-visible sampler heap, set at each list's start (the console has no such call).
+fn set_heaps(list: *mut c_void) {
+    let mut heaps: Vec<*mut c_void> = Vec::new();
+    if let Some(v) = views::get() {
+        heaps.push(v.host.as_raw());
+    }
+    let s = SAMPLERS.load(Acquire);
+    if !s.is_null() {
+        heaps.push(s);
+    }
+    if heaps.is_empty() {
+        return;
+    }
+    unsafe {
+        let (v, r) = pc::<List>(list);
+        if (v.base__.GetType)(r) != D3D12_COMMAND_LIST_TYPE_COPY {
+            (v.SetDescriptorHeaps)(r, heaps.len() as u32, heaps.as_ptr());
+        }
     }
 }
 
 // exe: C-01#14
+static CBVS: host::Counter = host::Counter::new("gfx: constant-buffer views made as Direct3D 12 CBVs");
+static CBVS_RAW: host::Counter = host::Counter::new("gfx: constant-buffer views off the 256-byte line, made as raw buffer views");
+
+// exe: X-254
+/// Slot 17: (desc {u64 address, u32 bytes}, dest). The address's home gives the real buffer. On
+/// Direct3D 12's 256-byte line it is a CBV; otherwise (plan section 6) a raw buffer view over the
+/// home, which the converted shaders read with buffer loads.
+unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u32), h: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let _shown = Shown(h.ptr);
+    let h = dest(h);
+    let dev = unsafe { typed::<ID3D12Device>(this) };
+    let (addr, bytes) = if desc.is_null() { (0, 0) } else { unsafe { *desc } };
+    if addr == 0 {
+        return unsafe { dev.CreateConstantBufferView(None, h) };
+    }
+    let Some(home) = mem::home(addr) else {
+        host::log!("gfx: constant buffer at {addr:#x} ({bytes} bytes) has no home");
+        host::stop!("gfx: a constant buffer at an address with no home");
+    };
+    if home.gpu % 256 == 0 {
+        CBVS.hit();
+        let d = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: home.gpu, SizeInBytes: bytes.div_ceil(256) * 256 };
+        unsafe { dev.CreateConstantBufferView(Some(&d), h) };
+    } else if home.offset % 16 == 0 {
+        CBVS_RAW.hit();
+        let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: home.offset / 4, NumElements: bytes.div_ceil(4), StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+        };
+        unsafe { dev.CreateShaderResourceView(&home.resource, Some(&d), h) };
+    } else {
+        host::log!("gfx: constant buffer at {addr:#x} ({bytes} bytes), home offset {:#x}", home.offset);
+        host::stop!("gfx: a constant buffer off the 16-byte line: the converted shader's offset is not agreed yet");
+    }
+}
+
 unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    ours(h);
+    let _shown = Shown(h.ptr);
+    let h = dest(h);
     unsafe {
         let (v, r) = pc::<ID3D12Device>(this);
         (v.CreateShaderResourceView)(r, real_of(res), desc, h)
     }
 }
 unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    ours(h);
+    let _shown = Shown(h.ptr);
+    let h = dest(h);
     unsafe {
         let (v, r) = pc::<ID3D12Device>(this);
         (v.CreateUnorderedAccessView)(r, real_of(res), real_of(counter), desc, h)
     }
 }
 unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_RENDER_TARGET_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    ours(h);
+    let _shown = Shown(h.ptr);
+    let h = dest(h);
     unsafe {
         let (v, r) = pc::<ID3D12Device>(this);
         (v.CreateRenderTargetView)(r, real_of(res), desc, h)
     }
 }
 unsafe extern "system" fn dev_create_dsv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_DEPTH_STENCIL_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    ours(h);
+    let _shown = Shown(h.ptr);
+    let h = dest(h);
     unsafe {
         let (v, r) = pc::<ID3D12Device>(this);
         (v.CreateDepthStencilView)(r, real_of(res), desc, h)
@@ -834,9 +1053,21 @@ unsafe extern "system" fn dev_create_dsv(this: *mut c_void, res: *mut c_void, de
 }
 // exe: C-01#14
 unsafe extern "system" fn dev_copy_descriptors_simple(this: *mut c_void, n: u32, dst: D3D12_CPU_DESCRIPTOR_HANDLE, src: D3D12_CPU_DESCRIPTOR_HANDLE, ty: D3D12_DESCRIPTOR_HEAP_TYPE) {
-    ours(dst);
-    ours(src);
-    unsafe { typed::<ID3D12Device>(this).CopyDescriptorsSimple(n, dst, src, ty) }
+    let dev = unsafe { typed::<ID3D12Device>(this) };
+    let in_table = |h: D3D12_CPU_DESCRIPTOR_HANDLE| in_heaps(h.ptr).is_none() && views::get().is_some_and(|v| v.host_cpu(h.ptr).is_some());
+    if !in_table(dst) && !in_table(src) {
+        let (d, s) = (dest(dst), dest(src));
+        return unsafe { dev.CopyDescriptorsSimple(n, d, s, ty) };
+    }
+    // Game slots are not contiguous on the host: one at a time, at the game's step.
+    let step = game_step(ty, (unsafe { dev.GetDescriptorHandleIncrementSize(ty) }) as usize);
+    let (sd, ss) = (step, step);
+    for i in 0..n as usize {
+        let _shown = Shown(dst.ptr + i * sd);
+        let d = dest(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dst.ptr + i * sd });
+        let s = dest(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: src.ptr + i * ss });
+        unsafe { dev.CopyDescriptorsSimple(1, d, s, ty) };
+    }
 }
 
 // exe: X-113
@@ -913,6 +1144,70 @@ unsafe extern "system" fn dev_create_committed3(this: *mut c_void, props: *const
     S_OK
 }
 
+/// exe: X-216
+/// The game makes one buffer over its graphics heap from the view table's ring onward (flag
+/// 0x20000), before the view table: its address is where the ring starts.
+static RING_HINTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+static MADE_AT: host::Counter = host::Counter::new("gfx: resources made at a game address (slot 133)");
+
+// exe: X-210, X-212, X-214, X-216, X-217
+/// Slot 133: (GPU address, description 1, layout, clear, riid, out): a resource at a game address.
+/// Its home comes from `mem` by its flags (plan section 5): a target or shader-written resource is
+/// made on the card and registered as the address's home; anything else is placed in the upload
+/// heap mem moved the range onto; an address outside the placeholder area keeps the home it has.
+unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const D3D12_RESOURCE_DESC1, layout: D3D12_BARRIER_LAYOUT, clear: *const D3D12_CLEAR_VALUE, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    note(Kind::Resource, riid);
+    MADE_AT.hit();
+    let d = pc_desc1(unsafe { &*desc });
+    let dev: ID3D12Device10 = match unsafe { typed::<ID3D12Device>(this) }.cast() {
+        Ok(d) => d,
+        Err(e) => return e.code(),
+    };
+    let len = unsafe { dev.GetResourceAllocationInfo2(0, 1, &d, None) }.SizeInBytes;
+    if let Some(&(lo, hi, f)) = GPU_USE.get() {
+        if (lo..hi).contains(&va) {
+            f(if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { GpuUse::Buffer { va, len: d.Width } } else { GpuUse::Texture { va, desc: d } });
+        }
+    }
+    let mut real = std::ptr::null_mut();
+    let hr = match mem::resource_made(va, len, d.Flags) {
+        mem::ResourceHome::Card => {
+            let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut real) };
+            if hr.is_ok() {
+                mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
+            }
+            hr
+        }
+        mem::ResourceHome::Upload { heap, offset, .. } => unsafe {
+            (Interface::vtable(&dev).CreatePlacedResource2)(dev.as_raw(), heap.as_raw(), offset, &d, layout, clear, 0, std::ptr::null(), &ID3D12Resource::IID, &mut real)
+        },
+        mem::ResourceHome::InPlace => match mem::home(va) {
+            // The game's one buffer over a whole home (the graphics heap's, X-216) is that home's buffer.
+            Some(h) if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && unsafe { h.resource.GetDesc() }.Width == d.Width => {
+                real = h.resource.into_raw();
+                S_OK
+            }
+            h => {
+                host::log!("gfx: resource at {va:#x}, {len} bytes, dim {} flags {:#x}: home {:?}", d.Dimension.0, d.Flags.0, h.map(|h| (h.offset, h.contiguous)));
+                host::stop!("gfx: a resource at a game address with no home of its own (not in the placeholder area, not a whole home)");
+            }
+        },
+    };
+    if hr.is_err() {
+        host::log!("gfx: resource at {va:#x} failed {hr:?}: dim {} {}x{}x{} format {} flags {:#x} layout {}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Flags.0, layout.0);
+        return hr;
+    }
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && unsafe { (*desc).Flags.0 } & 0x20000 != 0 {
+        RING_HINTS.lock().unwrap().push(va);
+    }
+    let o = wrap(Kind::Resource, unsafe { ID3D12Resource::from_raw(real) });
+    pre(o as *mut c_void).at.store(va, Relaxed);
+    unsafe { *out = o as *mut c_void };
+    S_OK
+}
+
 /// Slot 39, CreateQueryHeap: the device setup makes its timestamp heaps here.
 unsafe extern "system" fn dev_create_query_heap(this: *mut c_void, desc: *const D3D12_QUERY_HEAP_DESC, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     note(Kind::QueryHeap, riid);
@@ -964,6 +1259,9 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
     let fence = q.fence.get().unwrap();
     unsafe {
         let (v, r) = pc::<ID3D12CommandQueue>(this);
+        // The graphics heap's chunks handed out since the last submit, copied to their ring places
+        // first; they belong to the value signalled after these lists (lane B).
+        mem::ring_flush(fence, q.signalled.load(Relaxed) + 1);
         for (f, value) in std::mem::take(&mut *q.waits.lock().unwrap()) {
             let hr = (v.Wait)(r, f.as_raw(), value);
             if hr.is_err() {
@@ -1040,9 +1338,18 @@ unsafe extern "system" fn fence_signal(this: *mut c_void, value: u64) -> HRESULT
 // exe: C-01#16
 /// Slots 9 and 10: the console returns the handle in a register, not through a buffer.
 unsafe extern "system" fn heap_cpu_start(this: *mut c_void) -> usize {
+    let placed = pre(this).placed.load(Relaxed);
+    if placed != 0 {
+        return placed;
+    }
     unsafe { typed::<ID3D12DescriptorHeap>(this).GetCPUDescriptorHandleForHeapStart().ptr }
 }
 unsafe extern "system" fn heap_gpu_start(this: *mut c_void) -> u64 {
+    // The placed heap's GPU handles are its game addresses (handle = CPU handle + 0).
+    let placed = pre(this).placed.load(Relaxed);
+    if placed != 0 {
+        return placed as u64;
+    }
     unsafe { typed::<ID3D12DescriptorHeap>(this).GetGPUDescriptorHandleForHeapStart().ptr }
 }
 unsafe extern "system" fn resource_map(this: *mut c_void, sub: u32, range: *const D3D12_RANGE, out: *mut *mut c_void) -> HRESULT {
@@ -1093,10 +1400,14 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     p.held.lock().unwrap().clear();
     p.compute_root.store(std::ptr::null_mut(), Relaxed);
     p.pipeline.store(pipeline, Relaxed);
-    unsafe {
+    let hr = unsafe {
         let (v, r) = pc::<List>(this);
         (v.Reset)(r, real_of(alloc), real_of(pipeline))
+    };
+    if hr.is_ok() {
+        set_heaps(this);
     }
+    hr
 }
 unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, first: u32, first_inst: u32) {
     unsafe {
@@ -1211,6 +1522,27 @@ unsafe extern "system" fn list_graphics_root_signature(this: *mut c_void, s: *mu
     }
 }
 // exe: C-01#17
+/// A bound table's handle: a game view-table address becomes its host range; a sampler table's
+/// handle is already a real one.
+fn table_handle(h: u64) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+    views::get().and_then(|v| v.host_table(h)).unwrap_or(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: h })
+}
+// exe: X-230, X-240
+/// Slots 35/36, SetCompute/GraphicsRootDescriptorTable(root, handle): the path the game takes
+/// whenever the list's packet buffer is full, which ours always is.
+unsafe extern "system" fn list_compute_table(this: *mut c_void, root: u32, h: u64) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.SetComputeRootDescriptorTable)(r, root, table_handle(h))
+    }
+}
+unsafe extern "system" fn list_graphics_table(this: *mut c_void, root: u32, h: u64) {
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.SetGraphicsRootDescriptorTable)(r, root, table_handle(h))
+    }
+}
+
 unsafe extern "system" fn list_render_targets(this: *mut c_void, n: u32, rts: *const D3D12_CPU_DESCRIPTOR_HANDLE, single: BOOL, ds: *const D3D12_CPU_DESCRIPTOR_HANDLE) {
     unsafe {
         let (v, r) = pc::<List>(this);

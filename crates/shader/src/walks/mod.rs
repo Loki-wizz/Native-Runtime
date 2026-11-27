@@ -13,8 +13,12 @@
 //! committed hit plus `rt`'s per-instance and per-geometry tables.
 //!
 //! This module is the recogniser: per program, its walk sites, each site's instance-mask test
-//! (the mask the ray query passes) and its hit form (first accepted hit, or closest). The
-//! emitter follows once the lifter carries compute programs with control flow.
+//! (the mask the ray query passes) and its hit form (first accepted hit, or closest). `emit`
+//! writes a region as a ray query; `Site::ray` names its ray registers, the outputs are named by
+//! hand until the lifter gives the live-out list.
+
+mod emit;
+pub use emit::{emit, Region, DECLS};
 
 use crate::isa::{Enc, Inst};
 use std::collections::BTreeSet;
@@ -58,6 +62,18 @@ pub struct Site {
     /// The bottom-level loop (first, last instruction offset).
     pub inner: (u32, u32),
     pub hit: Hit,
+    pub ray: Option<Ray>,
+}
+
+/// The world-space ray the walk starts from: registers as they stand at `entry` (the head of the
+/// outermost loop holding the site), read by the walk's first intersect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ray {
+    pub entry: u32,
+    pub origin: [Reg; 3],
+    pub dir: [Reg; 3],
+    /// Maximum distance in; the accepted distance out.
+    pub extent: Reg,
 }
 
 fn name(i: &Inst) -> &'static str {
@@ -179,9 +195,36 @@ pub fn sites(code: &[Inst]) -> Vec<Site> {
             bvh.iter().map(|&b| code[b].off).find(|&o| o > i.off).and_then(inner_of)
         };
         let Some(inner) = inner else { continue };
-        out.push(Site { at: i.off, vector, test, mask, inner, hit: hit_form(code, inner) });
+        out.push(Site { at: i.off, vector, test, mask, inner, hit: hit_form(code, inner), ray: ray(code, &lp, i.off, vector) });
     }
     out
+}
+
+/// The walk's ray: the first intersect of the walk loop (the outermost loop holding the site and
+/// only its own intersects: two for a wave-uniform walk, one per-lane) reads extent, origin and
+/// direction (after the node pointer, 64-bit in the `bvh64` form). Origin and direction are the
+/// registers holding the world-space ray through the loop: those the intersect reads when
+/// nothing in the loop writes them before it, else the world copy a per-lane walk restores.
+fn ray(code: &[Inst], lp: &[(u32, u32)], site: u32, vector: bool) -> Option<Ray> {
+    let own = |&(t, b): &(u32, u32)| t <= site && site <= b && (1..=2 - vector as usize).contains(&code.iter().filter(|i| is_bvh(i) && (t..=b).contains(&i.off)).count());
+    let (t, b) = lp.iter().copied().filter(own).max_by_key(|&(t, b)| b - t)?;
+    let first = code.iter().find(|i| is_bvh(i) && (t..=b).contains(&i.off))?;
+    let a = mimg_addresses(first);
+    let k = if name(first).contains("64") { 2 } else { 1 };
+    let writes = |r: Reg, range: std::ops::Range<u32>| code.iter().filter(move |i| range.contains(&i.off) && dest(i) == Some(r));
+    // A per-lane walk moves the ray into an instance's space and back: before the intersect it
+    // selects `v_cndmask r, r, w`, where w (never written in the loop) is the world-space ray.
+    let world = |r: Reg| -> Option<Reg> {
+        let pre: Vec<&Inst> = writes(r, t..first.off).collect();
+        if pre.is_empty() {
+            return Some(r);
+        }
+        let w = pre.iter().map(|i| cndmask(i).and_then(|(x, y, _)| [(x, y), (y, x)].into_iter().find(|&(s, _)| s == r).map(|(_, w)| w))).collect::<Option<BTreeSet<Reg>>>()?;
+        let w = *w.iter().next().filter(|_| w.len() == 1)?;
+        (w >= V && writes(w, t..b + 1).next().is_none()).then_some(w)
+    };
+    let three = |j: usize| -> Option<[Reg; 3]> { Some([world(a[j])?, world(a[j + 1])?, world(a[j + 2])?]) };
+    Some(Ray { entry: t, origin: three(k + 1)?, dir: three(k + 4)?, extent: a[k] })
 }
 
 /// The instance word (id in bits 23:0, mask in 31:24) is the first dword of a load at instance
@@ -336,6 +379,7 @@ mod tests {
         let mut computed = 0;
         let mut first = 0;
         let mut closest = 0;
+        let mut rays = 0;
         for (key, code) in &progs {
             i32w += code.iter().filter(|i| name(i) == "image_bvh_intersect_ray").count();
             i64w += code.iter().filter(|i| name(i) == "image_bvh64_intersect_ray").count();
@@ -355,14 +399,21 @@ mod tests {
                     Hit::Closest => closest += 1,
                     Hit::Other => {}
                 }
+                rays += s.ray.is_some() as usize;
+                if std::env::var_os("WALKS_DUMP").is_some() {
+                    eprintln!("ray\t{key}\t{:x}\t{:?}", s.at, s.ray);
+                }
             }
         }
-        eprintln!("sites {n} (vector {vector}), masks known {known} computed {computed}, hits first {first} closest {closest}");
+        eprintln!("sites {n} (vector {vector}), masks known {known} computed {computed}, hits first {first} closest {closest}, rays {rays}");
         // Every intersect belongs to exactly one site: two per wave-uniform site, one per lane walk.
         assert_eq!(2 * (n - vector), i32w);
         assert_eq!(vector, i64w);
         assert_eq!(known + computed, n);
         // The hit form is a pattern reading; both forms must occur (each can fire).
         assert!(first > 0 && closest > 0);
+        // Rays found at 305 of 319 wave-uniform and 72 of 78 per-lane sites; the other 20 write
+        // the ray in the loop some other way (WALKS_DUMP lists them).
+        assert_eq!(rays, 377);
     }
 }

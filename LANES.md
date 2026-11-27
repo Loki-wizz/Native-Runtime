@@ -27,6 +27,9 @@ The orchestrator sees the first 400 characters of the last message of your turn.
 - Name the ledger id wherever a fact from the exe is used: beside each entry of a sites file, and in code as a comment `// exe: X-123`. Ids are not addresses and may be in the repository.
 - A commit may rest on an inferred fact if its id is named. The orchestrator lists the ids at each merge; lane X verifies them in the order the next gate needs them; no gate counts as passed while a fact on its path is unverified. A fact found wrong goes to its lane and the orchestrator at once.
 
+## Sites files are shared and unversioned: park, do not publish
+`scratch\port\sites\` is read by every run of every lane and by the orchestrator's card runs, and it is outside git, so it can get ahead of `main`. A new or changed file that code on `main` cannot yet read (a new patch site, a new hook export, a new line format) is written as `<name>.after-merge` beside the live file. The orchestrator's train renames every parked file to its live name right after it has merged all lanes. For your own runs before that, copy the folder and point `VICTORY_SITES` at your copy. Never edit a live file in a way the code on `main` cannot read.
+
 ## What never enters this repository
 - Game files, bytes from them, decompiler output, byte patterns, addresses or offsets in the game's code or data. Not in code, comments, tests or commit messages.
 - Game-derived data our code needs at run time (patch sites with their hashes, addresses, constant tables carried over as data) lives in `host::paths::sites_dir()`, one file per crate, loaded at run time. Notes go in `scratch\port\`.
