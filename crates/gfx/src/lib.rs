@@ -3604,7 +3604,9 @@ unsafe extern "system" fn list_clear_depth(this: *mut c_void, h: D3D12_CPU_DESCR
 /// Slot 52, ClearRenderTargetView(handle, colour, rect count, rects).
 unsafe extern "system" fn list_clear_target(this: *mut c_void, h: D3D12_CPU_DESCRIPTOR_HANDLE, colour: *const [f32; 4], n: u32, rects: *const RECT) {
     let _ours = crate::ours();
-    CLEARS.hit();
+    if CLEARS.hit() <= 4 && !colour.is_null() {
+        host::log!("gfx: target clear {} to {:?} ({n} rects)", CLEARS.get(), unsafe { *colour });
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.ClearRenderTargetView)(r, dest(h), colour as *const f32, n, rects)
