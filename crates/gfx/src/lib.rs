@@ -2170,6 +2170,27 @@ fn wait_gate(at: usize, value: u64) {
     host::meter::count("gfx: gate wait, microseconds", start.elapsed().as_micros() as u64, false);
 }
 
+/// The game's return addresses above ours, for the log.
+#[inline(always)]
+fn callers() -> Vec<usize> {
+    // The exe has no unwind tables registered, so past the first game frame: words on the stack
+    // above ours that look like the exe's code addresses (a scan, for the log only).
+    let mut f = [std::ptr::null_mut(); 1];
+    unsafe { windows::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(1, &mut f, None) };
+    let mut out = vec![f[0] as usize];
+    let here = &f as *const _ as usize;
+    for k in 0..256 {
+        let w = unsafe { std::ptr::read_volatile((here + k * 8) as *const usize) };
+        if (0x1_4000_1000..0x1_4700_0000).contains(&w) && !out.contains(&w) {
+            out.push(w);
+            if out.len() == 6 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 static LIST_MARKERS: host::Counter = host::Counter::new("gfx: GPU breadcrumb markers (list slot 71; not written: nothing reads them)");
 static LIST_TIMESTAMPS: host::Counter = host::Counter::new("gfx: end-of-pipe timestamps to a game address (list slot 72)");
 
@@ -2767,8 +2788,8 @@ unsafe extern "system" fn resource_map(this: *mut c_void, sub: u32, range: *cons
         let r = (!range.is_null()).then(|| unsafe { ((*range).Begin, (*range).End) });
         let arm = if p.streamed.load(Relaxed) { "streamed" } else if p.own_home.load(Relaxed) != 0 { "in-place (own card home)" } else if p.at.load(Relaxed) != 0 { "at an address (card or upload placed)" } else if p.hooked.load(Relaxed) != 0 { "committed (hooked memory)" } else { "committed" };
         let d = p.game_desc.get().map(|g| g.0).unwrap_or_else(|| unsafe { typed::<ID3D12Resource>(this).GetDesc() });
-        host::log!("gfx: the processor maps a texture (subresource {sub}, range {r:x?}, from {:#x}) at a game address {:#x}: made {arm}; game desc dim {} {}x{}x{} levels {} format {} layout {:#x} flags {:#x}",
-            caller(), p.at.load(Relaxed), d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0, d.Flags.0);
+        host::log!("gfx: the processor maps a texture (subresource {sub}, range {r:x?}, from {:x?}) at a game address {:#x}: made {arm}; game desc dim {} {}x{}x{} levels {} format {} layout {:#x} flags {:#x}",
+            callers(), p.at.load(Relaxed), d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0, d.Flags.0);
         host::stop!("gfx: the processor maps a texture (its bytes are at the console's XG offsets: a conversion is needed, X-393)");
     }
     // A split resource is the game's own memory where the processor reaches it.
