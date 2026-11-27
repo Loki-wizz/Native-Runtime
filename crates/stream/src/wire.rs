@@ -195,7 +195,7 @@ mod tests {
             z.extend_from_slice(&(!(c.len() as u16)).to_le_bytes());
             z.extend_from_slice(c);
         }
-        z.extend_from_slice(&crate::inflate::adler32(&data).to_be_bytes());
+        z.extend_from_slice(&host::inflate::adler32(&data).to_be_bytes());
         let list = [p[1], p[2]];
         let r = crate::dstorage::Request::to_page_list(1 | 1 << 21 | 1 << 22, list.as_ptr() as u64, 0x100, data.len() as u32, z.as_ptr() as u64, z.len() as u32);
         assert_eq!(crate::dstorage::run_now(&r), 0);

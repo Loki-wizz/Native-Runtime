@@ -3,7 +3,6 @@
 pub mod bcpack;
 pub mod card;
 pub mod dstorage;
-pub mod inflate;
 pub mod layout;
 pub mod pool;
 pub mod wire;
@@ -113,7 +112,7 @@ mod real {
             let src = c.source();
             let mut dst = vec![0u8; c.dst_len];
             let t = std::time::Instant::now();
-            let r = super::inflate::zlib(&src, &mut dst);
+            let r = host::inflate::zlib(&src, &mut dst);
             took += t.elapsed();
             assert_eq!(r, Ok((c.src_len, c.dst_len)), "{} {} at {}", c.kind, c.file.display(), c.offset);
             bytes_in += c.src_len;
@@ -162,7 +161,7 @@ mod real {
                     continue;
                 }
                 // A false header fails to decode or fails its checksum; zlib() checks both.
-                if let Ok((_, n)) = super::inflate::zlib(&src[at..], &mut dst) {
+                if let Ok((_, n)) = host::inflate::zlib(&src[at..], &mut dst) {
                     good += 1;
                     bytes += n;
                 }
