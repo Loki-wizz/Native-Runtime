@@ -601,7 +601,7 @@ fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
                 crate::stop_now(&format!("host: site {}: inline-call needs an export name", s.name))
             };
             // The extended state must fit the 4 KiB the stub keeps for it.
-            let xsave = unsafe { std::arch::x86_64::__cpuid_count(0xd, 0) }.ebx;
+            let xsave = std::arch::x86_64::__cpuid_count(0xd, 0).ebx;
             if xsave > 0x1000 {
                 crate::stop_now(&format!("host: this processor's extended state is {xsave} bytes; inline calls keep 4096"));
             }
@@ -610,7 +610,7 @@ fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
             }
             let mut info = vec![site_export(name), regs.len()];
             for r in regs {
-                match SAVED.iter().position(|x| x == r) {
+                match SAVED.iter().position(|x| x.eq_ignore_ascii_case(r)) {
                     Some(i) => info.push(i),
                     None => crate::stop_now(&format!("host: site {}: register {r} is not one of {SAVED:?}", s.name)),
                 }
