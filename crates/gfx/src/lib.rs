@@ -2061,12 +2061,12 @@ fn worker(q: *mut c_void) -> &'static Worker {
 }
 
 /// Whether the queue has work held on its worker (later work must follow it).
-fn queued_work(q: *mut c_void) -> bool {
+pub(crate) fn queued_work(q: *mut c_void) -> bool {
     pre(q).worker.get().is_some_and(|w| w.pending.load(Acquire) > 0)
 }
 
 /// Run `f` now, or (when `hold` or something is held already) on the queue's worker, in order.
-fn in_order(q: *mut c_void, hold: bool, f: impl FnOnce() + Send + 'static) {
+pub(crate) fn in_order(q: *mut c_void, hold: bool, f: impl FnOnce() + Send + 'static) {
     if !hold && !queued_work(q) {
         return f();
     }

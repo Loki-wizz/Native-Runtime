@@ -135,9 +135,6 @@ struct Plane {
 // exe: X-124
 /// Queue slot 32: (plane count, planes, parameters).
 pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes: *const u8, _params: *const c_void) -> HRESULT {
-    // ponytail: behind a held submit the present waits here (ours, metered); keeping it on the
-    // queue's worker needs the planes copied out of the game's call.
-    crate::drain_queue(queue);
     if n == 0 {
         EMPTY_PRESENTS.hit();
         return S_OK;
@@ -158,6 +155,27 @@ pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes:
         host::log!("gfx: first present: {n} plane, {} resource, rect {},{} {}x{}, surface {}x{} format {}, color space {}",
             p.resource_count, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, desc.Width, desc.Height, desc.Format.0, p.color_space);
     }
+    // Behind a held submit (a gate, list slot 74) the present follows it on the queue's worker,
+    // with what it needs copied out of the game's call; the game's call returns at once.
+    if crate::queued_work(queue) {
+        let (q, s) = (queue as usize, surface as usize);
+        DEFERRED_PRESENTS.hit();
+        crate::in_order(queue, false, move || {
+            let hr = present_now(q as *mut c_void, s as *mut c_void, rect);
+            if hr.is_err() {
+                host::log!("gfx: a present on the queue worker failed {hr:?}");
+            }
+        });
+        return S_OK;
+    }
+    present_now(queue, surface, rect)
+}
+
+static DEFERRED_PRESENTS: host::Counter = host::Counter::new("gfx: presents kept in order behind a held submit (on the queue worker)");
+
+fn present_now(queue: *mut c_void, surface: *mut c_void, rect: RECT) -> HRESULT {
+    let res = unsafe { typed::<ID3D12Resource>(surface) };
+    let desc = unsafe { res.GetDesc() };
     let mut guard = PRESENTER.lock().unwrap();
     if guard.is_none() {
         match make_presenter(queue, &desc) {
