@@ -1,6 +1,7 @@
 //! shader: the converter from console GPU machine code to HLSL and DXC, and its disk cache.
 
 pub mod cache;
+pub mod link;
 pub mod census;
 pub mod container;
 pub mod dxc;

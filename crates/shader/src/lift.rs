@@ -833,9 +833,13 @@ fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
         (_, Some(false)) => format!("SampleLevel(q_, {uv}, 0.0f)"),
         (_, Some(true)) => format!("SampleLevel(q_, {uv}, {})", a[naddr as usize - 1]),
     };
-    let tdecl = if t.starts_with("((") { format!("{tex}<float4> t_ = ResourceDescriptorHeap[{}]; ", &t[t.find("hd").unwrap()..t.len() - 2]) } else { String::new() };
-    let tn = if t.starts_with("((") { "t_".to_string() } else { t };
-    writeln!(c.body, "    {{ {tdecl}SamplerState q_ = SamplerDescriptorHeap[{q}]; float4 r_ = {tn}.{call};").unwrap();
+    // A heap view whose game slot was never written (lane C's table holds u32::MAX) reads as
+    // zeros: the sample runs only for a real host slot.
+    let heap = t.starts_with("((").then(|| t[t.find("hd").unwrap()..t.len() - 2].to_string());
+    match &heap {
+        Some(hd) => writeln!(c.body, "    {{ float4 r_ = 0.0f; if ({hd} != 0xffffffffu) {{ {tex}<float4> t_ = ResourceDescriptorHeap[{hd}]; SamplerState q_ = SamplerDescriptorHeap[{q}]; r_ = t_.{call}; }}").unwrap(),
+        None => writeln!(c.body, "    {{ SamplerState q_ = SamplerDescriptorHeap[{q}]; float4 r_ = {t}.{call};").unwrap(),
+    }
     let mut k = 0;
     for ch in 0..4 {
         if dmask >> ch & 1 == 1 {
