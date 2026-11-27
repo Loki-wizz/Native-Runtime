@@ -3,7 +3,7 @@
 
 use super::ops::*;
 use super::sim::{self, bit, lane_bit, mix, set_bit, vector, vmask_dst, vmask_src, Ending, Regs, Trace};
-use super::thread::{Exit, Graph};
+use super::thread::{Act, Exit, Graph};
 use crate::isa::{Enc, Inst};
 use std::collections::HashMap;
 
@@ -35,9 +35,14 @@ impl Thread {
     }
 
     /// Run instruction k (`active` as the per-thread form says) on this thread.
-    pub fn run(&mut self, code: &[Inst], k: usize, active: bool, seed: u64) {
+    pub fn run(&mut self, code: &[Inst], k: usize, active: Act, seed: u64) {
         let i = &code[k];
         let l = self.l;
+        let active = match active {
+            Act::On => true,
+            Act::Off => false,
+            Act::Run => self.act(),
+        };
         debug_assert_eq!(active, self.act());
         if vector(i) {
             let read = vmask_src(i).map_or(2, |s| bit(&self.r, s, l) as u8);
@@ -283,8 +288,31 @@ pub fn run_tree(tree: &[super::tree::Node], code: &[Inst], lanes: u32, seed: u64
 /// Structure a program and check it on synthetic lanes: Ok(seeds compared) or why not.
 pub fn check(code: &[Inst], w64: bool, seeds: u32) -> Result<(Vec<super::tree::Node>, u32), String> {
     let lanes = if w64 { 64 } else { 32 };
-    let g = super::thread::build(code, w64).map_err(|(w, at)| format!("refused: {w} (at {at:#x})"))?;
-    let t = super::tree::structure(&g).map_err(|w| format!("refused: {w} (at 0x0)"))?;
+    // Where keeping active and inactive threads apart makes a cycle with two entries, decide
+    // activity at run time there instead (predicated), until the graph is reducible.
+    let mut merge = std::collections::HashSet::new();
+    let mut rounds = 0;
+    let t = loop {
+        rounds += 1;
+        let g = super::thread::build_merged(code, w64, &merge).map_err(|(w, at)| format!("refused: {w} (at {at:#x})"))?;
+        match super::tree::structure(&g) {
+            Ok(t) => break t,
+            Err(cycle) => {
+                let before = merge.len();
+                if rounds > 4 {
+                    // Past a few rounds: every instruction predicated (the console's own flow).
+                    merge.extend(0..code.len());
+                } else {
+                    for n in cycle {
+                        merge.extend(g.nodes[n].states.iter().copied());
+                    }
+                }
+                if merge.len() == before {
+                    return Err("refused: irreducible control flow (at 0x0)".into());
+                }
+            }
+        }
+    };
     let mut cache: Option<(u64, Vec<(Trace, Ending)>)> = None;
     let n = compare(code, lanes, seeds, |l, seed, cap| {
         if cache.as_ref().is_none_or(|c| c.0 != seed) {

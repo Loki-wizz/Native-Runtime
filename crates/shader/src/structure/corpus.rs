@@ -126,8 +126,8 @@ fn one() {
             if std::env::var_os("STRUCTURE_DEBUG").is_some() {
                 if let Ok(g) = super::thread::build(&code, w64) {
                     for (n, x) in g.nodes.iter().enumerate() {
-                        let r = |k: Option<&(usize, bool)>| k.map(|k| format!("{:#x}", code[k.0].off)).unwrap_or_default();
-                        println!("{n:4} act {} [{}..{}] {:?}", x.act, r(x.insts.first()), r(x.insts.last()), x.exit);
+                        let r = |k: Option<&(usize, super::Act)>| k.map(|k| format!("{:#x}", code[k.0].off)).unwrap_or_default();
+                        println!("{n:4} act {:?} [{}..{}] {:?}", x.act, r(x.insts.first()), r(x.insts.last()), x.exit);
                     }
                 }
             }
@@ -154,7 +154,11 @@ fn trees_match_the_wave() {
                 let Some((key, prog, code)) = ps.get(k) else { break };
                 let f = facts(code);
                 let w64 = f.wave != Wave::W32;
+                let t0 = std::time::Instant::now();
                 let r = super::check::check(code, w64, 4);
+                if t0.elapsed().as_secs() > 20 {
+                    eprintln!("slow: {key} {:.0} s", t0.elapsed().as_secs_f64());
+                }
                 let waves = r.as_ref().map(|(t, _)| count_wave(t)).unwrap_or(0);
                 results.lock().unwrap().push((key.clone(), prog.stage, format!("{:?}", f.wave), r.map(|(_, n)| n), waves));
                 if k % 200 == 0 {
