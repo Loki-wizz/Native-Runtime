@@ -95,6 +95,13 @@ pub fn pool_page(page: u64) -> Option<u32> {
     (sec == w.section).then(|| (off / PAGE as u64) as u32)
 }
 
+/// The game page number of the streaming pool's page `index` (the inverse of `pool_page`), for
+/// calls that name pool pages by index (copy-queue page mappings): map it with `mem::map_pages`.
+pub fn pool_page_number(index: u32) -> Option<u64> {
+    let w = pool_windows()?;
+    crate::state().pages.page_number(w.section, index as u64)
+}
+
 /// mem's map events to pool events.
 pub(crate) fn translate(ev: &[MapEvent]) {
     let l = LISTENERS.read().unwrap();
