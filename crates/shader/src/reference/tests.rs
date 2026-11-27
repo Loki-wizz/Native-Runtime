@@ -442,3 +442,11 @@ fn fma_mix_takes_f16_halves_and_f32_sources_and_rounds_once() {
     assert_eq!(d.wave.v[13][0], 0x7bff);
     assert_eq!(d.wave.v[14][0], 7f32.to_bits());
 }
+
+#[test]
+fn fma_mix_reads_float_inline_constants_as_halves() {
+    // v4.lo = 1/(2*PI) as a half (0x3118) * 2.0 + 0: the half constant, not the single one.
+    let p = [vop3p("v_fma_mixlo_f16", 4, [248, 244, 128], 0, 0b001, 0, 0), [sopp("s_endpgm", 0), sopp("s_nop", 0)]].concat();
+    let d = exec_prog(&p, Wave::new(64));
+    assert_eq!(d.wave.v[4][0], 0x3518);
+}
