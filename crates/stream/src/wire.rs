@@ -104,9 +104,16 @@ fn on_gpu_use(u: gfx::GpuUse) {
             let mut g = LIVE.lock().unwrap();
             let Some(l) = live(&mut g) else { return };
             let Some(c) = l.card.as_mut() else {
-                host::stub!("stream: a texture described in the GPU window before the device (no card texture)");
+                host::stub!("stream: a texture described before the device (no card texture)");
                 return;
             };
+            // Outside the window: a texture the game writes itself (gfx asks for any texture
+            // view whose address has no texture home).
+            if !(l.gpu..l.gpu + l.window).contains(&va) {
+                c.texture_written(va, &desc);
+                report(l);
+                return;
+            }
             let ids = &mut l.ids;
             let ranges = c.texture(va, &desc, &mut |gpu, len| {
                 let n = ids.len() as u64;
@@ -117,8 +124,39 @@ fn on_gpu_use(u: gfx::GpuUse) {
                 l.pool.describe(id, gpu, len, &at, c);
             }
             c.describing = false;
+            let late = c.take_deferred();
             report(l);
+            if !late.is_empty() {
+                crate::dstorage::on_worker(Box::new(move || send_late(late)));
+            }
         }
+    }
+}
+
+/// Texture ranges whose bytes came before their description, sent from a stream worker if
+/// their bytes are still all there.
+fn send_late(late: Vec<(u64, u64, u64)>) {
+    let mut g = LIVE.lock().unwrap();
+    let Some(l) = live(&mut g) else { return };
+    let Some(c) = l.card.as_mut() else { return };
+    for (range, gpu, len) in late {
+        if l.pool.complete(gpu, len) {
+            // SAFETY: every block of the range is mapped, so the window holds its bytes.
+            c.send(range, gpu, unsafe { std::slice::from_raw_parts(at(gpu), len as usize) });
+        }
+    }
+    report(l);
+}
+
+static XG_UNMATCHED: host::Counter = host::Counter::new("xg: copies into an address with no processor-written card texture (written before its view, or another address than the view's)");
+
+/// The XG computer wrote subresources `subs` of the texture at `base` (its +0x40 copy): a
+/// card texture there is converted again.
+pub fn xg_wrote(base: u64, subs: &[u32]) {
+    let mut g = LIVE.lock().unwrap();
+    let rewritten = live(&mut g).and_then(|l| l.card.as_mut()).is_some_and(|c| c.rewrite(base, subs));
+    if !rewritten {
+        XG_UNMATCHED.hit();
     }
 }
 
