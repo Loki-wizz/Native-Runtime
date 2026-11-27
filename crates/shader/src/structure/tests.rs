@@ -52,6 +52,7 @@ fn an_exec_if_else_becomes_a_lane_if() {
         S_ENDPGM,
     ]);
     let (t, n) = check(&c, true, 8).unwrap();
+    let t = t.body;
     assert!(n > 0);
     let mut ts = Vec::new();
     tests(&t, &mut ts);
@@ -70,7 +71,7 @@ fn an_exec_loop_becomes_a_loop_with_lane_breaks() {
         0xbefe_0402, // s_mov_b64 exec, s[2:3]
         S_ENDPGM,
     ]);
-    let (t, _) = check(&c, true, 8).unwrap();
+    let t = check(&c, true, 8).unwrap().0.body;
     assert!(has_loop(&t), "{t:#?}");
     let mut ts = Vec::new();
     tests(&t, &mut ts);
@@ -87,7 +88,7 @@ fn a_vccz_skip_needs_the_wave() {
         V_MOV_V2_1,
         S_ENDPGM, // end
     ]);
-    let (t, _) = check(&c, true, 8).unwrap();
+    let t = check(&c, true, 8).unwrap().0.body;
     let mut ts = Vec::new();
     tests(&t, &mut ts);
     assert!(matches!(ts[..], [Test::Wave(_)]), "{t:#?}");

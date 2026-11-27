@@ -123,6 +123,23 @@ fn one() {
         }
         Err(e) => {
             println!("Err({e})");
+            if let Ok(f) = std::env::var("STRUCTURE_TESTS") {
+                let f = u32::from_str_radix(&f, 16).unwrap();
+                if let Ok(g) = super::thread::build(&code, w64) {
+                    for (n, x) in g.nodes.iter().enumerate() {
+                        let hit = |k: usize| code[k].off == f;
+                        let m = match &x.exit {
+                            super::thread::Exit::Lane { cond, .. } | super::thread::Exit::Wave { cond, .. } => hit(cond.at),
+                            super::thread::Exit::Uniform { branch, .. } => hit(*branch),
+                            _ => false,
+                        };
+                        if m {
+                            println!("node {n} act {:?}: {:?}", x.act, x.exit);
+                        }
+                    }
+                    println!("lane_scc has 0x2204: {}, 0x226c: {}", g.lane_scc.iter().any(|&k| code[k].off == 0x2204), g.lane_scc.iter().any(|&k| code[k].off == 0x226c));
+                }
+            }
             if std::env::var_os("STRUCTURE_DEBUG").is_some() {
                 if let Ok(g) = super::thread::build(&code, w64) {
                     for (n, x) in g.nodes.iter().enumerate() {
@@ -159,7 +176,7 @@ fn trees_match_the_wave() {
                 if t0.elapsed().as_secs() > 20 {
                     eprintln!("slow: {key} {:.0} s", t0.elapsed().as_secs_f64());
                 }
-                let waves = r.as_ref().map(|(t, _)| count_wave(t)).unwrap_or(0);
+                let waves = r.as_ref().map(|(t, _)| count_wave(&t.body)).unwrap_or(0);
                 results.lock().unwrap().push((key.clone(), prog.stage, format!("{:?}", f.wave), r.map(|(_, n)| n), waves));
                 if k % 200 == 0 {
                     eprintln!("{k} of {}", ps.len());
