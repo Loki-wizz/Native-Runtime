@@ -51,6 +51,10 @@ enum Sym {
     /// The high half of root parameter p's address OR'd with descriptor bits (stride, swizzle):
     /// dword 1 of a buffer descriptor the program builds itself.
     RootW1(u32, u32),
+    /// The 32-bit pointer of a directly indexed heap (true: the sampler heap).
+    Heap(bool),
+    /// Dword k of descriptor number n loaded from a heap (HLSL index variable hd{n}).
+    HeapDesc(u32, u32, bool),
 }
 
 pub const DXC_ARGS: &[&str] = &["-Gis", "-denorm", "ftz", "-HV", "2021", "-Zi", "-Qembed_debug", "-O3"];
@@ -87,6 +91,15 @@ struct Ctx {
     params: Vec<Param>,
     /// Statements for the top of main, before the body (values that depend only on bindings).
     pre: String,
+    /// Heap descriptors loaded so far (names hd0, hd1, ...).
+    nheap: u32,
+    /// The program reads lane C's game-slot to host-slot table.
+    slot_remap: bool,
+    /// Vertex parameter exports written (attribute numbers).
+    vparams: BTreeSet<u32>,
+    /// Vector registers with only their low half defined (v_fma_mixlo_f16 into a fresh
+    /// register): reading them whole is refused until the high half is written.
+    half: BTreeSet<u32>,
 }
 
 /// A scalar register is about to take a number: it stops being a symbol or a known constant.
@@ -156,6 +169,9 @@ impl Ctx {
             255 => format!("0x{:08x}u", lit.ok_or("literal missing")?),
             256..=511 => {
                 let v = code - 256;
+                if self.half.contains(&v) {
+                    return refuse(format!("reads v{v} with only its low half written"));
+                }
                 if !self.written_v.contains(&v) {
                     return refuse(format!("reads input register v{v}"));
                 }
@@ -215,7 +231,7 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         }
         _ => unreachable!(),
     };
-    let float_ops = ["v_add_f32", "v_sub_f32", "v_subrev_f32", "v_mul_f32", "v_mac_f32", "v_mad_f32", "v_madmk_f32", "v_madak_f32", "v_min_f32", "v_max_f32", "v_mul_legacy_f32", "v_floor_f32", "v_ceil_f32", "v_trunc_f32", "v_fract_f32", "v_rndne_f32"];
+    let float_ops = ["v_add_f32", "v_sub_f32", "v_subrev_f32", "v_mul_f32", "v_mac_f32", "v_mad_f32", "v_madmk_f32", "v_madak_f32", "v_min_f32", "v_max_f32", "v_mul_legacy_f32", "v_floor_f32", "v_ceil_f32", "v_trunc_f32", "v_fract_f32", "v_rndne_f32", "v_fma_f32", "v_fmac_f32", "v_fmamk_f32", "v_fmaak_f32"];
     let is_float = float_ops.contains(&name);
     if !is_float && (abs != 0 || neg != 0 || omod != 0 || clamp) {
         return refuse(format!("{name} with input or output modifiers"));
@@ -223,8 +239,8 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let mut s = Vec::new();
     let nsrc = match (i.enc, name) {
         (_, "v_mov_b32" | "v_bfrev_b32" | "v_not_b32" | "v_floor_f32" | "v_ceil_f32" | "v_trunc_f32" | "v_fract_f32" | "v_rndne_f32" | "v_cvt_f32_u32" | "v_cvt_f32_i32") => 1,
-        (_, "v_mad_f32") => 3,
-        (_, "v_mac_f32") => 2,
+        (_, "v_mad_f32" | "v_fma_f32") => 3,
+        (_, "v_mac_f32" | "v_fmac_f32") => 2,
         _ => 2,
     };
     // A VOP1 has one source whatever the name; unknown names are refused below.
@@ -265,6 +281,16 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             }
             fres(format!("(precise float)({} * {}) + asfloat(v{dst})", a(0), a(1)), omod, clamp)
         }
+        // Fused: one rounding (amd_fma).
+        "v_fma_f32" => fres(format!("amd_fma({}, {}, {})", a(0), a(1), a(2)), omod, clamp),
+        "v_fmac_f32" => {
+            if dst > 255 || !c.written_v.contains(&dst) {
+                return refuse(format!("reads input register v{dst}"));
+            }
+            fres(format!("amd_fma({}, {}, asfloat(v{dst}))", a(0), a(1)), omod, clamp)
+        }
+        "v_fmamk_f32" => fres(format!("amd_fma({}, {}, {})", a(0), lit(), a(1)), 0, false),
+        "v_fmaak_f32" => fres(format!("amd_fma({}, {}, {})", a(0), a(1), lit()), 0, false),
         "v_madmk_f32" => fres(format!("(precise float)({} * {}) + {}", a(0), lit(), a(1)), 0, false),
         "v_madak_f32" => fres(format!("(precise float)({} * {}) + {}", a(0), a(1), lit()), 0, false),
         "v_min_f32" => fres(format!("amd_min({}, {})", a(0), a(1)), omod, clamp),
@@ -533,6 +559,9 @@ fn smem(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let soff = i.f(63, 57);
     let n = crate::sin::writes(i).len() as u32;
     if name.starts_with("s_load_dword") {
+        if let Some(Sym::Heap(samp)) = c.sym.get(&base).copied() {
+            return heap_load(c, name, samp, sdata, n, imm, soff);
+        }
         let Some(Sym::Table(t)) = c.sym.get(&base).copied() else {
             return refuse(format!("{name} from s{base}, not a user table"));
         };
@@ -565,6 +594,29 @@ fn smem(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         return Ok(());
     }
     refuse(format!("{name} not lifted yet"))
+}
+
+/// A descriptor load from a directly indexed heap: byte offset = soffset + imm. Sampler records
+/// are 16 bytes and the host sampler heap is assumed to keep the game's slots; view records are
+/// 32 bytes (X-241) and go through lane C's game-slot to host-slot table (t2 space900).
+fn heap_load(c: &mut Ctx, name: &str, samp: bool, sdata: u32, n: u32, imm: u32, soff: u32) -> Result<(), String> {
+    let rec = if samp { 16 } else { 32 };
+    if imm % rec != 0 || n * 4 > rec {
+        return refuse(format!("{name}: {n} dwords at {imm:#x} in a {}-byte heap record", rec));
+    }
+    let off = if soff == 0x7d { format!("{imm}u") } else { format!("({} + {imm}u)", c.src(soff, None)?) };
+    let h = c.nheap;
+    c.nheap += 1;
+    if samp {
+        writeln!(c.body, "    uint hd{h} = {off} >> 4;").unwrap();
+    } else {
+        c.slot_remap = true;
+        writeln!(c.body, "    uint hd{h} = lane_c_slot.Load(({off} >> 5) * 4u);").unwrap();
+    }
+    for j in 0..n {
+        set_sym(c, sdata + j, Sym::HeapDesc(h, j, samp))?;
+    }
+    Ok(())
 }
 
 /// The raw view a buffer descriptor in s[r..r+3] stands for: (HLSL buffer, text added to each
@@ -665,6 +717,124 @@ fn mubuf(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     Ok(())
 }
 
+/// Image sampling: image_sample (implicit derivatives, pixel programs), _lz (level 0), _l
+/// (explicit level), _b (bias). Addresses are the vector registers from vaddr, or the NSA list;
+/// the order is bias, coordinates, level. dmask picks the channels written, in order.
+fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
+    let name = i.name().unwrap();
+    let (nsa, dim, dmask) = (i.f(2, 1), i.f(5, 3), i.f(11, 8));
+    let (unorm, r128, tfe, lwe) = (i.f(12, 12), i.f(15, 15), i.f(16, 16), i.f(17, 17));
+    let (vaddr, vdata, srsrc, ssamp, a16, d16) = (i.f(39, 32), i.f(47, 40), i.f(52, 48) * 4, i.f(57, 53) * 4, i.f(62, 62), i.f(63, 63));
+    let (bias, lod) = match name {
+        "image_sample" if stage == PIXEL => (false, None),
+        "image_sample_lz" => (false, Some(false)),
+        "image_sample_l" => (false, Some(true)),
+        "image_sample_b" if stage == PIXEL => (true, None),
+        _ => return refuse(format!("memory: {name} (not lifted yet)")),
+    };
+    if unorm | r128 | tfe | lwe | a16 | d16 != 0 {
+        return refuse(format!("{name} with unorm, r128, tfe, lwe, a16 or d16"));
+    }
+    let (tex, ncoord) = match dim {
+        0 => ("Texture1D", 1),
+        1 => ("Texture2D", 2),
+        2 => ("Texture3D", 3),
+        4 => ("Texture1DArray", 2),
+        5 => ("Texture2DArray", 3),
+        _ => return refuse(format!("{name} of dimension {dim} (cube and multisample not lifted yet)")),
+    };
+    let naddr = ncoord + bias as u32 + (lod == Some(true)) as u32;
+    let regs: Vec<u32> = if nsa == 0 {
+        (0..naddr).map(|k| vaddr + k).collect()
+    } else {
+        std::iter::once(vaddr).chain((0..naddr - 1).map(|k| i.w[2 + k as usize / 4] >> (8 * (k % 4)) & 0xff)).collect()
+    };
+    let mut a = Vec::new();
+    for r in regs {
+        a.push(format!("asfloat({})", c.src(256 + r, None)?));
+    }
+    let coords = &a[bias as usize..bias as usize + ncoord as usize];
+    let uv = if ncoord == 1 { coords[0].clone() } else { format!("float{ncoord}({})", coords.join(", ")) };
+    // The image: a view from a user table or from the view heap.
+    let t = match c.sym.get(&srsrc).copied() {
+        Some(Sym::Desc(b, 0)) if c.bindings[b].kind == 0x300 => {
+            let bind = c.bindings[b].clone();
+            let (_, space, _) = range_of(c, &bind, Range::Srv)?;
+            let n = format!("tx{}_{}", bind.register, space);
+            let decl = format!("{tex}<float4> {n} : register(t{}, space{space});", bind.register);
+            if c.decls.iter().any(|d| d.ends_with(&format!(" {n} : register(t{}, space{space});", bind.register)) && *d != decl) {
+                return refuse(format!("{name}: t{} space{space} used as two image types", bind.register));
+            }
+            if !c.decls.contains(&decl) {
+                c.decls.push(decl);
+            }
+            n
+        }
+        Some(Sym::HeapDesc(h, 0, false)) => format!("(({tex}<float4>)ResourceDescriptorHeap[hd{h}])"),
+        x => return refuse(format!("{name}: image descriptor s{srsrc} is {x:?}")),
+    };
+    let q = match c.sym.get(&ssamp).copied() {
+        Some(Sym::HeapDesc(h, 0, true)) => format!("hd{h}"),
+        x => return refuse(format!("{name}: sampler s{ssamp} is {x:?} (static samplers not lifted yet)")),
+    };
+    let call = match (bias, lod) {
+        (false, None) => format!("Sample(q_, {uv})"),
+        (true, None) => format!("SampleBias(q_, {uv}, {})", a[0]),
+        (_, Some(false)) => format!("SampleLevel(q_, {uv}, 0.0f)"),
+        (_, Some(true)) => format!("SampleLevel(q_, {uv}, {})", a[naddr as usize - 1]),
+    };
+    let tdecl = if t.starts_with("((") { format!("{tex}<float4> t_ = ResourceDescriptorHeap[{}]; ", &t[t.find("hd").unwrap()..t.len() - 2]) } else { String::new() };
+    let tn = if t.starts_with("((") { "t_".to_string() } else { t };
+    writeln!(c.body, "    {{ {tdecl}SamplerState q_ = SamplerDescriptorHeap[{q}]; float4 r_ = {tn}.{call};").unwrap();
+    let mut k = 0;
+    for ch in 0..4 {
+        if dmask >> ch & 1 == 1 {
+            let d = c.vdst(vdata + k);
+            writeln!(c.body, "      {d} = asuint(r_.{});", ["x", "y", "z", "w"][ch]).unwrap();
+            k += 1;
+        }
+    }
+    writeln!(c.body, "    }}").unwrap();
+    Ok(())
+}
+
+/// V_FMA_MIX_F32 / MIXLO_F16 / MIXHI_F16 (RDNA 2 guide): D = fma(S0, S1, S2) in f32, each source
+/// f32 (op_sel_hi bit 0) or the f16 half op_sel picks (bit 1); neg_hi is abs for these ops. The
+/// f16 forms round the f32 result to f16 (nearest even) into one half, keeping the other.
+fn fma_mix(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    let name = i.name().unwrap();
+    let (dst, abs, opsel, clamp) = (i.f(7, 0), i.f(10, 8), i.f(13, 11), i.f(15, 15) == 1);
+    let hi = i.f(60, 59) | i.f(14, 14) << 2;
+    let neg = i.f(63, 61);
+    let mut a = Vec::new();
+    for k in 0..3 {
+        let x = c.src(i.f(40 + 9 * k, 32 + 9 * k), i.lit)?;
+        let v = if hi >> k & 1 == 1 { format!("f16tof32({x} >> {}u)", 16 * (opsel >> k & 1)) } else { format!("ftz(asfloat({x}))") };
+        let v = if abs >> k & 1 == 1 { format!("abs({v})") } else { v };
+        a.push(if neg >> k & 1 == 1 { format!("(-{v})") } else { v });
+    }
+    let f = format!("amd_fma({}, {}, {})", a[0], a[1], a[2]);
+    let f = if clamp { format!("saturate({f})") } else { f };
+    let d = format!("v{dst}");
+    let e = match name {
+        "v_fma_mix_f32" => format!("asuint((precise float)({f}))"),
+        "v_fma_mixlo_f16" if !c.written_v.contains(&dst) => {
+            c.half.insert(dst);
+            format!("f16rne(asuint((precise float)({f})))")
+        }
+        "v_fma_mixlo_f16" => format!("({d} & 0xffff0000u) | f16rne(asuint((precise float)({f})))"),
+        "v_fma_mixhi_f16" if c.half.remove(&dst) || c.written_v.contains(&dst) => format!("({d} & 0xffffu) | (f16rne(asuint((precise float)({f}))) << 16)"),
+        "v_fma_mixhi_f16" => return refuse(format!("v_fma_mixhi_f16 into v{dst}, whose low half is not written")),
+        _ => return refuse(format!("{name} not lifted yet")),
+    };
+    if name == "v_fma_mix_f32" {
+        c.half.remove(&dst);
+    }
+    let d = c.vdst(dst);
+    writeln!(c.body, "    {d} = {e};").unwrap();
+    Ok(())
+}
+
 /// Interpolation: attribute N becomes input ATTR{N} (interpolated) or ATTRFLAT{N} (read with
 /// v_interp_mov from the provoking vertex). The weights must be persp_center in v0/v1.
 fn vintrp(c: &mut Ctx, i: &Inst, weights_ok: bool) -> Result<(), String> {
@@ -726,12 +896,15 @@ fn export(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
         (VERTEX, 12) if en == 0xf && !compr => ("float4 pos : SV_Position;".to_string(), "pos".to_string()),
         (VERTEX, 32..=63) if !compr => {
             // Each parameter goes out twice: interpolated, and flat for pixel programs that
-            // read it with v_interp_mov. ponytail: doubles the interpolants; link per pipeline
-            // to export only what the paired pixel programs read.
+            // read it with v_interp_mov. The struct is laid out at the end (fixed order).
+            // ponytail: doubles the interpolants; link per pipeline to export only what the
+            // paired pixel programs read.
             let n = target - 32;
-            c.outs.push((format!("nointerpolation float4 pf{n} : ATTRFLAT{n};"), format!("pf{n}")));
-            writeln!(c.body, "    o.pf{n} = {val};").unwrap();
-            (format!("float4 p{n} : ATTR{n};"), format!("p{n}"))
+            if !c.vparams.insert(n) {
+                return refuse(format!("export target {target} written twice"));
+            }
+            writeln!(c.body, "    o.p{n} = {val};\n    o.pf{n} = {val};").unwrap();
+            return Ok(());
         }
         _ => return refuse(format!("export target {target} (en {en:#x}, compr {compr}) in this stage")),
     };
@@ -754,6 +927,19 @@ uint f16rtz(uint x) {\n\
     return s | (uint(h) << 10) | (m >> 13);\n\
 }\n\
 uint pkrtz(uint a, uint b) { return f16rtz(a) | (f16rtz(b) << 16); }\n\
+// f32 to f16, round to nearest even; f16 denormals kept, fp32 denormals are already flushed.\n\
+uint f16rne(uint x) {\n\
+    uint s = (x >> 16) & 0x8000u, e = (x >> 23) & 0xffu, m = (x & 0x7fffffu) | 0x800000u;\n\
+    if (e == 0xffu) return s | ((x & 0x7fffffu) != 0u ? 0x7e00u : 0x7c00u);\n\
+    if (e == 0u) return s;\n\
+    int h = int(e) - 112;\n\
+    if (h >= 31) return s | 0x7c00u;\n\
+    uint sh = h > 0 ? 13u : uint(14 - h);\n\
+    if (sh > 24u) return s;\n\
+    uint q = m >> sh, rem = m & ((1u << sh) - 1u), hf = 1u << (sh - 1u);\n\
+    if (rem > hf || (rem == hf && (q & 1u) != 0u)) q += 1u;\n\
+    return h > 0 ? s | ((uint(h) << 10) + q - 0x400u) : s | q;\n\
+}\n\
 // Bit-field extracts (RDNA 2 guide, S_BFE/V_BFE): width 0 gives 0, width >= 32 the rest.\n\
 uint bfe_u(uint x, uint off, uint width) { if (width == 0u) return 0u; uint v = x >> off; return width >= 32u ? v : v & ((1u << width) - 1u); }\n\
 uint bfe_i(uint x, uint off, uint width) { if (width == 0u) return 0u; if (width >= 32u) return asuint(asint(x) >> off); uint v = bfe_u(x, off, width); uint s = 32u - width; return asuint(asint(v << s) >> s); }\n\
@@ -762,6 +948,19 @@ float amd_min(float a, float b) { if (isnan(a)) return b; if (isnan(b)) return a
 // Lane F reference (ad8b6c7 thread): x in (-2^-25, 0) gives 1.0, x in [-2^-24, -2^-25] gives\n\
 // 0x3f7fffff. Round-to-nearest x - floor(x) already does both except at x = -2^-25 exactly.\n\
 float amd_fract(float x) { if (asuint(x) == 0xb3000000u) return asfloat(0x3f7fffffu); return x - floor(x); }\n\
+// V_FMA_F32, one rounding, fp32 denormals flushed in and out (float mode). The product is exact
+// in double; when the double sum lands on a float tie that the exact sum is not on (its TwoSum
+// error is not 0), it is moved one double ulp toward the exact value before the float rounding.\n\
+// ponytail: doubles run at 1/64 rate on the card; use mad() if the checks show fmad fuses.\n\
+float ftz(float x) { return abs(x) < 1.17549435e-38f ? asfloat(asuint(x) & 0x80000000u) : x; }\n\
+float amd_fma(float a, float b, float c) {\n\
+    a = ftz(a); b = ftz(b); c = ftz(c);\n\
+    double p = (double)a * (double)b, dc = (double)c, sm = p + dc, bb = sm - p;\n\
+    double e = (p - (sm - bb)) + (dc - bb);\n\
+    uint lo, hi; asuint(sm, lo, hi);\n\
+    if (e != 0.0 && (lo & 0x1fffffffu) == 0x10000000u) { lo = ((e > 0.0) == (sm > 0.0)) ? lo + 1u : lo - 1u; sm = asdouble(lo, hi); }\n\
+    return ftz((float)sm);\n\
+}\n\
 float amd_max(float a, float b) { if (isnan(a)) return b; if (isnan(b)) return a; if (a == 0.0f && b == 0.0f) return asfloat(asuint(a) & asuint(b)); return a > b ? a : b; }\n";
 
 pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
@@ -775,7 +974,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
         sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
-        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new() };
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new() };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
@@ -795,6 +994,17 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
                 let r = base + (w[5] >> 16 & 0xff);
                 c.sym.insert(r, Sym::Root(pi as u32, 0));
                 c.sym.insert(r + 1, Sym::Root(pi as u32, 1));
+            }
+            // Directly indexed heaps (root flags 0x400 views, 0x800 samplers): their 32-bit
+            // pointers follow the root parameters' user registers (a table takes one, root
+            // constants one per dword, a root descriptor two), the view heap first. Fitted on
+            // the corpus: the indexed loads of every graphics stage come from these registers.
+            let mut r = base + rs.params.iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 }).sum::<u32>();
+            for (bit, samp) in [(0x400, false), (0x800, true)] {
+                if rs.flags & bit != 0 {
+                    c.sym.entry(r).or_insert(Sym::Heap(samp));
+                    r += 1;
+                }
             }
         }
         // Root constants arrive in user registers: dword j of root constant bR in base + off + j.
@@ -873,9 +1083,11 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
             Enc::Exp => export(&mut c, i, p.stage)?,
             Enc::Vopc => return refuse("vector compare (writes vcc or exec)"),
             Enc::Mubuf => mubuf(&mut c, i)?,
-            Enc::Mtbuf | Enc::Mimg | Enc::Ds | Enc::Flat | Enc::Global | Enc::Scratch => {
+            Enc::Mimg => mimg(&mut c, i, p.stage)?,
+            Enc::Mtbuf | Enc::Ds | Enc::Flat | Enc::Global | Enc::Scratch => {
                 return refuse(format!("memory: {name} (resource layout not lifted yet)"))
             }
+            Enc::Vop3p if name.starts_with("v_fma_mix") => fma_mix(&mut c, i)?,
             Enc::Vop3p => return refuse(format!("{name} (packed math not lifted yet)")),
         }
     }
@@ -896,23 +1108,30 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
             writeln!(h, "{d}").unwrap();
         }
     }
+    if c.slot_remap {
+        writeln!(h, "ByteAddressBuffer lane_c_slot : register(t2, space{LANE_C_SPACE});").unwrap();
+    }
     let ins = if vid {
         "uint vid : SV_VertexID".to_string()
     } else if c.attrs.is_empty() {
         String::new()
     } else {
-        writeln!(h, "struct In {{").unwrap();
-        for (a, (lin, flat)) in &c.attrs {
-            if *lin {
-                writeln!(h, "    float4 a{a} : ATTR{a};").unwrap();
-            }
-            if *flat {
-                writeln!(h, "    nointerpolation float4 af{a} : ATTRFLAT{a};").unwrap();
-            }
+        // The same order as the vertex side's outputs (SV_Position, then ATTR N and ATTRFLAT N
+        // for every N up to the highest read), so the stages link register for register.
+        writeln!(h, "struct In {{\n    float4 pos_ : SV_Position;").unwrap();
+        for a in 0..=*c.attrs.keys().last().unwrap() {
+            writeln!(h, "    float4 a{a} : ATTR{a};\n    nointerpolation float4 af{a} : ATTRFLAT{a};").unwrap();
         }
         writeln!(h, "}};").unwrap();
         "In i".to_string()
     };
+    // Vertex parameters after the position, every N up to the highest (unwritten ones stay 0).
+    if let Some(&last) = c.vparams.last() {
+        for n in 0..=last {
+            c.outs.push((format!("float4 p{n} : ATTR{n};"), format!("p{n}")));
+            c.outs.push((format!("nointerpolation float4 pf{n} : ATTRFLAT{n};"), format!("pf{n}")));
+        }
+    }
     // A pixel program with no colour export (null export only) declares no colour output.
     let void = c.outs.is_empty();
     if void {
@@ -970,6 +1189,123 @@ mod tests {
         // v_mov_b32 v0, v5 reads v5 before any write.
         let q = prog(PIXEL, &[0x7e00_0305, 0xbf81_0000, isa::S_CODE_END]);
         assert_eq!(lift("t", &q).err().unwrap(), "reads input register v5");
+    }
+
+    // amd_fma's steps, in Rust: equal to a fused f32 multiply-add (normal range; the HLSL also
+    // flushes denormals). Ties are made likely by products with few significant bits.
+    #[test]
+    fn amd_fma_algorithm_rounds_once() {
+        thread_local!(static NUDGES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        fn fma(a: f32, b: f32, c: f32) -> f32 {
+            let (p, dc) = (a as f64 * b as f64, c as f64);
+            let mut s = p + dc;
+            let bb = s - p;
+            let e = (p - (s - bb)) + (dc - bb);
+            let bits = s.to_bits();
+            if e != 0.0 && bits & 0x1fff_ffff == 0x1000_0000 {
+                NUDGES.with(|n| n.set(n.get() + 1));
+                s = f64::from_bits(if (e > 0.0) == (s > 0.0) { bits + 1 } else { bits - 1 });
+            }
+            s as f32
+        }
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for k in 0..2_000_000u32 {
+            let r = next();
+            let m = |v: u64, e: i32| f32::from_bits(((v as u32) & 0x807f_0000) | (((127 + e) as u32) << 23));
+            let (a, b) = (m(r, (r >> 40) as i32 % 8), m(r >> 20, (r >> 48) as i32 % 8));
+            let c = if k % 2 == 0 { -(a * b) + m(r >> 8, -30 + (r >> 56) as i32 % 8) } else { f32::from_bits(next() as u32 & 0xbfff_ffff) };
+            if !c.is_finite() {
+                continue;
+            }
+            let (got, want) = (fma(a, b, c), a.mul_add(b, c));
+            assert!(got.to_bits() == want.to_bits() || (got == 0.0 && want == 0.0), "{a:e} * {b:e} + {c:e}: {got:e} vs {want:e}");
+        }
+        // Double-rounding cases: c with an odd mantissa, a * b = half an ulp of c times
+        // (1 - 2^-2m), so the exact sum is just inside the tie and the double sum is the tie.
+        for k in 0..200_000u32 {
+            let r = next();
+            let c = f32::from_bits((r as u32 & 0x807f_ffff) | 1 | (((100 + (r >> 32) as u32 % 50) as u32) << 23));
+            let m = 15 + (r >> 40) as i32 % 9;
+            let half = f32::from_bits(c.to_bits() & 0xff80_0000) * f32::EPSILON / 2.0;
+            let (a, b) = (half.abs() * (1.0 + (2.0f32).powi(-m)), (1.0 - (2.0f32).powi(-m)) * if k % 2 == 0 { 1.0 } else { -1.0 });
+            let (got, want) = (fma(a, b, c), a.mul_add(b, c));
+            assert_eq!(got.to_bits(), want.to_bits(), "{a:e} * {b:e} + {c:e}");
+        }
+        // The tie correction must have been exercised (without it those cases round twice).
+        assert!(NUDGES.with(|n| n.get()) > 100, "nudges {}", NUDGES.with(|n| n.get()));
+    }
+
+    // f16rne's steps, in Rust, against the nearest f16 found by search (ties to even mantissa),
+    // over random f32 bit patterns and every f16 value and midpoint.
+    #[test]
+    fn f16rne_rounds_to_nearest_even() {
+        fn f16rne(x: u32) -> u32 {
+            let (s, e, m) = ((x >> 16) & 0x8000, (x >> 23) & 0xff, (x & 0x7f_ffff) | 0x80_0000);
+            if e == 0xff {
+                return s | if x & 0x7f_ffff != 0 { 0x7e00 } else { 0x7c00 };
+            }
+            if e == 0 {
+                return s;
+            }
+            let h = e as i32 - 112;
+            if h >= 31 {
+                return s | 0x7c00;
+            }
+            let sh = if h > 0 { 13 } else { (14 - h) as u32 };
+            if sh > 24 {
+                return s;
+            }
+            let (mut q, rem, hf) = (m >> sh, m & ((1 << sh) - 1), 1 << (sh - 1));
+            if rem > hf || (rem == hf && q & 1 != 0) {
+                q += 1;
+            }
+            if h > 0 { s | (((h as u32) << 10) + q - 0x400) } else { s | q }
+        }
+        let val = |h: u32| -> f64 {
+            let (e, m) = ((h >> 10) & 0x1f, (h & 0x3ff) as f64);
+            if e == 0 { m * 2f64.powi(-24) } else { (1.0 + m / 1024.0) * 2f64.powi(e as i32 - 15) }
+        };
+        let want = |x: f32| -> u32 {
+            let s = if x.is_sign_negative() { 0x8000 } else { 0 };
+            let a = (x as f64).abs();
+            // Largest finite f16 is 0x7bff; at or past halfway to 2^16 it rounds to infinity.
+            if a >= 65520.0 {
+                return s | 0x7c00;
+            }
+            let (mut k, mut top) = (0u32, 0x7c00u32);
+            while top - k > 1 {
+                let mid = (k + top) / 2;
+                if val(mid) <= a { k = mid } else { top = mid }
+            }
+            let (lo, hi) = (val(k), val(k + 1));
+            let up = a - lo > hi - a || (a - lo == hi - a && k & 1 == 1);
+            s | if up { k + 1 } else { k }
+        };
+        let mut xs: Vec<f32> = Vec::new();
+        for h in 0..0x7c00u32 {
+            xs.push(val(h) as f32);
+            xs.push(((val(h) + val(h + 1)) / 2.0) as f32);
+        }
+        let mut r: u64 = 0x1234_5678_9abc_def1;
+        for _ in 0..20_000 {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            let x = f32::from_bits(r as u32 & 0x7fff_ffff);
+            if x.is_finite() && x.is_normal() && x < 70000.0 {
+                xs.push(x);
+                xs.push(-x);
+            }
+        }
+        for x in xs {
+            assert_eq!(f16rne(x.to_bits()), want(x), "{x:e}");
+        }
     }
 
     #[test]
