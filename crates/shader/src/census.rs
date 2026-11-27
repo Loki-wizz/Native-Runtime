@@ -199,8 +199,10 @@ pub fn compute_float_mode(p: &Program) -> Option<u32> {
     (b.len() >= 24).then(|| u32::from_le_bytes(b[20..24].try_into().unwrap()) >> 12 & 0xff)
 }
 
-/// The whole census as markdown.
-pub fn report(progs: &[(String, Program)]) -> String {
+/// The whole census: markdown, and one tab-separated row per program.
+pub fn report(progs: &[(String, Program)]) -> (String, String) {
+    let mut tsv = String::from("key	stage	wave	walk	instructions	via_pc_words	cross_lane	shape
+");
     let mut by_stage = [0u64; 8];
     let mut refused: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut corrupt_refused = 0u64;
@@ -239,6 +241,7 @@ pub fn report(progs: &[(String, Program)]) -> String {
             Ok(c) => c,
             Err(e) => {
                 refused.entry(format!("{} ({:#010x})", e.why, e.word)).or_default().push(format!("{key} at {:#x}", e.off));
+                writeln!(tsv, "{key}	{}	refused					", STAGES[p.stage as usize]).unwrap();
                 continue;
             }
         };
@@ -254,6 +257,9 @@ pub fn report(progs: &[(String, Program)]) -> String {
             data_total += dw as u64;
         }
         let f = facts(&code);
+        let vp: usize = code.iter().filter(|i| i.via_pc).map(|i| i.w.len()).sum();
+        let join = |v: &BTreeSet<&'static str>| v.iter().copied().collect::<Vec<_>>().join(",");
+        writeln!(tsv, "{key}	{}	{:?}	{}	{}	{vp}	{}	{}", STAGES[p.stage as usize], f.wave, f.bvh as u8, code.len(), join(&f.cross), join(&f.shape)).unwrap();
         for (fm, n) in &f.counts {
             let e = forms.entry(fm.clone()).or_default();
             e.0 += n;
@@ -328,7 +334,7 @@ pub fn report(progs: &[(String, Program)]) -> String {
     for (m, c) in &float_modes {
         writeln!(o, "| {m:#04x} | {c} |").unwrap();
     }
-    writeln!(o, "\n## Programs with the BVH-intersect instruction ({}; for lane F)\n\n| key | stage | wave |\n|---|---|---|", bvh.len()).unwrap();
+    writeln!(o, "\n## Programs with the BVH-intersect instruction ({}; the ray-tracing walks, for lane F; `walk` = 1 in the .tsv beside this file)\n\n| key | stage | wave |\n|---|---|---|", bvh.len()).unwrap();
     for (k, s, w) in &bvh {
         writeln!(o, "| {k} | {} | {w:?} |", STAGES[*s as usize]).unwrap();
     }
@@ -338,5 +344,5 @@ pub fn report(progs: &[(String, Program)]) -> String {
     for (fm, (ni, np, st)) in fv {
         writeln!(o, "| {fm} | {ni} | {np} | {} |", st.iter().map(|s| STAGES[*s as usize]).collect::<Vec<_>>().join(" ")).unwrap();
     }
-    o
+    (o, tsv)
 }

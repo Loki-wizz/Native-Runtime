@@ -1,6 +1,6 @@
 //! shader-tool: offline steps of the converter.
 //!   shader-tool extract        pack -> program containers under cache_dir()\shader
-//!   shader-tool census <out>   the gate 0 census of those containers, as markdown
+//!   shader-tool census <out>   the gate 0 census of those containers: markdown, and a .tsv beside it
 //!   shader-tool lift <out>     lift every container, compile with DXC on all threads, report
 //!   shader-tool dis <key>      one container: stage, instructions (offset, words, name), layout bytes
 
@@ -80,8 +80,11 @@ fn load_programs() -> Result<Vec<(String, store::Program)>, String> {
 
 fn census(out: &str) -> Result<(), String> {
     let progs = load_programs()?;
-    std::fs::write(out, shader::census::report(&progs)).map_err(|e| format!("{out}: {e}"))?;
-    host::log!("census of {} programs written to {out}", progs.len());
+    let (md, tsv) = shader::census::report(&progs);
+    std::fs::write(out, md).map_err(|e| format!("{out}: {e}"))?;
+    let t = std::path::Path::new(out).with_extension("tsv");
+    std::fs::write(&t, tsv).map_err(|e| format!("{}: {e}", t.display()))?;
+    host::log!("census of {} programs written to {out} and {}", progs.len(), t.display());
     Ok(())
 }
 
