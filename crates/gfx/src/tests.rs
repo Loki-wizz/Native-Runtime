@@ -296,6 +296,26 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let b3 = unsafe { std::slice::from_raw_parts(blob3.GetBufferPointer() as *const u8, blob3.GetBufferSize()) };
     assert_eq!(roots::info(b3), roots::RootInfo { remainder: Some(3), starts: Some(2), table: vec![Some(0), None, None, None] });
 
+    // A game buffer over two of mem's parts (the graphics heap's device resource): two real
+    // buffers behind one game object, resolved by offset.
+    let half = D3D12_RESOURCE_DESC { Width: 4096, ..buf };
+    let parts: Vec<ID3D12Resource> = (0..2).map(|_| real_resource(committed(dev, D3D12_HEAP_TYPE_DEFAULT, &half, D3D12_RESOURCE_STATE_COMMON)).unwrap()).collect();
+    let split_va = 0x5100_0000_0000u64;
+    let split = wrap(Kind::Resource, parts[0].clone()) as P;
+    pre(split).at.store(split_va, Relaxed);
+    let _ = pre(split).parts.set(parts.iter().enumerate().map(|(i, r)| Part { offset: i as u64 * 4096, len: 4096, res: r.clone(), res_off: 0, card: false }).collect());
+    assert_eq!(call!(split, 11, fn() -> u64,), split_va, "a resource at a game address answers that address");
+    let mut mapped: *mut c_void = std::ptr::null_mut();
+    assert!(call!(split, 8, fn(u32, *const D3D12_RANGE, *mut *mut c_void) -> HRESULT, 0, std::ptr::null(), &mut mapped).is_ok());
+    assert_eq!(mapped as u64, split_va);
+    assert_eq!(part_at(split, 4100), (parts[1].as_raw(), 4, 4092));
+    // A raw view in the second part.
+    let raw_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 1024, NumElements: 16, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+    };
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), split, &raw_srv, table + 12 * 32);
+
     let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
     for frame in 1..=2u64 {
         assert!(call!(alloc, 8, fn() -> HRESULT,).is_ok());
@@ -310,6 +330,12 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         if frame == 1 {
             call!(list, 33, fn(P), root);
             restore_compute(list);
+            // A copy across the split resource's two parts, between barriers that become one per part.
+            let b = [transition(split, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)];
+            call!(list, 26, fn(u32, *const [usize; 4]), 1, b.as_ptr());
+            call!(list, 15, fn(P, u64, P, u64, u64), split, 4000, upload, 0, 200);
+            let b = [transition(split, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)];
+            call!(list, 26, fn(u32, *const [usize; 4]), 1, b.as_ptr());
             release_after_recorded(vec![retired.clone()]);
             assert_eq!(refs(&retired), before + 1);
             // The compute list starts its next recording, as the game's do each frame.
@@ -371,6 +397,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert!(call!(queue, 18, fn(*mut u64) -> HRESULT, &mut freq).is_ok());
     assert!(freq > 0);
     assert_eq!(present::PRESENTS.get(), 2);
+    assert!(stamps::TIMED.get() >= 1, "a submission timed on the card");
     // The shown part of the swap chain is the game's rectangle.
     let pr = present::PRESENTER.lock().unwrap();
     let mut sw = 0;

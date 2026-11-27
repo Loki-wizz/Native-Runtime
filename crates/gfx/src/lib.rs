@@ -25,6 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW,
 
 mod present;
 mod roots;
+mod stamps;
 mod views;
 pub use roots::CONSTANT_SPACE;
 pub use views::{copy_descriptor, host_slot_of, set_view_ring, REMAINDER_SPACE};
@@ -324,10 +325,14 @@ struct Pre {
     waiting: Mutex<Vec<(u64, Arc<Held>)>>,
     /// Queues: fences this queue waits on before its next execute (`wait_before_next_submits`).
     waits: Mutex<Vec<(ID3D12Fence, u64)>>,
+    /// Queues: the timestamps that time each submission (lane A's meter).
+    stamps: Mutex<Option<stamps::Stamps>>,
     /// Heaps: the game address of a placed view heap (0: an ordinary heap).
     placed: AtomicUsize,
     /// Resources made at a game address (slot 133): that address, told to `mem` at release.
     at: AtomicU64,
+    /// Resources laid over several homes (slot 133, `mem::resource_spans`): one real resource each.
+    parts: OnceLock<Vec<Part>>,
     /// Lists: the game's last graphics root signature.
     graphics_root: AtomicPtr<c_void>,
     /// Root signatures: where our parameters are (roots.rs).
@@ -708,8 +713,13 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             if !(*o).real.is_null() {
                 drop(windows::core::IUnknown::from_raw((*o).real));
             }
-            // Our resource goes first, then mem may reuse its range (lane B).
+            // Our resources go first, then mem may reuse its range (lane B).
             let at = pre(this).at.load(Relaxed);
+            for p in (*((o as *mut u8).sub(PRE) as *mut Pre)).parts.take().unwrap_or_default() {
+                if p.card {
+                    mem::clear_home((at + p.offset) as usize, p.len as usize);
+                }
+            }
             if at != 0 {
                 mem::resource_released(at);
             }
@@ -770,6 +780,10 @@ unsafe fn make_queue(this: *mut c_void, mut d: D3D12_COMMAND_QUEUE_DESC, out: *m
     let hr = unsafe { give(Kind::Queue, r, out, "a queue") };
     if hr.is_ok() {
         let q = unsafe { *out };
+        match stamps::Stamps::make(unsafe { typed::<ID3D12Device>(this) }, unsafe { typed::<ID3D12CommandQueue>(q) }) {
+            Ok(st) => *pre(q).stamps.lock().unwrap() = st,
+            Err(e) => host::log!("gfx: a queue's timestamps: {e} (its submissions go untimed)"),
+        }
         match unsafe { typed::<ID3D12Device>(this).CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) } {
             Ok(f) => {
                 let _ = pre(q).fence.set(f);
@@ -1059,6 +1073,15 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
     let h = dest(h);
     unsafe {
         let (v, r) = pc::<ID3D12Device>(this);
+        if is_split(res) && !desc.is_null() && (*desc).ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
+            let mut d = *desc;
+            let f = d.Format.0 as u32;
+            let b = &mut d.Anonymous.Buffer;
+            let elem = if b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { buffer_elem(f) };
+            let (real, first) = split_view(res, b.FirstElement, b.NumElements, elem);
+            b.FirstElement = first;
+            return (v.CreateShaderResourceView)(r, real, &d, h);
+        }
         (v.CreateShaderResourceView)(r, real_of(res), desc, h)
     }
 }
@@ -1068,6 +1091,18 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
     let h = dest(h);
     unsafe {
         let (v, r) = pc::<ID3D12Device>(this);
+        if is_split(counter) {
+            host::stop!("gfx: a view counter in a split resource");
+        }
+        if is_split(res) && !desc.is_null() && (*desc).ViewDimension == D3D12_UAV_DIMENSION_BUFFER {
+            let mut d = *desc;
+            let f = d.Format.0 as u32;
+            let b = &mut d.Anonymous.Buffer;
+            let elem = if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { buffer_elem(f) };
+            let (real, first) = split_view(res, b.FirstElement, b.NumElements, elem);
+            b.FirstElement = first;
+            return (v.CreateUnorderedAccessView)(r, real, real_of(counter), &d, h);
+        }
         (v.CreateUnorderedAccessView)(r, real_of(res), real_of(counter), desc, h)
     }
 }
@@ -1186,6 +1221,92 @@ unsafe extern "system" fn dev_create_committed3(this: *mut c_void, props: *const
 /// 0x20000), before the view table: its address is where the ring starts.
 static RING_HINTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
+/// A span of a game resource laid over several homes: `len` bytes from `offset` in the game's
+/// resource are `res` from `res_off`; `card`: a resource of ours registered as the span's home.
+struct Part {
+    offset: u64,
+    len: u64,
+    res: ID3D12Resource,
+    res_off: u64,
+    card: bool,
+}
+
+static SPLIT: host::Counter = host::Counter::new("gfx: game resources made as several real ones (one per home)");
+
+/// The real resources behind a game buffer over several of `mem`'s parts (lane B's spans): the
+/// shader-written parts get card buffers registered as their homes; the tables-and-constants part
+/// is its PC memory's own buffer (constants reach the card through `mem`'s ring).
+fn make_parts(dev: &ID3D12Device10, va: u64, d: &D3D12_RESOURCE_DESC1, layout: D3D12_BARRIER_LAYOUT, spans: &[mem::Span]) -> windows::core::Result<Vec<Part>> {
+    SPLIT.hit();
+    spans
+        .iter()
+        .map(|s| {
+            let a = va + s.offset;
+            if matches!(s.home, mem::ResourceHome::Card) {
+                let pd = D3D12_RESOURCE_DESC1 { Width: s.len, ..*d };
+                let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let mut r = std::ptr::null_mut();
+                unsafe { (Interface::vtable(dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &pd, layout, std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut r) }.ok()?;
+                let r = unsafe { ID3D12Resource::from_raw(r) };
+                mem::set_home(a as usize, s.len as usize, &r, 0);
+                Ok(Part { offset: s.offset, len: s.len, res: r, res_off: 0, card: true })
+            } else {
+                let Some(h) = mem::home(a).filter(|h| h.contiguous >= s.len) else {
+                    host::log!("gfx: split resource at {va:#x}: part +{:#x} ({} bytes) home {:?}", s.offset, s.len, mem::home(a).map(|h| (h.offset, h.contiguous)));
+                    host::stop!("gfx: a split resource's in-place part has no whole home");
+                };
+                Ok(Part { offset: s.offset, len: s.len, res: h.resource, res_off: h.offset, card: false })
+            }
+        })
+        .collect()
+}
+
+fn is_split(res: *mut c_void) -> bool {
+    kind_of(res) == Some(Kind::Resource) && pre(res).parts.get().is_some()
+}
+
+/// Where byte `off` of a game resource is: (the real resource, the offset in it, bytes left there).
+fn part_at(res: *mut c_void, off: u64) -> (*mut c_void, u64, u64) {
+    if is_split(res) {
+        let ps = pre(res).parts.get().unwrap();
+        let Some(p) = ps.iter().find(|p| (p.offset..p.offset + p.len).contains(&off)) else {
+            host::log!("gfx: offset {off:#x} in a split resource");
+            host::stop!("gfx: an offset past a split resource's parts");
+        };
+        return (p.res.as_raw(), p.res_off + off - p.offset, p.offset + p.len - off);
+    }
+    (real_of(res), off, u64::MAX)
+}
+
+/// Bytes per element of a typed buffer view's format (None: a format gfx has no size for).
+fn format_bytes(f: u32) -> Option<u64> {
+    Some(match f {
+        1..=4 => 16,
+        5..=8 => 12,
+        9..=22 => 8,
+        23..=47 => 4,
+        48..=59 => 2,
+        60..=65 => 1,
+        _ => return None,
+    })
+}
+fn buffer_elem(format: u32) -> u64 {
+    format_bytes(format).unwrap_or_else(|| {
+        host::log!("gfx: a typed buffer view of format {format} over a split resource");
+        host::stop!("gfx: a typed buffer view format gfx has no size for");
+    })
+}
+
+/// A buffer view over a split resource: the part it lies in and its first element there.
+fn split_view(res: *mut c_void, first: u64, n: u32, elem: u64) -> (*mut c_void, u64) {
+    let (r, off, left) = part_at(res, first * elem);
+    if left < n as u64 * elem || off % elem != 0 {
+        host::log!("gfx: a view of {n} x {elem} bytes from element {first} of a split resource (part offset {off:#x}, {left} bytes left)");
+        host::stop!("gfx: a buffer view across a split resource's parts");
+    }
+    (r, off / elem)
+}
+
 static MADE_AT: host::Counter = host::Counter::new("gfx: resources made at a game address (slot 133)");
 
 // exe: X-210, X-212, X-214, X-216, X-217
@@ -1208,6 +1329,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
         }
     }
     let mut real = std::ptr::null_mut();
+    let mut parts = None;
     let hr = match mem::resource_made(va, len, d.Flags) {
         mem::ResourceHome::Card => {
             let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -1220,6 +1342,16 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
         mem::ResourceHome::Upload { heap, offset, .. } => unsafe {
             (Interface::vtable(&dev).CreatePlacedResource2)(dev.as_raw(), heap.as_raw(), offset, &d, layout, clear, 0, std::ptr::null(), &ID3D12Resource::IID, &mut real)
         },
+        mem::ResourceHome::InPlace if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && mem::resource_spans(va, d.Width).is_some() => {
+            match make_parts(&dev, va, &d, layout, &mem::resource_spans(va, d.Width).unwrap()) {
+                Ok(ps) => {
+                    real = ps[0].res.clone().into_raw();
+                    parts = Some(ps);
+                    S_OK
+                }
+                Err(e) => e.code(),
+            }
+        }
         mem::ResourceHome::InPlace => match mem::home(va) {
             // The game's one buffer over a whole home (the graphics heap's, X-216) is that home's buffer.
             Some(h) if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && unsafe { h.resource.GetDesc() }.Width == d.Width => {
@@ -1241,6 +1373,9 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     }
     let o = wrap(Kind::Resource, unsafe { ID3D12Resource::from_raw(real) });
     pre(o as *mut c_void).at.store(va, Relaxed);
+    if let Some(ps) = parts {
+        let _ = pre(o as *mut c_void).parts.set(ps);
+    }
     unsafe { *out = o as *mut c_void };
     S_OK
 }
@@ -1291,9 +1426,18 @@ unsafe extern "system" fn dev_create_command_signature(this: *mut c_void, desc: 
 // exe: X-122
 unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const *mut c_void, _token: u64, _flags: u32) {
     let game = unsafe { std::slice::from_raw_parts(lists, n as usize) };
-    let real: Vec<*mut c_void> = game.iter().map(|&l| real_of(l)).collect();
+    let mut real: Vec<*mut c_void> = game.iter().map(|&l| real_of(l)).collect();
     let q = pre(this);
     let fence = q.fence.get().unwrap();
+    // The card's time on this submission: our timestamps before and after the game's lists.
+    let mut stamps = q.stamps.lock().unwrap();
+    if let Some(st) = stamps.as_mut() {
+        st.collect(unsafe { fence.GetCompletedValue() });
+        if let Some((begin, end)) = st.bracket() {
+            real.insert(0, begin);
+            real.push(end);
+        }
+    }
     unsafe {
         let (v, r) = pc::<ID3D12CommandQueue>(this);
         // The graphics heap's chunks handed out since the last submit, copied to their ring places
@@ -1305,8 +1449,11 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
                 host::log!("gfx: a queue wait before submit failed {hr:?}");
             }
         }
-        (v.ExecuteCommandLists)(r, n, real.as_ptr());
+        (v.ExecuteCommandLists)(r, real.len() as u32, real.as_ptr());
         let value = q.signalled.load(Relaxed) + 1;
+        if let Some(st) = stamps.as_mut() {
+            st.submitted(value);
+        }
         let hr = (v.Signal)(r, fence.as_raw(), value);
         if hr.is_err() {
             host::log!("gfx: signal of a queue's own fence failed {hr:?}");
@@ -1390,19 +1537,35 @@ unsafe extern "system" fn heap_gpu_start(this: *mut c_void) -> u64 {
     unsafe { typed::<ID3D12DescriptorHeap>(this).GetGPUDescriptorHandleForHeapStart().ptr }
 }
 unsafe extern "system" fn resource_map(this: *mut c_void, sub: u32, range: *const D3D12_RANGE, out: *mut *mut c_void) -> HRESULT {
+    // A split resource is the game's own memory where the processor reaches it.
+    if is_split(this) {
+        if !out.is_null() {
+            unsafe { *out = pre(this).at.load(Relaxed) as *mut c_void };
+        }
+        return S_OK;
+    }
     unsafe {
         let (v, r) = pc::<ID3D12Resource>(this);
         (v.Map)(r, sub, range, out)
     }
 }
 unsafe extern "system" fn resource_unmap(this: *mut c_void, sub: u32, range: *const D3D12_RANGE) {
+    if is_split(this) {
+        return;
+    }
     unsafe {
         let (v, r) = pc::<ID3D12Resource>(this);
         (v.Unmap)(r, sub, range)
     }
 }
-// ponytail: the real card address; addresses in the game's own memory get their home from `mem` later.
+/// Slot 11: on the console a resource's GPU address is its processor address. A resource made
+/// at a game address answers that address (the game passes it on, and gfx and `mem` find its
+/// home from it); any other answers its real card address.
 unsafe extern "system" fn resource_gpu_address(this: *mut c_void) -> u64 {
+    let at = pre(this).at.load(Relaxed);
+    if at != 0 {
+        return at;
+    }
     unsafe {
         let (v, r) = pc::<ID3D12Resource>(this);
         (v.GetGPUVirtualAddress)(r)
@@ -1467,7 +1630,16 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
 unsafe extern "system" fn list_copy_buffer_region(this: *mut c_void, dst: *mut c_void, dst_off: u64, src: *mut c_void, src_off: u64, n: u64) {
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.CopyBufferRegion)(r, real_of(dst), dst_off, real_of(src), src_off, n)
+        // A split resource's bytes are in several real ones: copy part by part.
+        let (mut done, mut n) = (0, n);
+        while n > 0 {
+            let (d, doff, dl) = part_at(dst, dst_off + done);
+            let (s, soff, sl) = part_at(src, src_off + done);
+            let k = n.min(dl).min(sl);
+            (v.CopyBufferRegion)(r, d, doff, s, soff, k);
+            done += k;
+            n -= k;
+        }
     }
 }
 /// A copy location with its resource replaced by the real one.
@@ -1475,6 +1647,9 @@ unsafe fn location(l: *const D3D12_TEXTURE_COPY_LOCATION) -> D3D12_TEXTURE_COPY_
     unsafe {
         let mut c = std::ptr::read(l);
         let p = &mut c.pResource as *mut _ as *mut *mut c_void;
+        if is_split(*p) {
+            host::stop!("gfx: a texture copy with a split resource");
+        }
         *p = real_of(*p);
         c
     }
@@ -1488,6 +1663,9 @@ unsafe extern "system" fn list_copy_texture_region(this: *mut c_void, dst: *cons
 }
 unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void, src: *mut c_void) {
     unsafe {
+        if is_split(dst) || is_split(src) {
+            host::stop!("gfx: a whole-resource copy of a split resource");
+        }
         let (v, r) = pc::<List>(this);
         (v.CopyResource)(r, real_of(dst), real_of(src))
     }
@@ -1532,16 +1710,30 @@ unsafe extern "system" fn list_set_pipeline(this: *mut c_void, p: *mut c_void) {
 /// Slot 26, ResourceBarrier: the barriers with their resources replaced by the real ones.
 unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D12_RESOURCE_BARRIER) {
     // A barrier is 32 bytes: type, flags, then resource pointers at 8 (and 16 for aliasing).
-    let mut raw: Vec<[usize; 4]> = unsafe { std::slice::from_raw_parts(b as *const [usize; 4], n as usize) }.to_vec();
-    for w in &mut raw {
+    // A split resource's barrier is one per real resource.
+    let mut raw: Vec<[usize; 4]> = Vec::with_capacity(n as usize);
+    for &w in unsafe { std::slice::from_raw_parts(b as *const [usize; 4], n as usize) } {
+        let mut w = w;
+        let aliasing = w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_ALIASING.0 as u32;
+        if aliasing && (is_split(w[1] as *mut c_void) || is_split(w[2] as *mut c_void)) {
+            host::stop!("gfx: an aliasing barrier on a split resource");
+        }
+        if !aliasing && is_split(w[1] as *mut c_void) {
+            for p in pre(w[1] as *mut c_void).parts.get().unwrap() {
+                w[1] = p.res.as_raw() as usize;
+                raw.push(w);
+            }
+            continue;
+        }
         w[1] = real_of(w[1] as *mut c_void) as usize;
-        if w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_ALIASING.0 as u32 {
+        if aliasing {
             w[2] = real_of(w[2] as *mut c_void) as usize;
         }
+        raw.push(w);
     }
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.ResourceBarrier)(r, n, raw.as_ptr() as *const D3D12_RESOURCE_BARRIER)
+        (v.ResourceBarrier)(r, raw.len() as u32, raw.as_ptr() as *const D3D12_RESOURCE_BARRIER)
     }
 }
 unsafe extern "system" fn list_compute_root_signature(this: *mut c_void, s: *mut c_void) {
@@ -1611,6 +1803,10 @@ unsafe extern "system" fn list_graphics_table(this: *mut c_void, root: u32, h: u
 fn root_view_address(addr: u64) -> u64 {
     if addr == 0 {
         return 0;
+    }
+    // Constants in the graphics heap's chunks: their ring place (lane B, PLAN section 5).
+    if let Some(gpu) = mem::ring_address(addr as usize) {
+        return gpu;
     }
     let Some(home) = mem::home(addr) else {
         host::log!("gfx: root constant buffer at {addr:#x} has no home");
