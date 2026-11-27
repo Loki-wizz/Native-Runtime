@@ -675,7 +675,7 @@ fn answers(kind: Kind, g: &GUID) -> bool {
 unsafe extern "system" fn query_interface(this: *mut c_void, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let g = unsafe { *riid };
     let kind = unsafe { (*(this as *const Obj)).kind };
-    // exe: C-04#1
+    // exe: X-275, X-276, X-277
     if kind == Kind::Device && g == IDXGIDevice::IID {
         unsafe { *out = wrap_raw(Kind::DxgiDevice, std::ptr::null_mut()) as *mut c_void };
         return S_OK;
@@ -720,7 +720,7 @@ unsafe extern "system" fn set_name(this: *mut c_void, name: PCWSTR) -> HRESULT {
 }
 
 // --- The console's DXGI chain. -----------------------------------------------------------------
-// exe: C-04#1
+// exe: X-275, X-276, X-277
 // The game asks its device for IDXGIDevice once at start, then GetAdapter (7), EnumOutputs(0) (7)
 // and a console output method (21) that lists the display's refresh rates; it looks for 120 Hz and
 // otherwise uses its 60 Hz rows.
@@ -739,7 +739,7 @@ unsafe extern "system" fn dxgi_enum_outputs(_this: *mut c_void, i: u32, out: *mu
 
 static REFRESH_RATES: host::Counter = host::Counter::new("gfx: display refresh rates asked (answered with none: the game takes its 60 Hz rows)");
 
-/// Output slot 21: (format 0, flags 0, count in/out, records of 0x20 bytes, the rate at +8). No
+/// Output slot 21 (GetDisplayModeList1 by shape: DXGI_MODE_DESC1 records, the rate numerator at +8). No
 /// list is given, so the game keeps 60 Hz: the swap chain's pacing is ours either way.
 unsafe extern "system" fn dxgi_refresh_rates(_this: *mut c_void, _format: u32, _flags: u32, count: *mut u32, _records: *mut c_void) -> HRESULT {
     REFRESH_RATES.hit();
