@@ -366,6 +366,8 @@ struct Pre {
     waiting: Mutex<Vec<(u64, Arc<Held>)>>,
     /// Queues: the worker that keeps this queue's work in order behind a held submit (slot 74).
     worker: OnceLock<Worker>,
+    /// Fences: the cell the game reads the completed value from (slot 12), kept current.
+    cell: OnceLock<usize>,
     /// Lists: timestamp pages this recording wrote (slot 72); queues: those submitted, by value.
     stamp_pages: Mutex<Vec<(u64, StampPage)>>,
     /// Lists: submissions of this list queued on a worker, not yet given to the real queue.
@@ -698,6 +700,8 @@ fn build(k: usize) -> Box<[usize]> {
             (15, list_copy_buffer_region as *const () as usize),
             (16, list_copy_texture_region as *const () as usize),
             (17, list_copy_resource as *const () as usize),
+            (85, textures::list_copy_texture_region_85 as *const () as usize),
+            (86, textures::list_copy_resource_86 as *const () as usize),
             (20, list_topology as *const () as usize),
             (21, list_viewports as *const () as usize),
             (22, list_scissors as *const () as usize),
@@ -729,7 +733,7 @@ fn build(k: usize) -> Box<[usize]> {
             (74, list_wait_memory as *const () as usize),
             (146, list_enhanced_barriers as *const () as usize),
         ],
-        Kind::Fence => &[(8, fence_completed as *const () as usize), (9, fence_set_event as *const () as usize), (10, fence_signal as *const () as usize), (12, probe::<4012> as *const () as usize)],
+        Kind::Fence => &[(8, fence_completed as *const () as usize), (9, fence_set_event as *const () as usize), (10, fence_signal as *const () as usize), (12, fence_value_cell as *const () as usize)],
         Kind::Heap => &[(9, heap_cpu_start as *const () as usize), (10, heap_gpu_start as *const () as usize)],
         Kind::Resource => &[(8, resource_map as *const () as usize), (9, resource_unmap as *const () as usize), (10, resource_desc as *const () as usize), (11, resource_gpu_address as *const () as usize)],
         Kind::RootSig | Kind::Pipeline | Kind::CmdSig | Kind::QueryHeap => &[],
@@ -2059,12 +2063,12 @@ fn worker(q: *mut c_void) -> &'static Worker {
 }
 
 /// Whether the queue has work held on its worker (later work must follow it).
-fn queued_work(q: *mut c_void) -> bool {
+pub(crate) fn queued_work(q: *mut c_void) -> bool {
     pre(q).worker.get().is_some_and(|w| w.pending.load(Acquire) > 0)
 }
 
 /// Run `f` now, or (when `hold` or something is held already) on the queue's worker, in order.
-fn in_order(q: *mut c_void, hold: bool, f: impl FnOnce() + Send + 'static) {
+pub(crate) fn in_order(q: *mut c_void, hold: bool, f: impl FnOnce() + Send + 'static) {
     if !hold && !queued_work(q) {
         return f();
     }
@@ -2646,6 +2650,41 @@ unsafe extern "system" fn fence_set_event(this: *mut c_void, value: u64, event: 
         (v.SetEventOnCompletion)(r, value, event)
     }
 }
+static FENCE_CELLS: host::Counter = host::Counter::new("gfx: fence value cells the game reads (fence slot 12), each kept by a watcher thread");
+
+// exe: X-458, X-459, X-460, X-461
+/// Fence slot 12: the address of a u64 that always holds the fence's completed value (the game's
+/// only source: it reads it, MWAITX on it, and takes -1 as device removed). One 64-byte line per
+/// fence, kept current by a thread of ours that sleeps on the fence's event for the next value.
+unsafe extern "system" fn fence_value_cell(this: *mut c_void) -> *mut u64 {
+    *pre(this).cell.get_or_init(|| {
+        FENCE_CELLS.hit();
+        let line = Box::leak(Box::new(Line([0; 8])));
+        let cell = &mut line.0[0] as *mut u64 as usize;
+        let fence = unsafe { typed::<ID3D12Fence>(this).clone() };
+        let at = move |v: u64| unsafe { std::ptr::write_volatile(cell as *mut u64, v) };
+        at(unsafe { fence.GetCompletedValue() });
+        std::thread::Builder::new().name("gfx fence cell".into()).spawn(move || {
+            let event = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.unwrap();
+            loop {
+                let v = unsafe { fence.GetCompletedValue() };
+                at(v);
+                if v == u64::MAX {
+                    // ponytail: removal ends the watch; the game reads -1 and takes its removal path.
+                    return;
+                }
+                if unsafe { fence.SetEventOnCompletion(v + 1, event) }.is_ok() {
+                    unsafe { windows::Win32::System::Threading::WaitForSingleObject(event, 100) };
+                }
+            }
+        }).unwrap();
+        cell
+    }) as *mut u64
+}
+
+#[repr(C, align(64))]
+struct Line([u64; 8]);
+
 unsafe extern "system" fn fence_signal(this: *mut c_void, value: u64) -> HRESULT {
     unsafe {
         let (v, r) = pc::<ID3D12Fence>(this);
