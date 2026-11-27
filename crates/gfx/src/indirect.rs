@@ -1,9 +1,11 @@
 //! Indirect draws and dispatches (plan section 6; lane B, lent to lane C).
 //!
 //! The game makes five one-argument command signatures at start (device slot 41, exe: X-118):
-//! Draw (16 bytes), DrawIndexed (20), Dispatch (12), DispatchMesh (12), and a console type 0x69
-//! (12, answered as a dispatch). Each ExecuteIndirect is the same Direct3D 12 call, made at once
-//! with the real signature and the argument buffer's real resource.
+//! Draw (16 bytes), DrawIndexed (20), Dispatch (12), DispatchMesh (12, the mesh path on the direct
+//! list), and a console type 0x69 (12), used only on compute lists: a dispatch's group counts,
+//! answered as a Dispatch (exe: X-446..X-453). Each ExecuteIndirect (list slot 61, both lists) is
+//! the same Direct3D 12 call, made at once with the real signature and the argument buffer's real
+//! resource. The game always passes one command and no count buffer, and steps its records itself.
 //!
 //! One thing is added for draws. Converted vertex programs read the draw's start vertex (Draw)
 //! or base vertex (DrawIndexed) from the draw constants at b1 (draw.rs), and for an indirect
@@ -155,7 +157,7 @@ pub(crate) fn patch(l: &ID3D12GraphicsCommandList, dev: &ID3D12Device, page: &mu
     }
 }
 
-// exe: X-118 (the five signatures); the list slot and its arguments: B-06.
+// exe: X-118 (the five signatures), X-446..X-453 (slot 61, its arguments)
 /// ExecuteIndirect as Direct3D 12 has it: (signature, MaxCommandCount, argument buffer and
 /// offset, count buffer and offset), all game objects of ours.
 pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void, max: u32, args: *mut c_void, args_off: u64, count: *mut c_void, count_off: u64) {
