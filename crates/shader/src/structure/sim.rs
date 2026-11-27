@@ -205,7 +205,9 @@ pub fn scalar(r: &mut Regs, i: &Inst, k: usize, seed: u64) -> Done {
                         }
                     }
                     _ => {
-                        let x = opaque(&[a, b, r.scc as u64]);
+                        // scc is an input only of the ops that read it (S_ADDC, S_SUBB).
+                        let carry = if base == "addc" || base == "subb" { r.scc as u64 } else { 0 };
+                        let x = opaque(&[a, b, carry]);
                         write(r, d, x & mask, false, w);
                         set_scc(r, x >> 63 != 0, false);
                     }
@@ -366,6 +368,16 @@ pub fn lane_bit(seed: u64, k: usize, l: u32, n: u32) -> bool {
     mix(mix(mix(seed, k as u64 | 1 << 40), l as u64), n as u64) & 1 == 1
 }
 
+/// STRUCTURE_PATH=1: record every instruction run, for finding where two runs part.
+pub fn paths() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var_os("STRUCTURE_PATH").is_some())
+}
+thread_local! {
+    /// (instruction, exec before it).
+    pub static WAVE_PATH: std::cell::RefCell<Vec<(u32, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The console's run: one wave of `lanes` lanes from full exec.
 pub fn wave(code: &[Inst], lanes: u32, seed: u64, cap: usize) -> (Vec<Trace>, Ending) {
     let index: std::collections::HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.off, k)).collect();
@@ -378,8 +390,15 @@ pub fn wave(code: &[Inst], lanes: u32, seed: u64, cap: usize) -> (Vec<Trace>, En
     let mut pc = 0usize;
     // Lanes on only for a whole-wave section: their work there is not theirs.
     let mut helpers = 0u64;
+    if paths() {
+        WAVE_PATH.with(|p| p.borrow_mut().clear());
+    }
     for _ in 0..cap {
         let Some(i) = code.get(pc) else { return (traces, Ending::Ended) };
+        if paths() {
+            let ex = (0..lanes).filter(|&l| bit(&r, EXEC, l)).fold(0u64, |m, l| m | 1 << l);
+            WAVE_PATH.with(|p| p.borrow_mut().push((pc as u32, ex)));
+        }
         let active = |r: &Regs, l: u32| bit(r, EXEC, l);
         if ends(i) {
             return (traces, Ending::Ended);

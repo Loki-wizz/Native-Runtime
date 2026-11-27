@@ -42,6 +42,16 @@ pub(crate) struct DrawState {
     pub vbs: [Vb; SLOTS],
     page: Option<(ID3D12Resource, usize, u64)>,
     used: usize,
+    /// Indirect draws' card slots (indirect.rs).
+    pub indirect: crate::indirect::Page,
+}
+
+/// Where s2 sits in the draw constants (after `vb[16]`); v0_bias follows it.
+pub(crate) const S2_OFFSET: u64 = (SLOTS * 16) as u64;
+
+/// The list's current upload page of draw constants: (its buffer, its GPU address).
+pub(crate) fn upload_of(st: &DrawState) -> Option<(ID3D12Resource, u64)> {
+    st.page.as_ref().map(|(r, _, gpu)| (r.clone(), *gpu))
 }
 
 impl DrawState {
@@ -49,6 +59,7 @@ impl DrawState {
     pub(crate) fn reset(&mut self) {
         self.page = None;
         self.used = 0;
+        self.indirect = Default::default();
     }
 }
 

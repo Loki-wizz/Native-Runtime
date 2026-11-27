@@ -173,6 +173,9 @@ pub struct GNode {
 #[derive(Debug)]
 pub struct Graph {
     pub nodes: Vec<GNode>,
+    /// Instructions whose scc is the thread's bit of a lane mask (a compare of a mask with
+    /// 0, or a copy of such an scc), not wave-uniform data.
+    pub lane_scc: std::collections::BTreeSet<usize>,
 }
 
 pub type Refuse = (&'static str, u32);
@@ -240,7 +243,7 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
                         let b = a.resolve(b);
                         let mut a0 = a.clone();
                         a0.assume(b, false);
-                        let safe = b == B::One || inactive_until(code, &index, on, off, &a0, w64);
+                        let safe = b == B::One || inactive_until(code, &index, on, off, &a0, w64, &live);
                         match b {
                             B::One => (None, IExit::Goto(on, a.clone())),
                             B::Zero if safe => (None, IExit::Goto(off, a.clone())),
@@ -259,7 +262,7 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
             let mut b = a.clone();
             let lane = transfer(&mut b, i, k, w64)?;
             let n = next(k)?;
-            let keep = a.act != Act::Off || vmask_dst(i).is_some_and(|d| d != EXEC) || !vector(i);
+            let keep = a.act != Act::Off || vmask_dst(i).is_some_and(|d| d != EXEC) || super::sim::vscalar_dst(i).is_some() || !vector(i);
             let inst = keep.then_some((k, a.act));
             match lane {
                 Some(c) => {
@@ -416,7 +419,20 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
             }
         }
     }
-    Ok(Graph { nodes })
+    // Where scc carries a lane bit rather than data.
+    let mut lane_scc = std::collections::BTreeSet::new();
+    for (k, a) in &at {
+        let i = &code[*k];
+        let n = name(i);
+        let mask = |c: u32| c == SCC && a.scc.is_some() || c < 128 && c != 125 && a.get(c).is_some();
+        if i.enc == Enc::Sopc && (n.starts_with("s_cmp_lg_") || n.starts_with("s_cmp_eq_")) && (ssrc1(i) == 128 && mask(ssrc0(i)) || ssrc0(i) == 128 && mask(ssrc1(i))) {
+            lane_scc.insert(*k);
+        }
+        if i.enc == Enc::Sop1 && ssrc0(i) == SCC && a.scc.is_some() {
+            lane_scc.insert(*k);
+        }
+    }
+    Ok(Graph { nodes, lane_scc })
 }
 
 enum IExit {
@@ -444,6 +460,8 @@ fn transfer(a: &mut Abs, i: &Inst, k: usize, w64: bool) -> Result<Option<Option<
         match c {
             128 => Some(B::Zero),
             193 => Some(B::One),
+            // scc after a mask test is the thread's bit of that result.
+            SCC => a.scc,
             _ => a.get(c),
         }
     };
@@ -485,7 +503,7 @@ fn transfer(a: &mut Abs, i: &Inst, k: usize, w64: bool) -> Result<Option<Option<
             // Whole-mask compares against 0 are lane tests; others are data.
             let (s0, s1) = (ssrc0(i), ssrc1(i));
             a.scc = None;
-            if n == "s_cmp_lg_u64" || n == "s_cmp_eq_u64" || (n.starts_with("s_cmp_lg_u32") || n.starts_with("s_cmp_eq_u32")) && !w64 {
+            if n.starts_with("s_cmp_lg_") || n.starts_with("s_cmp_eq_") {
                 let m = if s1 == 128 { src(a, s0) } else if s0 == 128 { src(a, s1) } else { None };
                 if let Some(b) = m {
                     a.scc = Some(if n.contains("_lg_") { b } else { b.not() });
@@ -508,7 +526,7 @@ fn transfer(a: &mut Abs, i: &Inst, k: usize, w64: bool) -> Result<Option<Option<
             }
             let base = n.trim_start_matches("s_").rsplit_once('_').map(|x| x.0).unwrap_or("");
             let (b0, b1) = (src(a, ssrc0(i)), src(a, ssrc1(i)));
-            let is_mask_op = wide == w64;
+            let is_mask_op = wide == w64 || ssrc0(i) == SCC;
             if whole_wave(i) {
                 let old = a.get(EXEC).unwrap();
                 a.renew(kk);
@@ -702,7 +720,7 @@ fn normalise(a: &mut Abs, live: Option<&std::collections::BTreeSet<u32>>) {
 
 fn reads_scc(i: &Inst) -> bool {
     let n = name(i);
-    matches!(branch(i), Some((SCC0 | SCC1, _))) || n.starts_with("s_cselect") || n.starts_with("s_cmov") || n.starts_with("s_addc") || n.starts_with("s_subb") || n == "s_cmovk_i32"
+    matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopc) && (ssrc0(i) == SCC || i.enc != Enc::Sop1 && ssrc1(i) == SCC) || matches!(branch(i), Some((SCC0 | SCC1, _))) || n.starts_with("s_cselect") || n.starts_with("s_cmov") || n.starts_with("s_addc") || n.starts_with("s_subb") || n == "s_cmovk_i32"
 }
 
 /// Writes scc for certain (an under-estimate is safe).
@@ -733,8 +751,11 @@ fn join(a: &Abs, b: &Abs) -> Abs {
 
 /// Does a thread that is inactive at `start` (state `a`) stay inactive on every path until it
 /// reaches `goal`? Then skipping straight to `goal` is what it would have lived through.
-fn inactive_until(code: &[Inst], index: &HashMap<u32, usize>, start: usize, goal: usize, a: &Abs, w64: bool) -> bool {
+fn inactive_until(code: &[Inst], index: &HashMap<u32, usize>, start: usize, goal: usize, a: &Abs, w64: bool, live: &[std::collections::BTreeSet<u32>]) -> bool {
     let mut seen = std::collections::HashSet::new();
+    // What the skipped path writes (scalar registers, scc, the thread's mask bits) must not be
+    // read after the goal: the thread would not have it.
+    let mut written = std::collections::BTreeSet::new();
     let mut work = vec![(start, a.clone())];
     let mut steps = 0;
     while let Some((k, mut st)) = work.pop() {
@@ -761,10 +782,40 @@ fn inactive_until(code: &[Inst], index: &HashMap<u32, usize>, start: usize, goal
             }
             continue;
         }
+        written.extend(may_write(i));
         match transfer(&mut st, i, k, w64) {
             Ok(None) if st.act == Act::Off => work.extend(fall.map(|f| (f, st))),
             _ => return false,
         }
     }
-    true
+    let l = &live[goal];
+    written.iter().all(|r| *r == EXEC || *r == EXEC + 1 || !l.contains(r))
+}
+
+/// Registers an instruction may write (scalar destinations, SMEM data, readlane, the lane
+/// masks vector compares write, scc).
+fn may_write(i: &Inst) -> Vec<u32> {
+    let mut w = Vec::new();
+    let n = name(i);
+    if i.enc == Enc::Smem {
+        let count = if n.contains("x16") { 16 } else if n.contains("x8") { 8 } else if n.contains("x4") { 4 } else if n.contains("x2") || n.contains("memtime") || n.contains("memrealtime") { 2 } else if n.contains("load") { 1 } else { 0 };
+        let d = i.f(12, 6);
+        w.extend(d..d + count);
+    }
+    if let Some(d) = sdst(i).filter(|_| !n.starts_with("s_cmpk")) {
+        w.push(d);
+        if wide(i) {
+            w.push(d + 1);
+        }
+    }
+    if let Some(d) = vmask_dst(i) {
+        w.extend([d, d + 1]);
+    }
+    if let Some(d) = super::sim::vscalar_dst(i) {
+        w.push(d);
+    }
+    if matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopc | Enc::Sopk) {
+        w.push(SCC);
+    }
+    w
 }

@@ -414,3 +414,31 @@ fn a_walk_region_is_answered_by_the_scene() {
     assert_eq!((d.wave.v[7][0], d.wave.v[6][0], d.wave.v[9][0]), (1, b(5.0), 2), "hit: t = 5, then the code after");
     assert_eq!((d.wave.v[7][1], d.wave.v[6][1], d.wave.v[9][1]), (0, b(100.0), 1), "miss: extent kept");
 }
+
+fn vop3p(n: &str, d: u32, s: [u32; 3], opsel: u32, opsel_hi: u32, neg: u32, neg_hi: u32) -> [u32; 2] {
+    [0xcc00_0000 | op(Enc::Vop3p, n) << 16 | (opsel_hi >> 2 & 1) << 14 | opsel << 11 | neg_hi << 8 | d, neg << 29 | (opsel_hi & 3) << 27 | s[2] << 18 | s[1] << 9 | s[0]]
+}
+
+#[test]
+fn fma_mix_takes_f16_halves_and_f32_sources_and_rounds_once() {
+    // v1 = f16 pair (lo -1.5, hi 2.0), v2 = 3.0, v3 = 0.25, v10 = 65520.0, v11 = 65519.0.
+    let p = [
+        vop3p("v_fma_mixlo_f16", 4, [V + 1, V + 2, V + 3], 0b001, 0b001, 0b100, 0), // 2 * 3 - 0.25
+        vop3p("v_fma_mixhi_f16", 5, [V + 1, V + 2, V + 3], 0b000, 0b001, 0, 0b001), // |-1.5| * 3 + 0.25
+        vop3p("v_fma_mixlo_f16", 12, [V + 10, 242, 128], 0, 0, 0, 0), // rounds to infinity
+        vop3p("v_fma_mixlo_f16", 13, [V + 11, 242, 128], 0, 0, 0, 0), // rounds to 65504
+        vop3p("v_fma_mix_f32", 14, [V + 1, V + 1, V + 2], 0b011, 0b011, 0, 0), // 2 * 2 + 3
+        [sopp("s_endpgm", 0), sopp("s_nop", 0)],
+    ]
+    .concat();
+    let mut w = Wave::new(64);
+    w.v[1][0] = 0x4000_be00;
+    (w.v[2][0], w.v[3][0], w.v[10][0], w.v[11][0]) = (3f32.to_bits(), 0.25f32.to_bits(), 65520f32.to_bits(), 65519f32.to_bits());
+    (w.v[4][0], w.v[5][0], w.v[12][0], w.v[13][0]) = (0xabcd_0000, 0x0000_1234, 0, 0);
+    let d = exec_prog(&p, w);
+    assert_eq!(d.wave.v[4][0], 0xabcd_45c0);
+    assert_eq!(d.wave.v[5][0], 0x44c0_1234);
+    assert_eq!(d.wave.v[12][0], 0x7c00);
+    assert_eq!(d.wave.v[13][0], 0x7bff);
+    assert_eq!(d.wave.v[14][0], 7f32.to_bits());
+}
