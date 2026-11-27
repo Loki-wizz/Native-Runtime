@@ -71,8 +71,8 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let params = [0u8; 0x40];
     let mut dev: P = std::ptr::null_mut();
     assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
-    // The game reads this byte in place and skips a device method when it is 0.
-    assert_eq!(unsafe { *(dev as *const u8).add(0x18) }, 0);
+    // The game reads this byte in place: set, it asks device methods for its views and copies.
+    assert_eq!(unsafe { *(dev as *const u8).add(0x18) }, 1);
     assert_eq!(device().unwrap(), early, "device creation hands back the device made early");
     assert!(real_device5(dev).is_some());
     assert_eq!(present::window(), window, "the window found at device creation is the game's");
@@ -222,10 +222,51 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     };
     let before = refs(&retired);
 
+    // The game's view table: its own memory, placed as a heap (X-231), ring at its end (X-216).
+    let slots = 1_245_184usize;
+    let table = unsafe { windows::Win32::System::Memory::VirtualAlloc(None, slots * 32, windows::Win32::System::Memory::MEM_RESERVE | windows::Win32::System::Memory::MEM_COMMIT, windows::Win32::System::Memory::PAGE_READWRITE) } as usize;
+    assert_ne!(table, 0);
+    let ring = table + (slots - 262_144) * 32;
+    RING_HINTS.lock().unwrap().push(ring as u64);
+    let mut vheap: P = std::ptr::null_mut();
+    let vd = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: slots as u32, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 1 };
+    assert!(unsafe { make_placed(dev, &vd, table, &mut vheap) }.is_ok());
+    assert_eq!(call!(vheap, 9, fn() -> usize,), table, "the game int3s unless the heap starts at its address");
+    assert_eq!(call!(vheap, 10, fn() -> u64,), table as u64);
+    assert_eq!(call!(dev, 15, fn(u32) -> u32, 0), 32, "view records are the console's 32 bytes");
+    // A view in a persistent slot, the game's inlined copy of it into the ring, a two-slot copy.
+    // (Null views: a view of the surface bound in a table would pin the surface's state for the debug layer.)
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), std::ptr::null_mut(), &srv, table + 7 * 32);
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), std::ptr::null_mut(), &srv, table + 8 * 32);
+    unsafe { views::copy_record(table + 7 * 32, ring - table, table, 0) };
+    call!(dev, 24, fn(u32, usize, usize, u32), 2, ring + 32, table + 7 * 32, 0);
+    call!(dev, 17, fn(*const (u64, u32), usize), std::ptr::null(), table + 9 * 32);
+    assert_eq!(host_slot_of((ring - table) / 32), Some(1_000_000 - 262_144));
+    // A root signature with one two-view table, bound from the ring.
+    let range = D3D12_DESCRIPTOR_RANGE1 { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 3, ..Default::default() };
+    let param = D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: &range } },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let rs_table = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: 1, pParameters: &param, ..Default::default() } },
+    };
+    let mut blob2: Option<ID3DBlob> = None;
+    assert!(unsafe { ser(&rs_table, &mut blob2, std::ptr::null_mut()) }.is_ok());
+    let blob2 = blob2.unwrap();
+    let mut root_table: P = std::ptr::null_mut();
+    assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob2.GetBufferPointer(), blob2.GetBufferSize(), &NO_IID, &mut root_table).is_ok());
+
     let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
     for frame in 1..=2u64 {
         assert!(call!(alloc, 8, fn() -> HRESULT,).is_ok());
         assert!(call!(list, 10, fn(P, P) -> HRESULT, alloc, std::ptr::null_mut()).is_ok());
+        if frame == 2 {
+            call!(list, 34, fn(P), root_table);
+            call!(list, 36, fn(u32, u64), 0, ring as u64);
+        }
         if frame == 1 {
             call!(list, 33, fn(P), root);
             restore_compute(list);

@@ -7,6 +7,10 @@
 //! a host ring of the same size at the top of the host heap, so a table bound from the ring is a
 //! contiguous host range. Any other slot gets a host slot at its first write and keeps it (the
 //! game never frees persistent slots, X-237).
+//!
+//! A shader-visible heap cannot be read by the processor, not even by a descriptor copy, so every
+//! host slot also lives in a CPU-only mirror heap: views are written and copied there, and each
+//! written slot is then copied into the shader-visible heap.
 
 use std::sync::atomic::{AtomicU32, Ordering::*};
 use std::sync::OnceLock;
@@ -23,6 +27,9 @@ pub(crate) struct Views {
     slots: usize,
     pub(crate) host: ID3D12DescriptorHeap,
     host_cpu: usize,
+    /// Kept alive: the handles above point into it.
+    _mirror: ID3D12DescriptorHeap,
+    mirror_cpu: usize,
     host_gpu: u64,
     incr: usize,
     /// Game slot -> host slot + 1 (0: none yet).
@@ -43,11 +50,14 @@ pub(crate) fn get() -> Option<&'static Views> {
 pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::core::Result<&'static Views> {
     let d = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: HOST_SLOTS, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
     let host: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&d) }?;
+    let mirror: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, ..d }) }?;
     let v = Views {
         base,
         slots,
         host_cpu: unsafe { host.GetCPUDescriptorHandleForHeapStart() }.ptr,
         host_gpu: unsafe { host.GetGPUDescriptorHandleForHeapStart() }.ptr,
+        mirror_cpu: unsafe { mirror.GetCPUDescriptorHandleForHeapStart() }.ptr,
+        _mirror: mirror,
         incr: unsafe { dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize,
         host,
         map: (0..slots).map(|_| AtomicU32::new(0)).collect(),
@@ -105,9 +115,17 @@ impl Views {
             Err(other) => other - 1,
         }
     }
-    /// The host CPU handle for a game CPU address in the table.
+    /// The mirror (CPU-only) handle for a game CPU address in the table: where views are written.
     pub(crate) fn host_cpu(&self, game: usize) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-        self.slot_of(game).map(|s| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + self.host_slot(s) as usize * self.incr })
+        self.slot_of(game).map(|s| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + self.host_slot(s) as usize * self.incr })
+    }
+    /// After a write into the mirror at a game address: show it to the card.
+    pub(crate) fn publish(&self, dev: &ID3D12Device, game: usize) {
+        if let Some(s) = self.slot_of(game) {
+            let h = self.host_slot(s) as usize * self.incr;
+            let (to, from) = (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + h }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + h });
+            unsafe { dev.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        }
     }
     /// The host GPU handle for a table bound at a game GPU handle (the game's GPU handles equal
     /// its CPU addresses here: slot 10 answers the same start as slot 9). Tables are ring slots
@@ -142,4 +160,21 @@ pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
         host::stop!("gfx: a descriptor copy outside the view table");
     };
     unsafe { dev.CopyDescriptorsSimple(1, d, s, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    v.publish(&dev, dst);
+}
+
+static RECORDS: host::Counter = host::Counter::new("gfx: inlined descriptor copies (the game's six sites)");
+
+// exe: X-241
+/// The patch at each of the game's six inlined copies: `VMOVUPS ymm0,[src]; VMOVUPS [off+base],ymm0`
+/// becomes this call with the site's registers. It makes the same 32-byte copy in game memory (the
+/// game reads its records back), then the copy between the host slots behind them.
+///
+/// # Safety
+/// Called by the patched sites only, with the registers they name.
+pub(crate) unsafe extern "system" fn copy_record(src: usize, off: usize, base: usize, _: usize) {
+    let dst = base + off;
+    RECORDS.hit();
+    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, RECORD) };
+    unsafe { copy_descriptor(dst, src) };
 }
