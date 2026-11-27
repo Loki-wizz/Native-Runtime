@@ -462,6 +462,17 @@ fn lift(out: &str) -> Result<(), String> {
         }
     }
     let refused = results.len() - lifted;
+    // Per program: key, stage, outcome (validated / compiled / the refusal reason).
+    let mut per = String::from("key\tstage\tresult\n");
+    for (k, r) in &results {
+        let res = match r {
+            Ok(true) => "validated".to_string(),
+            Ok(false) => "compiled".to_string(),
+            Err(e) => e.replace('\t', " "),
+        };
+        per.push_str(&format!("{}\t{}\t{res}\n", progs[*k].0, progs[*k].1.stage));
+    }
+    std::fs::write(dir.join("lift.tsv"), per).map_err(|e| e.to_string())?;
     let mut o = format!("# Lifter, slice 1 (lane D)
 
 Made by `shader-tool lift`. Regenerate, do not edit.

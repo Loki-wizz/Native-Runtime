@@ -24,6 +24,9 @@ pub struct Lifted {
     pub ops: BTreeSet<&'static str>,
     /// A pixel program with no colour output.
     pub void: bool,
+    /// Outputs: (field of the `Out` struct, its HLSL declaration). For checkers: read outputs
+    /// by these fields rather than by parsing the text.
+    pub outputs: Vec<(String, String)>,
 }
 
 pub const DXC_ARGS: &[&str] = &["-Gis", "-denorm", "ftz", "-HV", "2021", "-Zi", "-Qembed_debug", "-O3"];
@@ -313,7 +316,8 @@ pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
     }
     h.push_str(&c.body);
     writeln!(h, "{}}}", if void { "" } else { "    return o;\n" }).unwrap();
-    Ok(Lifted { hlsl: h, profile: if p.stage == PIXEL { "ps_6_6" } else { "vs_6_6" }, ops, void })
+    let outputs = c.outs.iter().map(|(decl, field)| (field.clone(), decl.clone())).collect();
+    Ok(Lifted { hlsl: h, profile: if p.stage == PIXEL { "ps_6_6" } else { "vs_6_6" }, ops, void, outputs })
 }
 
 #[cfg(test)]
