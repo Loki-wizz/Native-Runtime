@@ -396,7 +396,9 @@ fn vmem_buffer(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), S
                 return refuse("not executed yet");
             }
             let fcode = if i.enc == Enc::Mtbuf { i.f(25, 19) } else { v.format };
-            let f = format(fcode).ok_or_else(|| format!("data format {fcode} not executed yet"))?;
+            // An all-zero V# is unbound and reads 0 whatever its (INVALID) format says.
+            let unbound = (0..4).all(|k| w.s[(srsrc + k) as usize] == 0);
+            let f = if unbound { (32, 4, Kind::Uint) } else { format(fcode).ok_or_else(|| format!("data format {fcode} not executed yet"))? };
             let sel = if i.enc == Enc::Mtbuf { identity(f.1) } else { v.dst_sel };
             (comps, Some(f), sel)
         }
@@ -1322,6 +1324,8 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                 let x = fa(0)?;
                 fres(x + -x.floor())
             }
+            // V_CVT_F32_F16: D.f32 = f16_to_f32(S0.f16), exact; denormal results flushed.
+            "v_cvt_f32_f16" => ftz(f32::from_bits(f16_to_f32(r(0)? & 0xffff))).to_bits(),
             "v_cvt_pkrtz_f16_f32" => f32_to_f16_rtz(fa(0)?.to_bits()) | f32_to_f16_rtz(fa(1)?.to_bits()) << 16,
             _ => return refuse("not executed yet"),
         };
