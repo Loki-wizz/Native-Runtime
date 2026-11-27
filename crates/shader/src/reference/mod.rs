@@ -598,6 +598,14 @@ fn salu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                     sdst64(w, d, r)?
                 }
                 "s_brev_b32" => sdst(w, d, src(w, i, s0, 0)?.reverse_bits())?,
+                // S_WQM_B32/B64: each bit of a quad is set when any bit of that quad is set.
+                "s_wqm_b32" | "s_wqm_b64" => {
+                    let x = if name.ends_with("64") { src64(w, i, s0)? } else { src(w, i, s0, 0)? as u64 };
+                    let r = (0..64).filter(|q| x >> (q & !3) & 0xf != 0).fold(0u64, |m, q| m | 1 << q);
+                    let r = if name.ends_with("64") { r } else { r & 0xffff_ffff };
+                    w.scc = r != 0;
+                    if name.ends_with("64") { sdst64(w, d, r)? } else { sdst(w, d, r as u32)? }
+                }
                 "s_and_saveexec_b32" | "s_and_saveexec_b64" => saveexec(w, &|s, e| s & e)?,
                 "s_or_saveexec_b32" | "s_or_saveexec_b64" => saveexec(w, &|s, e| s | e)?,
                 "s_andn2_saveexec_b32" | "s_andn2_saveexec_b64" => saveexec(w, &|s, e| s & !e)?,

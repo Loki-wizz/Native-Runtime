@@ -224,3 +224,13 @@ fn interpolation_reads_parameters_and_interpolates() {
     let code = isa::decode(&q.iter().chain([&isa::S_CODE_END]).flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
     assert!(run(&code, w, &mem, 100).err().unwrap().contains("new_prim_mask"));
 }
+
+#[test]
+fn whole_quad_mode_fills_each_touched_quad() {
+    // exec = 0x0000_0000_8000_0012 -> s_wqm_b64 exec, exec -> 0x0000_0000_f000_00ff
+    let p = [sop1("s_wqm_b64", EXEC, EXEC), sopp("s_endpgm", 0)];
+    let mut w = Wave::new(64);
+    w.set_mask(EXEC, 0x8000_0012);
+    let d = exec_prog(&p, w);
+    assert_eq!((d.wave.exec(), d.wave.scc), (0xf000_00ff, true));
+}
