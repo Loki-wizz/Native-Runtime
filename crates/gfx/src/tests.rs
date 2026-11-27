@@ -235,6 +235,10 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         let mut token = 0u64;
         assert!(call!(dev, 80, fn(u32, u32, P, u32, *mut u64) -> HRESULT, 0, 0, std::ptr::null_mut(), 2, &mut token).is_ok());
         assert_ne!(token, 0);
+        // stream's upload fence: the queue waits on it before the game's lists (here already reached).
+        let upload_fence: ID3D12Fence = unsafe { device().unwrap().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        wait_before_next_submits(&upload_fence, 1);
+        unsafe { upload_fence.Signal(1) }.unwrap();
         let lists = [list];
         call!(queue, 35, fn(u32, *const P, u64, u32), 1, lists.as_ptr(), token, 3);
         assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, frame).is_ok());
@@ -296,4 +300,12 @@ fn every_unwritten_slot_is_a_distinct_named_stop() {
     assert_eq!(seen.len(), SLOTS - 1);
     let d = unsafe { std::slice::from_raw_parts(table(Kind::Device), SLOTS) };
     assert_ne!(d[200], t[200]);
+}
+
+#[test]
+fn device_creation_fits_the_games_stack() {
+    // The game's entry thread has the exe's 1 MiB stack; test threads have 2 MiB.
+    use_warp();
+    let ok = std::thread::Builder::new().stack_size(1 << 20).spawn(|| make_device().is_ok()).unwrap().join().unwrap();
+    assert!(ok);
 }
