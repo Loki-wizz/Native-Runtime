@@ -72,8 +72,35 @@ fn writes(i: &Inst, r: Reg) -> bool {
     }
 }
 
+/// How many of a VOP3 or VOP3P instruction's three source fields it reads. An unused field
+/// holds 0, which names s0, so counting it would invent a launch read of s0.
+fn vop3_sources(i: &Inst) -> usize {
+    let n = i.name().unwrap_or("");
+    if i.enc == Enc::Vop3p {
+        return if n.contains("fma") || n.contains("mad") || n.contains("dot") { 3 } else { 2 };
+    }
+    match i.op {
+        0..=255 => 2,
+        256..=319 => if matches!(n, "v_cndmask_b32" | "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" | "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_fmac_legacy_f32") { 3 } else { 2 },
+        384..=511 => 1,
+        _ => {
+            const THREE: [&str; 20] = ["fma", "mad", "bfe", "bfi", "lerp", "align", "min3", "max3", "med3", "sad", "div_fixup", "div_scale", "div_fmas", "xor3", "perm", "xad", "lshl_add", "add_lshl", "add3", "_or"];
+            if THREE.iter().any(|t| n.contains(t)) || n.starts_with("v_cube") || n == "v_mullit_f32" || n == "v_cvt_pk_u8_f32" || n == "v_interp_p2_f16" || n == "v_interp_p1lv_f16" {
+                3
+            } else {
+                2
+            }
+        }
+    }
+}
+
 fn sources(i: &Inst) -> Vec<Reg> {
-    let mut out: Vec<Reg> = mask::scalar_sources(i).into_iter().map(Reg::S).collect();
+    let mut sc = mask::scalar_sources(i);
+    if matches!(i.enc, Enc::Vop3 | Enc::Vop3p) {
+        let used: Vec<u32> = [i.f(40, 32), i.f(49, 41), i.f(58, 50)].into_iter().take(vop3_sources(i)).collect();
+        sc.retain(|c| used.contains(c));
+    }
+    let mut out: Vec<Reg> = sc.into_iter().map(Reg::S).collect();
     match i.enc {
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => out.extend(mask::vgprs(i).0.into_iter().map(Reg::V)),
         Enc::Ds => {
@@ -407,5 +434,66 @@ mod trace {
                 }
             }
         }
+    }
+}
+
+/// How each launch register is read: (register, instruction with its constant operands) for
+/// every read that the program's launch value reaches (inferred launch state, counted over a
+/// class).
+pub fn launch_reads(code: &[Inst]) -> BTreeSet<(String, String)> {
+    let g = cfg(code);
+    let consts = |i: &Inst| -> String {
+        let fields: Vec<u32> = match i.enc {
+            Enc::Sop2 | Enc::Sopc => vec![i.f(7, 0), i.f(15, 8)],
+            Enc::Sop1 => vec![i.f(7, 0)],
+            Enc::Sopk => return format!(" {:#x}", i.f(15, 0)),
+            Enc::Vop2 | Enc::Vopc | Enc::Vop1 => vec![i.f(8, 0)],
+            Enc::Vop3 => vec![i.f(40, 32), i.f(49, 41), i.f(58, 50)],
+            _ => vec![],
+        };
+        let mut s = String::new();
+        for c in fields {
+            match c {
+                128..=192 => s += &format!(" {}", c - 128),
+                193..=208 => s += &format!(" -{}", c - 192),
+                255 => s += &format!(" {:#x}", i.lit.unwrap_or(0)),
+                _ => {}
+            }
+        }
+        s
+    };
+    let mut out = BTreeSet::new();
+    for (k, i) in code.iter().enumerate() {
+        for r in sources(i) {
+            if r == Reg::S(M0) && i.enc == Enc::Ds {
+                continue;
+            }
+            if reaching(code, &g, k, r).contains(&None) {
+                let name = match r {
+                    Reg::V(v) => format!("v{v}"),
+                    Reg::S(s) => format!("s{s}"),
+                };
+                out.insert((name, format!("{}{}", crate::census::form(i), consts(i))));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod operand_tests {
+    use super::*;
+
+    /// A two-source VOP3 op's unused third field (0) is not a read of s0; a three-source op's is.
+    #[test]
+    fn unused_vop3_fields_are_not_reads() {
+        let words = |w: [u32; 2]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        // v_mbcnt_lo_u32_b32 v1, -1, 0 (RDNA 2 guide 13.3.4 VOP3 fields; op 869).
+        let mbcnt = crate::isa::decode(&words([0xd400_0000 | 869 << 16 | 1, 0xc1 | 0x80 << 9])).unwrap();
+        assert_eq!(mbcnt[0].name(), Some("v_mbcnt_lo_u32_b32"));
+        assert!(!sources(&mbcnt[0]).contains(&Reg::S(0)));
+        // v_bfe_u32 v1, v2, 0, s0 (op 328): s0 is read.
+        let bfe = crate::isa::decode(&words([0xd400_0000 | 328 << 16 | 1, 0x102 | 0x80 << 9])).unwrap();
+        assert!(sources(&bfe[0]).contains(&Reg::S(0)), "{:?} {:?} {:?}", bfe[0].name(), mask::scalar_sources(&bfe[0]), sources(&bfe[0]));
     }
 }

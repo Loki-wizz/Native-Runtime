@@ -45,6 +45,16 @@ impl State {
     }
 }
 
+/// A mesh program's PSV0 (public DXIL container format, PSVRuntimeInfo0..1): after the u32 info
+/// size, the mesh info holds MaxOutputVertices (u16 at +12) and MaxOutputPrimitives (u16 at
+/// +14); info version 1 holds MeshOutputTopology (u8 at +27). Returns [vertices, primitives,
+/// topology] when the info is the mesh stage's (ShaderStage u8 at +24 is 13).
+pub fn psv_mesh(d: &[u8]) -> Option<[u32; 3]> {
+    let info = u32::from_le_bytes(d.get(0..4)?.try_into().ok()?) as usize;
+    let i = d.get(4..4 + info.max(28))?;
+    (info >= 28 && i[24] == 13).then(|| [u16::from_le_bytes([i[12], i[13]]) as u32, u16::from_le_bytes([i[14], i[15]]) as u32, i[27] as u32])
+}
+
 /// s_sendmsg GS alloc req: `m0` is the HLSL expression of M0 (uint).
 pub fn alloc(st: &mut State, m0: &str) -> Result<String, String> {
     st.allocs += 1;
@@ -172,5 +182,22 @@ mod tests {
             panic!("{e}\n{hlsl}");
         }
         assert!(hlsl.contains("ATTR1") && hlsl.contains("ATTRFLAT0"), "parameters up to the highest, as a vertex program's");
+    }
+}
+
+#[cfg(test)]
+mod psv_tests {
+    /// PSV0 runtime info as the public container format lays it out for a mesh program.
+    #[test]
+    fn mesh_limits_from_psv0() {
+        let mut d = vec![0u8; 4 + 52];
+        d[0..4].copy_from_slice(&52u32.to_le_bytes());
+        d[4 + 12..4 + 14].copy_from_slice(&64u16.to_le_bytes());
+        d[4 + 14..4 + 16].copy_from_slice(&126u16.to_le_bytes());
+        d[4 + 24] = 13;
+        d[4 + 27] = 2;
+        assert_eq!(super::psv_mesh(&d), Some([64, 126, 2]));
+        d[4 + 24] = 5; // compute
+        assert_eq!(super::psv_mesh(&d), None);
     }
 }
