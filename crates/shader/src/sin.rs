@@ -44,7 +44,8 @@ pub fn reads(i: &Inst) -> Vec<u32> {
         Enc::Smem => {
             let base = (w & 0x3f) * 2;
             add(base, if name.starts_with("s_buffer_") { 4 } else { 2 });
-            if w >> 14 & 1 == 1 {
+            // GFX10: SOFFSET (w1 31:25) applies unless it is null (0x7d).
+            if i.f(63, 57) != 0x7d {
                 add(i.f(63, 57), 1);
             }
             if name.starts_with("s_store") || name.starts_with("s_buffer_store") {
@@ -129,7 +130,7 @@ pub fn input_loads(code: &[Inst]) -> Vec<(u32, u32, u32, bool)> {
             let base = (i.w[0] & 0x3f) * 2;
             let n = writes(i).len() as u32;
             // The low half names the table (the high half is often set to a constant).
-            if let Some(b) = origin[base as usize].filter(|_| n > 0 && i.w[0] >> 14 & 1 == 0) {
+            if let Some(b) = origin[base as usize].filter(|_| n > 0 && i.f(63, 57) == 0x7d) {
                 out.push((b, i.f(52, 32), n, name.starts_with("s_buffer_")));
             }
         }

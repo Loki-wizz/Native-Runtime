@@ -38,6 +38,8 @@ struct Ctx {
     outs: Vec<(String, String)>, // (declaration, assignment target)
     max_v: u32,
     max_s: u32,
+    /// Scalar pairs holding a copy of exec (saved around whole-quad mode).
+    exec_saves: BTreeSet<u32>,
 }
 
 fn refuse<T>(why: impl Into<String>) -> Result<T, String> {
@@ -51,6 +53,9 @@ impl Ctx {
     fn src(&mut self, code: u32, lit: Option<u32>) -> Result<String, String> {
         Ok(match code {
             0..=105 => {
+                if self.exec_saves.contains(&code) || code > 0 && self.exec_saves.contains(&(code - 1)) {
+                    return refuse("a copy of exec used as data");
+                }
                 if !self.written_s.contains(&code) {
                     return refuse(format!("reads input register s{code}"));
                 }
@@ -188,6 +193,36 @@ fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let name = i.name().unwrap();
     let w = i.w[0];
     let d = w >> 16 & 0x7f;
+    let (s0, s1) = (w & 0xff, w >> 8 & 0xff);
+    const EXEC: u32 = 126;
+    // Straight-line code only switches exec between the entry mask and whole-quad mode: saving
+    // it, s_wqm_b64 and restoring it change no thread's results in HLSL (helper threads are
+    // the runtime's), so they lift to nothing.
+    match (i.enc, name) {
+        (Enc::Sop1, "s_mov_b64") if s0 == EXEC && d < 105 => {
+            c.exec_saves.insert(d);
+            return Ok(());
+        }
+        (Enc::Sop1, "s_wqm_b64") if s0 == EXEC && d == EXEC => return Ok(()),
+        (Enc::Sop1, "s_mov_b64") if d == EXEC && c.exec_saves.contains(&s0) => return Ok(()),
+        (Enc::Sop2, "s_and_b64") if d == EXEC && ((s0 == EXEC && c.exec_saves.contains(&s1)) || (s1 == EXEC && c.exec_saves.contains(&s0))) => return Ok(()),
+        (Enc::Sop1, "s_mov_b64") if d < 104 => {
+            // A data pair: two 32-bit moves (64-bit inline integers sign-extend).
+            let (lo, hi) = match s0 {
+                0..=104 => (c.src(s0, None)?, c.src(s0 + 1, None)?),
+                128..=192 => (format!("{}u", s0 - 128), "0u".to_string()),
+                193..=208 => (format!("{}u", (-((s0 - 192) as i32)) as u32), "0xffffffffu".to_string()),
+                _ => return refuse(format!("s_mov_b64 from operand {s0}")),
+            };
+            for (k, e) in [(d, lo), (d + 1, hi)] {
+                c.written_s.insert(k);
+                c.max_s = c.max_s.max(k);
+                writeln!(c.body, "    s{k} = {e};").unwrap();
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
     if d > 105 {
         return refuse(format!("{name} writing special register {d}"));
     }
@@ -255,7 +290,7 @@ pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
         return refuse(format!("stage {} is not in slice 1", crate::census::STAGES[p.stage as usize]));
     }
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
-    let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0 };
+    let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new() };
     let mut ended = false;
     let mut ops = BTreeSet::new();
     for i in &code {
