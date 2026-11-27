@@ -112,9 +112,11 @@ fn on_gpu_use(u: gfx::GpuUse) {
                 let n = ids.len() as u64;
                 *ids.entry((gpu, len, true)).or_insert(n)
             });
+            c.describing = true;
             for (gpu, len, id) in ranges {
                 l.pool.describe(id, gpu, len, &at, c);
             }
+            c.describing = false;
             report(l);
         }
     }

@@ -26,6 +26,8 @@ static TEX_MADE: host::Counter = host::Counter::new("stream: streamed textures m
 static TEX_WHOLE: host::Counter = host::Counter::new("stream: streamed textures made whole (arrays, or reserved refused: memory for every level at once)");
 static LEVELS_SENT: host::Counter = host::Counter::new("stream: texture levels converted from the console layout and copied to the card");
 static TILES_MAPPED: host::Counter = host::Counter::new("stream: 64 KiB card tiles given to arrived texture levels");
+static ON_GAME_THREAD: host::Counter = host::Counter::new("stream: texture levels converted on the game's thread (bytes before the description; not on a worker)");
+static UNKNOWN_AS_4KB_S: host::Counter = host::Counter::new("stream: streamed textures with Layout UNKNOWN read as 4KB_S (inferred from the game's texture sizes)");
 static TILES_FREED: host::Counter = host::Counter::new("stream: 64 KiB card tiles taken back from unmapped texture levels");
 
 /// One submission's own objects, reused once the queue has passed its fence value.
@@ -51,6 +53,8 @@ pub struct D3dCard {
     dropped: Vec<windows::core::IUnknown>,
     /// Bytes of the copies held (what stream has on the card), in console bytes.
     pub on_card: u64,
+    /// Set by `wire` while a description (on the game's thread) may send.
+    pub describing: bool,
     /// Streamed textures by game address, and the pool ranges over their levels.
     textures: HashMap<u64, Tex>,
     tex_ranges: HashMap<u64, TexRange>,
@@ -111,7 +115,7 @@ impl D3dCard {
     pub fn new(device: ID3D12Device, wait: fn(&ID3D12Fence, u64)) -> windows::core::Result<D3dCard> {
         let queue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })? };
         let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
-        Ok(D3dCard { device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), dead: HashSet::new() })
+        Ok(D3dCard { device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), dead: HashSet::new(), describing: false })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
@@ -186,7 +190,17 @@ impl D3dCard {
         self.drop_texture(va);
         let (w, h, arrays) = (d.Width as usize, d.Height as usize, d.DepthOrArraySize.max(1));
         let mips = if d.MipLevels == 0 { w.max(h).max(1).ilog2() + 1 } else { d.MipLevels as u32 };
-        let mode = (d.Layout.0 as u32 & !0xff == 0x100).then_some(d.Layout.0 as u32 & 0xff);
+        // exe: X-348, X-376. The game's own texture path passes Layout 0 (UNKNOWN) for a
+        // swizzled texture; every streamed texture of the game's measured (about 990) is
+        // 4KB_S, so UNKNOWN reads as that (inferred, counted; E-03 item 6).
+        let mode = match d.Layout.0 as u32 {
+            0 => {
+                UNKNOWN_AS_4KB_S.hit();
+                Some(5)
+            }
+            l if l & !0xff == 0x100 => Some(l & 0xff),
+            _ => None,
+        };
         let read = match (mode, layout::element(d.Format.0 as u32)) {
             (Some(mode), Some((bpe, bc))) if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count <= 1 => {
                 let (ew, eh) = if bc { (w.div_ceil(4), h.div_ceil(4)) } else { (w, h) };
@@ -394,6 +408,9 @@ impl D3dCard {
         }
         self.submit(s, src)?;
         LEVELS_SENT.add(subs.len() as u64);
+        if self.describing {
+            ON_GAME_THREAD.add(subs.len() as u64);
+        }
         if !held {
             self.on_card += len;
             self.tex_ranges.get_mut(&range).unwrap().held = true;
@@ -670,6 +687,23 @@ mod tests {
             assert_eq!(card.tiles_held(t.1), 0, "{}: unmapped, no memory", t.0);
         }
         assert_eq!(card.on_card, 0);
+        // Bytes before the description: the description converts them, on the describing
+        // thread, and says so. (A texture of another size at the same address is a new one.)
+        let (name, va, len, w, h, fmt, mips, _) = &texs[0];
+        pool.map(0, &(0..16).collect::<Vec<u32>>(), View::Gpu, &mut card);
+        pool.arrived_span(va - base, *len as u64, &view, &mut card);
+        let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: *w / 2, Height: *h / 2, DepthOrArraySize: 1, MipLevels: *mips - 1, Format: DXGI_FORMAT(*fmt), SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0), ..Default::default() };
+        let (before, unknown) = (ON_GAME_THREAD.get(), UNKNOWN_AS_4KB_S.get());
+        card.describing = true;
+        for (gpu, len, id) in card.texture(*va, &d, &mut |_, _| {
+            ids += 1;
+            ids
+        }) {
+            pool.describe(id, gpu, len, &view, &mut card);
+        }
+        card.describing = false;
+        assert!(ON_GAME_THREAD.get() > before, "{name}: a new texture at the address, sent at its description");
+        assert_eq!(UNKNOWN_AS_4KB_S.get(), unknown + 1, "Layout UNKNOWN read as 4KB_S, counted");
         mem::clear_home(0, 0);
     }
 
