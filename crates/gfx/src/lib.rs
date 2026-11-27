@@ -1028,6 +1028,7 @@ fn set_heaps(list: *mut c_void) {
 
 // exe: C-01#14
 static CBVS: host::Counter = host::Counter::new("gfx: constant-buffer views (raw buffer views over the home)");
+static CBVS_RING: host::Counter = host::Counter::new("gfx: constant-buffer views over the graphics heap ring");
 static CBVS_OFF16: host::Counter = host::Counter::new("gfx: constant-buffer views off the 16-byte line (remainder in the table)");
 
 // exe: X-254
@@ -1051,7 +1052,12 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
         views::set_remainder(game, 0);
         return unsafe { dev.CreateShaderResourceView(None, Some(&raw(0, 0)), h) };
     }
-    let Some(home) = mem::home(addr) else {
+    // Constants in the graphics heap's chunks are read from their ring place (lane B, PLAN 5).
+    let ring = mem::ring_home(addr as usize);
+    if ring.is_some() {
+        CBVS_RING.hit();
+    }
+    let Some(home) = ring.or_else(|| mem::home(addr)) else {
         host::log!("gfx: constant buffer at {addr:#x} ({bytes} bytes) has no home");
         host::stop!("gfx: a constant buffer at an address with no home");
     };
@@ -1616,6 +1622,7 @@ unsafe extern "system" fn list_type(this: *mut c_void) -> D3D12_COMMAND_LIST_TYP
     }
 }
 unsafe extern "system" fn list_close(this: *mut c_void) -> HRESULT {
+    cursor_unmoved(this);
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.Close)(r)
@@ -1637,19 +1644,41 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     }
     hr
 }
+/// The list's (write pointer, end) if either moved from our zero.
+fn cursor_moved(list: *const u8) -> Option<(u64, u64)> {
+    let (w, e) = unsafe { (*(list.add(0x18) as *const u64), *(list.add(0x30) as *const u64)) };
+    (w != 0 || e != 0).then_some((w, e))
+}
+static CURSOR_CHECKS: host::Counter = host::Counter::new("gfx: list draws, dispatches and closes with the packet cursor checked unmoved");
+
+// exe: X-230
+/// The game writes root binds straight into a list's own buffer while its write pointer (+0x18)
+/// is below its end (+0x30), and calls our table methods only when the buffer is full. Ours stay
+/// equal (zero), so every bind takes the method path; this check at each draw, dispatch and close
+/// proves the game never wrote in place (a bind written there would be lost without a stop).
+fn cursor_unmoved(list: *mut c_void) {
+    if let Some((w, e)) = cursor_moved(list as *const u8) {
+        host::log!("gfx: list packet cursor {w:#x}, end {e:#x}");
+        host::stop!("gfx: the game wrote packets into a list in place (its binds would be lost)");
+    }
+    CURSOR_CHECKS.hit();
+}
 unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, first: u32, first_inst: u32) {
+    cursor_unmoved(this);
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.DrawInstanced)(r, verts, insts, first, first_inst)
     }
 }
 unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: u32, first: u32, base: i32, first_inst: u32) {
+    cursor_unmoved(this);
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.DrawIndexedInstanced)(r, idx, insts, first, base, first_inst)
     }
 }
 unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+    cursor_unmoved(this);
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.Dispatch)(r, x, y, z)
@@ -1738,7 +1767,8 @@ unsafe extern "system" fn list_set_pipeline(this: *mut c_void, p: *mut c_void) {
 /// Slot 26, ResourceBarrier: the barriers with their resources replaced by the real ones.
 unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D12_RESOURCE_BARRIER) {
     // A barrier is 32 bytes: type, flags, then resource pointers at 8 (and 16 for aliasing).
-    // A split resource's barrier is one per card part; its other parts are processor-visible
+    // A split resource's barrier is one per part: a UAV barrier goes to every part (shaders write
+    // the in-place parts too); a transition only to card parts, as the others are processor-visible
     // heaps' buffers shared with other resources, which keep their one state.
     let mut raw: Vec<[usize; 4]> = Vec::with_capacity(n as usize);
     for &w in unsafe { std::slice::from_raw_parts(b as *const [usize; 4], n as usize) } {
@@ -1748,7 +1778,8 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
             host::stop!("gfx: an aliasing barrier on a split resource");
         }
         if !aliasing && is_split(w[1] as *mut c_void) {
-            for p in pre(w[1] as *mut c_void).parts.get().unwrap().iter().filter(|p| p.card) {
+            let uav = w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_UAV.0 as u32;
+            for p in pre(w[1] as *mut c_void).parts.get().unwrap().iter().filter(|p| p.card || uav) {
                 w[1] = p.res.as_raw() as usize;
                 raw.push(w);
             }
@@ -1834,8 +1865,8 @@ fn root_view_address(addr: u64) -> u64 {
         return 0;
     }
     // Constants in the graphics heap's chunks: their ring place (lane B, PLAN section 5).
-    if let Some(gpu) = mem::ring_address(addr as usize) {
-        return gpu;
+    if let Some(h) = mem::ring_home(addr as usize) {
+        return h.gpu;
     }
     let Some(home) = mem::home(addr) else {
         host::log!("gfx: root constant buffer at {addr:#x} has no home");
