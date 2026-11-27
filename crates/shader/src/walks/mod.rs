@@ -195,7 +195,7 @@ pub fn walk_loops(code: &[Inst]) -> Vec<(u32, u32)> {
 /// each of these is a program it cannot check.
 pub fn walk_ops_outside(code: &[Inst], spans: &[(u32, u32)]) -> Vec<u32> {
     code.iter()
-        .filter(|i| is_bvh(i) || i.enc == Enc::Ds && (i.op == 90 || matches!(i.name(), Some("ds_gws_sema_v" | "ds_gws_sema_p"))))
+        .filter(|i| is_bvh(i) || i.enc == Enc::Ds && matches!(i.op, 90 | 26 | 28))
         .filter(|i| !spans.iter().any(|&(t, b)| (t..=b).contains(&i.off)))
         .map(|i| i.off)
         .collect()
