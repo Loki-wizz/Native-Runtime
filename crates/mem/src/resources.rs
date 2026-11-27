@@ -7,8 +7,8 @@
 //!   mapped at the game's own address, the pages' bytes carried over, and every later resource
 //!   in the piece is a sub-range of it (`ResourceHome::Upload`). The orchestrator's decision
 //!   (2026-11-27): small resources do not stay in PC memory read over the bus, and a heap lands
-//!   at a chosen address only from about 64 MiB (card probe `card_small_heaps`: 16 MiB and less
-//!   are cut from memory the driver already holds).
+//!   at a chosen address from 32 MiB (card probe `card_small_heaps`: 24 MiB and less are cut
+//!   from memory the driver already holds; 32, 48, 64 and 256 MiB land in their hole).
 //!
 //! **Theory** (gate 5): pages do not move under a live resource or a moved piece. Counted: page
 //! maps and unmaps under a live resource; page maps into a moved piece (a stub: the page cannot
@@ -23,7 +23,7 @@ use crate::pages::PAGE;
 use crate::MapEvent;
 
 /// The pieces the placeholder area moves onto the card in, from the start of its region.
-pub(crate) const PIECE: usize = 64 << 20;
+pub(crate) const PIECE: usize = 32 << 20;
 
 #[derive(Clone, Debug)]
 pub enum ResourceHome {
@@ -41,20 +41,26 @@ pub enum ResourceHome {
 pub struct Span {
     pub offset: u64,
     pub len: u64,
-    /// `InPlace` (PC memory; for tables and constants the card reads `mem::ring_address`) or
-    /// `Card` (shader-written: gfx makes a default-heap resource and registers it).
+    /// `InPlace` (PC memory, `mem::home`; chunks of the tables and constants: `mem::ring_home`)
+    /// or `Card` (shader-written only: gfx makes a default-heap resource and registers it).
     pub home: ResourceHome,
 }
+
+/// The graphics heap's write-combined and cached parts on a card-only heap: right only if the
+/// processor never writes them (open: request B-04). Off: they stay coherent PC memory.
+const PARTS_ON_CARD: bool = false;
 
 static SPLIT: host::Counter = host::Counter::new("mem: game resources split over several parts");
 
 /// One game resource laid over several parts of ours with different homes (the graphics heap's
 /// device resource over its tables-and-constants, write-combined and cached parts), for `gfx`
 /// when `resource_made` answers `InPlace`: one resource per span behind the one game object,
-/// views and binds resolved by offset. Each part keeps the home PLAN section 5 gives it: the
-/// tables and constants stay PC memory (the card reads them through the ring), the
-/// write-combined and cached parts are shader-written and live on the card. `None` when the
-/// range lies in one part (or is not all ours). Spans are in address order and cover the range.
+/// views and binds resolved by offset. Every part stays PC memory, read and written by both
+/// sides as on the console (the tables and constants' chunks reach the card through the ring).
+/// The write-combined and cached parts are mapped processor-writable (protections 0x2404 and
+/// 0x2004, as the write-only pool), so a card-only home for them waits on who writes them
+/// (`PARTS_ON_CARD`, request B-04). `None` when the range lies in one part (or is not all ours).
+/// Spans are in address order and cover the range.
 pub fn resource_spans(va: u64, len: u64) -> Option<Vec<Span>> {
     let (va, len) = (va as usize, len as usize);
     let mut parts: Vec<crate::Region> = crate::regions().into_iter().filter(|r| r.home == crate::Home::Part && r.base < va + len && r.base + r.size > va).collect();
@@ -69,7 +75,8 @@ pub fn resource_spans(va: u64, len: u64) -> Option<Vec<Span>> {
             return None; // a gap no part of ours covers
         }
         let end = (r.base + r.size).min(va + len);
-        let home = if r.what == "graphics heap part (write-combined)" || r.what == "graphics heap part (cached)" { ResourceHome::Card } else { ResourceHome::InPlace };
+        let on_card = PARTS_ON_CARD && (r.what == "graphics heap part (write-combined)" || r.what == "graphics heap part (cached)");
+        let home = if on_card { ResourceHome::Card } else { ResourceHome::InPlace };
         spans.push(Span { offset: (at - va) as u64, len: (end - at) as u64, home });
         at = end;
     }
@@ -307,8 +314,8 @@ mod probe {
             d.unwrap()
         };
         crate::attach_device(&dev);
-        // 64 MiB: on WARP smaller heaps are cut from memory the driver already holds (`warp_small_heaps`).
-        const BIG: usize = 64 << 20;
+        // 32 MiB: smaller heaps are cut from memory the driver already holds (`card_small_heaps`, WARP alike).
+        const BIG: usize = 32 << 20;
         let ph = crate::virtual_alloc(0, 4 * BIG, 0x20402000, 0x23, 0x2404);
         let mut n = 8u64;
         let mut p = vec![0u64; 8];
@@ -316,7 +323,7 @@ mod probe {
         assert!(crate::map_pages(ph, &p));
         unsafe { *((ph + PAGE + 24) as *mut u64) = 0xcafe };
 
-        // A small processor-written resource moves its whole 64 MiB piece onto the card, bytes carried.
+        // A small processor-written resource moves its whole piece onto the card, bytes carried.
         assert_eq!(PIECE, BIG);
         let (moved, carried) = (PIECES_MOVED.get(), BYTES_CARRIED.get());
         let t = std::time::Instant::now();
