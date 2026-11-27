@@ -343,6 +343,12 @@ fn vintrp(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String
             _ => return refuse("not executed yet"),
         };
     }
+    // The guide does not give p1/p2's rounding: their results are marked approximate.
+    if name == "v_interp_mov_f32" {
+        w.approx[vdst] &= !exec;
+    } else {
+        w.approx[vdst] |= exec;
+    }
     Ok(())
 }
 

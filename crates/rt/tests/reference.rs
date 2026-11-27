@@ -296,6 +296,23 @@ impl Warp {
     }
 }
 
+/// Each program's lift environment (root signature and packed inputs from its container), built
+/// as `shader-tool lift` builds it.
+fn envs() -> std::collections::HashMap<String, shader::lift::Env> {
+    let dir = host::paths::cache_dir().join("shader");
+    let sites = shader::pack::Sites::load(&host::paths::sites_dir().join("shader.pack.txt")).unwrap();
+    let tag = sites.get("priv_tag").unwrap() as u16;
+    let mut out = std::collections::HashMap::new();
+    for l in std::fs::read_to_string(dir.join("index.tsv")).unwrap().lines().skip(1) {
+        let f: Vec<&str> = l.split('\t').collect();
+        let Ok(d) = std::fs::read(dir.join("containers").join(format!("{}.dxbc", f[6]))) else { continue };
+        let rootsig = shader::container::chunk(&d, b"PRIV").and_then(|c| shader::rootsig::decode(c, tag).ok());
+        let psv_inputs = shader::container::chunk(&d, b"PSV0").and_then(|c| shader::sig::psv(c).ok()).map(|p| p.inputs);
+        out.insert(f[0].to_string(), shader::lift::Env { rootsig, psv_inputs });
+    }
+    out
+}
+
 #[test]
 fn lifted_programs_agree_with_the_reference_executor() {
     let dxc = shader::dxc::Dxc::new().unwrap();
@@ -308,11 +325,13 @@ fn lifted_programs_agree_with_the_reference_executor() {
     }
     progs.sort_by(|a, b| a.0.cmp(&b.0));
     let warp = Warp::new();
-    let (mut lifted, mut void, mut checked, mut with_inputs, mut components, mut approximate) = (0, 0, 0, 0, 0, 0);
+    let envs = envs();
+    let no_env = shader::lift::Env::default();
+    let (mut lifted, mut void, mut checked, mut with_inputs, mut components, mut approximate, mut approx_exact) = (0, 0, 0, 0, 0, 0, 0);
     let mut unchecked: Vec<String> = vec![];
     let mut bad = vec![];
     for (key, p) in &progs {
-        let Ok(l) = shader::lift::lift(key, p) else { continue };
+        let Ok(l) = shader::lift::lift_with(key, p, envs.get(key).unwrap_or(&no_env)) else { continue };
         lifted += 1;
         if l.void {
             void += 1;
@@ -323,8 +342,8 @@ fn lifted_programs_agree_with_the_reference_executor() {
             continue;
         }
         let ins = inputs(&l.hlsl);
-        if ins.iter().any(|(_, f)| f != "pos_" && !f.starts_with("af") && l.hlsl.contains(&format!("i.{f}"))) || l.hlsl.contains("i.pos_") {
-            unchecked.push(format!("{key}: reads an interpolated input or the position (barycentrics not modelled yet)"));
+        if l.hlsl.contains("i.pos_") {
+            unchecked.push(format!("{key}: reads the position (its input registers are not modelled yet)"));
             continue;
         }
         // The reference: the same vertex values as parameters (P0, P10, P20) per attribute.
@@ -332,7 +351,15 @@ fn lifted_programs_agree_with_the_reference_executor() {
         let attrs = ins.iter().filter(|(_, f)| f != "pos_").map(|(_, f)| f.trim_start_matches(|c: char| c.is_ascii_alphabetic()).parse::<usize>().unwrap()).max();
         mem.params = (0..attrs.map_or(0, |m| m + 1)).map(|n| [0, 1, 2, 3].map(|c| [attr_value(n, c, 0).to_bits(), (attr_value(n, c, 1) - attr_value(n, c, 0)).to_bits(), (attr_value(n, c, 2) - attr_value(n, c, 0)).to_bits()])).collect();
         let code = shader::isa::decode(&p.code).unwrap();
-        let done = match reference::run(&code, Wave::new(64), &mem, 1 << 20) {
+        // The pixel's barycentrics: our triangle's vertex 1 and 2 weights at the one pixel's
+        // centre are 0.25 and 0.25 (w = 1, so perspective and linear agree). The lifter reads
+        // them as persp_center I, J in v0, v1. inferred: the console's I and J weight the
+        // primitive's second and third vertices, as P10 and P20 say.
+        let mut wave = Wave::new(64);
+        for lane in 0..64 {
+            (wave.v[0][lane], wave.v[1][lane]) = (0.25f32.to_bits(), 0.25f32.to_bits());
+        }
+        let done = match reference::run(&code, wave, &mem, 1 << 20) {
             Ok(d) => d,
             Err(e) => {
                 unchecked.push(format!("{key}: reference refuses: {e}"));
@@ -365,6 +392,7 @@ VS:
                 let Some(w) = w[c] else { continue };
                 components += 1;
                 approximate += ap[c] as usize;
+                approx_exact += (ap[c] && same(g[c], w)) as usize;
                 if !(if ap[c] { near(g[c], w) } else { same(g[c], w) }) {
                     bad.push(format!("{key} o{t}.{c}: WARP {:#010x} reference {w:#010x}", g[c]));
                 }
@@ -372,12 +400,12 @@ VS:
         }
     }
     let disagree = bad.iter().map(|b| b.split([' ', ':']).next().unwrap()).collect::<std::collections::BTreeSet<_>>().len();
-    eprintln!("lifted {lifted}: checked {checked} as real pixel pipelines ({with_inputs} with vertex inputs; {components} output components, {approximate} of them within a tolerance after a transcendental), agree {}, disagree {disagree}; no colour output (nothing to compare) {void}", checked - disagree.min(checked));
+    eprintln!("lifted {lifted}: checked {checked} as real pixel pipelines ({with_inputs} with vertex inputs; {components} output components, {approximate} of them compared within a tolerance after a transcendental or an interpolation, {approx_exact} of those equal bit for bit), agree {}, disagree {disagree}; no colour output (nothing to compare) {void}", checked - disagree.min(checked));
     eprintln!("lifted but not checked: {}", unchecked.len());
-    for u in unchecked.iter().take(8) {
+    for u in unchecked.iter().take(if std::env::var_os("REF_ALL").is_some() { usize::MAX } else { 8 }) {
         eprintln!("  {u}");
     }
     assert!(bad.is_empty(), "{bad:#?}");
     // A floor, so "unchecked" can never quietly swallow the programs that were checked before.
-    assert!(checked >= 225, "checked {checked} programs, fewer than the 225 checked before");
+    assert!(checked >= 240, "checked {checked} programs, fewer than the 240 checked before");
 }
