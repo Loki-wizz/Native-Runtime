@@ -12,7 +12,9 @@ use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
+mod bind;
 pub mod paths;
+mod pe;
 
 /// One console-only import answered by a crate of ours.
 pub struct Export {
@@ -78,10 +80,21 @@ pub fn counters() -> Vec<(&'static str, u64)> {
 /// Log every counter and end the process. Rule 7: a stop is loud, named and counted.
 pub fn stop_now(name: &str) -> ! {
     write_log(format_args!("STOP {name}"));
+    stop_counts();
+    exit(3)
+}
+
+pub(crate) fn stop_counts() {
     for (n, c) in counters() {
         write_log(format_args!("  count {c:>12}  {n}"));
     }
-    std::process::exit(3)
+}
+
+/// End the process at once. Not `process::exit`: once game code has run, the shared C
+/// runtime's exit list belongs to a live game and must not run under it.
+pub(crate) fn exit(code: u32) -> ! {
+    unsafe { pe::TerminateProcess(pe::GetCurrentProcess(), code) };
+    std::process::abort()
 }
 
 #[macro_export]
@@ -110,11 +123,22 @@ macro_rules! stop {
 
 /// Map the exe, bind imports (Windows' own straight to Windows, console-only to `tables`),
 /// apply patches, call the entry point. Lane A writes this; gate 0 is its first proof.
+///
+/// Switches: `VICTORY_CENSUS=1` logs, in order, the first touch of every import and every
+/// run-time load; `VICTORY_DRY=1` maps and binds everything and ends before any game code
+/// runs; `VICTORY_RUN=<name>` also writes the log to `logs_dir()\<name>.log`;
+/// `VICTORY_EXE` names another exe (the tests' own).
 pub fn run(tables: &[Exports]) -> ! {
-    let ours: usize = tables.iter().map(|t| t.len()).sum();
-    log!("host: {} console-only imports answered by our crates", ours);
-    log!("host: game folder {}", paths::game_dir().display());
-    stop!("host::run: the mapper is not written")
+    if let Some(run) = std::env::var_os("VICTORY_RUN") {
+        let dir = paths::logs_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let mut p = dir.join(run);
+        p.as_mut_os_string().push(".log");
+        if let Err(e) = log_to(&p) {
+            log!("host: log file {}: {e}", p.display());
+        }
+    }
+    bind::run(tables)
 }
 
 #[cfg(test)]

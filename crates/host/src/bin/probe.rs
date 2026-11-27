@@ -1,0 +1,20 @@
+//! The child process of host's tests: maps `VICTORY_EXE` with a test table and runs it.
+//! `PROBE_HOLD_BASE=1` takes the exe's preferred base first, so the mapper must relocate.
+
+unsafe extern "system" fn answer(x: u32) -> u32 {
+    x + 1
+}
+
+static TABLE: [host::Export; 1] = [host::Export { dll: "xtest.dll", name: "XTestAnswer", addr: answer as *const std::ffi::c_void }];
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+extern "system" {
+    fn VirtualAlloc(addr: usize, size: usize, kind: u32, protect: u32) -> usize;
+}
+
+fn main() {
+    if std::env::var_os("PROBE_HOLD_BASE").is_some() {
+        assert_ne!(unsafe { VirtualAlloc(0x1_4000_0000, 0x10000, 0x2000, 1) }, 0);
+    }
+    host::run(&[&TABLE])
+}
