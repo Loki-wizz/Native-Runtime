@@ -18,6 +18,7 @@
 //! hand until the lifter gives the live-out list.
 
 mod emit;
+pub mod lds;
 pub use emit::{emit, Region, DECLS};
 
 use crate::isa::{Enc, Inst};
@@ -381,7 +382,7 @@ mod tests {
 
     /// Every walk program in the extracted containers (lane D's `shader-tool extract`); fails,
     /// never skips, when they are missing.
-    fn walk_programs() -> Vec<(String, Vec<Inst>)> {
+    pub(crate) fn walk_programs() -> Vec<(String, Vec<Inst>)> {
         let dir = crate::programs_dir();
         let census = std::fs::read_to_string(host::paths::sites_dir().parent().unwrap().join("shader-census.tsv")).expect("lane D's census");
         let head: Vec<&str> = census.lines().next().unwrap().split('\t').collect();
@@ -470,3 +471,4 @@ mod tests {
         assert_eq!(rays, 377);
     }
 }
+
