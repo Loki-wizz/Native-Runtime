@@ -1,5 +1,6 @@
 //! stream: DirectStorage's objects, the streaming pool's two windows, arrival to the card, texture layout.
 
+pub mod bcpack;
 pub mod inflate;
 
 use std::ffi::c_void;
