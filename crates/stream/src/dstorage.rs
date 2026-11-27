@@ -1,0 +1,657 @@
+//! DirectStorage's objects as the game calls them: the factory, files, status arrays and
+//! queues (exe: X-144, X-145, X-146), and requests (X-147, X-148), answered with positional
+//! reads and decoding on worker threads. A request's completion is its arrival.
+//!
+//! The objects are COM-shaped: a method table pointer first. Slots the game is not known to
+//! call stop by name.
+
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::ffi::c_void;
+use std::fs::File;
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+use crate::{bcpack, inflate};
+
+type Hr = i32;
+const S_OK: Hr = 0;
+const E_NOINTERFACE: Hr = 0x8000_4002u32 as i32;
+const E_INVALIDARG: Hr = 0x8007_0057u32 as i32;
+const E_NOTIMPL: Hr = 0x8000_4001u32 as i32;
+const E_FAIL: Hr = 0x8000_4005u32 as i32;
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Guid(u32, u16, u16, [u8; 8]);
+
+// exe: X-144 (the interfaces the game asks for).
+pub const IID_FACTORY: Guid = Guid(0x62959d11, 0xd45f, 0x4884, [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae]);
+pub const IID_FILE: Guid = Guid(0x43704f9f, 0x27c6, 0x4a9f, [0x88, 0x15, 0xd1, 0x65, 0x27, 0x89, 0x4d, 0xf4]);
+pub const IID_STATUS: Guid = Guid(0xcd66d752, 0x2786, 0x44f7, [0x90, 0x70, 0xe2, 0xa6, 0xfd, 0xad, 0x3f, 0x1b]);
+pub const IID_QUEUE: Guid = Guid(0x3c02cb0c, 0xc050, 0x4195, [0x99, 0xa1, 0xa1, 0xce, 0x94, 0xba, 0x33, 0xc5]);
+
+/// Option word bits. exe: X-148 (bits 0 and 22 at the plain builder); E-01.8 (bits 1-4 the
+/// BCPack format, 5-7 a further transform, 21 a page-list destination: inferred).
+const OPT_ZLIB: u64 = 1;
+const OPT_PAGES: u64 = 1 << 21;
+const OPT_MEMORY: u64 = 1 << 22;
+
+/// The request as the game passes it, 0x48 bytes. exe: X-147.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Request {
+    pub options: u64,
+    pub dest: u64,
+    pub dest_page_offset: u64,
+    pub dest_size: u32,
+    _pad0: u32,
+    pub source: u64,
+    pub offset: u64,
+    pub source_size: u32,
+    pub intermediate_size: u32,
+    pub tag: u64,
+    pub name: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<Request>() == 0x48);
+
+// The method tables.
+
+/// A method-table slot nobody has seen the game call.
+macro_rules! slot_stop {
+    ($name:literal) => {{
+        extern "system" fn f() -> Hr {
+            host::stop!($name)
+        }
+        f as *const c_void
+    }};
+}
+
+#[repr(C)]
+struct Obj<T> {
+    vtbl: *const [*const c_void; 16],
+    refs: AtomicU32,
+    inner: T,
+}
+
+fn make<T>(vtbl: &'static VTable, inner: T) -> *mut c_void {
+    Box::into_raw(Box::new(Obj { vtbl: &vtbl.0, refs: AtomicU32::new(1), inner })).cast()
+}
+
+/// # Safety: `this` is an `Obj<T>` we made.
+unsafe fn obj<'a, T>(this: *mut c_void) -> &'a Obj<T> {
+    unsafe { &*this.cast::<Obj<T>>() }
+}
+
+struct VTable([*const c_void; 16]);
+unsafe impl Sync for VTable {}
+unsafe impl Send for VTable {}
+
+extern "system" fn query<T>(this: *mut c_void, _riid: *const Guid, out: *mut *mut c_void) -> Hr {
+    host::stub!("stream: QueryInterface on a DirectStorage object (answered with itself)");
+    unsafe {
+        (*this.cast::<Obj<T>>()).refs.fetch_add(1, Ordering::Relaxed);
+        *out = this;
+    }
+    S_OK
+}
+
+extern "system" fn add_ref<T>(this: *mut c_void) -> u32 {
+    unsafe { obj::<T>(this) }.refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+extern "system" fn release<T>(this: *mut c_void) -> u32 {
+    let left = unsafe { obj::<T>(this) }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+    if left == 0 {
+        drop(unsafe { Box::from_raw(this.cast::<Obj<T>>()) });
+    }
+    left
+}
+
+// The factory. exe: X-144: +0x10 Release, +0x20 OpenFile, +0x28 CreateStatusArray,
+// +0x40 the staging size, +0x50 CreateQueue.
+
+struct Factory {
+    staging: AtomicU32,
+}
+
+static FACTORY_VT: OnceLock<VTable> = OnceLock::new();
+static FILE_VT: OnceLock<VTable> = OnceLock::new();
+static STATUS_VT: OnceLock<VTable> = OnceLock::new();
+static QUEUE_VT: OnceLock<VTable> = OnceLock::new();
+
+fn factory_vt() -> &'static VTable {
+    FACTORY_VT.get_or_init(|| {
+        VTable([
+            query::<Factory> as *const c_void,
+            add_ref::<Factory> as *const c_void,
+            release::<Factory> as *const c_void,
+            slot_stop!("stream: DirectStorage factory slot +0x18"),
+            open_file as *const c_void,
+            create_status_array as *const c_void,
+            slot_stop!("stream: DirectStorage factory slot +0x30"),
+            slot_stop!("stream: DirectStorage factory slot +0x38"),
+            set_staging_size as *const c_void,
+            slot_stop!("stream: DirectStorage factory slot +0x48"),
+            create_queue as *const c_void,
+            slot_stop!("stream: DirectStorage factory slot +0x58"),
+            slot_stop!("stream: DirectStorage factory slot +0x60"),
+            slot_stop!("stream: DirectStorage factory slot +0x68"),
+            slot_stop!("stream: DirectStorage factory slot +0x70"),
+            slot_stop!("stream: DirectStorage factory slot +0x78"),
+        ])
+    })
+}
+
+/// `DStorageGetFactory(riid, out)`. exe: X-144.
+pub extern "system" fn get_factory(riid: *const Guid, out: *mut *mut c_void) -> Hr {
+    if riid.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    if unsafe { *riid } != IID_FACTORY {
+        host::log!("stream: DStorageGetFactory asked for {:?}", unsafe { *riid });
+        return E_NOINTERFACE;
+    }
+    unsafe { *out = make(factory_vt(), Factory { staging: AtomicU32::new(0) }) };
+    S_OK
+}
+
+extern "system" fn set_staging_size(this: *mut c_void, bytes: u32) -> Hr {
+    // The console's staging buffer bounds compressed bytes in flight; ours reads straight into
+    // each worker's own buffer, so the figure is kept and logged only.
+    unsafe { obj::<Factory>(this) }.inner.staging.store(bytes, Ordering::Relaxed);
+    host::log!("stream: DirectStorage staging size {bytes} bytes (kept, not used)");
+    S_OK
+}
+
+// Files.
+
+pub struct DsFile {
+    file: File,
+    /// The identity a repeated request is told by.
+    id: u64,
+}
+
+fn file_vt() -> &'static VTable {
+    FILE_VT.get_or_init(|| {
+        let mut v = [slot_stop!("stream: DirectStorage file slot past +0x10"); 16];
+        v[0] = query::<DsFile> as *const c_void;
+        v[1] = add_ref::<DsFile> as *const c_void;
+        v[2] = release::<DsFile> as *const c_void;
+        VTable(v)
+    })
+}
+
+/// The game's package paths, `G:\...`, are the game folder.
+fn host_path(wide: &[u16]) -> PathBuf {
+    let s = std::ffi::OsString::from_wide(wide).to_string_lossy().into_owned();
+    match s.get(..3) {
+        Some(p) if p.eq_ignore_ascii_case("g:\\") => host::paths::game_dir().join(&s[3..]),
+        _ => {
+            // ponytail: one rule here; host owns the full path rules once it has them.
+            host::stub!("stream: a DirectStorage path outside G: opened as given");
+            PathBuf::from(s)
+        }
+    }
+}
+
+extern "system" fn open_file(_this: *mut c_void, path: *const u16, riid: *const Guid, out: *mut *mut c_void) -> Hr {
+    if path.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    if !riid.is_null() && unsafe { *riid } != IID_FILE {
+        return E_NOINTERFACE;
+    }
+    let wide = unsafe {
+        let mut n = 0;
+        while *path.add(n) != 0 {
+            n += 1;
+        }
+        std::slice::from_raw_parts(path, n)
+    };
+    let p = host_path(wide);
+    static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+    match File::open(&p) {
+        Ok(file) => {
+            unsafe { *out = make(file_vt(), DsFile { file, id: u64::from(NEXT_ID.fetch_add(1, Ordering::Relaxed)) }) };
+            S_OK
+        }
+        Err(e) => {
+            host::log!("stream: DirectStorage OpenFile {}: {e}", p.display());
+            e.raw_os_error().map_or(E_FAIL, |c| (0x8007_0000u32 | (c as u32 & 0xffff)) as i32)
+        }
+    }
+}
+
+// Status arrays. exe: X-146: +0x10 Release, +0x18 IsComplete(index).
+
+pub struct StatusArray {
+    done: Vec<AtomicBool>,
+    hr: Vec<AtomicI32>,
+}
+
+fn status_vt() -> &'static VTable {
+    STATUS_VT.get_or_init(|| {
+        let mut v = [slot_stop!("stream: DirectStorage status array slot past +0x20"); 16];
+        v[0] = query::<Arc<StatusArray>> as *const c_void;
+        v[1] = add_ref::<Arc<StatusArray>> as *const c_void;
+        v[2] = release::<Arc<StatusArray>> as *const c_void;
+        v[3] = is_complete as *const c_void;
+        v[4] = get_hresult as *const c_void;
+        VTable(v)
+    })
+}
+
+extern "system" fn create_status_array(_this: *mut c_void, capacity: u32, _name: *const u8, riid: *const Guid, out: *mut *mut c_void) -> Hr {
+    if out.is_null() || capacity == 0 {
+        return E_INVALIDARG;
+    }
+    if !riid.is_null() && unsafe { *riid } != IID_STATUS {
+        return E_NOINTERFACE;
+    }
+    let n = capacity as usize;
+    // A fresh entry reads as complete with no error, as nothing is pending on it.
+    let arr = StatusArray { done: (0..n).map(|_| AtomicBool::new(true)).collect(), hr: (0..n).map(|_| AtomicI32::new(S_OK)).collect() };
+    unsafe { *out = make(status_vt(), Arc::new(arr)) };
+    S_OK
+}
+
+extern "system" fn is_complete(this: *mut c_void, index: u32) -> u32 {
+    let a = &unsafe { obj::<Arc<StatusArray>>(this) }.inner;
+    a.done.get(index as usize).map_or(1, |d| u32::from(d.load(Ordering::Acquire)))
+}
+
+extern "system" fn get_hresult(this: *mut c_void, index: u32) -> Hr {
+    host::stub!("stream: DirectStorage status array +0x20 (no call to it was found in the exe)");
+    let a = &unsafe { obj::<Arc<StatusArray>>(this) }.inner;
+    a.hr.get(index as usize).map_or(E_INVALIDARG, |h| h.load(Ordering::Acquire))
+}
+
+// Queues. exe: X-145: +0x18 EnqueueRequest, +0x20 EnqueueStatus, +0x30 Submit, +0x40 at
+// destroy (taken as Close), +0x10 Release.
+
+/// What the queue still waits on: requests in enqueue order, by sequence number.
+struct Order {
+    next: u64,
+    /// Every request below this has finished.
+    low: u64,
+    /// Finished requests at or above `low`.
+    above: BTreeSet<u64>,
+    /// Statuses waiting for every request before their sequence number.
+    statuses: VecDeque<(u64, Arc<StatusArray>, u32)>,
+    /// The first failure since the last status, reported by the next one.
+    failed: Hr,
+}
+
+pub struct Queue {
+    pending: Mutex<Vec<(u64, Request)>>,
+    order: Arc<Mutex<Order>>,
+}
+
+fn queue_vt() -> &'static VTable {
+    QUEUE_VT.get_or_init(|| {
+        let mut v = [slot_stop!("stream: DirectStorage queue slot past +0x40"); 16];
+        v[0] = query::<Queue> as *const c_void;
+        v[1] = add_ref::<Queue> as *const c_void;
+        v[2] = release::<Queue> as *const c_void;
+        v[3] = enqueue_request as *const c_void;
+        v[4] = enqueue_status as *const c_void;
+        v[5] = slot_stop!("stream: DirectStorage queue slot +0x28");
+        v[6] = submit as *const c_void;
+        v[7] = slot_stop!("stream: DirectStorage queue slot +0x38");
+        v[8] = close as *const c_void;
+        VTable(v)
+    })
+}
+
+extern "system" fn create_queue(_this: *mut c_void, _desc: *const c_void, riid: *const Guid, out: *mut *mut c_void) -> Hr {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    if !riid.is_null() && unsafe { *riid } != IID_QUEUE {
+        return E_NOINTERFACE;
+    }
+    let order = Order { next: 0, low: 0, above: BTreeSet::new(), statuses: VecDeque::new(), failed: S_OK };
+    unsafe { *out = make(queue_vt(), Queue { pending: Mutex::new(Vec::new()), order: Arc::new(Mutex::new(order)) }) };
+    S_OK
+}
+
+extern "system" fn enqueue_request(this: *mut c_void, req: *const Request) {
+    let q = &unsafe { obj::<Queue>(this) }.inner;
+    let r = unsafe { *req };
+    if r.options & OPT_MEMORY == 0 && r.source != 0 {
+        let f = &unsafe { obj::<DsFile>(r.source as *mut c_void) }.inner;
+        note_request(f.id, r.offset, u64::from(r.source_size));
+    }
+    let seq = {
+        let mut o = q.order.lock().unwrap();
+        o.next += 1;
+        o.next - 1
+    };
+    q.pending.lock().unwrap().push((seq, r));
+}
+
+extern "system" fn enqueue_status(this: *mut c_void, array: *mut c_void, index: u32) {
+    let q = &unsafe { obj::<Queue>(this) }.inner;
+    let a = unsafe { obj::<Arc<StatusArray>>(array) }.inner.clone();
+    if let Some(d) = a.done.get(index as usize) {
+        d.store(false, Ordering::Release);
+    }
+    let mut o = q.order.lock().unwrap();
+    let at = o.next;
+    o.statuses.push_back((at, a, index));
+    settle(&mut o);
+}
+
+extern "system" fn submit(this: *mut c_void) {
+    let q = &unsafe { obj::<Queue>(this) }.inner;
+    let batch = std::mem::take(&mut *q.pending.lock().unwrap());
+    let w = workers();
+    let mut jobs = w.jobs.lock().unwrap();
+    for (seq, r) in batch {
+        jobs.push_back(Job { seq, req: r, order: q.order.clone() });
+    }
+    drop(jobs);
+    w.ready.notify_all();
+}
+
+extern "system" fn close(this: *mut c_void) {
+    let q = &unsafe { obj::<Queue>(this) }.inner;
+    if !q.pending.lock().unwrap().is_empty() {
+        host::stub!("stream: a DirectStorage queue closed with requests never submitted");
+    }
+}
+
+/// Statuses whose requests have all finished become complete, in queue order.
+fn settle(o: &mut Order) {
+    while o.above.first() == Some(&o.low) {
+        o.above.pop_first();
+        o.low += 1;
+    }
+    while o.statuses.front().is_some_and(|s| s.0 <= o.low) {
+        let (_, a, i) = o.statuses.pop_front().unwrap();
+        a.hr[i as usize].store(o.failed, Ordering::Release);
+        a.done[i as usize].store(true, Ordering::Release);
+        o.failed = S_OK;
+    }
+}
+
+// Workers: one request a thread, as many threads as the processor has.
+
+struct Job {
+    seq: u64,
+    req: Request,
+    order: Arc<Mutex<Order>>,
+}
+
+struct Workers {
+    jobs: Mutex<VecDeque<Job>>,
+    ready: Condvar,
+}
+
+static WORKERS: OnceLock<&'static Workers> = OnceLock::new();
+static ARRIVALS: host::Counter = host::Counter::new("stream: requests arrived");
+static ARRIVED_BYTES: host::Counter = host::Counter::new("stream: bytes arrived");
+static FAILED: host::Counter = host::Counter::new("stream: requests failed");
+
+fn workers() -> &'static Workers {
+    WORKERS.get_or_init(|| {
+        let w: &'static Workers = Box::leak(Box::new(Workers { jobs: Mutex::new(VecDeque::new()), ready: Condvar::new() }));
+        let n = std::thread::available_parallelism().map_or(4, |n| n.get());
+        for k in 0..n {
+            std::thread::Builder::new()
+                .name(format!("stream worker {k}"))
+                .spawn(move || {
+                    let mut buf = Vec::new();
+                    loop {
+                        let job = {
+                            let mut q = w.jobs.lock().unwrap();
+                            loop {
+                                if let Some(j) = q.pop_front() {
+                                    break j;
+                                }
+                                q = w.ready.wait(q).unwrap();
+                            }
+                        };
+                        let hr = run(&job.req, &mut buf);
+                        let mut o = job.order.lock().unwrap();
+                        if hr != S_OK {
+                            FAILED.hit();
+                            if o.failed == S_OK {
+                                o.failed = hr;
+                            }
+                        }
+                        o.above.insert(job.seq);
+                        settle(&mut o);
+                    }
+                })
+                .expect("a stream worker thread");
+        }
+        w
+    })
+}
+
+/// One request: read its source, decode as its options ask, write its destination.
+fn run(r: &Request, buf: &mut Vec<u8>) -> Hr {
+    let src_len = r.source_size as usize;
+    let src: &[u8] = if r.options & OPT_MEMORY != 0 {
+        // SAFETY: the game's own memory, `source_size` bytes at `source`.
+        unsafe { std::slice::from_raw_parts(r.source as *const u8, src_len) }
+    } else {
+        let f = &unsafe { obj::<DsFile>(r.source as *mut c_void) }.inner;
+        buf.resize(src_len, 0);
+        if let Err(e) = read_at(&f.file, buf, r.offset) {
+            host::log!("stream: a DirectStorage read of {src_len} bytes at {:#x} failed: {e}", r.offset);
+            return E_FAIL;
+        }
+        buf
+    };
+    if r.options & OPT_PAGES != 0 {
+        // exe: E-01.9 (that the destination points into the game's page table is not read).
+        host::stop!("stream: a page-list destination (needs mem's page view)");
+    }
+    let n = r.dest_size as usize;
+    // SAFETY: the game's destination, `dest_size` bytes at `dest`.
+    let dst = unsafe { std::slice::from_raw_parts_mut(r.dest as *mut u8, n) };
+    let hr = decode(r.options, src, dst);
+    if hr == S_OK {
+        ARRIVALS.hit();
+        ARRIVED_BYTES.add(n as u64);
+        host::stub!("stream: arrival not yet told to the pool (needs mem's map events)");
+    }
+    hr
+}
+
+fn read_at(f: &File, mut buf: &mut [u8], mut at: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        let n = f.seek_read(buf, at)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf = &mut buf[n..];
+        at += n as u64;
+    }
+    Ok(())
+}
+
+/// The decoding a request's options ask for, into the whole destination.
+pub fn decode(options: u64, src: &[u8], dst: &mut [u8]) -> Hr {
+    let bc = (options >> 1 & 15) as u8;
+    if options >> 5 & 7 != 0 {
+        host::stub!("stream: a request asks for a transform in option bits 5-7");
+        return E_NOTIMPL;
+    }
+    let r = match (options & OPT_ZLIB != 0, bc) {
+        (true, 0) => match inflate::zlib(src, dst) {
+            Ok((_, n)) if n == dst.len() => Ok(()),
+            Ok(_) => Err("zlib: shorter than the destination".to_string()),
+            Err(e) => Err(e.to_string()),
+        },
+        (false, 0) => {
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            Ok(())
+        }
+        (false, bc) => match bcpack::Tables::get() {
+            Ok(t) => bcpack::decode(bc, src, dst, t).map_err(|e| e.to_string()),
+            Err(e) => {
+                host::log!("stream: {e}");
+                host::stop!("stream: BCPack tables")
+            }
+        },
+        (true, _) => {
+            host::stub!("stream: a request asks for zlib and BCPack together");
+            return E_NOTIMPL;
+        }
+    };
+    match r {
+        Ok(()) => S_OK,
+        Err(e) => {
+            host::log!("stream: request (options {options:#x}, {} -> {} bytes) failed: {e}", src.len(), dst.len());
+            E_FAIL
+        }
+    }
+}
+
+// Repeated requests.
+
+static SEEN: Mutex<Option<HashSet<(u64, u64, u64)>>> = Mutex::new(None);
+static REPEATS: host::Counter = host::Counter::new("stream: repeated requests (same file, offset, length)");
+static REPEAT_BYTES: host::Counter = host::Counter::new("stream: bytes of repeated requests");
+static REQUESTS: host::Counter = host::Counter::new("stream: requests");
+
+/// Every request passes here once: (the file's identity, its offset, its source length).
+/// Returns whether it was asked for before.
+pub fn note_request(file: u64, offset: u64, len: u64) -> bool {
+    REQUESTS.hit();
+    let again = !SEEN.lock().unwrap().get_or_insert_with(HashSet::new).insert((file, offset, len));
+    if again {
+        REPEATS.hit();
+        REPEAT_BYTES.add(len);
+    }
+    again
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repeat_is_counted() {
+        let before = REPEATS.get();
+        assert!(!note_request(1 << 40, 0x1000, 77));
+        assert!(!note_request(1 << 40, 0x1000, 78));
+        assert!(note_request(1 << 40, 0x1000, 77));
+        assert_eq!(REPEATS.get(), before + 1);
+        assert!(host::counters().iter().any(|(n, c)| n.starts_with("stream: repeated requests") && *c >= 1));
+    }
+
+    /// Calls a method-table slot of one of our objects as the game would.
+    unsafe fn slot(obj: *mut c_void, at: usize) -> *const c_void {
+        unsafe { (**obj.cast::<*const [*const c_void; 16]>())[at / 8] }
+    }
+
+    /// The game's sequence, through the method tables: factory, staging, file, status array,
+    /// queue, requests (plain from a file, zlib from a file, zlib from memory), status, submit,
+    /// poll. The status turns complete only after every request before it.
+    #[test]
+    fn the_games_sequence_end_to_end() {
+        // A zlib stream of 64 KiB: stored blocks, made here.
+        let data: Vec<u8> = (0..65536u32).map(|i| (i * 7 + i / 300) as u8).collect();
+        let mut z = vec![0x78, 0x01];
+        for (k, c) in data.chunks(65535).enumerate() {
+            z.push(u8::from(k == 1));
+            z.extend_from_slice(&(c.len() as u16).to_le_bytes());
+            z.extend_from_slice(&(!(c.len() as u16)).to_le_bytes());
+            z.extend_from_slice(c);
+        }
+        z.extend_from_slice(&inflate::adler32(&data).to_be_bytes());
+        let mut file_bytes = b"0123456789".to_vec();
+        file_bytes.extend_from_slice(&z);
+        let path = std::env::temp_dir().join(format!("stream-ds-test-{}.bin", std::process::id()));
+        std::fs::write(&path, &file_bytes).unwrap();
+        let wide: Vec<u16> = path.as_os_str().encode_wide_z();
+
+        unsafe {
+            let mut factory = std::ptr::null_mut();
+            assert_eq!(get_factory(&IID_FACTORY, &mut factory), S_OK);
+            let staging: extern "system" fn(*mut c_void, u32) -> Hr = std::mem::transmute(slot(factory, 0x40));
+            assert_eq!(staging(factory, 32 << 20), S_OK);
+            let open: extern "system" fn(*mut c_void, *const u16, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x20));
+            let mut file = std::ptr::null_mut();
+            assert_eq!(open(factory, wide.as_ptr(), &IID_FILE, &mut file), S_OK);
+            let mk_status: extern "system" fn(*mut c_void, u32, *const u8, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x28));
+            let mut status = std::ptr::null_mut();
+            assert_eq!(mk_status(factory, 1, b"fiDeviceDirectStorage\0".as_ptr(), &IID_STATUS, &mut status), S_OK);
+            let mk_queue: extern "system" fn(*mut c_void, *const c_void, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x50));
+            let mut queue = std::ptr::null_mut();
+            assert_eq!(mk_queue(factory, [0u64; 4].as_ptr().cast(), &IID_QUEUE, &mut queue), S_OK);
+
+            let enqueue: extern "system" fn(*mut c_void, *const Request) = std::mem::transmute(slot(queue, 0x18));
+            let enqueue_status: extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(slot(queue, 0x20));
+            let submit: extern "system" fn(*mut c_void) = std::mem::transmute(slot(queue, 0x30));
+            let is_complete: extern "system" fn(*mut c_void, u32) -> u32 = std::mem::transmute(slot(status, 0x18));
+
+            let mut plain = [0u8; 10];
+            let mut out1 = vec![0u8; 65536];
+            let mut out2 = vec![0u8; 65536];
+            let req = |options: u64, dest: *mut u8, dest_size: usize, source: u64, offset: u64, source_size: usize| Request {
+                options,
+                dest: dest as u64,
+                dest_page_offset: 0,
+                dest_size: dest_size as u32,
+                _pad0: 0,
+                source,
+                offset,
+                source_size: source_size as u32,
+                intermediate_size: 0,
+                tag: 0,
+                name: 0,
+            };
+            enqueue(queue, &req(0, plain.as_mut_ptr(), 10, file as u64, 0, 10));
+            enqueue(queue, &req(OPT_ZLIB, out1.as_mut_ptr(), 65536, file as u64, 10, z.len()));
+            enqueue(queue, &req(OPT_ZLIB | OPT_MEMORY, out2.as_mut_ptr(), 65536, z.as_ptr() as u64, 0, z.len()));
+            enqueue_status(queue, status, 0);
+            assert_eq!(is_complete(status, 0), 0, "complete before its requests were submitted");
+            submit(queue);
+            let t = std::time::Instant::now();
+            while is_complete(status, 0) == 0 {
+                assert!(t.elapsed().as_secs() < 10, "the status never completed");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(&plain, b"0123456789");
+            assert!(out1 == data && out2 == data);
+            let hr: extern "system" fn(*mut c_void, u32) -> Hr = std::mem::transmute(slot(status, 0x20));
+            assert_eq!(hr(status, 0), S_OK);
+
+            // A failing request is reported by the next status, and the queue goes on.
+            let mut short = vec![0u8; 100];
+            enqueue(queue, &req(OPT_ZLIB, short.as_mut_ptr(), 100, file as u64, 10, z.len()));
+            enqueue_status(queue, status, 0);
+            submit(queue);
+            while is_complete(status, 0) == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(hr(status, 0), E_FAIL);
+
+            for o in [queue, status, file, factory] {
+                let rel: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(slot(o, 0x10));
+                rel(o);
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    trait WideZ {
+        fn encode_wide_z(&self) -> Vec<u16>;
+    }
+    impl WideZ for std::ffi::OsStr {
+        fn encode_wide_z(&self) -> Vec<u16> {
+            use std::os::windows::ffi::OsStrExt;
+            self.encode_wide().chain([0]).collect()
+        }
+    }
+}
