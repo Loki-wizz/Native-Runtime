@@ -17,6 +17,7 @@ mod crash;
 pub mod inflate;
 pub mod meter;
 pub mod paths;
+mod overlay;
 mod pe;
 mod stills;
 

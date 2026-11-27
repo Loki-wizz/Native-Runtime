@@ -103,9 +103,15 @@ fn meter() -> std::sync::MutexGuard<'static, Option<Meter>> {
     METER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+/// Presents so far (the frame number recorded input is played back by).
+pub fn presents() -> u64 {
+    PRESENTS.load(Ordering::Relaxed)
+}
+
 /// One present the player sees.
 pub fn present() {
-    static PRESENTS: AtomicU64 = AtomicU64::new(0);
     let now = Instant::now();
     {
         let mut g = meter();
@@ -175,6 +181,7 @@ pub(crate) fn start() {
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
+    crate::overlay::start();
     *meter() = Some(Meter { start: Instant::now(), last: None, card: 0.0, rt: 0.0, card_reports: 0, frames: Vec::new(), line_from: 0, cpu0: process_ms() });
     std::thread::spawn(|| {
         let mut sec = 0u64;
@@ -194,6 +201,7 @@ pub(crate) fn start() {
             };
             if let Some(l) = line {
                 crate::log!("sec {sec}: {l}");
+                crate::overlay::show(&format!("sec {sec}: {l}"));
             }
         }
     });
