@@ -1141,8 +1141,9 @@ fn vop3p(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             } else {
                 if (240..=248).contains(&srcs[k]) {
                     // Operands 240-248 are "single, double, or half-precision inline floats"
-                    // (6.2, page 51); 1/(2*PI) as a half is 0x3118. inferred: OPSEL does not
-                    // apply to a constant.
+                    // (6.2, page 51); 1/(2*PI) as a half is 0x3118. inferred: an f16 source takes
+                    // the half form (the guide says the forms exist, not which applies), and
+                    // OPSEL does not apply to a constant.
                     const HALF: [u32; 9] = [0x3800, 0xb800, 0x3c00, 0xbc00, 0x4000, 0xc000, 0x4400, 0xc400, 0x3118];
                     f32::from_bits(f16_to_f32(HALF[(srcs[k] - 240) as usize]))
                 } else {
