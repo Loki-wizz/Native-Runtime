@@ -54,6 +54,8 @@ struct Missing {
     /// Pipelines Direct3D 12 refused with this program converted (a linkage or binding fault in
     /// the conversion, not a missing one).
     refused: u64,
+    /// The last refusal's reason (the debug layer's error text, or the HRESULT).
+    reason: String,
 }
 static MISSING: Mutex<Vec<Missing>> = Mutex::new(Vec::new());
 
@@ -73,9 +75,9 @@ fn hex(d: &[u8]) -> String {
 /// Write the work list: `<run>.missing-programs.tsv`, in order of first use.
 fn write_list(m: &[Missing]) {
     let Some(run) = std::env::var_os("VICTORY_RUN") else { return };
-    let mut text = String::from("order\tstage\tcontainer_digest\tcontainer_bytes\tfirst_pipeline\tpipelines\tdraws_skipped\tcache_key\tcontainer_hash\trefused\n");
+    let mut text = String::from("order\tstage\tcontainer_digest\tcontainer_bytes\tfirst_pipeline\tpipelines\tdraws_skipped\tcache_key\tcontainer_hash\trefused\trefusal\n");
     for (i, x) in m.iter().enumerate() {
-        text += &format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", i + 1, x.stage, hex(&x.digest), x.bytes, x.first_pipeline, x.pipelines, x.draws, x.key, x.hash, x.refused);
+        text += &format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", i + 1, x.stage, hex(&x.digest), x.bytes, x.first_pipeline, x.pipelines, x.draws, x.key, x.hash, x.refused, x.reason.replace(['\t', '\n'], " "));
     }
     let mut p = host::paths::logs_dir().join(&run);
     p.as_mut_os_string().push(".missing-programs.tsv");
@@ -121,7 +123,7 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
         }
         MISSING_PIPELINES.hit();
         host::meter::count("gfx: pipelines with a program missing", 1, false);
-        return Err(record(n, &lacks, false));
+        return Err(record(n, &lacks, None));
     }
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: s.len(), pPipelineStateSubobjectStream: s.as_mut_ptr() as *mut _ };
     let dev2: ID3D12Device2 = dev.cast().unwrap_or_else(|_| host::stop!("gfx: the device has no pipeline streams (ID3D12Device2)"));
@@ -129,19 +131,23 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
         Ok(p) => Ok(p),
         Err(e) => {
             host::log!("gfx: pipeline {n} failed: {e}");
+            let why = match crate::last_debug_error() {
+                t if t.is_empty() => e.to_string(),
+                t => t,
+            };
             if !skip_missing() {
                 host::stop!("gfx: a pipeline Direct3D 12 refused");
             }
             // Skip mode: as a pipeline lacking its programs, each of them listed as refused.
             REFUSED_PIPELINES.hit();
             host::meter::count("gfx: pipelines refused with converted programs", 1, false);
-            Err(record(n, &all, true))
+            Err(record(n, &all, Some(why)))
         }
     }
 }
 
 /// Add a pipeline's programs to the work list (as missing, or as converted but refused); their rows.
-fn record(n: u64, progs: &[(&'static str, [u8; 16], usize, &[u8])], refused: bool) -> Lacks {
+fn record(n: u64, progs: &[(&'static str, [u8; 16], usize, &[u8])], refused: Option<String>) -> Lacks {
     let mut m = MISSING.lock().unwrap();
     let mut rows = Vec::new();
     for &(stage, d, len, c) in progs {
@@ -154,12 +160,15 @@ fn record(n: u64, progs: &[(&'static str, [u8; 16], usize, &[u8])], refused: boo
                     ks => format!("variants:{}", ks.len()),
                 };
                 let hash = shader::container::hash(c).map_or("-".into(), |h| hex(&h));
-                m.push(Missing { stage, digest: d, bytes: len, key, hash, first_pipeline: n, pipelines: 0, draws: 0, refused: 0 });
+                m.push(Missing { stage, digest: d, bytes: len, key, hash, first_pipeline: n, pipelines: 0, draws: 0, refused: 0, reason: String::new() });
                 m.len() - 1
             }
         };
         m[i].pipelines += 1;
-        m[i].refused += refused as u64;
+        if let Some(why) = &refused {
+            m[i].refused += 1;
+            m[i].reason = why.clone();
+        }
         rows.push(i);
     }
     // Rewritten at each such pipeline (counts exact if the run stops), and at presents.

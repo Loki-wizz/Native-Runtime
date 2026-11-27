@@ -69,11 +69,18 @@ pub fn debug_layer_on() -> bool {
     DEBUG_LAYER.load(Relaxed)
 }
 
+/// The debug layer's last error, for a refusal's reason (the HRESULT alone says only "invalid").
+static LAST_DEBUG_ERROR: Mutex<String> = Mutex::new(String::new());
+pub(crate) fn last_debug_error() -> String {
+    LAST_DEBUG_ERROR.lock().unwrap().clone()
+}
+
 unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D12_MESSAGE_SEVERITY, id: D3D12_MESSAGE_ID, text: PCSTR, _x: *mut c_void) {
     let text = unsafe { text.to_string() }.unwrap_or_default();
     let bad = sev == D3D12_MESSAGE_SEVERITY_ERROR || sev == D3D12_MESSAGE_SEVERITY_CORRUPTION;
     if bad {
         DEBUG_ERRORS.hit();
+        *LAST_DEBUG_ERROR.lock().unwrap() = format!("{}: {text}", id.0);
     }
     if bad || sev == D3D12_MESSAGE_SEVERITY_WARNING {
         host::log!("d3d12 {} {}: {}", if bad { "ERROR" } else { "warning" }, id.0, text);
@@ -1615,6 +1622,14 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64) -> AtHome {
         Format: r.Format, SampleDesc: r.SampleDesc, Layout: r.Layout, Flags: r.Flags, ..Default::default()
     };
     tell_gpu_use(GpuUse::Texture { va: addr, desc: desc1 });
+    let texture_home = |h: &Option<mem::GpuHome>| h.as_ref().is_some_and(|h| h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == r.Dimension);
+    // Outside the streaming window too (a texture the processor writes, console tiled): stream
+    // makes the card texture and its home (agreed with lane E).
+    if let Some(&(lo, hi, f)) = GPU_USE.get() {
+        if !(lo..hi).contains(&addr) && !texture_home(&mem::home(addr)) {
+            f(GpuUse::Texture { va: addr, desc: desc1 });
+        }
+    }
     match mem::home(addr) {
         Some(h) if h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == r.Dimension => AtHome::Texture(h.resource),
         h => {
