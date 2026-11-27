@@ -228,6 +228,11 @@ impl Pages {
         (by, nowhere)
     }
 
+    /// Every address at which byte `offset` of section `id` shows now.
+    pub(crate) fn views_of(&self, id: usize, offset: u64) -> Vec<usize> {
+        self.views.iter().filter(|(_, v)| v.section == id && offset >= v.offset && offset < v.offset + v.len as u64).map(|(&va, v)| va + (offset - v.offset) as usize).collect()
+    }
+
     /// The game page number of page `i` of section `id`.
     pub(crate) fn page_number(&self, id: usize, i: u64) -> Option<u64> {
         let s = self.sections.get(id)?.as_ref()?;
