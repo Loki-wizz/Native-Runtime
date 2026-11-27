@@ -925,6 +925,12 @@ fn lifted_programs_agree_with_the_reference_executor() {
             }
             continue;
         }
+        // Only pixel programs take the pixel path below (lane E: a program of another profile with a
+        // position output now lifts, and has no pixel check).
+        if !l.profile.starts_with("ps_") {
+            unchecked.push(format!("{key}: profile {} is not checked here", l.profile));
+            continue;
+        }
         let ins = inputs(&l.hlsl);
         if l.hlsl.contains("i.pos_") {
             unchecked.push(format!("{key}: reads the position (its input registers are not modelled yet)"));
