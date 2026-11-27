@@ -344,3 +344,73 @@ fn global_loads_through_a_vgpr_pair_or_an_sgpr_base() {
     assert_eq!((d.wave.v[4][0], d.wave.v[5][0]), (1, 2), "0x1_0000_0108 - 8");
     assert_eq!(d.wave.v[6][0], 0xffff_ff80, "byte 0x80 at 0x1_0000_010b, sign-extended");
 }
+
+#[test]
+fn sdwa_selects_sub_dword_sources_and_destinations() {
+    // v_mul_i32_i24 v3, sext(v1[31:16]), v2 ; v_mov_b32 v4 byte 1 <- v1 byte 0, preserving the rest
+    let sdwa = |dst_sel: u32, dst_u: u32, src0: u32, s0_sel: u32, s0_sext: u32, s1_sel: u32| src0 | dst_sel << 8 | dst_u << 11 | s0_sel << 16 | s0_sext << 19 | s1_sel << 24;
+    let p = [vop2("v_mul_i32_i24", 3, 249, 2), sdwa(6, 0, 1, 5, 1, 6), vop1("v_mov_b32", 4, 249), sdwa(1, 2, 1, 0, 0, 6), sopp("s_endpgm", 0)];
+    let mut w = Wave::new(32);
+    (w.v[1][0], w.v[2][0], w.v[4][0]) = (0xfffe_00ab, 7, 0x1122_3344);
+    w.set_mask(EXEC, 1);
+    let d = exec_prog(&p, w);
+    assert_eq!(d.wave.v[3][0], (-14i32) as u32, "sext(0xfffe) * 7");
+    assert_eq!(d.wave.v[4][0], 0x1122_ab44, "byte 1 written, the rest preserved");
+}
+
+#[test]
+fn transcendentals_mark_their_results_approximate() {
+    // v1 = 4.0 ; v2 = rsq(v1) ; v3 = v2 + 1 ; v4 = 1 + 1 ; exp mrt0 v3, v4, v3, v4
+    let p = [vop1("v_mov_b32", 1, 246), vop1("v_rsq_f32", 2, V + 1), vop2("v_add_f32", 3, 242, 2), vop2("v_add_f32", 4, 242, 0), 0xf800_080f, 0x0403_0403, sopp("s_endpgm", 0)];
+    let mut w = Wave::new(32);
+    w.v[0][0] = 1.0f32.to_bits();
+    w.set_mask(EXEC, 1);
+    let d = exec_prog(&p, w);
+    assert_eq!(d.wave.v[2][0], 0.5f32.to_bits());
+    let e = &d.exports[0];
+    assert_eq!([e.approximate(0, 0), e.approximate(0, 1)], [true, false], "rsq taints v2 and v3, not v4");
+}
+
+#[test]
+fn dpp_moves_data_between_lanes_of_a_row() {
+    // v1 = lane id. v2 = quad_perm [3,2,1,0] of v1 ; v3 = row_shr:1 of v1 (lane 0 of each row
+    // keeps v3 = 99, BC = 0) ; v4 = row_mirror, only rows 0 (row mask 0b0001).
+    let dpp = |ctrl: u32, bc: u32, row: u32| 1 | ctrl << 8 | bc << 19 | 0xf << 24 | row << 28;
+    let p = [vop1("v_mov_b32", 2, 250), dpp(0x1b, 0, 0xf), vop1("v_mov_b32", 3, 250), dpp(0x111, 0, 0xf), vop1("v_mov_b32", 4, 250), dpp(0x140, 0, 1), sopp("s_endpgm", 0)];
+    let mut w = Wave::new(32);
+    for l in 0..32 {
+        (w.v[1][l], w.v[3][l], w.v[4][l]) = (l as u32, 99, 99);
+    }
+    let d = exec_prog(&p, w);
+    assert_eq!(&d.wave.v[2][..8], &[3, 2, 1, 0, 7, 6, 5, 4]);
+    assert_eq!((d.wave.v[3][0], d.wave.v[3][1], d.wave.v[3][16], d.wave.v[3][17]), (99, 0, 99, 16));
+    assert_eq!((d.wave.v[4][0], d.wave.v[4][15], d.wave.v[4][16]), (15, 0, 99), "row 1 masked");
+}
+
+#[test]
+fn a_walk_region_is_answered_by_the_scene() {
+    use crate::walks::{Hit, Mask, Region};
+    // The region spans an undecodable stand-in (DS op 90) and is skipped whole:
+    //   0x0 v_mov_b32 v7, 0x7 (a marker before) ; 0x4 [region: the DS word, 8 bytes] ;
+    //   0xc v_add_nc_u32 v9, 1, v7 (after) ; s_endpgm
+    let ds90 = [0xd800_0000 | 90 << 17, 0];
+    let p = [vop1("v_mov_b32", 7, 128 + 7), ds90[0], ds90[1], vop2("v_add_nc_u32", 9, 129, 7), sopp("s_endpgm", 0)];
+    let scene = scene::Scene {
+        instances: vec![scene::Instance { transform: [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 5.], id: 3, mask: 0x01, flags: 0, geometries: vec![vec![[[-1., -1., 0.], [-1., 2., 0.], [2., -1., 0.]]]] }],
+    };
+    let region = Region { mask: Mask::Known(0xff), hit: Hit::Closest, origin: [V, V + 1, V + 2], dir: [V + 3, V + 4, V + 5], tmin: None, tmax: V + 6, flags: None, hit_out: Some(V + 7), instance: Some(V + 8), geometry: None, primitive: None, bary: None };
+    let mut w = Wave::new(32);
+    let b = |x: f32| x.to_bits();
+    for l in 0..2 {
+        // lane 0 hits at t = 5 (z = 5 plane), lane 1 misses (x = 3).
+        (w.v[0][l], w.v[1][l], w.v[2][l], w.v[3][l], w.v[4][l], w.v[5][l], w.v[6][l]) = (b(l as f32 * 3.0), 0, 0, 0, 0, b(1.0), b(100.0));
+    }
+    w.set_mask(EXEC, 3);
+    let mut words = p.to_vec();
+    words.push(isa::S_CODE_END);
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let r = [WalkRegion { entry: 4, exit: 0xc, region: &region, scene: &scene }];
+    let d = run_regions(&code, w, &Memory::default(), &r, 100).unwrap();
+    assert_eq!((d.wave.v[7][0], d.wave.v[6][0], d.wave.v[9][0]), (1, b(5.0), 2), "hit: t = 5, then the code after");
+    assert_eq!((d.wave.v[7][1], d.wave.v[6][1], d.wave.v[9][1]), (0, b(100.0), 1), "miss: extent kept");
+}

@@ -25,6 +25,20 @@
 //!   refused, since IEEE mode would quiet it.
 
 use crate::isa::{Enc, Ext, Inst};
+use crate::walks::{Hit as HitForm, Mask, Region};
+
+pub mod scene;
+pub use scene::Scene;
+
+/// A walk region answered by the processor ray reference: at `entry` each active lane's ray
+/// (the region's registers) is traced in `scene`, the region's outputs are written as the
+/// emitted RayQuery writes them, and execution goes on at `exit`.
+pub struct WalkRegion<'a> {
+    pub entry: u32,
+    pub exit: u32,
+    pub region: &'a Region,
+    pub scene: &'a Scene,
+}
 use std::collections::HashMap;
 
 pub const VCC: u32 = 106;
@@ -41,13 +55,17 @@ pub struct Wave {
     pub scc: bool,
     /// Vector registers: `v[n][lane]`.
     pub v: Vec<[u32; 64]>,
+    /// Per vector register, the lanes whose value derives from an approximate operation
+    /// (v_rcp_f32 and the other transcendentals the guide gives as 1 ULP, not exact): their
+    /// outputs are compared within a tolerance, not bit for bit.
+    pub approx: Vec<u64>,
 }
 
 impl Wave {
     /// All lanes active, every register 0.
     pub fn new(lanes: u32) -> Wave {
         assert!(lanes == 32 || lanes == 64);
-        let mut w = Wave { lanes, s: [0; 128], scc: false, v: vec![[0; 64]; 256] };
+        let mut w = Wave { lanes, s: [0; 128], scc: false, v: vec![[0; 64]; 256], approx: vec![0; 256] };
         w.set_mask(EXEC, u64::MAX);
         w
     }
@@ -80,10 +98,16 @@ pub struct Export {
     pub compr: bool,
     pub exec: u64,
     pub data: Vec<[u32; 4]>,
+    /// Per lane, which of the four data registers hold an approximate value.
+    pub approx: Vec<[bool; 4]>,
 }
 
 impl Export {
     /// Component k of a lane as the f32 bit pattern the target receives; None when disabled.
+    /// Whether component k of a lane derives from an approximate operation.
+    pub fn approximate(&self, lane: usize, k: usize) -> bool {
+        self.approx[lane][if self.compr { k / 2 } else { k }]
+    }
     pub fn component(&self, lane: usize, k: usize) -> Option<u32> {
         if self.compr {
             // EXP, COMPR == 1: EN[0] enables VSRC0 (R low, G high), EN[2] enables VSRC1 (B, A).
@@ -134,7 +158,59 @@ fn refuse<T>(why: impl Into<String>) -> Result<T, String> {
 const INLINE_F: [u32; 9] = [0x3f00_0000, 0xbf00_0000, 0x3f80_0000, 0xbf80_0000, 0x4000_0000, 0xc000_0000, 0x4080_0000, 0xc080_0000, 0x3e22_f983];
 
 /// Runs from the first instruction to `s_endpgm`, at most `max_steps` instructions.
-pub fn run(code: &[Inst], mut w: Wave, mem: &Memory, max_steps: u64) -> Result<Done, String> {
+pub fn run(code: &[Inst], w: Wave, mem: &Memory, max_steps: u64) -> Result<Done, String> {
+    run_regions(code, w, mem, &[], max_steps)
+}
+
+fn walk(w: &mut Wave, r: &WalkRegion) -> Result<(), String> {
+    let g = &r.region;
+    let reg = |w: &Wave, x: u32, lane: usize| if x >= 256 { w.v[(x - 256) as usize][lane] } else { w.s[x as usize] };
+    let exec = w.exec();
+    for lane in 0..w.lanes as usize {
+        if exec >> lane & 1 == 0 {
+            continue;
+        }
+        let f = |x: u32| f32::from_bits(reg(w, x, lane));
+        let mask = match g.mask {
+            Mask::Known(m) => m,
+            Mask::Computed(x) => (reg(w, x, lane) >> 24) as u8,
+        };
+        let mut flags = g.flags.map_or(0, |x| reg(w, x, lane));
+        if g.hit == HitForm::First {
+            flags |= scene::ACCEPT_FIRST_HIT;
+        }
+        if flags & !(scene::ACCEPT_FIRST_HIT | scene::CULL_BACK | scene::CULL_FRONT) != 0 {
+            return refuse(format!("ray flags {flags:#x} the scene does not answer"));
+        }
+        let hit = r.scene.trace(g.origin.map(f), g.dir.map(f), g.tmin.map_or(0.0, f), f(g.tmax), mask, flags);
+        let mut put = |x: Option<u32>, v: u32| {
+            if let Some(x) = x {
+                if x >= 256 {
+                    w.v[(x - 256) as usize][lane] = v;
+                } else {
+                    w.s[x as usize] = v;
+                }
+            }
+        };
+        if let Some(h) = hit {
+            put(Some(g.tmax), h.t.to_bits());
+        }
+        let h = hit.unwrap_or(scene::Hit { t: 0.0, instance: 0, geometry: 0, primitive: 0, bary: [0.0; 2] });
+        let z = |v: u32| if hit.is_some() { v } else { 0 };
+        put(g.hit_out, z(1));
+        put(g.instance, z(h.instance));
+        put(g.geometry, z(h.geometry));
+        put(g.primitive, z(h.primitive));
+        if let Some([a, b]) = g.bary {
+            put(Some(a), z(h.bary[0].to_bits()));
+            put(Some(b), z(h.bary[1].to_bits()));
+        }
+    }
+    Ok(())
+}
+
+/// `run`, with walk regions answered by the processor ray reference.
+pub fn run_regions(code: &[Inst], mut w: Wave, mem: &Memory, regions: &[WalkRegion], max_steps: u64) -> Result<Done, String> {
     let at: HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.off, k)).collect();
     let mut exports = Vec::new();
     let mut k = 0usize;
@@ -144,6 +220,11 @@ pub fn run(code: &[Inst], mut w: Wave, mem: &Memory, max_steps: u64) -> Result<D
         steps += 1;
         if steps > max_steps {
             return refuse(format!("more than {max_steps} instructions"));
+        }
+        if let Some(r) = regions.iter().find(|r| r.entry == i.off) {
+            walk(&mut w, r).map_err(|e| format!("walk region at {:#x}: {e}", r.entry))?;
+            k = *at.get(&r.exit).ok_or_else(|| format!("walk region exit {:#x} is not an instruction", r.exit))?;
+            continue;
         }
         let name = i.name().ok_or_else(|| format!("{:?} opcode {} (undocumented)", i.enc, i.op))?;
         let at_err = |e: String| format!("{name} at {:#x}: {e}", i.off);
@@ -261,6 +342,12 @@ fn vintrp(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String
             "v_interp_p2_f32" => ftz(ftz(f(p[2]) * f(w.v[vsrc][lane])) + f(w.v[vdst][lane])).to_bits(),
             _ => return refuse("not executed yet"),
         };
+    }
+    // The guide does not give p1/p2's rounding: their results are marked approximate.
+    if name == "v_interp_mov_f32" {
+        w.approx[vdst] &= !exec;
+    } else {
+        w.approx[vdst] |= exec;
     }
     Ok(())
 }
@@ -396,7 +483,9 @@ fn vmem_buffer(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), S
                 return refuse("not executed yet");
             }
             let fcode = if i.enc == Enc::Mtbuf { i.f(25, 19) } else { v.format };
-            let f = format(fcode).ok_or_else(|| format!("data format {fcode} not executed yet"))?;
+            // An all-zero V# is unbound and reads 0 whatever its (INVALID) format says.
+            let unbound = (0..4).all(|k| w.s[(srsrc + k) as usize] == 0);
+            let f = if unbound { (32, 4, Kind::Uint) } else { format(fcode).ok_or_else(|| format!("data format {fcode} not executed yet"))? };
             let sel = if i.enc == Enc::Mtbuf { identity(f.1) } else { v.dst_sel };
             (comps, Some(f), sel)
         }
@@ -1013,9 +1102,26 @@ pub fn f16_to_f32(h: u32) -> u32 {
 }
 
 fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
-    if i.ext != Ext::None {
+    // SDWA (guide 13.3.7 table 88, PDF page 274-275) on VOP1/VOP2: the real SRC0 (VGPR, or SGPR
+    // when S0), byte/word selects with sign or zero extension per source, and DST_SEL with
+    // DST_U (pad zeros, sign-extend, preserve). Refused: SDWAB (VOPC), clamp and omod, sub-dword
+    // selects on float operations, and DPP.
+    let sdwa = if i.ext == Ext::Sdwa {
+        if !matches!(i.enc, Enc::Vop1 | Enc::Vop2) || i.f(45, 45) == 1 || i.f(47, 46) != 0 {
+            return refuse("SDWA on a compare, or with clamp or omod");
+        }
+        Some(i.f(63, 32))
+    } else if i.ext == Ext::Dpp16 {
+        if !matches!(i.enc, Enc::Vop1 | Enc::Vop2) {
+            return refuse("DPP on a compare");
+        }
+        None
+    } else if i.ext != Ext::None {
         return refuse(format!("with {:?}", i.ext));
-    }
+    } else {
+        None
+    };
+    let dpp = (i.ext == Ext::Dpp16).then(|| i.f(63, 32));
     // Operands: (dst, srcs, abs, neg, omod, clamp, sdst of the VOP3b and compare forms).
     let vop3b = matches!(name, "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32");
     let (dst, srcs, abs, neg, omod, clamp, sd) = match i.enc {
@@ -1030,6 +1136,71 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             (i.f(7, 0), vec![i.f(40, 32), i.f(49, 41), i.f(58, 50)], i.f(10, 8), i.f(63, 61), i.f(60, 59), i.f(15, 15) == 1, Some(i.f(7, 0)))
         }
         _ => unreachable!(),
+    };
+    let (srcs, abs, neg) = match (sdwa, dpp) {
+        (None, Some(x)) => {
+            let mut v = srcs;
+            v[0] = 256 + (x & 0xff);
+            (v, (x >> 21 & 1) | (x >> 23 & 1) << 1, (x >> 20 & 1) | (x >> 22 & 1) << 1)
+        }
+        _ => match sdwa {
+        Some(x) => {
+            let mut v = srcs;
+            v[0] = (x & 0xff) + if x >> 23 & 1 == 1 { 0 } else { 256 };
+            if v.len() > 1 && x >> 31 & 1 == 1 {
+                v[1] -= 256;
+            }
+            (v, (x >> 21 & 1) | (x >> 29 & 1) << 1, (x >> 20 & 1) | (x >> 28 & 1) << 1)
+        }
+        None => (srcs, abs, neg),
+        },
+    };
+    // DPP16 (guide 13.3.9 tables 90-91, PDF pages 276-277): SRC0 comes from another lane of the
+    // same row of 16 (quad permute, row shift left/right, rotate right, mirror, half mirror).
+    // Out of range: BC = 1 writes (inferred: with a source of 0), BC = 0 leaves the lane. An
+    // inactive source lane reads 0 unless FI. BANK_MASK and ROW_MASK disable destination lanes.
+    // Other DPP_CTRL values are refused.
+    let mut dpp_src = [None::<u32>; 64];
+    let mut dpp_write = u64::MAX;
+    if let Some(x) = dpp {
+        let (ctrl, fi, bc, bank, row) = (x >> 8 & 0x1ff, x >> 18 & 1 == 1, x >> 19 & 1 == 1, x >> 24 & 0xf, x >> 28 & 0xf);
+        let exec = w.exec();
+        for n in 0..w.lanes as usize {
+            let c = (ctrl & 0xf) as usize;
+            let from = match ctrl {
+                0..=0xff => Some((n & 0x3c) + (ctrl as usize >> (n % 4 * 2) & 3)),
+                0x101..=0x10f => ((n & 0xf) < 16 - c).then(|| n + c),
+                0x111..=0x11f => ((n & 0xf) >= c).then(|| n - c),
+                0x121..=0x12f => Some(if (n & 0xf) >= c { n - c } else { n + 16 - c }),
+                0x140 => Some((n & !0xf) + 15 - (n & 0xf)),
+                0x141 => Some((n & !7) + 7 - (n & 7)),
+                _ => return refuse(format!("DPP_CTRL {ctrl:#x}")),
+            };
+            let src0 = (srcs[0] - 256) as usize;
+            dpp_src[n] = match from {
+                None if bc => Some(0),
+                None => {
+                    dpp_write &= !(1 << n);
+                    None
+                }
+                Some(s) if exec >> s & 1 == 0 && !fi => Some(0),
+                Some(s) => Some(w.v[src0][s]),
+            };
+            if bank >> (n >> 2 & 3) & 1 == 0 || row >> (n >> 4) & 1 == 0 {
+                dpp_write &= !(1 << n);
+            }
+        }
+    }
+    let sel = |x: u32, sel: u32, sext: bool| -> Result<u32, String> {
+        let (sh, bits) = match sel {
+            0..=3 => (8 * sel, 8),
+            4 => (0, 16),
+            5 => (16, 16),
+            6 => return Ok(x),
+            _ => return refuse("SDWA select 7"),
+        };
+        let v = x >> sh & ((1 << bits) - 1);
+        Ok(if sext { ((v << (32 - bits)) as i32 >> (32 - bits)) as u32 } else { v })
     };
     let is_cmp = i.enc == Enc::Vopc || i.enc == Enc::Vop3 && i.op < 256;
     let float = name.ends_with("_f32") && !name.starts_with("v_cvt_f32_") && name != "v_cvt_pkrtz_f16_f32" || name.starts_with("v_cvt_u32_f32") || name.starts_with("v_cvt_i32_f32") || name == "v_cvt_pkrtz_f16_f32";
@@ -1091,7 +1262,14 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         if exec >> lane & 1 == 0 {
             continue;
         }
-        let r = |k: usize| src(w, i, srcs[k], lane).map(|x| if sign_ok { (x & !((abs >> k & 1) << 31)) ^ ((neg >> k & 1) << 31) } else { x });
+        let r = |k: usize| -> Result<u32, String> {
+            let x = if dpp.is_some() && k == 0 { Ok(dpp_src[lane].unwrap_or(0)) } else { src(w, i, srcs[k], lane) };
+            let x = x.map(|x| if sign_ok { (x & !((abs >> k & 1) << 31)) ^ ((neg >> k & 1) << 31) } else { x })?;
+            match sdwa {
+                Some(d) if k < 2 => sel(x, d >> (16 + 8 * k as u32) & 7, d >> (19 + 8 * k as u32) & 1 == 1),
+                _ => Ok(x),
+            }
+        };
         let fa = |k: usize| -> Result<f32, String> {
             let mut x = ftz(f32::from_bits(r(k)?));
             if abs >> k & 1 == 1 {
@@ -1283,6 +1461,18 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                 let x = fa(0)?;
                 fres(x + -x.floor())
             }
+            // V_RCP/RSQ/SQRT/EXP/LOG_F32 (PDF pages 150-151): "1ULP accuracy, denormals are
+            // flushed"; V_SIN/COS_F32 (151-152): sin/cos(S0 * 2 * PI), denormals supported. The
+            // correctly rounded value stands in; the lane is marked approximate.
+            "v_rcp_f32" => fres(ftz((1.0 / fa(0)? as f64) as f32)),
+            "v_rsq_f32" => fres(ftz((1.0 / (fa(0)? as f64).sqrt()) as f32)),
+            "v_sqrt_f32" => fres(ftz((fa(0)? as f64).sqrt() as f32)),
+            "v_exp_f32" => fres(ftz((fa(0)? as f64).exp2() as f32)),
+            "v_log_f32" => fres(ftz((fa(0)? as f64).log2() as f32)),
+            "v_sin_f32" => fres((f32::from_bits(r(0)?) as f64 * std::f64::consts::TAU).sin() as f32),
+            "v_cos_f32" => fres((f32::from_bits(r(0)?) as f64 * std::f64::consts::TAU).cos() as f32),
+            // V_CVT_F32_F16: D.f32 = f16_to_f32(S0.f16), exact; denormal results flushed.
+            "v_cvt_f32_f16" => ftz(f32::from_bits(f16_to_f32(r(0)? & 0xffff))).to_bits(),
             "v_cvt_pkrtz_f16_f32" => f32_to_f16_rtz(fa(0)?.to_bits()) | f32_to_f16_rtz(fa(1)?.to_bits()) << 16,
             _ => return refuse("not executed yet"),
         };
@@ -1297,9 +1487,54 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         }
         return Ok(());
     }
+    if let Some(d) = sdwa {
+        if float && (d >> 16 & 7 != 6 || d >> 24 & 7 != 6 || d >> 8 & 7 != 6) {
+            return refuse("SDWA sub-dword select on a float operation");
+        }
+    }
+    let exec = exec & dpp_write;
+    let transcendental = matches!(name, "v_rcp_f32" | "v_rsq_f32" | "v_sqrt_f32" | "v_exp_f32" | "v_log_f32" | "v_sin_f32" | "v_cos_f32");
+    let mut tainted = if transcendental { u64::MAX } else { 0 };
+    for &c in &srcs {
+        if (256..512).contains(&c) {
+            tainted |= w.approx[(c - 256) as usize];
+        }
+    }
+    if matches!(name, "v_mac_f32" | "v_fmac_f32") {
+        tainted |= w.approx[dst as usize];
+    }
+    w.approx[dst as usize] = (w.approx[dst as usize] & !exec) | (tainted & exec);
     for lane in 0..w.lanes as usize {
         if exec >> lane & 1 == 1 {
-            w.v[dst as usize][lane] = out[lane];
+            w.v[dst as usize][lane] = match sdwa {
+                None => out[lane],
+                Some(d) => {
+                    let (dsel, unused) = (d >> 8 & 7, d >> 11 & 3);
+                    let (sh, bits) = match dsel {
+                        0..=3 => (8 * dsel, 8),
+                        4 => (0, 16),
+                        5 => (16, 16),
+                        6 => (0, 32),
+                        _ => return refuse("SDWA DST_SEL 7"),
+                    };
+                    if bits == 32 {
+                        out[lane]
+                    } else {
+                        let m = ((1u64 << bits) - 1) as u32;
+                        let v = (out[lane] & m) << sh;
+                        match unused {
+                            0 => v,
+                            1 => {
+                                // Sign-extend upper, zero lower.
+                                let neg = out[lane] >> (bits - 1) & 1 == 1;
+                                v | if neg { !((m << sh) | ((1u32 << sh) - 1)) } else { 0 }
+                            }
+                            2 => (w.v[dst as usize][lane] & !(m << sh)) | v,
+                            _ => return refuse("SDWA DST_U 3"),
+                        }
+                    }
+                }
+            };
         }
     }
     if matches!(name, "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32") {
@@ -1311,7 +1546,8 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
 fn export(w: &Wave, i: &Inst) -> Export {
     let vs: Vec<usize> = (0..4).map(|k| i.f(39 + 8 * k, 32 + 8 * k) as usize).collect();
     let data = (0..64).map(|l| [w.v[vs[0]][l], w.v[vs[1]][l], w.v[vs[2]][l], w.v[vs[3]][l]]).collect();
-    Export { target: i.f(9, 4), en: i.f(3, 0), compr: i.f(10, 10) == 1, exec: w.exec(), data }
+    let approx = (0..64).map(|l| [0, 1, 2, 3].map(|k| w.approx[vs[k]] >> l & 1 == 1)).collect();
+    Export { target: i.f(9, 4), en: i.f(3, 0), compr: i.f(10, 10) == 1, exec: w.exec(), data, approx }
 }
 
 #[cfg(test)]

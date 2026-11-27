@@ -273,6 +273,8 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     }
     let a = |k: usize| fmod(&s[k], abs >> k & 1 == 1, neg >> k & 1 == 1);
     let lit = || format!("asfloat(0x{:08x}u)", i.lit.unwrap_or(0));
+    // Semantics: RDNA 2 guide, 12.7 VOP2, 12.8 VOP1, 12.9 VOP3 (pseudocode read 2026-11-27).
+    // v_mad/mac/madmk/madak_f32 are not in the RDNA 2 guide's tables: unverified here.
     let expr = match name {
         "v_mov_b32" => s[0].clone(),
         "v_bfrev_b32" => format!("reversebits({})", s[0]),
@@ -350,7 +352,7 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     Ok(())
 }
 
-/// An SDWA source select: byte 0-3, word 0-1 (zero or sign extended), or the dword.
+/// RDNA 2 guide 13.3.7 Table 88 (SDWA fields) and 6.8. An SDWA source select: byte 0-3, word 0-1 (zero or sign extended), or the dword.
 fn sdwa_sel(x: &str, sel: u32, sext: bool) -> Result<String, String> {
     let (sh, bits) = match sel {
         0..=3 => (8 * sel, 8),
@@ -417,7 +419,8 @@ fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     if d > 105 {
         return refuse(format!("{name} writing special register {d}"));
     }
-    // Each op: the result, and the SCC it sets (RDNA 2 guide, SOP1/SOP2/SOPC/SOPK tables).
+    // Each op: the result, and the SCC it sets (RDNA 2 guide, 12.1 SOP2, 12.2 SOPK, 12.3 SOP1,
+    // 12.4 SOPC pseudocode, read 2026-11-27). S_BFE widths >= 32: not stated, taken as all bits.
     let simm = w as u16 as i16 as i32 as u32;
     let old = |c: &mut Ctx| c.src(d, None);
     let need_scc = |c: &Ctx| if c.scc { Ok(()) } else { refuse(format!("{name} reads SCC before it is set")) };
@@ -606,7 +609,13 @@ fn smem(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let name = i.name().unwrap();
     let base = (i.w[0] & 0x3f) * 2;
     let sdata = i.f(12, 6);
+    // RDNA 2 guide, 12.4 SMEM (S_LOAD_DWORD): the immediate is a signed 21-bit byte offset; an
+    // SGPR offset is an unsigned byte offset whose 2 low bits are ignored. Negative immediates
+    // are refused (no table or buffer load in the corpus needs one yet).
     let imm = i.f(52, 32);
+    if imm >> 20 & 1 == 1 {
+        return refuse(format!("{name} with a negative immediate offset"));
+    }
     let soff = i.f(63, 57);
     let n = crate::sin::writes(i).len() as u32;
     if name.starts_with("s_load_dword") {
@@ -634,7 +643,7 @@ fn smem(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     }
     if name.starts_with("s_buffer_load_dword") {
         let (buf, rem) = raw_view(c, base, name)?;
-        let dynamic = if soff == 0x7d { String::new() } else { format!(" + {}", c.src(soff, None)?) };
+        let dynamic = if soff == 0x7d { String::new() } else { format!(" + ({} & ~3u)", c.src(soff, None)?) };
         for j in 0..n {
             let d = sdata + j;
             clobber(c, d)?;
@@ -655,7 +664,7 @@ fn heap_load(c: &mut Ctx, name: &str, samp: bool, sdata: u32, n: u32, imm: u32, 
     if imm % rec != 0 || n * 4 > rec {
         return refuse(format!("{name}: {n} dwords at {imm:#x} in a {}-byte heap record", rec));
     }
-    let off = if soff == 0x7d { format!("{imm}u") } else { format!("({} + {imm}u)", c.src(soff, None)?) };
+    let off = if soff == 0x7d { format!("{imm}u") } else { format!("(({} & ~3u) + {imm}u)", c.src(soff, None)?) };
     let h = c.nheap;
     c.nheap += 1;
     if samp {
@@ -682,7 +691,12 @@ fn raw_view(c: &mut Ctx, r: u32, name: &str) -> Result<(String, String), String>
             // ..., add_tid 23, type 31:30. A raw, unbounded view is the root view as it is.
             let (n, w3) = (konst_of(c, r + 2, None), konst_of(c, r + 3, None));
             let (Some(n), Some(w3)) = (n, w3) else { return refuse(format!("{name}: a root descriptor with non-constant dwords 2-3")) };
-            if bits & 0xffff != 0 || bits >> 30 != 0 || n != u32::MAX || w3 >> 30 != 0 || w3 >> 23 & 1 != 0 {
+            // RDNA 2 guide 8.1.8 (Table 37) and Table 35: OOB_SELECT is word 3 bits 29:28; with
+            // num_records = 0xffffffff selects 1 (index only, no index here) and 3 (offset +
+            // payload) never trip, and 2 trips only at 0 records; 0 also checks offset >= stride.
+            // dst_sel must be the identity (x, y, z, w) for the data to pass unchanged.
+            let oob = w3 >> 28 & 3;
+            if bits & 0xffff != 0 || bits >> 30 != 0 || n != u32::MAX || w3 >> 30 != 0 || w3 >> 23 & 1 != 0 || oob == 0 || w3 & 0xfff != 0xfac {
                 return refuse(format!("{name}: a root descriptor built with bits {bits:#x}, records {n:#x}, word 3 {w3:#x}"));
             }
             let (buf, decl) = match c.params[p as usize] {
@@ -732,7 +746,8 @@ fn table_view(c: &mut Ctx, b: usize, name: &str) -> Result<(String, String), Str
     }
 }
 
-/// Vector buffer loads through a raw view: the byte address is offset12 + soffset + the
+/// RDNA 2 guide 13.6 (MUBUF fields), 8.1 (address: index, offset; Table 35 range checks;
+/// Table 37 the resource). Vector buffer loads through a raw view: the byte address is offset12 + soffset + the
 /// vector offset (offen). Index addressing (idxen), loads to LDS and tfe are refused.
 /// ponytail: a misaligned address loads the aligned dword (ByteAddressBuffer drops the low bits).
 fn mubuf(c: &mut Ctx, i: &Inst) -> Result<(), String> {
@@ -768,7 +783,8 @@ fn mubuf(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     Ok(())
 }
 
-/// Image sampling: image_sample (implicit derivatives, pixel programs), _lz (level 0), _l
+/// RDNA 2 guide 13.7 (MIMG fields; DIM 0-7), 8.2.4 Table 43 and 8.2.5 (address order {offset}
+/// {bias} {z-compare} {derivatives} {body}, the level last in the body). Image sampling: image_sample (implicit derivatives, pixel programs), _lz (level 0), _l
 /// (explicit level), _b (bias). Addresses are the vector registers from vaddr, or the NSA list;
 /// the order is bias, coordinates, level. dmask picks the channels written, in order.
 fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
@@ -853,9 +869,10 @@ fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// V_FMA_MIX_F32 / MIXLO_F16 / MIXHI_F16 (RDNA 2 guide): D = fma(S0, S1, S2) in f32, each source
-/// f32 (op_sel_hi bit 0) or the f16 half op_sel picks (bit 1); neg_hi is abs for these ops. The
-/// f16 forms round the f32 result to f16 (nearest even) into one half, keeping the other.
+/// V_FMA_MIX_F32 / V_FMA_MIXLO_F16 / V_FMA_MIXHI_F16 (RDNA 2 guide, 12.10 VOP3P): a fused
+/// multiply-add; each source is f32 or the f16 half that OPSEL picks (op_sel_hi 0: 32 bits; 1:
+/// op_sel chooses the low or high half); NEG_HI acts as abs. The f16 forms write one half of D
+/// and keep the other.
 fn fma_mix(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let name = i.name().unwrap();
     let (dst, abs, opsel, clamp) = (i.f(7, 0), i.f(10, 8), i.f(13, 11), i.f(15, 15) == 1);
@@ -870,15 +887,21 @@ fn fma_mix(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     }
     let f = format!("amd_fma({}, {}, {})", a[0], a[1], a[2]);
     let f = if clamp { format!("saturate({f})") } else { f };
+    // The f16 forms are one fused operation into f16 (one rounding), not f32 then f16.
+    // ponytail: clamp on the f16 forms clamps the f16 result (saturate of its f32 value).
+    let h16 = {
+        let g = format!("amd_fma_f16({}, {}, {})", a[0], a[1], a[2]);
+        if clamp { format!("f16rne(asuint(saturate(f16tof32({g}))))") } else { g }
+    };
     let d = format!("v{dst}");
     let e = match name {
         "v_fma_mix_f32" => format!("asuint((precise float)({f}))"),
         "v_fma_mixlo_f16" if !c.written_v.contains(&dst) => {
             c.half.insert(dst);
-            format!("f16rne(asuint((precise float)({f})))")
+            h16.clone()
         }
-        "v_fma_mixlo_f16" => format!("({d} & 0xffff0000u) | f16rne(asuint((precise float)({f})))"),
-        "v_fma_mixhi_f16" if c.half.remove(&dst) || c.written_v.contains(&dst) => format!("({d} & 0xffffu) | (f16rne(asuint((precise float)({f}))) << 16)"),
+        "v_fma_mixlo_f16" => format!("({d} & 0xffff0000u) | {h16}"),
+        "v_fma_mixhi_f16" if c.half.remove(&dst) || c.written_v.contains(&dst) => format!("({d} & 0xffffu) | ({h16} << 16)"),
         "v_fma_mixhi_f16" => return refuse(format!("v_fma_mixhi_f16 into v{dst}, whose low half is not written")),
         _ => return refuse(format!("{name} not lifted yet")),
     };
@@ -1013,6 +1036,18 @@ float amd_fma(float a, float b, float c) {\n\
     if (e != 0.0 && (lo & 0x1fffffffu) == 0x10000000u) { lo = ((e > 0.0) == (sm > 0.0)) ? lo + 1u : lo - 1u; sm = asdouble(lo, hi); }\n\
     return ftz((float)sm);\n\
 }\n\
+// V_FMA_MIXLO/HI_F16: the exact a * b + c rounded once to f16. The double sum and its TwoSum
+// error give the exact value; rounding it toward zero to f32 and setting the last bit when inexact
+// (round to odd, 24 bits >= 11 + 2) makes the f16 rounding the single one.\n\
+uint amd_fma_f16(float a, float b, float c) {\n\
+    a = ftz(a); b = ftz(b); c = ftz(c);\n\
+    double p = (double)a * (double)b, dc = (double)c, sm = p + dc, bb = sm - p;\n\
+    double e = (p - (sm - bb)) + (dc - bb);\n\
+    float f = (float)sm;\n\
+    if (abs((double)f) > abs(sm) || ((double)f == sm && e != 0.0 && ((e > 0.0) != (sm > 0.0)))) f = asfloat(asuint(f) - 1u);\n\
+    if ((double)f != sm || e != 0.0) f = asfloat(asuint(f) | 1u);\n\
+    return f16rne(asuint(f));\n\
+}\n\
 float amd_max(float a, float b) { if (isnan(a)) return b; if (isnan(b)) return a; if (a == 0.0f && b == 0.0f) return asfloat(asuint(a) & asuint(b)); return a > b ? a : b; }\n";
 
 pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
@@ -1114,6 +1149,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
                 "s_endpgm" if !c.cond.is_empty() => return refuse("s_endpgm inside a branch"),
                 "s_endpgm" => ended = true,
                 // A forward scalar branch skips to its target: the code between is an if block.
+                // RDNA 2 guide 12.5 SOPP: PC = PC + signext(SIMM16 * 4) + 4 when SCC is 0 / 1.
                 "s_cbranch_scc0" | "s_cbranch_scc1" => {
                     if !c.scc {
                         return refuse(format!("{name} before SCC is set"));
@@ -1359,6 +1395,100 @@ mod tests {
         for x in xs {
             assert_eq!(f16rne(x.to_bits()), want(x), "{x:e}");
         }
+    }
+
+    // amd_fma_f16's steps, in Rust, against the exact a * b + c (integers scaled by 2^110)
+    // rounded once to the nearest f16, ties to even.
+    #[test]
+    fn amd_fma_f16_rounds_once() {
+        fn f16rne(x: u32) -> u32 {
+            let (s, e, m) = ((x >> 16) & 0x8000, (x >> 23) & 0xff, (x & 0x7f_ffff) | 0x80_0000);
+            if e == 0 {
+                return s;
+            }
+            let h = e as i32 - 112;
+            if h >= 31 {
+                return s | 0x7c00;
+            }
+            let sh = if h > 0 { 13 } else { (14 - h) as u32 };
+            if sh > 24 {
+                return s;
+            }
+            let (mut q, rem, hf) = (m >> sh, m & ((1 << sh) - 1), 1 << (sh - 1));
+            if rem > hf || (rem == hf && q & 1 != 0) {
+                q += 1;
+            }
+            if h > 0 { s | (((h as u32) << 10) + q - 0x400) } else { s | q }
+        }
+        fn mine(a: f32, b: f32, c: f32) -> u32 {
+            let (p, dc) = (a as f64 * b as f64, c as f64);
+            let sm = p + dc;
+            let bb = sm - p;
+            let e = (p - (sm - bb)) + (dc - bb);
+            let mut f = sm as f32;
+            if (f as f64).abs() > sm.abs() || (f as f64 == sm && e != 0.0 && (e > 0.0) != (sm > 0.0)) {
+                f = f32::from_bits(f.to_bits() - 1);
+            }
+            if f as f64 != sm || e != 0.0 {
+                f = f32::from_bits(f.to_bits() | 1);
+            }
+            f16rne(f.to_bits())
+        }
+        const K: i32 = 110;
+        let exact = |x: f32| -> i128 {
+            let (m, e) = ((x.to_bits() & 0x7f_ffff | 0x80_0000) as i128, ((x.to_bits() >> 23) & 0xff) as i32 - 150);
+            let v = if e + K >= 0 { m << (e + K) } else { m >> -(e + K) };
+            if x < 0.0 { -v } else { v }
+        };
+        let val = |h: u32| -> i128 {
+            let (e, m) = ((h >> 10) & 0x1f, (h & 0x3ff) as i128);
+            if e == 0 { m << (K - 24) } else { (m | 0x400) << (e as i32 - 25 + K) }
+        };
+        let want = |x: i128| -> u32 {
+            let (s, a) = (if x < 0 { 0x8000 } else { 0 }, x.abs());
+            if a >= val(0x7bff) + (val(0x7bff) - val(0x7bfe)) / 2 {
+                return s | 0x7c00;
+            }
+            let (mut k, mut top) = (0u32, 0x7c00u32);
+            while top - k > 1 {
+                let mid = (k + top) / 2;
+                if val(mid) <= a { k = mid } else { top = mid }
+            }
+            let (lo, hi) = (val(k), val(k + 1));
+            s | if a - lo > hi - a || (a - lo == hi - a && k & 1 == 1) { k + 1 } else { k }
+        };
+        let mut r: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = || {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            r
+        };
+        let (mut ties, mut checked) = (0u32, 0u32);
+        for k in 0..300_000u32 {
+            let g = |v: u64, lo: i32, span: u64| f32::from_bits((v as u32 & 0x807f_ffff) | (((127 + lo + (v >> 40 % 64) as i32 % span as i32) as u32) << 23));
+            let (a, b) = (g(next(), -24, 32), g(next(), -24, 32));
+            // c near -a*b half the time, so sums cancel and land near f16 ties.
+            let c = if k % 2 == 0 { -(a * b) * (1.0 + f32::EPSILON * (next() % 64) as f32 / 8.0) } else { g(next(), -24, 32) };
+            // The product from the mantissas: m_a * m_b * 2^(e_a + e_b), scaled by 2^K (exact).
+            let parts = |x: f32| ((x.to_bits() & 0x7f_ffff | 0x80_0000) as i128, ((x.to_bits() >> 23) & 0xff) as i32 - 150);
+            let ((ma, ea), (mb, eb)) = (parts(a), parts(b));
+            let sh = ea + eb + K;
+            let mut prod = if sh >= 0 { (ma * mb) << sh } else { (ma * mb) >> -sh };
+            if sh < 0 && (ma * mb) & ((1i128 << -sh) - 1) != 0 {
+                continue;
+            }
+            if (a < 0.0) != (b < 0.0) {
+                prod = -prod;
+            }
+            let x = prod + exact(c);
+            let w = want(x);
+            assert_eq!(mine(a, b, c), w, "{a:e} * {b:e} + {c:e}");
+            checked += 1;
+            // The old way: a fused f32 result, then a second rounding to f16.
+            ties += (f16rne(a.mul_add(b, c).to_bits()) != w) as u32;
+        }
+        assert!(checked > 100_000 && ties > 0, "checked {checked}, double-rounding cases {ties}");
     }
 
     #[test]
