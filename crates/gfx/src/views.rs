@@ -210,7 +210,10 @@ pub fn host_slot_of(game_slot: usize) -> Option<u32> {
 /// Both are addresses inside the game's view table.
 pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
     let (Some(v), Some(dev)) = (get(), crate::device()) else { host::stop!("gfx: a descriptor copy before the view table exists") };
-    let (Some(d), Some(s)) = (v.host_cpu(dst), v.host_cpu(src)) else {
+    // Either end may be a handle in a CPU-only heap the game made (it builds views there and
+    // copies them into its table).
+    let at = |h: usize| crate::in_heaps(h).map(|ptr| D3D12_CPU_DESCRIPTOR_HANDLE { ptr }).or_else(|| v.host_cpu(h));
+    let (Some(d), Some(s)) = (at(dst), at(src)) else {
         host::log!("gfx: descriptor copy {src:#x} -> {dst:#x} outside the view table");
         host::stop!("gfx: a descriptor copy outside the view table");
     };
@@ -276,17 +279,25 @@ pub(crate) fn facts_va() -> Option<u64> {
     REMAINDERS.get().map(|r| unsafe { r.facts.GetGPUVirtualAddress() })
 }
 
-/// Set the facts of the view at game address `game` (no-op outside the view table).
+/// Remainder and facts of views at handles outside the view table (the game's CPU-only heaps),
+/// by game handle: a copy into the table carries them.
+static SIDE: std::sync::Mutex<std::collections::BTreeMap<usize, (u32, [u32; FACT_WORDS])>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Set the facts of the view at game address `game`.
 pub(crate) fn set_facts(game: usize, f: [u32; FACT_WORDS]) {
     if let (Some(v), Some(r)) = (get(), REMAINDERS.get()) {
-        if let Some(h) = v.slot_at(game) {
-            unsafe { *(r.facts_ptr as *mut [u32; FACT_WORDS]).add(h as usize) = f };
+        match v.slot_at(game) {
+            Some(h) => unsafe { *(r.facts_ptr as *mut [u32; FACT_WORDS]).add(h as usize) = f },
+            None => SIDE.lock().unwrap().entry(game).or_default().1 = f,
         }
     }
 }
 pub(crate) fn facts(game: usize) -> [u32; FACT_WORDS] {
     match (get(), REMAINDERS.get()) {
-        (Some(v), Some(r)) => v.slot_at(game).map_or([0; FACT_WORDS], |h| unsafe { *(r.facts_ptr as *const [u32; FACT_WORDS]).add(h as usize) }),
+        (Some(v), Some(r)) => match v.slot_at(game) {
+            Some(h) => unsafe { *(r.facts_ptr as *const [u32; FACT_WORDS]).add(h as usize) },
+            None => SIDE.lock().unwrap().get(&game).map_or([0; FACT_WORDS], |e| e.1),
+        },
         _ => [0; FACT_WORDS],
     }
 }
@@ -296,17 +307,21 @@ pub(crate) fn remainders_va() -> Option<u64> {
     REMAINDERS.get().map(|r| unsafe { r.buf.GetGPUVirtualAddress() })
 }
 
-/// Set the remainder of the view at game address `game` (no-op outside the view table).
+/// Set the remainder of the view at game address `game`.
 pub(crate) fn set_remainder(game: usize, rem: u32) {
     if let (Some(v), Some(r)) = (get(), REMAINDERS.get()) {
-        if let Some(h) = v.slot_at(game) {
-            unsafe { *(r.ptr as *mut u32).add(h as usize) = rem };
+        match v.slot_at(game) {
+            Some(h) => unsafe { *(r.ptr as *mut u32).add(h as usize) = rem },
+            None => SIDE.lock().unwrap().entry(game).or_default().0 = rem,
         }
     }
 }
 pub(crate) fn remainder(game: usize) -> u32 {
     match (get(), REMAINDERS.get()) {
-        (Some(v), Some(r)) => v.slot_at(game).map_or(0, |h| unsafe { *(r.ptr as *const u32).add(h as usize) }),
+        (Some(v), Some(r)) => match v.slot_at(game) {
+            Some(h) => unsafe { *(r.ptr as *const u32).add(h as usize) },
+            None => SIDE.lock().unwrap().get(&game).map_or(0, |e| e.0),
+        },
         _ => 0,
     }
 }

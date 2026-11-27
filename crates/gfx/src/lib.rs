@@ -1110,7 +1110,7 @@ struct Range {
 static HEAPS: Mutex<Vec<Range>> = Mutex::new(Vec::new());
 
 /// The real handle behind a game handle in one of our ordinary heaps.
-fn in_heaps(h: usize) -> Option<usize> {
+pub(crate) fn in_heaps(h: usize) -> Option<usize> {
     HEAPS.lock().unwrap().iter().find(|r| (r.start..r.end).contains(&h)).map(|r| r.start + (h - r.start) / r.step * r.real)
 }
 
