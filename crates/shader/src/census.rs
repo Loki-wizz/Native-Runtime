@@ -117,7 +117,7 @@ pub fn facts(code: &[Inst]) -> Facts {
             }
             // The mask read as data (not just saved and restored).
             if srcs.contains(&EXEC_LO) && d != Some(EXEC_LO) && !n.contains("saveexec") && !matches!(n, "s_mov_b32" | "s_mov_b64") {
-                f.cross.insert("exec read as data");
+                f.cross.insert("exec read by a scalar op");
             }
         }
         match n {
@@ -201,8 +201,7 @@ pub fn compute_float_mode(p: &Program) -> Option<u32> {
 
 /// The whole census: markdown, and one tab-separated row per program.
 pub fn report(progs: &[(String, Program)]) -> (String, String) {
-    let mut tsv = String::from("key	stage	wave	walk	instructions	via_pc_words	cross_lane	shape
-");
+    let mut tsv = String::from("key\tstage\twave\twalk\tinstructions\tvia_pc_words\tcross_lane\tshape\tmask_control\tmask_quad\tmask_data\tlane_reads\n");
     let mut by_stage = [0u64; 8];
     let mut refused: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut corrupt_refused = 0u64;
@@ -216,6 +215,10 @@ pub fn report(progs: &[(String, Program)]) -> (String, String) {
     let mut float_modes: BTreeMap<u32, u64> = BTreeMap::new();
     let mut bad_targets = 0u64;
     let mut bvh = Vec::new();
+    // Wave64 programs by stage: programs per class (worst use), and uses per class.
+    let mut wide = [([0u64; 3], [0u64; 3], [0u64; 3]); 8];
+    let mut wide_ops: BTreeMap<(u32, String), u64> = BTreeMap::new();
+    let mut wide_iii: Vec<(String, u32, u32, String)> = Vec::new();
     let mut insts = 0u64;
     let mut trailers: BTreeMap<usize, u64> = BTreeMap::new();
     let (mut data_progs, mut data_total) = (0u64, 0u64);
@@ -241,7 +244,7 @@ pub fn report(progs: &[(String, Program)]) -> (String, String) {
             Ok(c) => c,
             Err(e) => {
                 refused.entry(format!("{} ({:#010x})", e.why, e.word)).or_default().push(format!("{key} at {:#x}", e.off));
-                writeln!(tsv, "{key}	{}	refused					", STAGES[p.stage as usize]).unwrap();
+                writeln!(tsv, "{key}\t{}\trefused\t\t\t\t\t\t\t\t\t", STAGES[p.stage as usize]).unwrap();
                 continue;
             }
         };
@@ -259,7 +262,29 @@ pub fn report(progs: &[(String, Program)]) -> (String, String) {
         let f = facts(&code);
         let vp: usize = code.iter().filter(|i| i.via_pc).map(|i| i.w.len()).sum();
         let join = |v: &BTreeSet<&'static str>| v.iter().copied().collect::<Vec<_>>().join(",");
-        writeln!(tsv, "{key}	{}	{:?}	{}	{}	{vp}	{}	{}", STAGES[p.stage as usize], f.wave, f.bvh as u8, code.len(), join(&f.cross), join(&f.shape)).unwrap();
+        let mu = crate::mask::classify(&code);
+        writeln!(tsv, "{key}\t{}\t{:?}\t{}\t{}\t{vp}\t{}\t{}\t{}\t{}\t{}\t{}", STAGES[p.stage as usize], f.wave, f.bvh as u8, code.len(), join(&f.cross), join(&f.shape), mu.control, mu.quad, mu.data, mu.lane_reads).unwrap();
+        if f.wave == Wave::W64 {
+            let e = &mut wide[p.stage as usize];
+            let class = if mu.data > 0 { 2 } else if mu.quad > 0 { 1 } else { 0 };
+            e.0[class] += 1;
+            e.1[0] += mu.control as u64;
+            e.1[1] += mu.quad as u64;
+            e.1[2] += mu.data as u64;
+            if mu.lane_reads > 0 {
+                e.2[0] += 1;
+                e.2[1] += mu.lane_reads as u64;
+            }
+            if mu.lane_reads_upper > 0 {
+                e.2[2] += 1;
+            }
+            if mu.data > 0 {
+                for op in &mu.data_ops {
+                    *wide_ops.entry((p.stage, op.clone())).or_default() += 1;
+                }
+                wide_iii.push((key.clone(), p.stage, mu.data, mu.data_ops.iter().cloned().collect::<Vec<_>>().join(", ")));
+            }
+        }
         for (fm, n) in &f.counts {
             let e = forms.entry(fm.clone()).or_default();
             e.0 += n;
@@ -314,6 +339,23 @@ pub fn report(progs: &[(String, Program)]) -> (String, String) {
         if by_stage[s as usize] > 0 {
             writeln!(o, "| {} | {} | {} | {} | {} |", STAGES[s as usize], g(Wave::W32), g(Wave::W64), g(Wave::Both), g(Wave::Unknown)).unwrap();
         }
+    }
+    writeln!(o, "\n## Wave64 programs: can each run as two 32-lane waves? (plan 7a)\nEvery use of a lane mask is classed (i) control flow and lane activity (mask algebra, writes to exec, branches, per-lane selects and carries, whole-mask equality tests, copies and spills), (ii) quad or derivative (s_wqm, s_quadmask), (iii) mask as data that can cross lanes 0-31 and 32-63 (bit counts, find-first, shifts, extracts, arithmetic, single-bit tests, partial constants, v_mbcnt of a mask, masks read as lane data or stored). A program counts in its worst class; only (iii) breaks the 32-lane route. Masks are tracked over the control-flow graph (a register is a mask where it is one on every incoming path): exec always; vcc and other scalar registers only after a compare, carry or mask operation writes them (the compiler also uses vcc as a plain data pair); XOR swaps and vector-lane spill slots are followed as copies; unused VOP3 source fields are not read. Consumers the scan does not know count as (iii). Every (iii) hit in a graphics program was checked by hand against the disassembly until none was left.\n\n| stage | programs (i) only | (ii), no (iii) | (iii) | uses (i) | uses (ii) | uses (iii) | programs with lane reads | lane reads | programs reading a lane in 32-63 |\n|---|---|---|---|---|---|---|---|---|---|").unwrap();
+    for s in 0..8usize {
+        let (p, u, l) = wide[s];
+        if p.iter().sum::<u64>() > 0 {
+            writeln!(o, "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |", STAGES[s], p[0], p[1], p[2], u[0], u[1], u[2], l[0], l[1], l[2]).unwrap();
+        }
+    }
+    writeln!(o, "\nLane reads are not mask uses: v_readlane reads that are not spill refills (the lane comes from a register, or no v_writelane writes that register lane), i.e. one lane's value read by lane number. In the graphics programs checked by hand these are whole-wave min/max reductions (DPP row steps, v_permlanex16, then v_readlane of lane 0 and lane 63, combined into one wave-uniform scalar); a program that reads a lane in 32-63 combines both halves, so on 32-lane hardware the reduction covers 32 lanes and the lifter must check, per program, that the value only bounds work (a loop range) and does not change a lane's result. Lane ids from v_mbcnt of -1 are not mask uses either; the lifter maps them to the thread index within the 64-thread group, not to the hardware lane index. No wave64 graphics program uses ds_permute, ds_bpermute or ds_swizzle; DPP16 and v_permlanex16 stay inside 16- and 32-lane groups.").unwrap();
+    writeln!(o, "\n(iii) uses by operation (programs):\n\n| stage | operation | programs |\n|---|---|---|").unwrap();
+    for ((s, op), n) in &wide_ops {
+        writeln!(o, "| {} | {op} | {n} |", STAGES[*s as usize]).unwrap();
+    }
+    let g: Vec<_> = wide_iii.iter().filter(|x| x.1 != crate::store::COMPUTE).collect();
+    writeln!(o, "\n(iii) graphics programs ({}): key, stage, (iii) uses, operations\n", g.len()).unwrap();
+    for (k, s, n, ops) in &g {
+        writeln!(o, "- {k} {} {n}: {ops}", STAGES[*s as usize]).unwrap();
     }
     writeln!(o, "\n## Cross-lane operations\nPrograms using each (all programs; then wave64 programs by stage).\n\n| operation | programs | wave64 by stage |\n|---|---|---|").unwrap();
     for (c, k) in &cross_all {

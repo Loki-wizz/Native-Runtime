@@ -93,9 +93,11 @@ fn dis(key: &str) -> Result<(), String> {
     let p = store::Program::from_bytes(&b)?;
     println!("stage {} ({}), code {} bytes, layout {} bytes", p.stage, shader::census::STAGES[p.stage as usize], p.code.len(), p.layout.len());
     let code = shader::isa::decode(&p.code).map_err(|e| format!("{e:?}"))?;
+    let mu = shader::mask::classify(&code);
     for i in &code {
         let w: Vec<String> = i.w.iter().map(|w| format!("{w:08x}")).collect();
-        println!("{:6x}  {:<36} {}", i.off, w.join(" "), shader::census::form(i));
+        let flag = if mu.data_at.contains(&i.off) { "   <- (iii) mask as data" } else { "" };
+        println!("{:6x}  {:<36} {}{flag}", i.off, w.join(" "), shader::census::form(i));
     }
     for (k, part) in std::iter::once(&p.layout).chain(p.extra.iter()).enumerate() {
         println!("{} ({} bytes):", if k == 0 { "layout".to_string() } else { format!("extra {k}") }, part.len());
