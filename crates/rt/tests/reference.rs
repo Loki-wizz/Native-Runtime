@@ -34,7 +34,11 @@ fn attr_value(n: usize, c: usize, k: usize) -> f32 {
 /// disassembly. The compiler drops inputs the program never reads, so registers are known only
 /// after compiling.
 fn signature(dis: &str) -> Vec<(String, u32, u32)> {
-    let t = dis.split("; Input signature:").nth(1).unwrap_or("");
+    signature_of(dis, "; Input signature:")
+}
+
+fn signature_of(dis: &str, which: &str) -> Vec<(String, u32, u32)> {
+    let t = dis.split(which).nth(1).unwrap_or("");
     t.lines()
         .skip(3)
         .take_while(|l| l.starts_with("; ") && l.len() > 3)
@@ -247,7 +251,7 @@ impl Warp {
                     } else {
                         D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: b.reg, RegisterSpace: b.space } }
                     },
-                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                    ShaderVisibility: b.vis,
                 })
                 .collect();
             let flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
@@ -467,6 +471,8 @@ struct Buf {
     space: u32,
     /// A 2D texture of TEX x TEX RGBA32F texels, rows packed, instead of a buffer.
     texture: bool,
+    /// The stages that see it (a pair binds each stage's own).
+    vis: D3D12_SHADER_VISIBILITY,
     bytes: Vec<u8>,
 }
 
@@ -556,7 +562,7 @@ fn resources(l: &shader::lift::Lifted, p: &shader::store::Program, env: &shader:
                 let x = pattern(n, if texture { 16 * (TEX * TEX) as usize } else { SIZE });
                 if texture { x.chunks(4).flat_map(|c| (f32::from_le_bytes(c.try_into().unwrap()).fract()).to_le_bytes()).collect() } else { x }
             };
-            Buf { name, kind, reg, space, texture, bytes }
+            Buf { name, kind, reg, space, texture, vis: D3D12_SHADER_VISIBILITY_ALL, bytes }
         })
         .collect();
     let at = |n: usize| 0x10_0000u64 * (n as u64 + 1);
@@ -656,9 +662,7 @@ fn envs() -> std::collections::HashMap<String, shader::lift::Env> {
     out
 }
 
-#[test]
-fn lifted_programs_agree_with_the_reference_executor() {
-    let dxc = shader::dxc::Dxc::new().unwrap();
+fn programs() -> Vec<(String, shader::store::Program)> {
     let mut progs = vec![];
     for e in std::fs::read_dir(shader::programs_dir()).expect("extracted programs (shader-tool extract)") {
         let p = e.unwrap().path();
@@ -667,6 +671,173 @@ fn lifted_programs_agree_with_the_reference_executor() {
         }
     }
     progs.sort_by(|a, b| a.0.cmp(&b.0));
+    progs
+}
+
+/// The game's vertex/pixel pairs (its graphics records), by program key, as `shader-tool link`
+/// reads them.
+fn game_pairs() -> std::collections::BTreeSet<(String, String)> {
+    let sites = shader::pack::Sites::load(&host::paths::sites_dir().join("shader.pack.txt")).unwrap();
+    let cache = host::paths::cache_dir().join("shader");
+    let data = std::fs::read(cache.join("entry0.bin")).unwrap();
+    let st = shader::store::Store::parse(&data, sites.get("store_magic").unwrap() as u32).unwrap();
+    let mut key_of = std::collections::HashMap::new();
+    for l in std::fs::read_to_string(cache.join("index.tsv")).unwrap().lines().skip(1) {
+        let f: Vec<&str> = l.split('\t').collect();
+        if let (Ok(c), Ok(k)) = (f[1].parse::<u32>(), f[2].parse::<u32>()) {
+            key_of.insert((c, k), f[0].to_string());
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    for g in &st.graphics {
+        let (pc, vc) = (g.slots[0].0, g.slots[1].0);
+        if let (Some(pk), Some(vk)) = (key_of.get(&(pc, 0)), key_of.get(&(vc, 1))) {
+            out.insert((vk.clone(), pk.clone()));
+        }
+    }
+    out
+}
+
+/// The lifted vertex stage with only its position replaced: our triangle over the one pixel,
+/// by vertex id, so the pixel's weights are known (I = J = 0.25). Its own position is checked
+/// by stream output; every parameter it exports goes out as it computes it.
+fn vertex_pair_stage(hlsl: &str) -> String {
+    let vid = hlsl.contains("Out main(uint vid : SV_VertexID)");
+    let mut s = hlsl.replace("Out main(uint vid : SV_VertexID)", "Out lifted_vs(uint vid)").replace("Out main()", "Out lifted_vs()");
+    s += &format!("Out main(uint id_ : SV_VertexID) {{\n    float2 p_[3] = {{ float2(-1, -1), float2(-1, 3), float2(3, -1) }};\n    Out o = lifted_vs({});\n    o.pos = float4(p_[id_], 0.5, 1);\n    return o;\n}}\n", if vid { "id_" } else { "" });
+    s
+}
+
+/// Plan 7 on the game's own pairs: the lifted vertex program feeds the lifted pixel program in
+/// one real pipeline on WARP, and the reference runs the vertex program on vertices 0-2, takes
+/// its parameter exports as the primitive's P0, P10, P20, and runs the pixel program on them.
+/// So linkage (export n reaches input n, interpolated or flat) is checked against the console's
+/// meaning, not only accepted by the driver.
+#[test]
+fn lifted_pairs_agree_with_the_reference_executor() {
+    let dxc = shader::dxc::Dxc::new().unwrap();
+    let progs: std::collections::HashMap<String, shader::store::Program> = programs().into_iter().collect();
+    let envs = envs();
+    let no_env = shader::lift::Env::default();
+    let warp = Warp::new();
+    let pairs = game_pairs();
+    let lift = |k: &String| progs.get(k).and_then(|p| shader::lift::lift_with(k, p, envs.get(k).unwrap_or(&no_env)).ok());
+    let (mut both, mut checked, mut varying, mut components) = (0, 0, 0, 0);
+    let mut why: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut bad = vec![];
+    for (vk, pk) in &pairs {
+        let (Some(vl), Some(pl)) = (lift(vk), lift(pk)) else { continue };
+        both += 1;
+        let mut skip = |w: &str| *why.entry(w.to_string()).or_default() += 1;
+        if pl.void || pl.hlsl.contains("i.pos_") || !vl.outputs.iter().any(|(f, _)| f == "pos") {
+            skip("pixel program void or reading the position, or vertex program without one");
+            continue;
+        }
+        if !vl.hlsl.contains("Out main(uint vid : SV_VertexID)") && !vl.hlsl.contains("Out main()") {
+            skip("vertex inputs other than the vertex id");
+            continue;
+        }
+        let (vp, pp) = (&progs[vk], &progs[pk]);
+        let (Ok((vs_regs, vs_mem, mut vs_bufs)), Ok((ps_regs, mut ps_mem, mut ps_bufs))) = (resources(&vl, vp, envs.get(vk).unwrap_or(&no_env)), resources(&pl, pp, envs.get(pk).unwrap_or(&no_env))) else {
+            skip("resources not bound yet");
+            continue;
+        };
+        // The vertex reference: vertices 0-2 as lanes 0-2.
+        let mut w = Wave::new(64);
+        w.set_mask(reference::EXEC, 0x7);
+        for &(r, x) in &vs_regs {
+            w.s[r] = x;
+        }
+        for lane in 0..3 {
+            w.v[0][lane] = lane as u32;
+        }
+        let vd = match reference::run(&shader::isa::decode(&vp.code).unwrap(), w, &vs_mem, 1 << 20) {
+            Ok(d) => d,
+            Err(e) => {
+                skip(&format!("the reference refuses the vertex program: {}", e.split(" at 0x").next().unwrap()));
+                continue;
+            }
+        };
+        // Its parameters as the primitive's: P0 = vertex 0, P10 = 1 - 0, P20 = 2 - 0. A
+        // parameter or component it never exports is 0, as the lifted Out's zero start holds it.
+        let ins = inputs(&pl.hlsl);
+        let read: Vec<usize> = ins.iter().filter(|(_, f)| f != "pos_").map(|(_, f)| f.trim_start_matches(|c: char| c.is_ascii_alphabetic()).parse().unwrap()).collect();
+        let last = read.iter().max().map_or(0, |m| m + 1);
+        let mut vs_approx = false;
+        let mut differs = false;
+        ps_mem.params = (0..last)
+            .map(|n| {
+                let e = vd.exports.iter().find(|e| e.target == 32 + n as u32);
+                [0, 1, 2, 3].map(|c| {
+                    let at = |k: usize| e.and_then(|e| e.component(k, c)).unwrap_or(0);
+                    vs_approx |= e.is_some_and(|e| (0..3).any(|k| e.approximate(k, c)));
+                    differs |= read.contains(&n) && (at(1) != at(0) || at(2) != at(0));
+                    let f = |k: usize| f32::from_bits(at(k));
+                    [at(0), (f(1) - f(0)).to_bits(), (f(2) - f(0)).to_bits()]
+                })
+            })
+            .collect();
+        let mut w = Wave::new(64);
+        for &(r, x) in &ps_regs {
+            w.s[r] = x;
+        }
+        for lane in 0..64 {
+            (w.v[0][lane], w.v[1][lane]) = (0.25f32.to_bits(), 0.25f32.to_bits());
+        }
+        let Ok(pd) = reference::run(&shader::isa::decode(&pp.code).unwrap(), w, &ps_mem, 1 << 20) else {
+            skip("the reference refuses the pixel program");
+            continue;
+        };
+        let want = expected(&pd, &pl.outputs).unwrap_or_else(|e| panic!("{pk}: {e}"));
+        // The pair on WARP: the wrappers must keep the lifted stages' signatures.
+        let vs_src = vertex_pair_stage(&vl.hlsl);
+        let vs = dxc.compile(&vs_src, "vs_6_6", shader::lift::DXC_ARGS).unwrap_or_else(|e| panic!("{vk}: {e}"));
+        let vs_own = dxc.compile(&vl.hlsl, "vs_6_6", shader::lift::DXC_ARGS).unwrap();
+        assert_eq!(signature_of(&dxc.disassemble(&vs).unwrap(), "; Output signature:"), signature_of(&dxc.disassemble(&vs_own).unwrap(), "; Output signature:"), "{vk}: the wrapper changed the output signature");
+        let ps = dxc.compile(&pixel_stage(&pl.hlsl, &pl.outputs, !ins.is_empty()), "ps_6_6", shader::lift::DXC_ARGS).unwrap_or_else(|e| panic!("{pk}: {e}"));
+        let ps_own = dxc.compile(&pl.hlsl, "ps_6_6", shader::lift::DXC_ARGS).unwrap();
+        assert_eq!(signature(&dxc.disassemble(&ps).unwrap()), signature(&dxc.disassemble(&ps_own).unwrap()), "{pk}: the wrapper changed the input signature");
+        for b in &mut vs_bufs {
+            b.vis = D3D12_SHADER_VISIBILITY_VERTEX;
+        }
+        for b in &mut ps_bufs {
+            b.vis = D3D12_SHADER_VISIBILITY_PIXEL;
+        }
+        vs_bufs.append(&mut ps_bufs);
+        let targets: Vec<u32> = want.iter().map(|w| w.0).collect();
+        let got = match warp.draw(&vs, &ps, &targets, &warp.bind(&vs_bufs)) {
+            Ok(g) => g,
+            Err(e) => {
+                bad.push(format!("{vk}+{pk}: {e}"));
+                continue;
+            }
+        };
+        checked += 1;
+        varying += differs as usize;
+        for ((t, w, ap), g) in want.iter().zip(&got) {
+            for c in 0..4 {
+                let Some(w) = w[c] else { continue };
+                components += 1;
+                if !(if ap[c] || vs_approx { near(g[c], w) } else { same(g[c], w) }) {
+                    bad.push(format!("{vk}+{pk} o{t}.{c}: WARP {:#010x} reference {w:#010x}", g[c]));
+                }
+            }
+        }
+    }
+    eprintln!("game pairs {}: both lifted {both}; checked {checked} as real pipelines ({varying} with a parameter the pixel program reads that differs between the vertices; {components} output components)", pairs.len());
+    for (w, n) in &why {
+        eprintln!("  not checked, {w}: {n}");
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+    // ponytail: one pair today (its pixel program writes a constant, so it proves linkage only);
+    // the floor rises as vertex programs (NGG above all) are lifted.
+    assert!(checked >= 1, "checked {checked} pairs, fewer than the 1 checked before");
+}
+
+#[test]
+fn lifted_programs_agree_with_the_reference_executor() {
+    let dxc = shader::dxc::Dxc::new().unwrap();
+    let progs = programs();
     let warp = Warp::new();
     let envs = envs();
     let no_env = shader::lift::Env::default();
