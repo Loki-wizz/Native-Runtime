@@ -6,6 +6,10 @@
 //! last flush, now complete, into its place, and the blocks it wrote belong to that queue's
 //! fence value. A block is written again only when every fence value that used it has passed,
 //! and a new block is made when none is free (counted). Agreed with lane C.
+//!
+//! The ring carries only chunks (exe: X-304). The descriptor-slot parts the processor writes
+//! directly (free list, raw views, table fills) are not fed through it: they stay coherent PC
+//! memory, read in place through `mem::home`, so every such write is seen without a copy.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
