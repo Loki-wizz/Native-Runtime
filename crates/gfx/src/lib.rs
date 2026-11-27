@@ -147,6 +147,14 @@ fn make_device() -> windows::core::Result<ID3D12Device> {
         let Some(dev) = dev else {
             host::stop!("gfx: D3D12CreateDevice succeeded with no device");
         };
+        // exe: X-214, X-215
+        // The game creates resources with barrier layouts: it is written for enhanced barriers.
+        let mut o12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        let _ = dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &mut o12 as *mut _ as *mut c_void, std::mem::size_of_val(&o12) as u32);
+        if !o12.EnhancedBarriersSupported.as_bool() || dev.cast::<ID3D12Device10>().is_err() {
+            host::stop!("gfx: the device has no enhanced barriers (ID3D12Device10): the game's layouts cannot be answered");
+        }
+        host::log!("gfx: enhanced barriers supported");
         if DEBUG_LAYER.load(Relaxed) {
             let routed = step("debug messages into the log", || {
                 let q = dev.cast::<ID3D12InfoQueue1>()?;
@@ -397,7 +405,7 @@ pub fn restore_compute(game_list: *mut c_void) {
     }
 }
 
-/// Things to release once the card is past every list recorded so far (`rt::drain_retired()`).
+/// Things to release once the card is past every list recorded so far (`release_after_recorded`).
 struct Held(#[allow(dead_code)] Vec<ID3D12Resource>);
 
 static OPEN_LISTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -534,6 +542,7 @@ fn build(k: usize) -> Box<[usize]> {
             (27, dev_create_committed as *const () as usize),
             (36, dev_create_fence as *const () as usize),
             (39, dev_create_query_heap as *const () as usize),
+            (127, dev_create_committed3 as *const () as usize),
             (41, dev_create_command_signature as *const () as usize),
             (48, dev_create_queue_console as *const () as usize),
             (73, dev_create_list_console as *const () as usize),
@@ -862,6 +871,48 @@ unsafe extern "system" fn dev_create_fence(this: *mut c_void, value: u64, flags:
 }
 
 // exe: C-01#14
+/// Direct3D 12's resource flag bits. The console adds its own (0x20000 is seen, meaning open:
+/// X-213); those are dropped from the PC description and logged once per pattern.
+const PC_RESOURCE_FLAGS: i32 = 0x5ff;
+
+fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
+    let extra = d.Flags.0 & !PC_RESOURCE_FLAGS;
+    if extra != 0 {
+        static SEEN: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap();
+        if !seen.contains(&extra) {
+            seen.push(extra);
+            host::log!("gfx: console resource flags {extra:#x} dropped (no PC meaning)");
+        }
+    }
+    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(d.Flags.0 & PC_RESOURCE_FLAGS), ..*d }
+}
+
+// exe: X-215
+/// Slot 127, CreateCommittedResource3 in Direct3D 12's order: (heap properties, heap flags,
+/// description 1, layout, clear, protected session, castable count, castable formats, riid, out).
+/// The game uses it for its upload and read-back buffers.
+unsafe extern "system" fn dev_create_committed3(this: *mut c_void, props: *const D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, desc: *const D3D12_RESOURCE_DESC1, layout: D3D12_BARRIER_LAYOUT, clear: *const D3D12_CLEAR_VALUE, session: *mut c_void, ncast: u32, cast: *const windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    note(Kind::Resource, riid);
+    let d = pc_desc1(unsafe { &*desc });
+    let mut p = unsafe { *props };
+    p.CreationNodeMask = 0;
+    p.VisibleNodeMask = 0;
+    let dev: ID3D12Device10 = match unsafe { typed::<ID3D12Device>(this) }.cast() {
+        Ok(d) => d,
+        Err(e) => return e.code(),
+    };
+    let mut real = std::ptr::null_mut();
+    let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, flags, &d, layout, clear, real_of(session), ncast, cast, &ID3D12Resource::IID, &mut real) };
+    if hr.is_err() {
+        host::log!("gfx: committed resource (3) failed {hr:?}: dim {} {}x{}x{} levels {} format {} flags {:#x} heap {} layout {}",
+            d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, p.Type.0, layout.0);
+        return hr;
+    }
+    unsafe { *out = wrap(Kind::Resource, ID3D12Resource::from_raw(real)) as *mut c_void };
+    S_OK
+}
+
 /// Slot 39, CreateQueryHeap: the device setup makes its timestamp heaps here.
 unsafe extern "system" fn dev_create_query_heap(this: *mut c_void, desc: *const D3D12_QUERY_HEAP_DESC, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     note(Kind::QueryHeap, riid);
