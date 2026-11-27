@@ -724,14 +724,20 @@ fn lifted_pairs_agree_with_the_reference_executor() {
     let envs = envs();
     let no_env = shader::lift::Env::default();
     let warp = Warp::new();
+    eprintln!("trace: setup done, reading pairs");
     let pairs = game_pairs();
-    let lift = |k: &String| progs.get(k).and_then(|p| shader::lift::lift_with(k, p, envs.get(k).unwrap_or(&no_env)).ok());
+    eprintln!("trace: {} pairs", pairs.len());
+    // Orchestrator (train fix): one conversion per program, not one per pair it appears in.
+    let lifts: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<Option<shader::lift::Lifted>>>> = Default::default();
+    let lift = |k: &String| lifts.borrow_mut().entry(k.clone()).or_insert_with(|| std::rc::Rc::new(progs.get(k).and_then(|p| shader::lift::lift_with(k, p, envs.get(k).unwrap_or(&no_env)).ok()))).clone();
     let (mut both, mut checked, mut varying, mut components) = (0, 0, 0, 0);
     let mut why: std::collections::BTreeMap<String, usize> = Default::default();
     let mut bad = vec![];
     for (vk, pk) in &pairs {
-        let (Some(vl), Some(pl)) = (lift(vk), lift(pk)) else { continue };
+        let (vl_, pl_) = (lift(vk), lift(pk));
+        let (Some(vl), Some(pl)) = ((*vl_).as_ref(), (*pl_).as_ref()) else { continue };
         both += 1;
+        if std::env::var_os("REF_TRACE").is_some() { eprintln!("trace: both lifted {vk} {pk}"); }
         let mut skip = |w: &str| *why.entry(w.to_string()).or_default() += 1;
         if pl.void || pl.hlsl.contains("i.pos_") || !vl.outputs.iter().any(|(f, _)| f == "pos") {
             skip("pixel program void or reading the position, or vertex program without one");
@@ -742,11 +748,13 @@ fn lifted_pairs_agree_with_the_reference_executor() {
             continue;
         }
         let (vp, pp) = (&progs[vk], &progs[pk]);
+        if std::env::var_os("REF_TRACE").is_some() { eprintln!("trace: before resources {vk} {pk}"); }
         let (Ok((vs_regs, vs_mem, mut vs_bufs)), Ok((ps_regs, mut ps_mem, mut ps_bufs))) = (resources(&vl, vp, envs.get(vk).unwrap_or(&no_env)), resources(&pl, pp, envs.get(pk).unwrap_or(&no_env))) else {
             skip("resources not bound yet");
             continue;
         };
         // The vertex reference: vertices 0-2 as lanes 0-2.
+        if std::env::var_os("REF_TRACE").is_some() { eprintln!("trace: before vertex reference {vk} {pk}"); }
         let mut w = Wave::new(64);
         w.set_mask(reference::EXEC, 0x7);
         for &(r, x) in &vs_regs {
