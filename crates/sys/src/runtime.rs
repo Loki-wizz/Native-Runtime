@@ -97,9 +97,23 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
         // XDisplay (exe: forwarders read; slot 4 (preference, 12-byte info) -> result, and on
         // result 1 the game copies the info and turns HDR on: TryEnableHdrMode).
         "35f07670-706e-4bfb-9476-090798c5ebf3" => v.extend([(4, hdr_mode as *const () as usize)]),
+        // Orchestrator (run fix; lane A owns the rest of this table). The text-to-speech API,
+        // narration for accessibility. exe: X-485 to X-487: the game calls slots 8 to 16 and 21,
+        // tests every result and treats a failure as "no narration", never as an error. So every
+        // method answers "not implemented": no voices, no speech. The faithful form is
+        // Windows' own speech synthesizer behind the same ten methods.
+        "d722b373-8c4d-4692-9e51-d6ad9b37aa7d" => v.extend([8usize, 9, 10, 11, 12, 13, 14, 15, 16, 21].map(|s| (s, no_speech as *const () as usize))),
         _ => {}
     }
     v
+}
+
+static NO_SPEECH: host::Counter = host::Counter::new("sys: text-to-speech asked (answered: not implemented; the game goes on without narration)");
+unsafe extern "system" fn no_speech(_this: usize) -> i32 {
+    if NO_SPEECH.hit() == 1 {
+        host::log!("sys: text-to-speech asked: not implemented (no narration; the game tolerates it, X-486)");
+    }
+    0x8000_4001u32 as i32 // E_NOTIMPL
 }
 
 /// Not a packaged process: the game's content is its folder (G:), with no package store to
