@@ -644,6 +644,8 @@ fn build(k: usize) -> Box<[usize]> {
             (42, list_graphics_root_cbv as *const () as usize),
             (34, list_graphics_root_signature as *const () as usize),
             (50, list_render_targets as *const () as usize),
+            (51, list_clear_depth as *const () as usize),
+            (52, list_clear_target as *const () as usize),
             (131, list_cache_control as *const () as usize),
             (132, list_cache_control as *const () as usize),
         ],
@@ -2451,10 +2453,35 @@ unsafe extern "system" fn list_graphics_root_cbv(this: *mut c_void, root: u32, a
     }
 }
 
-unsafe extern "system" fn list_render_targets(this: *mut c_void, n: u32, rts: *const D3D12_CPU_DESCRIPTOR_HANDLE, single: BOOL, ds: *const D3D12_CPU_DESCRIPTOR_HANDLE) {
+static CLEARS: host::Counter = host::Counter::new("gfx: target clears (list slots 51, 52)");
+
+// exe: X-397, X-398
+/// Slot 51, ClearDepthStencilView(handle, flags, depth, stencil, rect count, rects), in the game's
+/// clear pass; the handle is the game's, in one of its heaps.
+unsafe extern "system" fn list_clear_depth(this: *mut c_void, h: D3D12_CPU_DESCRIPTOR_HANDLE, flags: D3D12_CLEAR_FLAGS, depth: f32, stencil: u8, n: u32, rects: *const RECT) {
+    CLEARS.hit();
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.OMSetRenderTargets)(r, n, rts, single, ds)
+        (v.ClearDepthStencilView)(r, dest(h), flags, depth, stencil, n, rects)
+    }
+}
+/// Slot 52, ClearRenderTargetView(handle, colour, rect count, rects).
+unsafe extern "system" fn list_clear_target(this: *mut c_void, h: D3D12_CPU_DESCRIPTOR_HANDLE, colour: *const [f32; 4], n: u32, rects: *const RECT) {
+    CLEARS.hit();
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.ClearRenderTargetView)(r, dest(h), colour as *const f32, n, rects)
+    }
+}
+
+/// Slot 50, OMSetRenderTargets: the game's handles made real (one range when `single`).
+unsafe extern "system" fn list_render_targets(this: *mut c_void, n: u32, rts: *const D3D12_CPU_DESCRIPTOR_HANDLE, single: BOOL, ds: *const D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let count = if single.as_bool() { n.min(1) } else { n };
+    let real: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = unsafe { params(rts, count) }.into_iter().map(dest).collect();
+    let d = (!ds.is_null()).then(|| dest(unsafe { *ds }));
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.OMSetRenderTargets)(r, n, if real.is_empty() { std::ptr::null() } else { real.as_ptr() }, single, d.as_ref().map_or(std::ptr::null(), |d| d as *const _))
     }
 }
 

@@ -479,6 +479,8 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         let b = [transition(surface, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)];
         call!(list, 26, fn(u32, *const [usize; 4]), 1, b.as_ptr());
         call!(list, 50, fn(u32, *const usize, i32, *const usize), 1, &rtv, 0, std::ptr::null());
+        // Slot 52 (X-398): the game's clear pass clears the target through its handle.
+        call!(list, 52, fn(usize, *const [f32; 4], u32, *const c_void), rtv, &[0.0, 0.0, 0.0, 1.0], 0, std::ptr::null());
         let vp = D3D12_VIEWPORT { Width: w as f32, Height: h as f32, MaxDepth: 1.0, ..Default::default() };
         call!(list, 21, fn(u32, *const D3D12_VIEWPORT), 1, &vp);
         let sc = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
