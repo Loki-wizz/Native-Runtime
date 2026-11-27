@@ -16,6 +16,7 @@ fn main() {
         Some("dis") if args.len() == 3 => dis(&args[2]),
         Some("lift") if args.len() == 3 => lift(&args[2]),
         Some("ps-inputs") if args.len() == 3 => ps_inputs(&args[2]),
+        Some("fssm") if args.len() == 3 => fssm(&args[2]),
         Some("containers") if args.len() == 3 => containers(&args[2]),
         Some("ps-attrs") if args.len() == 3 => ps_attrs(&args[2]),
         Some("sgpr-inputs") => sgpr_inputs(),
@@ -424,6 +425,68 @@ fn census(out: &str) -> Result<(), String> {
     let t = std::path::Path::new(out).with_extension("tsv");
     std::fs::write(&t, tsv).map_err(|e| format!("{}: {e}", t.display()))?;
     host::log!("census of {} programs written to {out} and {}", progs.len(), t.display());
+    Ok(())
+}
+
+/// Test each word of a pixel program's FSSM block (container) as SPI_PS_INPUT_ENA (taken as
+/// ADDR too): the vector registers the program reads first must lie in loaded blocks, and the
+/// word is tight when every enabled block is read. Scored per offset over all pixel programs.
+fn fssm(out: &str) -> Result<(), String> {
+    use shader::psin;
+    let cache = host::paths::cache_dir().join("shader");
+    let mut sizes = std::collections::BTreeMap::<usize, u64>::new();
+    // offset -> [programs, input outside, enabled block unread, value 0, value > 0xffff]
+    let mut score = std::collections::BTreeMap::<usize, [u64; 5]>::new();
+    let mut n = 0u64;
+    for l in std::fs::read_to_string(cache.join("index.tsv")).map_err(|e| e.to_string())?.lines().skip(1) {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f[2] != "0" || f[6] == "-" {
+            continue;
+        }
+        let Ok(d) = std::fs::read(cache.join("containers").join(format!("{}.dxbc", f[6]))) else { continue };
+        let Some(m) = shader::container::fssm(&d) else { continue };
+        *sizes.entry(m.len()).or_default() += 1;
+        let Ok(b) = std::fs::read(shader::programs_dir().join(format!("{}.prog", f[0]))) else { continue };
+        let p = store::Program::from_bytes(&b)?;
+        let Ok(code) = shader::isa::decode(&p.code) else { continue };
+        let ins = psin::inputs_read(&code);
+        n += 1;
+        for o in (0..m.len().saturating_sub(3)).step_by(4) {
+            let v = u32::from_le_bytes(m[o..o + 4].try_into().unwrap());
+            let e = score.entry(o).or_default();
+            e[0] += 1;
+            if v == 0 {
+                e[3] += 1;
+            }
+            if v > 0xffff {
+                e[4] += 1;
+                continue;
+            }
+            let lay = psin::layout(v);
+            e[1] += ins.iter().any(|&r| r as usize >= lay.len()) as u64;
+            let touched: std::collections::BTreeSet<usize> = ins.iter().filter_map(|&r| lay.get(r as usize).map(|b| b.0)).collect();
+            e[2] += (0..16).any(|b| v >> b & 1 == 1 && !touched.contains(&b)) as u64;
+        }
+    }
+    let mut rows: Vec<_> = score.into_iter().filter(|(_, e)| e[0] * 10 >= n * 9 && e[3] < e[0]).collect();
+    rows.sort_by_key(|(_, e)| (e[1] + e[4], e[2]));
+    let mut o = format!(
+        "# FSSM words as the pixel input enable (lane D)
+
+Made by `shader-tool fssm`. Regenerate, do not edit. {n} pixel programs with a container FSSM block, {} sizes from {:?} to {:?} bytes. Offsets present in 90% of them, best first (a word over 0xffff counts as outside).
+
+| offset | programs | input outside the loaded blocks | an enabled block never read | value 0 |
+|---|---|---|---|---|
+",
+        sizes.len(),
+        sizes.keys().next(),
+        sizes.keys().last()
+    );
+    for (off, e) in rows.iter().take(25) {
+        writeln!(o, "| {off:#x} | {} | {} | {} | {} |", e[0], e[1], e[2], e[3]).unwrap();
+    }
+    std::fs::write(out, o).map_err(|e| format!("{out}: {e}"))?;
+    host::log!("fssm: {n} programs, report {out}");
     Ok(())
 }
 
