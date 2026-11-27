@@ -165,7 +165,7 @@ impl Warp {
             let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
             let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
             let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
-            let rs = D3D12_ROOT_SIGNATURE_DESC::default();
+            let rs = D3D12_ROOT_SIGNATURE_DESC { Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT, ..Default::default() };
             let mut blob: Option<ID3DBlob> = None;
             D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
             let blob = blob.unwrap();
@@ -210,6 +210,9 @@ impl Warp {
                 let mut buf = vec![0u64; n.div_ceil(8)];
                 let m = buf.as_mut_ptr() as *mut D3D12_MESSAGE;
                 q.GetMessage(i, Some(m), &mut n).unwrap();
+                if (*m).Severity.0 > D3D12_MESSAGE_SEVERITY_ERROR.0 {
+                    continue;
+                }
                 out.push(String::from_utf8_lossy(std::slice::from_raw_parts((*m).pDescription as *const u8, (*m).DescriptionByteLength.saturating_sub(1))).into_owned());
             }
             q.ClearStoredMessages();
@@ -230,6 +233,72 @@ impl Warp {
 
     /// Draws the pair into one pixel; returns each target's uint4 (`targets` = the SV_Target
     /// numbers the pixel stage writes). Err: the pipeline was refused (linkage).
+    fn submit_and_wait(&self) {
+        unsafe {
+            self.list.Close().unwrap();
+            self.queue.ExecuteCommandLists(&[Some(self.list.cast().unwrap())]);
+            let fence: ID3D12Fence = self.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            self.queue.Signal(&fence, 1).unwrap();
+            let e = CreateEventW(None, false, false, None).unwrap();
+            fence.SetEventOnCompletion(1, e).unwrap();
+            WaitForSingleObject(e, INFINITE);
+            self.dev.GetDeviceRemovedReason().unwrap();
+            self.alloc.Reset().unwrap();
+            self.list.Reset(&self.alloc, None).unwrap();
+        }
+    }
+
+    /// Runs a vertex stage alone over `n` points and captures its outputs by stream output, in
+    /// the order of `sems` (semantic name, index), four dwords each, per vertex.
+    fn stream(&self, vs: &[u8], sems: &[(String, u32)], n: u32) -> Result<Vec<u32>, String> {
+        unsafe {
+            let names: Vec<std::ffi::CString> = sems.iter().map(|(s, _)| std::ffi::CString::new(s.as_str()).unwrap()).collect();
+            let decl: Vec<D3D12_SO_DECLARATION_ENTRY> = sems
+                .iter()
+                .zip(&names)
+                .map(|((_, i), c)| D3D12_SO_DECLARATION_ENTRY { Stream: 0, SemanticName: windows::core::PCSTR(c.as_ptr() as *const u8), SemanticIndex: *i, StartComponent: 0, ComponentCount: 4, OutputSlot: 0 })
+                .collect();
+            let stride = 16 * sems.len() as u32;
+            let pd = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(self.root.clone())),
+                VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr() as *const c_void, BytecodeLength: vs.len() },
+                StreamOutput: D3D12_STREAM_OUTPUT_DESC { pSODeclaration: decl.as_ptr(), NumEntries: decl.len() as u32, pBufferStrides: &stride, NumStrides: 1, RasterizedStream: D3D12_SO_NO_RASTERIZED_STREAM },
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let pso: Result<ID3D12PipelineState, _> = self.dev.CreateGraphicsPipelineState(&pd);
+            drop(std::mem::ManuallyDrop::into_inner(pd.pRootSignature));
+            let pso = pso.map_err(|e| format!("pipeline refused: {e}: {}", self.messages()))?;
+            let size = (stride * n) as u64;
+            let mk = |heap, bytes, state| {
+                let hp = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                self.dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &buffer_desc(bytes), state, None, &mut r).unwrap();
+                r.unwrap()
+            };
+            let so = mk(D3D12_HEAP_TYPE_DEFAULT, size + 256, D3D12_RESOURCE_STATE_STREAM_OUT);
+            let rb = mk(D3D12_HEAP_TYPE_READBACK, size, D3D12_RESOURCE_STATE_COPY_DEST);
+            self.list.SetGraphicsRootSignature(&self.root);
+            self.list.SetPipelineState(&pso);
+            self.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+            let va = so.GetGPUVirtualAddress();
+            // The filled-size counter sits after the data (committed buffers start zeroed).
+            self.list.SOSetTargets(0, Some(&[D3D12_STREAM_OUTPUT_BUFFER_VIEW { BufferLocation: va, SizeInBytes: size, BufferFilledSizeLocation: va + size }]));
+            self.list.DrawInstanced(n, 1, 0, 0);
+            self.transition(&so, D3D12_RESOURCE_STATE_STREAM_OUT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            self.list.CopyBufferRegion(&rb, 0, &so, 0, size);
+            self.submit_and_wait();
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).unwrap();
+            let out = std::slice::from_raw_parts(p as *const u32, size as usize / 4).to_vec();
+            rb.Unmap(0, None);
+            Ok(out)
+        }
+    }
+
     fn draw(&self, vs: &[u8], ps: &[u8], targets: &[u32]) -> Result<Vec<[u32; 4]>, String> {
         unsafe {
             let n = targets.iter().max().map_or(0, |t| t + 1);
@@ -328,6 +397,7 @@ fn lifted_programs_agree_with_the_reference_executor() {
     let envs = envs();
     let no_env = shader::lift::Env::default();
     let (mut lifted, mut void, mut checked, mut with_inputs, mut components, mut approximate, mut approx_exact) = (0, 0, 0, 0, 0, 0, 0);
+    let (mut checked_vs, mut components_vs) = (0, 0);
     let mut unchecked: Vec<String> = vec![];
     let mut bad = vec![];
     for (key, p) in &progs {
@@ -337,8 +407,63 @@ fn lifted_programs_agree_with_the_reference_executor() {
             void += 1;
             continue;
         }
-        if l.profile != "ps_6_6" {
-            unchecked.push(format!("{key}: {} (only pixel programs are drawn yet)", l.profile));
+        if l.profile == "vs_6_6" {
+            // Eight vertices, ids 0-7, captured by stream output; the reference runs them as
+            // lanes 0-7 with the vertex id in v0, where the lifter reads it.
+            if !l.hlsl.contains("SV_VertexID") && !l.hlsl.contains("Out main()") {
+                unchecked.push(format!("{key}: vertex program with inputs other than the vertex id"));
+                continue;
+            }
+            let code = shader::isa::decode(&p.code).unwrap();
+            let mut wave = Wave::new(64);
+            wave.set_mask(reference::EXEC, 0xff);
+            for lane in 0..8 {
+                wave.v[0][lane] = lane as u32;
+            }
+            let done = match reference::run(&code, wave, &reference::Memory::default(), 1 << 20) {
+                Ok(d) => d,
+                Err(e) => {
+                    unchecked.push(format!("{key}: reference refuses: {e}"));
+                    continue;
+                }
+            };
+            let sems: Vec<(String, u32)> = l
+                .outputs
+                .iter()
+                .map(|(_, d)| {
+                    let s = d.split(':').nth(1).unwrap().trim().trim_end_matches(';');
+                    let n = s.trim_end_matches(|c: char| c.is_ascii_digit());
+                    (n.to_string(), s[n.len()..].parse().unwrap_or(0))
+                })
+                .collect();
+            let vs = dxc.compile(&l.hlsl, "vs_6_6", shader::lift::DXC_ARGS).unwrap_or_else(|e| panic!("{key}: {e}"));
+            let got = match warp.stream(&vs, &sems, 8) {
+                Ok(g) => g,
+                Err(e) => {
+                    bad.push(format!("{key}: {e}"));
+                    continue;
+                }
+            };
+            checked_vs += 1;
+            for (j, (f, _)) in l.outputs.iter().enumerate() {
+                let target = if f == "pos" { 12 } else { 32 + f.trim_start_matches(|c: char| c.is_ascii_alphabetic()).parse::<u32>().unwrap() };
+                // A parameter below the highest that the program never exports is 0 in the HLSL
+                // and has no export here: nothing to compare.
+                let Some(e) = done.exports.iter().find(|e| e.target == target) else { continue };
+                for k in 0..8usize {
+                    for c in 0..4 {
+                        let Some(w) = e.component(k, c) else { continue };
+                        let g = got[(k * l.outputs.len() + j) * 4 + c];
+                        components_vs += 1;
+                        let ap = e.approximate(k, c);
+                        approximate += ap as usize;
+                        approx_exact += (ap && same(g, w)) as usize;
+                        if !(if ap { near(g, w) } else { same(g, w) }) {
+                            bad.push(format!("{key} vertex {k} {f}.{c}: WARP {g:#010x} reference {w:#010x}"));
+                        }
+                    }
+                }
+            }
             continue;
         }
         let ins = inputs(&l.hlsl);
@@ -400,7 +525,8 @@ VS:
         }
     }
     let disagree = bad.iter().map(|b| b.split([' ', ':']).next().unwrap()).collect::<std::collections::BTreeSet<_>>().len();
-    eprintln!("lifted {lifted}: checked {checked} as real pixel pipelines ({with_inputs} with vertex inputs; {components} output components, {approximate} of them compared within a tolerance after a transcendental or an interpolation, {approx_exact} of those equal bit for bit), agree {}, disagree {disagree}; no colour output (nothing to compare) {void}", checked - disagree.min(checked));
+    eprintln!("lifted {lifted}: checked {checked} as real pixel pipelines ({with_inputs} with vertex inputs; {components} output components, {approximate} of them compared within a tolerance after a transcendental or an interpolation, {approx_exact} of those equal bit for bit), agree {} (pixel and vertex), disagree {disagree}; no colour output (nothing to compare) {void}", checked + checked_vs - disagree.min(checked + checked_vs));
+    eprintln!("vertex programs checked by stream output: {checked_vs} (8 vertices each, {components_vs} output components)");
     eprintln!("lifted but not checked: {}", unchecked.len());
     for u in unchecked.iter().take(if std::env::var_os("REF_ALL").is_some() { usize::MAX } else { 8 }) {
         eprintln!("  {u}");
@@ -408,4 +534,5 @@ VS:
     assert!(bad.is_empty(), "{bad:#?}");
     // A floor, so "unchecked" can never quietly swallow the programs that were checked before.
     assert!(checked >= 240, "checked {checked} programs, fewer than the 240 checked before");
+    assert!(checked_vs >= 59, "checked {checked_vs} vertex programs, fewer than the 59 checked before");
 }
