@@ -56,6 +56,10 @@ enum Sym {
     RootW1(u32, u32),
     /// The 32-bit pointer of a directly indexed heap (true: the sampler heap).
     Heap(bool),
+    /// Half h of the legacy vertex program's vertex-buffer table pointer (s0:s1; D-05, inferred).
+    Vb(u32),
+    /// Dword k of input slot n's vertex-buffer descriptor, loaded from that table.
+    VbDesc(u32, u32),
     /// Dword k of descriptor number n loaded from a heap (HLSL index variable hd{n}).
     HeapDesc(u32, u32, bool),
 }
@@ -110,6 +114,8 @@ struct Ctx {
     wave: u32,
     /// VCC holds a lane mask from a vector compare: each thread's own bit is the HLSL bool vcc_l.
     vcc: bool,
+    /// The program reads lane C's per-draw constants (b1 space900).
+    draw: bool,
     /// Vector registers with only their low half defined (v_fma_mixlo_f16 into a fresh
     /// register): reading them whole is refused until the high half is written.
     half: BTreeSet<u32>,
@@ -555,6 +561,18 @@ fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         (Enc::Sop1, "s_wqm_b64") if s0 == EXEC && d == EXEC => return Ok(()),
         (Enc::Sop1, "s_mov_b64") if d == EXEC && c.exec_saves.contains(&s0) => return Ok(()),
         (Enc::Sop2, "s_and_b64") if d == EXEC && ((s0 == EXEC && c.exec_saves.contains(&s1)) || (s1 == EXEC && c.exec_saves.contains(&s0))) => return Ok(()),
+        (Enc::Sop1, "s_mov_b64") if d < 104 && s0 < 104 && matches!((c.sym.get(&s0), c.sym.get(&(s0 + 1))), (Some(Sym::Vb(0)), Some(Sym::Vb(1)))) => {
+            set_sym(c, d, Sym::Vb(0))?;
+            set_sym(c, d + 1, Sym::Vb(1))?;
+            return Ok(());
+        }
+        // The program masks the table pointer's high half to its 40-bit address: still the pointer.
+        (Enc::Sop2, "s_bfe_u32") if d <= 105 && matches!(c.sym.get(&s0), Some(Sym::Vb(1))) && konst_of(c, s1, i.lit).is_some_and(|b| b & 31 == 0 && (b >> 16 & 0x7f) >= 8) => {
+            set_sym(c, d, Sym::Vb(1))?;
+            c.scc = true;
+            writeln!(c.body, "    scc = 1u;").unwrap();
+            return Ok(());
+        }
         (Enc::Sop1, "s_mov_b64") if d < 104 => {
             // A data pair: two 32-bit moves (64-bit inline integers sign-extend).
             let (lo, hi) = match s0 {
@@ -822,6 +840,15 @@ fn smem(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         if let Some(Sym::Heap(samp)) = c.sym.get(&base).copied() {
             return heap_load(c, name, samp, sdata, n, imm, soff);
         }
+        if let Some(Sym::Vb(0)) = c.sym.get(&base).copied() {
+            if soff != 0x7d || imm % 16 != 0 || n > 4 || imm / 16 >= 16 {
+                return refuse(format!("{name} from the vertex-buffer table at {imm:#x} ({n} dwords)"));
+            }
+            for j in 0..n {
+                set_sym(c, sdata + j, Sym::VbDesc(imm / 16, j))?;
+            }
+            return Ok(());
+        }
         let Some(Sym::Table(t)) = c.sym.get(&base).copied() else {
             return refuse(format!("{name} from s{base}, not a user table"));
         };
@@ -961,8 +988,36 @@ fn mubuf(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     };
     let (off12, offen, idxen, lds) = (i.f(11, 0), i.f(12, 12) == 1, i.f(13, 13) == 1, i.f(16, 16) == 1);
     let (vaddr, vdata, srsrc, tfe, soff) = (i.f(39, 32), i.f(47, 40), i.f(52, 48) * 4, i.f(55, 55) == 1, i.f(63, 56));
-    if idxen || lds || tfe {
-        return refuse(format!("{name} with idxen, lds or tfe"));
+    if lds || tfe {
+        return refuse(format!("{name} with lds or tfe"));
+    }
+    // A vertex fetch: input slot n's buffer through lane C's raw heap view (guide 8.1, linear
+    // addressing: index * stride + offset; Table 35: an index at or past num_records = size /
+    // stride reads 0).
+    if let Some(Sym::VbDesc(slot, 0)) = c.sym.get(&srsrc).copied() {
+        if !idxen {
+            return refuse(format!("{name} from a vertex buffer without an index"));
+        }
+        let idx = c.src(256 + vaddr, None)?;
+        let mut off = format!("{off12}u");
+        if offen {
+            off = format!("{off} + {}", c.src(256 + vaddr + 1, None)?);
+        }
+        if soff != 0x7d {
+            off = format!("{off} + {}", c.src(soff, None)?);
+        }
+        let (ty, ld) = if n == 1 { ("uint".to_string(), "Load".to_string()) } else { (format!("uint{n}"), format!("Load{n}")) };
+        writeln!(c.body, "    {{ uint4 vb_ = lane_c_vb[{slot}]; {ty} r_ = ({ty})0; if ({idx} < (vb_.z == 0u ? vb_.w : vb_.w / vb_.z)) {{ ByteAddressBuffer b_ = ResourceDescriptorHeap[vb_.x]; r_ = b_.{ld}(vb_.y + {idx} * vb_.z + {off}); }}").unwrap();
+        for j in 0..n {
+            let d = c.vdst(vdata + j);
+            let f = if n == 1 { String::new() } else { format!(".{}", ["x", "y", "z", "w"][j as usize]) };
+            writeln!(c.body, "      {d} = r_{f};").unwrap();
+        }
+        writeln!(c.body, "    }}").unwrap();
+        return Ok(());
+    }
+    if idxen {
+        return refuse(format!("{name} with idxen"));
     }
     let (buf, rem) = raw_view(c, srsrc, name)?;
     let mut addr = format!("{off12}u");
@@ -1556,7 +1611,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
         sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
-        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false };
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
@@ -1612,10 +1667,20 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     let weights_ok = env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().all(|x| (x.kind == 0 && matches!(x.interpolation, 1 | 2)) || x.kind == 3));
     // A vertex program whose container declares SV_VertexID (PSV semantic kind 1) reads it in
     // v0: the console code was compiled from that input, so v0 holds its value.
-    let vid = p.stage == VERTEX && env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().any(|x| x.kind == 1));
+    // Legacy vertex programs (D-05, inferred, ledger X-418/X-419): v0 = the vertex index (0, 1, 2..
+    // for Draw, the raw index for DrawIndexed: SV_VertexID as measured on WARP by lane B); s[0:1]
+    // = the table of 16-byte vertex-buffer descriptors, one per input slot; s2 = the start or base
+    // vertex (lane C's lane_c_s2, b1 space900).
+    let vid = p.stage == VERTEX;
     if vid {
         let d = c.vdst(0);
         writeln!(c.body, "    {d} = vid;").unwrap();
+        c.sym.insert(0, Sym::Vb(0));
+        c.sym.insert(1, Sym::Vb(1));
+        c.written_s.insert(2);
+        c.max_s = c.max_s.max(2);
+        c.draw = true;
+        writeln!(c.body, "    s2 = lane_c_s2;").unwrap();
     }
     // Compute launch state (RDNA 2 guide 3.12): user registers, then the thread-group id x/y/z
     // for each enabled one; v0..v2 = the thread id in the group. The enables come from the
@@ -1744,6 +1809,10 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     }
     if c.slot_remap {
         writeln!(h, "ByteAddressBuffer lane_c_slot : register(t2, space{LANE_C_SPACE});").unwrap();
+    }
+    if c.draw {
+        // Lane C's per-draw constants: per input slot (heap index, byte offset, stride, size).
+        writeln!(h, "cbuffer lane_c_draw : register(b1, space{LANE_C_SPACE}) {{ uint4 lane_c_vb[16]; uint lane_c_s2; uint lane_c_v0_bias; uint2 lane_c_pad; }};").unwrap();
     }
     let ins = if numthreads.is_some() {
         "uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex".to_string()
