@@ -1,5 +1,6 @@
 //! shader-tool: offline steps of the converter.
-//!   shader-tool extract   pack -> program containers under cache_dir()\shader
+//!   shader-tool extract        pack -> program containers under cache_dir()\shader
+//!   shader-tool census <out>   the gate 0 census of those containers, as markdown
 
 use shader::pack::{Exe, Pack, Sites};
 use shader::store::{self, Store};
@@ -9,7 +10,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let r = match args.get(1).map(|s| s.as_str()) {
         Some("extract") => extract(),
-        _ => Err("usage: shader-tool extract".into()),
+        Some("census") if args.len() == 3 => census(&args[2]),
+        _ => Err("usage: shader-tool extract | census <out.md>".into()),
     };
     if let Err(e) = r {
         host::log!("shader-tool: {e}");
@@ -55,5 +57,26 @@ fn extract() -> Result<(), String> {
     std::fs::write(out.join("index.tsv"), index).map_err(|e| e.to_string())?;
     host::log!("programs: {} code blobs, {} distinct containers written to {}", list.len(), keys.len(), progs.display());
     host::log!("by stage slot 0..6 and compute: {by_stage:?}");
+    Ok(())
+}
+
+/// Every container in the programs folder, with its key (the file name).
+fn load_programs() -> Result<Vec<(String, store::Program)>, String> {
+    let mut v = Vec::new();
+    for e in std::fs::read_dir(shader::programs_dir()).map_err(|e| e.to_string())? {
+        let p = e.map_err(|e| e.to_string())?.path();
+        if p.extension().is_some_and(|x| x == "prog") {
+            let b = std::fs::read(&p).map_err(|e| e.to_string())?;
+            v.push((p.file_stem().unwrap().to_string_lossy().into_owned(), store::Program::from_bytes(&b)?));
+        }
+    }
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(v)
+}
+
+fn census(out: &str) -> Result<(), String> {
+    let progs = load_programs()?;
+    std::fs::write(out, shader::census::report(&progs)).map_err(|e| format!("{out}: {e}"))?;
+    host::log!("census of {} programs written to {out}", progs.len());
     Ok(())
 }
