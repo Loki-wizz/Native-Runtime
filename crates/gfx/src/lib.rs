@@ -2713,7 +2713,12 @@ unsafe extern "system" fn resource_map(this: *mut c_void, sub: u32, range: *cons
     // swizzle; the PC texture has the driver's layout, so those bytes need stream's conversion.
     if unsafe { typed::<ID3D12Resource>(this).GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
         TEXTURE_MAPS.hit();
-        host::log!("gfx: the processor maps a texture (subresource {sub}) at a game address {:#x}", pre(this).at.load(Relaxed));
+        let p = pre(this);
+        let r = (!range.is_null()).then(|| unsafe { ((*range).Begin, (*range).End) });
+        let arm = if p.streamed.load(Relaxed) { "streamed" } else if p.own_home.load(Relaxed) != 0 { "in-place (own card home)" } else if p.at.load(Relaxed) != 0 { "at an address (card or upload placed)" } else if p.hooked.load(Relaxed) != 0 { "committed (hooked memory)" } else { "committed" };
+        let d = p.game_desc.get().map(|g| g.0).unwrap_or_else(|| unsafe { typed::<ID3D12Resource>(this).GetDesc() });
+        host::log!("gfx: the processor maps a texture (subresource {sub}, range {r:x?}) at a game address {:#x}: made {arm}; game desc dim {} {}x{}x{} levels {} format {} layout {:#x} flags {:#x}",
+            p.at.load(Relaxed), d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0, d.Flags.0);
         host::stop!("gfx: the processor maps a texture (its bytes are at the console's XG offsets: a conversion is needed, X-393)");
     }
     // A split resource is the game's own memory where the processor reaches it.
