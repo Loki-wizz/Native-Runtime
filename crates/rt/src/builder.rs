@@ -775,8 +775,15 @@ impl Builder {
         }
         // The game sized the copy's destination from the compacted size we told it.
         let d = self.place(dest, size, if compacted == 0 { span } else { compacted }, tlas);
-        d.geom = geom;
-        let dva = d.va;
+        let (dva, mine) = (d.va, d.geom);
+        // The copy gets table entries of its own: the source's range is the source key's, and a
+        // later build at that key rewrites it.
+        if !tlas && geom.1 != 0 {
+            let base = if mine.1 >= geom.1 { mine.0 } else { self.geo_alloc(geom.1) };
+            std::ptr::copy(self.geo.ptr.add(geom.0 as usize * 48), self.geo.ptr.add(base as usize * 48), geom.1 as usize * 48);
+            self.map.get_mut(&dest).unwrap().geom = (base, geom.1.max(mine.1));
+            self.keys_last = None;
+        }
         list.CopyRaytracingAccelerationStructure(dva, va, mode);
         COPIES.hit();
     }

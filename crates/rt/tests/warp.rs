@@ -580,7 +580,13 @@ fn build_refit_compact_rehydrate_and_query_agree_with_the_processor() {
     let c = (count("rt: compaction copies") - copies, count("rt: compacted size not ready (copy sized as source)") - not_ready);
     eprintln!("step 5: copies {}, copies whose own compacted size (read-back memory) was not ready {}", c.0, c.1);
     assert_eq!(c, (1, 0), "copied at our own compacted size");
-    game.build(&g, &[batched(B, 0, blas_inputs(&ga, 0), &[])]);
+    // The game builds over B's range a structure of the same size (the same triangle at another
+    // address), so ours at B is reused in place: B2 must keep naming B's old geometry.
+    let (gb_moved, _) = geometry(&mut g, &tb);
+    let gb_moved = [gb_moved];
+    let b_va = rt::structure(B);
+    game.build(&g, &[batched(B, 0, blas_inputs(&gb_moved, 0), &[])]);
+    assert_eq!(rt::structure(B), b_va, "the rebuild at B fitted and reused the structure");
     assert!(rt::structure(B2).is_some());
     inst[1].AccelerationStructure = B2;
     unsafe { std::ptr::copy_nonoverlapping(bytes(&inst).as_ptr(), ip, inst.len() * 64) };
