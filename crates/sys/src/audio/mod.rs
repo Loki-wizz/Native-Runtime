@@ -199,12 +199,31 @@ pub(crate) unsafe extern "system" fn map_apu(a: u32) -> usize {
 }
 
 // chad.dll, the DSP: connect (.., out handle), activate (0 is success), the rest succeed.
-pub(crate) unsafe extern "system" fn dsp_connect(_a: usize, _b: u32, _c: u32, _limit: u32, _d: u32, out: *mut usize) -> i32 {
+pub(crate) unsafe extern "system" fn dsp_connect(a: usize, b: u32, c: u32, limit: u32, d: u32, out: *mut usize) -> i32 {
     DSP.hit();
     if !out.is_null() {
         *out = token();
     }
     host::log!("sys: audio DSP connected (silent)");
+    if opus::on() {
+        // Lane E: what the connection is given (E-06: the sinks' buffer tables are thought to
+        // come from it, X-510), for the XAudio2 sink.
+        host::log!("sys: sound: DSP connect ({a:#x}, {b:#x}, {c}, {limit:#x}, {d}) -> {:#x}", if out.is_null() { 0 } else { *out });
+    }
+    0
+}
+
+static DSP_SUBMITS: host::Counter = host::Counter::new("sys: sound: DSP submits seen (the mix's output blocks, X-511)");
+
+// XDspSubmitCommand(stream, {f32 gain, f32 gain, u64 buffer, u64 token, u64 0}) -> 0 (X-502,
+// X-511). Silent; with sound on the first are logged (lane E's XAudio2 sink reads these).
+pub(crate) unsafe extern "system" fn dsp_submit(h: usize, cmd: *const u8) -> i32 {
+    DSP.hit();
+    if opus::on() && !cmd.is_null() && DSP_SUBMITS.hit() <= 8 {
+        let (g0, g1) = (*(cmd as *const f32), *(cmd.add(4) as *const f32));
+        let (buf, tok) = (std::ptr::read_unaligned(cmd.add(8) as *const u64), std::ptr::read_unaligned(cmd.add(16) as *const u64));
+        host::log!("sys: sound: DSP submit stream {h:#x}: gains {g0} {g1}, buffer {buf:#x}, token {tok:#x}");
+    }
     0
 }
 pub(crate) unsafe extern "system" fn dsp_ok(_a: usize, _b: usize, _c: usize, _d: usize) -> i32 {
