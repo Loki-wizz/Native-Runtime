@@ -380,23 +380,17 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 1024, NumElements: 16, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
     };
     call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), split, &raw_srv, table + 12 * 32);
-    // A constant buffer in a chunk the game handed out: a view over its ring place (lane B), its
-    // remainder from the place's offset.
-    let chunk = Box::leak(vec![0u8; 4096].into_boxed_slice()).as_ptr() as usize;
-    mem::chunk_handed(chunk, 4096);
-    let place = mem::ring_home(chunk + 0x14).expect("a ring place");
-    assert_eq!(place.offset % 16, 4);
-    let ring_before = CBVS_RING.get();
-    call!(dev, 17, fn(*const (u64, u32), usize), &((chunk + 0x14) as u64, 64u32), table + 13 * 32);
-    assert_eq!((CBVS_RING.get(), views::remainder(table + 13 * 32)), (ring_before + 1, 4));
+    // (X-416: constants in the graphics heap stay at the game's offsets in its home, no ring place.)
+    call!(dev, 17, fn(*const (u64, u32), usize), &((fake + 0x114) as u64, 64u32), table + 13 * 32);
+    assert_eq!(views::remainder(table + 13 * 32), 4);
     // The view facts (lane D): a constant buffer of 64 bytes; a copy carries them.
     assert_eq!(views::facts(table + 13 * 32), [3, 4, 16, 64, 0, 0x1688, 1, 0]);
     call!(dev, 24, fn(u32, usize, usize, u32), 1, ring + 5 * 32, table + 13 * 32, 0);
     assert_eq!(views::facts(ring + 5 * 32)[..4], [3, 4, 16, 64]);
-    // A raw view over the whole of it (X-216) is cut at its first part's end; a typed view's
+    // A raw view over its first part; a typed view's
     // start off the 16-byte line keeps the difference as its remainder.
     let (real0, off0, left0) = part_at(split, 0);
-    assert_eq!((real0, raw_span(off0, left0, 8192)), (parts[0].as_raw(), (0, 1024, 0)));
+    assert_eq!((real0, raw_span(off0, left0, 4096)), (parts[0].as_raw(), (0, 1024, 0)));
     assert_eq!(raw_span(4100, 4092, 64), (1024, 17, 4));
     // A resource over two in-place parts (lane B from acd8b66: every graphics-heap part in place).
     let made_inplace = wrap(Kind::Resource, parts[0].clone()) as P;

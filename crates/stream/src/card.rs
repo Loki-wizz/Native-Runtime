@@ -907,6 +907,33 @@ mod tests {
         mem::clear_home(va as usize, 1 << 20);
     }
 
+    /// A 1D texture the game writes itself (laid out as a 2D one a row high): made at its view
+    /// and read back.
+    #[test]
+    fn a_written_1d_texture_reads_back() {
+        let device = warp();
+        let mut card = D3dCard::new(device.clone(), |_, _| {}).unwrap();
+        let pool = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 1 << 20, D3D12_RESOURCE_STATE_GENERIC_READ).unwrap();
+        let va = 0x7_b000_0000u64;
+        mem::set_home(va as usize, 1 << 20, &pool, 0);
+        let mapped = unsafe {
+            let mut p = std::ptr::null_mut();
+            pool.Map(0, None, Some(&mut p)).unwrap();
+            std::slice::from_raw_parts_mut(p.cast::<u8>(), 1 << 20)
+        };
+        let shape = layout::Shape::of(2, 256, 1, 1, 1, 29, 0x105, 1).unwrap();
+        let l = &shape.levels[0];
+        let lin: Vec<u8> = (0..256 * 4).map(|i| (i * 31 % 241) as u8).collect();
+        layout::tile_level(shape.pattern, l, &lin, 1024, 0, &mut mapped[..l.len]);
+        let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE1D, Width: 256, Height: 1, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default() };
+        assert_eq!(crate::wire::console_size(&d), Some((l.len as u64, 4096)));
+        assert!(card.texture_written(va, &d));
+        wait_idle(&card);
+        let (res, desc) = (card.textures[&va].res.clone(), card.textures[&va].desc);
+        assert!(read_back(&mut card, &res, &desc, 1)[0] == lin);
+        mem::clear_home(va as usize, 1 << 20);
+    }
+
     /// On the software renderer: a range's bytes reach a card buffer, which becomes its home;
     /// freeing clears the home. Read back through a copy to a read-back buffer.
     #[test]
