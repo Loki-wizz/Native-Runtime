@@ -726,7 +726,7 @@ fn build(k: usize) -> Box<[usize]> {
             (74, list_wait_memory as *const () as usize),
             (146, list_enhanced_barriers as *const () as usize),
         ],
-        Kind::Fence => &[(8, fence_completed as *const () as usize), (9, fence_set_event as *const () as usize), (10, fence_signal as *const () as usize)],
+        Kind::Fence => &[(8, fence_completed as *const () as usize), (9, fence_set_event as *const () as usize), (10, fence_signal as *const () as usize), (12, probe::<4012> as *const () as usize)],
         Kind::Heap => &[(9, heap_cpu_start as *const () as usize), (10, heap_gpu_start as *const () as usize)],
         Kind::Resource => &[(8, resource_map as *const () as usize), (9, resource_unmap as *const () as usize), (10, resource_desc as *const () as usize), (11, resource_gpu_address as *const () as usize)],
         Kind::RootSig | Kind::Pipeline | Kind::CmdSig | Kind::QueryHeap => &[],
@@ -1298,7 +1298,7 @@ unsafe extern "system" fn dev_allocation_info(out: *mut D3D12_RESOURCE_ALLOCATIO
     let ds: Vec<D3D12_RESOURCE_DESC> = unsafe { params(descs, n) }
         .into_iter()
         .map(|d| {
-            let d1 = pc_desc1(&D3D12_RESOURCE_DESC1 { Flags: d.Flags, ..Default::default() });
+            let d1 = pc_desc1(&D3D12_RESOURCE_DESC1 { Flags: d.Flags, Format: d.Format, Dimension: d.Dimension, ..Default::default() });
             D3D12_RESOURCE_DESC { Flags: d1.Flags, Layout: pc_layout(d.Dimension, d.Layout), ..d }
         })
         .collect();
@@ -1464,7 +1464,7 @@ unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const 
     let mut real = std::ptr::null_mut();
     let pd = unsafe { *desc };
     let game = GameDesc(pd);
-    let flags1 = pc_desc1(&D3D12_RESOURCE_DESC1 { Flags: pd.Flags, ..Default::default() }).Flags;
+    let flags1 = pc_desc1(&D3D12_RESOURCE_DESC1 { Flags: pd.Flags, Format: pd.Format, Dimension: pd.Dimension, ..Default::default() }).Flags;
     let pd = D3D12_RESOURCE_DESC { Flags: flags1, Layout: pc_layout(pd.Dimension, pd.Layout), ..pd };
     let desc = &pd as *const D3D12_RESOURCE_DESC;
     let hr = unsafe {
@@ -1507,8 +1507,21 @@ fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
             host::log!("gfx: console resource flags {extra:#x} dropped (no PC meaning)");
         }
     }
-    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(d.Flags.0 & PC_RESOURCE_FLAGS), Layout: pc_layout(d.Dimension, d.Layout), ..*d }
+    let mut flags = d.Flags.0 & PC_RESOURCE_FLAGS;
+    // The console's depth and stencil surfaces may also be unordered-access; the PC's may not.
+    // The flag goes (counted); an unordered view of one is then a debug-layer stop by name.
+    if flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 && DEPTH_STENCIL_FORMATS.contains(&d.Format.0) {
+        if DEPTH_UAV_DROPPED.hit() == 1 {
+            host::log!("gfx: a depth or stencil texture (format {}) asked for unordered access: dropped (the PC has none)", d.Format.0);
+        }
+        flags &= !D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+    }
+    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(flags), Layout: pc_layout(d.Dimension, d.Layout), ..*d }
 }
+
+/// Depth and stencil formats (typeless families and their depth and stencil views).
+const DEPTH_STENCIL_FORMATS: [i32; 10] = [19, 20, 21, 22, 40, 44, 45, 46, 47, 55];
+static DEPTH_UAV_DROPPED: host::Counter = host::Counter::new("gfx: depth or stencil textures asking for unordered access (flag dropped: the PC has none)");
 
 // exe: X-346..X-349
 /// A texture's layout on the PC: the console's (0x100 | its tiling mode, and the small values the
@@ -1543,6 +1556,8 @@ unsafe extern "system" fn dev_create_committed3(this: *mut c_void, props: *const
         Err(e) => return e.code(),
     };
     let mut real = std::ptr::null_mut();
+    let ours = casts(&d);
+    let (ncast, cast) = if ncast == 0 && !ours.is_empty() { (ours.len() as u32, ours.as_ptr()) } else { (ncast, cast) };
     let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, flags, &d, layout, clear, real_of(session), ncast, cast, &ID3D12Resource::IID, &mut real) };
     if hr.is_err() {
         host::log!("gfx: committed resource (3) failed {hr:?}: dim {} {}x{}x{} levels {} format {} flags {:#x} heap {} layout {}",
@@ -2227,6 +2242,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     let mut real = std::ptr::null_mut();
     let mut parts = None;
     let mut own_home = 0u64;
+    let cast = casts(&d);
     // A streamed texture: `stream` made it at the use above and registered it as the address's home.
     let streamed = match mem::home(va) {
         Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == d.Dimension => Some(h.resource),
@@ -2242,7 +2258,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
         None => match mem::resource_made(va, len, d.Flags) {
         mem::ResourceHome::Card => {
             let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-            let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut real) };
+            let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
             if hr.is_ok() {
                 mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
             }
@@ -2260,7 +2276,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
                 host::log!("gfx: texture at {va:#x} ({}x{}, format {}) at offset {offset:#x} of its piece", d.Width, d.Height, d.Format.0);
                 host::stop!("gfx: a texture in a piece on the card off Direct3D 12's 64 KiB placement line");
             }
-            unsafe { (Interface::vtable(&dev).CreatePlacedResource2)(dev.as_raw(), heap.as_raw(), offset, &d, layout, clear, 0, std::ptr::null(), &ID3D12Resource::IID, &mut real) }
+            unsafe { (Interface::vtable(&dev).CreatePlacedResource2)(dev.as_raw(), heap.as_raw(), offset, &d, layout, clear, cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) }
         }
         mem::ResourceHome::InPlace => match (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER).then(|| mem::resource_spans(va, d.Width)).flatten() {
             // A buffer over several of mem's parts (the graphics heap's, X-216): one real resource per part.
@@ -2277,7 +2293,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             None if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && mem::home(va).is_some() => {
                 IN_PLACE_TEXTURES.hit();
                 let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut real) };
+                let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
                 if hr.is_ok() {
                     mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
                     own_home = len;
@@ -2899,6 +2915,18 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
         (v.ResourceBarrier)(r, raw.len() as u32, raw.as_ptr() as *const D3D12_RESOURCE_BARRIER)
     }
 }
+/// The formats a texture may be viewed as (the console casts any of the same size; lane E's
+/// textures.rs): none for buffers and stencil formats.
+fn casts(d: &D3D12_RESOURCE_DESC1) -> Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> {
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        return Vec::new();
+    }
+    castable_formats(d.Format, d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0)
+}
+fn cast_ptr(c: &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT]) -> *const windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
+    if c.is_empty() { std::ptr::null() } else { c.as_ptr() }
+}
+
 /// A game resource description (plain data).
 #[derive(Clone, Copy)]
 struct GameDesc(D3D12_RESOURCE_DESC);
@@ -2924,10 +2952,12 @@ unsafe extern "system" fn resource_desc(this: *mut c_void, out: *mut D3D12_RESOU
     out
 }
 
-static CONSOLE_LAYOUTS: host::Counter = host::Counter::new("gfx: console barrier layout 31 taken as COMMON (theory; C-18 open)");
+static CONSOLE_LAYOUTS: host::Counter = host::Counter::new("gfx: barrier layout 31 (direct-queue read, compute-accessible) taken as COMMON (this runtime lacks it)");
 
-/// A texture barrier layout: Direct3D 12's own (0..=30, UNDEFINED), or the console's 31 (seen
-/// after a render target with no access after it), taken as COMMON until the ledger says.
+// exe: X-454, X-455, X-456, X-457
+/// A texture barrier layout: the game's values are the PC's. 31 is
+/// DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_ACCESSIBLE, which this runtime does not know: COMMON
+/// gives the same result (perhaps a decompression on the card).
 fn console_layout(l: u32) -> u32 {
     match l {
         0..=30 | u32::MAX => l,
