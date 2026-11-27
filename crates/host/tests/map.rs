@@ -1,0 +1,105 @@
+//! The mapper and binder, end to end on a small exe of our own, and up to (not including)
+//! the entry call on the game's exe. Each case is its own child process: one mapping per
+//! process, and the mapped exe's own exit ends it.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("victory-host-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn probe(name: &str, exe: &str, env: &[(&str, &str)]) -> (i32, String, String) {
+    let dir = scratch(name);
+    let out = Command::new(env!("CARGO_BIN_EXE_probe"))
+        .env("VICTORY_EXE", exe)
+        .env("VICTORY_SITES", dir.join("sites"))
+        .env("VICTORY_CACHE", dir.join("cache"))
+        .env_remove("VICTORY_RUN")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    let (o, e) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
+    (out.status.code().unwrap_or(-1), o, e)
+}
+
+const TESTEE: &str = env!("CARGO_BIN_EXE_testee");
+
+#[test]
+fn a_small_exe_runs_end_to_end() {
+    let (code, out, err) = probe("e2e", TESTEE, &[]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("testee ok"), "{out}\n{err}");
+    // GetModuleFileName(NULL) answers the mapped exe, not ours.
+    assert!(out.contains(&format!("testee: exe {TESTEE}")), "{out}");
+    assert!(err.contains("UNWRITTEN xtest.dll!XTestMissing"), "{err}");
+}
+
+#[test]
+fn it_relocates_when_its_base_is_taken() {
+    let (code, out, err) = probe("reloc", TESTEE, &[("PROBE_HOLD_BASE", "1")]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(err.contains("relocating") && err.contains("fixups"), "{err}");
+    assert!(out.contains("testee ok"), "{out}\n{err}");
+}
+
+#[test]
+fn an_unwritten_import_stops_loudly_when_touched() {
+    let (code, out, err) = probe("missing", TESTEE, &[("TESTEE_MISSING", "1")]);
+    assert_eq!(code, 3, "{out}\n{err}");
+    assert!(err.contains("STOP unwritten import xtest.dll!XTestMissing"), "{err}");
+}
+
+#[test]
+fn the_census_lists_first_touches_in_order() {
+    let (code, out, err) = probe("census", TESTEE, &[("VICTORY_CENSUS", "1")]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let touches: Vec<&str> = err.lines().filter(|l| l.starts_with("census ") && !l.starts_with("census load")).collect();
+    assert!(touches.len() > 10, "{err}");
+    assert!(touches.iter().any(|l| l.ends_with("xtest.dll!XTestAnswer")), "{err}");
+    // Numbered 1, 2, 3 ... and each import once.
+    for (i, l) in touches.iter().enumerate() {
+        assert!(l.split_whitespace().nth(1) == Some(&(i + 1).to_string()), "{l}");
+    }
+}
+
+#[test]
+fn patch_sites_are_checked_by_hash() {
+    let fnv = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3));
+    for (name, hash, want) in [("site-ok", fnv(b"MZ"), 0), ("site-bad", fnv(b"ZM"), 3)] {
+        let dir = scratch(&format!("{name}-files"));
+        std::fs::create_dir_all(dir.join("s")).unwrap();
+        std::fs::write(dir.join("s").join("test.sites.txt"), format!("# a test site\nheader 0 2 {hash:016x}\n")).unwrap();
+        let sites = dir.join("s").display().to_string();
+        let (code, out, err) = probe(name, TESTEE, &[("VICTORY_SITES", sites.as_str()), ("VICTORY_DRY", "1")]);
+        assert_eq!(code, want, "{out}\n{err}");
+        assert!(err.contains(if want == 0 { "1 patch sites checked" } else { "STOP host: site header" }), "{err}");
+    }
+}
+
+/// The game's exe, mapped and bound short of the entry call: no game code runs.
+#[test]
+fn the_game_exe_maps_and_binds_short_of_its_entry() {
+    let exe = host::paths::game_dir().join("game_scarlett_master.exe");
+    if !exe.is_file() {
+        eprintln!("skipped: {} not here", exe.display());
+        return;
+    }
+    let (code, out, err) = probe("game", &exe.display().to_string(), &[("VICTORY_DRY", "1"), ("VICTORY_SITES", r"C:\nonexistent")]);
+    eprintln!("{err}");
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(err.contains("dry run: everything mapped and bound"), "{err}");
+    let line = err.lines().find(|l| l.starts_with("host: game_scarlett_master.exe: at ")).expect("exe bind line");
+    assert!(!line.contains("relocated"), "the exe must sit at its preferred base: {line}");
+    // Every import went somewhere: the classes add up to the total.
+    let nums: Vec<usize> = line.split(|c: char| !c.is_ascii_digit()).filter_map(|w| w.parse().ok()).collect();
+    let total = line.split(", ").nth(1).and_then(|s| s.split(' ').next()).and_then(|s| s.parse::<usize>().ok()).unwrap();
+    let _ = nums;
+    let classes: usize = ["ours ", "host ", "game ", "windows ", "unwritten ", "missing on windows "].iter()
+        .map(|k| line.split(k).nth(1).and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next()).and_then(|s| s.parse::<usize>().ok()).unwrap())
+        .sum();
+    assert_eq!(classes, total, "{line}");
+}

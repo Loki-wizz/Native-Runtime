@@ -1,0 +1,810 @@
+//! The binder and the start: every import of every image we map goes to one of four places,
+//! in this order: a table a crate of ours handed over; a console-only DLL nobody has written
+//! yet (a generated thunk that stops loudly when touched); one of the game's own shipped DLLs
+//! (mapped by us, so its imports come here too); Windows, with nothing in between.
+//! The loader functions and the console-profile registry read are answered here, because
+//! Windows cannot know about images it did not load.
+
+use crate::pe::*;
+use crate::{log, paths, Exports};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::Mutex;
+
+/// Console-only DLLs: never loaded from Windows even where this PC has a DLL of that name
+/// (GameInput, the app-state notices and the game runtime exist on desktop Windows with
+/// other meanings). The builder DLL is here so that it is never loaded (PLAN section 4).
+const CONSOLE: &[&str] = &[
+    "xmem.dll", "d3d12_xs.dll", "xg_xs.dll", "xcrdapi.dll", "chad.dll", "xapu.dll", "acphal.dll",
+    "gameinput.dll", "xgameruntime.dll", "xboxbvhbuilder.dll",
+    "api-ms-win-core-psm-appnotify-l1-1-0.dll", "api-ms-win-core-psm-appnotify-l1-1-1.dll",
+];
+
+fn norm(dll: &str) -> String {
+    let b = dll.rsplit(['\\', '/']).next().unwrap_or(dll).to_ascii_lowercase();
+    if b.contains('.') { b } else { b + ".dll" }
+}
+
+pub(crate) struct Module {
+    name: String,
+    path: PathBuf,
+    img: Image,
+    tls_callbacks: Vec<usize>,
+    next: AtomicPtr<Module>,
+}
+
+/// Images whose start notices have run, in the order they ran. Append-only and lock-free,
+/// because it is read on every thread start under Windows' loader lock.
+static LIVE_HEAD: AtomicPtr<Module> = AtomicPtr::new(std::ptr::null_mut());
+static LIVE: AtomicBool = AtomicBool::new(false);
+
+fn live() -> impl Iterator<Item = &'static Module> {
+    let mut p = LIVE_HEAD.load(Ordering::Acquire);
+    std::iter::from_fn(move || {
+        let m = unsafe { p.as_ref()? };
+        p = m.next.load(Ordering::Acquire);
+        Some(m)
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Ours,
+    Host,
+    Game,
+    Windows,
+    Unwritten,
+    WindowsMissing,
+}
+
+struct Host {
+    census: bool,
+    ours: HashMap<(String, String), usize>,
+    mods: Vec<&'static Module>,
+    pending: Vec<&'static Module>,
+    tail: Option<&'static Module>,
+    windows: HashMap<String, usize>,
+    pseudo: HashMap<String, usize>,
+    made: HashMap<(String, String), usize>,
+    thunk_page: (usize, usize),
+}
+
+static HOST: Mutex<Option<Host>> = Mutex::new(None);
+
+fn host() -> std::sync::MutexGuard<'static, Option<Host>> {
+    HOST.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the generated thunks know about their import.
+struct Thunk {
+    dll: String,
+    name: String,
+    target: usize,
+    slot: usize,
+    touched: AtomicBool,
+}
+
+static TOUCHES: AtomicU64 = AtomicU64::new(0);
+static CENSUS: AtomicBool = AtomicBool::new(false);
+
+// Every thunk is `mov r11, <its Thunk>; jmp [rip]; <thunk_common>`. thunk_common keeps the
+// argument registers, asks first_touch where to go, and jumps there with them intact.
+std::arch::global_asm!(
+    ".globl victory_thunk_common",
+    ".p2align 4",
+    "victory_thunk_common:",
+    "push rcx", "push rdx", "push r8", "push r9",
+    "sub rsp, 0x68",
+    "movdqu [rsp+0x20], xmm0", "movdqu [rsp+0x30], xmm1", "movdqu [rsp+0x40], xmm2", "movdqu [rsp+0x50], xmm3",
+    "mov rcx, r11",
+    "call {ft}",
+    "movdqu xmm0, [rsp+0x20]", "movdqu xmm1, [rsp+0x30]", "movdqu xmm2, [rsp+0x40]", "movdqu xmm3, [rsp+0x50]",
+    "add rsp, 0x68",
+    "pop r9", "pop r8", "pop rdx", "pop rcx",
+    "jmp rax",
+    ft = sym first_touch,
+);
+extern "C" {
+    fn victory_thunk_common();
+}
+
+extern "C" fn first_touch(t: &Thunk) -> usize {
+    let err = unsafe { GetLastError() };
+    if !t.touched.swap(true, Ordering::AcqRel) && CENSUS.load(Ordering::Relaxed) {
+        let n = TOUCHES.fetch_add(1, Ordering::Relaxed) + 1;
+        log!("census {n:>5} {}!{}", t.dll, t.name);
+    }
+    if t.target == 0 {
+        crate::stop_now(&format!("unwritten import {}!{}", t.dll, t.name));
+    }
+    if t.slot != 0 {
+        wr(t.slot, t.target);
+    }
+    unsafe { SetLastError(err) };
+    t.target
+}
+
+fn executable(addr: usize) -> bool {
+    let mut mi: MemInfo = unsafe { std::mem::zeroed() };
+    let got = unsafe { VirtualQuery(addr, &mut mi, std::mem::size_of::<MemInfo>()) };
+    got != 0 && mi.protect & 0xf0 != 0
+}
+
+impl Host {
+    fn thunk(&mut self, dll: &str, name: &str, target: usize, slot: usize) -> usize {
+        // ponytail: thunks live in read-write-execute pages so one can be added while others
+        // run; a few hundred exist in a run.
+        const PAGE: usize = 0x10000;
+        if self.thunk_page.0 == 0 || self.thunk_page.1 + 24 > PAGE {
+            let p = unsafe { VirtualAlloc(0, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) };
+            if p == 0 {
+                crate::stop_now("host: no memory for import thunks");
+            }
+            self.thunk_page = (p, 0);
+        }
+        let info = Box::leak(Box::new(Thunk { dll: dll.into(), name: name.into(), target, slot, touched: AtomicBool::new(false) }));
+        let at = self.thunk_page.0 + self.thunk_page.1;
+        self.thunk_page.1 += 24;
+        let mut code = [0u8; 24];
+        code[..2].copy_from_slice(&[0x49, 0xbb]);
+        code[2..10].copy_from_slice(&(info as *const Thunk as u64).to_le_bytes());
+        code[10..16].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+        code[16..].copy_from_slice(&(victory_thunk_common as *const () as u64).to_le_bytes());
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, 24) };
+        at
+    }
+
+    fn pseudo(&mut self, dll: &str) -> usize {
+        *self.pseudo.entry(dll.into()).or_insert_with(|| Box::leak(Box::new([0u64; 2])) as *const _ as usize)
+    }
+
+    fn is_console(&self, dll: &str) -> bool {
+        CONSOLE.contains(&dll) || self.ours.keys().any(|(d, _)| d == dll)
+    }
+
+    /// One of the game's own DLLs: in the game's folder and not one Windows has.
+    fn is_game_dll(dll: &str) -> Option<PathBuf> {
+        let p = paths::game_dir().join(dll);
+        let sys = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32").join(dll);
+        (p.is_file() && !sys.is_file()).then_some(p)
+    }
+
+    fn module(&self, base: usize) -> Option<&'static Module> {
+        self.mods.iter().copied().find(|m| m.img.base == base)
+    }
+
+    fn resolve(&mut self, dll: &str, name: &str) -> (usize, Kind) {
+        if let Some(&a) = self.ours.get(&(dll.to_string(), name.to_string())) {
+            return (a, Kind::Ours);
+        }
+        if self.is_console(dll) {
+            return (0, Kind::Unwritten);
+        }
+        if let Some(&(_, a)) = OVERRIDES.iter().find(|(n, _)| *n == name) {
+            return (a(), Kind::Host);
+        }
+        if let Some(path) = Self::is_game_dll(dll) {
+            return match self.map_dll(dll, &path) {
+                Ok(m) => match m.img.export(name) {
+                    Some(Ok(a)) => (a, Kind::Game),
+                    Some(Err(fwd)) => match fwd.split_once('.') {
+                        Some((d, n)) => self.resolve(&norm(d), n),
+                        None => (0, Kind::WindowsMissing),
+                    },
+                    None => (0, Kind::WindowsMissing),
+                },
+                Err(e) => crate::stop_now(&format!("host: map {dll}: {e}")),
+            };
+        }
+        let h = match self.windows.get(dll) {
+            Some(&h) => h,
+            None => {
+                let w: Vec<u16> = dll.encode_utf16().chain([0]).collect();
+                let h = unsafe { LoadLibraryExW(w.as_ptr(), 0, 0x800) }; // search System32 only
+                self.windows.insert(dll.into(), h);
+                h
+            }
+        };
+        let a = if h == 0 { 0 } else { proc_address(h, name) };
+        (a, if a == 0 { Kind::WindowsMissing } else { Kind::Windows })
+    }
+
+    /// Map one of the game's DLLs (or return it if mapped already). Its start notice runs
+    /// later, from `pending`, after everything it imports has been mapped.
+    fn map_dll(&mut self, dll: &str, path: &Path) -> Result<&'static Module, String> {
+        if let Some(m) = self.mods.iter().find(|m| m.name == dll) {
+            return Ok(m);
+        }
+        let img = map_file(path)?;
+        let m = self.load(dll, path, img)?;
+        self.pending.push(m);
+        Ok(m)
+    }
+
+    /// Relocate, bind, protect, register unwind tables and TLS for a mapped image.
+    fn load(&mut self, dll: &str, path: &Path, img: Image) -> Result<&'static Module, String> {
+        let relocs = img.relocate()?;
+        let m: &'static Module = Box::leak(Box::new(Module { name: dll.into(), path: path.into(), img, tls_callbacks: Vec::new(), next: AtomicPtr::new(std::ptr::null_mut()) }));
+        self.mods.push(m);
+        let mut counts = [0usize; 6];
+        let mut data = 0;
+        for (idll, name, slot) in m.img.imports() {
+            let idll = norm(&idll);
+            let (a, kind) = self.resolve(&idll, &name);
+            counts[kind as usize] += 1;
+            let bound = if a == 0 {
+                log!("host: {dll}: {} {idll}!{name}", if kind == Kind::Unwritten { "UNWRITTEN" } else { "MISSING-ON-WINDOWS" });
+                self.thunk(&idll, &name, 0, slot)
+            } else if !executable(a) {
+                data += 1;
+                a
+            } else if self.census {
+                self.thunk(&idll, &name, a, slot)
+            } else {
+                a
+            };
+            wr(slot, bound);
+        }
+        log!("host: {dll}: at {:#x}{}, {} imports: ours {}, host {}, game {}, windows {} ({data} data), unwritten {}, missing on windows {}",
+            m.img.base, if relocs > 0 { format!(" (relocated, {relocs} fixups)") } else { String::new() },
+            counts.iter().sum::<usize>(), counts[0], counts[1], counts[2], counts[3], counts[4], counts[5]);
+        m.img.protect()?;
+        if self.census {
+            // The thunks write the real address into the IAT at the first touch.
+            let (rva, size) = m.img.dir(12);
+            let mut old = 0;
+            unsafe { VirtualProtect(m.img.base + rva, size, PAGE_READWRITE, &mut old) };
+        }
+        let unwind = m.img.register_unwind()?;
+        let cbs = self.tls(m)?;
+        unsafe { (*(m as *const Module as *mut Module)).tls_callbacks = cbs };
+        log!("host: {dll}: {unwind} unwind entries, {} TLS callbacks", m.tls_callbacks.len());
+        Ok(m)
+    }
+
+    /// Thread-local storage for a mapped image: Windows' own loader owns the per-thread
+    /// vectors, so we let it make the slot through a stand-in DLL carrying the image's
+    /// template, and write that slot's index into the image's index word.
+    fn tls(&mut self, m: &Module) -> Result<Vec<usize>, String> {
+        let Some((start, end, zero, ch, index_at, cbs)) = m.img.tls() else { return Ok(Vec::new()) };
+        let template = unsafe { std::slice::from_raw_parts(start as *const u8, end.saturating_sub(start)) };
+        let file = tls_dll(template, zero, ch);
+        let dir = paths::cache_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = dir.join(format!("tls-{:016x}.dll", fnv(&file)));
+        if std::fs::read(&path).ok().as_deref() != Some(&file[..]) {
+            let tmp = dir.join(format!("tls-{}.{}.tmp", fnv(&file), std::process::id()));
+            std::fs::write(&tmp, &file).map_err(|e| format!("{}: {e}", tmp.display()))?;
+            let _ = std::fs::rename(&tmp, &path);
+            let _ = std::fs::remove_file(&tmp);
+        }
+        let w: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain([0]).collect();
+        let h = unsafe { LoadLibraryExW(w.as_ptr(), 0, 0) };
+        if h == 0 {
+            return Err(format!("TLS stand-in {} did not load: error {}", path.display(), unsafe { GetLastError() }));
+        }
+        let index: u32 = rd(h + TLS_INDEX_RVA);
+        let mut old = 0;
+        unsafe { VirtualProtect(index_at, 4, PAGE_READWRITE, &mut old) };
+        wr(index_at, index);
+        unsafe { VirtualProtect(index_at, 4, old, &mut old) };
+        Ok(cbs)
+    }
+
+    fn go_live(&mut self, m: &'static Module) {
+        match self.tail {
+            None => LIVE_HEAD.store(m as *const _ as *mut _, Ordering::Release),
+            Some(t) => t.next.store(m as *const _ as *mut _, Ordering::Release),
+        }
+        self.tail = Some(m);
+    }
+}
+
+type Notice = unsafe extern "system" fn(usize, u32, usize) -> i32;
+
+/// Run a module's start notices (TLS callbacks, then its DLL entry) and put it on the live
+/// list, so threads made from now on tell it they start and end.
+fn start(m: &'static Module) {
+    for &cb in &m.tls_callbacks {
+        unsafe { std::mem::transmute::<usize, Notice>(cb)(m.img.base, 1, 0) };
+    }
+    if m.img.is_dll() && m.img.entry_rva() != 0 {
+        let ok = unsafe { std::mem::transmute::<usize, Notice>(m.img.base + m.img.entry_rva() as usize)(m.img.base, 1, 0) };
+        if ok == 0 {
+            crate::stop_now(&format!("host: {} refused to start", m.name));
+        }
+    }
+    host().as_mut().unwrap().go_live(m);
+}
+
+fn start_pending() {
+    loop {
+        let next = { let mut g = host(); let h = g.as_mut().unwrap(); (!h.pending.is_empty()).then(|| h.pending.remove(0)) };
+        match next {
+            Some(m) => start(m),
+            None => break,
+        }
+    }
+}
+
+/// Windows calls our exe's TLS callbacks on every thread start and end: pass them on to the
+/// mapped images, as Windows would if it had loaded them.
+unsafe extern "system" fn thread_notice(_: *mut c_void, reason: u32, _: *mut c_void) {
+    if !LIVE.load(Ordering::Acquire) || !matches!(reason, 0 | 2 | 3) {
+        return;
+    }
+    for m in live() {
+        for &cb in &m.tls_callbacks {
+            std::mem::transmute::<usize, Notice>(cb)(m.img.base, reason, 0);
+        }
+        if m.img.is_dll() && m.img.entry_rva() != 0 {
+            std::mem::transmute::<usize, Notice>(m.img.base + m.img.entry_rva() as usize)(m.img.base, reason, 0);
+        }
+    }
+}
+#[used]
+#[link_section = ".CRT$XLB"]
+static THREAD_NOTICE: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = thread_notice;
+
+fn proc_address(h: usize, name: &str) -> usize {
+    match name.strip_prefix('#') {
+        Some(o) => unsafe { GetProcAddress(h, o.parse::<usize>().unwrap_or(0) as *const u8) },
+        None => {
+            let c: Vec<u8> = name.bytes().chain([0]).collect();
+            unsafe { GetProcAddress(h, c.as_ptr()) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Patch sites: `<crate>.sites.txt` files in the sites folder, one site a line:
+//   name  rva  length  fnv1a64-of-the-original-bytes  [replacement]   # ledger id
+// The replacement is hex bytes of the same length, or `jmp` (an absolute jump, length 14 or
+// more, to the export a crate hands over as dll "site", name = the site's name). A site with
+// no replacement is checked only. Any mismatch stops the start.
+
+struct Site {
+    name: String,
+    rva: usize,
+    len: usize,
+    hash: u64,
+    with: Option<String>,
+    file: String,
+}
+
+fn read_sites() -> Vec<Site> {
+    let dir = paths::sites_dir();
+    let mut files: Vec<_> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| p.to_string_lossy().ends_with(".sites.txt")).collect();
+    files.sort();
+    let mut out = Vec::new();
+    for f in files {
+        let text = std::fs::read_to_string(&f).unwrap_or_else(|e| crate::stop_now(&format!("host: sites {}: {e}", f.display())));
+        for (i, line) in text.lines().enumerate() {
+            let line = line.split('#').next().unwrap().trim();
+            if line.is_empty() {
+                continue;
+            }
+            let w: Vec<&str> = line.split_whitespace().collect();
+            let hex = |s: &str| usize::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+            let site = match w[..] {
+                [name, rva, len, hash, ref rest @ ..] if rest.len() <= 1 => (|| Some(Site {
+                    name: name.into(), rva: hex(rva)?, len: len.parse().ok()?, hash: u64::from_str_radix(hash.trim_start_matches("0x"), 16).ok()?,
+                    with: rest.first().map(|s| s.to_string()), file: f.display().to_string(),
+                }))(),
+                _ => None,
+            };
+            out.push(site.unwrap_or_else(|| crate::stop_now(&format!("host: sites {} line {}: cannot read `{line}`", f.display(), i + 1))));
+        }
+    }
+    out
+}
+
+fn check_sites(img: &Image, sites: &[Site]) {
+    for s in sites {
+        if s.rva + s.len > img.size {
+            crate::stop_now(&format!("host: site {} ({}) lies outside the image", s.name, s.file));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts((img.base + s.rva) as *const u8, s.len) };
+        if fnv(bytes) != s.hash {
+            crate::stop_now(&format!("host: site {} ({}) does not match: found {:016x}", s.name, s.file, fnv(bytes)));
+        }
+    }
+}
+
+fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
+    let mut n = 0;
+    for s in sites {
+        let Some(with) = &s.with else { continue };
+        let bytes: Vec<u8> = if with == "jmp" {
+            let Some(&to) = h.ours.get(&("site".to_string(), s.name.clone())) else {
+                crate::stop_now(&format!("host: site {} asks for a jump, and no crate hands over \"site\" {}", s.name, s.name))
+            };
+            if s.len < 14 {
+                crate::stop_now(&format!("host: site {} is {} bytes, a jump needs 14", s.name, s.len));
+            }
+            let mut b = vec![0xcc; s.len];
+            b[..6].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+            b[6..14].copy_from_slice(&(to as u64).to_le_bytes());
+            b
+        } else {
+            let b: Option<Vec<u8>> = (0..with.len()).step_by(2).map(|i| with.get(i..i + 2).and_then(|x| u8::from_str_radix(x, 16).ok())).collect();
+            match b {
+                Some(b) if b.len() == s.len => b,
+                _ => crate::stop_now(&format!("host: site {}: replacement is not {} hex bytes", s.name, s.len)),
+            }
+        };
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (img.base + s.rva) as *mut u8, s.len) };
+        n += 1;
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------------------
+// The start.
+
+pub(crate) fn run(tables: &[Exports]) -> ! {
+    unsafe { std::ptr::read_volatile(&THREAD_NOTICE) };
+    let census = std::env::var("VICTORY_CENSUS").as_deref() == Ok("1");
+    let dry = std::env::var("VICTORY_DRY").as_deref() == Ok("1");
+    CENSUS.store(census, Ordering::Relaxed);
+    let exe = paths::exe();
+    // The exe's range is reserved before anything else of size is allocated.
+    let mut img = map_file(&exe).unwrap_or_else(|e| crate::stop_now(&format!("host: map: {e}")));
+    let sites = read_sites();
+    check_sites(&img, &sites);
+    log!("host: {}: mapped at {:#x} (preferred {:#x}), {} patch sites checked", exe.display(), img.base, img.preferred, sites.len());
+
+    let mut ours = HashMap::new();
+    for t in tables {
+        for e in t.iter() {
+            ours.insert((norm(e.dll), e.name.to_string()), e.addr as usize);
+        }
+    }
+    log!("host: {} console-only imports answered by our crates{}", ours.len(), if census { "; census on" } else { "" });
+    *host() = Some(Host {
+        census, ours, mods: Vec::new(), pending: Vec::new(), tail: None, windows: HashMap::new(),
+        pseudo: HashMap::new(), made: HashMap::new(), thunk_page: (0, 0),
+    });
+    let name = norm(&exe.to_string_lossy());
+    let exe_mod = {
+        let mut g = host();
+        let h = g.as_mut().unwrap();
+        let relocs = img.relocate().unwrap_or_else(|e| crate::stop_now(&format!("host: {name}: {e}")));
+        // `load` relocates again only if it must; the exe is relocated here so the sites are
+        // patched over final bytes, then protected inside `load`.
+        let applied = apply_sites(h, &img, &sites);
+        log!("host: {applied} patch sites applied{}", if relocs > 0 { format!("; exe relocated, {relocs} fixups") } else { String::new() });
+        img.preferred = img.base;
+        h.load(&name, &exe, img).unwrap_or_else(|e| crate::stop_now(&format!("host: {name}: {e}")))
+    };
+    if dry {
+        log!("host: dry run: everything mapped and bound, no game code run");
+        crate::stop_counts();
+        std::process::exit(0);
+    }
+    let _ = std::env::set_current_dir(exe.parent().unwrap_or(Path::new(".")));
+    EXE_BASE.store(exe_mod.img.base, Ordering::Relaxed);
+    let stack = exe_mod.img.stack_reserve().max(1 << 20);
+    let t = unsafe { CreateThread(0, stack, entry_thread, exe_mod as *const Module as *mut c_void, 0x10000, std::ptr::null_mut()) };
+    if t == 0 {
+        crate::stop_now("host: cannot create the entry thread");
+    }
+    unsafe { WaitForSingleObject(t, u32::MAX) };
+    let mut code = 0;
+    unsafe { GetExitCodeThread(t, &mut code) };
+    log!("host: the game's entry returned {code}");
+    crate::exit(code)
+}
+
+static EXE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "system" fn entry_thread(arg: *mut c_void) -> u32 {
+    let exe = &*(arg as *const Module);
+    LIVE.store(true, Ordering::Release);
+    start_pending();
+    log!("host: calling the game's entry");
+    for &cb in &exe.tls_callbacks {
+        std::mem::transmute::<usize, Notice>(cb)(exe.img.base, 1, 0);
+    }
+    host().as_mut().unwrap().go_live(exe);
+    let entry: unsafe extern "system" fn(usize) -> u32 = std::mem::transmute(exe.img.base + exe.img.entry_rva() as usize);
+    entry(0)
+}
+
+// ---------------------------------------------------------------------------------------
+// Answers to Windows functions that Windows cannot give for images it did not load.
+
+const OVERRIDES: &[(&str, fn() -> usize)] = &[
+    ("LoadLibraryExW", || load_library_ex_w as *const () as usize),
+    ("LoadLibraryExA", || load_library_ex_a as *const () as usize),
+    ("LoadLibraryW", || load_library_w as *const () as usize),
+    ("LoadLibraryA", || load_library_a as *const () as usize),
+    ("GetModuleHandleW", || get_module_handle_w as *const () as usize),
+    ("GetModuleHandleA", || get_module_handle_a as *const () as usize),
+    ("GetModuleFileNameW", || get_module_file_name_w as *const () as usize),
+    ("GetModuleFileNameA", || get_module_file_name_a as *const () as usize),
+    ("FreeLibrary", || free_library as *const () as usize),
+    ("GetProcAddress", || get_proc_address as *const () as usize),
+    ("RegOpenKeyW", || reg_open_key_w as *const () as usize),
+    ("RegQueryValueExW", || reg_query_value_ex_w as *const () as usize),
+    ("RegCloseKey", || reg_close_key as *const () as usize),
+    ("_CxxThrowException", || cxx_throw as *const () as usize),
+];
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+extern "system" {
+    fn RaiseException(code: u32, flags: u32, n: u32, args: *const usize);
+    fn RtlPcToFileHeader(pc: usize, base: *mut usize) -> usize;
+}
+
+/// A C++ throw: the same exception record the runtime raises, but naming the image the
+/// throw's type information lives in. Windows' own lookup knows only images it loaded, and
+/// with no image base no catch can match (measured with the test exe).
+unsafe extern "system-unwind" fn cxx_throw(object: usize, info: usize) {
+    let mut base = 0;
+    if info != 0 {
+        base = host().as_ref().and_then(|h| h.mods.iter().find(|m| info >= m.img.base && info < m.img.base + m.img.size).map(|m| m.img.base)).unwrap_or(0);
+        if base == 0 {
+            RtlPcToFileHeader(info, &mut base);
+        }
+    }
+    // Magic of the 2005 throw format, or of a pure-managed throw (attribute bit 8).
+    let magic = if info != 0 && rd::<u32>(info) & 8 != 0 { 0x0199_4000 } else { 0x1993_0520 };
+    RaiseException(0xe06d_7363, 1, 4, [magic, object, info, base].as_ptr());
+}
+
+fn wide(p: *const u16) -> String {
+    let n = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, n) })
+}
+fn narrow(p: *const u8) -> String {
+    String::from_utf8_lossy(cstr(p as usize)).into_owned()
+}
+
+/// A load the game asks for at run time: ours, mapped by us, or Windows' (None).
+fn load_runtime(name: &str, flags: u32) -> Option<usize> {
+    if flags & 0x62 != 0 {
+        return None; // as data or as an image resource: Windows' own business
+    }
+    let dll = norm(name);
+    let r = {
+        let mut g = host();
+        let h = g.as_mut()?;
+        if h.is_console(&dll) {
+            Some(h.pseudo(&dll))
+        } else if let Some(m) = h.mods.iter().find(|m| m.name == dll) {
+            Some(m.img.base)
+        } else if let Some(path) = Host::is_game_dll(&dll) {
+            Some(h.map_dll(&dll, &path).unwrap_or_else(|e| crate::stop_now(&format!("host: map {dll}: {e}"))).img.base)
+        } else {
+            None
+        }
+    };
+    if CENSUS.load(Ordering::Relaxed) {
+        log!("census load {name} -> {}", if r.is_some() { "ours" } else { "windows" });
+    }
+    start_pending();
+    r
+}
+
+unsafe extern "system" fn load_library_ex_w(name: *const u16, file: isize, flags: u32) -> usize {
+    if name.is_null() {
+        return LoadLibraryExW(name, file, flags);
+    }
+    load_runtime(&wide(name), flags).unwrap_or_else(|| LoadLibraryExW(name, file, flags))
+}
+unsafe extern "system" fn load_library_ex_a(name: *const u8, file: isize, flags: u32) -> usize {
+    if name.is_null() {
+        return LoadLibraryExA(name, file, flags);
+    }
+    load_runtime(&narrow(name), flags).unwrap_or_else(|| LoadLibraryExA(name, file, flags))
+}
+unsafe extern "system" fn load_library_w(name: *const u16) -> usize {
+    load_library_ex_w(name, 0, 0)
+}
+unsafe extern "system" fn load_library_a(name: *const u8) -> usize {
+    load_library_ex_a(name, 0, 0)
+}
+
+fn handle_of(name: &str) -> Option<usize> {
+    let dll = norm(name);
+    let mut g = host();
+    let h = g.as_mut()?;
+    if let Some(m) = h.mods.iter().find(|m| m.name == dll) {
+        return Some(m.img.base);
+    }
+    h.is_console(&dll).then(|| h.pseudo(&dll))
+}
+unsafe extern "system" fn get_module_handle_w(name: *const u16) -> usize {
+    if name.is_null() {
+        return EXE_BASE.load(Ordering::Relaxed);
+    }
+    handle_of(&wide(name)).unwrap_or_else(|| GetModuleHandleW(name))
+}
+unsafe extern "system" fn get_module_handle_a(name: *const u8) -> usize {
+    if name.is_null() {
+        return EXE_BASE.load(Ordering::Relaxed);
+    }
+    handle_of(&narrow(name)).unwrap_or_else(|| GetModuleHandleA(name))
+}
+
+/// The file a handle of ours stands for: the game's exe for no handle, as Windows would say.
+fn path_of(m: usize) -> Option<PathBuf> {
+    let g = host();
+    let h = g.as_ref()?;
+    let m = if m == 0 { EXE_BASE.load(Ordering::Relaxed) } else { m };
+    if let Some(md) = h.module(m) {
+        return Some(md.path.clone());
+    }
+    h.pseudo.iter().find(|(_, &v)| v == m).map(|(n, _)| paths::game_dir().join(n))
+}
+/// GetModuleFileName's contract: copy what fits with its terminator, return the length
+/// without it, or the buffer size and ERROR_INSUFFICIENT_BUFFER when cut.
+fn put_name<T: Copy + Default>(src: &[T], buf: *mut T, n: u32) -> u32 {
+    let n = n as usize;
+    if n == 0 {
+        unsafe { SetLastError(122) };
+        return 0;
+    }
+    let k = src.len().min(n - 1);
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr(), buf, k);
+        *buf.add(k) = T::default();
+    }
+    if k < src.len() {
+        unsafe { SetLastError(122) };
+        return n as u32;
+    }
+    unsafe { SetLastError(0) };
+    k as u32
+}
+unsafe extern "system" fn get_module_file_name_w(m: usize, buf: *mut u16, n: u32) -> u32 {
+    match path_of(m) {
+        Some(p) => put_name(&p.to_string_lossy().encode_utf16().collect::<Vec<u16>>(), buf, n),
+        None => GetModuleFileNameW(m, buf, n),
+    }
+}
+unsafe extern "system" fn get_module_file_name_a(m: usize, buf: *mut u8, n: u32) -> u32 {
+    match path_of(m) {
+        Some(p) => put_name(p.to_string_lossy().as_bytes(), buf, n),
+        None => GetModuleFileNameA(m, buf, n),
+    }
+}
+unsafe extern "system" fn free_library(m: usize) -> i32 {
+    if path_of(m).is_some() { 1 } else { FreeLibrary(m) }
+}
+
+unsafe extern "system" fn get_proc_address(m: usize, name: *const u8) -> usize {
+    let name_s = if (name as usize) < 0x10000 { format!("#{}", name as usize) } else { narrow(name) };
+    let mut g = host();
+    let Some(h) = g.as_mut() else { return GetProcAddress(m, name) };
+    let (dll, a) = if let Some(md) = h.module(m) {
+        let a = match md.img.export(&name_s) {
+            Some(Ok(a)) => a,
+            Some(Err(fwd)) => match fwd.split_once('.') {
+                Some((d, n)) => h.resolve(&norm(d), n).0,
+                None => 0,
+            },
+            None => 0,
+        };
+        (md.name.clone(), a)
+    } else if let Some((dll, _)) = h.pseudo.iter().find(|(_, &v)| v == m).map(|(d, v)| (d.clone(), *v)) {
+        let a = h.resolve(&dll, &name_s).0;
+        (dll, a)
+    } else if let Some(&(_, f)) = OVERRIDES.iter().find(|(n, _)| *n == name_s) {
+        ("windows".into(), f())
+    } else {
+        drop(g);
+        return GetProcAddress(m, name);
+    };
+    let pseudo = h.pseudo.values().any(|&v| v == m);
+    if a == 0 && !pseudo {
+        SetLastError(127);
+        return 0;
+    }
+    if a != 0 && !(h.census && executable(a)) {
+        return a;
+    }
+    let key = (dll.clone(), name_s.clone());
+    if let Some(&t) = h.made.get(&key) {
+        return t;
+    }
+    if a == 0 {
+        log!("host: GetProcAddress {dll}!{name_s}: UNWRITTEN");
+    }
+    let t = h.thunk(&dll, &name_s, a, 0);
+    h.made.insert(key, t);
+    t
+}
+
+// The console profile (PLAN section 3): the game reads ConsoleMode under HKLM's OEM key and
+// takes its profile from it. 0x64 is the Series X (GDK XSystemDeviceType 7).
+// exe: X-20..X-27 (lane X, verified; request A-01). Never passed to the real registry.
+const OEM_KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\OEM";
+static PROFILE_KEY: u8 = 0;
+static PROFILE_ASKED: crate::Counter = crate::Counter::new("host: console profile asked (answered Series X)");
+
+fn profile_key() -> usize {
+    &PROFILE_KEY as *const u8 as usize
+}
+#[link(name = "advapi32", kind = "raw-dylib")]
+extern "system" {
+    fn RegOpenKeyW(key: usize, sub: *const u16, out: *mut usize) -> i32;
+    fn RegQueryValueExW(key: usize, name: *const u16, reserved: *mut u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> i32;
+    fn RegCloseKey(key: usize) -> i32;
+}
+unsafe extern "system" fn reg_open_key_w(key: usize, sub: *const u16, out: *mut usize) -> i32 {
+    if key as u32 == 0x8000_0002 && !sub.is_null() && wide(sub).trim_end_matches('\\').eq_ignore_ascii_case(OEM_KEY) {
+        *out = profile_key();
+        return 0;
+    }
+    RegOpenKeyW(key, sub, out)
+}
+unsafe extern "system" fn reg_query_value_ex_w(key: usize, name: *const u16, r: *mut u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> i32 {
+    if key != profile_key() {
+        return RegQueryValueExW(key, name, r, kind, data, size);
+    }
+    if name.is_null() || !wide(name).eq_ignore_ascii_case("ConsoleMode") {
+        crate::stub!("host: a value under the OEM key other than ConsoleMode");
+        return 2;
+    }
+    if PROFILE_ASKED.hit() == 1 {
+        log!("host: console profile asked: answered Series X (ConsoleMode 0x64)");
+    }
+    if !kind.is_null() {
+        *kind = 4;
+    }
+    if !data.is_null() {
+        if size.is_null() || *size < 4 {
+            if !size.is_null() {
+                *size = 4;
+            }
+            return 234;
+        }
+        wr(data as usize, 0x64u32);
+    }
+    if !size.is_null() {
+        *size = 4;
+    }
+    0
+}
+unsafe extern "system" fn reg_close_key(key: usize) -> i32 {
+    if key == profile_key() { 0 } else { RegCloseKey(key) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_normalised() {
+        assert_eq!(norm(r"C:\x\XMem.DLL"), "xmem.dll");
+        assert_eq!(norm("kernel32"), "kernel32.dll");
+    }
+
+    #[test]
+    fn the_tls_stand_in_is_a_valid_dll_with_its_template() {
+        let f = tls_dll(&[1, 2, 3], 16, 0x0050_0000);
+        let dir = std::env::temp_dir().join(format!("victory-tls-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.dll");
+        std::fs::write(&p, &f).unwrap();
+        let w: Vec<u16> = p.to_string_lossy().encode_utf16().chain([0]).collect();
+        let h = unsafe { LoadLibraryExW(w.as_ptr(), 0, 0) };
+        assert_ne!(h, 0, "error {}", unsafe { GetLastError() });
+        // The loader gave it a slot and filled it from the template, on this thread and on
+        // one made later.
+        let idx: u32 = rd(h + TLS_INDEX_RVA);
+        assert_ne!(idx, u32::MAX, "the loader never set the index");
+        let block = move || -> [u8; 3] {
+            let teb: usize;
+            unsafe { std::arch::asm!("mov {}, gs:[0x30]", out(reg) teb) };
+            rd(rd::<usize>(rd::<usize>(teb + 0x58) + 8 * idx as usize))
+        };
+        assert_eq!(block(), [1, 2, 3]);
+        assert_eq!(std::thread::spawn(block).join().unwrap(), [1, 2, 3]);
+    }
+}

@@ -16,6 +16,11 @@ pub fn game_dir() -> PathBuf {
     from_env("VICTORY_GAME", "My Xbox Build (Extracted)")
 }
 
+/// The game's exe. `VICTORY_EXE` overrides (the tests map an exe of their own).
+pub fn exe() -> PathBuf {
+    env::var_os("VICTORY_EXE").map(PathBuf::from).unwrap_or_else(|| game_dir().join("game_scarlett_master.exe"))
+}
+
 /// Game-derived data our code loads at run time: one file per crate, named
 /// `<crate>.<what>.txt` or `.bin`. `VICTORY_SITES` overrides.
 pub fn sites_dir() -> PathBuf {
