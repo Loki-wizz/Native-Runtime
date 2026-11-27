@@ -298,3 +298,29 @@ fn tally_refusals_of_a_program() {
         eprintln!("{n:5}  {k}");
     }
 }
+
+#[test]
+fn lane_reads_and_writes_bit_counts_and_wide_shifts() {
+    // v1 = lane id. s2 = 5 ; v_readlane_b32 s3, v1, s2 ; v_writelane_b32 v4, s2, 7 ;
+    // v_mbcnt_lo_u32_b32 v5, -1, 0 ; s_bcnt1_i32_b32 s6, 0xcccccccc ; s_cmpk_gt_u32 s6, 15 ;
+    // v_lshlrev_b64 v[8:9], 36, v[1:2] (v2 = 0) ; s_pack_lh_b32_b16 s7, s2, 0xabcd1234
+    let mut p = vec![sop1("s_mov_b32", 2, 128 + 5)];
+    p.extend(vop3("v_readlane_b32", 3, [V + 1, 2, 0]));
+    p.extend(vop3("v_writelane_b32", 4, [2, 128 + 7, 0]));
+    p.extend(vop3("v_mbcnt_lo_u32_b32", 5, [193, 128, 0]));
+    p.extend([sop1("s_bcnt1_i32_b32", 6, 255), 0xcccc_cccc, 0xb000_0000 | op(Enc::Sopk, "s_cmpk_gt_u32") << 23 | 6 << 16 | 15]);
+    p.extend(vop3("v_lshlrev_b64", 8, [128 + 36, V + 1, 0]));
+    p.extend([sop2("s_pack_lh_b32_b16", 7, 2, 255), 0xabcd_1234, sopp("s_endpgm", 0)]);
+    let mut w = Wave::new(32);
+    for l in 0..32 {
+        w.v[1][l] = l as u32;
+    }
+    w.set_mask(EXEC, 0xffff_fff0);
+    let d = exec_prog(&p, w);
+    assert_eq!(d.wave.s[3], 5, "readlane ignores exec");
+    assert_eq!((d.wave.v[4][7], d.wave.v[4][8]), (5, 0), "writelane writes lane 7 only");
+    assert_eq!((d.wave.v[5][4], d.wave.v[5][20]), (4, 20), "mbcnt of all ones: the lane's position");
+    assert_eq!((d.wave.s[6], d.wave.scc), (16, true));
+    assert_eq!((d.wave.v[8][6], d.wave.v[9][6]), (0, 6 << 4), "6 << 36");
+    assert_eq!(d.wave.s[7], 0xabcd_0005);
+}

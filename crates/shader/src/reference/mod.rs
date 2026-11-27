@@ -662,6 +662,27 @@ fn salu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                     let a = src(w, i, d, 0)? as i32;
                     sdst(w, d, a.wrapping_mul(imm) as u32)?;
                 }
+                // S_CMPK_*: SCC = S0 (the SDST field read as a source) OP SIMM16, sign-extended
+                // for the _I32 forms, zero-extended for _U32.
+                n if n.starts_with("s_cmpk_") => {
+                    let a = src(w, i, d, 0)?;
+                    let (x, ui, ii) = (a as i32, i.f(15, 0), imm);
+                    w.scc = match n {
+                        "s_cmpk_eq_i32" => x == ii,
+                        "s_cmpk_lg_i32" => x != ii,
+                        "s_cmpk_gt_i32" => x > ii,
+                        "s_cmpk_ge_i32" => x >= ii,
+                        "s_cmpk_lt_i32" => x < ii,
+                        "s_cmpk_le_i32" => x <= ii,
+                        "s_cmpk_eq_u32" => a == ui,
+                        "s_cmpk_lg_u32" => a != ui,
+                        "s_cmpk_gt_u32" => a > ui,
+                        "s_cmpk_ge_u32" => a >= ui,
+                        "s_cmpk_lt_u32" => a < ui,
+                        "s_cmpk_le_u32" => a <= ui,
+                        _ => return refuse("not executed yet"),
+                    };
+                }
                 "s_cmovk_i32" => {
                     if w.scc {
                         sdst(w, d, imm as u32)?
@@ -718,6 +739,32 @@ fn salu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                     sdst64(w, d, r)?
                 }
                 "s_brev_b32" => sdst(w, d, src(w, i, s0, 0)?.reverse_bits())?,
+                "s_bcnt1_i32_b32" => {
+                    let r = src(w, i, s0, 0)?.count_ones();
+                    w.scc = r != 0;
+                    sdst(w, d, r)?
+                }
+                "s_bcnt1_i32_b64" => {
+                    let r = src64(w, i, s0)?.count_ones();
+                    w.scc = r != 0;
+                    sdst(w, d, r)?
+                }
+                "s_ff1_i32_b32" => {
+                    let x = src(w, i, s0, 0)?;
+                    sdst(w, d, if x == 0 { u32::MAX } else { x.trailing_zeros() })?
+                }
+                // S_ANDN2_WREXEC_B32/B64: EXEC = S0 & ~EXEC; D = EXEC; SCC = EXEC != 0.
+                "s_andn2_wrexec_b32" | "s_andn2_wrexec_b64" => {
+                    if name.ends_with("_b64") != wide {
+                        return refuse(format!("{name} in a {}-lane wave", w.lanes));
+                    }
+                    let s = if wide { src64(w, i, s0)? } else { src(w, i, s0, 0)? as u64 };
+                    let e = s & !w.exec();
+                    w.set_mask(EXEC, e);
+                    w.scc = w.exec() != 0;
+                    let e = w.exec();
+                    if wide { sdst64(w, d, e)? } else { sdst(w, d, e as u32)? }
+                }
                 // S_WQM_B32/B64: each bit of a quad is set when any bit of that quad is set.
                 "s_wqm_b32" | "s_wqm_b64" => {
                     let x = if name.ends_with("64") { src64(w, i, s0)? } else { src(w, i, s0, 0)? as u64 };
@@ -748,6 +795,10 @@ fn salu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                     "s_nand_b64" => !(a & b),
                     "s_nor_b64" => !(a | b),
                     "s_xnor_b64" => !(a ^ b),
+                    "s_bfm_b64" => {
+                        let (a, b) = (src(w, i, c0, 0)? & 63, src(w, i, c1, 0)? & 63);
+                        return sdst64(w, d, ((1u64 << a).wrapping_sub(1)) << b);
+                    }
                     "s_cselect_b64" => {
                         sdst64(w, d, if w.scc { a } else { b })?;
                         return Ok(());
@@ -814,6 +865,16 @@ fn salu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                 "s_max_i32" => (x.max(y) as u32, Some(x > y)),
                 "s_cselect_b32" => {
                     sdst(w, d, if w.scc { a } else { b })?;
+                    return Ok(());
+                }
+                "s_mul_hi_u32" => {
+                    sdst(w, d, ((a as u64 * b as u64) >> 32) as u32)?;
+                    return Ok(());
+                }
+                "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
+                    let lo = if name == "s_pack_hh_b32_b16" { a >> 16 } else { a & 0xffff };
+                    let hi = if name == "s_pack_ll_b32_b16" { b & 0xffff } else { b >> 16 };
+                    sdst(w, d, hi << 16 | lo)?;
                     return Ok(());
                 }
                 "s_bfm_b32" => {
@@ -930,6 +991,39 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         let d = if i.enc == Enc::Vop1 { i.f(24, 17) } else { i.f(7, 0) };
         return sdst(w, d, v);
     }
+    // V_READLANE_B32 / V_WRITELANE_B32: one lane, S1 % wave size, ignoring exec.
+    if name == "v_readlane_b32" || name == "v_writelane_b32" {
+        let lane = (src(w, i, srcs[1], 0)? % w.lanes) as usize;
+        if name == "v_readlane_b32" {
+            let v = src(w, i, srcs[0], lane)?;
+            return sdst(w, i.f(7, 0), v);
+        }
+        let v = src(w, i, srcs[0], 0)?;
+        w.v[dst as usize][lane] = v;
+        return Ok(());
+    }
+    // V_LSHLREV_B64 / V_LSHRREV_B64 / V_ASHRREV_I64: D.u64 = S1.u64 shifted by S0[5:0].
+    if matches!(name, "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64") {
+        let exec = w.exec();
+        for lane in 0..w.lanes as usize {
+            if exec >> lane & 1 == 0 {
+                continue;
+            }
+            let k = src(w, i, srcs[0], lane)? & 63;
+            let x = match srcs[1] {
+                c @ 256..=510 => w.v[(c - 256) as usize][lane] as u64 | (w.v[(c - 255) as usize][lane] as u64) << 32,
+                c => src64(w, i, c)?,
+            };
+            let r = match name {
+                "v_lshlrev_b64" => x << k,
+                "v_lshrrev_b64" => x >> k,
+                _ => ((x as i64) >> k) as u64,
+            };
+            w.v[dst as usize][lane] = r as u32;
+            w.v[dst as usize + 1][lane] = (r >> 32) as u32;
+        }
+        return Ok(());
+    }
     let exec = w.exec();
     let mut mask_out = 0u64;
     let mut out = [0u32; 64];
@@ -1045,6 +1139,10 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             "v_mul_hi_u32" => ((r(0)? as u64 * r(1)? as u64) >> 32) as u32,
             "v_mul_u32_u24" => (r(0)? & 0xff_ffff).wrapping_mul(r(1)? & 0xff_ffff),
             "v_mul_i32_i24" => ((r(0)? << 8) as i32 >> 8).wrapping_mul((r(1)? << 8) as i32 >> 8) as u32,
+            // V_MBCNT_LO/HI_U32_B32: S1 plus the bits of S0 below this lane (low or high half).
+            "v_mbcnt_lo_u32_b32" => r(1)?.wrapping_add((r(0)? & ((1u64 << lane) - 1) as u32).count_ones()),
+            "v_mbcnt_hi_u32_b32" => r(1)?.wrapping_add((r(0)? & (((1u128 << lane) - 1) >> 32) as u32).count_ones()),
+            "v_bcnt_u32_b32" => r(1)?.wrapping_add(r(0)?.count_ones()),
             "v_bfm_b32" => (((1u64 << (r(0)? & 31)) - 1) << (r(1)? & 31)) as u32,
             "v_bfe_u32" => bfe(r(0)?, r(1)?, r(2)? & 31, false),
             "v_bfe_i32" => bfe(r(0)?, r(1)?, r(2)? & 31, true), // inferred: the sign extension
