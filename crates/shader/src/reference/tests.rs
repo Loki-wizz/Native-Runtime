@@ -200,3 +200,73 @@ fn buffer_loads_fetch_typed_vertices_and_range_check() {
     assert_eq!((v(5, 5), v(6, 5)), (0, 1.0f32.to_bits()), "out of range: 0, but dst_sel 1 still gives 1");
     assert_eq!((v(7, 0), v(7, 1), v(7, 2)), (0x0403_0201, 0x3f80_0000, 0), "raw: dwords at 4 and 8; 12 + 4 > 12 bytes is out");
 }
+
+#[test]
+fn interpolation_reads_parameters_and_interpolates() {
+    // m0 = 0 ; v_interp_mov_f32 v1, p0, attr1.z ; v_interp_p1_f32 v2, v0, attr0.x ;
+    // v_interp_p2_f32 v2, v3, attr0.x ; s_endpgm  (v0 = I, v3 = J)
+    let vintrp = |o: u32, vdst: u32, attr: u32, chan: u32, vsrc: u32| 0xc800_0000 | vdst << 18 | o << 16 | attr << 10 | chan << 8 | vsrc;
+    let p = [sop1("s_mov_b32", M0, 128), vintrp(2, 1, 1, 2, 2), vintrp(0, 2, 0, 0, 0), vintrp(1, 2, 0, 0, 3), sopp("s_endpgm", 0)];
+    let mut mem = Memory::default();
+    let b = |x: f32| x.to_bits();
+    mem.params = vec![[[b(1.0), b(2.0), b(4.0)], [0; 3], [0; 3], [0; 3]], [[0; 3], [0; 3], [b(7.5), b(0.5), b(0.25)], [0; 3]]];
+    let mut w = Wave::new(32);
+    (w.v[0][0], w.v[3][0]) = (b(0.25), b(0.5));
+    let mut words = p.to_vec();
+    words.push(isa::S_CODE_END);
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let d = run(&code, w.clone(), &mem, 100).unwrap();
+    assert_eq!(d.wave.v[1][0], b(7.5), "mov p0");
+    assert_eq!(d.wave.v[2][0], b(1.0 + 2.0 * 0.25 + 4.0 * 0.5), "P0 + P10 I + P20 J");
+    w.s[M0 as usize] = 1 << 16;
+    let mut q = p;
+    q[0] = vop1("v_mov_b32", 9, 128);
+    let code = isa::decode(&q.iter().chain([&isa::S_CODE_END]).flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    assert!(run(&code, w, &mem, 100).err().unwrap().contains("new_prim_mask"));
+}
+
+#[test]
+fn whole_quad_mode_fills_each_touched_quad() {
+    // exec = 0x0000_0000_8000_0012 -> s_wqm_b64 exec, exec -> 0x0000_0000_f000_00ff
+    let p = [sop1("s_wqm_b64", EXEC, EXEC), sopp("s_endpgm", 0)];
+    let mut w = Wave::new(64);
+    w.set_mask(EXEC, 0x8000_0012);
+    let d = exec_prog(&p, w);
+    assert_eq!((d.wave.exec(), d.wave.scc), (0xf000_00ff, true));
+}
+
+#[test]
+fn point_sampling_reads_texels_through_t_and_s_descriptors() {
+    let mimg = |n: &str, dmask: u32, vdata: u32, vaddr: u32| {
+        let o = op(Enc::Mimg, n);
+        [0xf000_0000 | (o & 0x7f) << 18 | o >> 7 | 1 << 15 | dmask << 8 | 1 << 3, 12 / 4 << 21 | 8 / 4 << 16 | vdata << 8 | vaddr]
+    };
+    let mut p = vec![];
+    p.extend(mimg("image_sample_lz", 0b1010, 10, 0)); // G, A of texel (u, v) = (v0, v1)
+    p.extend(mimg("image_sample_c_lz", 0b0001, 12, 2)); // ref v2, (u, v) = (v3, v4)
+    p.push(sopp("s_endpgm", 0));
+    let mut w = Wave::new(32);
+    // T#: base 0x8000, format 56 (8_8_8_8_UNORM), 4 x 2 texels, dst_sel RGBA, linear, 2D.
+    let (wm1, hm1) = (3u32, 1u32);
+    w.s[8..12].copy_from_slice(&[0x80, 56 << 20 | (wm1 & 3) << 30, wm1 >> 2 | hm1 << 14 | 1 << 31, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 9 << 28]);
+    // S#: x wraps (0), y clamps to the last texel (2), compare LESS (1), point filters.
+    w.s[12..16].copy_from_slice(&[2 << 3 | 1 << 12, 0, 0, 0]);
+    let mut mem = Memory::default();
+    mem.map(0x8000, (0..8u32).flat_map(|t| [t as u8 * 16, t as u8 * 16 + 1, 0, 0xff - t as u8]).collect());
+    let b = |x: f32| x.to_bits();
+    // lane 0: texel (1, 0); lane 1: u = 1.125 wraps to x 0, v = 7.0 clamps to row 1.
+    (w.v[0][0], w.v[1][0], w.v[0][1], w.v[1][1]) = (b(0.375), b(0.25), b(1.125), b(7.0));
+    // PCF: red of texel (2, 1) = 6 * 16 / 255; lane 0 ref below it, lane 1 above it.
+    for l in 0..2 {
+        (w.v[3][l], w.v[4][l]) = (b(0.625), b(0.75));
+    }
+    (w.v[2][0], w.v[2][1]) = (b(0.3), b(0.4));
+    let mut words = p.clone();
+    words.push(isa::S_CODE_END);
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let d = run(&code, w, &mem, 100).unwrap();
+    let u = |x: u32| (x as f32 / 255.0).to_bits();
+    assert_eq!((d.wave.v[10][0], d.wave.v[11][0]), (u(17), u(254)), "texel 1: G = 17, A = 254");
+    assert_eq!((d.wave.v[10][1], d.wave.v[11][1]), (u(4 * 16 + 1), u(255 - 4)), "x wraps to 0, y clamps to 1: texel 4");
+    assert_eq!((d.wave.v[12][0], d.wave.v[12][1]), (b(1.0), b(0.0)), "0.3 < 96/255 passes, 0.4 does not");
+}
