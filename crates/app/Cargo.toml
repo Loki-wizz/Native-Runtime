@@ -1,0 +1,18 @@
+[package]
+name = "app"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "victory-native"
+path = "src/main.rs"
+
+[dependencies]
+host.workspace = true
+sys.workspace = true
+mem.workspace = true
+gfx.workspace = true
+shader.workspace = true
+rt.workspace = true
+stream.workspace = true

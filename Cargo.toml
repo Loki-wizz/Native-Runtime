@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = ["crates/host", "crates/sys", "crates/mem", "crates/gfx", "crates/shader", "crates/rt", "crates/stream", "crates/app"]
+
+[workspace.package]
+edition = "2021"
+publish = false
+
+# The whole allowed third-party list. Ask the orchestrator before adding to it.
+[workspace.dependencies]
+windows = "0.62.2"
+host = { path = "crates/host" }
+sys = { path = "crates/sys" }
+mem = { path = "crates/mem" }
+gfx = { path = "crates/gfx" }
+shader = { path = "crates/shader" }
+rt = { path = "crates/rt" }
+stream = { path = "crates/stream" }
+
+# Release speed with checks and symbols: runs are judged on steps 1-3 and 5 only (PLAN 17.4).
+[profile.diag]
+inherits = "release"
+debug = true
+debug-assertions = true
+overflow-checks = true

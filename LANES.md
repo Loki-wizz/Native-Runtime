@@ -1,0 +1,38 @@
+# Working rules for every lane
+
+The plan is `C:\Claude\Victory 30FPS Playable\scratch\port\PLAN.md`. It is final. Read it in full, word for word, before anything else, then your own section and your think-tank page (plan section 13, step 2), as facts about the game only. A problem found while building is fixed inside the plan; only a measured fact reopens a decision, and that goes to the orchestrator.
+
+## The train
+- `main` is the train. Only the orchestrator merges into it.
+- You work in your own worktree on your own branch (`lane/<letter>-<name>`), and you commit there. Small commits that build: `cargo check --workspace --offline` and your crate's tests pass before each one.
+- When a piece is ready, message the orchestrator with the commit hash and one line on what it proves. The orchestrator reviews `git diff main...<your branch>`, merges, and checks the workspace. After a merge, `git merge main` into your branch before going on.
+- You own your crate's folder. A change in another lane's crate, in `host`'s public items, in `Cargo.toml` at the root or in this file is a request to the orchestrator, not an edit.
+- Message the orchestrator only with a commit, a blocker, or a fact that changes another lane's piece.
+
+## The seam
+- `host` owns the log (`host::log!`), the stop-and-count facility (`host::stub!`, `host::stop!`, `host::Counter`), the paths (`host::paths`) and the import binder. The other six crates depend on `host` and never on each other unless the orchestrator adds the edge.
+- Each crate answers console-only imports through `pub fn exports() -> host::Exports`. `app` hands the tables to `host::run`.
+- Anything not written yet is `host::stub!("crate: name")` if the game survives it, `host::stop!("crate: name")` if it does not. Never a silent zero or a silent success. A zero in a log counts only beside a `Counter` that can fire.
+- Nothing of ours refuses the game for a capacity of ours: it grows, and a `Counter` counts the growth.
+
+## What never enters this repository
+- Game files, bytes from them, decompiler output, byte patterns, addresses or offsets in the game's code or data. Not in code, comments, tests or commit messages.
+- Game-derived data our code needs at run time (patch sites with their hashes, addresses, constant tables carried over as data) lives in `host::paths::sites_dir()`, one file per crate, loaded at run time. Notes go in `scratch\port\`.
+- Code from the old layer or any downloaded project: not as a dependency, a copy or a design reference. The single exception is plan rule 1(b), which names its files.
+- Nothing is pushed or published.
+
+## Third-party crates
+The allowed list is `[workspace.dependencies]` in the root `Cargo.toml`: today the `windows` crate only (Microsoft's bindings), with the features your crate needs. Ask before adding one. Builds are `--offline`.
+
+## Tools and sources of truth
+- The game's exe, DLLs and data in `host::paths::game_dir()`, read with the tools in `C:\Claude\tools` as `scratch\review\re-tools-setup.md` describes: GhidraMCP on `127.0.0.1:8089` (the exe) and `8090` (the DLLs) through `curl.exe`, only endpoints whose `/mcp/schema` entry is read-only; `x64dis`; the static tools.
+- Windows and Direct3D 12 as documented. The measured facts in plan section 3: do not re-derive them.
+- Do not read or search the old work: any `wt-*` folder, `victory-fork`, `ztrx*`, `build-play`, `sdk`. Do not search from the project root (it times out); search the folder you mean.
+
+## The card and the game
+- Only the orchestrator launches the game or touches the graphics card. Your tests run on the processor or on the software renderer (WARP). When you need the card, hand the orchestrator a probe command.
+- You may map the exe and bind its imports in a test. You never call its entry point.
+
+## Habits
+- No `cargo fmt`. No subagents. No planning or analysis documents unless asked: findings that other lanes need go in one page of yours under `scratch\port\`.
+- Speed claims come from release builds in the same camera view, measured by the orchestrator.
