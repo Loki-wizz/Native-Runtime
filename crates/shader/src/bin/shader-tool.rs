@@ -464,12 +464,14 @@ fn lift(out: &str) -> Result<(), String> {
     let sites = Sites::load(&host::paths::sites_dir().join("shader.pack.txt"))?;
     let tag = sites.get("priv_tag")? as u16;
     let mut envs: std::collections::HashMap<String, shader::lift::Env> = Default::default();
+    let mut hash_of: std::collections::HashMap<String, String> = Default::default();
     for l in std::fs::read_to_string(dir.join("index.tsv")).map_err(|e| e.to_string())?.lines().skip(1) {
         let f: Vec<&str> = l.split('\t').collect();
         let Ok(d) = std::fs::read(dir.join("containers").join(format!("{}.dxbc", f[6]))) else { continue };
         let rootsig = shader::container::chunk(&d, b"PRIV").and_then(|c| shader::rootsig::decode(c, tag).ok());
         let psv_inputs = shader::container::chunk(&d, b"PSV0").and_then(|c| shader::sig::psv(c).ok()).map(|p| p.inputs);
         envs.insert(f[0].to_string(), shader::lift::Env { rootsig, psv_inputs });
+        hash_of.insert(f[0].to_string(), f[6].to_string());
     }
     let no_env = shader::lift::Env::default();
     for d in ["hlsl", "dxil"] {
@@ -542,6 +544,27 @@ fn lift(out: &str) -> Result<(), String> {
         per.push_str(&format!("{}\t{}\t{res}\n", progs[*k].0, progs[*k].1.stage));
     }
     std::fs::write(dir.join("lift.tsv"), per).map_err(|e| e.to_string())?;
+    // Runtime lookup check: a lifted program's own container must lead back to it.
+    let (mut back, mut other, mut none) = (0, 0, 0);
+    for (k, r) in &results {
+        if r.is_err() {
+            continue;
+        }
+        let key = &progs[*k].0;
+        let h = envs.contains_key(key.as_str());
+        let lh = hash_of.get(key.as_str()).cloned();
+        let Some(c) = lh.filter(|_| h).and_then(|lh| std::fs::read(dir.join("containers").join(format!("{lh}.dxbc"))).ok()) else {
+            none += 1;
+            continue;
+        };
+        let ks = shader::cache::keys_for(&c);
+        match ks.as_slice() {
+            [x] if x == key => back += 1,
+            _ if ks.contains(key) => other += 1,
+            _ => none += 1,
+        }
+    }
+    host::log!("cache lookup: {back} lifted programs found from their container, {other} share their hash with another program of the stage (refused until D-04), {none} not found");
     let mut o = format!("# Lifter, slice 1 (lane D)
 
 Made by `shader-tool lift`. Regenerate, do not edit.

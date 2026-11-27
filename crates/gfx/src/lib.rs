@@ -24,6 +24,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW, GWL_STYLE, WS_CAPTION};
 
 mod present;
+mod programs;
 mod roots;
 mod stamps;
 mod views;
@@ -336,6 +337,8 @@ struct Pre {
     streamed: AtomicBool,
     /// Committed card resources: the bytes taken from the title's allocation hook at `at` (0: none).
     hooked: AtomicU64,
+    /// Pipelines made without a real one (a program missing, skip mode): what they lack.
+    lacks: OnceLock<programs::Lacks>,
     /// Resources laid over several homes (slot 133, `mem::resource_spans`): one real resource each.
     parts: OnceLock<Vec<Part>>,
     /// Lists: the game's last graphics root signature.
@@ -440,7 +443,7 @@ pub fn restore_compute(game_list: *mut c_void) {
         if !root.is_null() {
             (v.SetComputeRootSignature)(r, real_of(root));
         }
-        if !pipe.is_null() {
+        if !real_of(pipe).is_null() {
             (v.SetPipelineState)(r, real_of(pipe));
         }
     }
@@ -600,7 +603,7 @@ fn build(k: usize) -> Box<[usize]> {
             (25, dev_allocation_info as *const () as usize),
             (61, dev_create_sampler as *const () as usize),
             (74, dev_register_page_pool as *const () as usize),
-            (86, probe_pipeline as *const () as usize),
+            (86, dev_create_pipeline as *const () as usize),
             (41, dev_create_command_signature as *const () as usize),
             (48, dev_create_queue_console as *const () as usize),
             (73, dev_create_list_console as *const () as usize),
@@ -614,6 +617,7 @@ fn build(k: usize) -> Box<[usize]> {
             (18, queue_timestamp_frequency as *const () as usize),
             (32, present::present as *const () as usize),
             (35, queue_execute as *const () as usize),
+            (31, queue_page_mappings as *const () as usize),
         ],
         Kind::Allocator => &[(8, allocator_reset as *const () as usize)],
         Kind::List => &[
@@ -1649,8 +1653,35 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
     }
 }
 
-/// Slot 86 (X-160), until it is written: log the first pipeline stream's subobjects and what its
-/// stage fields point at, then stop.
+// exe: X-160, X-294
+/// Slot 86: (device, stream desc {u64 size, pointer}, IID, out): a graphics pipeline from the
+/// game's Direct3D 12 stream (programs.rs).
+unsafe extern "system" fn dev_create_pipeline(this: *mut c_void, desc: *const [u64; 2], riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    note(Kind::Pipeline, riid);
+    let [size, ptr] = unsafe { *desc };
+    let stream = unsafe { std::slice::from_raw_parts(ptr as *const u8, size as usize) };
+    let root = real_of(u64::from_le_bytes(stream[8..16].try_into().unwrap()) as *mut c_void);
+    let o = match programs::make(unsafe { typed::<ID3D12Device>(this) }, stream, root) {
+        Ok(p) => wrap(Kind::Pipeline, p),
+        Err(lacks) => {
+            let o = wrap_raw(Kind::Pipeline, std::ptr::null_mut());
+            let _ = pre(o as *mut c_void).lacks.set(lacks);
+            o
+        }
+    };
+    unsafe { *out = o as *mut c_void };
+    S_OK
+}
+
+/// The programs a list's current pipeline lacks (skip mode), if it lacks any.
+fn lacking<'a>(list: *mut c_void) -> Option<&'a programs::Lacks> {
+    let p = pre(list).pipeline.load(Relaxed);
+    if p.is_null() { None } else { pre(p).lacks.get() }
+}
+
+#[allow(dead_code)]
+/// Slot 86 (X-160) probe: log the first pipeline stream's subobjects and what its stage fields
+/// point at, then stop.
 unsafe extern "system" fn probe_pipeline(_this: *mut c_void, desc: *const [u64; 2], _riid: *const GUID, _out: *mut *mut c_void) -> HRESULT {
     let [size, ptr] = unsafe { *desc };
     host::log!("gfx: pipeline stream of {size:#x} bytes at {ptr:#x}");
@@ -1940,6 +1971,72 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
     drain();
 }
 
+/// One region of a page-mapping call (X-375): a run of 64 KiB pages in the streaming GPU window.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct PageRegion {
+    va: u64,
+    count: u32,
+    entries: *const [u32; 3],
+}
+const POOL_PAGE: usize = 64 << 10;
+static PAGE_MAPS: host::Counter = host::Counter::new("gfx: streaming pages mapped (copy queue slot 31)");
+static PAGE_UNMAPS: host::Counter = host::Counter::new("gfx: streaming pages unmapped (copy queue slot 31)");
+
+// exe: X-374, X-375
+/// Queue slot 31: (queue, region count, regions, pool address, pool pages, 0), the streamer's page
+/// mappings after each batch it maps on the processor; the return is not read. Each entry maps
+/// one pool page ({1, pool page index, 1}) or unmaps a run ({2, 0, count}) at the next place in
+/// the region. Answered inline through mem, whose map events reach stream (agreed with lanes B, E).
+unsafe extern "system" fn queue_page_mappings(_this: *mut c_void, n: u32, regions: *const PageRegion, pool: u64, _pool_pages: u32, _zero: u64) -> HRESULT {
+    if PAGE_POOL.get().is_none_or(|&(va, _)| va != pool) {
+        host::log!("gfx: page mappings for pool {pool:#x}, registered {:?}", PAGE_POOL.get());
+        host::stop!("gfx: page mappings for a pool slot 74 did not register");
+    }
+    for r in unsafe { params(regions, n) } {
+        let mut va = r.va as usize;
+        let mut run: Vec<u64> = Vec::new();
+        let mut run_va = va;
+        let flush = |run: &mut Vec<u64>, at: usize| {
+            if !run.is_empty() {
+                if !mem::map_pages(at, run) {
+                    host::log!("gfx: mapping {} pool pages at {at:#x} failed", run.len());
+                    host::stop!("gfx: mem refused a streaming page mapping");
+                }
+                PAGE_MAPS.add(run.len() as u64);
+                run.clear();
+            }
+        };
+        for e in unsafe { params(r.entries, r.count) } {
+            match e {
+                [1, idx, 1] => {
+                    let Some(page) = mem::pool_page_number(idx) else {
+                        host::log!("gfx: pool page index {idx} at {va:#x}");
+                        host::stop!("gfx: a page mapping past the streaming pool");
+                    };
+                    if run.is_empty() {
+                        run_va = va;
+                    }
+                    run.push(page);
+                    va += POOL_PAGE;
+                }
+                [2, 0, count] => {
+                    flush(&mut run, run_va);
+                    mem::unmap_pages(va, count as usize * POOL_PAGE / mem::PAGE);
+                    PAGE_UNMAPS.add(count as u64);
+                    va += count as usize * POOL_PAGE;
+                }
+                e => {
+                    host::log!("gfx: page mapping entry {e:?}");
+                    host::stop!("gfx: a page mapping entry of an unknown form");
+                }
+            }
+        }
+        flush(&mut run, run_va);
+    }
+    S_OK
+}
+
 /// A list is recording from its creation or reset until it is submitted.
 fn opened(list: *mut c_void) {
     let mut open = OPEN_LISTS.lock().unwrap();
@@ -2103,6 +2200,9 @@ fn cursor_unmoved(list: *mut c_void) {
 }
 unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, first: u32, first_inst: u32) {
     cursor_unmoved(this);
+    if let Some(l) = lacking(this) {
+        return programs::skipped(l, false);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.DrawInstanced)(r, verts, insts, first, first_inst)
@@ -2110,6 +2210,9 @@ unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, f
 }
 unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: u32, first: u32, base: i32, first_inst: u32) {
     cursor_unmoved(this);
+    if let Some(l) = lacking(this) {
+        return programs::skipped(l, false);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.DrawIndexedInstanced)(r, idx, insts, first, base, first_inst)
@@ -2117,6 +2220,9 @@ unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: 
 }
 unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
     cursor_unmoved(this);
+    if let Some(l) = lacking(this) {
+        return programs::skipped(l, true);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.Dispatch)(r, x, y, z)
@@ -2197,6 +2303,11 @@ unsafe extern "system" fn list_stencil_ref(this: *mut c_void, s: u32) {
 }
 unsafe extern "system" fn list_set_pipeline(this: *mut c_void, p: *mut c_void) {
     pre(this).pipeline.store(p, Relaxed);
+    // A pipeline with no real one (skip mode) leaves the list's real pipeline as it was: every
+    // draw and dispatch until the next pipeline is skipped.
+    if real_of(p).is_null() {
+        return;
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetPipelineState)(r, real_of(p))
