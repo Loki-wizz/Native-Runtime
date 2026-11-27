@@ -1,0 +1,212 @@
+//! Root signatures (agreed with lane D). Every constant buffer is a raw buffer view (views.rs), so
+//! the game's descriptions change before they are serialized:
+//! - a CBV range or root CBV becomes an SRV one at the same register, in its space + CONSTANT_SPACE;
+//! - after the game's parameters come, first, one root constant per table that holds constant
+//!   buffers, in table order, at b0 in REMAINDER_SPACE: the table's host start, so a converted
+//!   shader reads view `i` of the table's remainder at `starts[k] + i`;
+//! - then the remainder table itself, a root SRV at t0 in REMAINDER_SPACE.
+
+use crate::params;
+use crate::views::REMAINDER_SPACE;
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Graphics::Direct3D12::*;
+
+/// Where constant buffers' registers move: CBV b(n) space(s) is SRV t(n) space(s + this).
+pub const CONSTANT_SPACE: u32 = 1000;
+
+/// What a list needs of a root signature we extended.
+#[derive(Default, Debug, PartialEq)]
+pub(crate) struct RootInfo {
+    /// The remainder table's parameter.
+    pub remainder: Option<u32>,
+    /// The table starts' root-constant parameter.
+    pub starts: Option<u32>,
+    /// Per parameter: its place among the starts (the tables that hold constant buffers).
+    pub table: Vec<Option<u32>>,
+}
+
+type Param = (D3D12_ROOT_PARAMETER1, Vec<D3D12_DESCRIPTOR_RANGE1>);
+
+/// Version 1.0 parameters as 1.1 ones, with the flags 1.0 means (everything volatile).
+unsafe fn from_1_0(ps: &[D3D12_ROOT_PARAMETER]) -> Vec<Param> {
+    ps.iter()
+        .map(|p| unsafe {
+            let mut q = D3D12_ROOT_PARAMETER1 { ParameterType: p.ParameterType, ShaderVisibility: p.ShaderVisibility, ..Default::default() };
+            let mut rs = Vec::new();
+            match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    let t = p.Anonymous.DescriptorTable;
+                    rs = params(t.pDescriptorRanges, t.NumDescriptorRanges)
+                        .iter()
+                        .map(|r| D3D12_DESCRIPTOR_RANGE1 {
+                            RangeType: r.RangeType,
+                            NumDescriptors: r.NumDescriptors,
+                            BaseShaderRegister: r.BaseShaderRegister,
+                            RegisterSpace: r.RegisterSpace,
+                            Flags: if r.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER {
+                                D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                            } else {
+                                D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                            },
+                            OffsetInDescriptorsFromTableStart: r.OffsetInDescriptorsFromTableStart,
+                        })
+                        .collect();
+                }
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => q.Anonymous.Constants = p.Anonymous.Constants,
+                _ => {
+                    let d = p.Anonymous.Descriptor;
+                    q.Anonymous.Descriptor = D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: d.ShaderRegister, RegisterSpace: d.RegisterSpace, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE };
+                }
+            }
+            (q, rs)
+        })
+        .collect()
+}
+
+unsafe fn from_1_1(ps: &[D3D12_ROOT_PARAMETER1]) -> Vec<Param> {
+    ps.iter()
+        .map(|p| {
+            let rs = if p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE {
+                let t = unsafe { p.Anonymous.DescriptorTable };
+                unsafe { params(t.pDescriptorRanges, t.NumDescriptorRanges) }
+            } else {
+                Vec::new()
+            };
+            (*p, rs)
+        })
+        .collect()
+}
+
+fn ours(space: u32) {
+    if space >= REMAINDER_SPACE {
+        host::log!("gfx: a game root signature uses register space {space}");
+        host::stop!("gfx: a game root signature in the register spaces gfx adds");
+    }
+}
+
+/// The game's parameters, changed and extended as the module says. The ranges are kept in the
+/// second vector, which must outlive the serialization.
+fn extend(list: Vec<Param>) -> (Vec<D3D12_ROOT_PARAMETER1>, Vec<Vec<D3D12_DESCRIPTOR_RANGE1>>) {
+    let (mut out, mut keep, mut k) = (Vec::new(), Vec::new(), 0u32);
+    for (mut p, mut rs) in list {
+        unsafe {
+            match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    let mut constants = false;
+                    for r in &mut rs {
+                        ours(r.RegisterSpace);
+                        if r.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV {
+                            r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                            r.RegisterSpace += CONSTANT_SPACE;
+                            constants = true;
+                        }
+                    }
+                    k += constants as u32;
+                    p.Anonymous.DescriptorTable = D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: rs.len() as u32, pDescriptorRanges: rs.as_ptr() };
+                    keep.push(rs);
+                }
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => ours(p.Anonymous.Constants.RegisterSpace),
+                t => {
+                    ours(p.Anonymous.Descriptor.RegisterSpace);
+                    if t == D3D12_ROOT_PARAMETER_TYPE_CBV {
+                        p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+                        p.Anonymous.Descriptor.RegisterSpace += CONSTANT_SPACE;
+                    }
+                }
+            }
+        }
+        out.push(p);
+    }
+    if k > 0 {
+        out.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: REMAINDER_SPACE, Num32BitValues: k } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+    }
+    out.push(D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 0, RegisterSpace: REMAINDER_SPACE, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE } },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    });
+    (out, keep)
+}
+
+/// Serialize a game description the module's way (1.0 descriptions go out as 1.1).
+pub(crate) unsafe fn serialize(d: &D3D12_VERSIONED_ROOT_SIGNATURE_DESC, blob: *mut Option<ID3DBlob>, err: *mut Option<ID3DBlob>) -> windows::core::Result<()> {
+    let list = unsafe {
+        match d.Version {
+            D3D_ROOT_SIGNATURE_VERSION_1_0 => from_1_0(&params(d.Anonymous.Desc_1_0.pParameters, d.Anonymous.Desc_1_0.NumParameters)),
+            D3D_ROOT_SIGNATURE_VERSION_1_1 => from_1_1(&params(d.Anonymous.Desc_1_1.pParameters, d.Anonymous.Desc_1_1.NumParameters)),
+            D3D_ROOT_SIGNATURE_VERSION_1_2 => from_1_1(&params(d.Anonymous.Desc_1_2.pParameters, d.Anonymous.Desc_1_2.NumParameters)),
+            v => {
+                host::log!("gfx: root signature version {}", v.0);
+                host::stop!("gfx: a root signature version gfx does not extend");
+            }
+        }
+    };
+    let (ps, _keep) = extend(list);
+    let n = ps.len() as u32;
+    let out = unsafe {
+        match d.Version {
+            D3D_ROOT_SIGNATURE_VERSION_1_2 => {
+                let mut r = d.Anonymous.Desc_1_2;
+                (r.NumParameters, r.pParameters) = (n, ps.as_ptr());
+                D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_2, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_2: r } }
+            }
+            v => {
+                let r = if v == D3D_ROOT_SIGNATURE_VERSION_1_0 {
+                    let o = d.Anonymous.Desc_1_0;
+                    D3D12_ROOT_SIGNATURE_DESC1 { NumStaticSamplers: o.NumStaticSamplers, pStaticSamplers: o.pStaticSamplers, Flags: o.Flags, ..Default::default() }
+                } else {
+                    d.Anonymous.Desc_1_1
+                };
+                let r = D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: n, pParameters: ps.as_ptr(), ..r };
+                D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_1, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: r } }
+            }
+        }
+    };
+    let mut e: Option<ID3DBlob> = None;
+    let r = unsafe { D3D12SerializeVersionedRootSignature(&out, blob, Some(&mut e)) };
+    if let Some(e) = &e {
+        let t = unsafe { std::slice::from_raw_parts(e.GetBufferPointer() as *const u8, e.GetBufferSize()) };
+        host::log!("gfx: root signature serializer says: {}", String::from_utf8_lossy(t).trim_end_matches(' '));
+    }
+    if !err.is_null() {
+        unsafe { *err = e };
+    }
+    r
+}
+
+/// Read back from a serialized signature what the lists need (empty for one we did not extend).
+pub(crate) fn info(blob: &[u8]) -> RootInfo {
+    let mut info = RootInfo::default();
+    unsafe {
+        let mut des = std::ptr::null_mut();
+        if D3D12CreateVersionedRootSignatureDeserializer(blob.as_ptr() as *const _, blob.len(), &ID3D12VersionedRootSignatureDeserializer::IID, &mut des).is_err() {
+            return info;
+        }
+        let des = ID3D12VersionedRootSignatureDeserializer::from_raw(des);
+        let Ok(v) = des.GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1) else { return info };
+        let r = (*v).Anonymous.Desc_1_1;
+        let mut k = 0;
+        for (i, p) in params(r.pParameters, r.NumParameters).iter().enumerate() {
+            let mut constants = false;
+            match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_SRV if p.Anonymous.Descriptor.RegisterSpace == REMAINDER_SPACE => info.remainder = Some(i as u32),
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS if p.Anonymous.Constants.RegisterSpace == REMAINDER_SPACE => info.starts = Some(i as u32),
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    let t = p.Anonymous.DescriptorTable;
+                    constants = params(t.pDescriptorRanges, t.NumDescriptorRanges).iter().any(|r| r.RegisterSpace >= CONSTANT_SPACE);
+                }
+                _ => {}
+            }
+            info.table.push(constants.then(|| {
+                k += 1;
+                k - 1
+            }));
+        }
+    }
+    info
+}

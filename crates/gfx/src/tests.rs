@@ -258,16 +258,43 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob2 = blob2.unwrap();
     let mut root_table: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob2.GetBufferPointer(), blob2.GetBufferSize(), &NO_IID, &mut root_table).is_ok());
-    assert_eq!(pre(root_table).remainder_param.load(Relaxed), 2, "the remainder table follows the game's one parameter");
+    assert_eq!(pre(root_table).root.get(), Some(&roots::RootInfo { remainder: Some(1), starts: None, table: vec![None, None] }), "the remainder table follows the game's one parameter");
     // A constant buffer 4 bytes off the 16-byte line: a raw view, its remainder in the table, carried by a copy.
     let fake = 0x5000_0000_0000usize;
-    mem::set_home(fake, 0x1000, &real_resource(upload).unwrap(), 0);
+    let cbuf = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf, D3D12_RESOURCE_STATE_GENERIC_READ);
+    mem::set_home(fake, 0x1000, &real_resource(cbuf).unwrap(), 0);
     call!(dev, 17, fn(*const (u64, u32), usize), &((fake + 0x104) as u64, 64u32), table + 10 * 32);
     call!(dev, 17, fn(*const (u64, u32), usize), &((fake + 0x200) as u64, 64u32), table + 11 * 32);
     assert_eq!((views::remainder(table + 10 * 32), views::remainder(table + 11 * 32)), (4, 0));
     call!(dev, 24, fn(u32, usize, usize, u32), 1, ring + 4 * 32, table + 10 * 32, 0);
     assert_eq!(views::remainder(ring + 4 * 32), 4, "a descriptor copy carries the remainder");
-    mem::clear_home(fake, 0x1000);
+    // A version 1.0 signature with a table of constant buffers and a root one: both become SRVs in
+    // CONSTANT_SPACE, the table's host start gets a root constant before the remainder table.
+    let cbv_range = D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_CBV, NumDescriptors: 2, ..Default::default() };
+    let cparams = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &cbv_range } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 2, RegisterSpace: 0 } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let rs_cbv = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_0,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_0: D3D12_ROOT_SIGNATURE_DESC { NumParameters: 2, pParameters: cparams.as_ptr(), ..Default::default() } },
+    };
+    let mut blob3: Option<ID3DBlob> = None;
+    assert!(unsafe { ser(&rs_cbv, &mut blob3, std::ptr::null_mut()) }.is_ok());
+    let blob3 = blob3.unwrap();
+    let mut root_cbvs: P = std::ptr::null_mut();
+    assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob3.GetBufferPointer(), blob3.GetBufferSize(), &NO_IID, &mut root_cbvs).is_ok());
+    assert_eq!(pre(root_cbvs).root.get(), Some(&roots::RootInfo { remainder: Some(3), starts: Some(2), table: vec![Some(0), None, None, None] }));
+    let b3 = unsafe { std::slice::from_raw_parts(blob3.GetBufferPointer() as *const u8, blob3.GetBufferSize()) };
+    assert_eq!(roots::info(b3), roots::RootInfo { remainder: Some(3), starts: Some(2), table: vec![Some(0), None, None, None] });
 
     let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
     for frame in 1..=2u64 {
@@ -276,6 +303,9 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         if frame == 2 {
             call!(list, 34, fn(P), root_table);
             call!(list, 36, fn(u32, u64), 0, ring as u64);
+            call!(list, 34, fn(P), root_cbvs);
+            call!(list, 36, fn(u32, u64), 0, (ring + 4 * 32) as u64);
+            call!(list, 42, fn(u32, u64), 1, (fake + 0x200) as u64);
         }
         if frame == 1 {
             call!(list, 33, fn(P), root);
