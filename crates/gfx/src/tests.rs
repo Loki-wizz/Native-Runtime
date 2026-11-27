@@ -65,13 +65,15 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert_eq!(e.dll, "d3d12_xs.dll");
     let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(e.addr) };
     let vm: unsafe extern "system" fn(*const u32) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
-    assert!(unsafe { vm([0u32; 8].as_ptr()) }.is_ok());
+    // The game's order: ConfigureVirtualMemoryX (a 16-byte description) makes the device first.
+    assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
+    let early = device().expect("the device exists before the game creates it");
     let params = [0u8; 0x40];
     let mut dev: P = std::ptr::null_mut();
     assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
     // The game reads this byte in place and skips a device method when it is 0.
     assert_eq!(unsafe { *(dev as *const u8).add(0x18) }, 0);
-    assert!(device().is_some());
+    assert_eq!(device().unwrap(), early, "device creation hands back the device made early");
     assert!(real_device5(dev).is_some());
     assert_eq!(present::window(), window, "the window found at device creation is the game's");
     // QueryInterface answers the device's own family with itself.

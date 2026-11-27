@@ -120,7 +120,7 @@ fn transition(res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_
     }
 }
 
-// exe: C-01#15
+// exe: X-124
 /// One plane of the console's present, as the game fills it (0x48 bytes each).
 #[repr(C)]
 struct Plane {
@@ -132,7 +132,7 @@ struct Plane {
     color_space: u32,
 }
 
-// exe: C-01#15
+// exe: X-124
 /// Queue slot 32: (plane count, planes, parameters).
 pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes: *const u8, _params: *const c_void) -> HRESULT {
     if n == 0 {
@@ -225,7 +225,7 @@ pub(crate) unsafe extern "system" fn schedule_frame_event(_dev: *mut c_void, ty:
     S_OK
 }
 
-// exe: C-01#13
+// exe: X-123
 /// Device slot 80: (event type, timeout in ms, output, flags, token out). The game asks with a
 /// zero timeout only for the next frame's token, and waits with a timeout before it presents:
 /// that wait is the swap chain's frame-latency wait.

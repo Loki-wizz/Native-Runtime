@@ -72,6 +72,22 @@ unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D1
     }
 }
 
+static REAL_DEVICE: OnceLock<ID3D12Device> = OnceLock::new();
+
+/// The one real device, made at the first of the game's two calls that need it: its
+/// ConfigureVirtualMemoryX, which runs before its memory pools are taken (X-74, X-77), or its
+/// device creation.
+fn the_device() -> windows::core::Result<ID3D12Device> {
+    static MAKING: Mutex<()> = Mutex::new(());
+    let _one = MAKING.lock().unwrap();
+    if let Some(d) = REAL_DEVICE.get() {
+        return Ok(d.clone());
+    }
+    let d = make_device()?;
+    let _ = REAL_DEVICE.set(d.clone());
+    Ok(d)
+}
+
 fn make_device() -> windows::core::Result<ID3D12Device> {
     unsafe {
         // Diag builds and tests: the debug layer, its messages into our log (PLAN 16 A).
@@ -137,7 +153,7 @@ fn find_window() -> HWND {
 /// `D3D12XboxCreateDevice(adapter, parameters, riid, device)`. The parameters are the console's
 /// queue ring sizes and debug flags: a PC device has none of them.
 unsafe extern "system" fn create_device(_adapter: *mut c_void, _params: *const c_void, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
-    let dev = match make_device() {
+    let dev = match the_device() {
         Ok(d) => d,
         Err(e) => {
             host::log!("gfx: device creation failed: {e}");
@@ -156,15 +172,23 @@ unsafe extern "system" fn create_device(_adapter: *mut c_void, _params: *const c
 static CONFIGURE_VM: host::Counter = host::Counter::new("gfx: D3D12ConfigureVirtualMemoryX answered (a PC device has no address window to set)");
 
 // exe: C-01#19, X-26, X-74
-/// `D3D12ConfigureVirtualMemoryX(desc)`: sizes the console's GPU address window before memory
-/// is asked for. A PC device has no such window; the address window the game's memory lives in
-/// is `mem`'s. Logged and counted.
+/// `D3D12ConfigureVirtualMemoryX(desc)`: sizes the console's GPU address window just before the
+/// game takes its memory pools, long before it makes its device. A PC device has no such window
+/// (the address window is `mem`'s), but the pools need the real device to be placed at their own
+/// calls, so the device is made here. Logged and counted.
+// ponytail: mem::attach_device(&dev) goes here once lane B's entry point is on main.
 unsafe extern "system" fn configure_virtual_memory(desc: *const u32) -> HRESULT {
     if CONFIGURE_VM.hit() == 1 && !desc.is_null() {
-        let w = unsafe { std::slice::from_raw_parts(desc, 8) };
+        let w = unsafe { std::slice::from_raw_parts(desc, 4) };
         host::log!("gfx: ConfigureVirtualMemoryX {w:x?}");
     }
-    S_OK
+    match the_device() {
+        Ok(_) => S_OK,
+        Err(e) => {
+            host::log!("gfx: device creation at ConfigureVirtualMemoryX failed: {e}");
+            e.code()
+        }
+    }
 }
 
 // exe: C-01#20
@@ -299,9 +323,9 @@ static DEVICE: AtomicPtr<Obj> = AtomicPtr::new(std::ptr::null_mut());
 static DIRECT_QUEUE: AtomicPtr<Obj> = AtomicPtr::new(std::ptr::null_mut());
 
 /// The real device, once the game has made it.
+/// The real device, once made (it may be before the game's own device creation).
 pub fn device() -> Option<ID3D12Device> {
-    let p = DEVICE.load(Acquire);
-    (!p.is_null()).then(|| unsafe { typed::<ID3D12Device>(p as *mut c_void).clone() })
+    REAL_DEVICE.get().cloned()
 }
 /// The real direct queue: the first direct queue the game made.
 pub fn direct_queue() -> Option<ID3D12CommandQueue> {
@@ -824,7 +848,7 @@ unsafe extern "system" fn dev_create_command_signature(this: *mut c_void, desc: 
 
 /// Slot 35: (count, lists, the frame's token, flags). The token and flags are the console's
 /// frame bookkeeping; the lists go to the real queue as they are.
-// exe: C-01#15
+// exe: X-122
 unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const *mut c_void, _token: u64, _flags: u32) {
     let game = unsafe { std::slice::from_raw_parts(lists, n as usize) };
     let real: Vec<*mut c_void> = game.iter().map(|&l| real_of(l)).collect();
@@ -856,7 +880,7 @@ fn opened(list: *mut c_void) {
         open.push(list as usize);
     }
 }
-// exe: C-01#15
+// exe: X-125
 /// Slot 16: Signal(fence, value).
 unsafe extern "system" fn queue_signal(this: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
     unsafe {
