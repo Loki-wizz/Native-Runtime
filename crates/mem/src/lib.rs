@@ -10,14 +10,20 @@
 //!   card heaps at the same address once `gfx` hands down the device (`card`).
 //! Anything outside the table stops loudly.
 
+mod budget;
 mod card;
 mod homes;
 mod pages;
+mod resources;
+mod ring;
 mod streaming;
 
+pub use budget::set_streamed;
 pub use card::{attach_device, write_only_heaps, WINDOW};
 pub use homes::{clear_home, gpu_address, home, set_home, GpuHome};
 pub use pages::{MapEvent, PAGE};
+pub use resources::{resource_made, resource_released, ResourceHome};
+pub use ring::{chunk_handed, ring_address, ring_flush};
 pub use streaming::{on_pool, pool_page, pool_windows, PoolEvent, PoolView, PoolWindows};
 
 use std::ffi::c_void;
@@ -121,6 +127,7 @@ static REGIONS: host::Counter = host::Counter::new("mem: regions made");
 static GONE_UNSEEN: host::Counter = host::Counter::new("mem: regions the game released with its own VirtualFree");
 static PAGE_SIZE_ASKED: host::Counter = host::Counter::new("mem: commits asked on large or 64 KiB pages, served on 4 KiB pages");
 static MAP_CALLS: host::Counter = host::Counter::new("mem: XMemMapPhysicalPages calls");
+pub(crate) static MAPS_UNDER_CARD: host::Counter = host::Counter::new("mem: page maps into ranges now on the card (theory: 0)");
 static SCATTER_CALLS: host::Counter = host::Counter::new("mem: XMemMapPhysicalPagesScatter calls");
 static QUESTIONS: host::Counter = host::Counter::new("mem: memory questions answered");
 static TRANSFERS: host::Counter = host::Counter::new("mem: XMemTransferMemory (nothing to move: PC memory is one pool)");
@@ -155,6 +162,7 @@ fn fire(ev: Vec<MapEvent>) {
     }
     drop(l);
     streaming::translate(&ev);
+    resources::count(&ev);
 }
 
 impl State {
@@ -198,7 +206,7 @@ pub(crate) fn address_requirements(req: &mut MEM_ADDRESS_REQUIREMENTS) -> MEM_EX
 
 // ---- the 12 imports of xmem.dll (signatures: exe X-70..X-73, B-01.3, B-01.6-8) ----
 
-extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, flags: u64, protect: u32) -> usize {
+pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, flags: u64, protect: u32) -> usize {
     let from = caller();
     let Some(&c) = CLASSES.iter().find(|c| c.ty == ty && c.flags == flags && c.protect == protect) else {
         host::log!("mem: XMemVirtualAlloc({addr:#x}, {size:#x}, type {ty:#x}, flags {flags:#x}, protect {protect:#x}) from {from:#x}: class not known");
@@ -236,7 +244,7 @@ extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, flags: u64, 
     base
 }
 
-unsafe extern "system" fn allocate_physical_pages(flags: u64, count: *mut u64, out: *mut u64) -> i32 {
+pub(crate) unsafe extern "system" fn allocate_physical_pages(flags: u64, count: *mut u64, out: *mut u64) -> i32 {
     let n = unsafe { *count };
     let got = state().pages.alloc(flags, n);
     match got {
@@ -276,6 +284,12 @@ fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
     let ok = {
         let mut s = state();
         match pages {
+            Some(p) if resources::on_card(va, p.len() * PAGE) => {
+                drop(s);
+                MAPS_UNDER_CARD.hit();
+                host::stub!("mem: a page map into a range now on the card (the page is not shown there)");
+                return true;
+            }
             Some(p) => s.pages.map(va, p, &mut ev),
             None => {
                 s.pages.unmap(va, count * PAGE, &mut ev);
@@ -302,6 +316,9 @@ unsafe extern "system" fn map_physical_pages_scatter(vas: *const u64, count: u32
             let page = if pages.is_null() { 0 } else { unsafe { *pages.add(i) } };
             if page == 0 {
                 s.pages.unmap(va as usize, PAGE, &mut ev);
+            } else if resources::on_card(va as usize, PAGE) {
+                MAPS_UNDER_CARD.hit();
+                host::stub!("mem: a page map into a range now on the card (the page is not shown there)");
             } else {
                 ok &= s.pages.map(va as usize, &[page], &mut ev);
             }

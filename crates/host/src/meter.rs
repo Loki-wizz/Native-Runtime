@@ -1,0 +1,231 @@
+//! The measuring instruments of PLAN 17.2: what the crates report, a line a second in the log,
+//! and a scorecard at exit (`logs_dir()\<run>.score.json` and `.md`).
+//!
+//! Fed by the crates: `present()` at each present the player sees (gfx), `card(ms, rt)` for
+//! each submission's card time from timestamp queries (gfx, rt), `ours(Layer)` as a guard
+//! around time spent inside our own functions, `wait_ours(ms)` for a wait we created (one
+//! the console would not have). Nothing is guessed: a row with no reports says so.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
+
+#[derive(Clone, Copy)]
+pub enum Layer {
+    Gfx,
+    Mem,
+    Stream,
+    Rt,
+    Sys,
+    Shader,
+    Host,
+}
+const LAYERS: [&str; 7] = ["gfx", "mem", "stream", "rt", "sys", "shader", "host"];
+
+/// Our layer's time in nanoseconds, by layer, since the last present.
+static OURS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static OURS_WAIT: AtomicU64 = AtomicU64::new(0);
+
+/// Time inside our own functions, counted when the guard drops.
+pub struct Ours(Layer, Instant);
+pub fn ours(l: Layer) -> Ours {
+    Ours(l, Instant::now())
+}
+impl Drop for Ours {
+    fn drop(&mut self) {
+        OURS[self.0 as usize].fetch_add(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// A wait we created (milliseconds): a frame with much of it is labelled *ours*.
+pub fn wait_ours(ms: f64) {
+    OURS_WAIT.fetch_add((ms * 1e6) as u64, Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy, Default)]
+struct Frame {
+    ms: f64,
+    card: f64,
+    rt: f64,
+    ours: [f64; 7],
+    wait: f64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Label {
+    Card,
+    Processor,
+    Ours,
+}
+
+impl Frame {
+    /// PLAN 17.2: card-bound when the card worked most of the frame; ours when a wait we made
+    /// took a real share of it; else processor-bound.
+    fn label(&self) -> Label {
+        if self.wait > 0.1 * self.ms {
+            Label::Ours
+        } else if self.card >= 0.9 * self.ms {
+            Label::Card
+        } else {
+            Label::Processor
+        }
+    }
+}
+
+struct Meter {
+    start: Instant,
+    last: Option<Instant>,
+    card: f64,
+    rt: f64,
+    card_reports: u64,
+    frames: Vec<Frame>,
+    line_from: usize,
+}
+
+static METER: Mutex<Option<Meter>> = Mutex::new(None);
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+fn meter() -> std::sync::MutexGuard<'static, Option<Meter>> {
+    METER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One present the player sees.
+pub fn present() {
+    let now = Instant::now();
+    let mut g = meter();
+    let Some(m) = g.as_mut() else { return };
+    let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / 1e6;
+    let mut f = Frame { card: m.card, rt: m.rt, wait: take(&OURS_WAIT), ..Default::default() };
+    for (i, o) in OURS.iter().enumerate() {
+        f.ours[i] = take(o);
+    }
+    m.card = 0.0;
+    m.rt = 0.0;
+    if let Some(last) = m.last.replace(now) {
+        f.ms = (now - last).as_secs_f64() * 1e3;
+        m.frames.push(f);
+    }
+}
+
+/// The card's time on one submission (milliseconds, from timestamp queries); `rt` for
+/// ray-tracing submissions, which are also totalled apart.
+pub fn card(ms: f64, rt: bool) {
+    let mut g = meter();
+    let Some(m) = g.as_mut() else { return };
+    m.card += ms;
+    m.card_reports += 1;
+    if rt {
+        m.rt += ms;
+    }
+}
+
+fn pct(v: &mut Vec<f64>, p: f64) -> f64 {
+    if v.is_empty() {
+        return f64::NAN;
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    v[((v.len() - 1) as f64 * p).round() as usize]
+}
+
+fn summary(fs: &[Frame]) -> String {
+    let mut ms: Vec<f64> = fs.iter().map(|f| f.ms).collect();
+    let mut card: Vec<f64> = fs.iter().map(|f| f.card).collect();
+    let worst = ms.iter().cloned().fold(f64::NAN, f64::max);
+    let ours: Vec<String> = (0..7).filter_map(|i| {
+        let t: f64 = fs.iter().map(|f| f.ours[i]).sum::<f64>() / fs.len().max(1) as f64;
+        (t > 0.0).then(|| format!("{} {t:.2}", LAYERS[i]))
+    }).collect();
+    let n = |l| fs.iter().filter(|f| f.label() == l).count();
+    format!("{} frames, frame ms median {:.1} worst {:.1}, card ms median {:.1}, ours ms/frame [{}], labels card {} processor {} ours {}",
+        fs.len(), pct(&mut ms, 0.5), worst, pct(&mut card, 0.5), ours.join(", "), n(Label::Card), n(Label::Processor), n(Label::Ours))
+}
+
+/// Start the instruments: a line a second in the log once presents begin.
+pub(crate) fn start() {
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    *meter() = Some(Meter { start: Instant::now(), last: None, card: 0.0, rt: 0.0, card_reports: 0, frames: Vec::new(), line_from: 0 });
+    std::thread::spawn(|| {
+        let mut sec = 0u64;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            sec += 1;
+            let line = {
+                let mut g = meter();
+                let Some(m) = g.as_mut() else { return };
+                let new = &m.frames[m.line_from..];
+                let l = (!new.is_empty()).then(|| summary(new));
+                m.line_from = m.frames.len();
+                l
+            };
+            if let Some(l) = line {
+                crate::log!("sec {sec}: {l}");
+            }
+        }
+    });
+}
+
+/// Write the scorecard: `<run>.score.json` and `.md` in the logs folder. Once.
+pub(crate) fn scorecard() {
+    static WRITTEN: AtomicBool = AtomicBool::new(false);
+    let Some(run) = std::env::var_os("VICTORY_RUN") else { return };
+    let (fs, card_reports, secs) = match meter().as_ref() {
+        Some(m) => (m.frames.clone(), m.card_reports, m.start.elapsed().as_secs_f64()),
+        None => return,
+    };
+    if WRITTEN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let mut ms: Vec<f64> = fs.iter().map(|f| f.ms).collect();
+    let mut card: Vec<f64> = fs.iter().map(|f| f.card).collect();
+    let mut rt: Vec<f64> = fs.iter().map(|f| f.rt).collect();
+    let (median, p99, worst) = (pct(&mut ms, 0.5), pct(&mut ms, 0.99), ms.iter().cloned().fold(f64::NAN, f64::max));
+    let paced = fs.iter().filter(|f| (f.ms - 33.333).abs() <= 2.0).count() as f64 / fs.len().max(1) as f64;
+    let within40 = fs.iter().filter(|f| f.ms <= 40.0).count() as f64 / fs.len().max(1) as f64;
+    let share = |l| fs.iter().filter(|f| f.label() == l).count() as f64 / fs.len().max(1) as f64;
+    let ours: Vec<(String, f64)> = (0..7).map(|i| (LAYERS[i].to_string(), fs.iter().map(|f| f.ours[i]).sum::<f64>() / fs.len().max(1) as f64)).collect();
+    let counts = crate::counters();
+    let num = |x: f64| if x.is_finite() { format!("{x:.3}") } else { "null".into() };
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let json = format!(
+        "{{\n  \"run\": \"{}\",\n  \"seconds\": {:.1},\n  \"frames\": {},\n  \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"worst\": {} }},\n  \"share_within_40ms\": {},\n  \"pacing_share_33ms_2ms\": {},\n  \"card_reports\": {},\n  \"card_ms\": {{ \"median\": {}, \"rt_median\": {} }},\n  \"ours_ms_per_frame\": {{ {} }},\n  \"labels\": {{ \"card\": {}, \"processor\": {}, \"ours\": {} }},\n  \"counts\": {{ {} }}\n}}\n",
+        esc(&run.to_string_lossy()), secs, fs.len(), num(median), num(p99), num(worst), num(within40), num(paced), card_reports,
+        num(pct(&mut card, 0.5)), num(pct(&mut rt, 0.5)),
+        ours.iter().map(|(k, v)| format!("\"{k}\": {}", num(*v))).collect::<Vec<_>>().join(", "),
+        num(share(Label::Card)), num(share(Label::Processor)), num(share(Label::Ours)),
+        counts.iter().map(|(k, v)| format!("\"{}\": {v}", esc(k))).collect::<Vec<_>>().join(", "));
+    let md = format!(
+        "# Scorecard: {}\n\n{:.1} s, {} frames presented; card times reported {} times.\n\n| What | Value |\n|---|---|\n| Frame ms median / p99 / worst | {} / {} / {} |\n| Frames at 40 ms or less | {} |\n| Presents within 2 ms of 33.3 ms | {} |\n| Card ms median (ray tracing) | {} ({}) |\n| Ours, ms a frame | {} |\n| Labels card / processor / ours | {} / {} / {} |\n\n## Counts\n\n{}\n",
+        run.to_string_lossy(), secs, fs.len(), card_reports, num(median), num(p99), num(worst), num(within40), num(paced),
+        num(pct(&mut card, 0.5)), num(pct(&mut rt, 0.5)),
+        ours.iter().map(|(k, v)| format!("{k} {}", num(*v))).collect::<Vec<_>>().join(", "),
+        num(share(Label::Card)), num(share(Label::Processor)), num(share(Label::Ours)),
+        counts.iter().map(|(k, v)| format!("- {v} {k}")).collect::<Vec<_>>().join("\n"));
+    let dir = crate::paths::logs_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    for (ext, text) in [("score.json", json), ("score.md", md)] {
+        let mut p = dir.join(&run);
+        p.as_mut_os_string().push(".");
+        p.as_mut_os_string().push(ext);
+        if let Err(e) = std::fs::write(&p, text) {
+            crate::log!("host: scorecard {}: {e}", p.display());
+        }
+    }
+    crate::log!("host: scorecard written ({} frames)", fs.len());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_are_labelled_by_who_limited_them() {
+        let f = |ms, card, wait| Frame { ms, card, wait, ..Default::default() };
+        assert!(f(33.0, 32.0, 0.0).label() == Label::Card);
+        assert!(f(33.0, 10.0, 0.0).label() == Label::Processor);
+        assert!(f(33.0, 32.0, 8.0).label() == Label::Ours, "a wait of ours outranks the card");
+        let mut v = vec![3.0, 1.0, 2.0];
+        assert_eq!(pct(&mut v, 0.5), 2.0);
+    }
+}

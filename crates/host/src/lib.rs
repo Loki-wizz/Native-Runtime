@@ -14,6 +14,7 @@ use std::sync::Mutex;
 
 mod bind;
 mod crash;
+pub mod meter;
 pub mod paths;
 mod pe;
 
@@ -94,6 +95,7 @@ pub(crate) fn stop_counts() {
 /// End the process at once. Not `process::exit`: once game code has run, the shared C
 /// runtime's exit list belongs to a live game and must not run under it.
 pub(crate) fn exit(code: u32) -> ! {
+    meter::scorecard();
     unsafe { pe::TerminateProcess(pe::GetCurrentProcess(), code) };
     std::process::abort()
 }
@@ -112,6 +114,19 @@ macro_rules! stub {
             $crate::log!("STUB {}", $name);
         }
     }};
+}
+
+/// A function address the game may call that stops loudly, naming `what!name`, when it is
+/// called (and shows in the census at its first touch): for methods of interfaces nobody has
+/// written yet, handed out where the game expects a table of functions.
+pub fn unwritten(what: &str, name: &str) -> *const c_void {
+    bind::make_thunk(what, name, 0, 0) as *const c_void
+}
+
+/// An export of the game's exe (by name, or "#ordinal"), once host has mapped it; None
+/// before. For example the exe's allocation hook table, `__XMemAllocationHooks__`.
+pub fn exe_export(name: &str) -> Option<usize> {
+    bind::exe_export(name)
 }
 
 /// Something not written yet that the game cannot survive.

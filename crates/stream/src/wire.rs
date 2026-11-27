@@ -1,0 +1,207 @@
+//! The pool live: `mem`'s map events and `gfx`'s uses of GPU-window addresses drive one
+//! `Pool`, DirectStorage completions mark arrivals, and `D3dCard` makes the card copies.
+//! Registered once, from `exports()`.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, Once};
+
+use crate::card::D3dCard;
+use crate::pool::{Card, Pool, View, TILE};
+
+struct Live {
+    pool: Pool,
+    cpu: u64,
+    gpu: u64,
+    window: u64,
+    card: Option<D3dCard>,
+    /// Range ids by (address, length): a range is one bound span.
+    ids: HashMap<(u64, u64), u64>,
+}
+
+static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+static START: Once = Once::new();
+
+static NO_CARD: host::Counter = host::Counter::new("stream: card sends before the device (dropped)");
+static TEXTURES: host::Counter = host::Counter::new("stream: textures described in the GPU window (not sent: no console tile pattern yet)");
+static ARRIVED_OUTSIDE: host::Counter = host::Counter::new("stream: bytes arrived outside the pool's windows");
+
+/// A card that is not there yet: nothing is described before the device, so this only counts.
+struct NoCard;
+
+impl Card for NoCard {
+    fn send(&mut self, _: u64, _: u64, _: &[u8]) {
+        NO_CARD.hit();
+    }
+    fn free(&mut self, _: u64) {}
+}
+
+pub fn start() {
+    START.call_once(|| mem::on_pool(on_pool));
+}
+
+/// The pool exists from the first event on, when both windows and the pages do.
+fn live(g: &mut Option<Live>) -> Option<&mut Live> {
+    if g.is_none() {
+        let w = mem::pool_windows()?;
+        host::log!("stream: pool windows: processor {:#x}, GPU {:#x}, {} GiB each, {} pages", w.cpu, w.gpu, w.window >> 30, w.pages);
+        gfx::on_gpu_use(w.gpu as u64, (w.gpu + w.window) as u64, on_gpu_use);
+        *g = Some(Live { pool: Pool::new(w.gpu as u64, w.window as u64, w.pages), cpu: w.cpu as u64, gpu: w.gpu as u64, window: w.window as u64, card: None, ids: HashMap::new() });
+    }
+    let l = g.as_mut()?;
+    if l.card.is_none() {
+        if let Some(dev) = gfx::device() {
+            match D3dCard::new(dev, gfx::wait_before_next_submits) {
+                Ok(c) => l.card = Some(c),
+                Err(e) => host::log!("stream: the card's copy queue refused: {e}"),
+            }
+        }
+    }
+    Some(l)
+}
+
+fn on_pool(e: &mem::PoolEvent) {
+    let mut g = LIVE.lock().unwrap();
+    let Some(l) = live(&mut g) else { return };
+    let view = |v: mem::PoolView| match v {
+        mem::PoolView::Cpu => View::Cpu,
+        mem::PoolView::Gpu => View::Gpu,
+    };
+    match (e, l.card.as_mut()) {
+        (mem::PoolEvent::Mapped { view: v, tile, pages }, Some(c)) => l.pool.map(*tile, pages, view(*v), c),
+        (mem::PoolEvent::Mapped { view: v, tile, pages }, None) => l.pool.map(*tile, pages, view(*v), &mut NoCard),
+        (mem::PoolEvent::Unmapped { view: v, tile, n }, Some(c)) => l.pool.unmap(*tile, *n, view(*v), c),
+        (mem::PoolEvent::Unmapped { view: v, tile, n }, None) => l.pool.unmap(*tile, *n, view(*v), &mut NoCard),
+    }
+}
+
+/// The bytes of a GPU-window range are readable at their own address (mem maps the section
+/// view there).
+fn at(gpu: u64) -> *const u8 {
+    gpu as *const u8
+}
+
+fn on_gpu_use(u: gfx::GpuUse) {
+    match u {
+        gfx::GpuUse::Buffer { va, len } => {
+            let mut g = LIVE.lock().unwrap();
+            let Some(l) = live(&mut g) else { return };
+            let n = l.ids.len() as u64;
+            let id = *l.ids.entry((va, len)).or_insert(n);
+            match l.card.as_mut() {
+                Some(c) => l.pool.describe(id, va, len, &at, c),
+                None => l.pool.describe(id, va, len, &at, &mut NoCard),
+            }
+        }
+        gfx::GpuUse::Texture { .. } => {
+            TEXTURES.hit();
+        }
+    }
+}
+
+/// A DirectStorage completion wrote `len` bytes at `va`.
+pub fn arrived_at(va: u64, len: u64) {
+    let mut g = LIVE.lock().unwrap();
+    let Some(l) = live(&mut g) else { return };
+    let base = if va >= l.cpu && va < l.cpu + l.window {
+        l.cpu
+    } else if va >= l.gpu && va < l.gpu + l.window {
+        l.gpu
+    } else {
+        ARRIVED_OUTSIDE.add(len);
+        return;
+    };
+    let (first, end) = ((va - base) / TILE, (va - base + len).div_ceil(TILE));
+    match l.card.as_mut() {
+        Some(c) => l.pool.arrived_tiles(first as u32..end as u32, &at, c),
+        None => l.pool.arrived_tiles(first as u32..end as u32, &at, &mut NoCard),
+    }
+}
+
+/// A DirectStorage completion wrote whole or partial pages, by the game's page numbers.
+pub fn arrived_pages(pages: &[u64]) {
+    let idx: Vec<u32> = pages.iter().filter_map(|&p| mem::pool_page(p)).collect();
+    let mut g = LIVE.lock().unwrap();
+    let Some(l) = live(&mut g) else { return };
+    match l.card.as_mut() {
+        Some(c) => l.pool.arrived(&idx, &at, c),
+        None => l.pool.arrived(&idx, &at, &mut NoCard),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::c_void;
+
+    fn export(name: &str) -> *const c_void {
+        mem::exports().iter().find(|e| e.name == name).unwrap_or_else(|| panic!("mem has no {name}")).addr
+    }
+
+    /// The whole chain on the processor, through mem's own answers to the game's calls: the
+    /// pair and the pool's pages (the classes the game declares), a scatter map into the
+    /// processor window and a map into the GPU window, a DirectStorage completion by page list,
+    /// then a buffer bound there: the pool counts the pages, the bytes land in the game's
+    /// pages, and the described range is sent (to the stand-in card: no device in this test).
+    #[test]
+    fn mem_events_page_list_completion_and_a_bind_reach_the_card_step() {
+        type Alloc = extern "system" fn(usize, usize, u32, u64, u32) -> usize;
+        type Pages = unsafe extern "system" fn(u64, *mut u64, *mut u64) -> i32;
+        type Scatter = unsafe extern "system" fn(*const u64, u32, *const u64) -> i32;
+        let (alloc, pages, scatter): (Alloc, Pages, Scatter) = unsafe {
+            (
+                std::mem::transmute(export("XMemVirtualAlloc")),
+                std::mem::transmute(export("XMemAllocatePhysicalPages")),
+                std::mem::transmute(export("XMemMapPhysicalPagesScatter")),
+            )
+        };
+        start();
+        // exe: X-74, X-76 (the pair's classes and the pool's page allocation), as mem answers them.
+        let window = 1usize << 30;
+        let cpu = alloc(0, window, 0x20402000, 0x21, 0x4);
+        let gpu = alloc(0, window, 0x20402000, 0x3, 0x801);
+        assert!(cpu != 0 && gpu != 0);
+        let mut n = 4u64;
+        let mut p = vec![0u64; 4];
+        assert_eq!(unsafe { pages(0x380, &mut n, p.as_mut_ptr()) }, 1);
+        let w = mem::pool_windows().expect("mem knows the pool");
+        assert_eq!((w.cpu, w.gpu, w.pages), (cpu, gpu, 4));
+
+        // A resource: tile 2 system (processor only), tiles 3-4 graphics (both windows).
+        let vas: Vec<u64> = [2u64, 3, 4].iter().map(|t| (cpu + *t as usize * mem::PAGE) as u64).collect();
+        assert_eq!(unsafe { scatter(vas.as_ptr(), 3, p[..3].as_ptr()) }, 1);
+        assert!(mem::map_pages(gpu + 3 * mem::PAGE, &p[1..3]));
+        {
+            let g = LIVE.lock().unwrap();
+            let l = g.as_ref().expect("the pool came alive at the first event");
+            assert_eq!((l.pool.system_pages, l.pool.graphics_pages), (1, 2));
+        }
+
+        // A zlib request into pages p[1], p[2] by page list, from 0x100 into the first page.
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i * 13 >> 3) as u8).collect();
+        let mut z = vec![0x78, 0x01];
+        for (k, c) in data.chunks(65535).enumerate() {
+            z.push(u8::from(k == 1));
+            z.extend_from_slice(&(c.len() as u16).to_le_bytes());
+            z.extend_from_slice(&(!(c.len() as u16)).to_le_bytes());
+            z.extend_from_slice(c);
+        }
+        z.extend_from_slice(&crate::inflate::adler32(&data).to_be_bytes());
+        let list = [p[1], p[2]];
+        let r = crate::dstorage::Request::to_page_list(1 | 1 << 21 | 1 << 22, list.as_ptr() as u64, 0x100, data.len() as u32, z.as_ptr() as u64, z.len() as u32);
+        assert_eq!(crate::dstorage::run_now(&r), 0);
+        let seen = unsafe { std::slice::from_raw_parts((cpu + 3 * mem::PAGE + 0x100) as *const u8, data.len()) };
+        assert!(seen == &data[..], "the bytes are in the game's pages, at the processor window");
+        let at_gpu = unsafe { std::slice::from_raw_parts((gpu + 3 * mem::PAGE + 0x100) as *const u8, data.len()) };
+        assert!(at_gpu == &data[..], "and at the GPU window");
+
+        // A bind of that range: arrived and described, so it goes to the card step once.
+        let before = NO_CARD.get();
+        on_gpu_use(gfx::GpuUse::Buffer { va: (gpu + 3 * mem::PAGE + 0x100) as u64, len: data.len() as u64 });
+        on_gpu_use(gfx::GpuUse::Buffer { va: (gpu + 3 * mem::PAGE + 0x100) as u64, len: data.len() as u64 });
+        assert_eq!(NO_CARD.get(), before + 1);
+        // Leaving the GPU window turns the two graphics pages back into system pages.
+        mem::unmap_pages(gpu + 3 * mem::PAGE, 2);
+        let g = LIVE.lock().unwrap();
+        assert_eq!((g.as_ref().unwrap().pool.system_pages, g.as_ref().unwrap().pool.graphics_pages), (3, 0));
+    }
+}

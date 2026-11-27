@@ -15,7 +15,8 @@ fn main() {
         Some("census") if args.len() == 3 => census(&args[2]),
         Some("dis") if args.len() == 3 => dis(&args[2]),
         Some("lift") if args.len() == 3 => lift(&args[2]),
-        _ => Err("usage: shader-tool extract | census <out.md> | dis <key> | lift <out.md>".into()),
+        Some("ps-inputs") if args.len() == 3 => ps_inputs(&args[2]),
+        _ => Err("usage: shader-tool extract | census <out.md> | dis <key> | lift <out.md> | ps-inputs <out.md>".into()),
     };
     if let Err(e) = r {
         host::log!("shader-tool: {e}");
@@ -46,13 +47,20 @@ fn extract() -> Result<(), String> {
     let s = Store::parse(&data, sites.get("store_magic")? as u32)?;
     host::log!("store: {} graphics records, {} compute records, {} blobs, {} code blobs", s.graphics.len(), s.compute.len(), s.blob_count(), s.code_count());
     let list = store::programs(&s)?;
-    let mut index = String::from("key\tcode\tstage\tcode_bytes\tlayout_bytes\tuses\n");
+    let mut index = String::from("key\tcode\tstage\tcode_bytes\tlayout_bytes\tuses\tlayout_hash\trecords\n");
     let mut keys = std::collections::HashSet::new();
     let mut by_stage = [0usize; 8];
-    for (i, (p, uses)) in list.iter().enumerate() {
+    let mut no_hash = 0;
+    for (i, (p, records)) in list.iter().enumerate() {
         let k = p.key();
         by_stage[p.stage as usize] += 1;
-        writeln!(index, "{k:016x}\t{i}\t{}\t{}\t{}\t{uses}", p.stage, p.code.len(), p.layout.len()).unwrap();
+        // The game's record hashes (the u64 each record starts with) and the layout's hash.
+        let lh = store::layout_hash(&p.layout).map(|h| h.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap_or_else(|| {
+            no_hash += 1;
+            "-".into()
+        });
+        let recs: Vec<String> = records.iter().map(|r| format!("{r:016x}")).collect();
+        writeln!(index, "{k:016x}\t{i}\t{}\t{}\t{}\t{}\t{lh}\t{}", p.stage, p.code.len(), p.layout.len(), records.len(), recs.join(",")).unwrap();
         if keys.insert(k) {
             let f = progs.join(format!("{k:016x}.prog"));
             std::fs::write(&f, p.to_bytes()).map_err(|x| format!("{}: {x}", f.display()))?;
@@ -61,6 +69,87 @@ fn extract() -> Result<(), String> {
     std::fs::write(out.join("index.tsv"), index).map_err(|e| e.to_string())?;
     host::log!("programs: {} code blobs, {} distinct containers written to {}", list.len(), keys.len(), progs.display());
     host::log!("by stage slot 0..6 and compute: {by_stage:?}");
+    host::log!("layouts without a 0x43 hash record: {no_hash}");
+    Ok(())
+}
+
+/// Test where a graphics record's first blob keeps SPI_PS_INPUT_ENA and SPI_PS_INPUT_ADDR:
+/// for every record with a pixel program, the vector registers the program reads before
+/// writing must lie in blocks that ADDR allocates and ENA loads. Candidate word offsets are
+/// scored side by side, so a wrong offset shows as violations.
+fn ps_inputs(out: &str) -> Result<(), String> {
+    use shader::psin;
+    let sites = Sites::load(&host::paths::sites_dir().join("shader.pack.txt"))?;
+    let data = std::fs::read(host::paths::cache_dir().join("shader").join("entry0.bin")).map_err(|e| e.to_string())?;
+    let s = Store::parse(&data, sites.get("store_magic")? as u32)?;
+    let word = |b: &[u8], o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
+    // (records, ena not within addr, input outside the allocation, input in a block ena leaves unloaded)
+    // Offsets from the start, and (negative) from the end of the blob.
+    let candidates: Vec<i64> = (0x08..=0x1f8i64).step_by(4).chain((4..=0x100i64).step_by(4).map(|b| -b)).collect();
+    let mut score = std::collections::BTreeMap::<(u32, i64), [u64; 6]>::new();
+    let mut pairs = std::collections::BTreeMap::<(u32, u32), u64>::new();
+    let mut used = std::collections::BTreeMap::<String, u64>::new();
+    let mut bad = Vec::new();
+    for g in &s.graphics {
+        let (c, _) = g.slots[0];
+        if c == store::NONE {
+            continue;
+        }
+        let a = s.blob(g.blobs[0]);
+        let code = shader::isa::decode(s.code(c)).map_err(|e| format!("{e:?}"))?;
+        let ins = psin::inputs_read(&code);
+        for (k, &c) in candidates.iter().enumerate() {
+            let o = if c >= 0 { c as usize } else { (a.len() as i64 + c).max(0) as usize };
+            let (Some(ena), Some(addr)) = (word(a, o), word(a, o + 4)) else { continue };
+            let lay = psin::layout(addr);
+            let e = score.entry((word(a, 0).unwrap_or(0), c)).or_default();
+            let _ = k;
+            e[0] += 1;
+            e[1] += (ena & !addr & 0xffff != 0) as u64;
+            let outside = ins.iter().any(|&v| v as usize >= lay.len());
+            let unloaded = ins.iter().any(|&v| lay.get(v as usize).is_some_and(|&(bit, _)| ena >> bit & 1 == 0));
+            e[2] += outside as u64;
+            e[3] += unloaded as u64;
+            // The same word taken as both ENA and ADDR (no separate ADDR stored).
+            let alone = psin::layout(ena);
+            e[4] += ins.iter().any(|&v| v as usize >= alone.len()) as u64;
+            // Tightness: with addr = ena, an enabled block that no input read touches.
+            let touched: std::collections::BTreeSet<usize> = ins.iter().filter_map(|&v| alone.get(v as usize).map(|b| b.0)).collect();
+            e[5] += (0..16).any(|b| ena >> b & 1 == 1 && !touched.contains(&b)) as u64;
+            if c == 0x58 && word(a, 0) == Some(0x4005d808) {
+                *pairs.entry((ena, addr)).or_default() += 1;
+                for &v in &ins {
+                    if let Some(&(bit, n)) = lay.get(v as usize) {
+                        *used.entry(format!("{}[{n}]", psin::BLOCKS[bit].0)).or_default() += 1;
+                    }
+                }
+                if ins.iter().any(|&v| v as usize >= alone.len()) && bad.len() < 20 {
+                    bad.push(format!("record {:016x} (blob {:#x}, {} bytes): ena {ena:#x} addr {addr:#x}, inputs read {ins:?}", g.hash, word(a, 0).unwrap_or(0), a.len()));
+                }
+            }
+        }
+    }
+    let mut o = String::from("# Pixel input registers in the pipeline blob (lane D)\n\nMade by `shader-tool ps-inputs`. Regenerate, do not edit.\n\nHypothesis: a graphics record's first blob holds SPI_PS_INPUT_ENA at a fixed offset and SPI_PS_INPUT_ADDR in the next word. Test: for each record with a pixel program, every vector register the program reads before writing (program order) must lie in a block ADDR allocates (RDNA 2 order: persp sample/center/centroid/pull, linear sample/center/centroid, line stipple, pos x/y/z/w, front face, ancillary, sample coverage, fixed-point pos) and that ENA loads. Each candidate offset is scored the same way.\n\n| blob version, offset | records | ena not within addr | input outside allocation | input in an unloaded block | input outside, if addr = ena | an enabled block never read, if addr = ena |\n|---|---|---|---|---|---|---|\n");
+    for (&(ver, off), e) in &score {
+        let off = if off >= 0 { format!("{off:#x}") } else { format!("end-{:#x}", -off) };
+        writeln!(o, "| {ver:#x} {off} | {} | {} | {} | {} | {} | {} |", e[0], e[1], e[2], e[3], e[4], e[5]).unwrap();
+    }
+    writeln!(o, "\n(ena, addr) at 0x58 and 0x5c, version 0x4005d808, by records:\n\n| ena | addr | records |\n|---|---|---|").unwrap();
+    let mut pv: Vec<_> = pairs.into_iter().collect();
+    pv.sort_by(|a, b| b.1.cmp(&a.1));
+    for ((e, a), n) in pv {
+        writeln!(o, "| {e:#x} | {a:#x} | {n} |").unwrap();
+    }
+    writeln!(o, "\nInput registers read, by block (records):\n\n| block[register] | records |\n|---|---|").unwrap();
+    for (k, n) in used {
+        writeln!(o, "| {k} | {n} |").unwrap();
+    }
+    writeln!(o, "\nViolations at 0x58, version 0x4005d808 (first 20):\n").unwrap();
+    for b in &bad {
+        writeln!(o, "- {b}").unwrap();
+    }
+    std::fs::write(out, o).map_err(|e| format!("{out}: {e}"))?;
+    host::log!("ps-inputs written to {out}");
     Ok(())
 }
 

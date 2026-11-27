@@ -99,12 +99,60 @@ fn patch_sites_are_checked_by_hash() {
     for (name, hash, want) in [("site-ok", fnv(b"MZ"), 0), ("site-bad", fnv(b"ZM"), 3)] {
         let dir = scratch(&format!("{name}-files"));
         std::fs::create_dir_all(dir.join("s")).unwrap();
-        std::fs::write(dir.join("s").join("test.sites.txt"), format!("# a test site\nheader 0 2 {hash:016x}\n")).unwrap();
+        std::fs::write(dir.join("s").join("test.patches.txt"), format!("# a test site\nheader 0 2 {hash:016x}\n")).unwrap();
         let sites = dir.join("s").display().to_string();
         let (code, out, err) = probe(name, TESTEE, &[("VICTORY_SITES", sites.as_str()), ("VICTORY_DRY", "1")]);
         assert_eq!(code, want, "{out}\n{err}");
         assert!(err.contains(if want == 0 { "1 patch sites checked" } else { "STOP host: site header" }), "{err}");
     }
+}
+
+/// A call-hook site: the hook sees the original's result and arguments, the caller still gets
+/// the original's result. The site is found in the test exe's own file.
+#[test]
+fn a_call_hook_site_runs_the_hook_after_the_original() {
+    let (_, out, err) = probe("hook-find", TESTEE, &[("TESTEE_PRINT", "1")]);
+    let line = out.lines().find(|l| l.starts_with("testee: target")).unwrap_or_else(|| panic!("{out}\n{err}"));
+    let w: Vec<usize> = line.split_whitespace().filter_map(|x| usize::from_str_radix(x.trim_start_matches("0x"), 16).ok().filter(|_| x.starts_with("0x"))).collect();
+    let (target, caller) = (w[0], w[1]);
+    let file = std::fs::read(TESTEE).unwrap();
+    let rd32 = |o: usize| u32::from_le_bytes(file[o..o + 4].try_into().unwrap()) as usize;
+    let e = rd32(0x3c);
+    let (nsec, opt) = (u16::from_le_bytes([file[e + 6], file[e + 7]]) as usize, u16::from_le_bytes([file[e + 20], file[e + 21]]) as usize);
+    let off = |rva: usize| (0..nsec).map(|i| e + 24 + opt + 40 * i).find_map(|s| {
+        let (va, raw, ptr) = (rd32(s + 12), rd32(s + 16), rd32(s + 20));
+        (rva >= va && rva < va + raw).then(|| rva - va + ptr)
+    }).unwrap();
+    let site = (caller..caller + 96).find(|&r| {
+        let o = off(r);
+        file[o] == 0xe8 && (r as i64 + 5 + i32::from_le_bytes(file[o + 1..o + 5].try_into().unwrap()) as i64) as usize == target
+    }).expect("the call in testee_caller");
+    let o = off(site);
+    let fnv = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3));
+    let dir = scratch("hook-files");
+    std::fs::write(dir.join("test.patches.txt"), format!("testee_call {site:#x} 5 {:016x} call-hook\n", fnv(&file[o..o + 5]))).unwrap();
+    let sites = dir.display().to_string();
+    let (code, out, err) = probe("hook", TESTEE, &[("TESTEE_HOOK", "1"), ("VICTORY_SITES", sites.as_str())]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("probe: hook saw 321 1 2 3"), "{out}\n{err}");
+    assert!(out.contains("testee: hooked call gave 322"), "{out}\n{err}");
+    assert!(err.contains("1 patch sites applied"), "{err}");
+}
+
+/// The instruments: a line a second while presents come, a scorecard when the exe ends
+/// through its own exit.
+#[test]
+fn presents_give_a_line_a_second_and_a_scorecard_at_exit() {
+    let dir = scratch("meter-logs");
+    let logs = dir.display().to_string();
+    let (code, out, err) = probe("meter", TESTEE, &[("TESTEE_PRESENT", "1"), ("VICTORY_RUN", "m"), ("VICTORY_LOGS", logs.as_str())]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(err.lines().any(|l| l.starts_with("sec 1: ") && l.contains("frames, frame ms median")), "{err}");
+    let json = std::fs::read_to_string(dir.join("m.score.json")).unwrap_or_else(|e| panic!("{e}\n{err}"));
+    assert!(json.contains("\"frames\": 59"), "{json}");
+    assert!(json.contains("\"card_reports\": 60"), "{json}");
+    assert!(json.contains("\"card\": 0.000") && json.contains("\"processor\": 1.000"), "20 ms of card in 25 ms frames: {json}");
+    assert!(dir.join("m.score.md").is_file());
 }
 
 /// The game's exe, mapped and bound short of the entry call: no game code runs.
