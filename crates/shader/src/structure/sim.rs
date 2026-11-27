@@ -112,7 +112,9 @@ fn bitwise(base: &str, a: u64, b: u64) -> Option<u64> {
 pub fn scalar(r: &mut Regs, i: &Inst, k: usize, seed: u64) -> Done {
     let n = name(i);
     let w = wide(i);
-    let mask = if w { u64::MAX } else { u32::MAX as u64 };
+    // The destination's width (a 64-bit bit count is 32 bits).
+    let wd = dst_wide(i);
+    let mask = if wd { u64::MAX } else { u32::MAX as u64 };
     let opaque = |ins: &[u64]| ins.iter().fold(mix(seed, k as u64), |h, &x| mix(h, x));
     let mut done = Done { scc_from_mask: false };
     match i.enc {
@@ -137,11 +139,11 @@ pub fn scalar(r: &mut Regs, i: &Inst, k: usize, seed: u64) -> Done {
                 _ => bitwise(op, s0, ex).unwrap_or(0),
             } & mask;
             if n.contains("saveexec") {
-                write(r, d, ex, kx, w);
+                write(r, d, ex, kx, wd);
             }
             write(r, EXEC, new, k0 && kx, w);
             if n.contains("wrexec") {
-                write(r, d, new, k0 && kx, w);
+                write(r, d, new, k0 && kx, wd);
             }
             r.scc = new != 0;
             r.scc_known = true;
@@ -159,30 +161,61 @@ pub fn scalar(r: &mut Regs, i: &Inst, k: usize, seed: u64) -> Done {
             };
             if let Some(x) = bitwise(base, a, b).filter(|_| i.enc == Enc::Sop2) {
                 let x = x & mask;
-                write(r, d, x, both, w);
+                write(r, d, x, both, wd);
                 set_scc(r, x != 0, both);
                 done.scc_from_mask = true;
             } else {
                 match base {
-                    "mov" => write(r, d, a, ka, w),
+                    "mov" => write(r, d, a, ka, wd),
                     "cmov" => {
                         if r.scc {
-                            write(r, d, a, ka && r.scc_known, w)
+                            write(r, d, a, ka && r.scc_known, wd)
                         }
                     }
                     "not" => {
-                        write(r, d, !a & mask, ka, w);
+                        write(r, d, !a & mask, ka, wd);
                         set_scc(r, (!a & mask) != 0, ka);
                         done.scc_from_mask = true;
                     }
                     "cselect" => {
                         let x = if r.scc { a } else { b };
                         let kx = r.scc_known && if r.scc { ka } else { kb };
-                        write(r, d, x, kx, w);
+                        write(r, d, x, kx, wd);
+                    }
+                    "bcnt0_i32" | "bcnt1_i32" if ka => {
+                        // S_BCNT0/1_I32_B32/B64: D = the count of 0 / 1 bits; SCC = D != 0.
+                        let x = if base == "bcnt1_i32" { a.count_ones() } else { (!a & mask).count_ones() } as u64;
+                        write(r, d, x, true, false);
+                        set_scc(r, x != 0, true);
+                    }
+                    "ff0_i32" | "ff1_i32" if ka => {
+                        // S_FF0/1_I32_B32/B64: D = the first 0 / 1 bit from the LSB, or -1.
+                        let v = if base == "ff1_i32" { a } else { !a & mask };
+                        let x = if v == 0 { u32::MAX } else { v.trailing_zeros() } as u64;
+                        write(r, d, x, true, false);
+                    }
+                    "wqm" => {
+                        // S_WQM: each group of 4 bits becomes all ones when any is set.
+                        let mut x = 0u64;
+                        for q in 0..16 {
+                            if a >> (q * 4) & 0xf != 0 {
+                                x |= 0xf << (q * 4);
+                            }
+                        }
+                        let x = x & mask;
+                        write(r, d, x, ka, wd);
+                        set_scc(r, x != 0, ka);
+                        done.scc_from_mask = true;
                     }
                     "bfm" if both => {
                         let x = if w { ((1u64 << (a & 63)).wrapping_sub(1)) << (b & 63) } else { (((1u32 << (a & 31)).wrapping_sub(1)) << (b & 31)) as u64 };
-                        write(r, d, x, true, w);
+                        write(r, d, x, true, wd);
+                    }
+                    "lshl" | "lshr" if both && w => {
+                        // S_LSHL_B64 / S_LSHR_B64: 64 bits shifted by S1[5:0]; SCC = D != 0.
+                        let x = if base == "lshl" { a.wrapping_shl(b as u32 & 63) } else { a.wrapping_shr(b as u32 & 63) };
+                        write(r, d, x, true, true);
+                        set_scc(r, x != 0, true);
                     }
                     "add" | "sub" | "mul" | "lshl" | "lshr" | "min" | "max" if both => {
                         let (a32, b32) = (a as u32, b as u32);
@@ -208,7 +241,7 @@ pub fn scalar(r: &mut Regs, i: &Inst, k: usize, seed: u64) -> Done {
                         // scc is an input only of the ops that read it (S_ADDC, S_SUBB).
                         let carry = if base == "addc" || base == "subb" { r.scc as u64 } else { 0 };
                         let x = opaque(&[a, b, carry]);
-                        write(r, d, x & mask, false, w);
+                        write(r, d, x & mask, false, wd);
                         set_scc(r, x >> 63 != 0, false);
                     }
                 }
@@ -454,7 +487,7 @@ pub fn wave(code: &[Inst], lanes: u32, seed: u64, cap: usize) -> (Vec<Trace>, En
         } else {
             let before: u64 = (0..lanes).filter(|&l| bit(&r, EXEC, l)).fold(0, |m, l| m | 1 << l);
             scalar(&mut r, i, pc, seed);
-            if whole_wave(i) {
+            if whole_wave(i) || quad_helpers(i) {
                 helpers = !before & if lanes == 64 { u64::MAX } else { (1 << lanes) - 1 };
             } else if writes_exec(i) {
                 helpers = 0;

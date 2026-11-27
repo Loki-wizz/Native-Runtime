@@ -17,6 +17,11 @@ pub struct Thread {
     pub trace: Trace,
     /// The thread's bit of the last mask result an instruction tested (scc of a mask op).
     pub scc_bit: bool,
+    /// Whether any thread present had its scc bit set where it was last made (the wave's
+    /// answer, taken there).
+    pub scc_any: bool,
+    /// The wave's last vote on a register (see `Structured::wave_votes`).
+    pub votes: HashMap<u32, bool>,
     pub steps: usize,
     /// Every instruction run, with whether the thread was active (STRUCTURE_PATH only).
     pub path: Vec<(u32, bool)>,
@@ -29,7 +34,7 @@ impl Thread {
         r.v[EXEC as usize] = 0;
         r.v[EXEC as usize + 1] = 0;
         set_bit(&mut r, EXEC, l, true);
-        Thread { l, w64, r, runs: HashMap::new(), trace: Trace::new(), scc_bit: false, steps: 0, path: Vec::new() }
+        Thread { l, w64, r, runs: HashMap::new(), trace: Trace::new(), scc_bit: false, scc_any: false, votes: HashMap::new(), steps: 0, path: Vec::new() }
     }
 
     pub fn act(&self) -> bool {
@@ -81,6 +86,11 @@ impl Thread {
                     self.r.known[d as usize] = false;
                 }
             }
+            return;
+        }
+        if quad_helpers(i) {
+            // Per thread whole-quad mode changes nothing (helpers are the hardware's).
+            self.scc_bit = self.act();
             return;
         }
         if whole_wave(i) {
@@ -180,6 +190,12 @@ pub fn compare(code: &[Inst], lanes: u32, seeds: u32, mut per_lane: impl FnMut(u
                     eprintln!("thread tail: {}", tail.join(" "));
                     let wp: Vec<String> = sim::WAVE_PATH.with(|p| p.borrow().iter().rev().take(30).rev().map(|&(k, _)| format!("{:x}", code[k as usize].off)).collect());
                     eprintln!("wave tail: {}", wp.join(" "));
+                    THREAD_PATHS.with(|p| {
+                        for (m, tp) in p.borrow().iter().enumerate() {
+                            let tail: Vec<String> = tp[tp.len().saturating_sub(24)..].iter().map(|&(k, a)| format!("{:x}{}", code[k as usize].off, if a { "" } else { "-" })).collect();
+                            eprintln!("lane {m} ({}): {}", tp.len(), tail.join(" "));
+                        }
+                    });
                 }
                 return Err(format!("seed {s} lane {l}: the per-thread form ran on after the wave ended"));
             }
@@ -209,6 +225,9 @@ enum Out {
 struct Simt<'a> {
     code: &'a [Inst],
     lane_scc: &'a std::collections::BTreeSet<usize>,
+    wave_scc: &'a std::collections::BTreeSet<usize>,
+    wave_any_at: &'a std::collections::BTreeSet<usize>,
+    wave_votes: &'a std::collections::BTreeSet<(usize, u32)>,
     seed: u64,
     t: Vec<Thread>,
     steps: usize,
@@ -227,9 +246,43 @@ impl Simt<'_> {
             }
             let res: Vec<(usize, Out)> = match node {
                 Node::Code(insts) => {
-                    for &l in &live {
-                        for &(k, active) in insts {
+                    // One instruction across the lanes present, then the next.
+                    for &(k, active) in insts {
+                        // Exec read as data is the wave's exec: the threads here that are on.
+                        if exec_as_data(&self.code[k]) {
+                            let m = live.iter().filter(|&&l| self.t[l].act()).fold(0u64, |m, &l| m | 1 << self.t[l].l);
+                            for &l in &live {
+                                let t = &mut self.t[l];
+                                let keep = (t.r.v[EXEC as usize], t.r.v[EXEC as usize + 1]);
+                                t.r.v[EXEC as usize] = m as u32;
+                                t.r.v[EXEC as usize + 1] = (m >> 32) as u32;
+                                t.r.known[EXEC as usize] = true;
+                                t.r.known[EXEC as usize + 1] = true;
+                                t.run(self.code, k, active, self.seed, false);
+                                t.r.v[EXEC as usize] = keep.0;
+                                t.r.v[EXEC as usize + 1] = keep.1;
+                            }
+                            continue;
+                        }
+                        if self.wave_scc.contains(&k) {
+                            for &l in &live {
+                                self.t[l].r.scc = self.t[l].scc_any;
+                            }
+                        }
+                        for &l in &live {
                             self.t[l].run(self.code, k, active, self.seed, self.lane_scc.contains(&k));
+                        }
+                        if self.wave_any_at.contains(&k) {
+                            let any = live.iter().any(|&l| self.t[l].scc_bit);
+                            for &l in &live {
+                                self.t[l].scc_any = any;
+                            }
+                        }
+                        for &(_, reg) in self.wave_votes.range((k, 0)..=(k, u32::MAX)) {
+                            let any = live.iter().any(|&l| self.t[l].lane(reg));
+                            for &l in &live {
+                                self.t[l].votes.insert(reg, any);
+                            }
                         }
                     }
                     self.steps += insts.len();
@@ -237,7 +290,8 @@ impl Simt<'_> {
                 }
                 Node::If { test, then, els } => {
                     let any = match test {
-                        Test::Wave(c) => live.iter().any(|&l| self.t[l].lane(c.reg)),
+                        // The vote taken where the register was made; at the entry, the threads here.
+                        Test::Wave(c) => live.iter().any(|&l| self.t[l].votes.get(&c.reg).copied().unwrap_or_else(|| self.t[l].lane(c.reg))),
                         _ => false,
                     };
                     let (a, b): (Vec<usize>, Vec<usize>) = live.iter().partition(|&&l| match test {
@@ -300,8 +354,8 @@ impl Simt<'_> {
 }
 
 /// Run every lane through the tree together (as threads of one wave on the PC).
-pub fn run_tree(tree: &[super::tree::Node], lane_scc: &std::collections::BTreeSet<usize>, code: &[Inst], lanes: u32, seed: u64, cap: usize) -> Vec<(Trace, Ending)> {
-    let mut s = Simt { code, lane_scc, seed, t: (0..lanes).map(|l| Thread::new(l, seed, lanes == 64)).collect(), steps: 0, cap };
+pub fn run_tree(tree: &[super::tree::Node], g: &super::Structured, code: &[Inst], lanes: u32, seed: u64, cap: usize) -> Vec<(Trace, Ending)> {
+    let mut s = Simt { code, lane_scc: &g.lane_scc, wave_scc: &g.wave_scc, wave_any_at: &g.wave_any_at, wave_votes: &g.wave_votes, seed, t: (0..lanes).map(|l| Thread::new(l, seed, lanes == 64)).collect(), steps: 0, cap };
     let all: Vec<usize> = (0..lanes as usize).collect();
     let outs = s.run(tree, &all);
     let capped = s.steps > cap;
@@ -352,15 +406,28 @@ fn show_paths(code: &[Inst], l: u32, at: usize) {
 /// Structure a program and check it on synthetic lanes: Ok(seeds compared) or why not.
 pub fn check(code: &[Inst], w64: bool, seeds: u32) -> Result<(super::Structured, u32), String> {
     let lanes = if w64 { 64 } else { 32 };
+    let st = structured(code, w64)?;
+    let mut cache: Option<(u64, Vec<(Trace, Ending)>)> = None;
+    let n = compare(code, lanes, seeds, |l, seed, cap| {
+        if cache.as_ref().is_none_or(|c| c.0 != seed) {
+            cache = Some((seed, run_tree(&st.body, &st, code, lanes, seed, cap)));
+        }
+        cache.as_ref().unwrap().1[l as usize].clone()
+    })?;
+    Ok((st, n))
+}
+
+/// The structured form alone (no check).
+pub fn structured(code: &[Inst], w64: bool) -> Result<super::Structured, String> {
     // Where keeping active and inactive threads apart makes a cycle with two entries, decide
     // activity at run time there instead (predicated), until the graph is reducible.
     let mut merge = std::collections::HashSet::new();
     let mut rounds = 0;
-    let (t, lane_scc) = loop {
+    let st = loop {
         rounds += 1;
         let g = super::thread::build_merged(code, w64, &merge).map_err(|(w, at)| format!("refused: {w} (at {at:#x})"))?;
         match super::tree::structure(&g) {
-            Ok(t) => break (t, g.lane_scc),
+            Ok(t) => break super::Structured { body: t, lane_scc: g.lane_scc, wave_scc: g.wave_scc, wave_any_at: g.wave_any_at, wave_votes: g.wave_votes },
             Err(cycle) => {
                 let before = merge.len();
                 if rounds > 4 {
@@ -377,12 +444,5 @@ pub fn check(code: &[Inst], w64: bool, seeds: u32) -> Result<(super::Structured,
             }
         }
     };
-    let mut cache: Option<(u64, Vec<(Trace, Ending)>)> = None;
-    let n = compare(code, lanes, seeds, |l, seed, cap| {
-        if cache.as_ref().is_none_or(|c| c.0 != seed) {
-            cache = Some((seed, run_tree(&t, &lane_scc, code, lanes, seed, cap)));
-        }
-        cache.as_ref().unwrap().1[l as usize].clone()
-    })?;
-    Ok((super::Structured { body: t, lane_scc }, n))
+    Ok(st)
 }
