@@ -124,9 +124,10 @@ fn the_boot_sequence_is_answered_without_a_stop() {
     // What the boot must leave: every class homed, the four kinds only, the homes as declared.
     let v = |s: &str| n.va[s];
     let kind = |s: &str| mem::region_at(v(s)).unwrap().kind;
-    assert!(v("gh") + (185 << 20) <= 1 << 32, "graphics heap above 4 GiB");
+    let size = |s: &str| mem::region_at(v(s)).unwrap().size;
+    assert!(v("gh") + size("gh") <= 1 << 32, "graphics heap above 4 GiB");
     let (lo, hi) = mem::WINDOW;
-    assert!(v("wo") >= lo && v("wo") + (2200 << 20) <= hi && v("wo") % (2 << 20) == 0, "write-only pool at {:#x}", v("wo"));
+    assert!(v("wo") >= lo && v("wo") + size("wo") <= hi && v("wo") % (2 << 20) == 0, "write-only pool at {:#x}", v("wo"));
     assert_eq!(kind("cpu"), mem::Kind::ProcessorOnly);
     assert_eq!(kind("gpu"), mem::Kind::StaticAsset);
     assert_eq!(kind("coh0"), mem::Kind::CardResults);

@@ -137,3 +137,26 @@ fn alloc_without_the_hooks_goes_to_default() {
     unsafe { free(p, 0) };
     assert_eq!(exports().len(), 12);
 }
+
+/// Both PC homes open as Direct3D 12 heaps in place, on the software renderer.
+#[test]
+fn commits_and_sections_open_as_d3d12_heaps() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    let dev: ID3D12Device3 = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device3> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    let c = va(4 << 20, 0x20003000, 0x183, 0x22004);
+    let h: ID3D12Heap = unsafe { dev.OpenExistingHeapFromAddress(c as _) }.expect("coherent commit as a heap");
+    assert!(unsafe { h.GetDesc() }.SizeInBytes >= 4 << 20);
+    let p = pages(16);
+    let (sec, _) = page_of(p[0]).unwrap();
+    let (handle, _) = section(sec).unwrap();
+    let h: ID3D12Heap = unsafe { dev.OpenExistingHeapFromFileMapping(handle) }.expect("page section as a heap");
+    assert_eq!(unsafe { h.GetDesc() }.SizeInBytes, 16 * PAGE as u64);
+}

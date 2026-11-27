@@ -1,7 +1,8 @@
 //! The write-only pool's home (PLAN section 5, first bullet).
 //!
-//! The game takes its pool at boot, before it makes the device (D3D12ConfigureVirtualMemoryX
-//! comes first, exe: B-01.10), and keeps whatever address it is given. So the address is chosen
+//! The game takes its pool at boot and keeps whatever address it is given. Its boot calls
+//! D3D12ConfigureVirtualMemoryX before the pools (exe: X-74); that the device comes after them
+//! is inferred, not read. So the address is chosen
 //! at the call, at the top of the window [4 GiB, 2^37) on the 2 MiB line, and PC memory stands
 //! there until `gfx` hands down the device. Then the pool moves onto processor-writable card
 //! heaps (GPU upload heaps) mapped end to end at that same address: every other free range large
@@ -22,7 +23,8 @@ const LINE: usize = 2 << 20;
 /// (PROBES C, size sweep): a real limit of the card, so the pool is split into heaps of at most 2 GiB.
 const MAX_HEAP: usize = 2 << 30;
 
-static ON_CARD: host::Counter = host::Counter::new("mem: write-only pool moved onto card heaps");
+static ON_CARD: host::Counter = host::Counter::new("mem: write-only pool moved onto GPU upload heaps (card memory)");
+static ON_UPLOAD: host::Counter = host::Counter::new("mem: write-only pool moved onto upload heaps in PC memory (no GPU upload heaps)");
 static STAYS_PC: host::Counter = host::Counter::new("mem: write-only pool stays in PC memory (card heaps not placed)");
 static CARRIED: host::Counter = host::Counter::new("mem: write-only pool 64 KiB blocks carried over to the card");
 
@@ -36,6 +38,7 @@ struct Pool {
     base: usize,
     size: usize,
     heaps: Heaps,
+    card: bool,
 }
 
 static DEVICE: Mutex<Option<Dev>> = Mutex::new(None);
@@ -54,7 +57,7 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
     if base == 0 {
         return 0;
     }
-    *pool = Some(Pool { base, size, heaps: Heaps(Vec::new()) });
+    *pool = Some(Pool { base, size, heaps: Heaps(Vec::new()), card: false });
     if let Some(d) = DEVICE.lock().unwrap().as_ref() {
         place(&d.0, pool.as_mut().unwrap());
     }
@@ -86,7 +89,7 @@ pub(crate) fn pool_line() -> String {
     match POOL.lock().unwrap().as_ref() {
         None => "not made".into(),
         Some(p) if p.heaps.0.is_empty() => format!("{} MiB at {:#x}, PC memory", p.size >> 20, p.base),
-        Some(p) => format!("{} MiB at {:#x}, {} card heaps", p.size >> 20, p.base, p.heaps.0.len()),
+        Some(p) => format!("{} MiB at {:#x}, {} {} heaps", p.size >> 20, p.base, p.heaps.0.len(), if p.card { "GPU upload" } else { "upload (PC memory)" }),
     }
 }
 
@@ -244,7 +247,7 @@ fn place(dev: &ID3D12Device, pool: &mut Pool) {
     if !blocks.is_empty() {
         CARRIED.add(blocks.len() as u64);
     }
-    ON_CARD.hit();
+    if ty == D3D12_HEAP_TYPE_GPU_UPLOAD { ON_CARD.hit() } else { ON_UPLOAD.hit() };
     host::log!(
         "mem: write-only pool {} MiB at {base:#x}: {} {} heaps end to end, {} blocks carried over",
         size >> 20,
@@ -253,6 +256,7 @@ fn place(dev: &ID3D12Device, pool: &mut Pool) {
         blocks.len()
     );
     pool.heaps = Heaps(heaps);
+    pool.card = ty == D3D12_HEAP_TYPE_GPU_UPLOAD;
 }
 
 #[cfg(test)]
@@ -293,6 +297,19 @@ pub(crate) mod probe {
         unsafe {
             assert_eq!(*(base as *const u64), 0x5151);
             assert_eq!(*((base + size - 8) as *const u64), 0x7777);
+        }
+        // Placement is proven by the address; card memory only by the processor's read rate
+        // (PROBES C: about 25-45 MB/s from card memory, over 100 from PC memory).
+        for (va, _, r) in &h {
+            let len = unsafe { r.GetDesc().Width } as usize;
+            for at in [*va, *va + len - (64 << 20)] {
+                let t = std::time::Instant::now();
+                let s: u64 = unsafe { std::slice::from_raw_parts(at as *const u64, (64 << 20) / 8) }.iter().fold(0, |a, &x| a ^ x);
+                println!("read 64 MB at {at:#x}: {:.0} MB/s ({s:x})", 64.0 / t.elapsed().as_secs_f64());
+            }
+        }
+        if !warp {
+            assert!(POOL.lock().unwrap().as_ref().unwrap().card, "not GPU upload heaps: {}", pool_line());
         }
     }
 

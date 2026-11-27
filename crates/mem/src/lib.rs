@@ -68,7 +68,7 @@ use Home::*;
 use Kind::*;
 
 /// Every class the game declares, as (allocation type, flags, page protection): the console's own
-/// constants as the game passes them (exe: B-01.10 to B-01.15). A class not here stops the start.
+/// constants as the game passes them (exe: X-70, X-74..X-76, B-01.13-15). A class not here stops the start.
 const CLASSES: &[Class] = &[
     class(0x20402000, 0x21, 0x4, ProcessorOnly, Placeholder, "processor-only page window"),
     class(0x20402000, 0x3, 0x801, StaticAsset, Placeholder, "streaming GPU window"),
@@ -190,7 +190,7 @@ pub(crate) fn address_requirements(req: &mut MEM_ADDRESS_REQUIREMENTS) -> MEM_EX
     p
 }
 
-// ---- the 12 imports of xmem.dll (signatures: exe B-01.1 to B-01.8) ----
+// ---- the 12 imports of xmem.dll (signatures: exe X-70..X-73, B-01.3, B-01.6-8) ----
 
 extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, flags: u64, protect: u32) -> usize {
     let from = caller();
@@ -236,7 +236,7 @@ unsafe extern "system" fn allocate_physical_pages(flags: u64, count: *mut u64, o
         Some(v) => {
             host::log!("mem: {n} physical pages ({} MiB) flags {flags:#x}: numbers {:#x}.. from {:#x}", (n as usize * PAGE) >> 20, v.first().copied().unwrap_or(0), caller());
             unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), out, v.len()) };
-            1 // exactly 1: one caller tests `== 1` (exe: B-01.2)
+            1 // exactly 1: one caller tests `== 1` (exe: X-71)
         }
         None => {
             unsafe { *count = 0 };
@@ -280,7 +280,7 @@ fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
     ok
 }
 
-/// One page per entry; a page of 0 (or no page array) unmaps that entry (exe: B-01.5).
+/// One page per entry; a page of 0 (or no page array) unmaps that entry (exe: X-73).
 unsafe extern "system" fn map_physical_pages_scatter(vas: *const u64, count: u32, pages: *const u64) -> i32 {
     SCATTER_CALLS.hit();
     let vas = unsafe { std::slice::from_raw_parts(vas, count as usize) };

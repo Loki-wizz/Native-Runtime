@@ -4,7 +4,7 @@
 //! One `XMemAllocatePhysicalPages` call is one pagefile-backed section, committed whole (SEC_COMMIT,
 //! so a Direct3D 12 heap can later be opened over it). A page's number is its index in one
 //! process-wide index space, shifted left by 4: the game stores `page >> 4` in 21-bit fields
-//! and uses 0 for "no page" (exe: B-01.5, B-01.12), so indices start at 1 and stay below 2^21.
+//! and uses 0 for "no page" (exe: X-73, X-76), so indices start at 1 and stay below 2^21.
 
 use std::collections::BTreeMap;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
