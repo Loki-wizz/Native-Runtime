@@ -13,10 +13,12 @@
 mod card;
 mod homes;
 mod pages;
+mod streaming;
 
 pub use card::{attach_device, write_only_heaps, WINDOW};
 pub use homes::{clear_home, gpu_address, home, set_home, GpuHome};
 pub use pages::{MapEvent, PAGE};
+pub use streaming::{on_pool, pool_page, pool_windows, PoolEvent, PoolView, PoolWindows};
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -151,6 +153,8 @@ fn fire(ev: Vec<MapEvent>) {
             f(e);
         }
     }
+    drop(l);
+    streaming::translate(&ev);
 }
 
 impl State {
@@ -228,6 +232,7 @@ extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, flags: u64, 
     }
     host::log!("mem: {} {} MiB at {base:#x}: kind {}, {:?} (type {ty:#x} flags {flags:#x} protect {protect:#x}) from {from:#x}", c.what, size >> 20, c.kind as u8, c.home);
     state().record(Region { base, size, ty, flags, protect, kind: c.kind, home: c.home, what: c.what });
+    streaming::region_made(c.what, base, size);
     base
 }
 
@@ -236,6 +241,9 @@ unsafe extern "system" fn allocate_physical_pages(flags: u64, count: *mut u64, o
     let got = state().pages.alloc(flags, n);
     match got {
         Some(v) => {
+            if let Some(&first) = v.first() {
+                streaming::pages_made(flags, page_of(first).unwrap().0, n);
+            }
             host::log!("mem: {n} physical pages ({} MiB) flags {flags:#x}: numbers {:#x}.. from {:#x}", (n as usize * PAGE) >> 20, v.first().copied().unwrap_or(0), caller());
             unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), out, v.len()) };
             1 // exactly 1: one caller tests `== 1` (exe: X-71)
@@ -431,6 +439,12 @@ pub fn unmap_pages(va: usize, count: usize) {
 /// The section and byte offset showing at `va`, if a page is mapped there.
 pub fn page_at(va: usize) -> Option<(usize, u64)> {
     state().pages.page_at(va)
+}
+
+/// A processor pointer to the 64 KiB page `page`, wherever (or whether) the game maps it:
+/// through mem's own view of its section. For DirectStorage destinations given as page lists.
+pub fn page_bytes(page: u64) -> Option<*mut u8> {
+    state().pages.page_bytes(page)
 }
 
 /// The section and byte offset of a page number.
