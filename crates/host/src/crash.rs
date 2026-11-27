@@ -35,6 +35,7 @@ extern "system" {
     fn RtlLookupFunctionEntry(pc: u64, base: *mut u64, history: usize) -> usize;
     fn RtlVirtualUnwind(kind: u32, base: u64, pc: u64, entry: usize, ctx: *mut Context, data: *mut usize, frame: *mut u64, ptrs: usize) -> usize;
     fn Sleep(ms: u32);
+    fn RtlCaptureContext(ctx: *mut Context);
 }
 
 static REQUEST: AtomicUsize = AtomicUsize::new(0);
@@ -195,14 +196,14 @@ unsafe extern "system" fn reporter(_: *mut c_void) -> u32 {
     let c = ctx.0.as_ptr() as usize;
     log!("  rcx {:#x} rdx {:#x} r8 {:#x} r9 {:#x} rax {:#x} rsp {:#x}", rd::<u64>(c + 0x80), rd::<u64>(c + 0x88), rd::<u64>(c + 0xb8), rd::<u64>(c + 0xc0), rd::<u64>(c + 0x78), rd::<u64>(c + RSP));
     for (i, f) in walk(&mut ctx, 24).into_iter().enumerate() {
-        log!("  {i:>2} {f}");
+        log!("  {i:>2} {}", place(f));
     }
     crate::stop_counts();
     crate::exit(code)
 }
 
 /// Up to `n` frames, unwound through every registered table from `ctx`.
-fn walk(ctx: &mut Context, n: usize) -> Vec<String> {
+fn walk(ctx: &mut Context, n: usize) -> Vec<usize> {
     let c = ctx.0.as_mut_ptr() as usize;
     let mut out = Vec::new();
     for _ in 0..n {
@@ -210,7 +211,7 @@ fn walk(ctx: &mut Context, n: usize) -> Vec<String> {
         if rip == 0 {
             break;
         }
-        out.push(place(rip as usize));
+        out.push(rip as usize);
         let mut base = 0u64;
         let f = unsafe { RtlLookupFunctionEntry(rip, &mut base, 0) };
         if f == 0 {
@@ -225,13 +226,13 @@ fn walk(ctx: &mut Context, n: usize) -> Vec<String> {
     out
 }
 
-/// The stack above a return address: best effort, since only rip and rsp are known (a frame
-/// that keeps a frame pointer may end the walk early).
-pub(crate) fn stack_from(rip: u64, rsp: u64, n: usize) -> Vec<String> {
+/// This thread's callers outside our own program, unwound through every registered table:
+/// the frames of ours at the top (the reporter itself, a thunk) are left out.
+pub(crate) fn callers(n: usize) -> String {
     let mut ctx = Context([0; 1232]);
-    wr(ctx.0.as_mut_ptr() as usize + RIP, rip);
-    wr(ctx.0.as_mut_ptr() as usize + RSP, rsp);
-    walk(&mut ctx, n)
+    unsafe { RtlCaptureContext(&mut ctx) };
+    let (me, size) = (OUR_IMAGE.load(Ordering::Relaxed), OUR_SIZE.load(Ordering::Relaxed));
+    walk(&mut ctx, n + 16).into_iter().skip_while(|a| a.wrapping_sub(me) < size).take(n).map(place).collect::<Vec<_>>().join(" <- ")
 }
 
 #[cfg(test)]

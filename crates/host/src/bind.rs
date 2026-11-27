@@ -96,33 +96,35 @@ static CENSUS: AtomicBool = AtomicBool::new(false);
 std::arch::global_asm!(
     ".globl victory_thunk_common",
     ".p2align 4",
+    ".seh_proc victory_thunk_common",
     "victory_thunk_common:",
-    "push rcx", "push rdx", "push r8", "push r9",
-    "sub rsp, 0x68",
+    "push rcx", ".seh_pushreg rcx", "push rdx", ".seh_pushreg rdx",
+    "push r8", ".seh_pushreg r8", "push r9", ".seh_pushreg r9",
+    "sub rsp, 0x68", ".seh_stackalloc 0x68",
+    ".seh_endprologue",
     "movdqu [rsp+0x20], xmm0", "movdqu [rsp+0x30], xmm1", "movdqu [rsp+0x40], xmm2", "movdqu [rsp+0x50], xmm3",
     "mov rcx, r11",
-    "lea rdx, [rsp+0x88]",
     "call {ft}",
     "movdqu xmm0, [rsp+0x20]", "movdqu xmm1, [rsp+0x30]", "movdqu xmm2, [rsp+0x40]", "movdqu xmm3, [rsp+0x50]",
     "add rsp, 0x68",
     "pop r9", "pop r8", "pop rdx", "pop rcx",
     "jmp rax",
+    ".seh_endproc",
     ft = sym first_touch,
 );
 extern "C" {
     fn victory_thunk_common();
 }
 
-extern "C" fn first_touch(t: &Thunk, caller: *const u64) -> usize {
+extern "C" fn first_touch(t: &Thunk) -> usize {
     let err = unsafe { GetLastError() };
     if !t.touched.swap(true, Ordering::AcqRel) && CENSUS.load(Ordering::Relaxed) {
         let n = TOUCHES.fetch_add(1, Ordering::Relaxed) + 1;
         log!("census {n:>5} {}!{}", t.dll, t.name);
     }
     if t.target == 0 {
-        // The caller's return address sits where the thunk was entered.
-        let (ret, rsp) = unsafe { (*caller, caller as u64 + 8) };
-        log!("  called from {}", crate::crash::stack_from(ret, rsp, 10).join(" <- "));
+        // The thunk has unwind information, so the walk goes through it into the caller.
+        log!("  called from {}", crate::crash::callers(10));
         crate::stop_now(&format!("unwritten import {}!{}", t.dll, t.name));
     }
     if t.slot != 0 {
