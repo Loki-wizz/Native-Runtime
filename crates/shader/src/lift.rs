@@ -124,6 +124,11 @@ struct Ctx {
     draw: bool,
     /// SCC was last set by an op on a descriptor part: its value is not known.
     scc_junk: bool,
+    /// Pixel: v2 may hold the fixed-point position (see the pixel setup); word_ok lets the
+    /// current source read it, pos_used records that one did.
+    fixed: bool,
+    word_ok: bool,
+    pos_used: bool,
     /// Vector registers with only their low half defined (v_fma_mixlo_f16 into a fresh
     /// register): reading them whole is refused until the high half is written.
     half: BTreeSet<u32>,
@@ -227,6 +232,13 @@ impl Ctx {
                 let v = code - 256;
                 if self.half.contains(&v) {
                     return refuse(format!("reads v{v} with only its low half written"));
+                }
+                if v == 2 && self.fixed && !self.written_v.contains(&v) {
+                    if !self.word_ok {
+                        return refuse("reads input v2 (the fixed-point position, inferred) other than as a 16-bit half by v_cvt_f32_u32");
+                    }
+                    self.pos_used = true;
+                    return Ok("pos_fixed_".to_string());
                 }
                 if !self.written_v.contains(&v) {
                     return refuse(format!("reads input register v{v}"));
@@ -416,14 +428,17 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let mut s = Vec::new();
     let nsrc = match (i.enc, name) {
         (_, "v_mov_b32" | "v_bfrev_b32" | "v_not_b32" | "v_floor_f32" | "v_ceil_f32" | "v_trunc_f32" | "v_fract_f32" | "v_rndne_f32" | "v_cvt_f32_u32" | "v_cvt_f32_i32" | "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_log_f32" | "v_exp_f32" | "v_rcp_f32" | "v_rsq_f32" | "v_sqrt_f32") => 1,
-        (_, "v_mad_f32" | "v_fma_f32" | "v_lshl_add_u32" | "v_min3_f32" | "v_max3_f32") => 3,
+        (_, "v_mad_f32" | "v_fma_f32" | "v_lshl_add_u32" | "v_lshl_or_b32" | "v_and_or_b32" | "v_or3_b32" | "v_min3_f32" | "v_max3_f32") => 3,
         (_, "v_mac_f32" | "v_fmac_f32") => 2,
         _ => 2,
     };
     // A VOP1 has one source whatever the name; unknown names are refused below.
     for k in 0..nsrc.min(srcs.len()) {
         let code = srcs[k];
-        s.push(c.src(code, i.lit)?);
+        c.word_ok = sdwa && k == 0 && name == "v_cvt_f32_u32" && matches!(i.f(50, 48), 4 | 5) && i.f(51, 51) == 0;
+        let r = c.src(code, i.lit);
+        c.word_ok = false;
+        s.push(r?);
     }
     if s.len() < nsrc {
         return refuse(format!("{name} not lifted yet"));
@@ -486,6 +501,10 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         "v_ashrrev_i32" => format!("asuint(asint({}) >> ({} & 31u))", s[1], s[0]),
         "v_add_nc_u32" => format!("({} + {})", s[0], s[1]),
         "v_lshl_add_u32" => format!("(({} << ({} & 31u)) + {})", s[0], s[1], s[2]),
+        // Guide 12.12 VOP3: V_LSHL_OR_B32, V_AND_OR_B32, V_OR3_B32.
+        "v_lshl_or_b32" => format!("(({} << ({} & 31u)) | {})", s[0], s[1], s[2]),
+        "v_and_or_b32" => format!("(({} & {}) | {})", s[0], s[1], s[2]),
+        "v_or3_b32" => format!("({} | {} | {})", s[0], s[1], s[2]),
         "v_mul_lo_u32" => format!("({} * {})", s[0], s[1]),
         "v_sub_nc_u32" => format!("({} - {})", s[0], s[1]),
         "v_subrev_nc_u32" => format!("({} - {})", s[1], s[0]),
@@ -1738,7 +1757,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
         sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), views: Vec::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
-        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false };
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: false, word_ok: false, pos_used: false };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
@@ -1794,6 +1813,13 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     // linear or constant: no sample or centroid block comes before it. SV_Position (PSV kind
     // 3) is allowed: the position blocks come after every interpolation block.
     let weights_ok = env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().all(|x| (x.kind == 0 && matches!(x.interpolation, 1 | 2)) || x.kind == 3));
+    // Pixel position (inferred; the RDNA 2 guide lists only the compute VGPR inputs, 3.12): with
+    // persp_center the only interpolation block (always enabled: the hardware needs one), the
+    // next VGPR v2 is the fixed-point position block, x in bits 15:0 and y in 31:16. The
+    // programs read it only as those halves (v_cvt_f32_u32 with an SDWA word select) and add
+    // 0.5, building SV_Position.xy; any other read of v2 is refused, since then v2 is another
+    // block (a float position component, front face, ancillary or coverage).
+    c.fixed = p.stage == PIXEL && weights_ok && env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().any(|x| x.kind == 3));
     // A vertex program whose container declares SV_VertexID (PSV semantic kind 1) reads it in
     // v0: the console code was compiled from that input, so v0 holds its value.
     // Legacy vertex programs (D-05, inferred, ledger X-418/X-419): v0 = the vertex index (0, 1, 2..
@@ -1949,13 +1975,13 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
         "uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex".to_string()
     } else if vid {
         "uint vid : SV_VertexID, int svl : SV_StartVertexLocation".to_string()
-    } else if c.attrs.is_empty() {
+    } else if c.attrs.is_empty() && !c.pos_used {
         String::new()
     } else {
         // The same order as the vertex side's outputs (SV_Position, then ATTR N and ATTRFLAT N
         // for every N up to the highest read), so the stages link register for register.
         writeln!(h, "struct In {{\n    float4 pos_ : SV_Position;").unwrap();
-        for a in 0..=*c.attrs.keys().last().unwrap() {
+        for a in 0..c.attrs.keys().last().map_or(0, |l| l + 1) {
             writeln!(h, "    float4 a{a} : ATTR{a};\n    nointerpolation float4 af{a} : ATTRFLAT{a};").unwrap();
         }
         writeln!(h, "}};").unwrap();
@@ -1997,6 +2023,9 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     }
     if c.scc {
         writeln!(h, "    uint scc = 0u;").unwrap();
+    }
+    if c.pos_used {
+        writeln!(h, "    uint pos_fixed_ = (uint(i.pos_.x) & 0xffffu) | (uint(i.pos_.y) << 16);").unwrap();
     }
     h.push_str(&c.pre);
     h.push_str(&c.body);
