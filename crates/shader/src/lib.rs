@@ -11,6 +11,7 @@ pub mod pack;
 pub mod psin;
 pub mod rootsig;
 pub mod sig;
+pub mod sin;
 pub mod store;
 /// Lane F's walks (ray tracing); lane D does not edit this folder.
 pub mod walks;
