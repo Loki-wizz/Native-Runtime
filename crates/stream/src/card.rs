@@ -28,6 +28,8 @@ static LEVELS_SENT: host::Counter = host::Counter::new("stream: texture levels c
 static TILES_MAPPED: host::Counter = host::Counter::new("stream: 64 KiB card tiles given to arrived texture levels");
 static DEFERRED: host::Counter = host::Counter::new("stream: texture ranges whose bytes came before the description (converted on a stream worker, not the game's thread)");
 static UNKNOWN_AS_4KB_S: host::Counter = host::Counter::new("stream: streamed textures with Layout UNKNOWN read as 4KB_S (inferred from the game's texture sizes)");
+static WRITTEN_MADE: host::Counter = host::Counter::new("stream: processor-written textures made on the card (outside the streaming window)");
+static REWRITES: host::Counter = host::Counter::new("stream: levels of processor-written textures converted again (XG copies)");
 static TILES_FREED: host::Counter = host::Counter::new("stream: 64 KiB card tiles taken back from unmapped texture levels");
 
 /// One submission's own objects, reused once the queue has passed its fence value.
@@ -81,6 +83,8 @@ struct Tex {
     heaps: HashMap<u32, ID3D12Heap>,
     packed_heap: Option<ID3D12Heap>,
     packed_by: HashSet<u32>,
+    /// A texture the game writes itself: the buffer and offset its console bytes are read from.
+    source: Option<(ID3D12Resource, u64)>,
 }
 
 /// A pool range over a texture: subresources whose console bytes are the range's bytes.
@@ -268,7 +272,7 @@ impl D3dCard {
         for (_, _, r) in &ranges {
             self.dead.remove(r);
         }
-        self.textures.insert(va, Tex { res, desc, game, len, pattern, levels, reserved, tiling, packed, heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new() });
+        self.textures.insert(va, Tex { res, desc, game, len, pattern, levels, reserved, tiling, packed, heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: None });
         ranges
     }
 
@@ -363,6 +367,18 @@ impl D3dCard {
                 self.give_memory(va, sub)?;
             }
         }
+        // A level's or the tail's own span: the range's bytes.
+        self.upload_levels(va, &subs, &|_| bytes)?;
+        if !held {
+            self.on_card += len;
+            self.tex_ranges.get_mut(&range).unwrap().held = true;
+        }
+        Ok(())
+    }
+
+    /// Converts subresources `subs` of texture `va` from the console layout (`span(sub)`: the
+    /// bytes from the start of that level's span) into an upload buffer and copies them in.
+    fn upload_levels<'a>(&mut self, va: u64, subs: &[u32], span: &dyn Fn(u32) -> &'a [u8]) -> windows::core::Result<()> {
         let t = &self.textures[&va];
         let mips = t.desc.MipLevels as u32;
         let bc = layout::element(t.desc.Format.0 as u32).is_some_and(|e| e.1);
@@ -391,7 +407,7 @@ impl D3dCard {
                 let fw = if bc { (fps[k].Footprint.Width as usize).div_ceil(4) } else { fps[k].Footprint.Width as usize };
                 let lvl = Level { w: l.w.min(fw), h: l.h.min(rows[k] as usize), ..l.clone() };
                 let dst = &mut up[fps[k].Offset as usize..];
-                layout::detile_level(t.pattern, &lvl, &bytes[..l.len], dst, pitch);
+                layout::detile_level(t.pattern, &lvl, &span(sub)[..l.len], dst, pitch);
             }
             src.Unmap(0, None);
         }
@@ -404,11 +420,97 @@ impl D3dCard {
         }
         self.submit(s, src)?;
         LEVELS_SENT.add(subs.len() as u64);
-        if !held {
-            self.on_card += len;
-            self.tex_ranges.get_mut(&range).unwrap().held = true;
-        }
         Ok(())
+    }
+
+    /// A texture the game writes itself (outside the streaming window: the write-only pool),
+    /// described at a view: a card texture made whole, converted at once from the bytes at
+    /// the address's current home, and registered as the address's home. Returns whether it
+    /// was made (false when already made, gfx's own, or not read).
+    pub fn texture_written(&mut self, va: u64, d: &D3D12_RESOURCE_DESC1) -> bool {
+        if d.Flags.0 & 7 != 0 || self.textures.get(&va).is_some_and(|t| t.game == (d.Width, d.Height)) {
+            return false;
+        }
+        let Some(home) = mem::home(va) else {
+            host::stub!("stream: a processor-written texture at an address with no home (no bytes to read)");
+            return false;
+        };
+        let layout = if d.Layout.0 == 0 {
+            UNKNOWN_AS_4KB_S.hit();
+            0x105
+        } else {
+            d.Layout.0 as u32
+        };
+        let arrays = d.DepthOrArraySize.max(1);
+        let Some(shape) = layout::Shape::of(d.Dimension.0, d.Width, d.Height, arrays, d.MipLevels, d.Format.0 as u32, layout, d.SampleDesc.Count) else {
+            host::log!("stream: written texture at {va:#x} not read: dim {} {}x{}x{} levels {} format {} layout {:#x}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0);
+            host::stub!("stream: a processor-written texture whose layout or format is not read (left without a texture home)");
+            return false;
+        };
+        let len = (shape.slice * shape.arrays as usize) as u64;
+        if home.contiguous < len {
+            host::log!("stream: written texture at {va:#x}: {len} bytes, its home holds {}", home.contiguous);
+            host::stub!("stream: a processor-written texture longer than its home (not made)");
+            return false;
+        }
+        self.drop_texture(va);
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: d.Dimension,
+            Width: d.Width,
+            Height: d.Height,
+            DepthOrArraySize: arrays,
+            MipLevels: shape.mips as u16,
+            Format: d.Format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        };
+        let res = match self.committed(&desc) {
+            Ok(r) => r,
+            Err(e) => {
+                FAILED.hit();
+                host::log!("stream: written texture at {va:#x} refused: {e}");
+                return false;
+            }
+        };
+        WRITTEN_MADE.hit();
+        self.textures.insert(va, Tex { res: res.clone(), desc, game: (d.Width, d.Height), len, pattern: shape.pattern, levels: shape.levels, reserved: false, tiling: Vec::new(), packed: D3D12_PACKED_MIP_INFO::default(), heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: Some((home.resource, home.offset)) });
+        let all: Vec<u32> = (0..shape.mips * shape.arrays).collect();
+        if !self.rewrite(va, &all) {
+            return false;
+        }
+        mem::set_home(va as usize, len as usize, &res, 0);
+        self.on_card += len;
+        true
+    }
+
+    /// Subresources of a processor-written texture written again (the XG computer's copies):
+    /// converted again from its source. False when `va` is no such texture.
+    pub fn rewrite(&mut self, va: u64, subs: &[u32]) -> bool {
+        let Some(t) = self.textures.get(&va) else { return false };
+        let Some((src, off)) = t.source.clone() else { return false };
+        let (mips, stride) = (t.desc.MipLevels as u32, (t.len / t.desc.DepthOrArraySize.max(1) as u64) as usize);
+        let starts: Vec<usize> = subs.iter().map(|&s| (s / mips) as usize * stride + t.levels[(s % mips) as usize].start).collect();
+        let mut p = std::ptr::null_mut();
+        if let Err(e) = unsafe { src.Map(0, Some(&D3D12_RANGE::default()), Some(&mut p)) } {
+            FAILED.hit();
+            host::log!("stream: the home of written texture {va:#x} would not map: {e}");
+            return false;
+        }
+        // SAFETY: the home holds the whole texture from `off` (checked when it was made).
+        let whole = unsafe { std::slice::from_raw_parts(p.cast::<u8>().add(off as usize), t.len as usize) };
+        let r = self.upload_levels(va, subs, &|sub| {
+            let k = subs.iter().position(|&s| s == sub).unwrap();
+            &whole[starts[k]..]
+        });
+        unsafe { src.Unmap(0, Some(&D3D12_RANGE::default())) };
+        if let Err(e) = r {
+            FAILED.hit();
+            host::log!("stream: written texture {va:#x} refused: {e}");
+            return false;
+        }
+        REWRITES.add(subs.len() as u64);
+        true
     }
 
     /// A texture range's pages left the GPU view: its subresources give their card memory back.
@@ -718,6 +820,57 @@ mod tests {
         }
         assert!(card.tiles_held(*va) > 0 && LEVELS_SENT.get() > sent, "the worker step converted them");
         mem::clear_home(0, 0);
+    }
+
+    /// A texture the game writes itself into an upload buffer (the write-only pool's kind of
+    /// home), console-tiled: a view makes the card texture from those bytes and it becomes the
+    /// address's home; a level written again is converted again.
+    #[test]
+    fn a_written_texture_is_converted_at_its_view_and_again_at_a_rewrite() {
+        let device = warp();
+        let mut card = D3dCard::new(device.clone(), |_, _| {}).unwrap();
+        let pool = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 1 << 20, D3D12_RESOURCE_STATE_GENERIC_READ).unwrap();
+        let (pool_va, at) = (0x7_9000_0000u64, 8192usize);
+        mem::set_home(pool_va as usize, 1 << 20, &pool, 0);
+        let mapped = unsafe {
+            let mut p = std::ptr::null_mut();
+            pool.Map(0, None, Some(&mut p)).unwrap();
+            std::slice::from_raw_parts_mut(p.cast::<u8>(), 1 << 20)
+        };
+        let shape = layout::Shape::of(3, 256, 256, 1, 9, 71, 0x105, 1).unwrap();
+        let mut seed = 3u32;
+        let mut noise = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    (seed >> 23) as u8
+                })
+                .collect()
+        };
+        let mut lin: Vec<Vec<u8>> = shape.levels.iter().map(|l| noise(l.w * l.h * 8)).collect();
+        for (l, data) in shape.levels.iter().zip(&lin) {
+            layout::tile_level(shape.pattern, l, data, l.w * 8, &mut mapped[at + l.start..]);
+        }
+        let va = pool_va + at as u64;
+        let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 256, Height: 256, DepthOrArraySize: 1, MipLevels: 9, Format: DXGI_FORMAT_BC1_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), Flags: D3D12_RESOURCE_FLAGS(0x300000), ..Default::default() };
+        assert!(card.texture_written(va, &d));
+        assert!(!card.texture_written(va, &d), "made once");
+        let home = mem::home(va).unwrap();
+        assert_eq!((home.resource.as_raw(), home.offset), (card.textures[&va].res.as_raw(), 0));
+        wait_idle(&card);
+        let (res, desc) = (card.textures[&va].res.clone(), card.textures[&va].desc);
+        assert!(read_back(&mut card, &res, &desc, 9) == lin, "every level as written");
+        // Level 1 and a tail level written again.
+        for i in [1usize, 4] {
+            let l = &shape.levels[i];
+            lin[i] = noise(l.w * l.h * 8);
+            layout::tile_level(shape.pattern, l, &lin[i], l.w * 8, &mut mapped[at + l.start..]);
+        }
+        assert!(card.rewrite(va, &[1, 4]));
+        assert!(!card.rewrite(va + 4096, &[0]), "no texture there");
+        wait_idle(&card);
+        assert!(read_back(&mut card, &res, &desc, 9) == lin, "rewritten levels converted again");
+        mem::clear_home(pool_va as usize, 1 << 20);
     }
 
     /// On the software renderer: a range's bytes reach a card buffer, which becomes its home;
