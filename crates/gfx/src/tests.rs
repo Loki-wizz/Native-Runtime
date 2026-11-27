@@ -81,6 +81,19 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert!(call!(dev, 0, fn(*const GUID, *mut P) -> HRESULT, &ID3D12Device11::IID, &mut same).is_ok());
     assert_eq!(same, dev);
     call!(dev, 2, fn() -> u32,);
+    // The console's DXGI chain, as FUN_142481ca0 walks it: device QI, GetAdapter, EnumOutputs(0), the rate list.
+    let mut dxgi: P = std::ptr::null_mut();
+    assert!(call!(dev, 0, fn(*const GUID, *mut P) -> HRESULT, &IDXGIDevice::IID, &mut dxgi).is_ok());
+    let mut adapter: P = std::ptr::null_mut();
+    assert!(call!(dxgi, 7, fn(*mut P) -> HRESULT, &mut adapter).is_ok());
+    let mut output: P = std::ptr::null_mut();
+    assert!(call!(adapter, 7, fn(u32, *mut P) -> HRESULT, 0, &mut output).is_ok());
+    let mut n = 6u32;
+    assert!(call!(output, 21, fn(u32, u32, *mut u32, *mut c_void) -> HRESULT, 0, 0, &mut n, std::ptr::null_mut()).is_ok());
+    assert_eq!(n, 0);
+    for o in [output, adapter, dxgi] {
+        assert_eq!(call!(o, 2, fn() -> u32,), 0);
+    }
 
     // Queues: slot 8 for the direct queue, slot 48 for the four compute queues.
     let mut queue: P = std::ptr::null_mut();
