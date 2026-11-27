@@ -24,6 +24,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW, GWL_STYLE, WS_CAPTION};
 
 mod draw;
+mod indirect;
 mod present;
 mod programs;
 mod roots;
@@ -682,6 +683,7 @@ fn build(k: usize) -> Box<[usize]> {
             (9, list_close as *const () as usize),
             (10, list_reset as *const () as usize),
             (12, list_draw as *const () as usize),
+            (61, indirect::execute as *const () as usize),
             (13, list_draw_indexed as *const () as usize),
             (14, list_dispatch as *const () as usize),
             (15, list_copy_buffer_region as *const () as usize),
@@ -2281,7 +2283,9 @@ unsafe extern "system" fn dev_create_command_signature(this: *mut c_void, desc: 
         host::log!("gfx: command signature failed {hr:?}: stride {} args {args:x?}", d.ByteStride);
         return hr;
     }
-    unsafe { *out = wrap(Kind::CmdSig, ID3D12CommandSignature::from_raw(real)) as *mut c_void };
+    let obj = wrap(Kind::CmdSig, unsafe { ID3D12CommandSignature::from_raw(real) }) as *mut c_void;
+    indirect::signature_made(obj, &unsafe { std::slice::from_raw_parts((*desc).pArgumentDescs as *const [u32; 4], (*desc).NumArgumentDescs as usize) }.to_vec(), d.ByteStride);
+    unsafe { *out = obj };
     S_OK
 }
 
@@ -2773,6 +2777,9 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
         if !aliasing && kind_of(w[1] as *mut c_void) == Some(Kind::Resource) && pre(w[1] as *mut c_void).streamed.load(Relaxed) {
             STREAMED_BARRIERS.hit();
             continue;
+        }
+        if w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION.0 as u32 {
+            indirect::transitioned(w[1] as *mut c_void, w[3] as u32); // StateAfter at byte 24
         }
         if !aliasing && is_split(w[1] as *mut c_void) {
             let uav = w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_UAV.0 as u32;
