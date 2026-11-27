@@ -14,7 +14,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use crate::{bcpack, inflate};
+use crate::bcpack;
+use host::inflate;
 
 type Hr = i32;
 const S_OK: Hr = 0;
@@ -32,8 +33,9 @@ pub const IID_FILE: Guid = Guid(0x43704f9f, 0x27c6, 0x4a9f, [0x88, 0x15, 0xd1, 0
 pub const IID_STATUS: Guid = Guid(0xcd66d752, 0x2786, 0x44f7, [0x90, 0x70, 0xe2, 0xa6, 0xfd, 0xad, 0x3f, 0x1b]);
 pub const IID_QUEUE: Guid = Guid(0x3c02cb0c, 0xc050, 0x4195, [0x99, 0xa1, 0xa1, 0xce, 0x94, 0xba, 0x33, 0xc5]);
 
-/// Option word bits. exe: X-148 (bits 0 and 22 at the plain builder); E-01.8 (bits 1-4 the
-/// BCPack format, 5-7 a further transform, 21 a page-list destination: inferred).
+/// Option word bits. exe: X-148 (bits 0 and 22 at the plain builder); X-343 (the streamer's
+/// builder: chunk kinds 0-7 put the kind in bits 1-4, kinds 8-15 set bit 0, kinds 9 and 11-13 add
+/// bits 5-7); X-344 (bit 21, a page-list destination).
 const OPT_ZLIB: u64 = 1;
 const OPT_PAGES: u64 = 1 << 21;
 const OPT_MEMORY: u64 = 1 << 22;
@@ -489,8 +491,8 @@ fn run(r: &Request, buf: &mut Vec<u8>) -> Hr {
 
 /// A page-list destination: `dest` points at the game's page values, one per 64 KiB, and the
 /// bytes start at the low 16 bits of `dest_page_offset` in the first page. exe: X-141 (the page
-/// table's values); E-01.9 (that a request's destination points into it, and the offset word:
-/// inferred).
+/// table's values); X-344, X-345 (the destination is a page-table entry; the u16 at +0x10 is the
+/// address's offset in its 64 KiB tile).
 fn to_pages(r: &Request, src: &[u8], n: usize) -> Hr {
     let off = (r.dest_page_offset & 0xffff) as usize;
     let count = (off + n).div_ceil(mem::PAGE);
@@ -515,7 +517,7 @@ fn to_pages(r: &Request, src: &[u8], n: usize) -> Hr {
     }
     ARRIVALS.hit();
     ARRIVED_BYTES.add(n as u64);
-    crate::wire::arrived_pages(pages);
+    crate::wire::arrived_pages(pages, off as u64, n as u64);
     S_OK
 }
 
@@ -532,8 +534,58 @@ fn read_at(f: &File, mut buf: &mut [u8], mut at: u64) -> std::io::Result<()> {
 }
 
 /// The decoding a request's options ask for, into the whole destination.
+/// Gate 3's figures, by what a request asks for: requests, bytes in, bytes out. Index 0 a plain
+/// read, 1-7 BCPack of that BC format, 8 zlib.
+static BY_CODEC: [[host::Counter; 3]; 9] = {
+    macro_rules! c {
+        ($n:literal) => {
+            [
+                host::Counter::new(concat!("stream: requests, ", $n)),
+                host::Counter::new(concat!("stream: bytes in, ", $n)),
+                host::Counter::new(concat!("stream: bytes out, ", $n)),
+            ]
+        };
+    }
+    [c!("plain"), c!("BCPack BC1"), c!("BCPack BC2"), c!("BCPack BC3"), c!("BCPack BC4"), c!("BCPack BC5"), c!("BCPack BC6H"), c!("BCPack BC7"), c!("zlib")]
+};
+static TO_PAGES: host::Counter = host::Counter::new("stream: requests to a page list");
+static FROM_MEMORY: host::Counter = host::Counter::new("stream: requests from memory");
+static DECODE_US: host::Counter = host::Counter::new("stream: microseconds decoding, all workers");
+
 pub fn decode(options: u64, src: &[u8], dst: &mut [u8]) -> Hr {
     let bc = (options >> 1 & 15) as u8;
+    let codec = if options & OPT_ZLIB != 0 { 8 } else { usize::from(bc.min(7)) };
+    let [n, bytes_in, bytes_out] = &BY_CODEC[codec];
+    n.hit();
+    bytes_in.add(src.len() as u64);
+    bytes_out.add(dst.len() as u64);
+    if options & OPT_PAGES != 0 {
+        TO_PAGES.hit();
+    }
+    if options & OPT_MEMORY != 0 {
+        FROM_MEMORY.hit();
+    }
+    let started = std::time::Instant::now();
+    let hr = decode_inner(options, bc, src, dst);
+    let us = started.elapsed().as_micros() as u64;
+    DECODE_US.add(us);
+    WORKER_US.with(|c| {
+        if let Some(c) = c {
+            c.add(us);
+        }
+    });
+    hr
+}
+
+thread_local! {
+    /// This worker's own decode time, so the scorecard shows how evenly the workers share it.
+    static WORKER_US: Option<&'static host::Counter> = std::thread::current().name().filter(|n| n.starts_with("stream worker")).map(|n| {
+        let name: &'static str = Box::leak(format!("stream: microseconds decoding, {n}").into_boxed_str());
+        &*Box::leak(Box::new(host::Counter::new(name)))
+    });
+}
+
+fn decode_inner(options: u64, bc: u8, src: &[u8], dst: &mut [u8]) -> Hr {
     if options >> 5 & 7 != 0 {
         host::stop!("stream: a request asks for a transform in option bits 5-7");
     }
@@ -678,6 +730,10 @@ mod tests {
             let hr: extern "system" fn(*mut c_void, u32) -> Hr = std::mem::transmute(slot(status, 0x20));
             assert_eq!(hr(status, 0), S_OK);
             assert!(BVH_REQUESTS.get() >= 2 && BVH_BYTES.get() >= 10 + z.len() as u64);
+            // Gate 3's instruments fire: by codec, from memory, and each worker's own time.
+            assert!(BY_CODEC[8][0].get() >= 2 && BY_CODEC[8][2].get() >= 2 * 65536 && BY_CODEC[0][0].get() >= 1);
+            assert!(FROM_MEMORY.get() >= 1 && ARRIVALS.get() >= 3);
+            assert!(host::counters().iter().any(|(n, _)| n.starts_with("stream: microseconds decoding, stream worker")));
 
             // A failing request is reported by the next status, and the queue goes on.
             let mut short = vec![0u8; 100];
