@@ -121,6 +121,10 @@ mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
+// Lane H: wave operations over the group in LDS (the width-independent form).
+mod group_lanes;
+#[cfg(all(test, windows))]
+mod group_lanes_tests;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -1354,6 +1358,25 @@ fn exact_wave_programs_are_picked_by_their_whole_log_hash() {
     assert!(!EXACT_WAVES_HERE.get());
 }
 
+thread_local! {
+    /// See [`with_group_first`].
+    static GROUP_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lane H: whether the group form is taken first ([`emit`]).
+fn group_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    GROUP_FIRST.get() || *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_GROUP").is_some_and(|v| v == "first"))
+}
+
+/// Lane H: runs `f` (translations) with the group form taken first, as `VICTORY_WAVE_GROUP=first`.
+pub fn with_group_first<R>(f: impl FnOnce() -> R) -> R {
+    let was = GROUP_FIRST.replace(true);
+    let r = f();
+    GROUP_FIRST.set(was);
+    r
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -1365,6 +1388,15 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    // Lane H: `VICTORY_WAVE_GROUP=first` (or [`with_group_first`]): every console wave64
+    // compute program whose thread group is one console wave takes the group form and nothing
+    // else (a proof run on a software device, whose waves are 4 lanes).
+    if group_first()
+        && native.wave64
+        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+    {
+        return lower::with_group_lanes(|| widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some())).map(|(shader, _)| shader);
+    }
     // ported from Belobug/VIctory-Belobug-AMD PR #366 (GPL-3.0-or-later);
     // `VICTORY_LOOP_SCALARS_WIDE=0` leaves these programs to the other forms, as before.
     if native.wave64
@@ -1495,6 +1527,18 @@ pub fn emit(
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
+            // Lane H: before the forms that need 32-lane host waves to meet inside branches,
+            // and before anything approximate: the group form (`group_lanes`), exact on any
+            // host (a software device of 4-lane waves too), for a group of one console wave.
+            // `VICTORY_WAVE_GROUP=0` leaves it out.
+            if !exact && std::env::var_os("VICTORY_WAVE_GROUP").is_none_or(|v| v != "0") {
+                let again = lower::with_group_lanes(|| widen(c, native, p, why));
+                report("group form", &again);
+                if matches!(&again, Ok((_, None))) {
+                    return again.map(|(shader, _)| shader);
+                }
+                lower::take_needs();
+            }
             if !exact {
                 // Before anything approximate, the exact forms that cost group barriers.
                 // Every skip left out that the code after it cannot see
@@ -1733,6 +1777,15 @@ fn widen(
             .into_iter()
             .filter(|b| !wide.contains(b))
             .collect();
+        // Lane H: the group form asks every lane far more often (each emulated wave operation):
+        // a hard cap on its widening, refused by name, so a program it cannot take costs a
+        // bounded amount of work.
+        if lower::group_lanes_on() && (wide.len() + more.len() > GROUP_WIDE_CAP || p.blocks.len() > GROUP_BLOCK_CAP) {
+            return Err(ShaderError::Unsupported { offset: 0, what: "the group form: more branches wave-wide than its cap" });
+        }
+        if why && lower::group_lanes_on() {
+            eprintln!("WAVE64-GROUP widening {} more branches ({} so far)", more.len(), wide.len());
+        }
         if more.is_empty() {
             if why {
                 eprintln!("WAVE64-WIDE stopped with {} branches wave-wide: a branch around it cannot be", wide.len());
@@ -1742,6 +1795,10 @@ fn widen(
         wide.extend(more);
     }
 }
+
+/// Lane H: the group form's ceilings on widening (branches taken wave-wide, IR blocks).
+const GROUP_WIDE_CAP: usize = 64;
+const GROUP_BLOCK_CAP: usize = 4096;
 
 /// The translated program, and the wave size it requires of the host.
 fn emit_program(
