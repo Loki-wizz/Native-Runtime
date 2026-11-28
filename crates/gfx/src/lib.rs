@@ -3661,7 +3661,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             }
             None => match mem::home(va) {
             // A buffer inside one home: that home's buffer from the address's offset.
-            Some(h) if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && h.contiguous >= d.Width => {
+            Some(h) if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && h.is_buffer() && h.contiguous >= d.Width => {
                 real = h.resource.clone().into_raw();
                 parts = Some(vec![Part { offset: 0, len: d.Width, res: h.resource, res_off: h.offset, card: false }]);
                 S_OK

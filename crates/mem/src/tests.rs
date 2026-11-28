@@ -490,5 +490,16 @@ fn a_covering_home_holds_the_whole_range_past_an_inner_one() {
     assert_eq!((part.resource.as_raw(), part.offset), (small.as_raw(), 0x100));
     assert!(home_covering(at as u64, 2 << 20, Access::Read).is_none(), "no home holds more than the range");
     clear_home(at, 65536);
+    // A texture's home is no buffer's: a small buffer in the rest of its range is the memory
+    // under it (gate4g's raw view 0xd600 into a 128x72 R32 texture's home).
+    let tdesc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 128, Height: 72, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R32_FLOAT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+    let mut t: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &tdesc, D3D12_RESOURCE_STATE_COMMON, None, &mut t) }.unwrap();
+    let t = t.unwrap();
+    set_home(at, 65536, &t, 0);
+    assert!(!home(at as u64 + 0xd600).unwrap().is_buffer(), "the texture is the home at its address");
+    let under = home_covering(at as u64 + 0xd600, 0x7fc, Access::Read).expect("the enclosing buffer");
+    assert_eq!((under.resource.as_raw(), under.offset), (big.as_raw(), 0xd600));
+    clear_home(at, 65536);
     clear_outer_home(at);
 }
