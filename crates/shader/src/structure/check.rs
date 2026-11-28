@@ -412,13 +412,22 @@ impl Simt<'_> {
 
 /// Run every lane through the tree together (as threads of one wave on the PC).
 pub fn run_tree(tree: &[super::tree::Node], g: &super::Structured, code: &[Inst], lanes: u32, seed: u64, cap: usize) -> Vec<(Trace, Ending)> {
+    run_tree_in(tree, g, code, lanes, lanes, seed, cap)
+}
+
+/// The tree run as PC waves of `group` threads each (a 64-lane program as two 32-thread waves):
+/// the threads of one PC wave vote and ballot among themselves only.
+pub fn run_tree_in(tree: &[super::tree::Node], g: &super::Structured, code: &[Inst], lanes: u32, group: u32, seed: u64, cap: usize) -> Vec<(Trace, Ending)> {
     let mut s = Simt { code, lane_scc: &g.lane_scc, wave_scc: &g.wave_scc, wave_any_at: &g.wave_any_at, wave_votes: &g.wave_votes, mask_data: &g.mask_data, seed, t: (0..lanes).map(|l| Thread::new(l, seed, lanes == 64)).collect(), steps: 0, cap };
-    let all: Vec<usize> = (0..lanes as usize).collect();
-    let outs = s.run(tree, &all);
-    let capped = s.steps > cap;
     let mut end = vec![Ending::Capped; lanes as usize];
-    for (l, o) in outs {
-        end[l] = if capped { Ending::Capped } else if o == Out::Ended { Ending::Ended } else { Ending::Capped };
+    for first in (0..lanes).step_by(group.max(1) as usize) {
+        let wave: Vec<usize> = (first..(first + group).min(lanes)).map(|l| l as usize).collect();
+        s.steps = 0;
+        let outs = s.run(tree, &wave);
+        let capped = s.steps > cap;
+        for (l, o) in outs {
+            end[l] = if capped { Ending::Capped } else if o == Out::Ended { Ending::Ended } else { Ending::Capped };
+        }
     }
     if sim::paths() {
         THREAD_PATHS.with(|p| *p.borrow_mut() = s.t.iter().map(|t| t.path.clone()).collect());
@@ -468,12 +477,18 @@ pub fn check(code: &[Inst], w64: bool, seeds: u32) -> Result<(super::Structured,
 /// The same, with the thread's activity decided at run time at the instructions in `merge`
 /// from the start (lane G: NGG barriers, so every thread meets each at one place in the tree).
 pub fn check_with(code: &[Inst], w64: bool, seeds: u32, merge: std::collections::HashSet<usize>) -> Result<(super::Structured, u32), String> {
+    check_in(code, w64, seeds, merge, if w64 { 64 } else { 32 })
+}
+
+/// The check with the tree run as PC waves of `group` threads (32 for a wave64 program on a
+/// 32-wide card): the console's wave of 64 lanes against two independent 32-thread waves.
+pub fn check_in(code: &[Inst], w64: bool, seeds: u32, merge: std::collections::HashSet<usize>, group: u32) -> Result<(super::Structured, u32), String> {
     let lanes = if w64 { 64 } else { 32 };
     let mut st = structured_with(code, w64, merge)?;
     let mut cache: Option<(u64, Vec<(Trace, Ending)>)> = None;
     let (n, capped) = compare(code, lanes, seeds, |l, seed, cap| {
         if cache.as_ref().is_none_or(|c| c.0 != seed) {
-            cache = Some((seed, run_tree(&st.body, &st, code, lanes, seed, cap)));
+            cache = Some((seed, run_tree_in(&st.body, &st, code, lanes, group, seed, cap)));
         }
         cache.as_ref().unwrap().1[l as usize].clone()
     })?;
