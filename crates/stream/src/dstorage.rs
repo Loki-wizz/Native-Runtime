@@ -635,8 +635,13 @@ thread_local! {
 static LONGER_SOURCE: host::Counter = host::Counter::new("stream: uncompressed requests whose source is longer than the destination (the destination's length copied)");
 
 fn decode_inner(options: u64, bc: u8, src: &[u8], dst: &mut [u8]) -> Hr {
+    // exe: X-343, X-597. The request builder sets bits 5-7 for chunk kinds 9 and 11-13 (zlib
+    // chunks of BC1, BC3, BC4, BC5 with a transform the platform's queue runs; the exe never
+    // names it). No chunk of the game's 57 texture files (about 1.03 million) is of those
+    // kinds (scratch\port\stream-lane-e.md), so this stays a loud stop.
     if options >> 5 & 7 != 0 {
-        host::stop!("stream: a request asks for a transform in option bits 5-7");
+        host::log!("stream: a request with transform {} (option bits 5-7), options {options:#x}", options >> 5 & 7);
+        host::stop!("stream: a request asks for a transform in option bits 5-7 (no chunk of the game's texture files does)");
     }
     let r = match (options & OPT_ZLIB != 0, bc) {
         (true, 0) => match inflate::zlib(src, dst) {
