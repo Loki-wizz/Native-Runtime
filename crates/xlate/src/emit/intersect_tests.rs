@@ -1581,6 +1581,93 @@ fn an_uncapped_step_counter_gets_the_titles_cap_and_its_count() {
     assert!(!plain.root_uavs.contains(&super::SLOT_BVH_CENSUS));
 }
 
+/// (lane G) No access through a title root view leaves the bytes behind its address
+/// (`USER_ROOT_LIMIT`): 32 threads load the dword at byte 128 + 4 x id of a root UAV and store it
+/// at byte 4 x id. With 256 bytes behind the view every load and store runs; with 192 the loads
+/// past byte 192 read 0 (threads 16 up store 0); with 0 nothing is read or written (the view
+/// keeps what it held). The buffer is larger than every limit, so a missing bound would show as
+/// the old words. WARP only (never the card).
+#[test]
+fn a_root_views_accesses_stay_within_the_bytes_behind_it_on_warp() {
+    use super::USER_ROOT_LIMIT;
+    let words: [u32; 14] = [
+        0xBE88_0300, // s_mov_b32 s8, s0
+        0xBE89_0301, // s_mov_b32 s9, s1
+        0xBE8A_03C1, // s_mov_b32 s10, -1
+        0xBE8B_03FF,
+        0x1101_4FAC, // s_mov_b32 s11, 0x11014fac
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xE030_1080,
+        0x8002_0201, // buffer_load_dword v2, v1, s[8:11], 0 offen offset:128
+        0xBF8C_0000, // s_waitcnt (all)
+        0xE070_1000,
+        0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        0xBF8C_0000, // s_waitcnt (all)
+        0xBF81_0000, // s_endpgm
+        0xBF81_0000,
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![RootParam { root: RootType::Descriptor, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 0, slot: 0 }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 1,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo { rsrc2: 2 << 1, threads: [THREADS, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let shader = build_compute_shader(&native).expect("the program lowers").0;
+    assert!(
+        shader.user_data.iter().any(|u| u.root == RootType::Other(USER_ROOT_LIMIT) && u.slot == 0),
+        "the view's limit is asked for: {:?}",
+        shader.user_data
+    );
+    let Ok(host) = Host::new(true) else {
+        eprintln!("no SM 6.6 WARP device; not run");
+        return;
+    };
+    let (root, pso) = host.compute_pipeline(&shader).unwrap_or_else(|e| panic!("WARP: compute_pipeline failed: {e}"));
+    let held: Vec<u32> = (0..128).map(|k| 1000 + k).collect();
+    for limit in [256u32, 192, 0] {
+        let mut constants = vec![0; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            if u.root == RootType::Other(USER_ROOT_LIMIT) {
+                constants[u.index as usize] = limit;
+            }
+        }
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(constants)), (1, Root::UavData(held.clone()))],
+                    views: &[],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("WARP: dispatch failed: {e}"));
+        let want: Vec<u32> = (0..THREADS)
+            .map(|t| match limit {
+                0 => 1000 + t,
+                _ if 128 + 4 * t + 4 <= limit => 1032 + t,
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(&out[0][..THREADS as usize], &want[..], "{limit} bytes behind the view");
+        assert_eq!(&out[0][THREADS as usize..], &held[THREADS as usize..], "{limit}: nothing past the stores");
+    }
+}
+
 /// `VICTORY_PAGE_MARKS_ROOT=1`: stores through a root UAV of the title's mark the 64 KiB pages
 /// they reach in `u<SLOT_PAGE_MARKS>`, from the title address the host gives for the view's byte
 /// 0 (`USER_ROOT_MARK`), and the shader says all its root-UAV stores are marked
@@ -1589,7 +1676,7 @@ fn an_uncapped_step_counter_gets_the_titles_cap_and_its_count() {
 /// is marked and the flag is absent. WARP only (never the card).
 #[test]
 fn stores_through_a_root_uav_mark_their_pages_on_warp() {
-    use super::{PAGE_MARK_BYTES, PAGE_MARKS_ROOT_FLAG, SLOT_PAGE_MARKS, USER_ROOT_MARK, USER_VIEW_BIAS};
+    use super::{PAGE_MARK_BYTES, PAGE_MARKS_ROOT_FLAG, SLOT_PAGE_MARKS, USER_ROOT_LIMIT, USER_ROOT_MARK, USER_VIEW_BIAS};
     let words: [u32; 9] = [
         0xBE88_0300, // s_mov_b32 s8, s0
         0xBE89_0301, // s_mov_b32 s9, s1
@@ -1656,6 +1743,8 @@ fn stores_through_a_root_uav_mark_their_pages_on_warp() {
             (RootType::Other(USER_VIEW_BIAS), 0, 0) => 0,
             (RootType::Other(k), 0, 0) if k == USER_ROOT_MARK => title as u32,
             (RootType::Other(k), 0, 0) if k == USER_ROOT_MARK + 1 => (title >> 32) as u32,
+            // (the whole view: the root UAV's bytes)
+            (RootType::Other(USER_ROOT_LIMIT), 0, 0) => 4 * THREADS,
             _ => 0,
         };
     }

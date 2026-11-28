@@ -4535,6 +4535,29 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// (lane G) `h`, the title's root view at root parameter `slot`, with the bytes behind it
+    /// ([`super::shader::USER_ROOT_LIMIT`]) noted for every access through it.
+    fn title_root(&mut self, h: V, slot: u8) -> V {
+        if !self.s.root_limit.contains_key(&h) {
+            let limit = self.host_word(RootType::Other(super::shader::USER_ROOT_LIMIT), slot, 0);
+            self.s.root_limit.insert(h, limit);
+        }
+        h
+    }
+
+    /// (lane G) `guard`, and where `h` is a title root view, that `bytes` at byte `at` lie
+    /// within the bytes behind it: a store or atomic past them is dropped.
+    fn root_guard(&mut self, h: V, at: V, bytes: u32, guard: Option<V>) -> Option<V> {
+        let Some(&limit) = self.s.root_limit.get(&h) else {
+            return guard;
+        };
+        let ok = self.s.in_limit(self.cur, at, bytes, limit);
+        Some(match guard {
+            Some(g) => self.s.m.bin(self.cur, Bin::And, g, ok),
+            None => ok,
+        })
+    }
+
     /// A user-data dword no register of the console's holds: one the host
     /// computes when it binds (`root` says what, an `Other` code of
     /// `shader.rs`), placed after the layout's own dwords.
@@ -9280,7 +9303,8 @@ impl<'a> Lower<'a> {
             };
             let kind = self.x.native.used.iter().find(|u| u.user_data == rp.user_data).map(|u| u.kind);
             if rp.root == RootType::Descriptor && matches!(kind, Some(ResourceType::Cbv) | None) {
-                return Ok(Some(self.s.root_srv_handle(rp.slot)));
+                let h = self.s.root_srv_handle(rp.slot);
+                return Ok(Some(self.title_root(h, rp.slot)));
             }
             return Ok(None);
         }
@@ -9787,14 +9811,16 @@ impl<'a> Lower<'a> {
                         Ok(self.s.root_cbv_handle(rp.slot))
                     }
                     (RootType::Descriptor, Some(ResourceType::Srv), 11) => {
-                        Ok(self.s.root_srv_handle(rp.slot))
+                        let h = self.s.root_srv_handle(rp.slot);
+                        Ok(self.title_root(h, rp.slot))
                     }
                     // A root UAV: a raw buffer whether the access reads
                     // (11) or writes (11 with the UAV bit). Indexed
                     // accesses reach here as raw ones at index times the
                     // entry's stride (`buffer`).
                     (RootType::Descriptor, Some(ResourceType::Uav), 11 | 0x100b) => {
-                        Ok(self.s.root_uav_handle(rp.slot))
+                        let h = self.s.root_uav_handle(rp.slot);
+                        Ok(self.title_root(h, rp.slot))
                     }
                     (RootType::Descriptor, Some(ResourceType::Srv), 0x100b) => {
                         Err("a write through a root SRV")
@@ -14535,6 +14561,7 @@ impl<'a> Lower<'a> {
             let set_next = self.s.m.bin(c, Bin::LShr, v, k8);
             let (and, or) = (self.s.m.i32(1), self.s.m.i32(2));
             let i32t = self.s.t.i32;
+            let guard = self.root_guard(h, aligned, 4, guard);
             let at = self.begin_guarded(guard);
             // (the dword and the next one)
             self.mark_view_write(h, aligned, 8, false);
@@ -14544,7 +14571,8 @@ impl<'a> Lower<'a> {
                     .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
             }
             if bits == 16 {
-                let second = self.begin_guarded(Some(straddles));
+                let in_next = self.root_guard(h, next, 4, Some(straddles));
+                let second = self.begin_guarded(in_next);
                 for (op, x) in [(and, keep_next), (or, set_next)] {
                     let args = [h, op, next, iu, iu, x];
                     self.s
@@ -14582,6 +14610,7 @@ impl<'a> Lower<'a> {
                 Some(v) if returns => self.i32_of(v)?,
                 _ => self.s.m.i32(0),
             };
+            let guard = self.root_guard(h, coords[0], 4, guard);
             let at = self.begin_guarded(guard);
             if super::shader::page_marks() {
                 // The byte: a structured view's element times its stride, plus the offset.
@@ -14712,6 +14741,7 @@ impl<'a> Lower<'a> {
             if !typed {
                 args.push(self.s.m.i32(4));
             }
+            let guard = self.root_guard(args[0], args[1], 4 * count, guard);
             let at = self.begin_guarded(guard);
             let void = self.s.t.void;
             if let Some((byte, bytes, typed)) = mark {

@@ -4294,6 +4294,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
         }
         hr
     };
+    let by_stream = streamed.is_some();
     let hr = match streamed {
         Some(t) => {
             STREAMED.hit();
@@ -4399,6 +4400,13 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     let o = wrap(Kind::Resource, unsafe { ID3D12Resource::from_raw(real) });
     pre(o as *mut c_void).at.store(va, Relaxed);
     pre(o as *mut c_void).streamed.store(is_streamed, Relaxed);
+    // The layout a texture is made in is its layout until the game's first barrier: without it
+    // a read-back or write-back before that barrier named COMMON for a texture made in the
+    // unordered layout and its submission was refused (ERROR 1334, gate5v, at the world's door).
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && !by_stream {
+        pre(o as *mut c_void).layout.store((layout.0 as u32).wrapping_add(1), Relaxed);
+    }
+
     pre(o as *mut c_void).own_home.store(own_home, Relaxed);
     let _ = pre(o as *mut c_void).game_desc.set(GameDesc::of1(unsafe { &*desc }));
     if let Some(ps) = parts {
@@ -5912,6 +5920,7 @@ unsafe extern "system" fn list_slot128(_this: *mut c_void, rec: *const [u32; 2])
     }
 }
 
+static COPY_DEST_BACK: host::Counter = host::Counter::new("gfx: buffers returned to COMMON after a copy into them (so later uses in the list promote afresh)");
 unsafe extern "system" fn list_copy_buffer_region(this: *mut c_void, dst: *mut c_void, dst_off: u64, src: *mut c_void, src_off: u64, n: u64) {
     let _ours = crate::ours_at(78, "list_copy_buffer_region");
     still_home(dst, "a buffer copy into");
@@ -5925,6 +5934,16 @@ unsafe extern "system" fn list_copy_buffer_region(this: *mut c_void, dst: *mut c
             let (s, soff, sl) = part_at(src, src_off + done);
             let k = n.min(dl).min(sl);
             (v.CopyBufferRegion)(r, d, doff, s, soff, k);
+            // The PC promotes a COMMON buffer to the copy-destination state at this copy and keeps
+            // it there for the rest of the list, so any later read of it in the same list (as
+            // indirect arguments, a view, a copy source) is refused: ERROR 538 at the world's door
+            // (gate5i to gate5v: the game copies its indirect records into the pool and executes
+            // from it, with no barrier, as the console allows). Back to COMMON at once, for every
+            // buffer whose state gfx does not itself track, so each later use promotes afresh.
+            if legacy_state(dst).is_none() {
+                COPY_DEST_BACK.hit();
+                legacy_transition(v, r, d, D3D12_RESOURCE_STATE_COPY_DEST.0, D3D12_RESOURCE_STATE_COMMON.0);
+            }
             done += k;
             n -= k;
         }
