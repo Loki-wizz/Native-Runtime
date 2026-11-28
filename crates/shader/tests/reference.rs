@@ -1209,7 +1209,9 @@ fn lifted_pairs_agree_with_the_reference_executor() {
     let progs: std::collections::HashMap<String, shader::store::Program> = programs().into_iter().collect();
     let envs = envs();
     let no_env = shader::lift::Env::default();
-    let pairs: Vec<(String, String)> = game_pairs().into_iter().collect();
+    // REF_ONLY=<key>[,<key>...]: only the pairs with one of those programs.
+    let only = |k: &String| std::env::var("REF_ONLY").map_or(true, |o| o.split(',').any(|x| x == k));
+    let pairs: Vec<(String, String)> = game_pairs().into_iter().filter(|(v, p)| only(v) || only(p)).collect();
     let env = |k: &str| envs.get(k).unwrap_or(&no_env);
     // One conversion per program, not one per pair it appears in.
     let started = std::time::Instant::now();
