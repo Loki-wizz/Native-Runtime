@@ -309,3 +309,14 @@ fn card_only_commit_homes_on_the_card() {
     let flags = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     assert!(matches!(resources::resource_made(c as u64, 4 << 20, flags), resources::ResourceHome::Card));
 }
+
+/// The GPU window shares only the processor window its own thread made just before (the boot's
+/// pair), never one another thread made meanwhile (a parallel test's).
+#[test]
+fn a_gpu_window_does_not_share_another_threads_window() {
+    let theirs = std::thread::spawn(|| va(1 << 20, 0x20402000, 0x21, 0x4)).join().unwrap();
+    let mine = va(1 << 20, 0x20402000, 0x3, 0x801);
+    assert_ne!(mine, theirs);
+    let cpu = va(1 << 20, 0x20402000, 0x21, 0x4);
+    assert_eq!(va(1 << 20, 0x20402000, 0x3, 0x801), cpu, "its own thread's twin");
+}
