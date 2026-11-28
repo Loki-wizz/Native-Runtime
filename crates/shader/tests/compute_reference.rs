@@ -75,8 +75,11 @@ fn blob(p: &shader::store::Program) -> Option<(u32, u32)> {
 /// when `uav`).
 #[derive(Clone)]
 struct Bind {
-    /// A buffer the program reads typed (`amd_fmt`): one 32-bit float per element.
+    /// A buffer the program reads typed (`amd_fmt`): one 32-bit float per element (with
+    /// `inputs`' heap mode, the engine's typed views: four 32-bit floats).
     typed: bool,
+    /// A constant-buffer binding (layout kind 0x302).
+    cbv: bool,
     table: u32,
     dword: u32,
     addr: u64,
@@ -128,7 +131,7 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
             let uav = matches!(x, Param::Uav { .. });
             let bytes = if uav { vec![0; SIZE] } else { pattern(n, SIZE, ints) };
             // A root view's Bind: table u32::MAX, dword = its parameter index.
-            binds.push(Bind { typed: false, table: u32::MAX, dword: k as u32, addr: at(n), bytes: bytes.clone(), texture: false, uav });
+            binds.push(Bind { typed: false, cbv: false, table: u32::MAX, dword: k as u32, addr: at(n), bytes: bytes.clone(), texture: false, uav });
             mem.map(at(n), bytes);
             set(&mut user, base + off as usize, at(n) as u32)?;
             set(&mut user, base + off as usize + 1, (at(n) >> 32) as u32)?;
@@ -149,7 +152,7 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
             // A 2D image: T# base / 256, format 77 (32_32_32_32 float), TEX x TEX, dst_sel XYZW,
             // linear (as lane F's check).
             let px = pattern(n, 16 * (TEX * TEX) as usize, false);
-            binds.push(Bind { typed: false, table: b.table, dword: b.dword, addr: at(n), bytes: px.clone(), texture: true, uav: false });
+            binds.push(Bind { typed: false, cbv: false, table: b.table, dword: b.dword, addr: at(n), bytes: px.clone(), texture: true, uav: b.kind == 0x303 });
             mem.map(at(n), px);
             let (b8, m) = (at(n) >> 8, TEX - 1);
             let q0 = b8 | 77 << 52 | (m & 3) << 62;
@@ -158,9 +161,13 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
         } else {
             let x = if b.kind == 0x303 { vec![0; SIZE] } else { pattern(n, SIZE, ints) };
             let typed = typed.contains(&(b.table, b.dword));
-            binds.push(Bind { typed, table: b.table, dword: b.dword, addr: at(n), bytes: x.clone(), texture: false, uav: b.kind == 0x303 });
+            binds.push(Bind { typed, cbv: b.kind == 0x302, table: b.table, dword: b.dword, addr: at(n), bytes: x.clone(), texture: false, uav: b.kind == 0x303 });
             mem.map(at(n), x);
-            if typed {
+            if typed && heap {
+                // The engine's typed views (four 32-bit floats): stride 16, SIZE / 16 records,
+                // format 77 (32_32_32_32_FLOAT), OOB_SELECT 1.
+                vec![at(n) as u32, (at(n) >> 32) as u32 & 0xffff | 16 << 16, SIZE as u32 / 16, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 77 << 12 | 1 << 28]
+            } else if typed {
                 // Read typed (as lane F's check): stride 4, SIZE / 4 records, format 32_FLOAT,
                 // OOB_SELECT 1 (index against num_records); the PC view is raw with R32_FLOAT facts, as
                 // gfx makes every buffer view (lib.rs, "buffer views made raw").
@@ -833,6 +840,32 @@ type Image = (u64, ID3D12Resource, ID3D12Resource, usize);
 fn make_view(w: &Warp, b: &Bind, s: u32, ty: &str, keep: &mut Vec<ID3D12Resource>, uavs: &mut Vec<(u64, *mut u8, usize)>, images: &mut Vec<Image>) -> Result<[u32; 8], String> {
     let base_ty = ty.split('<').next().unwrap_or(ty);
     let f = match base_ty {
+        // The engine's typed buffer views (RGBA32F elements) and constant buffers.
+        "Typed4" | "RWTyped4" | "CBuffer" if !b.texture => {
+            let uav = base_ty == "RWTyped4";
+            if uav != b.uav {
+                return Err(format!("{ty} at slot {s} but the layout's descriptor is {}", if b.uav { "a UAV" } else { "not a UAV" }));
+            }
+            let size = (b.bytes.len() as u64).div_ceil(256) * 256;
+            let (r, ptr) = w.buffer(&b.bytes, size, uav);
+            let n = b.bytes.len() as u32 / 16;
+            unsafe {
+                match base_ty {
+                    "CBuffer" => w.dev.CreateConstantBufferView(Some(&D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: r.GetGPUVirtualAddress(), SizeInBytes: size.min(65536) as u32 }), w.slot(s)),
+                    "RWTyped4" => {
+                        let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, ViewDimension: D3D12_UAV_DIMENSION_BUFFER, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: n, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_NONE } } };
+                        w.dev.CreateUnorderedAccessView(&r, None, Some(&d), w.slot(s));
+                        uavs.push((b.addr, ptr, b.bytes.len()));
+                    }
+                    _ => {
+                        let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_NONE } } };
+                        w.dev.CreateShaderResourceView(&r, Some(&d), w.slot(s));
+                    }
+                }
+            }
+            keep.push(r);
+            [0; 8]
+        }
         "ByteAddressBuffer" | "RWByteAddressBuffer" if !b.texture => {
             let uav = base_ty.starts_with("RW");
             if uav != b.uav {
@@ -1364,13 +1397,26 @@ fn heap_kinds(disassembly: &str) -> std::collections::BTreeSet<(u32, bool)> {
 /// index (view table t's descriptor at dword d: slot 1024 (t + 1) + d / 8), root views by
 /// parameter index in space 1, static samplers s<n> space0. Raw buffer views and RGBA32F 2D
 /// images only: a program making any other kind of heap view is refused (not bound yet).
-fn on_warp_engine(w: &mut Warp, hs: &xlate::emit::HostShader, dxc: &shader::dxc::Dxc, user: &[u32], binds: &[Bind]) -> Result<Vec<(u64, Vec<u8>)>, String> {
-    let dis = dxc.disassemble(&hs.dxil)?;
-    // 2 Texture2D, 11 RawBuffer, 14 Sampler (the heap samplers: point and wrap, as zero S#s).
-    if let Some(k) = heap_kinds(&dis).into_iter().find(|&(k, _)| ![2, 11, 14].contains(&k)) {
+/// How the engine's program `dis` (its disassembly) views heap buffers: (SRVs typed, UAVs
+/// typed); a program viewing buffers of one access both raw and typed, or any kind other than
+/// raw, typed, constant buffer, 2D texture or sampler, is refused (not bound yet).
+fn engine_kinds(dis: &str) -> Result<(bool, bool), String> {
+    let k = heap_kinds(dis);
+    for uav in [false, true] {
+        if k.contains(&(10, uav)) && k.contains(&(11, uav)) {
+            return Err(format!("{} buffers viewed both raw and typed (not bound yet)", if uav { "UAV" } else { "SRV" }));
+        }
+    }
+    // 2 Texture2D, 10 TypedBuffer, 11 RawBuffer, 13 CBuffer, 14 Sampler (the heap samplers:
+    // point and wrap, as zero S#s).
+    if let Some(k) = k.iter().copied().find(|&(k, _)| ![2, 10, 11, 13, 14].contains(&k)) {
         let name = ["invalid", "Texture1D", "Texture2D", "Texture2DMS", "Texture3D", "TextureCube", "Texture1DArray", "Texture2DArray", "Texture2DMSArray", "TextureCubeArray", "TypedBuffer", "RawBuffer", "StructuredBuffer", "CBuffer", "Sampler", "TBuffer", "RTAccelerationStructure"].get(k.0 as usize).copied().unwrap_or("another kind");
         return Err(format!("a heap view of DXIL resource kind {name}{} (not bound yet)", if k.1 { " UAV" } else { "" }));
     }
+    Ok((k.contains(&(10, false)), k.contains(&(10, true))))
+}
+
+fn on_warp_engine(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], binds: &[Bind]) -> Result<Vec<(u64, Vec<u8>)>, String> {
     if !hs.root_cbvs.is_empty() {
         return Err("a root CBV (not bound yet)".into());
     }
@@ -1383,11 +1429,14 @@ fn on_warp_engine(w: &mut Warp, hs: &xlate::emit::HostShader, dxc: &shader::dxc:
         if s >= SLOTS {
             return Err("a view past the check's heap".into());
         }
-        let ty = match (b.texture, b.uav) {
-            (true, false) => "Texture2D",
-            (true, true) => "RWTexture2D",
-            (false, false) => "ByteAddressBuffer",
-            (false, true) => "RWByteAddressBuffer",
+        let ty = match (b.texture, b.uav, b.cbv, b.typed) {
+            (true, false, ..) => "Texture2D",
+            (true, true, ..) => "RWTexture2D",
+            (false, _, true, _) => "CBuffer",
+            (false, false, _, true) => "Typed4",
+            (false, true, _, true) => "RWTyped4",
+            (false, false, ..) => "ByteAddressBuffer",
+            (false, true, ..) => "RWByteAddressBuffer",
         };
         make_view(w, b, s, ty, &mut keep, &mut uavs, &mut images)?;
     }
@@ -1541,6 +1590,12 @@ fn the_engines_compute_programs_agree_with_the_reference() {
             Err(e) => { no(format!("engine: {}", reason(&e.to_string()))); continue }
         };
         translated += 1;
+        let kinds = match dxc.disassemble(&hs.dxil).map_err(|e| format!("disassembly: {e}")).and_then(|d| engine_kinds(&d)) {
+            Ok(k) => k,
+            Err(e) => { no(reason(&e)); continue }
+        };
+        // The buffer bindings the engine views typed: their console descriptors typed too.
+        let typed: Vec<(u32, u32)> = shader::layout::parse(&p.layout).bindings.iter().filter(|b| b.dwords < 8 && (b.kind == 0x300 && kinds.0 || b.kind == 0x303 && kinds.1)).map(|b| (b.table, b.dword)).collect();
         let Some(ccode) = container_code(&container) else { no("no compute code in the container".into()); continue };
         let codes_equal = ccode == p.code;
         same_code += codes_equal as usize;
@@ -1548,7 +1603,7 @@ fn the_engines_compute_programs_agree_with_the_reference() {
         let lds = (rsrc2 >> 15 & 0x1ff) as usize * 512;
         let mut got = None;
         for ints in [false, true] {
-            let Ok((user, mem, binds)) = inputs(&p, env, (rsrc2 >> 1 & 31) as usize, ints, &[], true) else { break };
+            let Ok((user, mem, binds)) = inputs(&p, env, (rsrc2 >> 1 & 31) as usize, ints, &typed, true) else { break };
             let Ok(waves) = group::compute_waves(rsrc2, lanes, nt, [0; 3], &user) else { break };
             match group::run_group(&code, waves, lds, mem.clone(), 2_000_000) {
                 Ok(g) => {
@@ -1564,10 +1619,16 @@ fn the_engines_compute_programs_agree_with_the_reference() {
         if std::env::var_os("VICTORY_COMPARE_TRACE").is_some() {
             eprintln!("engine on WARP: {key}");
         }
-        let pc = match on_warp_engine(&mut w, &hs, &dxc, &user, &binds) {
+        let pc = match on_warp_engine(&mut w, &hs, &user, &binds) {
             Ok(x) => x,
             Err(e) => { no(reason(&e)); continue }
         };
+        if one.is_some() {
+            for b in &binds {
+                eprintln!("{key}: bind table {} dword {} at {:#x} uav {} texture {} typed {} cbv {}", b.table, b.dword, b.addr, b.uav, b.texture, b.typed, b.cbv);
+            }
+            eprintln!("{key}: root srvs {:?} uavs {:?} cbvs {:?}, user data {:?}", hs.root_srvs, hs.root_uavs, hs.root_cbvs, hs.user_data);
+        }
         if pc.is_empty() {
             no("writes no UAV buffer".into());
             continue;
