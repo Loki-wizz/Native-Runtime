@@ -125,8 +125,27 @@ unsafe extern "system" fn hal_third(_this: usize, kind: u32, mask: u32, _all: u3
     host::log!("sys: audio unit method 2 (kind {kind}, mask {mask:#x}, size {})", if size.is_null() { 0 } else { *size });
     0
 }
-unsafe extern "system" fn hal_release(_this: usize) -> i32 {
+pub(crate) unsafe extern "system" fn hal_release(_this: usize) -> i32 {
     0
+}
+// (this) only, the first call of the audio release path; the result is not read. The game then
+// sets its own event and sleeps while a count it zeroed at create is above zero. Nothing writes
+// that count but the zeroing (exe read: no other reference, and the pointers taken near it go
+// only to AcpHalCreate and XApuConnect, ours, which write their out values alone): no wait.
+pub(crate) unsafe extern "system" fn hal_stop(_this: usize) -> i32 {
+    0
+}
+/// The AcpHal object's written methods, by slot.
+pub(crate) fn hal_slot(i: usize) -> Option<usize> {
+    Some(match i {
+        0 => hal_first as *const () as usize,
+        1 => hal_stop as *const () as usize,
+        2 => hal_third as *const () as usize,
+        // On the release path, just before the game drops the object; the result is not
+        // read (exe: ANSWERS.tsv, AcpHal object slot 5). Nothing of ours to let go.
+        5 => hal_release as *const () as usize,
+        _ => return None,
+    })
 }
 pub(crate) unsafe extern "system" fn hal_create(out: *mut usize) -> i32 {
     static OBJ: OnceLock<usize> = OnceLock::new();
@@ -134,14 +153,7 @@ pub(crate) unsafe extern "system" fn hal_create(out: *mut usize) -> i32 {
         return 0x8007_0057u32 as i32;
     }
     *out = *OBJ.get_or_init(|| {
-        let mut table: Vec<usize> = (0..32).map(|i| match i {
-            0 => hal_first as *const () as usize,
-            2 => hal_third as *const () as usize,
-            // On the release path, just before the game drops the object; the result is not
-            // read (exe: ANSWERS.tsv, AcpHal object slot 5). Nothing of ours to let go.
-            5 => hal_release as *const () as usize,
-            _ => host::unwritten("sys: audio unit (AcpHal object)", &format!("slot {i}")) as usize,
-        }).collect();
+        let mut table: Vec<usize> = (0..32).map(|i| hal_slot(i).unwrap_or_else(|| host::unwritten("sys: audio unit (AcpHal object)", &format!("slot {i}")) as usize)).collect();
         host::listen_table("acphal object", &mut table);
         Box::leak(Box::new([crate::runtime::guarded_table(&table), 0])) as *const _ as usize
     });

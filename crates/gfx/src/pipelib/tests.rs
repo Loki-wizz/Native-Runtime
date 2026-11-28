@@ -297,3 +297,22 @@ fn a_games_description_key_names_its_containers_not_their_addresses() {
     bound_now(k);
     assert!(bound(|b| b.all.contains(&k) && !b.before.contains(&k)), "kept for bound.tsv, not made ahead this run");
 }
+
+/// The game's own list (index.tsv): compute records' containers once each; a graphics record is
+/// covered only when a description names every one of its containers.
+#[test]
+fn the_stores_list_gives_compute_containers_and_graphics_cover() {
+    let text = "key\tcode\tstage\tcode_bytes\tlayout_bytes\tuses\tlayout_hash\trecords\n\
+        a\t0\t7\t1\t1\t1\tc1\t10\n\
+        b\t1\t7\t1\t1\t1\tc1\t11\n\
+        c\t2\t7\t1\t1\t1\t-\t12\n\
+        d\t3\t0\t1\t1\t1\tv1\t20,21\n\
+        e\t4\t1\t1\t1\t1\tp1\t20\n\
+        f\t5\t1\t1\t1\t1\tp2\t21\n";
+    let st = super::read_store(text);
+    assert_eq!(st.compute, ["c1"]);
+    assert_eq!(st.graphics.len(), 2);
+    let d = |hs: &[&str]| super::Description { root_key: 0, stages: hs.iter().map(|h| ("VS".to_string(), [0; 16], h.to_string())).collect(), layout: Vec::new(), stream: Vec::new() };
+    let (covered, rest) = super::store_cover(&st, &[d(&["v1", "p1"])]);
+    assert_eq!((covered, rest), (1, vec![0x21]));
+}

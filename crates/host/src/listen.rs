@@ -140,7 +140,11 @@ extern "C" fn before(s: &Site, ret: usize, args: &[u64; 4], idx: &mut u64) -> us
     let err = unsafe { GetLastError() };
     if s.order.load(Ordering::Relaxed) == 0 {
         let n = ORDER.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = s.order.compare_exchange(0, n, Ordering::Relaxed, Ordering::Relaxed);
+        // Before the first present, each call's first time is a boot step (think tank a5): the
+        // boot read as the game's own order of first calls, seconds from launch on each.
+        if s.order.compare_exchange(0, n, Ordering::Relaxed, Ordering::Relaxed).is_ok() && crate::meter::presents() == 0 {
+            crate::meter::boot(&if s.table.contains('!') { format!("first call {}", s.table) } else { format!("first call {}[{}]", s.table, s.slot) });
+        }
     }
     s.calls.fetch_add(1, Ordering::Relaxed);
     let mut c = s.callers.lock().unwrap_or_else(|e| e.into_inner());

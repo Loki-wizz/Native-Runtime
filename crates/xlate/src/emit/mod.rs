@@ -135,8 +135,8 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, TABLE_UAVS_ALL, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_REMAP, SLOT_REMAP_BYTES, SLOT_REMAP_TWIN_BYTES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_E5_TARGETS, USER_FP16_TARGETS, USER_DISPATCH_THREADS, USER_QUAD_MASK, quad_mask, with_quad_mask, thread_count, with_thread_count, USER_GROUP_BASE, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    MEMORY_FAULTS, TABLE_UAVS_ALL, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_REMAINDERS, SLOT_STRIDES,
+    SLOT_REMAP, SLOT_REMAP_BYTES, SLOT_REMAP_TWIN_BYTES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_E5_TARGETS, USER_FP16_TARGETS, USER_DISPATCH_THREADS, USER_QUAD_MASK, quad_mask, with_quad_mask, thread_count, with_thread_count, USER_GROUP_BASE, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_ROOT_LIMIT, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, set_constants_raw, set_e5_export, set_slot_remap, fp16_rtz, set_fp16_rtz, e5_export, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
     slot_remap, count_unmade, SLOT_UNMADE, UNMADE_BIT, bvh_census, SLOT_BVH_CENSUS, CENSUS_DWORDS, CENSUS_WHAT, CENSUS_LOOP_CAP, page_marks, SLOT_PAGE_MARKS, PAGE_MARK_BYTES, page_marks_root, PAGE_MARKS_ROOT_FLAG, USER_ROOT_MARK, read_marks, SLOT_READ_MARKS, READ_MARK_BITS,
     SLOT_RT_TABLE, RT_VERIFY_RAYS, RT_VERIFY_T, RT_VERIFY_HIT, RT_COUNT_NATIVE, RT_COUNT_CONSOLE, RT_COUNT_TRACES, RT_DWORDS,
@@ -619,9 +619,50 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
+    out.extend_from_slice(&step_budget(false).to_le_bytes());
+    out.extend_from_slice(&step_budget(true).to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
     out
+}
+
+/// (lane G) The steps (loop back edges taken, all loops together) after which a thread of a
+/// translated program stops: no program can hang the card on data it was not meant to see, a
+/// loop's own cap ([`loop_limit`], per loop entry) being multiplied by every loop around it.
+/// `VICTORY_STEP_BUDGET` (decimal or `0x` hex; `0` none) sets it for every stage; unset, 2^20
+/// for compute programs and 2^16 for the others, far above any loop the title runs to its end
+/// under the per-loop caps (128 pixel, 256 vertex and mesh, 4,096 compute). A thread stopped
+/// returns (a pixel discarded first). Part of the translation: the shader cache keys on it.
+pub fn step_budget(compute: bool) -> u32 {
+    #[cfg(test)]
+    if let Some(n) = TEST_STEP_BUDGET.get() {
+        return n;
+    }
+    static SET: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        std::env::var("VICTORY_STEP_BUDGET").ok().and_then(|v| {
+            let v = v.trim();
+            match v.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => v.parse().ok(),
+            }
+        })
+    });
+    set.unwrap_or(if compute { 1 << 20 } else { 1 << 16 })
+}
+
+/// (lane G) `VICTORY_STEP_BUDGET_COUNT=1`: a thread [`step_budget`] stops adds 1 to dword 0 of
+/// the root UAV `u<SLOT_STEP_BUDGET>`, which the host binds per pipeline and reads back (a run
+/// says which pipelines a budget stopped). Off until gfx binds it: without that bind the view
+/// would be taken for one of the title's. Part of the translation.
+pub fn step_budget_count() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STEP_BUDGET_COUNT").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// [`step_budget`] in tests.
+    pub(crate) static TEST_STEP_BUDGET: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
@@ -898,6 +939,21 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
     }
     r
+}
+
+thread_local! {
+    /// Lane H (contracts): the wave form the last translation on this thread took.
+    static FORM: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Lane H: the wave form the last translation on this thread took ("first form", a retry's
+/// name, "group form (first)", ...; empty: none recorded), taken.
+pub fn take_form() -> String {
+    FORM.with(|f| std::mem::take(&mut *f.borrow_mut()))
+}
+
+fn note_form(what: &str) {
+    FORM.with(|f| *f.borrow_mut() = what.to_string());
 }
 
 thread_local! {
@@ -1476,6 +1532,7 @@ pub fn emit(
         && native.wave64
         && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
     {
+        note_form("group form (first)");
         return lower::with_group_lanes(|| widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some())).map(|(shader, _)| shader);
     }
     // ported from Belobug/VIctory-Belobug-AMD PR #366 (GPL-3.0-or-later);
@@ -1506,6 +1563,11 @@ pub fn emit(
     }
 
     let original = emit_program(c, native, p, st, io, res);
+    if let Ok((_, wave)) = &original {
+        if *wave != Some(64) {
+            note_form(if native.wave64 { "first form" } else { "console wave32" });
+        }
+    }
     if native.wave64 && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
         match &original {
             Ok((_, wave)) => eprintln!("WAVE64-FIRST wave {wave:?}"),
@@ -1533,6 +1595,7 @@ pub fn emit(
                 }
             }
             if matches!(&r, Ok((_, wave)) if *wave != Some(64)) {
+                note_form("two lanes per host lane");
                 return r.map(|(shader, _)| shader);
             }
             lower::take_needs();
@@ -1554,6 +1617,9 @@ pub fn emit(
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
         let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
+            if matches!(r, Ok((_, wave)) if *wave != Some(64)) {
+                note_form(what);
+            }
             if why {
                 match r {
                     Ok((_, wave)) => eprintln!("WAVE64-RETRY {what}: wave {wave:?}"),

@@ -14,10 +14,12 @@ use std::sync::Mutex;
 
 pub mod archlog;
 mod bind;
+pub mod contract;
 mod crash;
 pub use crash::{callers, on_trap, STALL_HOOK};
 pub use bind::{exe_base, FREE_HOOK};
 mod listen;
+mod loadwatch;
 pub use crash::place;
 pub use listen::{listen, listen_table, on_write, run_name, set_describer};
 pub mod frames;

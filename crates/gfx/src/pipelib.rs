@@ -952,6 +952,45 @@ fn read_descriptions(lists: &[PathBuf], seen: &mut HashSet<u128>) -> Vec<Descrip
     out
 }
 
+/// The game's own pipeline list (X-684/685: platform:/shaders/v2.d3d12PipelineCache, the shader
+/// cache's `index.tsv`: key, code, stage, code bytes, layout bytes, uses, layout hash, records):
+/// the container of every compute record (stage 7: what slot 67 makes), and each graphics
+/// record's containers (stages 0-6).
+struct Store {
+    compute: Vec<String>,
+    graphics: HashMap<u64, Vec<String>>,
+}
+
+fn read_store(text: &str) -> Store {
+    let mut st = Store { compute: Vec::new(), graphics: HashMap::new() };
+    let mut seen = HashSet::new();
+    for l in text.lines().skip(1) {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f.len() < 8 || f[6] == "-" {
+            continue;
+        }
+        if f[2] == "7" {
+            if seen.insert(f[6]) {
+                st.compute.push(f[6].to_string());
+            }
+        } else {
+            for r in f[7].split(',').filter_map(|r| u64::from_str_radix(r, 16).ok()) {
+                st.graphics.entry(r).or_default().push(f[6].to_string());
+            }
+        }
+    }
+    st
+}
+
+/// The store's graphics records whose every container a recorded description names (their
+/// programs have been seen made through slot 86), and the ids of the rest, sorted.
+fn store_cover(st: &Store, rows: &[Description]) -> (usize, Vec<u64>) {
+    let named: HashSet<&str> = rows.iter().flat_map(|d| d.stages.iter().map(|s| s.2.as_str())).collect();
+    let mut rest: Vec<u64> = st.graphics.iter().filter(|(_, hs)| !hs.iter().all(|h| named.contains(h.as_str()))).map(|(&r, _)| r).collect();
+    rest.sort();
+    (st.graphics.len() - rest.len(), rest)
+}
+
 /// The card's own memory in use by this process (DXGI's local segment).
 fn card_in_use(dev: &ID3D12Device) -> u64 {
     (|| unsafe {
@@ -995,9 +1034,31 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
     let t0 = std::time::Instant::now();
     *LIB.lock().unwrap() = open(dev);
     let held_before = LIB.lock().unwrap().as_ref().map_or(0, |l| l.held.len());
-    let rows = read_descriptions(lists, &mut HashSet::new());
+    let mut rows = read_descriptions(lists, &mut HashSet::new());
     host::log!("gfx: prebuild: {} descriptions read in {:.1} s; the library holds {held_before}", rows.len(), t0.elapsed().as_secs_f64());
     let containers = host::paths::cache_dir().join("shader").join("containers");
+    // The game's own list: every compute record's container, as slot 67 makes it (the engine
+    // program and its root signature; no run needed), beside the descriptions' compute ones.
+    let store = read_store(&std::fs::read_to_string(host::paths::cache_dir().join("shader").join("index.tsv")).unwrap_or_default());
+    let (covered, uncovered) = store_cover(&store, &rows);
+    let _ = std::fs::write(dir().join("prebuild-store-uncovered.txt"), uncovered.iter().map(|r| format!("{r:016x}\n")).collect::<String>());
+    let described: HashSet<String> = rows.iter().filter(|d| d.stages.len() == 1 && d.stages[0].0 == "CS").map(|d| d.stages[0].2.clone()).collect();
+    let (mut store_compute, mut store_missing) = (0, 0);
+    for h in store.compute.iter().filter(|h| !described.contains(*h)) {
+        match std::fs::read(containers.join(format!("{h}.dxbc"))).ok().and_then(|b| b.get(4..20).map(|d| <[u8; 16]>::try_from(d).unwrap())) {
+            Some(digest) => {
+                rows.push(Description { root_key: 0, stages: vec![("CS".into(), digest, h.clone())], layout: Vec::new(), stream: Vec::new() });
+                store_compute += 1;
+            }
+            None => store_missing += 1,
+        }
+    }
+    host::log!(
+        "gfx: prebuild: the store: {} compute records' containers ({store_compute} not in the descriptions, added; {store_missing} with no container in the cache); {} graphics records, {covered} with every program in a description, {} not (prebuild-store-uncovered.txt)",
+        store.compute.len(),
+        store.graphics.len(),
+        uncovered.len()
+    );
     let cache: Mutex<HashMap<String, Option<std::sync::Arc<Vec<u8>>>>> = Mutex::new(HashMap::new());
     let container = |hash: &str, digest: &[u8; 16]| -> Option<std::sync::Arc<Vec<u8>>> {
         if let Some(c) = cache.lock().unwrap().get(hash) {

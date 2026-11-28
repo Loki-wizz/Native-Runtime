@@ -61,6 +61,9 @@ pub const SLOT_REMAP_TWIN_BYTES: u32 = SLOT_REMAP_BYTES + SLOT_STRIDES_COUNT * 4
 
 #[cfg(test)]
 thread_local! {
+    /// Tests: [`remainders`] on for this thread's translations (off otherwise: the test hosts
+    /// bind root views by place).
+    pub(super) static TEST_REMAINDERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: [`slot_remap`] on for this thread's translations, whatever the switch says.
     pub(super) static TEST_SLOT_REMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: [`count_unmade`] on for this thread's translations.
@@ -351,6 +354,25 @@ pub const SLOT_FAULTS: u8 = 253;
 /// output row k of vertex i as 16 bytes at `16 + (i * rows + k) * 16`, primitive i's three
 /// indices at `16 + max_vertices * rows * 16 + 16 * i` and 1 at 12 bytes on where it is culled.
 pub const MESH_TWIN_UAV: u8 = 245;
+
+/// (lane G, with lane C's gfx 11fff0e) The remainder table: a root SRV `t<SLOT_REMAINDERS>` in
+/// [`ROOT_CBV_SPACE`], one dword per host view-heap slot, the 0, 4, 8 or 12 bytes a raw view's
+/// start lies below the title's address (the PC takes raw views only from a 16-byte line). Every
+/// byte offset into a raw view made from a title descriptor adds it ([`Shader::raw_rem`]).
+pub const SLOT_REMAINDERS: u8 = 244;
+
+/// (lane G) The root UAV a thread stopped by its step budget counts itself in (dword 0), with
+/// `VICTORY_STEP_BUDGET_COUNT=1` only ([`super::step_budget_count`]).
+pub const SLOT_STEP_BUDGET: u8 = 243;
+
+/// Whether raw views of title descriptors add their [`SLOT_REMAINDERS`] remainder: always,
+/// but in this crate's unit tests where one asks for it.
+pub fn remainders() -> bool {
+    #[cfg(test)]
+    return TEST_REMAINDERS.get();
+    #[cfg(not(test))]
+    true
+}
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
@@ -471,6 +493,13 @@ pub const USER_FP16_TARGETS: u32 = 0x10e;
 /// all of every group). Asked for by the thread-count form of a compute program
 /// ([`thread_count`]), whose threads past the counts are not launched.
 pub const USER_DISPATCH_THREADS: u32 = 0x10f;
+/// (lane G, with lane C's gfx) `RootType::Other` code of a user-data dword the host sets at a
+/// bind, one for each title root view the program reads or writes (the metadata's `slot`: its
+/// root parameter): the bytes from the view's bound address to the end of the memory behind it
+/// (0: none; the host then binds the view at 16 zero bytes of its own). A load through the view
+/// past them reads 0, a store or atomic is dropped ([`Shader::root_limit`]): no program reaches
+/// memory a root view does not cover, whatever its data.
+pub const USER_ROOT_LIMIT: u32 = 0x110;
 
 thread_local! {
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -782,6 +811,13 @@ pub(crate) struct Shader {
     /// The table entry of each heap handle made from a descriptor
     /// ([`TABLE_UAVS_ALL`] where not known).
     pub handle_entry: std::collections::HashMap<V, (u8, u32)>,
+    /// (lane G) The remainder ([`SLOT_REMAINDERS`]) of each raw view handle made from a title
+    /// descriptor, which [`Self::op`] adds to its raw accesses' byte offsets.
+    pub raw_rem: std::collections::HashMap<V, V>,
+    /// (lane G) The bytes behind each title root view handle ([`USER_ROOT_LIMIT`]): loads
+    /// through it past them read 0 ([`Self::op`]), stores and atomics are guarded by the
+    /// lowering ([`Self::in_limit`]).
+    pub root_limit: std::collections::HashMap<V, V>,
     /// [`page_marks`]: the shader's own view heap index of each buffer view handle made from a
     /// descriptor; of those, the handles stores or atomics take, and the handles whose
     /// writes were marked.
@@ -872,6 +908,8 @@ impl Shader {
             written_root_uavs: Vec::new(),
             written_table_uavs: Vec::new(),
             handle_entry: std::collections::HashMap::new(),
+            raw_rem: std::collections::HashMap::new(),
+            root_limit: std::collections::HashMap::new(),
             view_index: std::collections::HashMap::new(),
             view_written: std::collections::HashSet::new(),
             view_marked: std::collections::HashSet::new(),
@@ -920,6 +958,76 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        // (lane G) A raw access through a title raw view: its byte offset (argument 1; an atomic
+        // operation's, 2) moved by the view's remainder.
+        let moved;
+        let args = match (opcode, args.first().and_then(|h| self.raw_rem.get(h)).copied()) {
+            (139 | 140 | 79 | 78, Some(rem)) => {
+                let k = if opcode == 78 { 2 } else { 1 };
+                let mut a = args.to_vec();
+                a[k] = self.m.bin(block, super::bitcode::Bin::Add, a[k], rem);
+                moved = a;
+                &moved[..]
+            }
+            _ => args,
+        };
+        // (lane G) A load through a title root view: within the bytes behind it, or 0 (read at
+        // the view's first byte, which the host keeps readable, and dropped).
+        if opcode == 139
+            && let Some(&limit) = args.first().and_then(|h| self.root_limit.get(h))
+            && let Some(mask) = args.get(3).and_then(|&m| self.m.int_value(m))
+        {
+            let bytes = 4 * (mask as u32 & 0xF).count_ones().max(1);
+            let ok = self.in_limit(block, args[1], bytes, limit);
+            let zero = self.m.i32(0);
+            let mut a = args.to_vec();
+            a[1] = self.m.select(block, ok, a[1], zero);
+            let limit_key = self.root_limit.remove(&a[0]);
+            let r = self.op(block, name, attr, ret, opcode, &a);
+            if let Some(l) = limit_key {
+                self.root_limit.insert(a[0], l);
+            }
+            let fields: Vec<V> = (0..5)
+                .map(|i| {
+                    let x = self.m.extract(block, r, i);
+                    if i == 4 {
+                        return x;
+                    }
+                    // (every raw load here is `rawBufferLoad.f32`)
+                    let z = self.m.f32(0);
+                    self.m.select(block, ok, x, z)
+                })
+                .collect();
+            self.m.fold(r, fields);
+            return r;
+        }
+        // (lane G) A row of a title root CBV (without renderer port 5): within the bytes behind
+        // it, or 0 (row 0 read and dropped).
+        if opcode == 59
+            && let Some(&limit) = args.first().and_then(|h| self.root_limit.get(h))
+        {
+            use super::bitcode::Bin;
+            let k4 = self.m.i32(4);
+            let byte = self.m.bin(block, Bin::Shl, args[1], k4);
+            let ok = self.in_limit(block, byte, 16, limit);
+            let zero = self.m.i32(0);
+            let row = self.m.select(block, ok, args[1], zero);
+            let h = args[0];
+            let l = self.root_limit.remove(&h);
+            let r = self.op(block, name, attr, ret, opcode, &[h, row]);
+            if let Some(l) = l {
+                self.root_limit.insert(h, l);
+            }
+            let fields: Vec<V> = (0..4)
+                .map(|i| {
+                    let x = self.m.extract(block, r, i);
+                    let z = if name.ends_with(".f32") { self.m.f32(0) } else { self.m.i32(0) };
+                    self.m.select(block, ok, x, z)
+                })
+                .collect();
+            self.m.fold(r, fields);
+            return r;
+        }
         if self.mesh_twin && matches!(opcode, 168 | 169 | 171 | 172) {
             return self.twin_store(block, name, opcode, args);
         }
@@ -976,6 +1084,17 @@ impl Shader {
         let mut all = vec![self.m.i32(opcode)];
         all.extend(args);
         self.m.call(block, f, all)
+    }
+
+    /// (lane G) Whether `bytes` bytes at byte `at` lie within `limit` bytes: `at` below
+    /// `limit - (bytes - 1)`, none where `limit` is less than `bytes`.
+    pub fn in_limit(&mut self, block: usize, at: V, bytes: u32, limit: V) -> V {
+        use super::bitcode::{Bin, pred};
+        let (k, less, zero) = (self.m.i32(bytes), self.m.i32(bytes - 1), self.m.i32(0));
+        let short = self.m.cmp(block, pred::IULT, limit, k);
+        let room = self.m.bin(block, Bin::Sub, limit, less);
+        let room = self.m.select(block, short, zero, room);
+        self.m.cmp(block, pred::IULT, at, room)
     }
 
     /// The handle of the user-data constant buffer, made in the entry block.
@@ -1126,7 +1245,7 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
-        self.heap_handle_at(block, index, sampler, nonuniform, props, false)
+        self.heap_handle_at(block, index, sampler, nonuniform, props, false, false)
     }
 
     /// [`Shader::heap_handle`]; `bounded`: the index is inside the host's heap already
@@ -1139,6 +1258,7 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
         bounded: bool,
+        title: bool,
     ) -> V {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
@@ -1220,7 +1340,21 @@ impl Shader {
             218,
             &[index, s, n],
         );
-        self.annotate(block, h, props.0, props.1)
+        let h = self.annotate(block, h, props.0, props.1);
+        // (lane G) A raw view of a title descriptor: its remainder, by the host slot it reads.
+        if title && !sampler && props.0 & 0xFF == 11 && remainders() {
+            let i32t = self.t.i32;
+            let table = self.root_srv_handle(SLOT_REMAINDERS);
+            let two = self.m.i32(2);
+            let at = self.m.bin(block, super::bitcode::Bin::Shl, index, two);
+            let (undef, mask, align) = (self.m.undef(i32t), self.m.i8(1), self.m.i32(4));
+            let res = self.t.res_ret;
+            let r = self.op(block, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[table, at, undef, mask, align]);
+            let r = self.m.extract(block, r, 0);
+            let rem = self.m.cast(block, super::bitcode::Cast::Bitcast, r, i32t);
+            self.raw_rem.insert(h, rem);
+        }
+        h
     }
 
     /// The finished container.
@@ -1285,6 +1419,26 @@ impl Shader {
             self.outputs.clear();
             self.prims.clear();
         }
+        // (lane G) The thread's step budget over every loop (`super::step_budget`).
+        let budget = super::step_budget(self.threads.is_some() && self.mesh.is_none() && !self.pixel);
+        if budget != 0
+            && let Some((stop, edges)) = self.m.step_budget(budget)
+        {
+            // (a load, an add, a store and a compare a back edge; the counter set at the entry)
+            super::lower::cost_budget(edges, 4 * edges + 1);
+            let void = self.t.void;
+            if self.pixel {
+                let t = self.m.bool(true);
+                self.op(stop, "discard", Attr::NoUnwind, void, 82, &[t]);
+            }
+            if super::step_budget_count() {
+                let i32t = self.t.i32;
+                let sink = self.root_uav_handle(SLOT_STEP_BUDGET);
+                let (zero, one, iu) = (self.m.i32(0), self.m.i32(1), self.m.undef(i32t));
+                // atomicBinOp: Add (0) at byte 0.
+                self.op(stop, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[sink, zero, zero, iu, iu, one]);
+            }
+        }
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.
@@ -1314,6 +1468,7 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            super::lower::cost_after(self.m.live_count());
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),

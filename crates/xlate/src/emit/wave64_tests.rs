@@ -2150,3 +2150,136 @@ fn whole_uav_warp(shader: &HostShader, dwords: u32) -> Option<Vec<u32>> {
         .unwrap_or_else(|e| panic!("WARP: dispatch failed: {e}"));
     Some(out[0].clone())
 }
+
+/// (lane G) The step budget ([`super::step_budget`]) on WARP: nested per-lane loops whose trip
+/// counts come from user data (s0 outer, s1 inner). 3 x 5 runs to its end (15 in every lane);
+/// 200 x 200, each loop under its own cap but 40,000 steps together, stops at a budget of 10,000
+/// (the thread returns before its store: 0); counts of 0 (2^32 trips each, a count that would
+/// never end) stop the same way. Without the budget the program has no counter of its own.
+#[test]
+fn a_thread_stops_at_its_step_budget_however_its_loops_nest() {
+    let body = [
+        0x7E14_0300, // v_mov_b32 v10, v0
+        0x7E02_0200, // v_mov_b32 v1, s0 (outer trip count)
+        0x7E08_0201, // v_mov_b32 v4, s1 (inner trip count)
+        0x7E16_0280, // v_mov_b32 v11, 0
+        0xBE82_0380, // s_mov_b32 s2, 0
+        0xBE8C_0380, // outer: s_mov_b32 s12, 0
+        0x7E06_0304, // v_mov_b32 v3, v4
+        0x4A16_1681, // inner: v_add_nc_u32 v11, 1, v11
+        0x4E06_0681, // v_subrev_nc_u32 v3, 1, v3
+        0x7D84_0680, // v_cmp_eq_u32 vcc_lo, 0, v3
+        0x880C_0C6A, // s_or_b32 s12, vcc_lo, s12
+        0x8A7E_0C7E, // s_andn2_b32 exec_lo, exec_lo, s12
+        0xBF89_FFFA, // s_cbranch_execnz inner
+        0x887E_0C7E, // s_or_b32 exec_lo, exec_lo, s12
+        0x4E02_0281, // v_subrev_nc_u32 v1, 1, v1
+        0x7D84_0280, // v_cmp_eq_u32 vcc_lo, 0, v1
+        0x8802_026A, // s_or_b32 s2, vcc_lo, s2
+        0x8A7E_027E, // s_andn2_b32 exec_lo, exec_lo, s2
+        0xBF89_FFF2, // s_cbranch_execnz outer
+        0x887E_027E, // s_or_b32 exec_lo, exec_lo, s2
+        0x7E00_030B, // v_mov_b32 v0, v11
+    ];
+    let native = scalar_loop_program(&body, false, 32);
+    let p = crate::spill::build(&native).expect("IR");
+    let made = |budget: u32| {
+        let was = super::TEST_STEP_BUDGET.replace(Some(budget));
+        let s = emit_scalar_loop(&native, &p, 32).expect("lowers");
+        super::TEST_STEP_BUDGET.set(was);
+        s
+    };
+    let (plain, shader) = (made(0), made(10_000));
+    assert_ne!(plain.dxil, shader.dxil, "the budget is in the program");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(true) else {
+        eprintln!("no SM 6.6 WARP device; skipped");
+        return;
+    };
+    let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+    for (outer, inner, want) in [(3u32, 5u32, 15u32), (200, 200, 0), (0, 0, 0)] {
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            if (u.root, u.slot) == (RootType::Constants, 0) && u.dword < 2 {
+                ud[u.index as usize] = [outer, inner][u.dword as usize];
+            }
+        }
+        let started = std::time::Instant::now();
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch { roots: vec![(0, Root::Constants(ud))], views: &[View::RawUav(32)], samplers: &[], groups: [1, 1, 1] },
+            )
+            .expect("dispatch");
+        eprintln!("{outer} x {inner}: {:?} in {:?}", &out[0][..4], started.elapsed());
+        assert_eq!(&out[0][..32], &[want; 32][..], "{outer} x {inner}");
+    }
+}
+
+/// (lane G) No LDS access leaves the group's LDS whatever its address: with 512 bytes of LDS,
+/// each of 64 threads (two console waves) writes 100 + id at 4 x id and 999 at 512 + 4 x id (past the end: dropped),
+/// then reads both (past the end: 0) and stores their sum, 100 + id, on WARP.
+#[test]
+fn an_lds_access_past_the_programs_lds_reads_0_and_writes_nothing() {
+    let mut body = vec![
+        0x7E14_0300, // v_mov_b32 v10, v0 (the store's thread index)
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x4A04_02FF,
+        0x0000_0200, // v_add_nc_u32 v2, 0x200, v1 (past the 512 bytes)
+        0x4A06_00FF,
+        0x0000_0064, // v_add_nc_u32 v3, 100, v0
+        0x7E08_02FF,
+        0x0000_03E7, // v_mov_b32 v4, 999
+    ];
+    body.extend_from_slice(&ds(DS_WRITE_B32, 0, 1, 3)); // ds_write_b32 v1, v3
+    body.extend_from_slice(&ds(DS_WRITE_B32, 0, 2, 4)); // ds_write_b32 v2, v4 (dropped)
+    body.extend_from_slice(&[0xBF8C_C07F]); // s_waitcnt lgkmcnt(0) (each thread reads its own dwords)
+    body.extend_from_slice(&ds(DS_READ_B32, 5, 1, 0)); // ds_read_b32 v5, v1
+    body.extend_from_slice(&ds(DS_READ_B32, 6, 2, 0)); // ds_read_b32 v6, v2 (0)
+    body.extend_from_slice(&[0xBF8C_C07F, 0x4A00_0D05]); // s_waitcnt; v_add_nc_u32 v0, v5, v6
+    let mut native = scalar_loop_program(&body, false, 64);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    let shader = super::intersect_tests::build_compute_shader(&native).expect("lowers").0;
+    match validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        Ok(mut v) => v.validate(&mut shader.dxil.clone()).expect("DXIL validation"),
+        Err(e) => eprintln!("no validator: {e:?}"),
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(true) else {
+        eprintln!("no SM 6.6 WARP device; skipped");
+        return;
+    };
+    let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    let out = host
+        .dispatch(&root, &pso, &Dispatch { roots: vec![(0, Root::Constants(ud))], views: &[View::RawUav(64)], samplers: &[], groups: [1, 1, 1] })
+        .expect("dispatch");
+    let want: Vec<u32> = (0..64).map(|t| 100 + t).collect();
+    assert_eq!(&out[0][..64], &want[..]);
+    // WARP drops such accesses itself (unbounded, the test above passes there too): the program
+    // must not rely on it. Every LDS place is a constant inside the 128 dwords, or a pick of
+    // the address's dword where it is below 128 and 0 where not.
+    let Ok(dxc) = ::shader::dxc::Dxc::new() else {
+        eprintln!("no dxc; the program's form not checked");
+        return;
+    };
+    let dis = dxc.disassemble(&shader.dxil).expect("disassembles");
+    let def = |v: &str| dis.lines().find(|l| l.trim_start().starts_with(&format!("{v} = "))).unwrap_or_default().to_string();
+    let mut places = 0;
+    for l in dis.lines().filter(|l| l.contains("getelementptr") && l.contains("@lds")) {
+        places += 1;
+        let index = l.rsplit("i32 ").next().unwrap().trim_end_matches(|c: char| !c.is_ascii_alphanumeric()).to_string();
+        if let Ok(k) = index.parse::<u32>() {
+            assert!(k < 128, "a constant place past the LDS: {l}");
+            continue;
+        }
+        let pick = def(&index);
+        assert!(pick.contains(" select i1 ") && pick.trim_end().ends_with("i32 0"), "an LDS place not picked: {l} <- {pick}");
+        let cond = pick.split("select i1 ").nth(1).unwrap().split(',').next().unwrap().trim().to_string();
+        assert!(def(&cond).contains("icmp ult") && def(&cond).trim_end().ends_with(", 128"), "picked by {}", def(&cond));
+    }
+    assert!(places >= 2, "{places} LDS places");
+}

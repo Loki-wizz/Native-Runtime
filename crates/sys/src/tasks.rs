@@ -267,6 +267,7 @@ pub(crate) unsafe extern "system" fn get_port(_this: usize, q: usize, p: u32, ou
 
 // Slot 15: XTaskQueueDuplicateHandle(queue, out handle).
 pub(crate) unsafe extern "system" fn duplicate(_this: usize, q: usize, out: *mut usize) -> i32 {
+    host::contract!("task queue duplicate: a queue of ours and an out handle", queue(q).is_some() && !out.is_null(), "queue {q:#x}, out {out:?}");
     match (queue(q), out.is_null()) {
         (Some(x), false) => {
             x.refs.fetch_add(1, Ordering::AcqRel);
