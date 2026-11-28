@@ -38,6 +38,25 @@ pub struct GpuHome {
 
 #[derive(Clone)]
 struct Res(ID3D12Resource);
+
+/// Where a registration's resource goes when the registration is dropped (a home replaced or
+/// cleared, an opened heap let go): gfx holds it until every list recorded so far has run
+/// (`gfx::release_after_recorded`), so card memory a queued list may still read is never given
+/// back under it. Unset (tests, before the device): released at once.
+static RELEASE_LATER: std::sync::OnceLock<fn(ID3D12Resource)> = std::sync::OnceLock::new();
+
+/// gfx's deferred release, for every registration's resource (set once, at device creation).
+pub fn set_release_later(f: fn(ID3D12Resource)) {
+    let _ = RELEASE_LATER.set(f);
+}
+
+impl Drop for Res {
+    fn drop(&mut self) {
+        if let Some(f) = RELEASE_LATER.get() {
+            f(self.0.clone());
+        }
+    }
+}
 unsafe impl Send for Res {}
 unsafe impl Sync for Res {}
 
@@ -83,6 +102,7 @@ struct Opened {
 static OPENED_HEAPS: Mutex<Option<Opened>> = Mutex::new(None);
 static UNFILLED: host::Counter = host::Counter::new("mem: binds into the streaming window over tiles with no bytes yet (they read zeros)");
 static NO_HOME: host::Counter = host::Counter::new("mem: GPU addresses with no home");
+static BEFORE_CARD: host::Counter = host::Counter::new("mem: card-only commit looked up before its card resource was made (answered none)");
 static NO_DEVICE: host::Counter = host::Counter::new("mem: GPU homes asked before the device");
 static OPENED: host::Counter = host::Counter::new("mem: PC memory opened as a Direct3D 12 heap for the card (slow form)");
 static SLOW_BINDS: host::Counter = host::Counter::new("mem: card bound PC memory (slow form), every bind");
@@ -180,7 +200,11 @@ pub fn home_for(game: u64, access: Access) -> Option<GpuHome> {
     let va = game as usize;
     let found = find(va, access);
     if found.is_none() {
-        NO_HOME.hit();
+        if crate::region_at(va).is_some_and(|r| crate::resources::card_only(r.what)) {
+            BEFORE_CARD.hit();
+        } else {
+            NO_HOME.hit();
+        }
     }
     found
 }
@@ -191,8 +215,10 @@ pub fn gpu_address(game: u64) -> Option<u64> {
 }
 
 fn at(r: &ID3D12Resource, offset: u64, contiguous: u64) -> GpuHome {
-    let e = Entry::new(0, r, 0);
-    GpuHome { resource: e.res.0, offset, gpu: if e.gpu != 0 { e.gpu + offset } else { 0 }, contiguous }
+    // No Entry here: dropping one hands its resource to the deferred release (a lookup lets go of nothing).
+    let buffer = unsafe { r.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+    let gpu = if buffer { unsafe { r.GetGPUVirtualAddress() } } else { 0 };
+    GpuHome { resource: r.clone(), offset, gpu: if gpu != 0 { gpu + offset } else { 0 }, contiguous }
 }
 
 fn find(va: usize, access: Access) -> Option<GpuHome> {
@@ -208,6 +234,10 @@ fn find(va: usize, access: Access) -> Option<GpuHome> {
         return Some(e.at(*b, va));
     }
     let region = crate::region_at(va)?;
+    // A commit only the card uses: its home is the card resource made over it, none before.
+    if crate::resources::card_only(region.what) {
+        return None;
+    }
     let Some(dev) = crate::card::device() else {
         NO_DEVICE.hit();
         return None;

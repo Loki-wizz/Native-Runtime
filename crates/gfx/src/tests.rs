@@ -12,6 +12,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 type P = *mut c_void;
 
+/// Tests that read gfx's process-wide debug-error count, or make the debug layer report on
+/// purpose, hold this: D3D12 hands one device per adapter to a process, so every test's messages
+/// reach the same callback and count.
+static DEBUG_COUNT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 unsafe fn slot(obj: P, s: usize) -> usize {
     unsafe { *(*(obj as *const *const usize)).add(s) }
 }
@@ -57,6 +62,9 @@ fn transition(res: P, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATE
 
 #[test]
 fn the_game_start_runs_through_our_tables_on_warp() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    // Counted from here: other tests' expected refusals (held under the same lock) came before.
+    let errors_before = debug_errors();
     use_warp();
     let window = hidden_window();
 
@@ -229,6 +237,40 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob = blob.unwrap();
     let mut root: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob.GetBufferPointer(), blob.GetBufferSize(), &NO_IID, &mut root).is_ok());
+    // The upscaler DLL's deserializer import reads the same blob back.
+    let deser: unsafe extern "system" fn(*const c_void, usize, *const GUID, *mut P) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12CreateRootSignatureDeserializer").unwrap().addr) };
+    // (A version 1.0 blob: Direct3D 12's 1.0 deserializer refuses 1.1 blobs, as the console's does.)
+    let v10 = D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_0, ..Default::default() };
+    let mut b10: Option<ID3DBlob> = None;
+    assert!(unsafe { ser(&v10, &mut b10, std::ptr::null_mut()) }.is_ok());
+    let b10 = b10.unwrap();
+    let mut d: P = std::ptr::null_mut();
+    let hr = unsafe { deser(b10.GetBufferPointer(), b10.GetBufferSize(), &ID3D12RootSignatureDeserializer::IID, &mut d) };
+    assert!(hr.is_ok(), "{hr:?}");
+    let d = unsafe { ID3D12RootSignatureDeserializer::from_raw(d as _) };
+    // Our serializer adds lane C's own parameters; the deserializer gives the blob's back.
+    assert!(!unsafe { d.GetRootSignatureDesc() }.is_null());
+    // Device slots 49 and 119 and queue slots 23 and 24 are answered, not stops.
+    assert!(call!(dev, 49, fn(u32, u32) -> HRESULT, 0x11f, 1).is_ok());
+    let mut record = [0u8; 0x80];
+    assert!(call!(dev, 119, fn(*mut u8, u32, u32) -> HRESULT, record.as_mut_ptr(), 0x80, 0).is_ok());
+    assert!(call!(queue, 23, fn(u32) -> HRESULT, 0).is_ok());
+    assert!(call!(queue, 24, fn() -> HRESULT,).is_ok());
+    // Device slot 101 (a ray-tracing pipeline) fails cleanly with no object.
+    let mut so: P = 1 as P;
+    let sod = D3D12_STATE_OBJECT_DESC { Type: D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, ..Default::default() };
+    assert_eq!(call!(dev, 101, fn(*const D3D12_STATE_OBJECT_DESC, *const GUID, *mut P) -> HRESULT, &sod, &NO_IID, &mut so), E_FAIL);
+    assert!(so.is_null());
+    // A depth-stencil surface the game also writes (format 19 with both flags): the UAV flag is
+    // dropped at creation, and a view for writing on it is counted, named and made null.
+    let ds = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G8X24_TYPELESS,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() };
+    let depth = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &ds, D3D12_RESOURCE_STATE_COMMON);
+    let before = UAV_ON_DROPPED.get();
+    let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32_UINT, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, ..Default::default() };
+    call!(dev, 19, fn(P, P, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, usize), depth, std::ptr::null_mut(), &uav, view0 + 32 * 100);
+    assert_eq!(UAV_ON_DROPPED.get(), before + 1, "a view for writing on the dropped flag is counted");
     // Something rt retires while the list records: it must live until that list's submission is done.
     let retired = real_resource(upload).unwrap();
     let refs = |r: &ID3D12Resource| unsafe {
@@ -577,13 +619,13 @@ fn the_game_start_runs_through_our_tables_on_warp() {
 
     // Prove the zero: no debug-layer error so far, and the counter fires on a real one.
     if debug_layer_on() {
-        assert_eq!(debug_errors(), 0, "debug layer errors in the start sequence (see the log)");
+        assert_eq!(debug_errors(), errors_before, "debug layer errors in the start sequence (see the log)");
         let bad = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 0, Height: 0, ..tex };
         let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let mut out: P = std::ptr::null_mut();
         let _ = crate::errors_expected(|| call!(dev, 27, fn(*const D3D12_HEAP_PROPERTIES, D3D12_HEAP_FLAGS, *const D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, *const D3D12_CLEAR_VALUE, *const GUID, *mut P) -> HRESULT,
             &props, D3D12_HEAP_FLAG_NONE, &bad, D3D12_RESOURCE_STATE_COMMON, std::ptr::null(), &NO_IID, &mut out));
-        assert!(debug_errors() > 0, "the debug-layer counter did not fire on a bad resource");
+        assert!(debug_errors() > errors_before, "the debug-layer counter did not fire on a bad resource");
     } else {
         host::log!("gfx test: no debug layer on this machine: the error count was not checked");
     }
@@ -863,4 +905,88 @@ fn load_probe_warp() {
 #[ignore]
 fn load_probe_card() {
     load_probe(false)
+}
+
+/// Whether this machine's runtime takes barrier layout 31 itself (Direct3D 12's
+/// DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_ACCESSIBLE, the game's frame-end layout for its
+/// targets), and that each substitute gfx can send for it (COMMON, GENERIC_READ, SHADER_RESOURCE:
+/// `VICTORY_LAYOUT31`) takes the game's own pair cleanly: frame 1 ends RENDER_TARGET -> 31 with
+/// sync and access after NONE / NO_ACCESS, frame 2 begins 31 -> RENDER_TARGET with sync and access
+/// before NONE / NO_ACCESS, in two submissions, on WARP with the debug layer. Answered here:
+/// 31 is refused at Close ("LayoutAfter UNKNOWN (31) is incompatible with command list type
+/// DIRECT"); the three substitutes give no error (a warning that barrier-only lists could say
+/// NONE everywhere is expected).
+#[test]
+fn layout_31_pair_on_this_runtime() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        let mut dbg: Option<ID3D12Debug> = None;
+        if D3D12GetDebugInterface(&mut dbg).is_ok() {
+            dbg.unwrap().EnableDebugLayer();
+        }
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        let dev: ID3D12Device10 = d.unwrap().cast().unwrap();
+        let Ok(iq) = dev.cast::<ID3D12InfoQueue>() else {
+            println!("no debug layer here: layout 31 not checked");
+            return;
+        };
+        let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let mut value = 0;
+        // (layout sent for 31, whether it must be taken)
+        for (sub, ok) in [(31, false), (0, true), (1, true), (6, true)] {
+            iq.ClearStoredMessages();
+            let desc = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default() };
+            let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut real: *mut c_void = std::ptr::null_mut();
+            let hr = (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_RENDER_TARGET, std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut real);
+            assert!(hr.is_ok(), "{hr:?}");
+            let tex = ID3D12Resource::from_raw(real);
+            let tb = |sb: i32, sa: i32, ab: u32, aa: u32, lb: i32, la: i32| D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(sb), SyncAfter: D3D12_BARRIER_SYNC(sa), AccessBefore: D3D12_BARRIER_ACCESS(ab as i32), AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
+                LayoutBefore: D3D12_BARRIER_LAYOUT(lb), LayoutAfter: D3D12_BARRIER_LAYOUT(la), pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() }, Flags: D3D12_TEXTURE_BARRIER_FLAGS(0),
+            };
+            // The game's values from the card runs, with `sub` for its 31.
+            let pair = [[tb(0x40, 0, 0x8, 0x8000_0000, 2, sub)], [tb(0, 0x40, 0x8000_0000, 0x8, sub, 2)]];
+            let mut closed = true;
+            for b in &pair {
+                let al: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let l: ID3D12GraphicsCommandList7 = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &al, None).unwrap();
+                // D3D12 hands back one device per adapter in a process: this is gfx's WARP device,
+                // so 31's refusal reaches gfx's message callback too (expected, on this thread only).
+                let closed_ok = crate::errors_expected(|| {
+                    l.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: b.as_ptr() } }]);
+                    l.Close().is_ok()
+                });
+                if !closed_ok {
+                    closed = false;
+                    break;
+                }
+                q.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+                value += 1;
+                q.Signal(&fence, value).unwrap();
+                while fence.GetCompletedValue() < value {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            let mut text = Vec::new();
+            for i in 0..iq.GetNumStoredMessages() {
+                let mut n = 0usize;
+                let _ = iq.GetMessage(i, None, &mut n);
+                let mut buf = vec![0u64; n / 8 + 1];
+                let m = buf.as_mut_ptr() as *mut D3D12_MESSAGE;
+                if iq.GetMessage(i, Some(m), &mut n).is_ok() && (*m).Severity.0 <= 1 {
+                    text.push(String::from_utf8_lossy(std::slice::from_raw_parts((*m).pDescription, (*m).DescriptionByteLength.saturating_sub(1))).into_owned());
+                }
+            }
+            println!("layout 31 sent as {sub}: closed {closed}, messages {text:?}");
+            assert_eq!(closed && text.is_empty(), ok, "layout {sub}: closed {closed}, {text:?}");
+            assert!(dev.GetDeviceRemovedReason().is_ok());
+            drop(pair.into_iter().flatten().map(|b| std::mem::ManuallyDrop::into_inner(b.pResource)).collect::<Vec<_>>());
+        }
+    }
 }

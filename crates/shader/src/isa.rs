@@ -132,7 +132,23 @@ fn tables() -> &'static Tables {
 }
 
 pub fn name(e: Enc, op: u16) -> Option<&'static str> {
-    tables().0.iter().find(|t| t.0 == e).and_then(|t| t.1.get(&op).copied())
+    // The tables as flat arrays by encoding and opcode (lane B: the structurer asks this per
+    // lane per instruction; a hash lookup per call dominated its checks).
+    static FLAT: OnceLock<Vec<Vec<Option<&'static str>>>> = OnceLock::new();
+    let flat = FLAT.get_or_init(|| {
+        let mut f = vec![Vec::new(); Enc::Exp as usize + 1];
+        for (enc, t) in &tables().0 {
+            let v = &mut f[*enc as usize];
+            for (&k, &n) in t {
+                if v.len() <= k as usize {
+                    v.resize(k as usize + 1, None);
+                }
+                v[k as usize] = Some(n);
+            }
+        }
+        f
+    });
+    flat[e as usize].get(op as usize).copied().flatten()
 }
 
 #[derive(Debug)]

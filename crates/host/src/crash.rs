@@ -215,7 +215,7 @@ fn code_name(c: u32) -> &'static str {
 }
 
 /// `module+offset`, by symbol for our own program.
-pub(crate) fn place(addr: usize) -> String {
+pub fn place(addr: usize) -> String {
     if let Some(s) = crate::bind::mapped_place(addr) {
         return s;
     }
@@ -235,6 +235,9 @@ fn symbol(addr: usize) -> Option<String> {
     type Init = unsafe extern "system" fn(isize, *const u16, i32) -> i32;
     type FromAddr = unsafe extern "system" fn(isize, u64, *mut u64, *mut u8) -> i32;
     static READY: AtomicUsize = AtomicUsize::new(0);
+    // The symbol library is single-threaded: one lookup (and its one-time set-up) at a time.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let mut h = READY.load(Ordering::Relaxed);
         if h == 0 {
@@ -362,7 +365,7 @@ fn walk_into(ctx: &mut Context, out: &mut [usize]) -> usize {
 
 /// This thread's callers outside our own program, unwound through every registered table:
 /// the frames of ours at the top (the reporter itself, a thunk) are left out.
-pub(crate) fn callers(n: usize) -> String {
+pub fn callers(n: usize) -> String {
     let mut ctx = Context([0; 1232]);
     unsafe { RtlCaptureContext(&mut ctx) };
     let (me, size) = (OUR_IMAGE.load(Ordering::Relaxed), OUR_SIZE.load(Ordering::Relaxed));

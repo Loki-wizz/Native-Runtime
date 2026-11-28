@@ -160,7 +160,8 @@ impl Warp {
     fn new() -> Warp {
         unsafe {
             let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-            let a: IDXGIAdapter1 = f.EnumWarpAdapter().unwrap();
+            // REF_CARD=1: the first hardware adapter (the orchestrator's card run), else WARP.
+            let a: IDXGIAdapter1 = if card() { f.EnumAdapters1(0).unwrap() } else { f.EnumWarpAdapter().unwrap() };
             // The debug layer names why a pipeline is refused (linkage above all).
             let mut d: Option<ID3D12Debug> = None;
             if D3D12GetDebugInterface(&mut d).is_ok() {
@@ -818,7 +819,7 @@ fn resources_with(l: &shader::lift::Lifted, p: &shader::store::Program, env: &sh
     }
     // User tables: one 4 KiB table each, zero (unbound) except the buffer descriptors.
     let spaces: Vec<u32> = rs.params.iter().filter_map(|x| if let Param::Table { space, .. } = x { Some(*space) } else { None }).collect();
-    let mut tables = vec![vec![0u8; 4096]; spaces.len()];
+    let mut tables = vec![vec![0u8; 1 << 16]; spaces.len()];
     // Heap view (k, i) is range i of the k-th table that holds views (lane C's order).
     let view_tables: Vec<usize> = rs.params.iter().filter_map(|x| if let Param::Table { ranges, .. } = x { Some(ranges) } else { None }).enumerate().filter(|(_, r)| !r.iter().all(|x| x.0 == shader::rootsig::Range::Sampler)).map(|(t, _)| t).collect();
     let tables_ranges: Vec<&Vec<(shader::rootsig::Range, u32)>> = rs.params.iter().filter_map(|x| if let Param::Table { ranges, .. } = x { Some(ranges) } else { None }).collect();
@@ -889,7 +890,7 @@ fn envs() -> std::collections::HashMap<String, shader::lift::Env> {
         let Ok(d) = std::fs::read(dir.join("containers").join(format!("{}.dxbc", f[6]))) else { continue };
         let rootsig = shader::container::chunk(&d, b"PRIV").and_then(|c| shader::rootsig::decode(c, tag).ok());
         let psv_inputs = shader::container::chunk(&d, b"PSV0").and_then(|c| shader::sig::psv(c).ok()).map(|p| p.inputs);
-        out.insert(f[0].to_string(), shader::lift::Env { rootsig, psv_inputs, numthreads: None, pos_read: None, mesh: None });
+        out.insert(f[0].to_string(), shader::lift::Env { rootsig, psv_inputs, numthreads: None, ..Default::default() });
     }
     out
 }
@@ -1025,7 +1026,7 @@ fn check_vertex(dxc: &shader::dxc::Dxc, warp: &Warp, key: &str, l: &shader::lift
             Ok((n.to_string(), s[n.len()..].parse().unwrap_or(0)))
         })
         .collect::<Result<_, String>>()?;
-    let vs = timed(DXC, || dxc.compile(&l.hlsl, l.profile, shader::lift::DXC_ARGS)).map_err(|e| format!("DXC: {e}"))?;
+    let vs = timed(DXC, || dxc.compile(&l.hlsl, l.profile, check_args())).map_err(|e| format!("DXC: {e}"))?;
     let got = timed(WARP, || warp.stream(&vs, &sems, 8, &warp.bind(&bufs)?).map_err(|e| format!("WARP refuses: {e}")))?;
     let mut t = Tally::default();
     for (j, (f, _)) in l.outputs.iter().enumerate() {
@@ -1067,8 +1068,8 @@ fn check_pixel(dxc: &shader::dxc::Dxc, warp: &Warp, l: &shader::lift::Lifted, ke
     }
     let done = timed(REF, || reference::run(&code, wave, &mem, 1 << 20)).map_err(|e| format!("reference refuses: {e}"))?;
     let want = expected(&done, &l.outputs)?;
-    let ps = timed(DXC, || dxc.compile(&pixel_stage(&l.hlsl, &l.outputs, !ins.is_empty()), l.profile, shader::lift::DXC_ARGS)).map_err(|e| format!("DXC: {e}"))?;
-    let vs = timed(DXC, || dxc.compile(&vertex_stage(&signature(&dxc.disassemble(&ps).map_err(|e| format!("DXC: {e}"))?)), "vs_6_6", shader::lift::DXC_ARGS)).map_err(|e| format!("our vertex stage: {e}"))?;
+    let ps = timed(DXC, || dxc.compile(&pixel_stage(&l.hlsl, &l.outputs, !ins.is_empty()), l.profile, check_args())).map_err(|e| format!("DXC: {e}"))?;
+    let vs = timed(DXC, || dxc.compile(&vertex_stage(&signature(&dxc.disassemble(&ps).map_err(|e| format!("DXC: {e}"))?)), "vs_6_6", check_args())).map_err(|e| format!("our vertex stage: {e}"))?;
     let targets: Vec<u32> = want.iter().map(|w| w.0).collect();
     let got = timed(WARP, || warp.draw(&vs, &ps, &targets, &warp.bind(&bufs)?).map_err(|e| format!("WARP refuses: {e}")))?;
     let mut t = Tally::default();
@@ -1144,7 +1145,7 @@ fn check_pair(dxc: &shader::dxc::Dxc, warp: &Warp, (vk, vl, vp, venv): (&str, &s
     let pd = timed(REF, || reference::run(&pcode, w, &ps_mem, 1 << 20)).map_err(|e| format!("the reference refuses the pixel program: {}", e.split(" at 0x").next().unwrap_or("")))?;
     let want = expected(&pd, &pl.outputs)?;
     // The pair on WARP: the wrappers must keep the lifted stages' signatures.
-    let compile = |src: &str, profile: &str| timed(DXC, || dxc.compile(src, profile, shader::lift::DXC_ARGS)).map_err(|e| format!("DXC: {e}"));
+    let compile = |src: &str, profile: &str| timed(DXC, || dxc.compile(src, profile, check_args())).map_err(|e| format!("DXC: {e}"));
     let dis = |b: &[u8]| timed(DXC, || dxc.disassemble(b)).map_err(|e| format!("DXC: {e}"));
     let vs = compile(&vertex_pair_stage(&vl.hlsl), vl.profile)?;
     if signature_of(&dis(&vs)?, "; Output signature:") != signature_of(&dis(&compile(&vl.hlsl, vl.profile)?)?, "; Output signature:") {
@@ -1318,13 +1319,25 @@ fn lifted_programs_agree_with_the_reference_executor() {
             Some((.., r)) => came(r),
         },
     );
+    // REF_OUT=<path>: one verdict per lifted program, key<TAB>verdict (lane D's scene table).
+    let mut verdicts = String::new();
     for ((key, _), r) in progs.iter().zip(results) {
         let Some((is_void, vertex, has_inputs, r)) = r else { continue };
         lifted += 1;
         if is_void {
             void += 1;
+            verdicts += &format!("{key}	void
+");
             continue;
         }
+        verdicts += &match &r {
+            Ok(t) if t.bad.is_empty() => format!("{key}	agree
+"),
+            Ok(t) => format!("{key}	disagree: {}
+", t.bad[0]),
+            Err(e) => format!("{key}	unchecked: {}
+", e.lines().next().unwrap_or("")),
+        };
         match r {
             Ok(t) => {
                 checked_keys.insert(key.clone());
@@ -1348,6 +1361,9 @@ fn lifted_programs_agree_with_the_reference_executor() {
             Err(e) => unchecked.push((key.clone(), e)),
         }
     }
+    if let Ok(at) = std::env::var("REF_OUT") {
+        std::fs::write(&at, verdicts).unwrap_or_else(|e| eprintln!("REF_OUT {at}: {e}"));
+    }
     let disagree = disagreeing.len();
     eprintln!("time {:.0} s ({})", started.elapsed().as_secs_f64(), phases());
     eprintln!("lifted {lifted}: checked {checked} pixel programs as real pipelines ({with_inputs} with vertex inputs; {components} output components) and {checked_vs} vertex programs by stream output (8 vertices each, {components_vs} output components); {approximate} components compared within a tolerance after a transcendental or an interpolation, {approx_exact} of them equal bit for bit; agree {}, disagree {disagree}; no colour output (nothing to compare) {void}", checked + checked_vs - disagree.min(checked + checked_vs));
@@ -1367,4 +1383,15 @@ fn lifted_programs_agree_with_the_reference_executor() {
     // A floor, so "unchecked" can never quietly swallow the programs that were checked before.
     assert!(checked >= 552, "checked {checked} pixel programs, fewer than the 552 checked before");
     assert!(checked_vs >= 439, "checked {checked_vs} vertex programs, fewer than the 439 checked before");
+}
+
+/// REF_CARD=1: run on the card instead of WARP (only the orchestrator runs this).
+fn card() -> bool {
+    std::env::var_os("REF_CARD").is_some()
+}
+
+/// The shipped arguments on the card; on WARP the exact fused multiply-add (WARP does not fuse
+/// FMad, the card does: the card run proves the shipped form).
+fn check_args() -> &'static [&'static str] {
+    if card() { shader::lift::DXC_ARGS } else { shader::lift::CHECK_ARGS }
 }
