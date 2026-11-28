@@ -460,7 +460,7 @@ pub(super) fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], 
                     fn writes(ns: &[Node], code: &[Inst], w: &mut BTreeSet<u32>) {
                         for n in ns {
                             match n {
-                                Node::Code(v) => v.iter().for_each(|&(k, _)| w.extend(crate::sin::writes(&code[k]))),
+                                Node::Code(v) => v.iter().filter_map(|&(k, _)| code.get(k)).for_each(|i| w.extend(crate::sin::writes(i))),
                                 Node::If { then, els, .. } => {
                                     writes(then, code, w);
                                     writes(els, code, w);

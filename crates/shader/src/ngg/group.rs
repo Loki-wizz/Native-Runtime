@@ -43,11 +43,12 @@ pub enum Op {
 pub enum Point {
     Barrier,
     Sync(Vec<Op>),
-    /// A group loop opens (`group_loops`): `run` is its flag (this thread still iterates);
-    /// `ops` the votes and balloted reads inside, cleared each iteration.
-    LoopStart { run: usize, ops: Vec<Op> },
+    /// A group loop opens (`group_loops`): `runs` are its flags (this thread still iterates;
+    /// two when an if's arms hold copies of one console loop, `join`); `ops` the votes and
+    /// balloted reads inside, cleared each iteration.
+    LoopStart { runs: Vec<usize>, ops: Vec<Op> },
     /// A group loop's iteration ends: it goes on while any thread of the group still runs.
-    LoopEnd { run: usize },
+    LoopEnd { runs: Vec<usize> },
 }
 
 /// The program cut at its group-level points: (segment, the point after it).
@@ -503,7 +504,7 @@ fn split(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>, path: &[(Te
                 if a.iter().chain(&b).any(|s| escapes(&s.0, 0)) {
                     return Err("a jump or end inside an if cut at a group-level point".into());
                 }
-                let joined = join(a, b)?;
+                let joined = join(a, b, matches!(test, Test::Lane(_)))?;
                 let n = joined.len();
                 for (k, (sa, sb, p)) in joined.into_iter().enumerate() {
                     // The first part always stands, so a kept uniform answer is taken where the
@@ -537,7 +538,7 @@ fn split(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>, path: &[(Te
                         _ => {}
                     }
                 }
-                close(&mut segs, Point::LoopStart { run, ops });
+                close(&mut segs, Point::LoopStart { runs: vec![run], ops });
                 let n = inner.len();
                 for (k, (seg, p)) in inner.into_iter().enumerate() {
                     for x in seg {
@@ -547,7 +548,7 @@ fn split(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>, path: &[(Te
                         close(&mut segs, p.unwrap());
                     }
                 }
-                close(&mut segs, Point::LoopEnd { run });
+                close(&mut segs, Point::LoopEnd { runs: vec![run] });
             }
             Node::Block(b) | Node::Loop(b) => {
                 if has_point(b, code, votes) {
@@ -581,7 +582,46 @@ fn merge_op(ops: &mut Vec<Op>, o: Op) {
     }
 }
 
-fn join(a: Segments, b: Segments) -> Result<Vec<(Vec<Node>, Vec<Node>, Option<Point>)>, String> {
+/// `lane`: the if's test is per thread (one console wave's threads take both arms). Then the
+/// arms' copies of one console loop are one loop (paired), and a lane read or vote whose copies
+/// stand in both arms must meet at one point: on the console it is one instruction for the whole
+/// wave. Refused by name otherwise.
+fn join(a: Segments, b: Segments, lane: bool) -> Result<Vec<(Vec<Node>, Vec<Node>, Option<Point>)>, String> {
+    fn keys(segs: &Segments) -> BTreeSet<(usize, u32)> {
+        let mut out = BTreeSet::new();
+        for (_, p) in segs {
+            if let Some(Point::Sync(o)) = p {
+                for o in o {
+                    out.insert(match o {
+                        Op::Read { at, .. } => (*at, u32::MAX),
+                        Op::Vote { at, reg } => (*at, *reg),
+                    });
+                }
+            }
+        }
+        out
+    }
+    let both: BTreeSet<(usize, u32)> = if lane { keys(&a).intersection(&keys(&b)).copied().collect() } else { BTreeSet::new() };
+    let out = join_arms(a, b, lane)?;
+    for k in &both {
+        let at = out
+            .iter()
+            .filter(|x| match &x.2 {
+                Some(Point::Sync(o)) => o.iter().any(|o| match o {
+                    Op::Read { at, .. } => (*at, u32::MAX) == *k,
+                    Op::Vote { at, reg } => (*at, *reg) == *k,
+                }),
+                _ => false,
+            })
+            .count();
+        if at > 1 {
+            return Err(format!("copies of one lane {} at different points of a lane test's arms", if k.1 == u32::MAX { "read" } else { "vote" }));
+        }
+    }
+    Ok(out)
+}
+
+fn join_arms(a: Segments, b: Segments, lane: bool) -> Result<Vec<(Vec<Node>, Vec<Node>, Option<Point>)>, String> {
     // Group each arm by console barriers: intervals of (segment, sync after it).
     fn intervals(s: Segments) -> Vec<Vec<(Vec<Node>, Option<Point>)>> {
         let mut out = vec![Vec::new()];
@@ -603,13 +643,42 @@ fn join(a: Segments, b: Segments) -> Result<Vec<(Vec<Node>, Vec<Node>, Option<Po
     let mut out = Vec::new();
     let n = ia.len();
     // The reads a sync publishes, by instruction.
-    fn reads(o: &Option<Point>) -> BTreeSet<usize> {
+    // The reads and votes a sync publishes (a vote is one instruction of the console wave
+    // too: its copies must meet like a read's).
+    fn reads(o: &Option<Point>) -> BTreeSet<(usize, u32)> {
         match o {
-            Some(Point::Sync(o)) => o.iter().filter_map(|x| if let Op::Read { at, .. } = x { Some(*at) } else { None }).collect(),
+            Some(Point::Sync(o)) => o
+                .iter()
+                .map(|x| match x {
+                    Op::Read { at, .. } => (*at, u32::MAX),
+                    Op::Vote { at, reg } => (*at, *reg),
+                })
+                .collect(),
             _ => BTreeSet::new(),
         }
     }
     type Queue = std::collections::VecDeque<(Vec<Node>, Option<Point>)>;
+    // A group loop at the queue's front: the code before it, its flags, and its body as
+    // segments (the last one's point, the loop's end, dropped).
+    fn region(x: &mut Queue) -> (Vec<Node>, Vec<usize>, Segments) {
+        let (pre, p) = x.pop_front().unwrap();
+        let Some(Point::LoopStart { runs, .. }) = p else { unreachable!() };
+        let mut body = Vec::new();
+        let mut depth = 0;
+        loop {
+            let (s, p) = x.pop_front().unwrap();
+            match &p {
+                Some(Point::LoopStart { .. }) => depth += 1,
+                Some(Point::LoopEnd { .. }) if depth == 0 => {
+                    body.push((s, None));
+                    return (pre, runs, body);
+                }
+                Some(Point::LoopEnd { .. }) => depth -= 1,
+                _ => {}
+            }
+            body.push((s, p));
+        }
+    }
     // A group loop in one arm runs whole while the other arm waits (each thread is idle in the
     // loop of the arm it did not take).
     fn take_loop(x: &mut Queue, a_side: bool, out: &mut Vec<(Vec<Node>, Vec<Node>, Option<Point>)>) {
@@ -638,6 +707,31 @@ fn join(a: Segments, b: Segments) -> Result<Vec<(Vec<Node>, Vec<Node>, Option<Po
                 break;
             }
             let starts = |x: &Queue| matches!(x.front(), Some((_, Some(Point::LoopStart { .. }))));
+            if lane && more_a && more_b && starts(&xa) && starts(&xb) {
+                // One console loop copied into a lane test's arms: one group loop, its bodies
+                // joined point by point, going on while either copy's threads run.
+                let (pa, ra, ba) = region(&mut xa);
+                let (pb, rb, bb) = region(&mut xb);
+                let runs: Vec<usize> = ra.iter().chain(&rb).copied().collect();
+                out.push((pa, pb, Some(Point::LoopStart { runs: runs.clone(), ops: Vec::new() })));
+                let mut inner = join(ba, bb, lane)?;
+                if let Some(last) = inner.last_mut() {
+                    last.2 = Some(Point::LoopEnd { runs });
+                }
+                out.extend(inner);
+                continue;
+            }
+            // One arm at a loop, the other with a loop further on: the other goes on alone until
+            // its own copy, which then pairs.
+            let later_loop = |x: &Queue| x.iter().skip(1).any(|e| matches!(e.1, Some(Point::LoopStart { .. })));
+            if lane && more_a && more_b && starts(&xa) != starts(&xb) {
+                let (wait_a, x) = if starts(&xa) { (true, &xb) } else { (false, &xa) };
+                if later_loop(x) {
+                    let (s, p) = if wait_a { xb.pop_front().unwrap() } else { xa.pop_front().unwrap() };
+                    out.push(if wait_a { (Vec::new(), s, p) } else { (s, Vec::new(), p) });
+                    continue;
+                }
+            }
             if more_a && starts(&xa) {
                 take_loop(&mut xa, true, &mut out);
                 continue;
@@ -646,7 +740,7 @@ fn join(a: Segments, b: Segments) -> Result<Vec<(Vec<Node>, Vec<Node>, Option<Po
                 take_loop(&mut xb, false, &mut out);
                 continue;
             }
-            let later = |x: &Queue, r: &BTreeSet<usize>| x.iter().skip(1).any(|e| !reads(&e.1).is_disjoint(r));
+            let later = |x: &Queue, r: &BTreeSet<(usize, u32)>| x.iter().skip(1).any(|e| !reads(&e.1).is_disjoint(r));
             let (ra, rb) = (xa.front().map(|e| reads(&e.1)).unwrap_or_default(), xb.front().map(|e| reads(&e.1)).unwrap_or_default());
             let wait_a = !more_a || more_b && !ra.is_empty() && ra.is_disjoint(&rb) && later(&xb, &ra);
             let wait_b = !more_b || more_a && !rb.is_empty() && ra.is_disjoint(&rb) && later(&xa, &rb) && !wait_a;
@@ -1085,8 +1179,11 @@ pub fn decls(segs: &Segments, threads: u32) -> String {
                 }
             }
         }
-        if let Some(Point::LoopStart { run, .. }) = p {
-            h += &format!("groupshared uint ngg_l{run}[1];\n");
+        if let Some(Point::LoopStart { runs, .. }) = p {
+            let d = format!("groupshared uint ngg_l{}[1];\n", runs[0]);
+            if done.insert(d.clone()) {
+                h += &d;
+            }
         }
     }
     h
@@ -1123,8 +1220,8 @@ pub fn clear(segs: &Segments, gi: &str) -> String {
                 }
             }
         }
-        if let Some(Point::LoopStart { run, .. }) = p {
-            h += &format!("    if ({gi} == 0u) ngg_l{run}[0] = 0u;\n");
+        if let Some(Point::LoopStart { runs, .. }) = p {
+            h += &format!("    if ({gi} == 0u) ngg_l{}[0] = 0u;\n", runs[0]);
         }
     }
     h
@@ -1152,7 +1249,11 @@ pub fn point(p: &Point, gi: &str, act: &str, vreg: &mut dyn FnMut(u32) -> Option
             h
         }
         // Go on while any thread still runs; the word is zeroed after everyone read it.
-        Point::LoopEnd { run } => format!("{bar}    if (t{run}_{FLAG}) InterlockedOr(ngg_l{run}[0], 1u);\n{bar}    if (ngg_l{run}[0] == 0u) break;\n{bar}    if ({gi} == 0u) ngg_l{run}[0] = 0u;\n    }}\n"),
+        Point::LoopEnd { runs } => {
+            let on: Vec<String> = runs.iter().map(|r| format!("t{r}_{FLAG}")).collect();
+            let w = format!("ngg_l{}[0]", runs[0]);
+            format!("{bar}    if ({}) InterlockedOr({w}, 1u);\n{bar}    if ({w} == 0u) break;\n{bar}    if ({gi} == 0u) {w} = 0u;\n    }}\n", on.join(" || "))
+        }
         Point::Sync(ops) => {
             let mut h = String::from(bar);
             let mut after = String::new();
@@ -1313,6 +1414,24 @@ mod tests {
         assert!(s.iter().all(|x| !escapes(&x.0, 0)));
         let last = &s.last().unwrap().0;
         assert!(format!("{last:?}").contains("reg: 4096"), "{last:?}");
+    }
+
+    /// A console loop the structurer copied into a lane test's arms is one group loop: one
+    /// start with both copies' flags, the read's copies at one sync. Under a uniform test the
+    /// copies run one after the other.
+    #[test]
+    fn a_loop_copied_into_lane_arms_is_one_group_loop() {
+        use crate::structure::Cond;
+        let c = code(&["v_cmp_gt_u32", "v_readfirstlane_b32", "s_cbranch_scc1", "s_endpgm"]);
+        let l = || Node::Loop(vec![on(&[1]), Node::If { test: Test::Uniform(2), then: vec![Node::Continue(0)], els: Vec::new() }]);
+        let lane = vec![on(&[0]), Node::If { test: Test::Lane(Cond { reg: 106, at: 0 }), then: vec![l()], els: vec![l()] }, on(&[3])];
+        let s = cut(&c, &lane).unwrap();
+        let starts: Vec<&Point> = s.iter().filter_map(|x| x.1.as_ref()).filter(|p| matches!(p, Point::LoopStart { .. })).collect();
+        assert!(matches!(&starts[..], [Point::LoopStart { runs, .. }] if runs.len() == 2), "{starts:?}");
+        assert_eq!(s.iter().filter(|x| matches!(&x.1, Some(Point::Sync(_)))).count(), 1);
+        let uni = vec![on(&[0]), Node::If { test: Test::Uniform(0), then: vec![l()], els: vec![l()] }, on(&[3])];
+        let s = cut(&c, &uni).unwrap();
+        assert_eq!(s.iter().filter(|x| matches!(&x.1, Some(Point::LoopStart { .. }))).count(), 2);
     }
 
     /// A group loop as the lifter emits it (the cut's points, its flags, a lane read and a
