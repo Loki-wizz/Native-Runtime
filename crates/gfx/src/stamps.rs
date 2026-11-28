@@ -12,7 +12,7 @@ pub(crate) static TIMED: host::Counter = host::Counter::new("gfx: submissions ti
 static UNTIMED: host::Counter = host::Counter::new("gfx: submissions not timed (every timestamp slot in flight)");
 
 struct Slot {
-    alloc: ID3D12CommandAllocator,
+    _alloc: ID3D12CommandAllocator,
     begin: ID3D12GraphicsCommandList,
     end: ID3D12GraphicsCommandList,
     /// The queue's fence value this slot's submission signals (0: free).
@@ -20,7 +20,7 @@ struct Slot {
 }
 
 pub(crate) struct Stamps {
-    heap: ID3D12QueryHeap,
+    _heap: ID3D12QueryHeap,
     _readback: ID3D12Resource,
     times: *const u64,
     /// Milliseconds per tick.
@@ -51,19 +51,29 @@ impl Stamps {
         let rb = rb.unwrap();
         let mut times = std::ptr::null_mut();
         unsafe { rb.Map(0, None, Some(&mut times)) }?;
+        let heap = heap.unwrap();
+        // Each slot's two lists recorded once: the same commands every use (a slot is used again
+        // only after its last submission completed), so a submit records nothing.
         let mut slots = Vec::with_capacity(SLOTS);
         for k in 0..SLOTS {
             let alloc: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(ty) }?;
-            let list = |end: &str| -> Result<ID3D12GraphicsCommandList> {
+            let q = k as u32 * 2;
+            let list = |end: &str, f: &dyn Fn(&ID3D12GraphicsCommandList)| -> Result<ID3D12GraphicsCommandList> {
                 let l: ID3D12GraphicsCommandList = unsafe { dev.CreateCommandList(0, ty, &alloc, None) }?;
                 crate::name_object(&l.cast()?, &format!("timing {end} {k}"));
+                f(&l);
                 unsafe { l.Close() }?;
                 Ok(l)
             };
-            slots.push(Slot { begin: list("begin")?, end: list("end")?, alloc, value: 0 });
+            let begin = list("begin", &|l| unsafe { l.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, q) })?;
+            let end = list("end", &|l| unsafe {
+                l.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, q + 1);
+                l.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, q, 2, &rb, 8 * q as u64);
+            })?;
+            slots.push(Slot { begin, end, _alloc: alloc, value: 0 });
         }
         let ms = 1e3 / unsafe { q.GetTimestampFrequency() }? as f64;
-        Ok(Some(Stamps { heap: heap.unwrap(), _readback: rb, times: times as *const u64, ms, slots, open: None }))
+        Ok(Some(Stamps { _heap: heap, _readback: rb, times: times as *const u64, ms, slots, open: None }))
     }
 
     /// Report every timed submission whose value `completed` has reached.
@@ -85,25 +95,6 @@ impl Stamps {
             return None;
         };
         let s = &self.slots[i];
-        let q = i as u32 * 2;
-        let ok = unsafe {
-            s.alloc.Reset().is_ok()
-                && s.begin.Reset(&s.alloc, None).is_ok()
-                && {
-                    s.begin.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, q);
-                    s.begin.Close().is_ok()
-                }
-                && s.end.Reset(&s.alloc, None).is_ok()
-                && {
-                    s.end.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, q + 1);
-                    s.end.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, q, 2, &self._readback, 8 * q as u64);
-                    s.end.Close().is_ok()
-                }
-        };
-        if !ok {
-            UNTIMED.hit();
-            return None;
-        }
         self.open = Some(i);
         Some((s.begin.as_raw(), s.end.as_raw()))
     }
