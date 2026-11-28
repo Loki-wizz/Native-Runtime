@@ -325,15 +325,81 @@ fn on_engine(w: &mut Warp, hs: &xlate::emit::HostShader, slots: &[Slot], shift: 
     w.run(&root, &pso, slots, |w, _| unsafe { w.list.SetComputeRoot32BitConstants(0, n_user, user.as_ptr() as *const c_void, 0) }, |t| 1024 * (t as u32 + 1))
 }
 
+/// The console's own result: the kit compiler's code on the reference executor (one thread
+/// group), from the same inputs in the engine contract's memory plan (lane E's compute check,
+/// `inputs` with `heap`): table t at 0x8000 (t + 1) holding a raw buffer descriptor (V#) over
+/// its buffer, the user registers as the engine gets them, s0..s3 a zero page.
+fn on_console(container: &[u8], listing: &str, slots: &[Slot]) -> Result<Vec<Vec<u8>>, String> {
+    use shader::reference::{group, Memory};
+    let c = xlate::Container::parse(container).map_err(|e| e.to_string())?;
+    let part = c.part(xlate::FourCC::DXIL).ok_or("no DXIL part")?;
+    let code = xlate::native::native_programs(part.data).map_err(|e| e.to_string())?.into_iter().find(|n| n.stage == xlate::native::HwStage::Cs).ok_or("no compute code")?.code;
+    let code = shader::isa::decode(&code).map_err(|e| format!("decode: {e:?}"))?;
+    let num = |n: &str| field(listing, n).and_then(|v| v.split_whitespace().next().and_then(|x| x.parse::<u32>().ok()));
+    let rsrc2 = num("reg_compute_pgm_rsrc2").ok_or("no compute resource word")?;
+    let lanes = if num("enable_wave32") == Some(1) { 32 } else { 64 };
+    let nt = [num("num_thread_x").unwrap_or(1), num("num_thread_y").unwrap_or(1), num("num_thread_z").unwrap_or(1)];
+    let mut mem = Memory::default();
+    // As many user registers as the program takes (the resource word's count).
+    let mut user = vec![0u32; (rsrc2 >> 1 & 31) as usize];
+    mem.map(0xe000_0000, vec![0; SIZE]);
+    for r in [0, 2] {
+        if let Some(u) = user.get_mut(r) {
+            *u = 0xe000_0000;
+        }
+    }
+    let mut uavs = vec![];
+    let mut t = 0u64;
+    for s in slots {
+        if s.table {
+            t += 1;
+            let at = 0x100_0000 * t;
+            let bytes = if s.uav { vec![0u8; SIZE] } else { pattern(t as usize - 1) };
+            mem.map(at, bytes);
+            if s.uav {
+                uavs.push(at);
+            }
+            let d = [at as u32, (at >> 32) as u32 & 0xffff, SIZE as u32, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 3 << 28];
+            let mut table = vec![0u8; 0x8000];
+            for (k, x) in d.iter().enumerate() {
+                table[4 * k..4 * k + 4].copy_from_slice(&x.to_le_bytes());
+            }
+            mem.map(0x8000 * t, table);
+            if let Some(u) = user.get_mut(s.user as usize) {
+                *u = (0x8000 * t) as u32;
+            }
+        } else {
+            for (k, v) in constants(s.regs).into_iter().enumerate() {
+                if let Some(u) = user.get_mut(s.user as usize + k) {
+                    *u = v;
+                }
+            }
+        }
+    }
+    let waves = group::compute_waves(rsrc2, lanes, nt, [0; 3], &user)?;
+    let g = group::run_group(&code, waves, (rsrc2 >> 15 & 0x1ff) as usize * 512, mem, 5_000_000)?;
+    Ok(uavs.iter().map(|&a| (0..SIZE as u64 / 4).flat_map(|k| g.mem.dword(a + 4 * k).unwrap_or(0).to_le_bytes()).collect()).collect())
+}
+
+/// A comparison's words: "" when the same, else (detail, within ulps).
+fn judged(who: &str, a: &[Vec<u8>], b: &[Vec<u8>]) -> Option<(String, bool)> {
+    let (first, n, u) = compare_as(who, a, b);
+    first.map(|d| (format!("{d} ({n} dwords{})", if u == u32::MAX { String::new() } else { format!(", at most {u} ulps") }), u <= ULPS))
+}
+
 /// (first difference, dwords differing, widest ulp distance; u32::MAX: not two same-signed
 /// finite floats) between the two sides' UAVs.
 fn compare(pc: &[Vec<u8>], engine: &[Vec<u8>]) -> (Option<String>, usize, u32) {
+    compare_as("PC", pc, engine)
+}
+
+fn compare_as(who: &str, pc: &[Vec<u8>], engine: &[Vec<u8>]) -> (Option<String>, usize, u32) {
     let (mut first, mut n, mut widest) = (None, 0, 0u32);
     for (u, (a, b)) in pc.iter().zip(engine).enumerate() {
         for (k, (x, y)) in a.chunks(4).zip(b.chunks(4)).enumerate() {
             let (x, y) = (u32::from_le_bytes(x.try_into().unwrap()), u32::from_le_bytes(y.try_into().unwrap()));
             if x != y {
-                first.get_or_insert_with(|| format!("UAV {u} dword {k}: PC {x:#010x}, engine {y:#010x}"));
+                first.get_or_insert_with(|| format!("UAV {u} dword {k}: {who} {x:#010x}, engine {y:#010x}"));
                 n += 1;
                 let finite = |v: u32| v >> 23 & 0xff != 0xff;
                 widest = widest.max(if x >> 31 == y >> 31 && finite(x) && finite(y) { x.abs_diff(y) } else { u32::MAX });
@@ -390,22 +456,40 @@ fn one(w: &mut Warp, pc_dxc: &shader::dxc::Dxc, path: &Path, stage: &str) -> (St
     if a.iter().all(|u| u.iter().all(|&x| x == 0)) {
         return ("writes nothing".into(), "the PC side's UAVs are all zero: the construct is not exercised".into());
     }
-    if compare(&a, &b).0.is_some() {
+    // The console's own result is the target; the PC compile of the same source is the second
+    // judge (where the console's arithmetic differs from the PC's, the engine is meant to follow
+    // the console).
+    let console = on_console(&container, &listing, &slots);
+    let vs_pc = judged("PC", &a, &b);
+    if vs_pc.is_some() {
         // Both sides' UAVs beside the source, for the owning lane to read.
         let _ = std::fs::write(path.with_extension("pc.out"), a.concat());
         let _ = std::fs::write(path.with_extension("engine.out"), b.concat());
     }
-    match compare(&a, &b) {
-        // The control: the same program with its constants one higher must not agree (the
-        // compare sees a change), when the program reads constants at all.
-        (None, _, _) if slots.iter().any(|s| !s.table) => match on_engine(w, &hs, &slots, 1).map(|c| compare(&a, &c).0) {
-            Ok(Some(_)) => ("agrees".into(), String::new()),
-            Ok(None) => ("agrees".into(), "(its control with other constants also agrees: the constants change nothing)".into()),
-            Err(e) => ("agrees".into(), format!("(control did not run: {e})")),
+    let pc_words = |v: &Option<(String, bool)>| match v {
+        None => "the PC agrees".to_string(),
+        Some((d, true)) => format!("the PC within {ULPS} ulps: {d}"),
+        Some((d, false)) => format!("the PC differs: {d}"),
+    };
+    match console {
+        Ok(c) => {
+            if let Some(_) = judged("console", &c, &b) {
+                let _ = std::fs::write(path.with_extension("console.out"), c.concat());
+                let _ = std::fs::write(path.with_extension("pc.out"), a.concat());
+                let _ = std::fs::write(path.with_extension("engine.out"), b.concat());
+            }
+            match (judged("console", &c, &b), &vs_pc) {
+                (None, None) => ("agrees".into(), "with the console and the PC".into()),
+                (None, v) => ("matches the console".into(), pc_words(v)),
+                (Some((d, true)), v) => (format!("within {ULPS} ulps of the console"), format!("{d}; {}", pc_words(v))),
+                (Some((d, false)), v) => ("disagrees with the console".into(), format!("{d}; {}", pc_words(v))),
+            }
+        }
+        Err(e) => match vs_pc {
+            None => ("agrees with the PC".into(), format!("(the console's reference did not run: {e})")),
+            Some((d, true)) => (format!("within {ULPS} ulps of the PC"), format!("{d} (the console's reference did not run: {e})")),
+            Some((d, false)) => ("disagrees with the PC".into(), format!("{d} (the console's reference did not run: {e})")),
         },
-        (None, _, _) => ("agrees".into(), String::new()),
-        (Some(d), n, u) if u <= ULPS => (format!("within {ULPS} ulps"), format!("{d} ({n} dwords, at most {u} ulps)")),
-        (Some(d), n, u) => ("disagrees".into(), format!("{d} ({n} dwords{})", if u == u32::MAX { String::new() } else { format!(", at most {u} ulps") })),
     }
 }
 
