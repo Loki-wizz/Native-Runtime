@@ -210,6 +210,11 @@ pub(crate) fn program(container: &[u8]) -> Result<Program, String> {
         },
         _ => {
             ENGINE_MISSING.hit();
+            // Its bytes for the next offline build (lane D): run/native-extra/containers/<digest>.dxbc,
+            // outside the repository (game bytes).
+            let d = host::paths::cache_dir().with_file_name("native-extra").join("containers");
+            let written = std::fs::create_dir_all(&d).is_ok() && std::fs::write(d.join(format!("{key}.dxbc")), container).is_ok();
+            host::log!("gfx: container {key} ({} bytes, profile {profile:?}, pipeline {}) has no engine program; its bytes written for the offline build: {written}", container.len(), crate::programs::last_number());
             Err(format!("no engine program for container {key}"))
         }
     };
