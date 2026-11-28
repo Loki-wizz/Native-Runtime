@@ -134,6 +134,36 @@ fn vop3(op: u32, vdst: u32) -> u32 {
     (0b110101 << 26) | (op << 16) | vdst
 }
 
+/// What WARP does with a fixed wave size and how it lays threads into waves (report, run by
+/// hand): for [WaveSize(32)] and none, and 1-D, 2-D and 3-D groups, whether the pipeline is made,
+/// the wave's lane count, and whether every wave is an aligned run of flat thread ids in order
+/// (lane i of a wave = flat id first + i, first a multiple of the lane count).
+#[test]
+#[ignore]
+fn warp_wave_size_and_lane_order() {
+    let mut w = Warp::new();
+    let (lo, hi) = w.lanes();
+    eprintln!("WARP wave lanes: {lo}..{hi}");
+    for attr in ["[WaveSize(32)]", ""] {
+        for [x, y, z] in [[64u32, 1, 1], [128, 1, 1], [8, 8, 1], [16, 4, 2], [12, 12, 1]] {
+            let n = (x * y * z) as usize;
+            let h = format!("RWByteAddressBuffer o_ : register(u0, space7);\n{attr}[numthreads({x}, {y}, {z})] void main(uint gi : SV_GroupIndex) {{ o_.Store(gi * 4u, WaveGetLaneCount() | (WaveGetLaneIndex() << 8) | (WaveReadLaneFirst(gi) << 16)); }}");
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.run(&h, 1, n)));
+            let Ok(v) = r else {
+                eprintln!("{attr:16} {x}x{y}x{z}: not taken");
+                w = Warp::new();
+                continue;
+            };
+            let counts: std::collections::BTreeSet<u32> = v.iter().map(|x| x & 0xff).collect();
+            let ordered = v.iter().enumerate().all(|(gi, &x)| {
+                let (c, l, f) = (x & 0xff, x >> 8 & 0xff, x >> 16);
+                c > 0 && f % c == 0 && f + l == gi as u32
+            });
+            eprintln!("{attr:16} {x}x{y}x{z}: lane counts {counts:?}, aligned runs of flat ids in order: {ordered}");
+        }
+    }
+}
+
 #[test]
 fn lifted_compute_runs_on_warp() {
     let mut w = Warp::new();
