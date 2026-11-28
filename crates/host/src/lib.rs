@@ -23,7 +23,7 @@ pub mod meter;
 pub mod paths;
 mod overlay;
 mod pe;
-mod stills;
+pub mod stills;
 mod timer;
 
 /// One console-only import answered by a crate of ours.

@@ -3,10 +3,11 @@
 //! (default every 150th up to 1500: ten stills in about 50 seconds at 30 fps); only with
 //! `VICTORY_RUN` set.
 //!
-//! Taken from another thread right after present n, through PrintWindow with full content
-//! (it reads what the compositor has for the window, so the card's frames show and the
-//! window may be covered). So a still is present n or the one after it, never an earlier
-//! one. ponytail: one frame of slack; a back-buffer copy from gfx if the check needs exact.
+//! A still is the presented surface itself: gfx copies the game's frame (before our copy into
+//! the swap chain, at its real size) into a read-back buffer in present n's own list and hands
+//! a grab here (`give`); the stills thread waits for the card and writes it. Exact: present n.
+//! Diag `VICTORY_STILLS_FROM=window`: the old capture, the window through PrintWindow with full
+//! content (what the compositor has; present n or the one after).
 
 use std::sync::Mutex;
 use std::thread::JoinHandle;
@@ -37,12 +38,33 @@ extern "system" {
 
 static PENDING: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 
-fn frames() -> &'static [u64] {
+/// A still's pixels: (width, height, top-down BGRA rows).
+pub type Image = Result<(i32, i32, Vec<u8>), String>;
+type Grab = Box<dyn FnOnce() -> Image + Send>;
+static GRABS: Mutex<Vec<(u64, Grab)>> = Mutex::new(Vec::new());
+
+/// The presents stills are taken at.
+pub fn frames() -> &'static [u64] {
     static F: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
     F.get_or_init(|| match std::env::var("VICTORY_STILLS") {
         Ok(v) => v.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
         Err(_) => (1..=10).map(|i| i * 150).collect(),
     })
+}
+
+fn from_window() -> bool {
+    std::env::var("VICTORY_STILLS_FROM").as_deref() == Ok("window")
+}
+
+/// Whether present `n` (counted from 1) wants its surface read back for a still.
+pub fn wanted(n: u64) -> bool {
+    frames().contains(&n) && std::env::var_os("VICTORY_RUN").is_some() && !from_window()
+}
+
+/// Present `n`'s still: `grab` waits for the read-back and returns the pixels (run on the
+/// stills thread).
+pub fn give(n: u64, grab: Grab) {
+    GRABS.lock().unwrap_or_else(|e| e.into_inner()).push((n, grab));
 }
 
 /// After present `n` (counted from 1): a still if `n` is one of the frames.
@@ -51,16 +73,30 @@ pub(crate) fn after_present(n: u64) {
         return;
     }
     let Some(run) = std::env::var_os("VICTORY_RUN") else { return };
+    let grab = {
+        let mut g = GRABS.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter().position(|x| x.0 == n).map(|i| g.swap_remove(i).1)
+    };
+    if grab.is_none() && !from_window() {
+        crate::log!("host: no still at present {n}: gfx gave no read-back");
+        return;
+    }
     let h = std::thread::spawn(move || {
         let mut dir = crate::paths::logs_dir().join(&run);
         dir.as_mut_os_string().push("-stills");
         let path = dir.join(format!("frame-{n:05}.bmp"));
-        match capture().and_then(|(w, h, px)| {
+        let image = match grab {
+            Some(g) => g(),
+            None => capture(),
+        };
+        match image.and_then(|(w, h, px)| {
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             std::fs::write(&path, bmp(w, h, &px)).map_err(|e| e.to_string())?;
-            Ok((w, h))
+            // The largest colour byte (alpha left out): 0 is an all-black still.
+            let max = px.chunks_exact(4).map(|p| p[0].max(p[1]).max(p[2])).max().unwrap_or(0);
+            Ok((w, h, max))
         }) {
-            Ok((w, h)) => crate::log!("host: still at present {n}: {} ({w}x{h})", path.display()),
+            Ok((w, h, max)) => crate::log!("host: still at present {n}: {} ({w}x{h}, max pixel {max})", path.display()),
             Err(e) => crate::log!("host: no still at present {n}: {e}"),
         }
     });
