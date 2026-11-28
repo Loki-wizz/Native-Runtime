@@ -1,6 +1,7 @@
 //! (lane G) The console's legacy geometry programs (hardware GS stage, NGG off: the 195
 //! `GS_VoxelizeGeneric` containers) as `gs_6_6`. Facts: ledger X-677 (the GS's launch registers,
-//! the on-chip ESGS and GSVS layouts in LDS, global-table dword 46).
+//! the on-chip ESGS and GSVS layouts in LDS) and X-665 (global-table dword 46, +0xb8: the GSVS
+//! base in LDS in 256-byte units; no ring descriptor, so nothing of it survives on PC).
 //!
 //! On the console the ES half writes each input vertex to LDS, the GS reads its triangle's
 //! three from there, writes each vertex it emits to the GSVS region and sends an emit; the copy
