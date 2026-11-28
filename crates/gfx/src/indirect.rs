@@ -58,7 +58,7 @@ pub(crate) fn signature_made(obj: *mut c_void, args: &[[u32; 4]], stride: u32) {
     };
     let Some(shape) = shape else {
         host::log!("gfx: a command signature of {} arguments {args:x?}, stride {stride}", args.len());
-        host::stop!("gfx: a command signature other than the game's one-argument five");
+        return host::stop!("gfx: a command signature other than the game's one-argument five (its ExecuteIndirect calls left out)", ());
     };
     // On the signature object itself: read at every ExecuteIndirect with no lock.
     let k = [Shape::Draw, Shape::DrawIndexed, Shape::Dispatch, Shape::Mesh, Shape::Console69].iter().position(|&s| s == shape).unwrap() as u64;
@@ -82,7 +82,7 @@ pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void
     CALLS.hit();
     crate::cursor_unmoved(this);
     let Some((shape, _stride)) = signature(sig) else {
-        host::stop!("gfx: ExecuteIndirect with a signature the game did not make at slot 41");
+        return host::stop!("gfx: ExecuteIndirect with a signature the game did not make at slot 41 (left out)", ());
     };
     if !crate::ready(this) {
         return;

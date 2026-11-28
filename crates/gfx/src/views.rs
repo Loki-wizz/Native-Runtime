@@ -89,7 +89,7 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
         written: (0..HOST_SLOTS.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     };
     if VIEWS.set(v).is_err() {
-        host::stop!("gfx: a second placed view heap");
+        host::stop!("gfx: a second placed view heap (the first kept: the second's handles reach no view)", ());
     }
     host::log!("gfx: the game's view table at {base:#x}, {slots} slots, beside a host heap of {HOST_SLOTS}");
     Ok(VIEWS.get().unwrap())
@@ -98,14 +98,14 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
 /// The ring part of the game's view table: `bytes` from game address `lo`. Its slots map by offset
 /// into the top of the host heap.
 pub fn set_view_ring(lo: usize, bytes: usize) {
-    let Some(v) = get() else { host::stop!("gfx: the view ring named before the view table exists") };
+    let Some(v) = get() else { return host::stop!("gfx: the view ring named before the view table exists (no ring)", ()) };
     let (a, b) = ((lo - v.base) / RECORD, (lo - v.base + bytes) / RECORD);
     if b > v.slots || (b - a) as u32 > HOST_SLOTS || v.next.load(Relaxed) > HOST_SLOTS - (b - a) as u32 {
         host::log!("gfx: view ring slots [{a}, {b}) of {}; {} persistent host slots taken", v.slots, v.next.load(Relaxed));
-        host::stop!("gfx: the view ring does not fit the host heap");
+        return host::stop!("gfx: the view ring does not fit the host heap (no ring: its slots get host slots one by one)", ());
     }
     if v.ring.set((a, b)).is_err() {
-        host::stop!("gfx: the view ring named twice");
+        return host::stop!("gfx: the view ring named twice (the first kept)", ());
     }
     for s in a..b {
         unsafe { *(v.slot_ptr as *mut u32).add(s) = v.in_ring(s).unwrap() };
@@ -133,7 +133,9 @@ impl Views {
         let n = self.next.fetch_add(1, Relaxed);
         let cap = HOST_SLOTS - self.ring.get().map_or(0, |(a, b)| (b - a) as u32);
         if n >= cap {
-            host::stop!("gfx: more live game views than the driver's 1,000,000 host slots hold");
+            // ponytail: one spill slot past the cap (views there overwrite each other); a second
+            // host heap if the count is ever reached.
+            return host::stop!("gfx: more live game views than the driver's 1,000,000 host slots hold (the last slot shared)", cap.saturating_sub(1));
         }
         match self.map[s].compare_exchange(0, n + 1, AcqRel, Acquire) {
             Ok(_) => {
@@ -218,7 +220,7 @@ impl Views {
             Some(h) => Some(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.host_gpu + h as u64 * self.incr as u64 }),
             None => {
                 host::log!("gfx: a descriptor table bound at game slot {s}, outside the view ring");
-                host::stop!("gfx: a descriptor table outside the view ring (no contiguous host range)");
+                host::stop!("gfx: a descriptor table outside the view ring (no contiguous host range; not bound)", None)
             }
         }
     }
@@ -232,7 +234,7 @@ pub(crate) fn own_view(res: Option<&ID3D12Resource>, d: &D3D12_SHADER_RESOURCE_V
     let n = v.next.fetch_add(1, Relaxed);
     let cap = HOST_SLOTS - v.ring.get().map_or(0, |(a, b)| (b - a) as u32);
     if n >= cap {
-        host::stop!("gfx: more live views than the driver's 1,000,000 host slots hold");
+        return host::stop!("gfx: more live views than the driver's 1,000,000 host slots hold (none made)", None);
     }
     let at = n as usize * v.incr;
     v.mark(n);
@@ -250,7 +252,7 @@ impl Views {
         let n = self.next.fetch_add(1, Relaxed);
         let cap = HOST_SLOTS - self.ring.get().map_or(0, |(a, b)| (b - a) as u32);
         if n >= cap {
-            host::stop!("gfx: more live views than the driver's 1,000,000 host slots hold");
+            return host::stop!("gfx: more live views than the driver's 1,000,000 host slots hold (none made) ", None);
         }
         let (r, first, count) = res.map_or((None, 0, 0), |(r, f, c)| (Some(r), f, c));
         let d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -285,13 +287,13 @@ pub fn host_slot_of(game_slot: usize) -> Option<u32> {
 /// # Safety
 /// Both are addresses inside the game's view table.
 pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
-    let (Some(v), Some(dev)) = (get(), crate::device()) else { host::stop!("gfx: a descriptor copy before the view table exists") };
+    let (Some(v), Some(dev)) = (get(), crate::device()) else { return host::stop!("gfx: a descriptor copy before the view table exists (left out)", ()) };
     // Either end may be a handle in a CPU-only heap the game made (it builds views there and
     // copies them into its table).
     let at = |h: usize| crate::in_heaps(h).map(|ptr| D3D12_CPU_DESCRIPTOR_HANDLE { ptr }).or_else(|| v.host_cpu(h));
     let (Some(d), Some(s)) = (at(dst), at(src)) else {
         host::log!("gfx: descriptor copy {src:#x} -> {dst:#x} outside the view table");
-        host::stop!("gfx: a descriptor copy outside the view table");
+        return host::stop!("gfx: a descriptor copy outside the view table (left out)", ());
     };
     // A source in the table that gfx never made a view in: the game wrote that record itself
     // (the constants function's no-call path writes card address + tag and size + tag, X-569).

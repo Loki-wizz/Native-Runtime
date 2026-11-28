@@ -41,7 +41,7 @@ mod stamps;
 mod textures;
 mod twin;
 mod uses;
-pub use textures::{castable_formats, on_processor_textures};
+pub use textures::{castable_formats, on_processor_textures, on_texture_read_back};
 mod views;
 pub use roots::CONSTANT_SPACE;
 pub use views::{copy_descriptor, host_slot_of, set_view_ring, FACT_WORDS, REMAINDER_SPACE};
@@ -2275,6 +2275,18 @@ unsafe extern "system" fn dev_custom_heap_properties(out: *mut D3D12_HEAP_PROPER
     let _ours = crate::ours_at(17, "dev_custom_heap_properties");
     unsafe { *out = typed::<ID3D12Device>(this).GetCustomHeapProperties(0, ty) };
     out
+}
+
+/// The conversion of a texture read back from the card into the console layout (lane E's
+/// stream::layout::rows_to_console): (the game's description, subresource, the PC copy footprint's
+/// rows, row pitch, plane pitch, the whole texture's console bytes) -> converted.
+pub type TextureReadback = fn(&D3D12_RESOURCE_DESC1, u32, &[u8], usize, usize, &mut [u8]) -> bool;
+static TEXTURE_READBACK: OnceLock<TextureReadback> = OnceLock::new();
+/// `stream` registers it once (lane E); gfx's copies out of a texture's home call it.
+pub fn on_texture_readback(f: TextureReadback) {
+    if TEXTURE_READBACK.set(f).is_err() {
+        host::stop!("gfx: on_texture_readback registered twice (the first kept)", ());
+    }
 }
 
 /// `stream` registers the console's size for the textures it reads in the console layout: what
@@ -5236,7 +5248,8 @@ unsafe extern "system" fn list_begin_query(this: *mut c_void, heap: *mut c_void,
     let _ours = crate::ours_at(65, "list_begin_query");
     // A timestamp has no begin (Direct3D 12 refuses one): nothing, as on the console (X-670: the
     // game's heaps are occlusion or timestamp; only occlusion begins).
-    if pcrange::query_type(ty) == D3D12_QUERY_TYPE_TIMESTAMP {
+    let Some(ty) = pcrange::query_type(ty) else { return };
+    if ty == D3D12_QUERY_TYPE_TIMESTAMP {
         TIMESTAMP_BEGINS.hit();
         return;
     }
@@ -5246,7 +5259,7 @@ unsafe extern "system" fn list_begin_query(this: *mut c_void, heap: *mut c_void,
     }
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.BeginQuery)(r, real_of(heap), pcrange::query_type(ty), i)
+        (v.BeginQuery)(r, real_of(heap), ty, i)
     }
 }
 
@@ -5396,7 +5409,8 @@ unsafe extern "system" fn list_end_query(this: *mut c_void, heap: *mut c_void, t
     }
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.EndQuery)(r, real_of(heap), pcrange::query_type(ty), i)
+        let Some(ty) = pcrange::query_type(ty) else { return };
+        (v.EndQuery)(r, real_of(heap), ty, i)
     }
 }
 // exe: X-462
@@ -5424,7 +5438,8 @@ unsafe extern "system" fn list_resolve_query(this: *mut c_void, heap: *mut c_voi
     }
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.ResolveQueryData)(r, real_of(heap), pcrange::query_type(ty), start, n, d, doff)
+        let Some(ty) = pcrange::query_type(ty) else { return };
+        (v.ResolveQueryData)(r, real_of(heap), ty, start, n, d, doff)
     }
 }
 // exe: X-462

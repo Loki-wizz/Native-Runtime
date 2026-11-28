@@ -197,6 +197,7 @@ pub fn start() {
         mem::on_pool(on_pool);
         gfx::on_console_size(console_size);
         gfx::on_processor_textures(texture_mapped, mapped_frame);
+        gfx::on_texture_read_back(crate::readback::texture_read);
         // gfx's stall and removal reports name the copy queue's state; its bound-views log names
         // what stream filled behind each view (lane C).
         gfx::add_report(crate::card::copy_queue_report);

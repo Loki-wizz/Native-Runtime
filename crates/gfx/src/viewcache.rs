@@ -202,7 +202,7 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
     let key = (0, res as usize, 0, words(d));
     view(dev, key, res, std::ptr::null_mut(), dest, |at| unsafe {
         MAKING.set(Some((res as usize, "a shader-resource view", words(d))));
-        let null = d.filter(|d| !fits(res, d.ViewDimension.0) || !format_fits(res, d.Format)).map(null_srv);
+        let null = d.filter(|d| !fits(res, d.ViewDimension.0) || !format_fits(res, d.Format) || (d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && d.Anonymous.Buffer.NumElements == 0 && EMPTY.hit() > 0)).map(null_srv);
         let (r, d) = match &null { Some(n) => (std::ptr::null_mut(), Some(n)), None => (res, d) };
         (Interface::vtable(dev).CreateShaderResourceView)(dev.as_raw(), r, d.map_or(std::ptr::null(), |d| d as *const _), at);
         MAKING.set(None);
@@ -225,6 +225,10 @@ pub(crate) fn making() -> Option<String> {
     });
     Some(format!("{what}: description words {w:x?} (format, dimension, mapping, then the dimension's fields) on resource {res:#x}: {}", r.unwrap_or_else(|| "none".into())))
 }
+
+/// The console takes a buffer view of no elements; the PC removes the device for one (gate5i:
+/// error 345 on a structured view of 0 elements).
+static EMPTY: host::Counter = host::Counter::new("gfx: buffer views of 0 elements (null views: the PC refuses them)");
 
 /// A misfit view's null form. A structured buffer view (a stride, no format) becomes a typed one:
 /// the PC refuses a format beside a stride (errors 28 and 342, then the device is removed).
@@ -329,7 +333,7 @@ pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d:
     let key = (1, res as usize, counter as usize, words(d));
     view(dev, key, res, counter, dest, |at| unsafe {
         MAKING.set(Some((res as usize, "an unordered-access view", words(d))));
-        let null = d.filter(|d| !(d.ViewDimension.0 <= 8 && fits(res, d.ViewDimension.0))).map(null_uav);
+        let null = d.filter(|d| !(d.ViewDimension.0 <= 8 && fits(res, d.ViewDimension.0)) || (d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER && d.Anonymous.Buffer.NumElements == 0 && EMPTY.hit() > 0)).map(null_uav);
         let (r, c, d) = match &null { Some(n) => (std::ptr::null_mut(), std::ptr::null_mut(), Some(n)), None => (res, counter, d) };
         (Interface::vtable(dev).CreateUnorderedAccessView)(dev.as_raw(), r, c, d.map_or(std::ptr::null(), |d| d as *const _), at);
         MAKING.set(None);

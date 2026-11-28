@@ -53,7 +53,7 @@ pub(crate) fn dir() -> std::path::PathBuf {
         let has = |w: &str| first.split('\t').any(|x| x == w);
         if !cfg!(test) && !(has("engine=container") && has("slot_remap=1")) {
             host::log!("gfx: the engine cache's index ({}) first line is {first:?}", d.display());
-            host::stop!("gfx: the engine cache is not an engine=container, slot_remap=1 cache");
+            host::stop!("gfx: the engine cache is not an engine=container, slot_remap=1 cache (used as it is)", ());
         }
         d
     })
