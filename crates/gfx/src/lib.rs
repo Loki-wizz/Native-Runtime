@@ -444,7 +444,12 @@ pub(crate) fn debug_first() {
                 }
             }
             let mut debug: Option<ID3D12Debug> = None;
-            match step("debug interface", || D3D12GetDebugInterface(&mut debug)) {
+            // VICTORY_D3D_DEBUG=0: no debug layer (a measured release run); on otherwise.
+            let want_debug = std::env::var("VICTORY_D3D_DEBUG").as_deref() != Ok("0");
+            if !want_debug {
+                host::log!("gfx: device step: the debug layer left off (VICTORY_D3D_DEBUG=0)");
+            }
+            match if want_debug { step("debug interface", || D3D12GetDebugInterface(&mut debug)) } else { Ok(()) } {
                 Ok(()) => {
                     if let Some(d) = debug {
                         host::log!("gfx: device step: enable debug layer ...");
@@ -473,6 +478,7 @@ fn make_device() -> windows::core::Result<ID3D12Device> {
             step("D3D12CreateDevice on WARP", || D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut dev))?;
         } else {
             step("D3D12CreateDevice on the default adapter", || D3D12CreateDevice(None::<&windows::core::IUnknown>, D3D_FEATURE_LEVEL_12_0, &mut dev))?;
+            host::meter::boot("the device made");
         }
         let Some(dev) = dev else {
             host::stop!("gfx: D3D12CreateDevice succeeded with no device");
