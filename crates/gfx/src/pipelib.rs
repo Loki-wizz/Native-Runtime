@@ -11,12 +11,14 @@
 //!   loaded from the library again, counted. Repeats are rare (gate runs: 53,159 made, 53,152
 //!   distinct): the warm-up is the win.
 //! - **On disk** (`cache_dir/pipelines/`):
-//!   - `library.bin`: a 64-byte header (adapter vendor, device, subsystem, revision, driver
+//!   - `library-<vendor>-<device>.bin`, one per adapter (the card's and the software
+//!     renderer's never displace each other): a 64-byte header (adapter vendor, device, subsystem, revision, driver
 //!     version), the keys the library holds (a count, then 16 bytes each), then the serialized
 //!     `ID3D12PipelineLibrary1`. A header of another adapter or driver, or a library Direct3D 12
 //!     refuses, is renamed `.old` and a fresh library starts. Only a key the library holds is
 //!     loaded: a cold miss never asks the driver (it warns for every name it lacks).
-//!   - `warm.tsv`: the keys this run asked for, in order of first use, each with what rebuilds it
+//!   - `warm.tsv`: every key asked for, the last list's first and this run's new ones after
+//!     (a short run keeps a longer run's keys; a stale row is dropped), each with what rebuilds it
 //!     without the game: the stream with pointers zeroed, the root blob (`roots/<hash>.bin`), and
 //!     each program (`programs/<hash>.bin`), each written once.
 //! - **A flusher thread** writes both every 30 s once there is something new, and again at exit
@@ -237,9 +239,12 @@ fn asked(key: u128, row: &Row, programs: &[(u128, Vec<u8>)]) {
     let w = g.get_or_insert_with(Default::default);
     let e = w.rows.entry(key).or_insert_with(|| {
         w.order.push(key);
-        DISTINCT.hit();
-        (row.clone(), host::meter::presents(), 0)
+        (row.clone(), 0, 0)
     });
+    if e.2 == 0 {
+        DISTINCT.hit();
+        e.1 = host::meter::presents();
+    }
     e.2 += 1;
     if e.2 > 1 {
         REPEATS.hit();
@@ -267,7 +272,7 @@ fn take(key: u128) -> Option<ID3D12PipelineState> {
 /// the game's ask is recorded before it takes: none slips between.
 fn keep_warmed(key: u128, p: &ID3D12PipelineState) {
     let mut m = MAP.lock().unwrap();
-    if WARM.lock().unwrap().as_ref().is_some_and(|w| w.rows.contains_key(&key)) {
+    if WARM.lock().unwrap().as_ref().is_some_and(|w| w.rows.get(&key).is_some_and(|r| r.2 > 0)) {
         return;
     }
     m.get_or_insert_with(HashMap::new).insert(key, p.clone());
@@ -312,12 +317,18 @@ fn name(key: u128) -> Vec<u16> {
     hex(key).encode_utf16().chain([0]).collect()
 }
 
-/// Open the library at `dir()/library.bin`, or start a fresh one (another adapter or driver, or
-/// a file Direct3D 12 refuses: renamed `.old`).
+/// This adapter's library file (vendor and device from the header).
+fn lib_file(h: &[u8; 64]) -> PathBuf {
+    let id = |o: usize| u32::from_le_bytes(h[o..o + 4].try_into().unwrap());
+    dir().join(format!("library-{:04x}-{:04x}.bin", id(8), id(12)))
+}
+
+/// Open this adapter's library, or start a fresh one (another driver, or a file Direct3D 12
+/// refuses: renamed `.old`).
 fn open(dev: &ID3D12Device) -> Option<Lib> {
     let dev1: ID3D12Device1 = dev.cast().ok()?;
     let h = header(dev);
-    let path = dir().join("library.bin");
+    let path = lib_file(&h);
     let file = std::fs::read(&path).ok();
     if let Some(f) = file.filter(|f| f.len() >= 72) {
         let n = u64::from_le_bytes(f[64..72].try_into().unwrap()) as usize;
@@ -473,8 +484,9 @@ pub(crate) fn flush() {
                     f.extend_from_slice(&k.to_le_bytes());
                 }
                 f.extend_from_slice(&b);
-                let tmp = d.join("library.bin.tmp");
-                if std::fs::write(&tmp, f).is_ok() && std::fs::rename(&tmp, d.join("library.bin")).is_ok() {
+                let path = lib_file(&l.header);
+                let tmp = path.with_extension("bin.tmp");
+                if std::fs::write(&tmp, f).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
                     l.dirty = false;
                 }
             }
@@ -499,6 +511,7 @@ pub(crate) fn start(dev: &ID3D12Device) {
         return;
     }
     let rows = read_warm(&dir().join("warm.tsv"));
+    seed(&rows);
     *LIB.lock().unwrap() = open(dev);
     host::on_write(flush);
     std::thread::spawn(|| loop {
@@ -543,10 +556,24 @@ fn read_warm(p: &Path) -> Vec<(u128, Row)> {
         .collect()
 }
 
-/// Rebuild each row on worker threads at idle priority, into the map: (rebuilt, stale).
+/// The last list's rows start this run's list (not asked yet), so they are written again.
+fn seed(rows: &[(u128, Row)]) {
+    let mut g = WARM.lock().unwrap();
+    let w = g.get_or_insert_with(Default::default);
+    for (k, r) in rows {
+        if !w.rows.contains_key(k) {
+            w.order.push(*k);
+            w.rows.insert(*k, (r.clone(), 0, 0));
+        }
+    }
+}
+
+/// Rebuild each row on worker threads at idle priority, into the map: (rebuilt, stale; stale
+/// rows not asked this run leave the list).
 fn warm_up(dev: &ID3D12Device, rows: Vec<(u128, Row)>) -> (u64, u64) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     let (warmed, stale) = (AtomicU64::new(0), AtomicU64::new(0));
+    let gone = Mutex::new(Vec::new());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let roots: Mutex<HashMap<u128, Option<ID3D12RootSignature>>> = Mutex::new(HashMap::new());
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(2).max(1);
@@ -570,12 +597,22 @@ fn warm_up(dev: &ID3D12Device, rows: Vec<(u128, Row)>) -> (u64, u64) {
                         None => {
                             STALE.hit();
                             stale.fetch_add(1, Relaxed);
+                            gone.lock().unwrap().push(*key);
                         }
                     }
                 }
             });
         }
     });
+    let gone: HashSet<u128> = gone.into_inner().unwrap().into_iter().collect();
+    if !gone.is_empty() {
+        if let Some(w) = WARM.lock().unwrap().as_mut() {
+            w.rows.retain(|k, r| !gone.contains(k) || r.2 > 0);
+            let rows = &w.rows;
+            w.order.retain(|k| rows.contains_key(k));
+            w.dirty = true;
+        }
+    }
     (warmed.into_inner(), stale.into_inner())
 }
 

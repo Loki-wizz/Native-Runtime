@@ -153,7 +153,8 @@ fn the_library_keys_stores_reloads_and_warms_pipelines() {
 
     // The library round-trips through its file: a fresh map, the library reopened, the pipeline loaded.
     flush();
-    assert!(d.join("library.bin").exists() && d.join("warm.tsv").exists());
+    let file = lib_file(&header(&dev));
+    assert!(file.exists() && d.join("warm.tsv").exists());
     *MAP.lock().unwrap() = None;
     *LIB.lock().unwrap() = open(&dev);
     let loaded = LOADED.get();
@@ -170,6 +171,7 @@ fn the_library_keys_stores_reloads_and_warms_pipelines() {
     let mut rows = read_warm(&d.join("warm.tsv"));
     rows.retain(|r| r.0 != k9); // the miss-counter probe's row
     assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), [k1, kc], "both rows, in order of first use");
+    seed(&rows);
     let mut stale = rows[0].1.clone();
     stale.root ^= 1;
     rows.push((1, stale));
@@ -183,17 +185,24 @@ fn the_library_keys_stores_reloads_and_warms_pipelines() {
     let _ = graphics(&mut stream(&root, &vs2, &ps2, &el2, 1), |_| panic!("not warmed")).unwrap();
     assert!(MAP_HITS.get() > hits, "a warmed pipeline is a map hit");
     assert!(!held(k1) && held(kc), "the first ask takes the warmed pipeline out of the map");
+    // This run asked only k1, but its list keeps the last list's kc (and the probe's k9 row).
+    flush();
+    assert_eq!(read_warm(&d.join("warm.tsv")).iter().map(|r| r.0).filter(|&k| k != k9).collect::<Vec<_>>(), [k1, kc], "a short run keeps the last list's rows");
     // Asked already: the warm-up keeps its rebuild out of the map.
     warm_up(&dev, read_warm(&d.join("warm.tsv")).into_iter().filter(|r| r.0 == k1).collect());
     assert!(!held(k1), "a pipeline the game asked for is not warmed into the map");
 
-    // Another adapter's header starts a fresh library, the old file kept.
+    // Another adapter's library is a file of its own, left alone; another driver's header in
+    // this adapter's file starts a fresh library, the old file kept.
     flush();
-    let mut f = std::fs::read(d.join("library.bin")).unwrap();
-    f[8] ^= 0xff; // the vendor
-    std::fs::write(d.join("library.bin"), f).unwrap();
+    let other = d.join("library-ffff-ffff.bin");
+    std::fs::write(&other, b"another adapter").unwrap();
+    let mut f = std::fs::read(&file).unwrap();
+    f[24] ^= 0xff; // the driver version
+    std::fs::write(&file, f).unwrap();
     *LIB.lock().unwrap() = open(&dev);
-    assert!(d.join("library.old").exists(), "the other adapter's library set aside");
+    assert!(file.with_extension("old").exists(), "the other driver's library set aside");
+    assert_eq!(std::fs::read(&other).unwrap(), b"another adapter", "another adapter's file untouched");
     assert!(!holds(k1), "a fresh library holds nothing");
     let _ = std::mem::ManuallyDrop::into_inner(cdesc.pRootSignature);
     *TEST_DIR.lock().unwrap() = None;
