@@ -1283,8 +1283,28 @@ mod tests {
         assert!(host::contract::mismatches().iter().any(|l| l.starts_with("contract: stream: a DirectStorage or XG slot with no answer of ours is called: DirectStorage status array +0x20")), "{:?}", host::contract::mismatches());
     }
 
+    /// The workers now: queued requests and tasks, tasks running, and each worker's job.
+    fn workers_now() -> String {
+        let w = workers();
+        let (r, t) = {
+            let q = w.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            (q.iter().filter(|j| matches!(j, Job::Request { .. })).count(), q.iter().filter(|j| matches!(j, Job::Task(_))).count())
+        };
+        let on: Vec<String> = RUNNING[..w.n]
+            .iter()
+            .enumerate()
+            .map(|(k, s)| match *s.lock().unwrap_or_else(|e| e.into_inner()) {
+                None => format!("{k} idle"),
+                Some((0, _, since)) => format!("{k} task {} ms", since.elapsed().as_millis()),
+                Some((q, seq, since)) => format!("{k} request {seq} of {q:#x} {} ms", since.elapsed().as_millis()),
+            })
+            .collect();
+        format!("queued {r} requests, {t} tasks; tasks running {}; {}", TASKS_RUNNING.load(Ordering::Relaxed), on.join(", "))
+    }
+
     /// A batch the game waits on completes beside as many normal-priority threads spinning as
-    /// the processor has, with twice as many slow stream tasks queued ahead of it: within a
+    /// the processor has, with twice as many slow stream tasks queued ahead of it and the wire
+    /// lock held throughout: within a
     /// bound set by its work (1 s), not by Windows' starvation boost (about 4 s for threads
     /// below normal).
     #[test]
@@ -1307,17 +1327,26 @@ mod tests {
         }
         let src: Vec<Vec<u8>> = (0..32).map(|i| vec![i as u8; 65536]).collect();
         let mut dst: Vec<Vec<u8>> = src.iter().map(|s| vec![0u8; s.len()]).collect();
+        let (mut at_submit, mut at_1s) = (String::new(), String::new());
         let took = unsafe {
             let (queue, status, enqueue, enqueue_status, submit, is_complete, _) = game_queue();
             for (s, d) in src.iter().zip(dst.iter_mut()) {
                 enqueue(queue, &memory_request(s, d));
             }
             enqueue_status(queue, status, 0);
+            // A holder of the wire lock (a map, an unmap, a card test) does not hold a
+            // completion: arrivals outside the pool's windows never take it.
+            let wire = crate::wire::hold_wire();
             let t = std::time::Instant::now();
             submit(queue);
+            at_submit = workers_now();
             while is_complete(status, 0) == 0 {
+                if at_1s.is_empty() && t.elapsed() >= std::time::Duration::from_secs(1) {
+                    at_1s = workers_now();
+                }
                 std::thread::yield_now();
             }
+            drop(wire);
             t.elapsed()
         };
         stop.store(true, Ordering::Relaxed);
@@ -1326,7 +1355,7 @@ mod tests {
         }
         assert!(src == dst);
         eprintln!("32 requests of 64 KiB beside {n} spinning threads and {} queued tasks: {:.1} ms", 2 * workers().n, took.as_secs_f64() * 1e3);
-        assert!(took < std::time::Duration::from_secs(1), "the batch took {took:?}");
+        assert!(took < std::time::Duration::from_secs(1), "the batch took {took:?}; workers at submit: {at_submit}; at 1 s: {at_1s}");
     }
 
     /// `wait_complete` names both kinds of loss: a request dropped before any worker got it, and

@@ -722,7 +722,21 @@ fn bink_decoded_now(planes: &[u64]) {
 }
 
 /// A DirectStorage completion wrote `len` bytes at `va`.
+/// The wire lock held by a test until the box is dropped.
+#[cfg(test)]
+pub(crate) fn hold_wire() -> Box<dyn std::any::Any> {
+    Box::new(wire_lock!())
+}
+
 pub fn arrived_at(va: u64, len: u64) {
+    // Outside both windows (every byte of gate5v's load) the pool has nothing to do: no wire
+    // lock, so a request's completion never waits for the lock's holder.
+    let Some(w) = mem::pool_windows() else { return };
+    let inside = |base: usize| va >= base as u64 && va < (base + w.window) as u64;
+    if !inside(w.cpu) && !inside(w.gpu) {
+        ARRIVED_OUTSIDE.add(len);
+        return;
+    }
     let mut g = wire_lock!();
     let Some(l) = live(&mut g) else { return };
     let base = if va >= l.cpu && va < l.cpu + l.window {
