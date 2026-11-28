@@ -2307,10 +2307,17 @@ fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
             (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0, "unordered access"),
             (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0, D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0, "render target"),
         ] {
-            if flags & flag != 0 && !caps::allows(d.Format, depth, need) {
+            // A depth-stencil texture takes neither on a PC whatever its format (Direct3D error
+            // 599 on its allocation, and the game traps on the failure); the console allows both.
+            // ponytail: the flag goes; a view that needs it is a named debug-layer stop, and the
+            // PC form is then a twin colour texture copied to or from the depth one.
+            if flags & flag != 0 && (depth || !caps::allows(d.Format, depth, need)) {
                 caps::dropped(d.Format, what);
                 flags &= !flag;
             }
+        }
+        if depth {
+            flags &= !D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0;
         }
     }
     D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(flags), Layout: pc_layout(d.Dimension, d.Layout), ..*d }
