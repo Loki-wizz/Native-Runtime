@@ -574,6 +574,9 @@ fn card_memory_is_counted_by_owner_until_released() {
     ledger::resource(owner, &card);
     ledger::resource(owner, &upload);
     assert_eq!(of(), (1 << 20, 1), "the card buffer only");
+    let mine = || ledger::largest(usize::MAX).into_iter().filter(|x| x.0 == owner).collect::<Vec<_>>();
+    assert_eq!(mine().len(), 1, "listed among the largest");
+    assert!(mine()[0].1 == 1 << 20 && mine()[0].2.contains("1048576x1x1"), "{:?}", mine());
     let mut h: Option<ID3D12Heap> = None;
     unsafe { dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: 4 << 20, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, ..Default::default() }, &mut h) }.unwrap();
     let h = h.unwrap();
@@ -584,6 +587,7 @@ fn card_memory_is_counted_by_owner_until_released() {
     assert_eq!(of(), (5 << 20, 2));
     drop((card, upload));
     assert_eq!(of(), (4 << 20, 1), "the buffer left the figure with its destruction");
+    assert!(mine().is_empty(), "and left the list");
     drop((p, h));
     assert_eq!(of(), (0, 0));
 }
