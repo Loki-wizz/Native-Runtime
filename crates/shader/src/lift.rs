@@ -214,6 +214,13 @@ struct Ctx {
     /// Vector registers with only their low half defined (v_fma_mixlo_f16 into a fresh
     /// register): reading them whole is refused until the high half is written.
     half: BTreeSet<u32>,
+    /// Every refusal of the straight walk so far, in program order (it keeps going after one).
+    errs: Vec<String>,
+    /// Registers (structure::regs numbering) written by a refused instruction: a later refusal
+    /// that reads one is its consequence, not a reason of its own.
+    dead: BTreeSet<u32>,
+    /// The source being read is an f16 (its low half only).
+    low_ok: bool,
     /// NGG (lane B's skeleton): what the program exported and asked for.
     ngg: Option<crate::ngg::emit::State>,
     /// Lane G: the mesh stage's group-level state (`ngg::group`).
@@ -304,6 +311,20 @@ fn refuse<T>(why: impl Into<String>) -> Result<T, String> {
 const INLINE_F: [u32; 9] = [0x3f00_0000, 0xbf00_0000, 0x3f80_0000, 0xbf80_0000, 0x4000_0000, 0xc000_0000, 0x4080_0000, 0xc080_0000, 0x3e22_f983];
 
 impl Ctx {
+    /// Record a refused instruction and carry on: its results are unknown from here.
+    fn refused(&mut self, i: &Inst, e: String) {
+        let (r, w) = crate::structure::regs::regs(i);
+        if !r.iter().any(|x| self.dead.contains(x)) && !self.errs.contains(&e) {
+            self.errs.push(e);
+        }
+        self.dead.extend(w);
+    }
+    /// A refusal the walk cannot go past, after the ones recorded before it.
+    fn stop<T>(&self, why: impl Into<String>) -> Result<T, String> {
+        let mut v = self.errs.clone();
+        v.push(why.into());
+        Err(v.join(ALSO))
+    }
     /// A 32-bit source operand as an HLSL `uint` expression.
     fn src(&mut self, code: u32, lit: Option<u32>) -> Result<String, String> {
         Ok(match code {
@@ -328,7 +349,7 @@ impl Ctx {
             255 => format!("0x{:08x}u", lit.ok_or("literal missing")?),
             256..=511 => {
                 let v = code - 256;
-                if self.half.contains(&v) {
+                if self.half.contains(&v) && !self.low_ok {
                     return refuse(format!("reads v{v} with only its low half written"));
                 }
                 if self.fixed == Some(v) && !self.written_v.contains(&v) {
@@ -607,7 +628,7 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     }
     let mut s = Vec::new();
     let nsrc = match (i.enc, name) {
-        (_, "v_mov_b32" | "v_bfrev_b32" | "v_not_b32" | "v_floor_f32" | "v_ceil_f32" | "v_trunc_f32" | "v_fract_f32" | "v_rndne_f32" | "v_cvt_f32_u32" | "v_cvt_f32_i32" | "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_log_f32" | "v_exp_f32" | "v_rcp_f32" | "v_rsq_f32" | "v_sqrt_f32" | "v_sin_f32" | "v_cos_f32" | "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3") => 1,
+        (_, "v_mov_b32" | "v_bfrev_b32" | "v_not_b32" | "v_floor_f32" | "v_ceil_f32" | "v_trunc_f32" | "v_fract_f32" | "v_rndne_f32" | "v_cvt_f32_u32" | "v_cvt_f32_i32" | "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_log_f32" | "v_exp_f32" | "v_rcp_f32" | "v_rsq_f32" | "v_sqrt_f32" | "v_sin_f32" | "v_cos_f32" | "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" | "v_cvt_f32_f16" | "v_cvt_f16_f32") => 1,
         (_, "v_mad_f32" | "v_fma_f32" | "v_lshl_add_u32" | "v_lshl_or_b32" | "v_and_or_b32" | "v_or3_b32" | "v_xor3_b32" | "v_bfe_u32" | "v_bfe_i32" | "v_bfi_b32" | "v_min3_f32" | "v_max3_f32" | "v_mad_u32_u16" | "v_add3_u32" | "v_mad_u32_u24" | "v_add_lshl_u32") => 3,
         (_, "v_mac_f32" | "v_fmac_f32") => 2,
         _ => 2,
@@ -626,8 +647,11 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
                 "v_bfe_u32" => k == 0 && matches!(other(1), Some(128) | Some(144)) && other(2) == Some(144),
                 _ => false,
             };
+        // An f16 source reads only the low half (a register with only that half written is fine).
+        c.low_ok = name == "v_cvt_f32_f16" && !(i.enc == Enc::Vop3 && i.w[0] >> 11 & 1 == 1);
         let r = c.src(code, i.lit);
         c.word_ok = false;
+        c.low_ok = false;
         s.push(r?);
     }
     if s.len() < nsrc {
@@ -737,6 +761,28 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         // V_CNDMASK_B32 with SDWA (VOP2: the mask is VCC): D = VCC ? S1 : S0.
         "v_cndmask_b32" if i.enc == Enc::Vop2 && c.vcc => format!("(vcc_l ? {} : {})", s[1], s[0]),
         "v_cvt_f32_u32" => format!("asuint((float){})", s[0]),
+        // Guide 12.8 VOP1 V_CVT_F32_F16 / V_CVT_F16_F32; VOP3 op_sel (bits 14:11): bit 0 reads the
+        // source's high half, bit 3 writes the result to the destination's high half; the other
+        // half of the destination is kept (guide 12.12, op_sel[3]).
+        // ponytail: f32 to f16 rounds to nearest even; the programs whose float mode rounds f16
+        // toward zero (lane X D-10, 0xcc) need f16rtz when the mode reaches Env.
+        "v_cvt_f32_f16" => format!("asuint(f16tof32({} >> {}u))", s[0], if i.enc == Enc::Vop3 && i.w[0] >> 11 & 1 == 1 { 16 } else { 0 }),
+        "v_cvt_f16_f32" => {
+            let hi = i.enc == Enc::Vop3 && i.w[0] >> 14 & 1 == 1;
+            let h = format!("f16rne({})", s[0]);
+            match (hi, c.written_v.contains(&dst) || c.half.contains(&dst)) {
+                (false, false) => {
+                    c.half.insert(dst);
+                    h
+                }
+                (false, true) => format!("((v{dst} & 0xffff0000u) | {h})"),
+                (true, true) => {
+                    c.half.remove(&dst);
+                    format!("((v{dst} & 0xffffu) | ({h} << 16))")
+                }
+                (true, false) => return refuse(format!("v_cvt_f16_f32 into the high half of v{dst}, whose low half is not written")),
+            }
+        }
         "v_cvt_f32_i32" => format!("asuint((float)asint({}))", s[0]),
         // Guide 12.8 VOP1 V_CVT_I32_F32 / V_CVT_U32_F32: truncate; out of range (and infinity)
         // saturates, NaN gives 0.
@@ -2273,6 +2319,9 @@ pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
 
 /// Separates a refusal from the tree walk's own reason.
 pub const TREE_WHY: &str = " [tree: ";
+/// Separates the refusals of one program (the straight walk records every one it meets; the
+/// tree walk stops at its first).
+pub const ALSO: &str = " ;; ";
 
 pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     // Mesh programs are cut at their barriers on the structurer's tree (lane G).
@@ -2292,7 +2341,16 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
             if !code.iter().any(|i| crate::structure::ops::branch(i).is_some() || crate::structure::ops::writes_exec(i)) {
                 return Err(e);
             }
-            match lift_mode(key, p, env, true) {
+            // The tree walk's refusal for this program and this build of the crate, remembered
+            // (the structurer is the slow part, and it runs again for every program it accepts).
+            let tk = key.bytes().map(u32::from).chain(p.code.chunks(4).map(|w| u32::from_le_bytes([w[0], w[1], *w.get(2).unwrap_or(&0), *w.get(3).unwrap_or(&0)])))
+                .fold(0x84222325cbf29ce4u64, |h, w| (h ^ w as u64).wrapping_mul(0x100000001b3));
+            let tc = &caches()[1];
+            let tree = match tc.get(tk) {
+                Some(t) => Err(t),
+                None => lift_mode(key, p, env, true).inspect_err(|t| tc.put(tk, t)),
+            };
+            match tree {
                 Ok(l) => Ok(l),
                 // Why the tree walk did not take it, after TREE_WHY (its own column in lift.tsv).
                 Err(t) if t.starts_with("structure: ") || t.starts_with("STRUCTURE-NONE") => Err(format!("{e}{TREE_WHY}{}", t.lines().next().unwrap_or(""))),
@@ -2444,7 +2502,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
         sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), views: Vec::new(), view_list: Vec::new(), vslots: BTreeSet::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
-        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: None, iid: false, bary: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), w64: false, cur: 0, off: 0, ngg: None, gl: Default::default() };
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: None, iid: false, bary: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), w64: false, cur: 0, off: 0, low_ok: false, errs: Vec::new(), dead: BTreeSet::new(), ngg: None, gl: Default::default() };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
@@ -2543,11 +2601,12 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     for i in code.iter().filter(|_| !tree) {
         c.off = i.off;
         if ended {
-            return refuse("code after s_endpgm");
+            return c.stop("code after s_endpgm");
         }
-        let name = i.name().ok_or_else(|| format!("{:?} opcode {} (undocumented)", i.enc, i.op))?;
+        let name = i.name().ok_or_else(|| format!("{:?} opcode {} (undocumented)", i.enc, i.op));
+        let name = match name { Ok(n) => n, Err(e) => { c.refused(i, e); continue } };
         if i.via_pc {
-            return refuse("code reached by computed jump");
+            return c.stop("code reached by computed jump");
         }
         ops.insert(name);
         // Close the if blocks of forward branches that land here.
@@ -2556,33 +2615,44 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
             writeln!(c.body, "    }}").unwrap();
         }
         if c.cond.last().is_some_and(|&t| t < i.off) {
-            return refuse("a branch into the middle of an instruction");
+            return c.stop("a branch into the middle of an instruction");
         }
         writeln!(c.body, "#line {} \"console\"", i.off / 4 + 1).unwrap();
         match i.enc {
-            Enc::Vintrp if !c.cond.is_empty() => return refuse("interpolation inside a branch"),
+            Enc::Vintrp if !c.cond.is_empty() => return c.stop("interpolation inside a branch"),
             Enc::Sopp => match name {
-                "s_endpgm" if !c.cond.is_empty() => return refuse("s_endpgm inside a branch"),
+                "s_endpgm" if !c.cond.is_empty() => return c.stop("s_endpgm inside a branch"),
                 "s_endpgm" => ended = true,
                 "s_sendmsg" if p.stage == NGG => ngg_msg(&mut c, i)?,
                 // A forward scalar branch skips to its target: the code between is an if block.
                 // RDNA 2 guide 12.5 SOPP: PC = PC + signext(SIMM16 * 4) + 4 when SCC is 0 / 1.
                 "s_cbranch_scc0" | "s_cbranch_scc1" => {
                     if !c.scc || c.scc_junk {
-                        return refuse(format!("{name} before SCC is set (or set by a descriptor op)"));
+                        return c.stop(format!("{name} before SCC is set (or set by a descriptor op)"));
                     }
                     let t = (i.off as i64 + 4 + 4 * (i.w[0] as u16 as i16 as i64)) as u32;
                     if t <= i.off || c.cond.last().is_some_and(|&o| t > o) {
-                        return refuse(format!("{name}: a backward or crossing branch"));
+                        return c.stop(format!("{name}: a backward or crossing branch"));
                     }
                     writeln!(c.body, "    if (scc {} 0u) {{", if name == "s_cbranch_scc1" { "==" } else { "!=" }).unwrap();
                     c.cond.push(t);
                 }
                 "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_setprio" | "s_waitcnt_depctr" => {}
-                _ => return refuse(format!("{name}")),
+                _ => return c.stop(format!("{name}")),
             },
-            _ => step(&mut c, i, p.stage, weights_ok)?,
+            _ => match step(&mut c, i, p.stage, weights_ok) {
+                Err(e) => c.refused(i, e),
+                Ok(()) if !c.dead.is_empty() => {
+                    for x in crate::structure::regs::regs(i).1 {
+                        c.dead.remove(&x);
+                    }
+                }
+                Ok(()) => {}
+            },
         }
+    }
+    if !c.errs.is_empty() {
+        return Err(c.errs.join(ALSO));
     }
     if !ended {
         return refuse("no s_endpgm on the straight path");
@@ -2865,26 +2935,78 @@ fn restore(c: &mut Ctx, s: &Snap) {
 /// code and wave size and void when lane A's structure/ sources change (their hash heads it).
 fn structured(code: &[Inst], w64: bool, seeds: u32) -> Result<crate::structure::Structured, String> {
     let key = code.iter().flat_map(|i| i.w.iter().copied()).fold(0xcbf29ce484222325u64 ^ w64 as u64 ^ (seeds as u64) << 1, |h, w| (h ^ w as u64).wrapping_mul(0x100000001b3));
-    if let Some(why) = structure_cache().lock().unwrap().get(&key) {
-        return refuse(why.clone());
+    let c = &caches()[0];
+    if let Some(why) = c.get(key) {
+        return refuse(why);
     }
     crate::structure::structure(code, w64, seeds).map_err(|e| {
         let why = format!("structure: {}", e.why);
-        let mut m = structure_cache().lock().unwrap();
-        m.insert(key, why.clone());
-        // Appended as found, so an interrupted census keeps what it proved.
-        if let Some(p) = std::env::var_os("LIFT_STRUCT_CACHE") {
-            use std::io::Write as _;
-            let fresh = !std::path::Path::new(&p).exists();
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-                if fresh {
-                    let _ = writeln!(f, "{:016x}", structure_tag());
-                }
-                let _ = writeln!(f, "{key:016x}{}{}", char::from(9), why.replace([char::from(9), char::from(10)], " "));
-            }
-        }
+        c.put(key, &why);
         why
     })
+}
+
+/// A refusal cache on disk, first line the tag of the code its answers came from (a different
+/// tag empties it). [0]: the structurer's refusals, at LIFT_STRUCT_CACHE, tagged by structure/'s
+/// sources. [1]: whole tree-mode refusals, at the same path + ".tree", tagged by every source of
+/// the crate (build.rs), so any change to the lifter forgets them.
+struct RefusalCache {
+    tag: u64,
+    path: Option<std::path::PathBuf>,
+    m: std::sync::Mutex<HashMap<u64, String>>,
+}
+
+impl RefusalCache {
+    fn open(tag: u64, suffix: &str) -> RefusalCache {
+        let path = std::env::var_os("LIFT_STRUCT_CACHE").map(|p| {
+            let mut p = p;
+            p.push(suffix);
+            std::path::PathBuf::from(p)
+        });
+        let mut m = HashMap::new();
+        if let Some(t) = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+            let mut lines = t.lines();
+            if lines.next() == Some(format!("{tag:016x}").as_str()) {
+                for l in lines {
+                    if let Some((k, why)) = l.split_once(char::from(9)) {
+                        if let Ok(k) = u64::from_str_radix(k, 16) {
+                            m.insert(k, why.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        RefusalCache { tag, path, m: std::sync::Mutex::new(m) }
+    }
+    fn get(&self, k: u64) -> Option<String> {
+        self.m.lock().unwrap().get(&k).cloned()
+    }
+    /// Remembered, and appended at once so an interrupted census keeps what it found.
+    fn put(&self, k: u64, why: &str) {
+        let why = why.replace([char::from(9), char::from(10)], " ");
+        let mut m = self.m.lock().unwrap();
+        m.insert(k, why.clone());
+        if let Some(p) = &self.path {
+            use std::io::Write as _;
+            let fresh = !p.exists();
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                if fresh {
+                    let _ = writeln!(f, "{:016x}", self.tag);
+                }
+                let _ = writeln!(f, "{k:016x}{}{why}", char::from(9));
+            }
+        }
+    }
+    /// Rewritten with every remembered refusal under the current tag (drops a stale one).
+    fn save(&self) {
+        let Some(p) = &self.path else { return };
+        let m = self.m.lock().unwrap();
+        let mut t = format!("{:016x}{}", self.tag, char::from(10));
+        for (k, why) in m.iter() {
+            writeln!(t, "{k:016x}{}{why}", char::from(9)).unwrap();
+        }
+        let _ = std::fs::write(p, t);
+    }
 }
 
 fn structure_tag() -> u64 {
@@ -2901,35 +3023,16 @@ fn structure_tag() -> u64 {
     src.iter().flat_map(|t| t.bytes()).fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
 }
 
-fn structure_cache() -> &'static std::sync::Mutex<HashMap<u64, String>> {
-    static C: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, String>>> = std::sync::OnceLock::new();
-    C.get_or_init(|| {
-        let mut m = HashMap::new();
-        if let Some(t) = std::env::var_os("LIFT_STRUCT_CACHE").and_then(|p| std::fs::read_to_string(p).ok()) {
-            let mut lines = t.lines();
-            if lines.next() == Some(format!("{:016x}", structure_tag()).as_str()) {
-                for l in lines {
-                    if let Some((k, why)) = l.split_once('\t') {
-                        if let Ok(k) = u64::from_str_radix(k, 16) {
-                            m.insert(k, why.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        std::sync::Mutex::new(m)
-    })
+fn caches() -> &'static [RefusalCache; 2] {
+    static C: std::sync::OnceLock<[RefusalCache; 2]> = std::sync::OnceLock::new();
+    C.get_or_init(|| [RefusalCache::open(structure_tag(), ""), RefusalCache::open(u64::from_str_radix(env!("SHADER_SRC_HASH"), 16).unwrap(), ".tree")])
 }
 
-/// Rewrite LIFT_STRUCT_CACHE (if set) with every remembered refusal (drops a stale tag).
+/// Rewrite the refusal caches (if LIFT_STRUCT_CACHE is set), dropping stale tags.
 pub fn save_structure_cache() {
-    let Some(p) = std::env::var_os("LIFT_STRUCT_CACHE") else { return };
-    let m = structure_cache().lock().unwrap();
-    let mut t = format!("{:016x}\n", structure_tag());
-    for (k, why) in m.iter() {
-        writeln!(t, "{k:016x}\t{}", why.replace(['\t', '\n'], " ")).unwrap();
+    for c in caches() {
+        c.save();
     }
-    let _ = std::fs::write(p, t);
 }
 
 /// Tree mode: lane A's structurer (structure/, checked lane for lane on synthetic lanes)
@@ -3726,6 +3829,25 @@ mod tests {
         let dis = d.disassemble(&d.compile(&h, l.profile, DXC_ARGS).unwrap()).unwrap();
         assert!(dis.contains(" fmul ") && dis.contains(" fadd "), "{dis}");
         assert!(!dis.contains("fast") && !dis.contains("Fma") && !dis.contains("FMad"), "{dis}");
+    }
+
+    // The straight walk records every independent refusal: v_mov v1, v5 ; v_mov v2, v6 ;
+    // v_add_f32 v3, v1, v1 (reads a refused result: not a reason of its own) ; exp v3 ; s_endpgm.
+    #[test]
+    fn every_independent_refusal_is_recorded() {
+        let p = prog(PIXEL, &[0x7e02_0305, 0x7e04_0306, 0x0606_0301, 0xf800_0801, 0x8080_8003, 0xbf81_0000, isa::S_CODE_END]);
+        let e = lift("t", &p).err().unwrap();
+        assert_eq!(e.split(ALSO).collect::<Vec<_>>(), ["reads input register v5", "reads input register v6"], "{e}");
+    }
+
+    // v_mov_b32 v0, 2.0 ; v_cvt_f16_f32 v1, v0 ; v_cvt_f32_f16 v2, v1 (reads only v1's written
+    // low half) ; exp mrt0 v2 ; s_endpgm.
+    #[test]
+    fn f16_converts_round_trip() {
+        let p = prog(PIXEL, &[0x7e00_02f4, 0x7e02_1500, 0x7e04_1701, 0xf800_0801, 0x8080_8002, 0xbf81_0000, isa::S_CODE_END]);
+        let l = lift("t", &p).unwrap();
+        assert!(l.hlsl.contains("v1 = f16rne(v0);") && l.hlsl.contains("v2 = asuint(f16tof32(v1 >> 0u));"), "{}", l.hlsl);
+        crate::dxc::Dxc::new().unwrap().compile(&l.hlsl, l.profile, DXC_ARGS).unwrap();
     }
 
     // A fused multiply-add is one FMad in DXIL (the PC multiply-add), with no double arithmetic.
