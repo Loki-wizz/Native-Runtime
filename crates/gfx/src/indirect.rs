@@ -153,14 +153,16 @@ pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void
     }
 }
 
-/// Whether a buffer's state can change at all: an upload heap's is GENERIC_READ and a read-back
-/// heap's COPY_DEST for life (a reserved resource has no heap properties: it promotes).
+/// Whether an untracked buffer rests in the common state: one in a default or GPU-upload heap,
+/// or reserved (no heap properties), which every creation path but slot 27's makes common (slot
+/// 27's default-heap buffers are tracked). An upload heap's is GENERIC_READ and a read-back
+/// heap's COPY_DEST for life; a custom heap's untracked creation state is not known.
 fn promotes(real: *mut c_void) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::core::Interface;
     let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&real) }) else { return false };
     let (mut p, mut f) = (D3D12_HEAP_PROPERTIES::default(), D3D12_HEAP_FLAGS::default());
-    unsafe { r.GetHeapProperties(Some(&mut p), Some(&mut f)) }.is_err() || !matches!(p.Type, D3D12_HEAP_TYPE_UPLOAD | D3D12_HEAP_TYPE_READBACK)
+    unsafe { r.GetHeapProperties(Some(&mut p), Some(&mut f)) }.is_err() || matches!(p.Type, D3D12_HEAP_TYPE_DEFAULT | D3D12_HEAP_TYPE_GPU_UPLOAD)
 }
 
 #[cfg(test)]

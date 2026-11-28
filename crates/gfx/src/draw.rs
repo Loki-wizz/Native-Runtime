@@ -119,14 +119,18 @@ pub(crate) fn constants(list: *mut c_void, st: &mut DrawState, s2: u32, v0_bias:
 }
 
 static RECT_DRAWS: host::Counter = host::Counter::new("gfx: rect-list draws");
-static RECT_NOT_FIRST: host::Counter = host::Counter::new("gfx: rect draws whose first vertex is not the right-angle corner (slot 0's first two floats read as x, y; non-indexed draws)");
+static RECT_NOT_FIRST: host::Counter = host::Counter::new("gfx: rect draws whose first vertex is not the right-angle corner (slot 0's first two floats read as x, y; non-indexed draws; of the first 4,096 rect draws)");
 
 /// A rect-list draw (orchestrator: see the corner rule on the game's own data): the first three
 /// per pipeline log slot 0's first three vertices (up to four floats each), and every
 /// non-indexed one counts whether vertex 0 is the corner (shares x with one vertex and y with
 /// the other). Reading slot 0's first floats as the position is an assumption.
 pub(crate) fn rect_draw(st: &DrawState, pipeline: u64, first: u32, indexed: bool) {
-    RECT_DRAWS.hit();
+    // The first 4,096 only: the address check is a VirtualQuery, which walks the pages of the
+    // region it finds (milliseconds in the game's large heaps), two a frame on the loading screen.
+    if RECT_DRAWS.hit() > 4096 {
+        return;
+    }
     let vb = st.vbs[0];
     if indexed || vb.addr == 0 || vb.stride < 8 || (vb.size as u64) < (first as u64 + 3) * vb.stride as u64 {
         return;
