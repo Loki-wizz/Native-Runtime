@@ -975,6 +975,7 @@ extern "system" fn register_device(
     callback: Option<DeviceCallback>,
     out: *mut u64,
 ) -> HRESULT {
+    ::host::contract!("GameInput device callback: a callback and a device kind", callback.is_some() && kind != 0, "callback {}, kind {kind:#x}", callback.is_some());
     let Some(callback) = callback else {
         return E_INVALIDARG;
     };
@@ -1745,5 +1746,54 @@ mod host {
             ),
             (1.0, -1.0, 1.0, 0.0)
         );
+    }
+}
+
+/// The controller flow's contract (contracts a.md, controller rows): a device callback the game
+/// registers for gamepads is called with (connected, 0) when a pad comes and (0, connected) when
+/// it goes, never under our lock, and never again once unregistered.
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    static PAD: AtomicBool = AtomicBool::new(false);
+    struct OnePad;
+    impl Source for OnePad {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            (slot == 0 && PAD.load(Ordering::SeqCst)).then(PadState::default)
+        }
+        fn keys(&mut self) -> Vec<KeyState> {
+            Vec::new()
+        }
+        fn rumble(&mut self, _: usize, _: u16, _: u16) {}
+    }
+
+    static SEEN: Mutex<Vec<(usize, u32, u32)>> = Mutex::new(Vec::new());
+    extern "system" fn note(_token: u64, _ctx: *mut c_void, device: *const Device, _t: u64, current: u32, previous: u32) {
+        SEEN.lock().unwrap().push((device as usize, current, previous));
+    }
+
+    #[test]
+    fn a_pad_coming_and_going_calls_the_games_device_callback_with_its_status() {
+        let hub = Hub::new(Box::new(OnePad), false);
+        let this: This = &hub.object;
+        hub.poll();
+        let mut token = 0;
+        assert_eq!(register_device(this, std::ptr::null(), GAMEPAD_KIND, STATUS_CONNECTED, 0, std::ptr::null_mut(), Some(note), &mut token), S_OK);
+        assert_ne!(token, 0);
+        let pad0 = &hub.devices[0] as *const Device as usize;
+        PAD.store(true, Ordering::SeqCst);
+        hub.poll();
+        PAD.store(false, Ordering::SeqCst);
+        hub.poll();
+        let seen: Vec<_> = SEEN.lock().unwrap().iter().filter(|s| s.0 == pad0).copied().collect();
+        assert_eq!(seen, vec![(pad0, STATUS_CONNECTED, 0), (pad0, 0, STATUS_CONNECTED)], "connect, then disconnect");
+        assert!(unregister_callback(this, token, 0));
+        PAD.store(true, Ordering::SeqCst);
+        hub.poll();
+        assert_eq!(SEEN.lock().unwrap().iter().filter(|s| s.0 == pad0).count(), 2, "never again once unregistered");
+        assert_eq!(register_device(this, std::ptr::null(), 0, STATUS_CONNECTED, 0, std::ptr::null_mut(), None, &mut token), E_INVALIDARG);
+        assert!(::host::contract::mismatches().iter().any(|l| l.starts_with("contract: GameInput device callback: a callback and a device kind:")), "named");
     }
 }

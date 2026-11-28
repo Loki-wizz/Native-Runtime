@@ -304,6 +304,10 @@ static SUBMIT: u8 = 0;
 
 // Slot 4: XGameSaveInitializeProviderAsync(user, config id, sync on demand, block).
 pub(crate) unsafe extern "system" fn initialize_async(_this: usize, _user: usize, config: *const i8, _sync: bool, block: *mut Block) -> i32 {
+    host::contract!("save initialize: a block and a configuration id", !block.is_null() && text(config).is_some(), "block {block:?}, config {:?}", text(config));
+    if block.is_null() {
+        return E_INVALIDARG; // before any folder is made
+    }
     let root = host::paths::storage_dir().join("saves");
     let hr = match std::fs::create_dir_all(&root) {
         Ok(()) => S_OK,
@@ -331,6 +335,7 @@ pub(crate) unsafe extern "system" fn initialize_async(_this: usize, _user: usize
 }
 // Slot 5: XGameSaveInitializeProviderResult(block, out provider).
 pub(crate) unsafe extern "system" fn initialize_result(_this: usize, block: *mut Block, out: *mut usize) -> i32 {
+    host::contract!("save initialize result: an out provider", !out.is_null(), "out null");
     let mut b = [0u8; 8];
     match asyncs::take(block, &INIT, &mut b) {
         S_OK => put(out, usize::from_le_bytes(b)),
@@ -379,6 +384,7 @@ pub(crate) unsafe extern "system" fn delete_result(_this: usize, block: *mut Blo
 }
 // Slot 13: XGameSaveGetContainerInfo(provider, name, context, callback): called once if it exists.
 pub(crate) unsafe extern "system" fn container_info(_this: usize, p: usize, name: *const i8, ctx: *mut c_void, cb: Option<ContainerCallback>) -> i32 {
+    host::contract!("save container info: a provider of ours, a name and a callback", handle::<Provider>(p).is_some() && text(name).is_some() && cb.is_some(), "provider {p:#x}, name {:?}, callback {}", text(name), cb.is_some());
     let (Some(p), Some(n), Some(cb)) = (handle::<Provider>(p), text(name), cb) else { return E_INVALIDARG };
     if !valid(&n) {
         return INVALID_CONTAINER_NAME;
@@ -409,6 +415,7 @@ pub(crate) unsafe extern "system" fn close_container(_this: usize, c: usize) {
 }
 // Slot 19: XGameSaveEnumerateBlobInfoByName(container, name prefix, context, callback).
 pub(crate) unsafe extern "system" fn enumerate_blobs(_this: usize, c: usize, prefix: *const i8, ctx: *mut c_void, cb: Option<BlobCallback>) -> i32 {
+    host::contract!("save blob listing: a container of ours and a callback", handle::<Container>(c).is_some() && cb.is_some(), "container {c:#x}, callback {}", cb.is_some());
     let (Some(c), Some(cb)) = (handle::<Container>(c), cb) else { return E_INVALIDARG };
     let prefix = text(prefix).unwrap_or_default();
     let list = {
@@ -457,6 +464,8 @@ pub(crate) unsafe extern "system" fn read_result(_this: usize, block: *mut Block
     let mut used = 0;
     let hr = asyncs::get_result(0, block, &READ as *const u8 as *const c_void, size, out as *mut c_void, &mut used);
     if hr == E_NOT_SUFFICIENT_BUFFER {
+        // The game sizes its buffer from the result size first; a failure here traps (int3).
+        host::contract!("save read result: the game's buffer holds the result (its failure traps)", false, "a buffer of {size} bytes is smaller than the result");
         return BUFFER_TOO_SMALL; // the documented error; the result stays for a larger buffer
     }
     if hr < 0 {
@@ -588,6 +597,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    static BLOBS: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+    unsafe extern "system" fn note_blob(i: *const BlobInfo, _: *mut c_void) -> bool {
+        BLOBS.lock().unwrap().push((text((*i).name).unwrap(), (*i).size));
+        true
+    }
+
+    /// The save load's first calls as the game makes them (contracts a.md, save rows 4, 5, 13,
+    /// 19): initialize (its failure jumps to the game's no-save path), the provider from the
+    /// result, the container's info (its callback called once if the container exists, never if
+    /// not), and the blobs by name prefix with their sizes.
+    #[test]
+    fn the_save_load_initializes_finds_its_container_and_lists_its_blobs() {
+        let _one = LISTING.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let home = std::env::temp_dir().join(format!("victory-save-load-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::env::set_var("VICTORY_STORAGE", &home);
+            let blk = block();
+            let cfg = CString::new("contract-test").unwrap();
+            assert_eq!(initialize_async(0, 1, cfg.as_ptr(), false, blk), S_OK);
+            assert_eq!(asyncs::get_status(0, blk, true), S_OK, "the game jumps to its no-save path on a failure");
+            let mut p = 0;
+            assert_eq!(initialize_result(0, blk, &mut p), S_OK);
+            assert_ne!(p, 0);
+            let (name, other) = (CString::new("Slot 1").unwrap(), CString::new("Slot 2").unwrap());
+            let mut c = 0;
+            assert_eq!(create_container(0, p, name.as_ptr(), &mut c), S_OK);
+            let mut u = 0;
+            let disp = CString::new("Chapter 1").unwrap();
+            assert_eq!(create_update(0, c, disp.as_ptr(), &mut u), S_OK);
+            let (h, b) = (CString::new("Save Game Header").unwrap(), CString::new("Save Game Body").unwrap());
+            assert_eq!(write_blob(0, u, h.as_ptr(), [1u8; 3].as_ptr(), 3), S_OK);
+            assert_eq!(write_blob(0, u, b.as_ptr(), [2u8; 7].as_ptr(), 7), S_OK);
+            let sb = block();
+            assert_eq!(submit_async(0, u, sb), S_OK);
+            assert_eq!(submit_result(0, sb), S_OK);
+            close_update(0, u);
+            SEEN.lock().unwrap().clear();
+            assert_eq!(container_info(0, p, name.as_ptr(), std::ptr::null_mut(), Some(note_container)), S_OK);
+            assert_eq!(container_info(0, p, other.as_ptr(), std::ptr::null_mut(), Some(note_container)), S_OK);
+            assert_eq!(*SEEN.lock().unwrap(), vec![("Slot 1".to_string(), "Chapter 1".to_string(), 2)], "once for the one that exists");
+            BLOBS.lock().unwrap().clear();
+            let prefix = CString::new("Save Game").unwrap();
+            assert_eq!(enumerate_blobs(0, c, prefix.as_ptr(), std::ptr::null_mut(), Some(note_blob)), S_OK);
+            let mut seen = BLOBS.lock().unwrap().clone();
+            seen.sort();
+            assert_eq!(seen, vec![("Save Game Body".to_string(), 7), ("Save Game Header".to_string(), 3)]);
+            close_container(0, c);
+            close_provider(0, p);
+            std::env::remove_var("VICTORY_STORAGE");
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
+
     #[test]
     fn names_round_trip() {
         for n in ["Save Game Header", "slot_1-a", "ü/\\:*?\"<>|.", ""] {
@@ -627,6 +690,7 @@ mod tests {
             let mut buf = vec![0u8; need];
             let mut n = 0;
             assert_eq!(read_result(0, blk, 4, buf.as_mut_ptr(), &mut n), BUFFER_TOO_SMALL);
+            assert!(host::contract::mismatches().iter().any(|l| l.starts_with("contract: save read result: the game's buffer holds the result")), "a short buffer breaks the contract the game traps on");
             assert_eq!(read_result(0, blk, need, buf.as_mut_ptr(), &mut n), S_OK);
             assert_eq!(n, 2);
             let e = |i: usize| (text(*(buf.as_ptr().add(i * BLOB) as *const *const i8)).unwrap(), std::slice::from_raw_parts(*(buf.as_ptr().add(i * BLOB + 16) as *const *const u8), *(buf.as_ptr().add(i * BLOB + 8) as *const u32) as usize).to_vec());
