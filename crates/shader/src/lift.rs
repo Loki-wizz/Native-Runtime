@@ -694,6 +694,18 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
             c.outs.push((format!("nointerpolation float4 pf{n} : ATTRFLAT{n};"), format!("pf{n}")));
         }
     }
+    // Screen-door fade (list slot 142; lane C's root constants at b3): the game's per-quad sample
+    // mask, 16 bits a pixel, pixel (x & 1, y & 1) at bit 16 * ((y & 1) * 2 + (x & 1)) (AMD's
+    // PA_SC_AA_MASK layout), written as the pixel's coverage. All ones (lane C's default) is no
+    // fade. VICTORY_FADE_MASK=0: not declared (a root signature without the parameter).
+    let fade = p.stage == PIXEL && c.ngg.is_none() && std::env::var("VICTORY_FADE_MASK").map_or(true, |v| v != "0");
+    let ins = if fade {
+        writeln!(h, "cbuffer lane_c_fade : register(b3, space{LANE_C_SPACE}) {{ uint2 fade_; }};").unwrap();
+        let pos = if ins.starts_with("In ") { String::new() } else { format!("{}float4 fpos_ : SV_Position", if ins.is_empty() { "" } else { ", " }) };
+        format!("{ins}{pos}{}out uint cov_ : SV_Coverage", if ins.is_empty() && pos.is_empty() { "" } else { ", " })
+    } else {
+        ins
+    };
     // A pixel program with no colour export (null export only) declares no colour output.
     let void = c.outs.is_empty();
     // Lane H: groupshared memory and helpers (typed image access serves every stage).
@@ -735,6 +747,10 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     }
     if c.pos_used {
         writeln!(h, "    uint pos_fixed_ = (uint(i.pos_.x) & 0xffffu) | (uint(i.pos_.y) << 16);").unwrap();
+    }
+    if fade {
+        let q = if ins.starts_with("In ") { "i.pos_" } else { "fpos_" };
+        writeln!(h, "    cov_ = (((uint({q}.y) & 1u) != 0u ? fade_.y : fade_.x) >> ((uint({q}.x) & 1u) * 16u)) & 0xffffu;").unwrap();
     }
     h.push_str(&c.pre);
     if c.tree {
@@ -860,7 +876,7 @@ mod tests {
         // Null export only: no colour output is declared.
         let n = prog(PIXEL, &[0xf800_0890, 0x8080_8080, 0xbf81_0000, isa::S_CODE_END]);
         let ln = lift("t", &n).unwrap();
-        assert!(ln.hlsl.contains("void main()") && !ln.hlsl.contains("SV_Target"), "{}", ln.hlsl);
+        assert!(ln.hlsl.contains("void main(float4 fpos_ : SV_Position, out uint cov_ : SV_Coverage)") && !ln.hlsl.contains("SV_Target"), "{}", ln.hlsl);
         d.compile(&ln.hlsl, ln.profile, DXC_ARGS).unwrap();
         // v_mov_b32 v0, v5 reads v5 before any write.
         let q = prog(PIXEL, &[0x7e00_0305, 0xbf81_0000, isa::S_CODE_END]);
