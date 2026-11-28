@@ -435,9 +435,13 @@ pub(super) fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], 
                 let hk = compute::enter_if(c, test);
                 writeln!(c.body, "    if ({e}) {{").unwrap();
                 let u0 = c.uni.clone();
+                let w0 = c.written_s.clone();
                 let r1 = tnodes(c, code, then, frames, stage, weights_ok, conds)?;
                 let s1 = snap(c);
                 restore(c, &s0);
+                // Lane H: a register the then part made a mask or a descriptor holds its number
+                // again on the else path (restore brings back neither written_s).
+                c.written_s.extend(w0.iter().copied());
                 let u1 = std::mem::replace(&mut c.uni, u0);
                 writeln!(c.body, "    }} else {{").unwrap();
                 compute::else_part(c);
