@@ -107,6 +107,8 @@ pub struct Job {
 enum What {
     Levels { va: u64, subs: Vec<u32>, res: ID3D12Resource, desc: D3D12_RESOURCE_DESC, pattern: &'static Pattern, levels: Vec<Level> },
     Buffer { gpu: u64, dst: ID3D12Resource },
+    /// One subresource's linear rows (an XG copy): no console layout on the way.
+    Rows { va: u64, sub: u32, res: ID3D12Resource, bytes: usize },
 }
 
 /// An upload buffer, mapped, and the footprints of the subresources it holds (none: a buffer's).
@@ -129,6 +131,24 @@ impl Job {
             What::Levels { desc, pattern, levels, subs, .. } => fill_levels(&self.up, desc, pattern, levels, subs, &|_| src),
             // SAFETY: the mapping is `len` bytes, the job's own.
             What::Buffer { .. } => unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), self.up.at, self.up.len.min(src.len())) },
+            What::Rows { .. } => unreachable!("rows are filled by fill_rows"),
+        }
+    }
+
+    /// Linear rows (`pitch` bytes apart, `plane` bytes a plane of a volume) into the
+    /// subresource's footprint.
+    ///
+    /// # Safety
+    /// `src` holds every row of the level at those pitches.
+    pub unsafe fn fill_rows(&mut self, src: *const u8, pitch: usize, plane: usize) {
+        let What::Rows { bytes, .. } = self.what else { unreachable!("fill_rows on a job that is not rows") };
+        let (fp, rows) = (&self.up.fps[0], self.up.rows[0] as usize);
+        let (row, depth) = (fp.Footprint.RowPitch as usize, fp.Footprint.Depth as usize);
+        for z in 0..depth {
+            for y in 0..rows {
+                // SAFETY: the footprint is inside the mapping; the caller vouches for `src`.
+                unsafe { std::ptr::copy_nonoverlapping(src.add(z * plane + y * pitch), self.up.at.add(fp.Offset as usize + (z * rows + y) * row), bytes) };
+            }
         }
     }
 }
@@ -362,10 +382,53 @@ impl D3dCard {
         let r = match j.what {
             What::Levels { va, subs, res, .. } => self.finish_levels(j.range, va, &subs, &res, j.up),
             What::Buffer { gpu, dst } => self.finish_buffer(j.range, gpu, j.len, dst, j.up),
+            What::Rows { .. } => unreachable!("rows finish in finish_rows"),
         };
         if let Err(e) = r {
             FAILED.hit();
             host::log!("stream: a card copy of {} bytes refused: {e}", j.len);
+        }
+    }
+
+    /// The pool's lock held: an upload for subresource `sub` of the processor-written texture
+    /// at `va` (an XG copy of linear rows). None when no card texture of ours is there.
+    pub fn begin_rows(&mut self, va: u64, sub: u32) -> Option<Job> {
+        let t = self.textures.get(&va).filter(|t| t.source.is_some())?;
+        let (mips, slices) = (t.desc.MipLevels as u32, if t.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { t.desc.DepthOrArraySize.max(1) as u32 });
+        if sub >= mips * slices {
+            return None;
+        }
+        let l = &t.levels[(sub % mips) as usize];
+        let (res, desc, bpe) = (t.res.clone(), t.desc, t.pattern.bpe);
+        let (fps, rows, total) = self.footprints(&desc, &[sub]);
+        let bc = layout::element(desc.Format.0 as u32).is_some_and(|e| e.1);
+        let fw = if bc { (fps[0].Footprint.Width as usize).div_ceil(4) } else { fps[0].Footprint.Width as usize };
+        let bytes = l.w.min(fw) * bpe;
+        match self.upload_buffer(total, fps, rows) {
+            Ok(up) => Some(Job { range: 0, ticket: 0, len: total, up, what: What::Rows { va, sub, res, bytes } }),
+            Err(e) => {
+                FAILED.hit();
+                host::log!("stream: an upload for written texture {va:#x} refused: {e}");
+                None
+            }
+        }
+    }
+
+    /// The pool's lock held again: filled rows copied in, unless the texture was replaced.
+    pub fn finish_rows(&mut self, j: Job) {
+        let What::Rows { va, sub, res, .. } = j.what else { unreachable!("finish_rows on a job that is not rows") };
+        if !self.textures.get(&va).is_some_and(|t| t.res == res) {
+            STALE_JOBS.hit();
+            return;
+        }
+        match self.copy_levels(&res, &[sub], j.up) {
+            Ok(()) => {
+                REWRITES.hit();
+            }
+            Err(e) => {
+                FAILED.hit();
+                host::log!("stream: rows of written texture {va:#x} refused: {e}");
+            }
         }
     }
 
@@ -1227,6 +1290,17 @@ mod tests {
         assert!(!card.rewrite(va + 4096, &[0]), "no texture there");
         wait_idle(&card);
         assert!(read_back(&mut card, &res, &desc, 9) == lin, "rewritten levels converted again");
+        // An XG copy's linear rows go in as they are (a standard level and a tail level).
+        for i in [2usize, 5] {
+            let l = &shape.levels[i];
+            lin[i] = noise(l.w * l.h * 8);
+            let mut j = card.begin_rows(va, i as u32).unwrap();
+            unsafe { j.fill_rows(lin[i].as_ptr(), l.w * 8, 0) };
+            card.finish_rows(j);
+        }
+        assert!(card.begin_rows(va + 4096, 0).is_none(), "no texture of ours there");
+        wait_idle(&card);
+        assert!(read_back(&mut card, &res, &desc, 9) == lin, "rows copied in as they are");
         mem::clear_home(pool_va as usize, 1 << 20);
         // Unreadable bytes: not made, no crash.
         assert!(!card.texture_written(0x10, &d));

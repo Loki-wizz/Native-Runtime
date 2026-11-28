@@ -219,14 +219,29 @@ static GATHERED: host::Counter = host::Counter::new("stream: sends whose pages a
 
 static XG_UNMATCHED: host::Counter = host::Counter::new("xg: copies into an address with no processor-written card texture (written before its view, or another address than the view's)");
 
-/// The XG computer wrote subresources `subs` of the texture at `base` (its +0x40 copy): a
-/// card texture there is converted again.
-pub fn xg_wrote(base: u64, subs: &[u32]) {
-    let mut g = LIVE.lock().unwrap();
-    let rewritten = live(&mut g).and_then(|l| l.card.as_mut()).is_some_and(|c| c.rewrite(base, subs));
-    if !rewritten {
+/// The XG computer copied linear rows (`pitch` bytes apart, `plane` a plane of a volume) into
+/// subresource `sub` of the texture at `base` (its +0x40 copy): a card texture of ours there
+/// takes them as they are, with no console layout on the way; converted outside the lock.
+/// False when there is none (the console bytes the copy also wrote are converted at its view).
+///
+/// # Safety
+/// `src` holds every row of that level at those pitches, for the length of the call.
+pub unsafe fn xg_rows(base: u64, sub: u32, src: *const u8, pitch: usize, plane: usize) -> bool {
+    let job = {
+        let mut g = LIVE.lock().unwrap();
+        live(&mut g).and_then(|l| l.card.as_mut()).and_then(|c| c.begin_rows(base, sub))
+    };
+    let Some(mut job) = job else {
         XG_UNMATCHED.hit();
+        return false;
+    };
+    // SAFETY: the caller vouches for `src`.
+    unsafe { job.fill_rows(src, pitch, plane) };
+    let mut g = LIVE.lock().unwrap();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        c.finish_rows(job);
     }
+    true
 }
 
 /// The processor maps the texture at game address `va` (X-478): its console bytes are where the
