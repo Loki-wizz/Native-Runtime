@@ -1048,14 +1048,17 @@ pub(super) fn vop3p(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             if (if k == 0 { neg } else { neg_hi }) >> j & 1 == 1 { format!("(-{x})") } else { x }
         };
         let sx = |j: usize| format!("(asint({} << 16) >> 16)", h(j));
-        let fin = |e: String| if clamp { format!("f16rne(asuint(saturate({e})))") } else { format!("f16rne(asuint((precise float)({e})))") };
+        // The f16 round mode (s_round_mode, lane D's c.f16_rtz): nearest even or toward zero.
+        let rnd = if c.f16_rtz { "f16rtz" } else { "f16rne" };
+        let fin = |e: String| if clamp { format!("{rnd}(asuint(saturate({e})))") } else { format!("{rnd}(asuint((precise float)({e})))") };
         Ok(match name {
             "v_pk_add_f16" => fin(format!("{} + {}", fl(0), fl(1))),
             "v_pk_mul_f16" => fin(format!("{} * {}", fl(0), fl(1))),
             "v_pk_min_f16" => fin(format!("min({}, {})", fl(0), fl(1))),
             "v_pk_max_f16" => fin(format!("max({}, {})", fl(0), fl(1))),
-            "v_pk_fma_f16" if clamp => format!("f16rne(asuint(saturate(f16tof32(amd_fma_f16({}, {}, {})))))", fl(0), fl(1), fl(2)),
-            "v_pk_fma_f16" => format!("amd_fma_f16({}, {}, {})", fl(0), fl(1), fl(2)),
+            // One rounding: the exact sum rounded to odd in f32, then to f16 (lane D's fma_rto).
+            "v_pk_fma_f16" if clamp => format!("{rnd}(asuint(saturate(asfloat(fma_rto({}, {}, {})))))", fl(0), fl(1), fl(2)),
+            "v_pk_fma_f16" => format!("{rnd}(fma_rto({}, {}, {}))", fl(0), fl(1), fl(2)),
             "v_pk_add_u16" | "v_pk_add_i16" => format!("({} + {})", h(0), h(1)),
             "v_pk_sub_u16" | "v_pk_sub_i16" => format!("({} - {})", h(0), h(1)),
             "v_pk_mul_lo_u16" => format!("({} * {})", h(0), h(1)),
