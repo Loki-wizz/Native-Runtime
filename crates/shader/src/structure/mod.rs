@@ -27,7 +27,14 @@
 //! - `Test::Lane(c)`: this thread's bit of `c.reg` after instruction `c.at` (exec = `act`; vcc;
 //!   scc = whether the mask result of the instruction that set it has this thread's bit).
 //!   `Test::Uniform(k)`: `code[k]` (a branch on wave-uniform data) jumps. `Test::Wave(c)`:
-//!   `WaveActiveAnyTrue` of the thread's bit of `c.reg` over the threads present.
+//!   the vote on `c.reg` taken at the `Structured::wave_votes` entry that made it
+//!   (`WaveActiveAnyTrue` of the thread's bit, every thread present; such instructions are
+//!   never split into active and inactive copies).
+//! - `Structured::mask_data`: a lane mask read as data (bit counts, scans, arithmetic,
+//!   compares other than with 0) reads the wave's mask, `WaveActiveBallot` of the thread's bit.
+//! - Wave64 exec written one half at a time by a 32-bit op (`s_mov_b32 exec_lo, ..`): the
+//!   threads of that half (lane < 32 for exec_lo) take their bit of the value, the others keep
+//!   `act`.
 //! - Whole-wave sections (`s_or_saveexec d, -1` .. the next exec write) leave `act` as it was
 //!   for every thread: the reductions in them become wave operations over the threads present.
 
@@ -61,6 +68,32 @@ pub struct Structured {
     /// `WaveActiveAnyTrue` of the thread's bit of the register, with every thread present;
     /// the `Test::Wave` tests on that register read it.
     pub wave_votes: std::collections::BTreeSet<(usize, u32)>,
+    /// (instruction, register): a lane mask read as data (`s_bcnt1_i32_b64 s, exec`,
+    /// `s_ff1_i32_b32 s, s3`, `s_add_u32 s, s3, -1` with s3 a mask): that input is the wave's
+    /// mask, `WaveActiveBallot` of the thread's bit (a bit count is WaveActiveCountBits, the
+    /// first set bit the first such lane).
+    pub mask_data: std::collections::BTreeSet<(usize, u32)>,
+    /// Which of the structurer's limits were reached, counted (none of them is silent).
+    pub caps: Caps,
+}
+
+/// The structurer's limits and how often each was met for one program.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Caps {
+    /// Seeds whose wave runs ended and were compared lane for lane.
+    pub seeds_compared: u32,
+    /// Seeds whose wave run reached the 60,000-step cap (not compared).
+    pub seeds_capped: u32,
+    /// Structuring rounds (a round merges active and inactive copies where they must meet).
+    pub rounds: u32,
+    /// Past the round cap (4 for cycles, 8 for votes) every instruction was decided at run
+    /// time (`Act::Run` everywhere).
+    pub all_run: bool,
+    /// Instructions the tree runs as `Act::Run` (the thread's bit decided at run time).
+    pub run_instructions: u32,
+    /// Searches for "the thread stays off until the branch target" cut at 4,000 steps (a wave
+    /// test was taken instead).
+    pub skip_searches_cut: u32,
 }
 
 /// Why a program is not structured, by name, and where.

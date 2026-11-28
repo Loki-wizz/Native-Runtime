@@ -404,7 +404,8 @@ fn settle(o: &mut Order) {
     }
 }
 
-// Workers: one request a thread, as many threads as the processor has.
+// Workers: one request a thread, half as many threads as the processor has, below the game's
+// threads in priority (the game pins its engine threads; streaming fills what they leave).
 
 enum Job {
     Request { seq: u64, req: Request, order: Arc<Mutex<Order>> },
@@ -433,11 +434,16 @@ static FAILED: host::Counter = host::Counter::new("stream: requests failed");
 fn workers() -> &'static Workers {
     WORKERS.get_or_init(|| {
         let w: &'static Workers = Box::leak(Box::new(Workers { jobs: Mutex::new(VecDeque::new()), ready: Condvar::new() }));
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let n = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).max(2);
         for k in 0..n {
             std::thread::Builder::new()
                 .name(format!("stream worker {k}"))
                 .spawn(move || {
+                    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                    // SAFETY: this thread's own pseudo-handle.
+                    if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } {
+                        host::log!("stream: worker {k} kept normal priority: {e}");
+                    }
                     let mut buf = Vec::new();
                     loop {
                         let job = {
@@ -513,27 +519,53 @@ fn to_pages(r: &Request, src: &[u8], n: usize) -> Hr {
     let count = (off + n).div_ceil(mem::PAGE);
     // SAFETY: the game's page list for this request, one u64 per page the bytes touch.
     let pages = unsafe { std::slice::from_raw_parts(r.dest as *const u64, count) };
-    let mut out = vec![0u8; n];
-    let hr = decode(r.options, src, &mut out);
-    if hr != S_OK {
-        return hr;
-    }
-    let mut at = 0;
-    for (k, &page) in pages.iter().enumerate() {
+    let mut at = Vec::with_capacity(count);
+    for &page in pages {
         let Some(p) = mem::page_bytes(page) else {
             host::log!("stream: a page-list request names page {page:#x}, which mem does not know");
             return E_FAIL;
         };
-        let first = if k == 0 { off } else { 0 };
-        let len = (mem::PAGE - first).min(n - at);
-        // SAFETY: mem's view of the 64 KiB page; `first + len` stays inside it.
-        unsafe { std::ptr::copy_nonoverlapping(out.as_ptr().add(at), p.add(first), len) };
-        at += len;
+        at.push(p);
+    }
+    if at.windows(2).all(|w| w[1] as usize == w[0] as usize + mem::PAGE) {
+        // The pages in a row in their section (the game's allocator hands out runs): decoded
+        // straight into mem's view of them.
+        // SAFETY: mem's view covers the pages; `off + n` stays inside them.
+        let dst = unsafe { std::slice::from_raw_parts_mut(at[0].add(off), n) };
+        let hr = decode(r.options, src, dst);
+        if hr != S_OK {
+            return hr;
+        }
+    } else {
+        SCATTERED.hit();
+        let hr = OUT.with_borrow_mut(|out| {
+            out.resize(n, 0);
+            let hr = decode(r.options, src, out);
+            let mut done = 0;
+            for (k, p) in at.iter().enumerate() {
+                let first = if k == 0 { off } else { 0 };
+                let len = (mem::PAGE - first).min(n - done);
+                // SAFETY: mem's view of the 64 KiB page; `first + len` stays inside it.
+                unsafe { std::ptr::copy_nonoverlapping(out.as_ptr().add(done), p.add(first), len) };
+                done += len;
+            }
+            hr
+        });
+        if hr != S_OK {
+            return hr;
+        }
     }
     ARRIVALS.hit();
     ARRIVED_BYTES.add(n as u64);
     crate::wire::arrived_pages(pages, off as u64, n as u64);
     S_OK
+}
+
+static SCATTERED: host::Counter = host::Counter::new("stream: page-list requests over pages not in a row (decoded into a worker's buffer, then copied)");
+
+thread_local! {
+    /// A worker's decode buffer for page lists whose pages are not in a row, kept between requests.
+    static OUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn read_at(f: &File, mut buf: &mut [u8], mut at: u64) -> std::io::Result<()> {

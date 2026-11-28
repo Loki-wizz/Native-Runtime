@@ -21,6 +21,22 @@ extern "system" {
     fn VirtualAlloc(addr: usize, size: usize, kind: u32, protect: u32) -> usize;
     fn VirtualFree(addr: usize, size: usize, kind: u32) -> i32;
 }
+#[link(name = "kernelbase", kind = "raw-dylib")]
+extern "system" {
+    fn VirtualAlloc2(process: isize, addr: usize, size: usize, kind: u32, protect: u32, params: *mut [u64; 2], count: u32) -> usize;
+}
+
+/// Zeroed memory at any power-of-two alignment: past the 64 KiB Windows gives every
+/// allocation, through VirtualAlloc2's address requirements.
+fn zeroed_aligned(size: usize, align: usize) -> usize {
+    if align <= 0x10000 {
+        return zeroed(size);
+    }
+    // MEM_ADDRESS_REQUIREMENTS {lowest, highest, alignment}; MEM_EXTENDED_PARAMETER {type 1, it}.
+    let mut req = [0usize, 0, align];
+    let mut p = [1u64, req.as_mut_ptr() as u64];
+    unsafe { VirtualAlloc2(-1, 0, size.max(1), 0x3000, 0x04, &mut p, 1) }
+}
 
 fn zeroed(size: usize) -> usize {
     unsafe { VirtualAlloc(0, size.max(1), 0x3000, 0x04) }
@@ -38,13 +54,13 @@ pub(crate) unsafe extern "system" fn create_heap(size: usize, x: u32) -> i32 {
     0
 }
 
-// ApuAlloc(out address, heap, size, alignment, kind) -> HRESULT: zeroed memory, page-aligned
-// (alignment up to 64 KiB holds).
+// ApuAlloc(out address, heap, size, alignment, kind) -> HRESULT: zeroed memory at the
+// alignment asked (any power of two).
 pub(crate) unsafe extern "system" fn alloc(out: *mut usize, _heap: usize, size: u32, align: u32, kind: u32) -> i32 {
-    if out.is_null() || align > 0x10000 {
+    if out.is_null() || (align != 0 && !align.is_power_of_two()) {
         return 0x8007_0057u32 as i32;
     }
-    let p = zeroed(size as usize);
+    let p = zeroed_aligned(size as usize, align as usize);
     if ALLOCS.hit() <= 4 {
         host::log!("sys: audio block {size:#x} bytes, alignment {align:#x}, kind {kind} at {p:#x}");
     }
@@ -55,6 +71,7 @@ pub(crate) unsafe extern "system" fn alloc(out: *mut usize, _heap: usize, size: 
 // ApuFree(address) -> HRESULT.
 pub(crate) unsafe extern "system" fn free(p: usize) -> i32 {
     if p != 0 {
+        unmap(p);
         VirtualFree(p, 0, 0x8000);
     }
     0
@@ -94,13 +111,13 @@ pub(crate) unsafe extern "system" fn hal_create(out: *mut usize) -> i32 {
         return 0x8007_0057u32 as i32;
     }
     *out = *OBJ.get_or_init(|| {
-        let table: Vec<usize> = (0..32).map(|i| match i {
+        let mut table: Vec<usize> = (0..32).map(|i| match i {
             0 => hal_first as *const () as usize,
             2 => hal_third as *const () as usize,
             _ => host::unwritten("sys: audio unit (AcpHal object)", &format!("slot {i}")) as usize,
         }).collect();
-        let table = Box::leak(table.into_boxed_slice());
-        Box::leak(Box::new([table.as_ptr() as usize, 0])) as *const _ as usize
+        host::listen_table("acphal object", &mut table);
+        Box::leak(Box::new([crate::runtime::guarded_table(&table), 0])) as *const _ as usize
     });
     0
 }
@@ -114,6 +131,8 @@ pub(crate) unsafe extern "system" fn apu_connect(a: *mut usize, base: *mut usize
         }
     }
     if !base.is_null() {
+        // A forced gap: the call carries no voice count, so the block is sized for the 256
+        // voices the game uses (2 MiB, X-261) with room to spare.
         *base = zeroed(4 << 20);
     }
     host::log!("sys: audio processor connected (silent)");
@@ -143,6 +162,12 @@ pub(crate) unsafe extern "system" fn apu_enqueue(_h: usize, cmd: *const u32, _x:
     if opus::on() && opus::enqueue(cmd as *const u8) {
         return 0;
     }
+    silent(kind, id);
+    0
+}
+
+/// The answers without decode (sound off): each command gets the results the game handles.
+fn silent(kind: u32, id: u32) {
     if COMMANDS.hit() <= 3 {
         host::log!("sys: audio command type {kind} voice {id} (silent)");
     }
@@ -150,27 +175,28 @@ pub(crate) unsafe extern "system" fn apu_enqueue(_h: usize, cmd: *const u32, _x:
     match kind {
         1 | 3 => r.push_back((kind, id, 0)),
         5 => r.extend([(5, id, 0), (2, id, 0)]),
-        _ => host::stub!("sys: an audio command of a type not read yet (taken, no result)"),
+        _ => {
+            host::log!("sys: audio command of type {kind} (voice {id})");
+            host::stop!("sys: an audio command of a type not read (X-263 names 1, 3 and 5)");
+        }
     }
-    0
 }
 // XApuGetResultCount(handle, 0) -> how many results wait.
 pub(crate) unsafe extern "system" fn apu_result_count(_h: usize, _x: usize) -> u32 {
     RESULTS.lock().unwrap_or_else(|e| e.into_inner()).len() as u32
 }
-// XApuDequeueResult(handle, 0x20-byte record {type, id, ...}) -> HRESULT.
+/// The result record the game hands XApuDequeueResult: 0x40 bytes, a submit's bytes written at
+/// +0x34 (exe: X-495).
+const RESULT_BYTES: usize = 0x40;
+
+// XApuDequeueResult(handle, record {type, id, ..., +0x34 bytes written}) -> HRESULT.
 pub(crate) unsafe extern "system" fn apu_dequeue(_h: usize, rec: *mut u32) -> i32 {
     let Some((kind, id, bytes)) = RESULTS.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
         return 0x8000_4005u32 as i32;
     };
     if !rec.is_null() {
-        if opus::on() {
-            // The 0x40-byte record; a submit's +0x34 is the bytes written (X-495).
-            std::ptr::write_bytes(rec as *mut u8, 0, 0x40);
-            *rec.add(0x34 / 4) = bytes;
-        } else {
-            std::ptr::write_bytes(rec as *mut u8, 0, 0x20);
-        }
+        std::ptr::write_bytes(rec as *mut u8, 0, RESULT_BYTES);
+        *rec.add(0x34 / 4) = bytes;
         *rec = kind;
         *rec.add(1) = id;
     }
@@ -180,23 +206,63 @@ pub(crate) unsafe extern "system" fn apu_dequeue(_h: usize, rec: *mut u32) -> i3
 // ApuIsVirtualAddressValid(address, alignment) -> yes; ApuMapVirtualAddress(address) -> a
 // "hardware address" the game stores (X-261) and may turn back into the pointer with
 // ApuMapApuAddress(u32) -> pointer or null, which it checks (X-296). Each pointer gets its own
-// number, so the way back is exact.
-static MAPPED: Mutex<(Vec<usize>, Option<std::collections::HashMap<usize, u32>>)> = Mutex::new((Vec::new(), None));
+// number, so the way back is exact; a freed block's number is given out again (`unmap`).
+#[derive(Default)]
+struct Mapped {
+    /// By number - 1: the pointer (0: free).
+    all: Vec<usize>,
+    by: std::collections::HashMap<usize, u32>,
+    free: Vec<u32>,
+}
+static MAPPED: Mutex<Option<Mapped>> = Mutex::new(None);
+
+/// A block freed: its numbers go back (every pointer inside it).
+fn unmap(base: usize) {
+    let mut g = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = g.as_mut() else { return };
+    let mut info = [0usize; 6]; // MEMORY_BASIC_INFORMATION: region size at +0x18
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn VirtualQuery(addr: usize, info: *mut [usize; 6], len: usize) -> usize;
+    }
+    let len = if unsafe { VirtualQuery(base, &mut info, 48) } != 0 { info[3] } else { 1 };
+    let gone: Vec<usize> = m.by.keys().copied().filter(|&p| p >= base && p < base + len).collect();
+    for p in gone {
+        let n = m.by.remove(&p).unwrap();
+        m.all[(n / 0x1000) as usize - 1] = 0;
+        m.free.push(n);
+    }
+}
 pub(crate) unsafe extern "system" fn is_valid(_p: usize, _align: u32) -> i32 {
     1
 }
 pub(crate) unsafe extern "system" fn map_virtual(p: usize) -> u32 {
     let mut g = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
-    let (all, by) = &mut *g;
-    *by.get_or_insert_with(Default::default).entry(p).or_insert_with(|| {
-        all.push(p);
-        all.len() as u32 * 0x1000
-    })
+    let m = g.get_or_insert_with(Default::default);
+    if let Some(&n) = m.by.get(&p) {
+        return n;
+    }
+    let n = match m.free.pop() {
+        Some(n) => n,
+        None => {
+            if m.all.len() >= (u32::MAX / 0x1000) as usize {
+                host::stop!("sys: audio hardware addresses: a million blocks mapped at once");
+            }
+            m.all.push(0);
+            m.all.len() as u32 * 0x1000
+        }
+    };
+    m.all[(n / 0x1000) as usize - 1] = p;
+    m.by.insert(p, n);
+    n
 }
 pub(crate) unsafe extern "system" fn map_apu(a: u32) -> usize {
     let g = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
     let i = (a / 0x1000) as usize;
-    if a % 0x1000 == 0 && i >= 1 { g.0.get(i - 1).copied().unwrap_or(0) } else { 0 }
+    match g.as_ref() {
+        Some(m) if a % 0x1000 == 0 && i >= 1 => m.all.get(i - 1).copied().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 // chad.dll, the DSP: connect (.., out handle), activate (0 is success), the rest succeed.
@@ -234,8 +300,12 @@ pub(crate) unsafe extern "system" fn dsp_ok(_a: usize, _b: usize, _c: usize, _d:
 mod tests {
     use super::*;
 
+    /// The tests that number hardware addresses share the numbering.
+    static NUMBERING: Mutex<()> = Mutex::new(());
+
     #[test]
     fn hardware_addresses_map_back_exactly() {
+        let _one = NUMBERING.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let (a, b) = (map_virtual(0x1_2345_0000), map_virtual(0x2_2345_0000));
             assert_ne!(a, b, "same low 32 bits, different numbers");
@@ -245,17 +315,36 @@ mod tests {
     }
 
     #[test]
+    fn any_alignment_holds_and_a_freed_block_gives_its_number_back() {
+        let _one = NUMBERING.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut p = 0;
+            assert_eq!(alloc(&mut p, 0, 0x3000, 0x40_0000, 0), 0);
+            assert!(p != 0 && p % 0x40_0000 == 0, "4 MiB alignment: {p:#x}");
+            let n = map_virtual(p + 0x100);
+            assert_eq!(map_apu(n), p + 0x100);
+            assert_eq!(free(p), 0);
+            assert_eq!(map_apu(n), 0, "the freed block's number maps to nothing");
+            let mut q = 0;
+            assert_eq!(alloc(&mut q, 0, 0x1000, 0, 0), 0);
+            assert_eq!(map_virtual(q), n, "and is given out again");
+            assert_eq!(alloc(&mut q, 0, 0x1000, 3, 0), 0x8007_0057u32 as i32, "not a power of two");
+        }
+    }
+
+    #[test]
     fn every_voice_command_gets_the_results_the_game_handles() {
         unsafe {
-            for cmd in [[1u32, 7], [3, 7], [5, 7]] {
-                apu_enqueue(0, cmd.as_ptr(), 0);
+            // The silent answers directly: with VICTORY_SOUND=1 the enqueue hands them to the decode.
+            for (kind, id) in [(1u32, 7), (3, 7), (5, 7)] {
+                silent(kind, id);
             }
             assert_eq!(apu_result_count(0, 0), 4);
-            let mut rec = [0xffu32; 8];
+            let mut rec = [0xffu32; RESULT_BYTES / 4];
             let mut got = Vec::new();
             while apu_dequeue(0, rec.as_mut_ptr()) == 0 {
                 got.push((rec[0], rec[1]));
-                assert_eq!(rec[2..], [0; 6], "the rest of the record is zero");
+                assert_eq!(rec[2..], [0; RESULT_BYTES / 4 - 2], "the rest of the record is zero");
             }
             assert_eq!(got, [(1, 7), (3, 7), (5, 7), (2, 7)], "the stop frees the id last");
         }

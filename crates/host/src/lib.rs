@@ -14,6 +14,8 @@ use std::sync::Mutex;
 
 mod bind;
 mod crash;
+mod listen;
+pub use listen::{listen, listen_table};
 pub mod inflate;
 pub mod meter;
 pub mod paths;
@@ -91,6 +93,7 @@ pub fn stop_now(name: &str) -> ! {
 }
 
 pub(crate) fn stop_counts() {
+    listen::write();
     for (n, c) in counters() {
         write_log(format_args!("  count {c:>12}  {n}"));
     }
@@ -99,6 +102,7 @@ pub(crate) fn stop_counts() {
 /// End the process at once. Not `process::exit`: once game code has run, the shared C
 /// runtime's exit list belongs to a live game and must not run under it.
 pub(crate) fn exit(code: u32) -> ! {
+    listen::write();
     meter::scorecard();
     unsafe { pe::TerminateProcess(pe::GetCurrentProcess(), code) };
     std::process::abort()
@@ -127,6 +131,13 @@ pub fn unwritten(what: &str, name: &str) -> *const c_void {
     bind::make_thunk(what, name, 0, 0) as *const c_void
 }
 
+/// Bind every import of `name` from the game's own DLL `dll` to `wrapper` instead, and store
+/// the real export's address in `real` when it is bound (forwards followed). Registered before
+/// `run`; the DLL stays the game's (its other exports bind as before).
+pub fn wrap_game_export(dll: &str, name: &str, wrapper: usize, real: &'static std::sync::atomic::AtomicUsize) {
+    bind::wrap_game_export(dll, name, wrapper, real)
+}
+
 /// An export of the game's exe (by name, or "#ordinal"), once host has mapped it; None
 /// before. For example the exe's allocation hook table, `__XMemAllocationHooks__`.
 pub fn exe_export(name: &str) -> Option<usize> {
@@ -141,6 +152,38 @@ macro_rules! stop {
     };
 }
 
+#[link(name = "kernel32", kind = "raw-dylib")]
+extern "system" {
+    fn CreateMutexW(attr: usize, owner: i32, name: *const u16) -> isize;
+    fn GetLastError() -> u32;
+    #[link_name = "CloseHandle"]
+    fn close_handle(h: isize) -> i32;
+    #[link_name = "Sleep"]
+    fn sleep_ms(ms: u32);
+}
+
+/// One game instance on this PC at a time (the owner's rule: a second one takes the machine past
+/// its commit limit and freezes it). A named object lives as long as its process; a later
+/// instance waits here until the earlier one has ended.
+fn one_instance() {
+    let name: Vec<u16> = "Local\\victory-native-one-instance\0".encode_utf16().collect();
+    let mut said = false;
+    loop {
+        let h = unsafe { CreateMutexW(0, 0, name.as_ptr()) };
+        if unsafe { GetLastError() } != 183 {
+            return; // ours; kept open until the process ends
+        }
+        if !said {
+            eprintln!("host: another game instance is running; waiting for it to end (one at a time)");
+            said = true;
+        }
+        unsafe {
+            close_handle(h);
+            sleep_ms(2000);
+        }
+    }
+}
+
 /// Map the exe, bind imports (Windows' own straight to Windows, console-only to `tables`),
 /// apply patches, call the entry point. Lane A writes this; gate 0 is its first proof.
 ///
@@ -150,6 +193,7 @@ macro_rules! stop {
 /// `VICTORY_EXE` names another exe (the tests' own).
 pub fn run(tables: &[Exports]) -> ! {
     if let Some(run) = std::env::var_os("VICTORY_RUN") {
+        one_instance();
         let dir = paths::logs_dir();
         let _ = std::fs::create_dir_all(&dir);
         let mut p = dir.join(run);

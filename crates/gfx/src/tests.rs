@@ -400,7 +400,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     // part on its home's buffer at the home's offset; the card home goes with the resource.
     let made_va = 0x5200_0000_0000u64;
     mem::set_home(made_va as usize, 4096, &parts[1], 512);
-    let spans = [mem::Span { offset: 0, len: 4096, home: mem::ResourceHome::InPlace }, mem::Span { offset: 4096, len: 8192, home: mem::ResourceHome::Card }];
+    let spans = [mem::Span { offset: 0, len: 4096, home: mem::ResourceHome::PcMemory }, mem::Span { offset: 4096, len: 8192, home: mem::ResourceHome::Card }];
     let dev10: ID3D12Device10 = device().unwrap().cast().unwrap();
     let ps = make_parts(&dev10, made_va, &D3D12_RESOURCE_DESC1 { Width: 12288, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..rb }, D3D12_BARRIER_LAYOUT_UNDEFINED, &spans).unwrap();
     assert_eq!((ps[0].res.as_raw(), ps[0].res_off, ps[0].card), (parts[1].as_raw(), 512, false));
@@ -596,8 +596,11 @@ fn every_unwritten_slot_is_a_distinct_named_stop() {
     let mut seen: Vec<usize> = t.to_vec();
     seen.sort();
     seen.dedup();
-    // Two list slots share one answer (131 and 132).
-    assert_eq!(seen.len(), SLOTS - 1);
+    // Shared answers: 131 and 132 by name; 41/43 and 42/44 (root constant buffers bound as raw
+    // root shader-resource views, roots.rs) have identical bodies the linker may fold.
+    let shared: Vec<(usize, usize)> = (0..SLOTS).flat_map(|i| (i + 1..SLOTS).map(move |j| (i, j))).filter(|&(i, j)| t[i] == t[j]).collect();
+    assert!(shared.iter().all(|p| [(41, 43), (42, 44), (131, 132)].contains(p)), "list slots sharing a function: {shared:?}");
+    assert!(shared.contains(&(131, 132)));
     let d = unsafe { std::slice::from_raw_parts(table(Kind::Device), SLOTS) };
     assert_ne!(d[200], t[200]);
 }
@@ -839,6 +842,13 @@ fn load_probe(warp: bool) {
     }
     let base = t.elapsed().as_secs_f64() * 1e3;
     println!("  {:>8.3} ms   3700 calls  {:>7.3} us a call  driver baseline: the same view made directly (not through gfx), once", base, base * 1e3 / 3700.0);
+    // And a descriptor copy (what a cached view costs): one made view copied 3,700 times.
+    let t = std::time::Instant::now();
+    for k in 0..3700 {
+        unsafe { dev12.CopyDescriptorsSimple(1, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + (1 + k % 4095) * incr }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start }, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    }
+    let copy = t.elapsed().as_secs_f64() * 1e3;
+    println!("  {:>8.3} ms   3700 calls  {:>7.3} us a call  driver baseline: a descriptor copy", copy, copy * 1e3 / 3700.0);
     println!("  {:>8.3} ms  card time (timestamps around the frame's commands)", per(card));
     assert!(sum > 0.0);
 }

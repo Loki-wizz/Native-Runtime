@@ -35,7 +35,7 @@ The orchestrator sees the first 400 characters of the last message of your turn.
 - Game-derived data our code needs at run time (patch sites with their hashes, addresses, constant tables carried over as data) lives in `host::paths::sites_dir()`, one file per crate, loaded at run time. Notes go in `scratch\port\`.
 - Allowed in code, because they are the platform's interface and not the game's bytes: the names of imported functions and DLLs, the slot numbers and argument layouts of the console's interfaces, documented constants of file formats and of the console GPU's instruction set.
 - Public documentation of a standard (Direct3D 12, PE, zlib, the GPU family's published instruction encoding) may be read and written from. Source code of other projects may not be copied or followed.
-- Code from the old layer or any downloaded project: not as a dependency, a copy or a design reference. The single exception is plan rule 1(b), which names its files.
+- Code from the old layer or any downloaded project: not as a dependency, a copy or a design reference. Exceptions: plan rule 1(b), and the owner's decision 3 (below).
 - Nothing is pushed or published.
 
 ## Third-party crates
@@ -44,7 +44,7 @@ The allowed list is `[workspace.dependencies]` in the root `Cargo.toml`: today t
 ## Tools and sources of truth
 - The game's exe, DLLs and data in `host::paths::game_dir()`, read with the tools in `C:\Claude\tools` as `scratch\review\re-tools-setup.md` describes: GhidraMCP on `127.0.0.1:8089` (the exe) and `8090` (the DLLs) through `curl.exe`, only endpoints whose `/mcp/schema` entry is read-only; `x64dis`; the static tools.
 - Windows and Direct3D 12 as documented. The measured facts in plan section 3: do not re-derive them.
-- Do not read or search the old work: any `wt-*` folder, `victory-fork`, `ztrx*`, `build-play`, `sdk`. Do not search from the project root (it times out); search the folder you mean.
+- The old work (`wt-int`, `wt-native-rt`, `wt-bb-translator`) may be opened only under decision 3 (below). `victory-fork`, `ztrx*`, `build-play`, `sdk` stay closed. Do not search from the project root (it times out); search the folder you mean.
 
 ## The card and the game
 - Only the orchestrator launches the game or touches the graphics card. Your tests run on the processor or on the software renderer (WARP). When you need the card, hand the orchestrator a probe command.
@@ -53,3 +53,22 @@ The allowed list is `[workspace.dependencies]` in the root `Cargo.toml`: today t
 ## Habits
 - No `cargo fmt`. No subagents. No planning or analysis documents unless asked: findings that other lanes need go in one page of yours under `scratch\port\`.
 - Speed claims come from release builds in the same camera view, measured by the orchestrator.
+
+## The standing rule: a ground-up PC port (the owner, 2026-11-27)
+"You are a game studio, game lead, tasked with porting this game to PC. Your lanes are game studios, senior devs, tasked with porting this game to PC. I should not see any old Xbox code, thought process, and thinking coming over. This is a ground-up PC port."
+- Every piece takes the form a PC game ships: what the card reads lives in card memory, objects are Direct3D 12 objects made once and cached, services are the PC's services. No per-frame copy, mirror or re-creation that exists only because the console did it another way.
+- The fast PC form is the default. A slower stand-in may exist only as a named fallback switch (`...=0`), never as the default "until a reading comes in".
+- Work is not sized or paced by human effort. Convert everything; split it and take it in parallel.
+- The exe stays the source of truth for what the game asks. What must not come over is how the old compatibility layer answered it.
+
+## Decision 3: reading the old code for the five blockers (the owner, 2026-11-27)
+"I'm giving you permission to reference the old code from the forks and everything else ... We are a native app, so this is just to help you figure out maybe how to get around these problems, not for you to take these ideas and re-implement them."
+- You may read `wt-int`, `wt-native-rt` and `wt-bb-translator` to learn how a problem on your blocker was got around (which fact about the game or the console it rested on). Read only what your blocker needs; `scratch\port\BLOCKERS.md` names the files.
+- Nothing is copied: no code, no structure, no names, no design. Your piece is written new, in the PC form above.
+- A fact taken from the old code (a register's meaning, a layout, a method's answer) is a lead, not a fact: lane X checks it against the exe and gives it a ledger id before code rests on it.
+- No addresses, offsets, byte patterns or tables from the old code into git. Game-derived data goes to `scratch\port\sites\` as before.
+- Nothing is downloaded; this covers only what is on disk.
+
+## Heavy jobs and the card run (the owner, 2026-11-27: "one run at a time")
+- A card run must have the processor. Every corpus run, census, reference check and long test of yours starts at idle priority: prefix it with `powershell -NoProfile -Command "Start-Process -Wait -NoNewWindow -PriorityClass Idle -FilePath cargo -ArgumentList '<args>'"` or lower it right after start (`Get-Process <name> | % { $_.PriorityClass = 'Idle' }`). At most 8 worker threads each, as before.
+- One game instance on the machine at a time. While the file `scratch\port\CARD-RUN` exists the orchestrator is on the card: do not start a software-renderer game run or a new corpus job until it is gone. Lane C holds the software-renderer launch right and creates the same file for its own runs (and removes it).

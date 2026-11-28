@@ -13,10 +13,16 @@ pub fn programs(compute: bool) -> Vec<(String, Program, Vec<Inst>)> {
         eprintln!("skipped: no programs at {}", dir.display());
         return Vec::new();
     };
+    // STRUCTURE_KEYS=<file>: only the keys listed there (one per line), any stage.
+    let keys: Option<std::collections::HashSet<String>> = std::env::var("STRUCTURE_KEYS").ok().map(|f| std::fs::read_to_string(f).unwrap().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect());
+    let compute = compute && keys.is_none();
     let mut out = Vec::new();
     for e in rd.flatten() {
         let p = e.path();
         if p.extension().is_none_or(|x| x != "prog") {
+            continue;
+        }
+        if keys.as_ref().is_some_and(|k| !k.contains(&*p.file_stem().unwrap().to_string_lossy())) {
             continue;
         }
         let Ok(prog) = Program::from_bytes(&std::fs::read(&p).unwrap()) else { continue };
@@ -128,6 +134,7 @@ fn one() {
                     println!("TREE {:?}", st.body);
                     println!("LANE_SCC {:?}", st.lane_scc);
                     println!("VOTES {:?}", st.wave_votes);
+                    println!("MASK_DATA {:?}", st.mask_data);
                 }
             }
             if let Ok(f) = std::env::var("STRUCTURE_TESTS") {
@@ -172,7 +179,8 @@ fn trees_match_the_wave() {
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(16);
     std::thread::scope(|sc| {
         for _ in 0..threads {
-            sc.spawn(|| loop {
+            // Deep trees recurse deeply: a big stack per thread.
+            std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(sc, || loop {
                 let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some((key, prog, code)) = ps.get(k) else { break };
                 let f = facts(code);
@@ -185,31 +193,32 @@ fn trees_match_the_wave() {
                     eprintln!("slow: {key} {:.0} s", t0.elapsed().as_secs_f64());
                 }
                 let waves = r.as_ref().map(|(t, _)| count_wave(&t.body)).unwrap_or(0);
-                results.lock().unwrap().push((key.clone(), prog.stage, format!("{:?}", f.wave), r.map(|(_, n)| n), waves));
+                results.lock().unwrap().push((key.clone(), prog.stage, format!("{:?}", f.wave), r.map(|(t, _)| t.caps), waves));
                 if k % 200 == 0 {
                     eprintln!("{k} of {}", ps.len());
                 }
-            });
+            })
+            .unwrap();
         }
     });
     let mut rs = results.into_inner().unwrap();
     rs.sort_by(|a, b| a.0.cmp(&b.0));
     let mut why: BTreeMap<String, (usize, String)> = BTreeMap::new();
     let (mut ok, mut ok_wave) = (0, 0);
-    let mut tsv = String::from("key\tstage\twave\tverdict\twave_tests\treason\n");
+    let mut tsv = String::from("key\tstage\twave\tverdict\twave_tests\tseeds_compared\tseeds_capped\trun_instructions\tall_run\tskip_searches_cut\treason\n");
     for (key, stage, wave, r, waves) in &rs {
         match r {
-            Ok(_) => {
+            Ok(c) => {
                 ok += 1;
                 if *waves > 0 {
                     ok_wave += 1;
                 }
-                tsv.push_str(&format!("{key}\t{stage}\t{wave}\tstructured\t{waves}\t\n"));
+                tsv.push_str(&format!("{key}\t{stage}\t{wave}\tstructured\t{waves}\t{}\t{}\t{}\t{}\t{}\t\n", c.seeds_compared, c.seeds_capped, c.run_instructions, c.all_run, c.skip_searches_cut));
             }
             Err(e) => {
                 let class = e.split(':').next().unwrap().to_string();
                 let class = if class.starts_with("seed") { format!("mismatch: {}", e.split(": ").nth(1).map(|x| x.split(" is").next().unwrap().replace(|c: char| c.is_ascii_digit(), "#")).unwrap_or(class)) } else { e.split(" (at").next().unwrap().to_string() };
-                tsv.push_str(&format!("{key}\t{stage}\t{wave}\trefused\t\t{e}\n"));
+                tsv.push_str(&format!("{key}\t{stage}\t{wave}\trefused\t\t\t\t\t\t\t{e}\n"));
                 let en = why.entry(class).or_insert((0, String::new()));
                 en.0 += 1;
                 if en.1.is_empty() {

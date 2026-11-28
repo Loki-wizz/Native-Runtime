@@ -224,6 +224,7 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT) -> windows:
         let hr = pr.swap.Present(1, DXGI_PRESENT(0));
         host::meter::present();
         crate::programs::frame_done();
+        crate::viewcache::frame_done();
         crate::textures::frame();
         pr.next += 1;
         q.Signal(&pr.fence, pr.next)?;

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, Once};
 
 use crate::card::D3dCard;
+use crate::card::Job;
 use crate::pool::{Card, Pool, View, TILE};
 
 struct Live {
@@ -17,6 +18,8 @@ struct Live {
     /// Range ids by (address, length, a texture's): a range is one bound span or one texture
     /// level's (or tail's) bytes.
     ids: HashMap<(u64, u64, bool), u64>,
+    /// The last id given (ids are never given twice: the table shrinks).
+    next_id: u64,
 }
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
@@ -28,7 +31,26 @@ static ARRIVED_OUTSIDE: host::Counter = host::Counter::new("stream: bytes arrive
 
 /// Tells mem the pool's figures for the loader's budget word: system pages held, and bytes
 /// stream has copied to the card.
+/// Ranges of dropped textures leave the pool and the id table.
+fn forget(l: &mut Live) {
+    let Some(c) = l.card.as_mut() else { return };
+    let gone: std::collections::HashSet<u64> = c.take_forgotten().into_iter().collect();
+    if gone.is_empty() {
+        return;
+    }
+    for &id in &gone {
+        l.pool.forget(id);
+    }
+    l.ids.retain(|_, id| !gone.contains(id) || c.has_range(*id));
+}
+
 fn report(l: &mut Live) {
+    forget(l);
+    if let Some(c) = l.card.as_mut() {
+        for (range, gpu, len, ticket) in c.take_queued() {
+            crate::dstorage::on_worker(Box::new(move || convert(range, gpu, len, ticket)));
+        }
+    }
     mem::set_streamed(l.pool.system_pages * TILE, l.card.as_ref().map_or(0, |c| c.on_card));
     // From here the card reads only its copies: a processor write to these pages is residue
     // (mem's census, VICTORY_MEM_RESIDUE=1).
@@ -62,9 +84,12 @@ fn live(g: &mut Option<Live>) -> Option<&mut Live> {
         let w = mem::pool_windows()?;
         host::log!("stream: pool windows: processor {:#x}, GPU {:#x}, {} GiB each, {} pages", w.cpu, w.gpu, w.window >> 30, w.pages);
         gfx::on_gpu_use(w.gpu as u64, (w.gpu + w.window) as u64, on_gpu_use);
-        *g = Some(Live { pool: Pool::new(w.gpu as u64, w.window as u64, w.pages), cpu: w.cpu as u64, gpu: w.gpu as u64, window: w.window as u64, card: None, ids: HashMap::new() });
+        *g = Some(Live { pool: Pool::new(w.gpu as u64, w.window as u64, w.pages), cpu: w.cpu as u64, gpu: w.gpu as u64, window: w.window as u64, card: None, ids: HashMap::new(), next_id: 0 });
     }
     let l = g.as_mut()?;
+    if let Some(c) = l.card.as_mut() {
+        c.settle();
+    }
     if l.card.is_none() {
         if let Some(dev) = gfx::device() {
             match D3dCard::new(dev, gfx::wait_before_next_submits) {
@@ -103,8 +128,11 @@ fn on_gpu_use(u: gfx::GpuUse) {
         gfx::GpuUse::Buffer { va, len } => {
             let mut g = LIVE.lock().unwrap();
             let Some(l) = live(&mut g) else { return };
-            let n = l.ids.len() as u64;
-            let id = *l.ids.entry((va, len, false)).or_insert(n);
+            let next = &mut l.next_id;
+            let id = *l.ids.entry((va, len, false)).or_insert_with(|| {
+                *next += 1;
+                *next
+            });
             match l.card.as_mut() {
                 Some(c) => l.pool.describe(id, va, len, &at, c),
                 None => l.pool.describe(id, va, len, &at, &mut NoCard),
@@ -125,21 +153,21 @@ fn on_gpu_use(u: gfx::GpuUse) {
                 report(l);
                 return;
             }
-            let ids = &mut l.ids;
+            let (ids, next) = (&mut l.ids, &mut l.next_id);
             let ranges = c.texture(va, &desc, &mut |gpu, len| {
-                let n = ids.len() as u64;
-                *ids.entry((gpu, len, true)).or_insert(n)
+                *ids.entry((gpu, len, true)).or_insert_with(|| {
+                    *next += 1;
+                    *next
+                })
             });
-            c.describing = true;
+            // A replaced texture's ranges go before the new ones are described (an id the new
+            // texture took again is described afresh).
+            forget(l);
+            let Some(c) = l.card.as_mut() else { return };
             for (gpu, len, id) in ranges {
                 l.pool.describe(id, gpu, len, &at, c);
             }
-            c.describing = false;
-            let late = c.take_deferred();
             report(l);
-            if !late.is_empty() {
-                crate::dstorage::on_worker(Box::new(move || send_late(late)));
-            }
         }
     }
 }
@@ -161,31 +189,84 @@ pub fn console_size(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DES
     Some(s)
 }
 
-/// Texture ranges whose bytes came before their description, sent from a stream worker if
-/// their bytes are still all there.
-fn send_late(late: Vec<(u64, u64, u64)>) {
-    let mut g = LIVE.lock().unwrap();
-    let Some(l) = live(&mut g) else { return };
-    let Some(c) = l.card.as_mut() else { return };
-    for (range, gpu, len) in late {
-        if l.pool.complete(gpu, len) {
-            // SAFETY: every block of the range is mapped, so the window holds its bytes.
-            c.send(range, gpu, unsafe { std::slice::from_raw_parts(at(gpu), len as usize) });
+/// A queued send, on a stream worker: its objects made under the pool's lock, its bytes
+/// converted without it, read through mem's own view of the pool's pages (which stays mapped
+/// whatever the game unmaps meanwhile; a range unmapped or sent again is dropped at the finish),
+/// then put on the copy queue under the lock.
+fn convert(range: u64, gpu: u64, len: u64, ticket: u64) {
+    let (mut job, pages): (Job, Vec<u32>) = {
+        let mut g = LIVE.lock().unwrap();
+        let Some(l) = live(&mut g) else { return };
+        if !l.pool.complete(gpu, len) {
+            return;
         }
+        let (Some(pages), Some(c)) = (l.pool.pages_of(gpu, len), l.card.as_mut()) else { return };
+        let Some(j) = c.begin(range, gpu, len, ticket) else { return };
+        (j, pages)
+    };
+    let Some(src) = source(&pages, gpu, len) else {
+        host::stub!("stream: a pool page with no view of mem's (send dropped)");
+        return;
+    };
+    job.fill(&src);
+    let mut g = LIVE.lock().unwrap();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        c.finish(job);
     }
-    report(l);
 }
+
+/// The `len` bytes of a range at GPU address `gpu` over pool pages `pages`, through mem's own
+/// view of the section. The pages are in a row in the section most of the time (the game's
+/// allocator hands out runs): read in place; else gathered.
+fn source(pages: &[u32], gpu: u64, len: u64) -> Option<std::borrow::Cow<'static, [u8]>> {
+    let at = pages.iter().map(|&p| mem::pool_page_number(p).and_then(mem::page_bytes)).collect::<Option<Vec<_>>>()?;
+    let (off, len) = ((gpu % TILE) as usize, len as usize);
+    if at.windows(2).all(|w| w[1] as usize == w[0] as usize + TILE as usize) {
+        // SAFETY: mem's view covers the whole section and stays mapped; the pages are in a row.
+        return Some(unsafe { std::slice::from_raw_parts(at[0].add(off), len) }.into());
+    }
+    Some(gather(&at, off, len).into())
+}
+
+fn gather(at: &[*mut u8], off: usize, len: usize) -> Vec<u8> {
+    GATHERED.hit();
+    let mut v = Vec::with_capacity(len);
+    for (k, p) in at.iter().enumerate() {
+        let lo = if k == 0 { off } else { 0 };
+        let n = (TILE as usize - lo).min(len - v.len());
+        // SAFETY: each pointer is a whole page of mem's view.
+        v.extend_from_slice(unsafe { std::slice::from_raw_parts(p.add(lo), n) });
+    }
+    v
+}
+
+static GATHERED: host::Counter = host::Counter::new("stream: sends whose pages are not in a row in the section (gathered before converting)");
 
 static XG_UNMATCHED: host::Counter = host::Counter::new("xg: copies into an address with no processor-written card texture (written before its view, or another address than the view's)");
 
-/// The XG computer wrote subresources `subs` of the texture at `base` (its +0x40 copy): a
-/// card texture there is converted again.
-pub fn xg_wrote(base: u64, subs: &[u32]) {
-    let mut g = LIVE.lock().unwrap();
-    let rewritten = live(&mut g).and_then(|l| l.card.as_mut()).is_some_and(|c| c.rewrite(base, subs));
-    if !rewritten {
+/// The XG computer copied linear rows (`pitch` bytes apart, `plane` a plane of a volume) into
+/// subresource `sub` of the texture at `base` (its +0x40 copy): a card texture of ours there
+/// takes them as they are, with no console layout on the way; converted outside the lock.
+/// False when there is none (the console bytes the copy also wrote are converted at its view).
+///
+/// # Safety
+/// `src` holds every row of that level at those pitches, for the length of the call.
+pub unsafe fn xg_rows(base: u64, sub: u32, src: *const u8, pitch: usize, plane: usize) -> bool {
+    let job = {
+        let mut g = LIVE.lock().unwrap();
+        live(&mut g).and_then(|l| l.card.as_mut()).and_then(|c| c.begin_rows(base, sub))
+    };
+    let Some(mut job) = job else {
         XG_UNMATCHED.hit();
+        return false;
+    };
+    // SAFETY: the caller vouches for `src`.
+    unsafe { job.fill_rows(src, pitch, plane) };
+    let mut g = LIVE.lock().unwrap();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        c.finish_rows(job);
     }
+    true
 }
 
 /// The processor maps the texture at game address `va` (X-478): its console bytes are where the
@@ -204,12 +285,42 @@ fn texture_mapped(va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D12Res
     }
 }
 
-/// Once a frame (gfx, after a present; None) and at a texture's unmap (its address): mapped
-/// textures whose bytes changed are converted.
+/// Once a frame (gfx, after a present; None: released ones dropped, nothing converted) and at a
+/// texture's unmap (its address: converted).
 fn mapped_frame(only: Option<u64>) {
     let mut g = LIVE.lock().unwrap();
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
-        c.mapped_frame(only);
+        c.mapped_frame(only, &crate::bink::is_plane);
+    }
+}
+
+/// Bink decoded a frame into the planes at processor addresses `planes`: their textures are
+/// converted, the lock held only to make the uploads and record the copies.
+pub fn bink_decoded(planes: &[u64]) {
+    let jobs = {
+        let mut g = LIVE.lock().unwrap();
+        match live(&mut g).and_then(|l| l.card.as_mut()) {
+            Some(c) => c.begin_planes(planes),
+            None => return,
+        }
+    };
+    if jobs.is_empty() {
+        return;
+    }
+    let filled: Vec<Job> = jobs
+        .into_iter()
+        .map(|(mut j, at, len)| {
+            // SAFETY: checked readable at begin; the game's own plane, written by Bink before
+            // the decode call returned.
+            j.fill(unsafe { std::slice::from_raw_parts(at as *const u8, len) });
+            j
+        })
+        .collect();
+    let mut g = LIVE.lock().unwrap();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        for j in filled {
+            c.finish_whole(j);
+        }
     }
 }
 
@@ -316,6 +427,13 @@ mod tests {
         on_gpu_use(gfx::GpuUse::Buffer { va: (gpu + 3 * mem::PAGE + 0x100) as u64, len: data.len() as u64 });
         on_gpu_use(gfx::GpuUse::Buffer { va: (gpu + 3 * mem::PAGE + 0x100) as u64, len: data.len() as u64 });
         assert_eq!(NO_CARD.get(), before + 1);
+        // A worker reads the range through mem's own view of the pages, in a row or gathered.
+        let va = (gpu + 3 * mem::PAGE + 0x100) as u64;
+        let pages = LIVE.lock().unwrap().as_ref().unwrap().pool.pages_of(va, data.len() as u64).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert!(source(&pages, va, data.len() as u64).unwrap()[..] == data[..], "the range through mem's view");
+        let at: Vec<*mut u8> = pages.iter().map(|&p| mem::page_bytes(mem::pool_page_number(p).unwrap()).unwrap()).collect();
+        assert!(gather(&at, 0x100, data.len()) == data, "and gathered page by page");
         // Leaving the GPU window turns the two graphics pages back into system pages.
         mem::unmap_pages(gpu + 3 * mem::PAGE, 2);
         let g = LIVE.lock().unwrap();
