@@ -197,6 +197,7 @@ pub fn start() {
         mem::on_pool(on_pool);
         gfx::on_console_size(console_size);
         gfx::on_processor_textures(texture_mapped, mapped_frame);
+        gfx::on_texture_read_back(crate::readback::texture_read);
         // gfx's stall and removal reports name the copy queue's state; its bound-views log names
         // what stream filled behind each view (lane C).
         gfx::add_report(crate::card::copy_queue_report);
@@ -230,7 +231,8 @@ fn live(g: &mut Option<Live>) -> Option<&mut Live> {
                     if crate::card::window_on() {
                         if let Err(e) = c.make_window(l.gpu, l.window) {
                             host::log!("stream: the window buffer refused: {e}");
-                            host::stop!("stream: the streaming window's card buffer could not be made (VICTORY_WINDOW_BUFFER=0 keeps a copy per range)");
+                            // Goes on with a card copy per range, as VICTORY_WINDOW_BUFFER=0.
+                            host::stop!("stream: the streaming window's card buffer could not be made (VICTORY_WINDOW_BUFFER=0 keeps a copy per range)", ());
                         }
                     }
                     l.pool.refill(&at, &mut c);

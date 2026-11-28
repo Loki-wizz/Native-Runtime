@@ -208,7 +208,8 @@ fn silent(kind: u32, id: u32) {
         5 => r.extend([(5, id, 0), (2, id, 0)]),
         _ => {
             host::log!("sys: audio command of type {kind} (voice {id})");
-            host::stop!("sys: an audio command of a type not read (X-263 names 1, 3 and 5)");
+            // Its plain result, as every command gets one.
+            host::stop!("sys: an audio command of a type not read (X-263 names 1, 3 and 5)", r.push_back((kind, id, 0)));
         }
     }
 }
@@ -277,7 +278,8 @@ pub(crate) unsafe extern "system" fn map_virtual(p: usize) -> u32 {
         Some(n) => n,
         None => {
             if m.all.len() >= (u32::MAX / 0x1000) as usize {
-                host::stop!("sys: audio hardware addresses: a million blocks mapped at once");
+                // No number left: 0, which the game's ApuMapApuAddress check treats as unmapped.
+                return host::stop!("sys: audio hardware addresses: a million blocks mapped at once", 0);
             }
             m.all.push(0);
             m.all.len() as u32 * 0x1000
@@ -312,15 +314,16 @@ pub(crate) unsafe extern "system" fn dsp_connect(a: usize, b: u32, c: u32, limit
 }
 
 // XDspActivate(connection, desc, out status, out handle) (X-517) and XDspSubmitCommand(handle,
-// command, out ticket) (X-518): silent, they succeed and do nothing; with sound on, lane E's
-// round trip answers them (B = A, the ticket completes) so the game's effect streams flow.
+// command, out ticket) (X-518): lane E's round trip answers them, sound on or off (B = A, the
+// ticket completes): the game reads the status record it is handed and waits on its ticket, so a
+// silent answer that hands back none would stop the first in-game minute (ENGINE-ASKS section 5).
 pub(crate) unsafe extern "system" fn dsp_activate(conn: usize, desc: *const u8, status: *mut usize, handle: *mut usize) -> i32 {
     DSP.hit();
-    if opus::on() { dsp::activate(conn, desc, status, handle) } else { 0 }
+    dsp::activate(conn, desc, status, handle)
 }
 pub(crate) unsafe extern "system" fn dsp_submit(h: usize, cmd: *const u8, ticket: *mut u32) -> i32 {
     DSP.hit();
-    if opus::on() { dsp::submit(h, cmd, ticket) } else { 0 }
+    dsp::submit(h, cmd, ticket)
 }
 pub(crate) unsafe extern "system" fn dsp_ok(_a: usize, _b: usize, _c: usize, _d: usize) -> i32 {
     DSP.hit();

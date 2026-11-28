@@ -164,7 +164,7 @@ fn the_library_keys_stores_reloads_and_warms_pipelines() {
     // The library round-trips through its file: a fresh map, the library reopened, the pipeline loaded.
     flush();
     let file = lib_file(&header(&dev));
-    assert!(file.exists() && d.join("warm.tsv").exists());
+    assert!(file.exists() && d.join(WARM_FILE).exists());
     *MAP.lock().unwrap() = None;
     *LIB.lock().unwrap() = open(&dev);
     let loaded = LOADED.get();
@@ -178,7 +178,7 @@ fn the_library_keys_stores_reloads_and_warms_pipelines() {
     *ROOTS.lock().unwrap() = None;
     // A key the game asked for already this run is not warmed into the map: a fresh run's list.
     *WARM.lock().unwrap() = None;
-    let mut rows = read_warm(&d.join("warm.tsv"));
+    let mut rows = read_warm(&d.join(WARM_FILE));
     rows.retain(|r| r.0 != k9); // the miss-counter probe's row
     assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), [k1, kc], "both rows, in order of first use");
     seed(&rows);
@@ -197,9 +197,9 @@ fn the_library_keys_stores_reloads_and_warms_pipelines() {
     assert!(!held(k1) && held(kc), "the first ask takes the warmed pipeline out of the map");
     // This run asked only k1, but its list keeps the last list's kc (and the probe's k9 row).
     flush();
-    assert_eq!(read_warm(&d.join("warm.tsv")).iter().map(|r| r.0).filter(|&k| k != k9).collect::<Vec<_>>(), [k1, kc], "a short run keeps the last list's rows");
+    assert_eq!(read_warm(&d.join(WARM_FILE)).iter().map(|r| r.0).filter(|&k| k != k9).collect::<Vec<_>>(), [k1, kc], "a short run keeps the last list's rows");
     // Asked already: the warm-up keeps its rebuild out of the map.
-    warm_up(&dev, read_warm(&d.join("warm.tsv")).into_iter().filter(|r| r.0 == k1).collect());
+    warm_up(&dev, read_warm(&d.join(WARM_FILE)).into_iter().filter(|r| r.0 == k1).collect());
     assert!(!held(k1), "a pipeline the game asked for is not warmed into the map");
 
     // Another adapter's library is a file of its own, left alone; another driver's header in
@@ -215,6 +215,17 @@ fn the_library_keys_stores_reloads_and_warms_pipelines() {
     assert_eq!(std::fs::read(&other).unwrap(), b"another adapter", "another adapter's file untouched");
     assert!(!holds(k1), "a fresh library holds nothing");
     let _ = std::mem::ManuallyDrop::into_inner(cdesc.pRootSignature);
+    // The bound list: a first bind written for the next run, read back there as bound before.
+    let _b = BOUND_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    *BOUND.lock().unwrap() = None;
+    let kb = game_compute_key(&cs, 99);
+    assert!(!bound_before(kb));
+    bound_now(kb);
+    flush();
+    assert!(std::fs::read_to_string(d.join("bound.tsv")).unwrap().contains(&hex(kb)));
+    *BOUND.lock().unwrap() = None;
+    assert!(bound_before(kb), "the next run makes it ahead");
+    *BOUND.lock().unwrap() = None;
     *TEST_DIR.lock().unwrap() = None;
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -247,4 +258,42 @@ fn recorded_descriptions_read_back_for_the_prebuild() {
     assert!(r.stream.len() == 0x2b0 && r.stream.iter().enumerate().all(|(i, &b)| b == if gaps.contains(&i) { 0 } else { 0xab }));
     assert_eq!(rows[1].root_key, 0xcc);
     assert_eq!((stage_place("VS"), stage_place("GS"), stage_place("CS")), (Some(0x10), Some(0x70), None));
+}
+
+#[test]
+fn a_games_description_key_names_its_containers_not_their_addresses() {
+    // Two containers with digests, and the same bytes again elsewhere.
+    let c = |tag: u8| {
+        let mut v = b"DXBC".to_vec();
+        v.extend([tag; 16]);
+        v.extend([0u8; 40]);
+        v
+    };
+    let (vs, ps) = (c(1), c(2));
+    let (vs2, ps2) = (vs.clone(), ps.clone());
+    let name = CString::new("POSITION").unwrap();
+    let name2 = CString::new("POSITION").unwrap();
+    let (e, e2) = (element(&name), element(&name2));
+    let raw = |vs: &[u8], ps: &[u8], e: &[u8]| {
+        let mut s = vec![0u8; 0x2b0];
+        let mut put = |o: usize, v: u64| s[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        put(0x08, 0x1234);
+        put(0x18, vs.as_ptr() as u64);
+        put(0x20, vs.len() as u64);
+        put(0x30, ps.as_ptr() as u64);
+        put(0x38, ps.len() as u64);
+        put(0x268, e.as_ptr() as u64);
+        s[0x270] = 1;
+        s
+    };
+    let k = game_graphics_key(&raw(&vs, &ps, &e), 7);
+    assert_eq!(k, game_graphics_key(&raw(&vs2, &ps2, &e2), 7), "pointers moved: the same key");
+    assert_ne!(k, game_graphics_key(&raw(&vs, &ps, &e), 8), "another root");
+    assert_ne!(k, game_graphics_key(&raw(&ps, &vs, &e), 7), "programs swapped");
+    assert_ne!(game_compute_key(&vs, 7), game_compute_key(&ps, 7));
+    assert_eq!(game_compute_key(&vs, 7), game_compute_key(&vs2, 7));
+    // A first bind is written for the next run.
+    let _b = BOUND_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    bound_now(k);
+    assert!(bound(|b| b.all.contains(&k) && !b.before.contains(&k)), "kept for bound.tsv, not made ahead this run");
 }

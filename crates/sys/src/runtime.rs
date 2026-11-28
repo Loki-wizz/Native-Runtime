@@ -67,7 +67,9 @@ unsafe extern "system" fn query_interface(this: usize, iid: *const u8, out: *mut
         return 0;
     }
     host::log!("sys: xgameruntime QueryInterface for {} on the object of {}", guid(iid), guid(own as *const u8));
-    host::stop!("sys: xgameruntime QueryInterface for an interface not written (named just above)");
+    // E_NOINTERFACE, as COM answers an interface the object does not have.
+    *out = 0;
+    host::stop!("sys: xgameruntime QueryInterface for an interface not written (named just above)", 0x8000_4002u32 as i32)
 }
 
 /// A method table the game indexes, followed by an inaccessible page, so a call past its end
@@ -83,7 +85,8 @@ pub(crate) fn guarded_table(entries: &[usize]) -> usize {
     unsafe {
         let base = VirtualAlloc(0, (pages + 1) * PAGE, 0x2000, 0x01); // reserved, no access
         if base == 0 || VirtualAlloc(base, pages * PAGE, 0x1000, 0x04) == 0 {
-            host::stop!("sys: no memory for a method table");
+            // No guard page: the table alone, in memory of its own.
+            return host::stop!("sys: no memory for a method table", Box::leak(entries.to_vec().into_boxed_slice()).as_ptr() as usize);
         }
         let at = base + pages * PAGE - bytes;
         std::ptr::copy_nonoverlapping(entries.as_ptr(), at as *mut usize, entries.len());
@@ -226,6 +229,9 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
             (67, s::unregister as *const () as usize),
             (68, s::register as *const () as usize),
             (69, s::unregister as *const () as usize),
+            // The old layer's run called these on this interface too (old-run-calls.tsv 217-218).
+            (71, s::license_for_durables_async as *const () as usize),
+            (72, s::license_for_durables_result as *const () as usize),
             (75, s::product_page_ui_async as *const () as usize),
         ]),
         // XStore, later additions (exe: read by lane B, to be validated (B-11)).
@@ -539,7 +545,8 @@ pub(crate) fn title() -> Option<u32> {
 pub(crate) unsafe extern "system" fn title_id(_this: usize, out: *mut u32) -> i32 {
     let Some(id) = title() else {
         host::log!("sys: XGameGetXboxTitleId: no <TitleId> in the game folder's MicrosoftGame.config");
-        host::stop!("sys: the title id is not in MicrosoftGame.config");
+        // E_FAIL: the failure the call can give.
+        return host::stop!("sys: the title id is not in MicrosoftGame.config", 0x8000_4005u32 as i32);
     };
     if TITLE.hit() == 1 {
         host::log!("sys: XGameGetXboxTitleId: {id:#010x} (MicrosoftGame.config)");

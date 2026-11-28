@@ -233,6 +233,7 @@ fn the_card_reads_game_addresses_at_their_homes() {
     // A heap this small may be placed elsewhere by the driver (WARP: under 32 MiB), which counts
     // as refused; the full move is `resources::probe::warp_graphics_heap_on_card`.
     assert!(resources::on_card(gh, 4 << 20) || resources::graphics_heap_refused() > 0, "moved at its first map, or the refusal counted");
+    assert!(card::FENCES.get() > 0, "the move raised a fence (the counter the PC-memory form holds at 0)");
     assert!(resource_spans(gh as u64, 4 << 20).is_none(), "one home: not split");
     assert_eq!((b.offset - a.offset, a.contiguous), (1 << 20, 4 << 20), "at the game's offsets, contiguous to its end");
     // A streamed texture's home over the placeholder's page (PC layout on the card): a copy of the
@@ -323,6 +324,31 @@ fn card_only_commit_homes_on_the_card() {
     assert!(home(c as u64).is_none(), "no PC-memory home for a card-only commit");
     let flags = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     assert!(matches!(resources::resource_made(c as u64, 4 << 20, flags), resources::ResourceHome::Card));
+}
+
+/// A buffer the card writes in the placeholder area stays a window of the area, so the game's view
+/// past its own length (X-703) lies in memory the card can view, and its release leaves the area's
+/// home; a texture the card writes there gets a card heap of its own.
+#[test]
+fn a_card_written_placeholder_buffer_is_a_window_of_the_area() {
+    let _serial = crate::serial();
+    use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_11_0, Direct3D12::*, Dxgi::*};
+    attach_device(&unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&f.EnumWarpAdapter::<IDXGIAdapter>().unwrap(), D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    });
+    let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let ph = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    assert_eq!(map(ph, &pages(2)), ph);
+    assert!(!matches!(resources::buffer_made(ph as u64, 80, uav), resources::ResourceHome::Card), "a buffer: not a card heap of its own size");
+    let w = home((ph + 80) as u64).expect("past the buffer's end: the area's home");
+    assert!(w.is_buffer() && w.contiguous >= 8);
+    resources::resource_released(ph as u64);
+    assert!(home((ph + 80) as u64).is_some(), "the buffer's release leaves the area's home");
+    assert!(matches!(resources::resource_made((ph + PAGE) as u64, PAGE as u64, uav), resources::ResourceHome::Card), "a texture: a card heap");
+    resources::resource_released((ph + PAGE) as u64);
 }
 
 /// The GPU window shares only the processor window its own thread made just before (the boot's
@@ -548,6 +574,9 @@ fn card_memory_is_counted_by_owner_until_released() {
     ledger::resource(owner, &card);
     ledger::resource(owner, &upload);
     assert_eq!(of(), (1 << 20, 1), "the card buffer only");
+    let mine = || ledger::largest(usize::MAX).into_iter().filter(|x| x.0 == owner).collect::<Vec<_>>();
+    assert_eq!(mine().len(), 1, "listed among the largest");
+    assert!(mine()[0].1 == 1 << 20 && mine()[0].2.contains("1048576x1x1"), "{:?}", mine());
     let mut h: Option<ID3D12Heap> = None;
     unsafe { dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: 4 << 20, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, ..Default::default() }, &mut h) }.unwrap();
     let h = h.unwrap();
@@ -558,6 +587,7 @@ fn card_memory_is_counted_by_owner_until_released() {
     assert_eq!(of(), (5 << 20, 2));
     drop((card, upload));
     assert_eq!(of(), (4 << 20, 1), "the buffer left the figure with its destruction");
+    assert!(mine().is_empty(), "and left the list");
     drop((p, h));
     assert_eq!(of(), (0, 0));
 }
@@ -598,6 +628,36 @@ fn pool_in_pc_takes_unordered_access_and_waits_for_nothing() {
     assert_eq!(region_at(base).map(|r| r.home), Some(Home::WriteOnlyPool));
     assert!(card::write_only_heaps().is_empty(), "no card heap");
     unsafe { *((base + 0x1000) as *mut u64) = 0x5eed_1234 };
+    // The graphics heap (its parts declared, then pages mapped) and an uncached commit: in PC
+    // memory too, no fence raised at all (gate5e: the graphics heap's move took the driver's wait).
+    let gh = va(4 << 20, 0x42000, 0x7, 0x1);
+    unsafe { windows::Win32::System::Memory::VirtualFree(gh as _, 1 << 20, pages::SPLIT).unwrap() };
+    assert_eq!(virtual_alloc(gh, 1 << 20, 0x20406000, 0x27, 0x8404), gh);
+    assert_eq!(virtual_alloc(gh + (1 << 20), 3 << 20, 0x20406000, 0x27, 0x2404), gh + (1 << 20));
+    let gp = pages(64);
+    assert_eq!(map(gh, &gp), gh);
+    unsafe { *((gh + 0x100) as *mut u64) = 0x6a6a };
+    let uc = va(1 << 20, 0x20401000, 0x283, 0x42404);
+    assert_ne!(uc, 0);
+    assert_eq!(resources::graphics_heap_refused(), 1, "the graphics heap's move was asked, and kept it in PC memory");
+    assert_eq!(card::FENCES.get(), 0, "no address-space fence");
+    assert!(resources::piece_ranges().is_empty(), "the graphics heap stays PC memory");
+    let g = home((gh + 0x100) as u64).expect("the graphics heap opened for the card");
+    assert!(g.is_buffer());
+    // A card-written buffer in the pool stays a window of its opened buffer, so a view past the
+    // buffer's own length (the game's: gate5g, 4 elements at byte 80 of an 80-byte buffer) still
+    // lies in memory the card can view; a card-written texture gets a card heap of its own.
+    let uav = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    assert!(matches!(resources::buffer_made((base + 0x20000) as u64, 80, uav), resources::ResourceHome::PcMemory), "a buffer: a window of the pool");
+    let w = home((base + 0x20000 + 80) as u64).expect("past the buffer's end: still the pool's opened buffer");
+    assert!(w.is_buffer() && w.contiguous >= 8);
+    assert!(matches!(resources::resource_made((base + 0x40000) as u64, 0x10000, uav), resources::ResourceHome::Card), "a texture: a card heap");
+    resources::resource_released((base + 0x40000) as u64);
+    // The same in the placeholder area: a card-written buffer is its opened PC memory (X-703).
+    let ph = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    assert_eq!(map(ph, &pages(1)), ph);
+    assert!(matches!(resources::buffer_made(ph as u64, 80, uav), resources::ResourceHome::PcMemory), "a placeholder-area buffer: PC memory opened for the card");
+    assert!(home((ph + 80) as u64).is_some_and(|h| h.is_buffer()));
     let h = home((base + 0x1000) as u64).expect("the pool's PC memory opened for the card");
     assert!(h.is_buffer() && h.offset >= 0x1000);
     unsafe {
@@ -623,6 +683,7 @@ fn pool_in_pc_takes_unordered_access_and_waits_for_nothing() {
         dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).unwrap();
         let rb = rb.unwrap();
         l.CopyBufferRegion(&rb, 0, &h.resource, h.offset, 8);
+        l.CopyBufferRegion(&rb, 8, &g.resource, g.offset, 8);
         l.Close().unwrap();
         cq.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
         let f: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
@@ -633,6 +694,7 @@ fn pool_in_pc_takes_unordered_access_and_waits_for_nothing() {
         let mut out = std::ptr::null_mut();
         rb.Map(0, None, Some(&mut out)).unwrap();
         assert_eq!(*(out as *const u64), 0x5eed_1234);
+        assert_eq!(*(out as *const u64).add(1), 0x6a6a, "the card reads the graphics heap's bytes");
     }
     println!("pool of {} MiB answered in {ms:.0} ms in PC memory; the card read it and took the view", size >> 20);
 }

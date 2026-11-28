@@ -29,6 +29,7 @@ pub use overlay::place_game_window;
 mod pe;
 pub mod stills;
 mod timer;
+pub mod waits;
 
 /// One console-only import answered by a crate of ours.
 pub struct Export {
@@ -150,12 +151,46 @@ pub fn exe_export(name: &str) -> Option<usize> {
     bind::exe_export(name)
 }
 
-/// Something not written yet that the game cannot survive.
+/// A stop. `stop!("name", fallback)`: in a run it goes on: `WENT ON name` logged at its first
+/// hit, a counter of that name, and `fallback` is the macro's value (the answer that lets the
+/// game go on: not found, the failure the game handles, a plain result); `VICTORY_STRICT=1` and
+/// the calling crate's unit tests keep the stop. `stop!("name")` (no fallback) still ends the
+/// run: the form for sites not given their answer yet.
 #[macro_export]
 macro_rules! stop {
     ($name:literal) => {
         $crate::stop_now($name)
     };
+    ($name:literal, $fallback:expr) => {{
+        if cfg!(test) {
+            $crate::stop_now($name)
+        }
+        $crate::go_on($name);
+        $fallback
+    }};
+}
+
+/// Whether a stop ends the run (`VICTORY_STRICT=1`).
+pub fn strict() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("VICTORY_STRICT").as_deref() == Ok("1"))
+}
+
+/// A stop that goes on (see `stop!`): counted under its name, `WENT ON <name>` logged at its
+/// first hit; true then (the site may log its facts once). Strict, or host's own unit tests:
+/// the stop.
+pub fn go_on(name: &str) -> bool {
+    if strict() || cfg!(test) {
+        stop_now(name)
+    }
+    static SEEN: Mutex<Option<std::collections::HashMap<String, &'static Counter>>> = Mutex::new(None);
+    let c = *SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(name.to_string())
+        .or_insert_with(|| Box::leak(Box::new(Counter::new(Box::leak(format!("WENT ON {name}").into_boxed_str())))));
+    let first = c.hit() == 1;
+    if first {
+        write_log(format_args!("WENT ON {name}"));
+    }
+    first
 }
 
 #[link(name = "kernel32", kind = "raw-dylib")]

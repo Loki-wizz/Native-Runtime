@@ -149,6 +149,7 @@ fn same_texture(old: &D3D12_RESOURCE_DESC, game: (u64, u32, i32, u16), new_game:
 }
 
 static REMADE: host::Counter = host::Counter::new("stream: textures made anew at an address whose texture was of another format family or fewer levels (the old one dropped)");
+static EVICTED_WRITES: host::Counter = host::Counter::new("stream: processor writes to a streamed texture whose levels are all evicted (nothing converted)");
 static STREAMED_WRITES: host::Counter = host::Counter::new("stream: streamed textures the processor wrote, converted again from the pool's bytes at the unmap (the files' levels and the game's writes)");
 static CONVERTED_AT_MAP: host::Counter = host::Counter::new("stream: mapped textures converted at their first map (bytes written before it)");
 static MAPPED_WRITES: host::Counter = host::Counter::new("stream: levels of gfx-made textures converted after a processor map wrote them (X-393)");
@@ -198,7 +199,8 @@ pub struct D3dCard {
     mapped: HashMap<u64, Mapped>,
     /// Card memory for reserved textures: tile runs from a few large heaps.
     tiles: Runs,
-    tile_heaps: Vec<ID3D12Heap>,
+    /// None: given up once wholly free (`Runs::release_empty`).
+    tile_heaps: Vec<Option<ID3D12Heap>>,
     /// Staging: byte runs from a few large upload buffers, mapped for good.
     uploads: Runs,
     upload_chunks: Vec<(ID3D12Resource, usize)>,
@@ -210,7 +212,7 @@ pub struct D3dCard {
     window: Option<Window>,
     /// Card memory for window tiles: tile runs from heaps that hold buffers.
     page_tiles: Runs,
-    page_heaps: Vec<ID3D12Heap>,
+    page_heaps: Vec<Option<ID3D12Heap>>,
     /// Window tiles whose bytes are to be copied, for a stream worker: (tile, generation,
     /// pool page, first byte, end byte in the tile).
     page_queue: Vec<(u32, u64, u32, u64, u64)>,
@@ -293,6 +295,7 @@ pub fn window_on() -> bool {
 const TILE_CHUNK: u64 = 1024;
 const UPLOAD_CHUNK: u64 = 64 << 20;
 static TILE_HEAPS: host::Counter = host::Counter::new("stream: card heaps made for streamed textures' tiles (64 MiB, more as needed)");
+static HEAPS_GIVEN_UP: host::Counter = host::Counter::new("stream: card tile heaps released once wholly free (one spare kept)");
 static UPLOAD_CHUNKS: host::Counter = host::Counter::new("stream: upload buffers made for staging (64 MiB, more as needed)");
 
 /// A texture the processor maps: its resource (gfx's), the game's description, and where the
@@ -419,7 +422,7 @@ fn fill_levels<'a>(up: &Upload, desc: &D3D12_RESOURCE_DESC, pattern: &Pattern, l
         let pitch = fp.Footprint.RowPitch as usize;
         // The PC's element counts of this level (its footprint) bound the console's.
         let fw = if bc { (fp.Footprint.Width as usize).div_ceil(4) } else { fp.Footprint.Width as usize };
-        let lvl = Level { w: l.w.min(fw), h: l.h.min(rows), ..l.clone() };
+        let lvl = Level { w: l.w.min(fw), h: l.h.min(rows), slice: (sub / mips) as usize, ..l.clone() };
         layout::detile_level(pattern, &lvl, &span(sub)[..l.len], &mut all[fp.Offset as usize - base..], pitch, pitch * rows);
     }
 }
@@ -438,8 +441,8 @@ struct Tex {
     packed: D3D12_PACKED_MIP_INFO,
     /// Card memory of each standard subresource that has its bytes, and of the packed levels
     /// with the subresources that hold it.
-    heaps: HashMap<u32, Run>,
-    packed_heap: Option<Run>,
+    heaps: HashMap<u32, Vec<Run>>,
+    packed_heap: Option<Vec<Run>>,
     packed_by: HashSet<u32>,
     /// A texture the game writes itself: the buffer and offset its console bytes are read from.
     /// A texture the game writes itself: the processor address its console bytes are read at.
@@ -454,6 +457,8 @@ struct TexRange {
     subs: Vec<u32>,
     len: u64,
     held: bool,
+    /// Held once and freed since (its pages left the GPU view): evicted.
+    evicted: bool,
 }
 
 // SAFETY: Direct3D 12 devices, queues and resources may be used from any thread; the card is
@@ -728,7 +733,7 @@ impl D3dCard {
             return Ok((c, s, 1));
         }
         let size = self.page_tiles.chunk_for(1);
-        self.page_heaps.push(self.heap_of(size, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS)?);
+        self.page_heaps.push(Some(self.heap_of(size, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS)?));
         TILE_HEAPS.hit();
         let c = self.page_tiles.add(size);
         let (c2, s) = self.page_tiles.take(1, 1).filter(|r| r.0 == c).expect("a new heap holds the tile");
@@ -805,6 +810,15 @@ impl D3dCard {
             } else {
                 self.uploads.give(c, s, n);
             }
+        }
+        // Heaps wholly free go (their tiles were mapped away and the card is past every use).
+        for c in self.tiles.release_empty() {
+            self.tile_heaps[c] = None;
+            HEAPS_GIVEN_UP.hit();
+        }
+        for c in self.page_tiles.release_empty() {
+            self.page_heaps[c] = None;
+            HEAPS_GIVEN_UP.hit();
         }
     }
 
@@ -1045,6 +1059,7 @@ impl D3dCard {
         let r = self.tex_ranges.get_mut(&range).unwrap();
         if !r.held {
             r.held = true;
+            r.evicted = false;
             self.on_card += r.len;
             crate::ledger::held(va, r.len as i64);
         }
@@ -1143,7 +1158,7 @@ impl D3dCard {
         if volume {
             let r = id(va, len);
             ranges.push((va, len, r));
-            self.tex_ranges.insert(r, TexRange { tex: va, subs: (0..mips).collect(), len, held: false });
+            self.tex_ranges.insert(r, TexRange { tex: va, subs: (0..mips).collect(), len, held: false, evicted: false });
         }
         for a in (0..slices).filter(|_| !volume) {
             let base = va + a as u64 * slice as u64;
@@ -1151,13 +1166,13 @@ impl D3dCard {
             if !tail.is_empty() {
                 let r = id(base, block);
                 ranges.push((base, block, r));
-                self.tex_ranges.insert(r, TexRange { tex: va, subs: tail, len: block, held: false });
+                self.tex_ranges.insert(r, TexRange { tex: va, subs: tail, len: block, held: false, evicted: false });
             }
             for (i, l) in levels.iter().enumerate().filter(|(_, l)| l.tail.is_none()) {
                 let gpu = base + l.start as u64;
                 let r = id(gpu, l.len as u64);
                 ranges.push((gpu, l.len as u64, r));
-                self.tex_ranges.insert(r, TexRange { tex: va, subs: vec![a * mips + i as u32], len: l.len as u64, held: false });
+                self.tex_ranges.insert(r, TexRange { tex: va, subs: vec![a * mips + i as u32], len: l.len as u64, held: false, evicted: false });
             }
         }
         let ids = ranges.iter().map(|r| r.2).collect();
@@ -1207,36 +1222,46 @@ impl D3dCard {
             self.forgotten.push(id);
         }
         mem::clear_home(va as usize, t.len as usize);
+        if t.reserved {
+            // Every tile mapped away first: its heap may be given up before the resource goes.
+            unsafe { self.queue.UpdateTileMappings(&t.res, 1, None, None, None, 1, Some(&D3D12_TILE_RANGE_FLAG_NULL), None, None, D3D12_TILE_MAPPING_FLAG_NONE) };
+        }
         self.let_go(t.res);
-        for run in t.heaps.into_values().chain(t.packed_heap) {
+        for run in t.heaps.into_values().chain(t.packed_heap).flatten() {
             self.retire_run(true, run);
         }
     }
 
-    /// Card memory for tiles `start..start+n` of `res`: tile run `run` (None: take it back).
-    fn map_tiles(&self, res: &ID3D12Resource, start: u32, n: u32, run: Option<Run>) {
-        let at = D3D12_TILED_RESOURCE_COORDINATE { X: start, ..Default::default() };
-        let size = D3D12_TILE_REGION_SIZE { NumTiles: n, ..Default::default() };
-        let flags = if run.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
-        let (heap, offset) = match run {
-            Some((c, s, _)) => (Some(&self.tile_heaps[c]), s as u32),
-            None => (None, 0),
+    /// Card memory for tiles `start..start+n` of `res`: the pieces `runs`, in order (None: take
+    /// it back).
+    fn map_tiles(&self, res: &ID3D12Resource, start: u32, n: u32, runs: Option<&[Run]>) {
+        let Some(runs) = runs else {
+            let (at, size) = (D3D12_TILED_RESOURCE_COORDINATE { X: start, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: n, ..Default::default() });
+            unsafe { self.queue.UpdateTileMappings(res, 1, Some(&at), Some(&size), None, 1, Some(&D3D12_TILE_RANGE_FLAG_NULL), Some(&0), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE) };
+            return;
         };
-        unsafe { self.queue.UpdateTileMappings(res, 1, Some(&at), Some(&size), heap, 1, Some(&flags), Some(&offset), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE) };
+        let mut x = start;
+        for &(c, s, k) in runs {
+            let (at, size, k) = (D3D12_TILED_RESOURCE_COORDINATE { X: x, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: k as u32, ..Default::default() }, k as u32);
+            let heap = self.tile_heaps[c].as_ref().expect("a run's heap is held while the run is");
+            unsafe { self.queue.UpdateTileMappings(res, 1, Some(&at), Some(&size), heap, 1, Some(&D3D12_TILE_RANGE_FLAG_NONE), Some(&(s as u32)), Some(&k), D3D12_TILE_MAPPING_FLAG_NONE) };
+            x += k;
+        }
+        debug_assert_eq!(x, start + n);
     }
 
-    /// `n` tiles of card memory, from a tile heap (made if none has room).
-    fn tile_run(&mut self, n: u32) -> windows::core::Result<Run> {
+    /// `n` tiles of card memory in pieces from the lowest tile heaps (one made if too few are
+    /// free): no tile is left unused between levels, and high heaps empty out to be given up.
+    fn tile_run(&mut self, n: u32) -> windows::core::Result<Vec<Run>> {
         let n = n as u64;
-        if let Some((c, s)) = self.tiles.take(n, 1) {
-            return Ok((c, s, n));
+        if let Some(p) = self.tiles.take_pieces(n) {
+            return Ok(p);
         }
-        let size = self.tiles.chunk_for(n);
-        self.tile_heaps.push(self.heap(size)?);
+        let size = self.tiles.chunk_for(n - self.tiles.free_now());
+        self.tile_heaps.push(Some(self.heap(size)?));
         TILE_HEAPS.hit();
-        let c = self.tiles.add(size);
-        let (c2, s) = self.tiles.take(n, 1).filter(|r| r.0 == c).expect("a new heap holds the run");
-        Ok((c2, s, n))
+        self.tiles.add(size);
+        Ok(self.tiles.take_pieces(n).expect("a new heap holds the rest"))
     }
 
     fn heap(&self, tiles: u64) -> windows::core::Result<ID3D12Heap> {
@@ -1271,7 +1296,7 @@ impl D3dCard {
         if (packed && t.packed_heap.is_none()) || (!packed && !t.heaps.contains_key(&sub)) {
             let res = t.res.clone();
             let run = self.tile_run(n)?;
-            self.map_tiles(&res, start, n, Some(run));
+            self.map_tiles(&res, start, n, Some(&run));
             TILES_MAPPED.add(n as u64);
             let t = self.textures.get_mut(&va).unwrap();
             if packed {
@@ -1446,7 +1471,22 @@ impl D3dCard {
             return None;
         }
         let arrays = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { desc.DepthOrArraySize.max(1) as u32 };
-        let subs: Vec<u32> = (0..desc.MipLevels as u32 * arrays).collect();
+        let mut subs: Vec<u32> = (0..desc.MipLevels as u32 * arrays).collect();
+        if reserved {
+            // Not the evicted levels (held once, their pages out of the GPU view since): given
+            // tiles here they would keep them, their range never freeing them again. A level
+            // never held is the processor's own (Bink's planes in the pool, gate5h: no file
+            // fills them): it converts, its tiles going back with the texture.
+            let t = &self.textures[&va];
+            let ranges: Vec<_> = t.ranges.iter().filter_map(|id| self.tex_ranges.get(id)).collect();
+            let held: HashSet<u32> = ranges.iter().filter(|r| r.held).flat_map(|r| r.subs.iter().copied()).collect();
+            let evicted: HashSet<u32> = ranges.iter().filter(|r| r.evicted).flat_map(|r| r.subs.iter().copied()).collect();
+            subs.retain(|s| held.contains(s) || !evicted.contains(s));
+            if subs.is_empty() {
+                EVICTED_WRITES.hit();
+                return None;
+            }
+        }
         let r = (|| -> windows::core::Result<Upload> {
             if reserved {
                 for &sub in &subs {
@@ -1571,6 +1611,7 @@ impl D3dCard {
             return;
         }
         r.held = false;
+        r.evicted = true;
         let (va, subs, len) = (r.tex, r.subs.clone(), r.len);
         self.on_card -= len;
         crate::ledger::held(va, -(len as i64));
@@ -1595,10 +1636,12 @@ impl D3dCard {
             }
         }
         let res = t.res.clone();
-        for (start, n, run) in back {
+        for (start, n, runs) in back {
             self.map_tiles(&res, start, n, None);
             TILES_FREED.add(n as u64);
-            self.retire_run(true, run);
+            for run in runs {
+                self.retire_run(true, run);
+            }
         }
     }
 
@@ -1667,7 +1710,7 @@ impl Card for D3dCard {
                 }
             };
             let w = self.window.as_mut().unwrap();
-            let (heap, offset) = (&self.page_heaps[run.0], run.1 as u32);
+            let (heap, offset) = (self.page_heaps[run.0].as_ref().expect("a tile's heap is held while it is"), run.1 as u32);
             // The same card memory in every part holding the tile.
             for (part, at) in w.holding(tile) {
                 let (coord, size, flags, n) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() }, D3D12_TILE_RANGE_FLAG_NONE, 1u32);
@@ -2042,6 +2085,55 @@ mod tests {
         drop(res);
         assert!(card.mapped_frame(None, &|_, _| true).is_empty());
         assert!(card.mapped.is_empty(), "released by gfx: dropped");
+    }
+
+    /// gate5h: a streamed (reserved) texture the game described in the pool but no file fills,
+    /// written by the processor (a Bink plane): every level converts at the write, though no
+    /// range of it was ever held; a level evicted since its range was held is left out.
+    #[test]
+    fn a_processor_write_converts_levels_no_file_filled() {
+        let device = warp();
+        let mut card = D3dCard::new(device.clone(), |_, _| {}).unwrap();
+        let (mapped, va) = game_memory();
+        let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 256, Height: 256, DepthOrArraySize: 1, MipLevels: 3, Format: DXGI_FORMAT_R8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default() };
+        let mut ids = 0u64;
+        assert!(!card.texture(va, &d, &mut |_, _| { ids += 1; ids }).is_empty());
+        let t = &card.textures[&va];
+        if !t.reserved {
+            eprintln!("SKIPPED: the device made no reserved texture");
+            mem::clear_home(0, 0);
+            return;
+        }
+        let (res, desc) = (t.res.clone(), t.desc);
+        let shape = layout::Shape::of(3, 256, 256, 1, 3, 61, 0x105, 1).unwrap();
+        let fill = |mapped: &mut [u8], seed: u8| -> Vec<Vec<u8>> {
+            shape.levels.iter().map(|l| {
+                let lin: Vec<u8> = (0..l.w * l.h).map(|i| (i as u8).wrapping_mul(29).wrapping_add(seed)).collect();
+                layout::tile_level(shape.pattern, l, &lin, l.w, 0, &mut mapped[l.start..]);
+                lin
+            }).collect()
+        };
+        let lin = fill(mapped, 5);
+        let finish = |card: &mut D3dCard, j: Option<(Job, u64, usize)>| {
+            let (mut j, cpu, len) = j.expect("a conversion begun");
+            j.fill(unsafe { std::slice::from_raw_parts(cpu as *const u8, len) });
+            assert!(card.finish_whole(j));
+        };
+        let j = card.begin_wrote(va, va, &res, &desc.clone());
+        finish(&mut card, j);
+        wait_idle(&card);
+        assert!(read_back(&mut card, &res, &desc, 3) == lin, "every level converted, none ever held");
+        // Level 0's range held, then evicted: a write leaves it out, the others convert.
+        let id = *card.textures[&va].ranges.iter().find(|id| card.tex_ranges[*id].subs.contains(&0)).unwrap();
+        card.tex_ranges.get_mut(&id).unwrap().evicted = true;
+        let evicted_subs = card.tex_ranges[&id].subs.clone();
+        let j = card.begin_wrote(va, va, &res, &desc.clone());
+        match &j {
+            Some((Job { what: What::Whole { subs, .. }, .. }, _, _)) => assert!(subs.iter().all(|s| !evicted_subs.contains(s)), "evicted levels left out: {subs:?}"),
+            Some(_) => unreachable!(),
+            None => assert!(evicted_subs.len() == 3, "all evicted"),
+        }
+        mem::clear_home(0, 0);
     }
 
     #[test]

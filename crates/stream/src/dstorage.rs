@@ -77,8 +77,9 @@ pub(crate) fn run_now(r: &Request) -> Hr {
 /// A method-table slot nobody has seen the game call.
 macro_rules! slot_stop {
     ($name:literal) => {{
+        // Goes on as E_NOTIMPL (a slot of the interface no call of the game's has reached).
         extern "system" fn f() -> Hr {
-            host::stop!($name)
+            host::stop!($name, 0x8000_4001u32 as Hr)
         }
         f as *const c_void
     }};
@@ -249,12 +250,14 @@ extern "system" fn open_file(_this: *mut c_void, path: *const u16, riid: *const 
             unsafe { *out = make(file_vt(), DsFile { file, path: p.to_string_lossy().into_owned(), id: u64::from(NEXT_ID.fetch_add(1, Ordering::Relaxed)), bvh }) };
             // Lane A's archive record (VICTORY_ARCHIVE_LOG=1; .rpf paths only): the file object
             // the game passes as a request's source is the handle.
+            host::archlog::first_open("DirectStorage OpenFile", &p.to_string_lossy(), true, 0);
             host::archlog::open("dstorage", &p.to_string_lossy(), unsafe { *out } as usize, true, 0);
             S_OK
         }
         Err(e) => {
             host::log!("stream: DirectStorage OpenFile {}: {e}", p.display());
             let hr = e.raw_os_error().map_or(E_FAIL, |c| (0x8007_0000u32 | (c as u32 & 0xffff)) as i32);
+            host::archlog::first_open("DirectStorage OpenFile", &p.to_string_lossy(), false, hr as u32);
             host::archlog::open("dstorage", &p.to_string_lossy(), 0, false, hr as u32);
             hr
         }
@@ -805,7 +808,7 @@ fn decode_inner(options: u64, bc: u8, src: &[u8], dst: &mut [u8]) -> Hr {
     // kinds (scratch\port\stream-lane-e.md), so this stays a loud stop.
     if options >> 5 & 7 != 0 {
         host::log!("stream: a request with transform {} (option bits 5-7), options {options:#x}", options >> 5 & 7);
-        host::stop!("stream: a request asks for a transform in option bits 5-7 (no chunk of the game's texture files does)");
+        return host::stop!("stream: a request asks for a transform in option bits 5-7 (no chunk of the game's texture files does)", E_FAIL);
     }
     let r = match (options & OPT_ZLIB != 0, bc) {
         (true, 0) => match inflate::zlib(src, dst) {
@@ -827,10 +830,10 @@ fn decode_inner(options: u64, bc: u8, src: &[u8], dst: &mut [u8]) -> Hr {
             Ok(t) => bcpack::decode(bc, src, dst, t).map_err(|e| e.to_string()),
             Err(e) => {
                 host::log!("stream: {e}");
-                host::stop!("stream: BCPack tables")
+                host::stop!("stream: BCPack tables", Err("the BCPack tables did not load".to_string()))
             }
         },
-        (true, _) => host::stop!("stream: a request asks for zlib and BCPack together"),
+        (true, _) => host::stop!("stream: a request asks for zlib and BCPack together", Err("zlib and BCPack together".to_string())),
     };
     match r {
         Ok(()) => S_OK,

@@ -61,11 +61,14 @@ pub(crate) fn pool_bytes() -> (usize, bool) {
 
 /// `VICTORY_MEM_POOL_IN_PC=1`: the write-only pool stays the game's own PC memory, opened as a
 /// heap for the card at its first bind (the slow form, every bind counted): no fence and so no
-/// driver wait at boot (15-18 s), and 2.2 GB of the card left to what it renders. The buffer
+/// driver wait at boot (15-30 s), and 2.2 GB of the card left to what it renders. Nothing else
+/// is fenced either (the graphics heap, the placeholder area's pieces, the uncached commits stay
+/// PC memory opened for the card): the driver's wait comes at the first fenced heap, whichever
+/// it is (gate5e: the graphics heap's move waited past the game's 18 s watchdog). The buffer
 /// over opened memory takes unordered access (the game's views into the pool, gate5a); an upload
 /// heap's does not. Tests set it with `set_in_pc`.
 static IN_PC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-fn in_pc() -> bool {
+pub(crate) fn in_pc() -> bool {
     *IN_PC.get_or_init(|| std::env::var("VICTORY_MEM_POOL_IN_PC").as_deref() == Ok("1"))
 }
 #[cfg(test)]
@@ -79,7 +82,11 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
     let size = size.div_ceil(LINE) * LINE;
     let mut pool = POOL.lock().unwrap();
     if pool.is_some() {
-        host::stop!("mem: a second write-only pool");
+        host::log!("mem: a second write-only pool of {} MiB: plain PC memory in the window", size >> 20);
+        gap!("mem: a second write-only pool");
+        let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: WINDOW.0 as _, HighestEndingAddress: (WINDOW.1 - 1) as _, Alignment: LINE };
+        let mut p = [crate::address_requirements(&mut req)];
+        return unsafe { VirtualAlloc2(None, None, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE.0, Some(&mut p)) as usize };
     }
     let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: WINDOW.0 as _, HighestEndingAddress: (WINDOW.1 - 1) as _, Alignment: LINE };
     let mut p = [crate::address_requirements(&mut req)];
@@ -166,7 +173,9 @@ pub(crate) fn release(va: usize) {
 }
 
 /// Reserve every free range of at least `min` bytes, except `[keep, keep+keep_len)`.
+pub(crate) static FENCES: host::Counter = host::Counter::new("mem: address-space fences raised for a card heap's placement (the driver's one-time wait comes at the first)");
 pub(crate) fn fence(min: usize, keep: usize, keep_len: usize) -> Vec<usize> {
+    FENCES.hit();
     let mut si = SYSTEM_INFO::default();
     unsafe { GetSystemInfo(&mut si) };
     let (mut va, top) = (si.lpMinimumApplicationAddress as usize, si.lpMaximumApplicationAddress as usize);
@@ -258,7 +267,7 @@ pub(crate) fn commit_on_card_at(base: usize) -> bool {
 /// `VICTORY_MEM_UNCACHED_ON_CARD=0` is the fallback that keeps PC memory.
 pub(crate) fn commit_on_card(size: usize, below_4g: bool) -> Option<usize> {
     let made = (|| {
-        if std::env::var("VICTORY_MEM_UNCACHED_ON_CARD").as_deref() == Ok("0") {
+        if std::env::var("VICTORY_MEM_UNCACHED_ON_CARD").as_deref() == Ok("0") || in_pc() {
             return None;
         }
         let dev = device0()?;
@@ -380,7 +389,8 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
         let back = if back == base && !unsafe { VirtualAlloc(Some(base as _), size, MEM_COMMIT, PAGE_READWRITE) }.is_null() { back } else { 0 };
         if back != base {
             host::log!("mem: write-only pool: {why}; and its PC memory at {base:#x} could not be taken back");
-            host::stop!("mem: write-only pool lost its address");
+            gap!("mem: write-only pool lost its address");
+            return;
         }
         for (off, b) in &blocks {
             unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (base + off) as *mut u8, b.len()) };

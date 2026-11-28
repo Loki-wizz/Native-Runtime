@@ -1662,6 +1662,8 @@ mod host {
                     let (key, ms) = line.trim().split_once(':').unwrap_or((line.trim(), "300"));
                     if let (Some(vk), Ok(ms)) = (named(key), ms.trim().parse::<u64>()) {
                         state.2.push((now + Duration::from_millis(ms), vk));
+                        // The phase boundaries of a guided run (ENGINE-ASKS.md reads them).
+                        ::host::log!("keys: {:.2} s, present {}: {} pressed ({ms} ms)", ::host::meter::since_launch(), ::host::meter::presents(), key.trim());
                     }
                 }
                 state.0 = state.0.max(lines.len());

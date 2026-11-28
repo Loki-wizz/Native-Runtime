@@ -79,7 +79,11 @@ unsafe extern "system" fn timer_job(_: PTP_CALLBACK_INSTANCE, ctx: *mut c_void, 
 pub(crate) fn pool(f: impl FnOnce() + Send + 'static) {
     let ctx = Box::into_raw(Box::new(Box::new(f) as Job)) as *mut c_void;
     if unsafe { TrySubmitThreadpoolCallback(Some(job), Some(ctx), None) }.is_err() {
-        host::stop!("sys: the Windows thread pool refused a task queue callback");
+        // A thread of its own runs it.
+        host::stop!("sys: the Windows thread pool refused a task queue callback", {
+            let f = unsafe { Box::from_raw(ctx as *mut Job) };
+            std::thread::spawn(move || f());
+        });
     }
 }
 
@@ -87,7 +91,14 @@ pub(crate) fn pool(f: impl FnOnce() + Send + 'static) {
 fn pool_at(due: Instant, f: impl FnOnce() + Send + 'static) {
     let ctx = Box::into_raw(Box::new(Box::new(f) as Job)) as *mut c_void;
     let Ok(t) = (unsafe { CreateThreadpoolTimer(Some(timer_job), Some(ctx), None) }) else {
-        host::stop!("sys: the Windows thread pool refused a timer for a delayed callback");
+        // A thread of its own waits for the time and runs it.
+        return host::stop!("sys: the Windows thread pool refused a timer for a delayed callback", {
+            let f = unsafe { Box::from_raw(ctx as *mut Job) };
+            std::thread::spawn(move || {
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                f()
+            });
+        });
     };
     // Relative due time: negative, in 100 ns units.
     let rel = -((due.saturating_duration_since(Instant::now()).as_nanos() / 100) as i64).max(1);

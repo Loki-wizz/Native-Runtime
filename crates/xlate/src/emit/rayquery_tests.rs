@@ -1096,7 +1096,7 @@ fn the_kits_own_walk_over_images_finds_the_closest_accepted_triangle_on_the_card
 /// (lane F) The cost probe's scene: a 16 x 16 grid of instances of one BLAS. Geometry 0 is
 /// opaque, a 32 x 32 grid of quads at z 10 (2,048 triangles); geometry 1 is alpha-tested (no
 /// flags), four layers of 16 x 16 quads at z 2, 4, 6, 8 (2,048 triangles).
-fn bench_scene() -> Scene {
+fn bench_scene(one: bool) -> Scene {
     let quads = |n: usize, z: f32| -> Vec<[f32; 3]> {
         let s = 1.0 / n as f32;
         (0..n * n)
@@ -1109,7 +1109,13 @@ fn bench_scene() -> Scene {
     let leaves: Vec<[f32; 3]> = [2.0, 4.0, 6.0, 8.0].iter().flat_map(|&z| quads(16, z)).collect();
     Scene {
         geometries: vec![(1, quads(32, 10.0)), (0, leaves)],
-        instances: (0..256).map(|i| (translation((i % 16) as f32, (i / 16) as f32, 0.0), 0)).collect(),
+        // `one`: a single instance scaled over the same 16 x 16 (the wave-shared instance walk of
+        // the HT form then never splits a wave between instances).
+        instances: if one {
+            vec![([16.0, 0.0, 0.0, 0.0, 0.0, 16.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 0)]
+        } else {
+            (0..256).map(|i| (translation((i % 16) as f32, (i / 16) as f32, 0.0), 0)).collect()
+        },
         masks: Vec::new(),
     }
 }
@@ -1126,7 +1132,9 @@ fn the_image_form_against_a_plain_ray_query_on_the_card() {
     use super::{MEMORY_FAULTS, MEMORY_PAGES, USER_MEMORY_BASE, USER_VIEW_ADDRESS};
     let Some(dir) = std::env::var_os("XLATE_BENCH_DIR").map(std::path::PathBuf::from) else { return };
     let (w, h) = (1280u32, 720u32);
-    let scene = bench_scene();
+    for one in [false, true] {
+    eprintln!("scene: {}", if one { "one instance" } else { "16 x 16 instances" });
+    let scene = bench_scene(one);
     let (memory, _) = title_memory(&scene);
     let alpha: Vec<u32> = (0..128u32).map(|k| (k * 7 / 3) & 1).collect();
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -1215,5 +1223,25 @@ fn the_image_form_against_a_plain_ray_query_on_the_card() {
         let cands: u64 = (0..rays).map(|r| u64::from(out[4 * r + 3] & 0xffff)).sum();
         let agree = (0..rays).filter(|&r| out[4 * r] == plain[4 * r] && (f32::from_bits(out[4 * r + 1]) - f32::from_bits(plain[4 * r + 1])).abs() < 1e-4 && out[4 * r + 2] == plain[4 * r + 2]).count();
         eprintln!("{name:16} {ms:8.3} ms for {rays} rays; hits {hits}; candidates a ray {:.2}; agrees with plain on {agree} of {rays}", cands as f64 / rays as f64);
+        // Where the disagreements fall: by lane (x % 32), by wave in the two-instance period
+        // (x / 32 % 5: instances are 80 pixels wide), by row in an instance (y % 45, in 5s); and
+        // of those, how many have no hit at all.
+        let bad: Vec<usize> = (0..rays).filter(|&r| out[4 * r] != plain[4 * r] || out[4 * r + 2] != plain[4 * r + 2] || (f32::from_bits(out[4 * r + 1]) - f32::from_bits(plain[4 * r + 1])).abs() >= 1e-4).collect();
+        if !bad.is_empty() {
+            let mut lane = [0u32; 32];
+            let mut wave = [0u32; 5];
+            let mut row = [0u32; 9];
+            for &r in &bad {
+                let (x, y) = (r % w as usize, r / w as usize);
+                lane[x % 32] += 1;
+                wave[x / 32 % 5] += 1;
+                row[y % 45 / 5] += 1;
+            }
+            let none = bad.iter().filter(|&&r| out[4 * r] == 0).count();
+            let first = bad[0];
+            eprintln!("  {} disagree ({none} with no hit); by lane {lane:?}; by wave {wave:?}; by row {row:?}", bad.len());
+            eprintln!("  first at x {} y {}: got {:x?} plain {:x?}", first % w as usize, first / w as usize, &out[4 * first..4 * first + 4], &plain[4 * first..4 * first + 4]);
+        }
+    }
     }
 }

@@ -118,6 +118,7 @@ pub(crate) fn piece_ranges() -> Vec<(usize, usize)> {
 
 const POOL_TARGETS: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0);
 static POOL_TO_CARD: host::Counter = host::Counter::new("mem: write-only pool resources the card writes, homed in a card heap (the pool in PC memory)");
+static KEPT_IN_PC: host::Counter = host::Counter::new("mem: placeholder-area resources kept in PC memory opened for the card (VICTORY_MEM_POOL_IN_PC=1: no fenced heaps)");
 static MADE: host::Counter = host::Counter::new("mem: placeholder-area resources made");
 static TO_CARD: host::Counter = host::Counter::new("mem: placeholder-area resources homed in a card heap (targets, shader-written)");
 static IN_PIECE: host::Counter = host::Counter::new("mem: placeholder-area resources homed in a piece on the card");
@@ -134,6 +135,18 @@ fn piece_home(p: &Piece, base: usize, va: usize) -> ResourceHome {
 
 /// The game made a resource of `len` bytes at `va` with `flags`.
 pub fn resource_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> ResourceHome {
+    made(va, len, flags, false)
+}
+
+/// `resource_made` for a buffer. In the write-only pool kept in PC memory a buffer the card
+/// writes stays a window of the pool's opened buffer (which carries unordered access): the game
+/// views such a buffer past its own length (gate5g: element 32 of a 128-byte one), so a card
+/// heap of its own size cannot hold its views.
+pub fn buffer_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> ResourceHome {
+    made(va, len, flags, true)
+}
+
+fn made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> ResourceHome {
     let (va, len) = (va as usize, (len as usize).div_ceil(PAGE) * PAGE);
     let r = match crate::region_at(va) {
         Some(r) if r.what == "write-only placeholder area" && va + len <= r.base + r.size => r,
@@ -144,7 +157,7 @@ pub fn resource_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> Resource
         // The write-only pool in PC memory (VICTORY_MEM_POOL_IN_PC=1): an upload heap's buffer
         // takes no unordered access, so what the card writes there (and renders into) is made in
         // a card heap of its own, as in the placeholder area (gate5a: error 340 on a view into it).
-        Some(r) if r.home == crate::Home::WriteOnlyPool && !crate::card::pool_bytes().1 && flags.0 & POOL_TARGETS.0 != 0 => {
+        Some(r) if !buffer && r.home == crate::Home::WriteOnlyPool && !crate::card::pool_bytes().1 && flags.0 & POOL_TARGETS.0 != 0 => {
             POOL_TO_CARD.hit();
             LIVE.lock().unwrap().insert(va, (len, true));
             return ResourceHome::Card;
@@ -163,7 +176,11 @@ pub fn resource_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> Resource
     };
     MADE.hit();
     let targets = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    let target = flags.0 & targets.0 != 0;
+    // A texture the card writes gets a card heap of its own. A buffer stays a window of the area
+    // (a piece, or the opened PC memory): the game sub-allocates its small buffers out of one
+    // resource and views them past their own length up to the arena's end (X-703, gate5g), which
+    // a card heap of the buffer's own size refuses.
+    let target = flags.0 & targets.0 != 0 && !buffer;
     {
         let mut live = LIVE.lock().unwrap();
         if let Some((&b, &(l, _))) = live.range(..va + len).next_back().filter(|(&b, &(l, _))| b + l > va) {
@@ -196,6 +213,10 @@ pub fn resource_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> Resource
             }
             return ResourceHome::PcMemory;
         }
+    }
+    if crate::card::in_pc() {
+        KEPT_IN_PC.hit();
+        return ResourceHome::PcMemory;
     }
     // Move the pieces it touches, as one heap.
     let lo = r.base + (va - r.base) / PIECE * PIECE;
@@ -319,7 +340,8 @@ fn move_graphics_heap(regions: &[crate::Region], gh: &crate::Region) {
     let stale = crate::homes::homes_over(lo, hi - lo);
     if stale > 0 {
         host::log!("mem: {stale} homes were made over the graphics heap at {lo:#x} before its move");
-        host::stop!("mem: homes over the graphics heap made before it moved onto the card");
+        gap!("mem: homes over the graphics heap made before it moved onto the card");
+        return; // it stays in PC memory (the slow form): those homes stay right
     }
     let t0 = std::time::Instant::now();
     match to_upload(lo, hi - lo) {
@@ -368,6 +390,9 @@ pub(crate) fn graphics_heap_moved(base: usize, size: usize) -> bool {
 static GRAPHICS_HEAP_ON_CARD: host::Counter = host::Counter::new("mem: the graphics heap's one buffer moved onto a GPU upload heap");
 
 fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), String> {
+    if crate::card::in_pc() {
+        return Err("VICTORY_MEM_POOL_IN_PC=1: no fenced card heaps".into());
+    }
     let dev = crate::card::device0().ok_or("no device yet")?;
     let ty = crate::card::upload_heap_type(&dev);
     if ty != D3D12_HEAP_TYPE_GPU_UPLOAD {
@@ -418,7 +443,8 @@ fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), Stri
             let back = unsafe { VirtualAlloc2(None, Some(va as _), len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None) as usize };
             if back != va {
                 host::log!("mem: the placeholder at {va:#x} could not be taken back: {why}");
-                host::stop!("mem: a placeholder-area range lost its address");
+                gap!("mem: a placeholder-area range lost its address");
+                return Err(format!("{why}; the placeholder could not be taken back"));
             }
             let mut ev = Vec::new();
             {

@@ -66,9 +66,17 @@ fn it_relocates_when_its_base_is_taken() {
 
 #[test]
 fn an_unwritten_import_stops_loudly_when_touched() {
-    let (code, out, err) = probe("missing", TESTEE, &[("TESTEE_MISSING", "1")]);
+    let (code, out, err) = probe("missing", TESTEE, &[("TESTEE_MISSING", "1"), ("VICTORY_STRICT", "1")]);
     assert_eq!(code, 3, "{out}\n{err}");
     assert!(err.contains("STOP unwritten import xtest.dll!XTestMissing"), "{err}");
+}
+
+/// Not strict, the run goes on: the call answers its failure, named and counted.
+#[test]
+fn an_unwritten_import_goes_on_with_its_failure() {
+    let (code, out, err) = probe("missing-on", TESTEE, &[("TESTEE_MISSING", "1")]);
+    assert_ne!(code, 3, "{out}\n{err}");
+    assert!(err.contains("WENT ON unwritten import xtest.dll!XTestMissing") && !err.contains("STOP "), "{err}");
 }
 
 #[test]
@@ -97,14 +105,19 @@ fn the_census_lists_first_touches_in_order() {
 #[test]
 fn patch_sites_are_checked_by_hash() {
     let fnv = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3));
-    for (name, hash, want) in [("site-ok", fnv(b"MZ"), 0), ("site-bad", fnv(b"ZM"), 3)] {
+    for (name, hash, want, strict) in [("site-ok", fnv(b"MZ"), 0, "1"), ("site-bad", fnv(b"ZM"), 3, "1"), ("site-bad-on", fnv(b"ZM"), 0, "0")] {
         let dir = scratch(&format!("{name}-files"));
         std::fs::create_dir_all(dir.join("s")).unwrap();
         std::fs::write(dir.join("s").join("test.patches.txt"), format!("# a test site\nheader 0 2 {hash:016x}\n")).unwrap();
         let sites = dir.join("s").display().to_string();
-        let (code, out, err) = probe(name, TESTEE, &[("VICTORY_SITES", sites.as_str()), ("VICTORY_DRY", "1")]);
+        let (code, out, err) = probe(name, TESTEE, &[("VICTORY_SITES", sites.as_str()), ("VICTORY_DRY", "1"), ("VICTORY_STRICT", strict)]);
         assert_eq!(code, want, "{out}\n{err}");
-        assert!(err.contains(if want == 0 { "1 patch sites checked" } else { "STOP host: site header" }), "{err}");
+        let says = match (want, strict) {
+            (0, "1") => "1 patch sites checked",
+            (3, _) => "STOP host: site header",
+            _ => "WENT ON host: site header", // not strict: the site is left out, the run goes on
+        };
+        assert!(err.contains(says), "{err}");
     }
 }
 

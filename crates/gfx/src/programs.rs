@@ -27,7 +27,7 @@ const STAGES: [(usize, &str); 5] = [(0x10, "VS"), (0x28, "PS"), (0x40, "DS"), (0
 /// container, the input layout and its names), for making it after the call returns.
 pub(crate) struct Owned {
     s: Vec<u8>,
-    _blobs: Vec<Vec<u8>>,
+    _blobs: Vec<std::sync::Arc<[u8]>>,
     _names: Vec<std::ffi::CString>,
     _elements: Vec<u8>,
 }
@@ -41,7 +41,7 @@ impl Owned {
         for (off, _) in STAGES {
             let (p, len) = (word(&s, off + 8), word(&s, off + 16));
             if p != 0 && len != 0 {
-                let b = unsafe { std::slice::from_raw_parts(p as *const u8, len) }.to_vec();
+                let b = kept_container(unsafe { std::slice::from_raw_parts(p as *const u8, len) });
                 s[off + 8..off + 16].copy_from_slice(&(b.as_ptr() as u64).to_le_bytes());
                 blobs.push(b);
             }
@@ -66,15 +66,40 @@ impl Owned {
     }
 }
 
+/// One copy of each container the descriptions waiting for their first bind name (73,820
+/// descriptions name about 16,000), by digest and length.
+fn kept_container(c: &[u8]) -> std::sync::Arc<[u8]> {
+    let d = digest(c);
+    if d == [0; 16] {
+        return c.into();
+    }
+    // Weak: a container no waiting description names is given back.
+    static KEPT: Mutex<Option<std::collections::HashMap<([u8; 16], usize), std::sync::Weak<[u8]>>>> = Mutex::new(None);
+    let mut g = KEPT.lock().unwrap();
+    let m = g.get_or_insert_with(Default::default);
+    if let Some(a) = m.get(&(d, c.len())).and_then(|w| w.upgrade()) {
+        return a;
+    }
+    let a: std::sync::Arc<[u8]> = c.into();
+    m.insert((d, c.len()), std::sync::Arc::downgrade(&a));
+    a
+}
+
 pub(crate) static PIPELINES: host::Counter = host::Counter::new("gfx: pipelines made (slot 86)");
 pub(crate) static MISSING_PIPELINES: host::Counter = host::Counter::new("gfx: pipelines with a program missing (made with no real pipeline: skip mode)");
 pub(crate) static REFUSED_PIPELINES: host::Counter = host::Counter::new("gfx: pipelines Direct3D 12 refused with converted programs (made with no real pipeline: skip mode)");
 pub(crate) static SKIPPED_DRAWS: host::Counter = host::Counter::new("gfx: draws skipped (program missing)");
 pub(crate) static SKIPPED_DISPATCHES: host::Counter = host::Counter::new("gfx: dispatches skipped (program missing)");
 
-/// Diag builds only: a missing program skips instead of stopping.
+/// A pipeline lacking a program or refused is made with no real pipeline and its draws skipped
+/// (counted): always in a run (the owner's bar: nothing of ours ends a run); a stop with
+/// `VICTORY_STRICT=1` and in the unit tests, unless `VICTORY_MISSING_PROGRAMS=skip`.
 pub(crate) fn skip_missing() -> bool {
-    cfg!(debug_assertions) && std::env::var("VICTORY_MISSING_PROGRAMS").is_ok_and(|v| v == "skip")
+    if cfg!(test) {
+        return std::env::var("VICTORY_MISSING_PROGRAMS").is_ok_and(|v| v == "skip");
+    }
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("VICTORY_MISSING_PROGRAMS").is_ok_and(|v| v == "skip") || !host::strict())
 }
 
 /// The converted program for a stage's container (lane D's cache, keyed by the container's HASH).
@@ -97,18 +122,18 @@ fn cache_matches_constants() {
         // gfx's tests, which use the machine's cache only for programs they skip.)
         if !cfg!(test) && !first.split(['\t', ' ']).any(|w| w == "rootconst=index") {
             host::log!("gfx: the shader cache's index ({}) does not say rootconst=index in its first line", index.display());
-            host::stop!("gfx: the shader cache reads root constants by register, gfx binds them by parameter index (convert again)");
+            host::stop!("gfx: the shader cache reads root constants by register, gfx binds them by parameter index (convert again)", ());
         }
         // Static samplers from the sampler heap's table (lane D's statics.tsv): programs converted
         // before read them at register(s, space) and need root-signature static samplers gfx
         // does not add.
         if !cfg!(test) && !first.split(['\t', ' ']).any(|w| w == "samplers=heap") {
             host::log!("gfx: the shader cache's index ({}) does not say samplers=heap in its first line", index.display());
-            host::stop!("gfx: the shader cache reads static samplers by register, gfx gives them from the sampler heap (convert again)");
+            host::stop!("gfx: the shader cache reads static samplers by register, gfx gives them from the sampler heap (convert again)", ());
         }
         if cache_real != crate::real_constants() {
             host::log!("gfx: the shader cache's programs read constants as {} ({}), gfx binds them as {} (VICTORY_REAL_CONSTANTS)", if cache_real { "real constant buffers" } else { "raw views" }, index.display(), if crate::real_constants() { "real constant buffers" } else { "raw views" });
-            host::stop!("gfx: the shader cache and gfx's constant-buffer form disagree (convert again, or set VICTORY_REAL_CONSTANTS to match)");
+            host::stop!("gfx: the shader cache and gfx's constant-buffer form disagree (convert again, or set VICTORY_REAL_CONSTANTS to match)", ());
         }
     });
 }
@@ -248,7 +273,7 @@ pub(crate) fn prepare<'a>(dev: &ID3D12Device, stream: &'a [u8], real_root: *mut 
                     host::log!("gfx: pipeline {n}: {why}");
                 }
                 if !skip_missing() {
-                    host::stop!("gfx: a pipeline whose programs the engine does not have (diag: VICTORY_MISSING_PROGRAMS=skip)");
+                    host::stop!("gfx: a pipeline whose programs the engine does not have (diag: VICTORY_MISSING_PROGRAMS=skip)", ());
                 }
                 return Err(record(n, &every, Some(why)));
             }
@@ -279,7 +304,7 @@ pub(crate) fn prepare<'a>(dev: &ID3D12Device, stream: &'a [u8], real_root: *mut 
             for (stage, d, len, _) in &lacks {
                 host::log!("gfx: pipeline {n}: {stage} program not converted (container {}, {len} bytes)", hex(d));
             }
-            host::stop!("gfx: a pipeline whose program is not converted yet (diag: VICTORY_MISSING_PROGRAMS=skip)");
+            host::stop!("gfx: a pipeline whose program is not converted yet (diag: VICTORY_MISSING_PROGRAMS=skip)", ());
         }
         MISSING_PIPELINES.hit();
         host::meter::count("gfx: pipelines with a program missing", 1, false);
@@ -306,7 +331,7 @@ pub(crate) fn prepare<'a>(dev: &ID3D12Device, stream: &'a [u8], real_root: *mut 
         Err(why) => {
             host::log!("gfx: pipeline {n}: {why}");
             if !skip_missing() {
-                host::stop!("gfx: a pipeline with a value the PC lacks");
+                host::stop!("gfx: a pipeline with a value the PC lacks", ());
             }
             REFUSED_PIPELINES.hit();
             return Err(record(n, &all, Some(why)));
@@ -319,7 +344,9 @@ pub(crate) fn prepare<'a>(dev: &ID3D12Device, stream: &'a [u8], real_root: *mut 
 /// A prepared pipeline made: from the warm-up, the library, or the driver (then stored).
 pub(crate) fn create(dev: &ID3D12Device, p: Prepared) -> Result<ID3D12PipelineState, Lacks> {
     let Prepared { n, stream: mut s, keep, all, engine, fade, fp16 } = p;
-    let dev2: ID3D12Device2 = dev.cast().unwrap_or_else(|_| host::stop!("gfx: the device has no pipeline streams (ID3D12Device2)"));
+    let Ok(dev2) = dev.cast::<ID3D12Device2>() else {
+        return host::stop!("gfx: the device has no pipeline streams (ID3D12Device2; the pipeline made with none)", Err(record(n, &all, Some("no ID3D12Device2".into()))));
+    };
     // From the warm-up, the pipeline library, or made (and stored).
     match crate::errors_expected(|| crate::pipelib::graphics(&mut s, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })) {
         Ok(p) => {
@@ -338,7 +365,7 @@ pub(crate) fn create(dev: &ID3D12Device, p: Prepared) -> Result<ID3D12PipelineSt
                 t => t,
             };
             if !skip_missing() {
-                host::stop!("gfx: a pipeline Direct3D 12 refused");
+                host::stop!("gfx: a pipeline Direct3D 12 refused", ());
             }
             // Skip mode: as a pipeline lacking its programs, each of them listed as refused.
             REFUSED_PIPELINES.hit();
@@ -357,6 +384,7 @@ thread_local! {
     static LAST_ENGINE: std::cell::Cell<Option<(ID3D12RootSignature, std::sync::Arc<crate::engine::Layout>)>> = const { std::cell::Cell::new(None) };
     static LAST_FADE: std::cell::Cell<Option<std::sync::Arc<crate::engine::Fade>>> = const { std::cell::Cell::new(None) };
     static LAST_THREADS: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0; 3]) };
+    static LAST_BOUNDED: std::cell::Cell<Option<std::sync::Arc<crate::engine::Bounded>>> = const { std::cell::Cell::new(None) };
     static LAST_VARIANTS: std::cell::Cell<Option<std::sync::Arc<crate::engine::Variants>>> = const { std::cell::Cell::new(None) };
     static LAST_PROGRAMS: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
     static LAST_FP16: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -373,6 +401,11 @@ pub(crate) fn take_programs() -> Option<String> {
 
 pub(crate) fn take_variants() -> Option<std::sync::Arc<crate::engine::Variants>> {
     LAST_VARIANTS.take()
+}
+
+/// The made compute pipeline's bounded (.tc) form, if its program has one.
+pub(crate) fn take_bounded() -> Option<std::sync::Arc<crate::engine::Bounded>> {
+    LAST_BOUNDED.take()
 }
 
 /// The made compute pipeline's group size ([0; 3]: none known).
@@ -537,6 +570,7 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
                     crate::cbwatch::made(p.as_raw() as usize, &hex(&h), &layout);
                 }
                 LAST_ENGINE.set(Some((root, layout)));
+                LAST_BOUNDED.set(crate::engine::Bounded::of(cs));
                 LAST_PROGRAMS.set(Some(format!("CS {} ({} bytes)", hex(&entry[0].1), cs.len())));
                 Ok(p)
             }
@@ -545,7 +579,7 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
                     host::log!("gfx: compute pipeline {n}: {why}");
                 }
                 if !skip_missing() {
-                    host::stop!("gfx: a compute pipeline whose engine program is missing or refused (diag: VICTORY_MISSING_PROGRAMS=skip)");
+                    host::stop!("gfx: a compute pipeline whose engine program is missing or refused (diag: VICTORY_MISSING_PROGRAMS=skip)", ());
                 }
                 Err(record(n, &entry, Some(why)))
             }
@@ -554,7 +588,7 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
     let Some(dxil) = converted(cs) else {
         if !skip_missing() {
             host::log!("gfx: compute pipeline {n}: CS program not converted (container {}, {} bytes)", hex(&digest(cs)), cs.len());
-            host::stop!("gfx: a pipeline whose program is not converted yet (diag: VICTORY_MISSING_PROGRAMS=skip)");
+            host::stop!("gfx: a pipeline whose program is not converted yet (diag: VICTORY_MISSING_PROGRAMS=skip)", ());
         }
         MISSING_PIPELINES.hit();
         host::meter::count("gfx: pipelines with a program missing", 1, false);
@@ -572,7 +606,7 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
         Err(e) => {
             host::log!("gfx: compute pipeline {n} failed: {e}");
             if !skip_missing() {
-                host::stop!("gfx: a pipeline Direct3D 12 refused");
+                host::stop!("gfx: a pipeline Direct3D 12 refused", ());
             }
             let why = match crate::last_debug_error() {
                 t if t.is_empty() => e.to_string(),

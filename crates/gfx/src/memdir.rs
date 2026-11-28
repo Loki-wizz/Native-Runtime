@@ -94,7 +94,7 @@ pub fn structure_view(va: u64) -> Option<u32> {
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Relaxed);
     if n >= 65536 {
-        host::stop!("gfx: more than 65,536 ray-tracing structure views");
+        return host::stop!("gfx: more than 65,536 ray-tracing structure views (none made)", None);
     }
     let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_UNKNOWN,
