@@ -3587,19 +3587,35 @@ fn census(list: *mut c_void, what: std::fmt::Arguments) {
     host::log!("gfx: census present {n}: {what} on {}: pipeline {num} [{progs}] into [{}]; root views [{views}]", object_name(real_of(list)), targets.join(", "));
 }
 
-static WAITING: host::Counter = host::Counter::new("gfx: draws and dispatches skipped waiting for a pipeline being made (load time: 0 once warm)");
+static WAITING: host::Counter = host::Counter::new("gfx: draws and dispatches skipped waiting for a pipeline being made (theory: 0; only a pipeline not made in 10 s)");
+static WAITED: host::Counter = host::Counter::new("gfx: draws and dispatches that waited for their pipeline (a first bind on a cold cache)");
+static MADE_HERE: host::Counter = host::Counter::new("gfx: pipelines a draw made on its own thread (no worker had started them)");
 
 /// A draw or dispatch may go: its pipeline is made (a pipeline made late is set on the PC list
-/// now); false while a worker still makes it (counted, and it goes to the front).
+/// now). One still being made is waited for, as a PC game compiles at first use: made here when
+/// no worker has started it, else the worker's finish waited for.
 fn ready(list: *mut c_void) -> bool {
     let p = pre(list).pipeline.load(Relaxed);
     if p.is_null() {
         return true;
     }
     if pre(p).pending.load(Acquire) {
-        WAITING.hit();
-        later::urge(p as usize);
-        return false;
+        WAITED.hit();
+        let _part = part(208, "part a draw waiting for its pipeline");
+        if let Some(w) = later::take(p as usize) {
+            MADE_HERE.hit();
+            later::run_here(w);
+        }
+        let start = std::time::Instant::now();
+        // ponytail: a 50 us sleep poll while a worker finishes (a driver compile is ms); an event
+        // per pipeline if this shows in the part lines.
+        while pre(p).pending.load(Acquire) {
+            if start.elapsed() > std::time::Duration::from_secs(10) {
+                WAITING.hit();
+                return host::stop!("gfx: a pipeline not made in 10 s (the draw skipped)", false);
+            }
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
     }
     let real = real_of(p);
     if !real.is_null() && pre(list).pc_pipeline.load(Relaxed) != real && !pre(list).fade_on.load(Relaxed) && pre(list).variant.load(Relaxed).is_null() {

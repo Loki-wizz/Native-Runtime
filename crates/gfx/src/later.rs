@@ -1,8 +1,7 @@
 //! Pipelines made on workers: the game's pipeline calls are answered at once with their object
 //! (as the console's are, from its cached descriptions), and the host pipeline is made behind
 //! them, from the library when it holds it. A draw or dispatch whose pipeline is still being
-//! made is skipped and counted (load time: 0 once warm); the pipeline it waits for goes to the
-//! front. `VICTORY_PIPELINES_SYNC=1`: made inside the game's call, as before (for proofs).
+//! made waits for it, and makes it itself when no worker has started it. `VICTORY_PIPELINES_SYNC=1`: made inside the game's call, as before (for proofs).
 //!
 //! As the console makes them (the reference: 58 graphics, 122 compute and 83 mesh pipelines by
 //! the first world frame, each at its first bind): a description is recorded (`park`) and made
@@ -89,6 +88,19 @@ pub(crate) fn forget(id: usize) -> Option<Work> {
         FORGOTTEN.hit();
     }
     w
+}
+
+/// A draw needs `id` now: its work, if no worker has started it (made on the caller's thread,
+/// `run_here`).
+pub(crate) fn take(id: usize) -> Option<Work> {
+    Q.lock().unwrap().as_mut()?.jobs.remove(&id)
+}
+
+/// Make taken work on this thread as a worker would (it may translate a program).
+pub(crate) fn run_here(work: Work) {
+    let was = WORKER.replace(true);
+    work();
+    WORKER.set(was);
 }
 
 thread_local! {

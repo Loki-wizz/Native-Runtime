@@ -543,6 +543,21 @@ fn the_game_start_runs_through_our_tables_on_warp() {
             call!(list, 25, fn(P), lacking_pipe);
             call!(list, 12, fn(u32, u32, u32, u32), 3, 1, 0, 0);
             assert_eq!((programs::SKIPPED_DRAWS.get(), programs::missing_rows()), (1, vec![("VS", 1, 1)]));
+            // A draw with a pipeline no worker has started (recorded, never urged): made on the
+            // draw's own thread and waited for, never skipped waiting.
+            let mut c2 = container.clone();
+            c2[4] ^= 0xff;
+            let mut s2 = stream;
+            (s2[3], s2[4]) = (c2.as_ptr() as u64, c2.len() as u64);
+            let mut cold: P = std::ptr::null_mut();
+            assert!(call!(dev, 86, fn(*const [u64; 2], *const GUID, *mut P) -> HRESULT, &[0x2b0u64, s2.as_ptr() as u64], &NO_IID, &mut cold).is_ok());
+            assert!(pre(cold).pending.load(Acquire));
+            let counts = (WAITED.get(), MADE_HERE.get(), WAITING.get());
+            pre(list).pipeline.store(cold, Relaxed);
+            call!(list, 12, fn(u32, u32, u32, u32), 3, 1, 0, 0);
+            pre(list).pipeline.store(std::ptr::null_mut(), Relaxed);
+            assert!(!pre(cold).pending.load(Acquire), "made before the draw went on");
+            assert_eq!((WAITED.get(), MADE_HERE.get(), WAITING.get()), (counts.0 + 1, counts.1 + 1, counts.2));
         }
         if frame == 2 {
             assert!(mem::home(uploaded as u64).is_none(), "a list's uploads are forgotten at its reset");
