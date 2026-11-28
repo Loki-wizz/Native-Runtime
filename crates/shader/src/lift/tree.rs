@@ -435,14 +435,26 @@ pub(super) fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], 
                 let hk = compute::enter_if(c, test);
                 writeln!(c.body, "    if ({e}) {{").unwrap();
                 let u0 = c.uni.clone();
+                if stage == NGG {
+                    mesh::arm(c, test, true);
+                }
                 let r1 = tnodes(c, code, then, frames, stage, weights_ok, conds)?;
+                if stage == NGG {
+                    mesh::arm_done(c, test, true);
+                }
                 let s1 = snap(c);
                 restore(c, &s0);
                 let w1 = std::mem::replace(&mut c.written_s, w0);
+                if stage == NGG {
+                    mesh::arm(c, test, false);
+                }
                 let u1 = std::mem::replace(&mut c.uni, u0);
                 writeln!(c.body, "    }} else {{").unwrap();
                 compute::else_part(c);
                 let r2 = tnodes(c, code, els, frames, stage, weights_ok, conds)?;
+                if stage == NGG {
+                    mesh::arm_done(c, test, false);
+                }
                 c.uni = c.uni.intersection(&u1).copied().collect();
                 let s2 = snap(c);
                 match (r1, r2) {
