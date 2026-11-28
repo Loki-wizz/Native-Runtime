@@ -354,6 +354,10 @@ pub fn window_on() -> bool {
 const TILE_CHUNK: u64 = 1024;
 const UPLOAD_CHUNK: u64 = 64 << 20;
 static TILE_HEAPS: host::Counter = host::Counter::new("stream: card heaps made for streamed textures' tiles (64 MiB, more as needed)");
+static SPARES_GIVEN: host::Counter = host::Counter::new("stream: bytes of wholly free card heaps released over the card's budget (the spares too)");
+/// When mem last asked for card memory back (over Windows' budget): no heap is made ahead
+/// for 2 s after.
+pub static OVER_BUDGET: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 static HEAPS_GIVEN_UP: host::Counter = host::Counter::new("stream: card tile heaps released once wholly free (one spare kept)");
 static UPLOAD_CHUNKS: host::Counter = host::Counter::new("stream: upload buffers made for staging (64 MiB, more as needed)");
 
@@ -1473,8 +1477,33 @@ impl D3dCard {
     /// under half a heap free, so a heap made ahead never meets another wholly free one and is
     /// never given straight back (`release_empty` keeps the lowest empty heap).
     pub fn heaps_wanted(&self) -> (ID3D12Device, Option<u64>, Option<u64>) {
-        let low = |r: &Runs, any: bool| (any && r.free_now() < TILE_CHUNK / 2).then(|| r.chunk_for(1));
+        let over = OVER_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed().as_secs() < 2);
+        let low = |r: &Runs, any: bool| (!over && any && r.free_now() < TILE_CHUNK / 2).then(|| r.chunk_for(1));
         (self.device.clone(), low(&self.tiles, !self.tile_heaps.is_empty()), low(&self.page_tiles, self.window.is_some()))
+    }
+
+    /// Over the card's budget (mem's giver, on the flusher): every wholly free heap goes, the
+    /// spares too (texture tiles, the window's, small textures'). A heap is wholly free only
+    /// when every run in it came back, and a run comes back only once the copy queue and the
+    /// game's lists are past its last use (`reclaim`): no mapped tile, no placed texture, no
+    /// copy in flight. Bytes released.
+    pub fn give_spares(&mut self) -> u64 {
+        self.reclaim();
+        let mut bytes = 0;
+        for (c, n) in self.tiles.release_empties(0) {
+            self.tile_heaps[c] = None;
+            bytes += n * crate::pool::TILE;
+        }
+        for (c, n) in self.page_tiles.release_empties(0) {
+            self.page_heaps[c] = None;
+            bytes += n * crate::pool::TILE;
+        }
+        for (c, n) in self.small_tiles.release_empties(0) {
+            self.small_heaps[c] = None;
+            bytes += n * 4096;
+        }
+        SPARES_GIVEN.add(bytes);
+        bytes
     }
 
     /// A heap made ahead joins the tile heaps (`pages`: the window's).
@@ -2412,6 +2441,33 @@ mod tests {
 
     /// e3: tiles taken until under half a heap is free ask for a heap ahead; one made off the
     /// card's lock and added serves the next takes with no heap made inline.
+    /// Over budget: a heap holding one live tile is never released, nor one whose last tile
+    /// waits for a copy in flight; once that copy's fence passes, the heap goes, the spare too.
+    #[test]
+    fn over_budget_only_wholly_free_heaps_are_released() {
+        let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
+        let _full = card.tile_run(TILE_CHUNK as u32).unwrap();
+        let one = card.tile_run(1).unwrap();
+        assert_eq!(card.tile_heaps.iter().filter(|h| h.is_some()).count(), 2);
+        assert_eq!(card.give_spares(), 0, "a heap with one live tile stays");
+        assert!(card.tile_heaps.iter().all(|h| h.is_some()));
+        // Its tile let go behind a copy not yet passed (the fence's next value).
+        card.retire_run(true, one[0]);
+        assert_eq!(card.give_spares(), 0, "a heap whose tile a copy in flight may touch stays");
+        assert!(card.tile_heaps[1].is_some());
+        unsafe { card.fence.Signal(card.value + 1) }.unwrap();
+        let mut freed = 0;
+        for _ in 0..200 {
+            freed += card.give_spares();
+            if freed > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(freed, TILE_CHUNK * crate::pool::TILE, "the wholly free heap, the spare, goes");
+        assert!(card.tile_heaps[1].is_none() && card.tile_heaps[0].is_some(), "the heap with live tiles stays");
+    }
+
     #[test]
     fn tile_heaps_are_made_ahead_when_tiles_run_low() {
         let device = warp();

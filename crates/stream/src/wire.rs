@@ -228,6 +228,20 @@ impl Card for NoCard {
     fn free(&mut self, _: u64) {}
 }
 
+static GIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// mem's ask, once a second while the card is over Windows' budget: the flusher releases every
+/// wholly free card heap (it takes the wire lock; mem's thread does not wait for it). The bytes
+/// returned are those freed since the last ask (one ask late). Cold levels are not evicted.
+fn give(want: u64) -> u64 {
+    if want > 0 {
+        *crate::card::OVER_BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        GIVE.store(true, std::sync::atomic::Ordering::Release);
+    }
+    GIVEN.swap(0, std::sync::atomic::Ordering::AcqRel)
+}
+
 /// Submits an open copy batch about once a millisecond (the game's queues wait for its value).
 fn flusher() {
     let mut last_watch = std::time::Instant::now();
@@ -236,6 +250,10 @@ fn flusher() {
         let r = std::panic::catch_unwind(|| {
             if crate::card::HEAPS_LOW.swap(false, std::sync::atomic::Ordering::AcqRel) {
                 make_heaps_ahead();
+            }
+            if GIVE.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                let freed = live(&mut wire_lock!()).and_then(|l| l.card.as_mut()).map_or(0, |c| c.give_spares());
+                GIVEN.fetch_add(freed, std::sync::atomic::Ordering::AcqRel);
             }
             if crate::card::BATCH_OPEN.swap(false, std::sync::atomic::Ordering::AcqRel) {
                 flush_step();
@@ -320,6 +338,7 @@ fn make_heaps_ahead() {
 pub fn start() {
     START.call_once(|| {
         std::thread::Builder::new().name("stream flusher".into()).spawn(flusher).expect("the flusher thread");
+        mem::residency::on_over_budget("stream: wholly free card heaps", give);
         mem::on_pool(on_pool);
         gfx::on_console_size(console_size);
         gfx::on_processor_textures(texture_mapped, mapped_frame);
