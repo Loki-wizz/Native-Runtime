@@ -718,11 +718,35 @@ fn lift(out: &str) -> Result<(), String> {
                         if l.void {
                             voids.fetch_add(1, Ordering::Relaxed);
                         }
-                        std::fs::write(dir.join("hlsl").join(format!("{key}.hlsl")), &l.hlsl).map_err(|e| e.to_string())?;
+                        // LIFT_ONLY measures: it writes nothing into the cache gfx reads (whose
+                        // first index line names one constant-buffer form for every program).
+                        let write = only.is_none() || std::env::var_os("LIFT_WRITE").is_some();
+                        if write {
+                            std::fs::write(dir.join("hlsl").join(format!("{key}.hlsl")), &l.hlsl).map_err(|e| e.to_string())?;
+                        }
                         let d = dxc.as_ref().map_err(|e| e.clone())?;
                         let obj = d.compile(&l.hlsl, l.profile, shader::lift::DXC_ARGS).map_err(|e| format!("DXC: {}", e.lines().find(|l| l.contains("error")).or(e.lines().next()).unwrap_or("")))?;
                         let signed = obj.get(4..20).is_some_and(|d| d.iter().any(|&b| b != 0));
-                        std::fs::write(dir.join("dxil").join(format!("{key}.dxil")), obj).map_err(|e| e.to_string())?;
+                        if write {
+                            std::fs::write(dir.join("dxil").join(format!("{key}.dxil")), obj).map_err(|e| e.to_string())?;
+                            // What the pipeline's root signature must hold (audit A8): one line per
+                            // static sampler (s, register, space, filter, address u v w, compare,
+                            // anisotropy, border, mip bias, min lod, max lod) and per root constant
+                            // (b, register, space, dwords, root parameter index). gfx reads it beside the DXIL.
+                            let bind = dir.join("dxil").join(format!("{key}.bind"));
+                            if l.statics.is_empty() && l.root_constants.is_empty() {
+                                let _ = std::fs::remove_file(&bind);
+                            } else {
+                                let mut t = String::new();
+                                for x in &l.statics {
+                                    t.push_str(&format!("s\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", x.reg, x.space, x.filter, x.address[0], x.address[1], x.address[2], x.compare, x.anisotropy, x.border, x.mip_bias, x.min_lod, x.max_lod));
+                                }
+                                for (r, n, i) in &l.root_constants {
+                                    t.push_str(&format!("b\t{r}\t0\t{n}\t{i}\n"));
+                                }
+                                std::fs::write(&bind, t).map_err(|e| e.to_string())?;
+                            }
+                        }
                         Ok(signed)
                     });
                     if trace {

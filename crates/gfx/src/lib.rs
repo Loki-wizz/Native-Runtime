@@ -1359,12 +1359,40 @@ unsafe extern "system" fn dev_create_root_signature(this: *mut c_void, node: u32
         b.hash(&mut h);
         let key = h.finish();
         let _ = pre(unsafe { *out }).root_key.set(key);
+        record_root(key, b);
         if cfg!(debug_assertions) {
             let w: Vec<u16> = format!("game root signature {key:016x}").encode_utf16().chain([0]).collect();
             let _ = unsafe { typed::<ID3D12RootSignature>(*out).SetName(windows::core::PCWSTR(w.as_ptr())) };
         }
     }
     hr
+}
+
+/// Diag: each distinct root signature, as created (gfx's extended form), in `<run>.roots.tsv`:
+/// key (the pipelines file's root_key), parameters, static samplers.
+fn record_root(key: u64, blob: &[u8]) {
+    use std::io::Write;
+    static FILE: Mutex<Option<(std::collections::HashSet<u64>, Option<std::fs::File>)>> = Mutex::new(None);
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let mut g = FILE.lock().unwrap();
+    let (seen, f) = g.get_or_insert_with(|| {
+        let f = std::env::var_os("VICTORY_RUN").and_then(|run| {
+            let mut p = host::paths::logs_dir().join(run);
+            p.as_mut_os_string().push(".roots.tsv");
+            let mut f = std::fs::File::create(&p).ok()?;
+            let _ = f.write_all(b"root_key\tparameters\tstatic_samplers\n");
+            Some(f)
+        });
+        (std::collections::HashSet::new(), f)
+    });
+    if seen.insert(key) {
+        if let Some(f) = f {
+            let (ps, ss) = roots::describe(blob);
+            let _ = writeln!(f, "{key:016x}\t{ps}\t{ss}");
+        }
+    }
 }
 
 /// A descriptor heap the game made through us (slot 14): its real start, the end of its game
