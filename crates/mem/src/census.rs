@@ -5,9 +5,10 @@
 //!   views, the card-read commits), and any range a higher crate names with `range` (gfx's view
 //!   table and its ring). Their pages are kept read-only; a write faults once.
 //! - objects (`VICTORY_CENSUS_OBJECTS=1`): every read and write inside the objects we hand the
-//!   game. A crate makes an object's memory with `object` in this mode, packed into pages kept
-//!   inaccessible. An access at or past an object's length is still counted against it, which
-//!   measures how far the game reads.
+//!   game. A crate makes an object's memory with `object` in this mode: its own state in
+//!   ordinary memory in front, the part the game reads in pages kept inaccessible. Offsets are
+//!   the game's, from the pointer it holds; one past the length still counts against the object,
+//!   which measures how far the game reads.
 //!
 //! A fault records the instruction, opens that one 4 KiB page, single-steps the instruction, and
 //! closes the page again. A write also counts the bytes it changed, from a 64-byte window at the
@@ -88,7 +89,7 @@ enum Watch {
 static CLOSED: RwLock<BTreeMap<usize, (usize, u32, u32, Watch)>> = RwLock::new(BTreeMap::new());
 /// Named writer ranges: start -> (length, name).
 static RANGES: RwLock<BTreeMap<usize, (usize, &'static str)>> = RwLock::new(BTreeMap::new());
-/// Objects: start -> (length, kind).
+/// Objects by the start of their watched part: (bytes the game sees before it, kind).
 static OBJECTS: RwLock<BTreeMap<usize, (usize, &'static str)>> = RwLock::new(BTreeMap::new());
 
 #[derive(Default)]
@@ -99,7 +100,7 @@ struct Writes {
 }
 /// (writer, range start) -> what it wrote.
 static WRITES: Mutex<Option<HashMap<(usize, usize), Writes>>> = Mutex::new(None);
-/// (instruction, object start, offset, write) -> count.
+/// (instruction, object's watched start, offset from the game's pointer, write) -> count.
 static ACCESSES: Mutex<Option<HashMap<(usize, usize, usize, bool), u64>>> = Mutex::new(None);
 
 struct Open {
@@ -237,31 +238,37 @@ fn range_at(va: usize) -> Option<(usize, &'static str)> {
     r.range(..=va).rev().find(|(&s, &(l, _))| va < s + l).map(|(&s, &(_, n))| (s, n))
 }
 
-/// Memory for an object handed to the game, in this mode: `len` bytes, zeroed, 16-byte aligned,
-/// in pages every access to which is counted. `None` when the census is off (make it as usual).
-pub fn object(kind: &'static str, len: usize) -> Option<*mut u8> {
+/// Memory for an object handed to the game, in this mode, zeroed: `[base, base+prefix)` is
+/// ordinary memory (a crate's own per-object state, touched on every call), and from
+/// `base+prefix`, which falls on a page boundary, `len` bytes and the rest of their pages are
+/// watched: every access is counted. `shown` is how many bytes of the object the game sees before
+/// the watched part (gfx: the 24-byte header), so offsets are recorded from the game's own
+/// pointer, `base+prefix-shown`. `None` when the census is off (make it as usual).
+pub fn object(kind: &'static str, prefix: usize, shown: usize, len: usize) -> Option<*mut u8> {
     if !objects_on() {
         return None;
     }
     start();
-    // ponytail: one bump arena in 16 MiB chunks, never freed (a gathering run).
-    const CHUNK: usize = 16 << 20;
+    // ponytail: one bump arena of pages in 64 MiB chunks, never freed (a gathering run).
+    const CHUNK: usize = 64 << 20;
     static ARENA: Mutex<(usize, usize)> = Mutex::new((0, 0));
-    let len16 = len.max(1).div_ceil(16) * 16;
+    let (pre, watched) = (prefix.div_ceil(SYS_PAGE) * SYS_PAGE, len.max(1).div_ceil(SYS_PAGE) * SYS_PAGE);
     let mut a = ARENA.lock().unwrap();
-    if a.0 == 0 || a.1 + len16 > CHUNK {
-        let size = CHUNK.max(len16.div_ceil(SYS_PAGE) * SYS_PAGE);
-        let base = unsafe { VirtualAlloc(None, size, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS) } as usize;
+    if a.0 == 0 || a.1 + pre + watched > CHUNK {
+        let size = CHUNK.max(pre + watched);
+        let base = unsafe { VirtualAlloc(None, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         if base == 0 {
             return None;
         }
-        CLOSED.write().unwrap().insert(base, (size, PAGE_READWRITE.0, PAGE_NOACCESS.0, Watch::Object));
         *a = (base, 0);
     }
-    let at = a.0 + a.1;
-    a.1 += len16;
-    OBJECTS.write().unwrap().insert(at, (len, kind));
-    Some(at as *mut u8)
+    let at = a.0 + a.1 + pre;
+    a.1 += pre + watched;
+    drop(a);
+    protect(at, watched, PAGE_NOACCESS.0)?;
+    OBJECTS.write().unwrap().insert(at, (shown, kind));
+    CLOSED.write().unwrap().insert(at, (watched, PAGE_READWRITE.0, PAGE_NOACCESS.0, Watch::Object));
+    Some((at - prefix) as *mut u8)
 }
 
 unsafe extern "system" fn handler(p: *mut EXCEPTION_POINTERS) -> i32 {
@@ -324,8 +331,8 @@ unsafe extern "system" fn handler(p: *mut EXCEPTION_POINTERS) -> i32 {
             rec = Some((at, n, before, key));
         }
         Watch::Object => {
-            let obj = OBJECTS.read().unwrap().range(..=at).next_back().map(|(&s, _)| s).unwrap_or(page);
-            *ACCESSES.lock().unwrap().get_or_insert_with(HashMap::new).entry((from, obj, at - obj, write)).or_default() += 1;
+            let (obj, shown) = OBJECTS.read().unwrap().range(..=at).next_back().map(|(&s, &(sh, _))| (s, sh)).unwrap_or((page, 0));
+            *ACCESSES.lock().unwrap().get_or_insert_with(HashMap::new).entry((from, obj, at - obj + shown, write)).or_default() += 1;
         }
     }
     OPEN.with(|o| o.borrow_mut().push(Open { page, closed, write: rec }));
@@ -396,8 +403,13 @@ mod tests {
         site_a(buf + 0x10);
         site_b(buf + 0x2008);
         assert_eq!((field(buf + 0x10) as u32, field(buf + 0x2008)), (0x1111, 0x2222_3333), "the writes landed, and reads go by");
-        let o = object("test object", 0x40).unwrap() as usize;
-        assert_eq!(field(o) + field(o + 0x18), 0, "zeroed");
+        // gfx's shape: its own state before the game's pointer, a 24-byte header the game sees,
+        // the watched tail from the page boundary; offsets read from the game's pointer.
+        let base = object("test object", 0x58, 0x18, 0x40).unwrap() as usize;
+        unsafe { (base as *mut u64).write_volatile(7) }; // ordinary memory: not recorded
+        let o = base + 0x58 - 0x18;
+        assert_eq!((base + 0x58) % SYS_PAGE, 0, "the watched part starts on a page");
+        assert_eq!(field(o + 0x18) + field(o + 0x30), 0, "zeroed");
         write();
         let dir = host::paths::logs_dir();
         let w = std::fs::read_to_string(dir.join(format!("{}.writers.tsv", host::run_name()))).unwrap();
@@ -408,7 +420,7 @@ mod tests {
         assert_eq!(got, [("1", "4", "0x2008"), ("2", "2", "0x10")], "{w}");
         assert!(rows[0][0] != rows[1][0] && rows.iter().all(|c| c[0].contains('+')), "two writers, as module+offset: {w}");
         let a = std::fs::read_to_string(dir.join(format!("{}.objects.tsv", host::run_name()))).unwrap();
-        for off in ["0x0", "0x18"] {
+        for off in ["0x18", "0x30"] {
             assert!(a.lines().any(|l| l.contains(&format!("\ttest object\t{off}\tread\t1\t"))), "{off}: {a}");
         }
         let _ = std::fs::remove_file(dir.join(format!("{}.writers.tsv", host::run_name())));
