@@ -31,9 +31,14 @@ pub fn wrap() {
 
 fn real(f: &AtomicUsize) -> usize {
     match f.load(Ordering::Acquire) {
-        0 => host::stop!("stream: a Bink wrapper called before host bound its real function"),
+        // Goes on as a call that did nothing (returns 0): any of the wrapped calls' shapes.
+        0 => host::stop!("stream: a Bink wrapper called before host bound its real function", nothing as *const () as usize),
         a => a,
     }
+}
+
+extern "C" fn nothing() -> usize {
+    0
 }
 
 /// The struct's planes of set `set`, present ones only: (processor address, pitch).
