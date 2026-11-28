@@ -22,7 +22,7 @@ const TYPE_RECT: u32 = 0x13;
 
 static RECTLISTS: host::Counter = host::Counter::new("gfx: rect-list topology (17) set as a triangle list (the rect pipeline's geometry program makes the 4th corner)");
 static RECT_PIPELINES: host::Counter = host::Counter::new("gfx: rect-list pipelines (topology type 0x13) made as triangle pipelines");
-static D16S8_FORMATS: host::Counter = host::Counter::new("gfx: the console's 16-bit depth with stencil (D16_UNORM_S8_UINT family) made as the PC's 24-bit one");
+static D16S8_FORMATS: host::Counter = host::Counter::new("gfx: the console's 16-bit depth with stencil (D16_UNORM_S8_UINT family) made as the PC's 32-bit float one");
 static MESH_STREAMS: host::Counter = host::Counter::new("gfx: pipeline streams with the console's mesh or amplification subobject numbers moved to the PC's");
 static FEEDBACK_FORMATS: host::Counter = host::Counter::new("gfx: the console's sampler-feedback format numbers translated to the PC's");
 static STAND_IN_TARGETS: host::Counter = host::Counter::new("gfx: pipeline target formats this card cannot render to, named as their stand-in (as the textures are made)");
@@ -47,8 +47,11 @@ pub(crate) fn topology(t: D3D_PRIMITIVE_TOPOLOGY) -> D3D_PRIMITIVE_TOPOLOGY {
 /// A DXGI format number as the PC's: its own; the console's sampler-feedback numbers (187,
 /// 188) moved to the PC's (189, 190); the console's 16-bit depth-stencil family (118
 /// D16_UNORM_S8_UINT, 119 R16_UNORM_X8_TYPELESS, 120 X16_TYPELESS_G8_UINT; the game handles 118
-/// as a depth format, X-655) as the PC's 24-bit family (45, 46, 47: more depth precision, the
-/// same stencil). None for the console's other own formats (116, 117: 7E3 and 6E4 floats; 189..191:
+/// as a depth format, X-655) as the PC's 32-bit float family (20, 21, 22: every 16-bit depth
+/// value exactly, the same stencil). Not the 24-bit one: shaders write the console's depth plane
+/// (its unordered views), and a 24-bit plane has no colour form of its bytes to take those
+/// writes, where the float plane's twin is R32 (twin.rs), copied both ways. The cost: 8 bytes a
+/// texel against 4. None for the console's other own formats (116, 117: 7E3 and 6E4 floats; 189..191:
 /// R10G10B10_SNORM_A2_UNORM, R4G4_UNORM, R24G8_UNORM, numbers the PC uses for other formats)
 /// and unknown numbers.
 fn format_number(v: u32) -> Option<u32> {
@@ -56,7 +59,7 @@ fn format_number(v: u32) -> Option<u32> {
         0..=115 | 130..=132 => Some(v),
         118..=120 => {
             D16S8_FORMATS.hit();
-            Some(v - 118 + 45)
+            Some(v - 118 + 20)
         }
         187 | 188 => {
             FEEDBACK_FORMATS.hit();
@@ -433,11 +436,11 @@ mod tests {
         let mut s = plain();
         s[0x28..0x2c].copy_from_slice(&0x1au32.to_le_bytes());
         assert!(super::stream(&mut s, &[]).is_err());
-        // The console's 16-bit depth-stencil: the PC's 24-bit one.
+        // The console's 16-bit depth-stencil: the PC's 32-bit float one.
         let mut s = plain();
         s[0x2ac..0x2b0].copy_from_slice(&118u32.to_le_bytes());
         assert_eq!(super::stream(&mut s, &[]), Ok(false));
-        assert_eq!(w(&s, 0x2ac), 45);
+        assert_eq!(w(&s, 0x2ac), 20);
         // Blending on an integer target, one blend for all: each target its own, off on the integer one.
         let mut s = plain();
         s[0x2a4..0x2a8].copy_from_slice(&2u32.to_le_bytes());
