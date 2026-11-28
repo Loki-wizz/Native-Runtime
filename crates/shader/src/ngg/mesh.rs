@@ -10,8 +10,8 @@ use crate::structure::{Node, Test};
 /// The tree, cut at the group-level points and emitted one segment at a time, each point at
 /// the top level of the entry.
 pub(super) fn tree(c: &mut Ctx, code: &[Inst], body: &[Node], frames: &mut Vec<Frame>, weights_ok: bool, conds: &BTreeMap<usize, BTreeSet<u32>>) -> Result<(), String> {
-    let segs = group::cut(code, body)?;
-    c.gl = group::Lift::new(code, &segs, c.ngg.as_ref().map_or(128, |s| s.threads));
+    let segs = group::cut_with(code, body, &c.lane_scc)?;
+    c.gl = group::Lift::new(code, &segs, c.ngg.as_ref().map_or(128, |s| s.threads), &c.lane_scc);
     c.pre.push_str(&group::clear(&segs, "gi"));
     c.pre.push_str(&group::locals(&segs));
     for k in c.gl.rep.clone() {
@@ -86,6 +86,13 @@ pub(super) fn wave(at: usize, reg: u32) -> String {
 /// a lane read writes its SGPR whatever exec holds (guide 12.8, 12.12): every thread takes it.
 pub(super) fn inst(c: &mut Ctx, i: &Inst, stage: u32, weights_ok: bool) -> Result<bool, String> {
     launch_s3(c, i)?;
+    // Just past a voted mask op (its vote published at the point before this): SCC is the
+    // console wave's answer.
+    if c.cur > 0 && c.scc_junk && c.gl.mask_scc == Some(c.cur - 1) && c.gl.scc_votes.contains(&(c.cur - 1)) {
+        writeln!(c.body, "    scc = {} ? 1u : 0u;", group::wave_answer(c.cur - 1, 253, "gi")).unwrap();
+        c.scc = true;
+        c.scc_junk = false;
+    }
     if matches!(i.name(), Some("v_readfirstlane_b32" | "v_readlane_b32")) {
         step(c, i, stage, weights_ok)?;
         return Ok(true);
@@ -164,6 +171,14 @@ pub(super) fn mask_const(code: u32) -> Option<String> {
     (129..=192).contains(&code).then(|| format!("((gi & 63u) < 32u && ((({}u) >> (gi & 63u)) & 1u) != 0u)", code - 128))
 }
 
+/// A 64-lane mask from a register pair holding data (one value for the wave, e.g. from
+/// `s_cselect_b64 sD, -1, 0`): this thread's bit, its console lane being its group index mod
+/// 64 (inferred).
+pub(super) fn mask_data(c: &mut Ctx, r: u32) -> Result<String, String> {
+    let (lo, hi) = (c.src(r, None)?, c.src(r + 1, None)?);
+    Ok(format!("(((((gi & 63u) < 32u) ? ({lo} >> (gi & 63u)) : ({hi} >> ((gi & 63u) - 32u))) & 1u) != 0u)"))
+}
+
 /// `s_mov_b32 sD, scc` of a lane test's scc (the structurer's lane_scc): this thread's bit, a
 /// single register (not a 64-lane pair), kept as `m{D}`; a compare of it with 0 gives the bit
 /// back (mask_op).
@@ -194,6 +209,13 @@ pub(super) fn ds(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     c.gl.lds = true;
     c.body.push_str(&t);
     Ok(())
+}
+
+/// Copies the group cut's SCC votes read (`t{at}_253`), with the tree's lane-test copies.
+pub(super) fn conds(code: &[Inst], lane_scc: &BTreeSet<usize>, conds: &mut BTreeMap<usize, BTreeSet<u32>>) {
+    for k in group::scc_votes(code, lane_scc) {
+        conds.entry(k).or_default().insert(253);
+    }
 }
 
 /// Declarations before the entry.
