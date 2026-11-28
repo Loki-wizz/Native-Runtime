@@ -9,7 +9,7 @@
 //!   pages are pages of a section, mapped as views exactly where the game maps them (`pages`);
 //! - the write-only pool sits in the window [4 GiB, 2^37) and moves onto two processor-writable
 //!   card heaps at the same address once `gfx` hands down the device (`card`).
-//! Anything outside the table is answered so the game goes on (`gap!`: counted, logged once);
+//! Anything outside the table is answered so the game goes on (`gap!`: host's stop that goes on);
 //! strict runs (`VICTORY_STRICT=1`) and tests stop there instead.
 //!
 //! **Lock order (mem and its callers).** mem's locks are leaves: mem never calls out while
@@ -22,24 +22,12 @@
 //! `a_released_home_does_not_stall_a_lookup_from_the_release_hooks_lock_holder` stall on any
 //! change that breaks this.
 
-/// Strict runs (`VICTORY_STRICT=1`) and mem's own tests stop at a gap; other runs go on.
-pub(crate) fn strict() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cfg!(test) || *ON.get_or_init(|| std::env::var("VICTORY_STRICT").as_deref() == Ok("1"))
-}
-
-/// Something mem has no full answer for: in a strict run a named stop; otherwise counted, logged
-/// at its first hit, and the caller gives the answer that lets the game go on.
+/// Something mem has no full answer for: host's stop that goes on (`WENT ON <name>`, counted;
+/// `VICTORY_STRICT=1` and mem's own tests stop), then the caller gives the answer.
 macro_rules! gap {
-    ($name:literal) => {{
-        if crate::strict() {
-            host::stop!($name);
-        }
-        static C: host::Counter = host::Counter::new(concat!($name, " (answered; the run goes on)"));
-        if C.hit() == 1 {
-            host::log!("GAP {}", $name);
-        }
-    }};
+    ($name:literal) => {
+        host::stop!($name, ())
+    };
 }
 
 mod budget;
@@ -59,7 +47,7 @@ pub use budget::set_streamed;
 pub use card::{attach_device, write_only_heaps, WINDOW};
 pub use homes::{clear_home, clear_outer_home, gpu_address, gpu_at, home, home_covering, home_for, set_home, set_outer_home, set_outer_home_filled, set_outer_homes_filled, set_release_later, slow_line, Access, GpuHome};
 pub use pages::{MapEvent, PAGE};
-pub use resources::{resource_made, resource_released, resource_spans, ResourceHome, Span};
+pub use resources::{buffer_made, resource_made, resource_released, resource_spans, ResourceHome, Span};
 pub use residue::graphics_page_sent;
 pub use ring::{chunk_handed, ring_address, ring_flush, ring_home};
 pub use streaming::{on_pool, pool_page, pool_page_number, pool_windows, PoolEvent, PoolView, PoolWindows};

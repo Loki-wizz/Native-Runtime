@@ -4112,7 +4112,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             real = t.into_raw();
             S_OK
         }
-        None => match mem::resource_made(va, len, d.Flags) {
+        None => match if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { mem::buffer_made(va, len, d.Flags) } else { mem::resource_made(va, len, d.Flags) } {
         mem::ResourceHome::Card => {
             let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
             let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
