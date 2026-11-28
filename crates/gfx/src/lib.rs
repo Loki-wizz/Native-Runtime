@@ -4728,18 +4728,14 @@ fn submit(this: usize, game: &[usize]) {
         let upto = submits_upto();
         for &l in game {
             if let Some((f, at)) = pre(l).last_run.lock().unwrap().take() {
-                // A run that was not done in time once is not waited for again (gate6i: 29 lists
-                // each waited 2 s for the same value, 58 s in one frame).
-                static NEVER_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                if f.GetCompletedValue() < at && NEVER_DONE.load(Relaxed) != at {
+                if f.GetCompletedValue() < at {
                     RUN_AGAIN_WAITS.hit();
                     let _part = part(207, "part a list's last run waited for at its submit");
                     // At most 2 s: a run held by a wait the game satisfies after this call would
                     // never end (logged; the PC's error then follows).
                     let ev = windows::Win32::System::Threading::CreateEventW(None, false, false, None).unwrap_or_default();
-                    if f.SetEventOnCompletion(at, ev).is_ok() && windows::Win32::System::Threading::WaitForSingleObject(ev, 200) != WAIT_OBJECT_0 {
-                        NEVER_DONE.store(at, Relaxed);
-                        host::log!("gfx: a list submitted again: its last run (value {at}) not done after 200 ms (not waited for again)");
+                    if f.SetEventOnCompletion(at, ev).is_ok() && windows::Win32::System::Threading::WaitForSingleObject(ev, 2000) != WAIT_OBJECT_0 {
+                        host::log!("gfx: a list submitted again: its last run (value {at}) not done after 2 s");
                     }
                     let _ = CloseHandle(ev);
                 }
