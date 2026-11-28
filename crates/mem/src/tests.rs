@@ -299,3 +299,13 @@ fn the_memory_line_counts_by_kind() {
     assert!(l.contains("card 5000 of 9300 MB budget, 1672 MB of it in none of mem's homes"), "{l}");
     assert!(l.contains("loader word 6000 MB (game's 6236, loader's total 4000)"), "{l}");
 }
+
+/// A card-only commit: no slow-form home before its resource, and the resource goes to the card.
+#[test]
+fn card_only_commit_homes_on_the_card() {
+    let _serial = crate::serial();
+    let c = va(4 << 20, 0x20003000, 0x283, 0x2004);
+    assert!(home(c as u64).is_none(), "no PC-memory home for a card-only commit");
+    let flags = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    assert!(matches!(resources::resource_made(c as u64, 4 << 20, flags), resources::ResourceHome::Card));
+}
