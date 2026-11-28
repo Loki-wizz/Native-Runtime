@@ -535,6 +535,7 @@ unsafe extern "system" fn create_device(_adapter: *mut c_void, _params: *const c
     let w = find_window();
     host::log!("gfx: the game's window is {:?}", w.0);
     present::set_window(w);
+    host::place_game_window(w.0 as usize);
     let o = wrap(Kind::Device, dev);
     // exe: X-112, X-253
     // The game reads this byte: when it is set, the game makes its constant-buffer views and its
@@ -1922,7 +1923,7 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
         }
         if let (Some(d), Some(t)) = (desc.as_ref(), (kind_of(res) == Some(Kind::Resource)).then(|| typed::<ID3D12Resource>(res))) {
             if !view_fits(t, d.ViewDimension.0, false, pre(res).at.load(Relaxed)) {
-                return viewcache::srv(dev, std::ptr::null_mut(), Some(&D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format(d.Format), ..*d }), h);
+                return viewcache::srv(dev, std::ptr::null_mut(), Some(&null_srv(d)), h);
             }
         }
         viewcache::srv(dev, real_of(res), desc.as_ref(), h)
@@ -1969,7 +1970,7 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
         }
         if let (Some(d), Some(t)) = (desc.as_ref(), (kind_of(res) == Some(Kind::Resource)).then(|| typed::<ID3D12Resource>(res))) {
             if !view_fits(t, d.ViewDimension.0, true, pre(res).at.load(Relaxed)) {
-                return viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(d.Format), ..*d }), h);
+                return viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null_uav(d)), h);
             }
         }
         if let Some(null) = uav_on_dropped(real_of(res), desc.as_ref()) {
@@ -2309,10 +2310,17 @@ fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
             (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0, "unordered access"),
             (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0, D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0, "render target"),
         ] {
-            if flags & flag != 0 && !caps::allows(d.Format, depth, need) {
+            // A depth-stencil texture takes neither on a PC whatever its format (Direct3D error
+            // 599 on its allocation, and the game traps on the failure); the console allows both.
+            // ponytail: the flag goes; a view that needs it is a named debug-layer stop, and the
+            // PC form is then a twin colour texture copied to or from the depth one.
+            if flags & flag != 0 && (depth || !caps::allows(d.Format, depth, need)) {
                 caps::dropped(d.Format, what);
                 flags &= !flag;
             }
+        }
+        if depth {
+            flags &= !D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0;
         }
     }
     D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(flags), Layout: pc_layout(d.Dimension, d.Layout), ..*d }
@@ -2710,7 +2718,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
             viewcache::srv(dev, home.resource.as_raw(), Some(&raw_srv(first, n)), h)
         }
         AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, false, addr) => viewcache::srv(dev, t.as_raw(), Some(&v), h),
-        _ => viewcache::srv(dev, std::ptr::null_mut(), Some(&D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format(v.Format), ..v }), h),
+        _ => viewcache::srv(dev, std::ptr::null_mut(), Some(&null_srv(&v)), h),
     }
 }
 
@@ -2758,7 +2766,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             Some(null) => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null), h),
             None => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
         },
-        _ => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(v.Format), ..v }), h),
+        _ => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null_uav(&v)), h),
     }
 }
 
@@ -3464,6 +3472,15 @@ fn raw_span(off: u64, left: u64, bytes: u64) -> (u64, u32, u32) {
     RAW_VIEWS.hit();
     ((off - rem) / 4, (rem + bytes).div_ceil(4).max(1) as u32, rem as u32)
 }
+/// The null view in a game view's shape. A buffer view is the null raw one: the game's buffer
+/// descriptions carry a format and a stride together, which the PC refuses on any view (errors
+/// 28 and 342, and the card then removes the device).
+fn null_srv(v: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    if v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER { raw_srv(0, 0) } else { D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format(v.Format), ..*v } }
+}
+fn null_uav(v: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    if v.ViewDimension == D3D12_UAV_DIMENSION_BUFFER { raw_uav(0, 0) } else { D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(v.Format), ..*v } }
+}
 fn raw_srv(first: u64, n: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
@@ -3527,6 +3544,14 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     // stays in the common layout, and the game's barriers on it are dropped, as for streamed ones.
     let cpu_fed = d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && d.Flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0;
     let layout = if cpu_fed { D3D12_BARRIER_LAYOUT_COMMON } else { layout };
+    // A depth texture the console also lets shaders write (its unordered or target flag went in
+    // `pc_desc1`) cannot start in those layouts on a PC (error 524; the game traps on the failure).
+    let layout = if d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0 && (layout == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS || layout == D3D12_BARRIER_LAYOUT_RENDER_TARGET) {
+        DEPTH_WRITTEN.hit();
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE
+    } else {
+        layout
+    };
     is_streamed |= cpu_fed;
     let hr = match streamed {
         Some(t) => {
@@ -5026,6 +5051,7 @@ pub(crate) fn texture_layout(o: *mut c_void) -> Option<u32> {
     }
 }
 
+static DEPTH_WRITTEN: host::Counter = host::Counter::new("gfx: depth textures the console lets shaders write: unordered or target layouts taken as depth-write (the shader writes do not reach them yet)");
 static ENHANCED_BARRIERS: host::Counter = host::Counter::new("gfx: enhanced barriers (list slot 146)");
 
 /// Diag: once per resource and direction, a barrier with layout 31 on either side, as the game
@@ -5101,7 +5127,21 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 // (in recording order, which the card's order may differ from: so it is not used to
                 // translate, only checked and read by the present).
                 let (gb, ga) = (e[2] as u32, (e[2] >> 32) as u32);
-                let (before, after) = (console_layout(gb), console_layout(ga));
+                let (mut before, mut after) = (console_layout(gb), console_layout(ga));
+                // The same depth textures: a barrier into or out of the unordered or target layout
+                // names depth-write on that side (sync all, access and layout depth-stencil write).
+                // ponytail: the shader writes the console makes there do not reach the texture; the
+                // PC form is a twin colour texture copied into the depth one (lane C).
+                if [before, after].iter().any(|&l| l == 2 || l == 3) && unsafe { ID3D12Resource::from_raw_borrowed(&real_of(o)) }.is_some_and(|r| unsafe { r.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0) {
+                    DEPTH_WRITTEN.hit();
+                    for (side, l) in [(0u32, &mut before), (32, &mut after)] {
+                        if *l == 2 || *l == 3 {
+                            *l = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32;
+                            e[0] = e[0] & !(0xffff_ffffu64 << side) | (D3D12_BARRIER_SYNC_ALL.0 as u64) << side;
+                            e[1] = e[1] & !(0xffff_ffffu64 << side) | (D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u64) << side;
+                        }
+                    }
+                }
                 if gb == 31 && texture_layout(o).is_some_and(|l| l != before) {
                     LAYOUT_DISAGREES.hit();
                     if LAYOUT_DISAGREES.get() <= 8 {

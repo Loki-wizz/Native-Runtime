@@ -690,6 +690,7 @@ fn global(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String
 /// inferred: the order is D3D's Gather order, (x0, y1), (x1, y1), (x1, y0), (x0, y0); the guide
 /// gives none.
 /// A filtered 3D sample weights the eight texels around (u, v, w) * size - 0.5 the same way.
+/// 1D (DIM 0): image_load only, x alone, row 0 of the surface. D16: [`put_mimg`].
 /// Refused: aniso and mixed mag/min filters, bilinear compare (PCF), mip levels
 /// other than 0, other dimensions, offsets, bias, derivatives, A16 (but a 2D image_load's), D16,
 /// TFE, LWE.
@@ -710,7 +711,10 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
     // last array slice (table 45). inferred: slices are stored one after another, as 3D's.
     let three = dim == 2;
     let array = dim == 5;
-    if !(dim == 1 || (three || array && load) && !r128 && !gather) || i.f(16, 16) == 1 || i.f(17, 17) == 1 || a16 && (!load || three || i.f(2, 1) > 0) || i.f(63, 63) == 1 {
+    // 1D (DIM 0): image_load only, address x alone (table 42); it reads row 0.
+    let one = dim == 0;
+    let d16 = i.f(63, 63) == 1;
+    if !(dim == 1 || one && load || (three || array && load) && !r128 && !gather) || i.f(16, 16) == 1 || i.f(17, 17) == 1 || a16 && (!load || three || i.f(2, 1) > 0) || d16 && gather {
         return refuse(format!("dimension {dim} (2D, or 3D or a 2D-array load with a 256-bit T#), or TFE, LWE, A16 (but a 2D image_load's) or D16"));
     }
     if gather && dmask.count_ones() != 1 {
@@ -728,6 +732,16 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
         addr.extend((1..8).map(|k| a0 + k));
     }
     let t = |k: u32| w.s[(srsrc + k) as usize] as u64;
+    // 8.1.x: "A resource set to all zeros acts as an unbound texture or buffer (return
+    // 0,0,0,0)": each DMASK component reads 0, whatever the sampler.
+    if (0..if r128 { 4 } else { 8 }).all(|k| t(k) == 0) {
+        let exec = w.exec();
+        let n = if gather { 4 } else { dmask.count_ones() as usize };
+        for lane in (0..w.lanes as usize).filter(|l| exec >> l & 1 == 1) {
+            put_mimg(w, lane, vdata, &vec![0; n], d16, true, false);
+        }
+        return Ok(());
+    }
     let tq = t(0) | t(1) << 32;
     let tq2 = t(2) | t(3) << 32;
     let base = (tq & 0xff_ffff_ffff) << 8;
@@ -794,20 +808,12 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
             Ok(c)
         };
         let (x, y, z) = if load {
-            let (x, y) = if a16 { let v = w.v[addr[0]][lane]; (v & 0xffff, v >> 16) } else { (w.v[addr[0]][lane], w.v[addr[1]][lane]) };
+            let (x, y) = if a16 { let v = w.v[addr[0]][lane]; (v & 0xffff, if one { 0 } else { v >> 16 }) } else { (w.v[addr[0]][lane], if one { 0 } else { w.v[addr[1]][lane] }) };
             let z = if three || array { w.v[addr[2]][lane] } else { 0 };
             // inferred: the guide gives no value for an address past the surface; it reads 0 in
             // every component, D3D's rule for an out-of-bounds Load (the HLSL side's).
             if x as u64 >= width || y as u64 >= height || z as u64 >= depth {
-                let mut v = vdata;
-                for k in 0..4 {
-                    if dmask >> k & 1 == 1 {
-                        w.v[v][lane] = 0;
-                        w.approx[v] &= !(1 << lane);
-                        w.filtered[v] &= !(1 << lane);
-                        v += 1;
-                    }
-                }
+                put_mimg(w, lane, vdata, &vec![0; dmask.count_ones() as usize], d16, true, false);
                 continue;
             }
             (x as i64, y as i64, z as i64)
@@ -884,17 +890,36 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
             c = [if pass { 0x3f80_0000 } else { 0 }; 4];
         }
         let sel = swizzle(c)?;
-        let mut v = vdata;
-        for k in 0..4 {
-            if dmask >> k & 1 == 1 {
-                w.v[v][lane] = sel[k];
-                w.approx[v] &= !(1 << lane);
-                w.filtered[v] = w.filtered[v] & !(1 << lane) | (bilinear as u64) << lane;
-                v += 1;
-            }
-        }
+        let vals: Vec<u32> = (0..4).filter(|k| dmask >> k & 1 == 1).map(|k| sel[k]).collect();
+        put_mimg(w, lane, vdata, &vals, d16, matches!(kind, Kind::Uint | Kind::Sint) && !pcf, bilinear);
     }
     Ok(())
+}
+
+/// An image instruction's results for one lane: the DMASK components from VGPR `vdata` on, one
+/// per VGPR, or with D16 (8.2 DMASK, the D16 field) two per VGPR, the first in bits 15:0;
+/// float and normalized data as f16 (inferred: round to nearest even, as the buffer forms),
+/// integers their low 16 bits. inferred: an odd last component leaves its VGPR's high half as it
+/// was (as buffer D16 loads). `filtered`: the values are a filter's (compared within a
+/// tolerance).
+fn put_mimg(w: &mut Wave, lane: usize, vdata: usize, vals: &[u32], d16: bool, ints: bool, filtered: bool) {
+    let mut set = |w: &mut Wave, v: usize, x: u32| {
+        w.v[v][lane] = x;
+        w.approx[v] &= !(1 << lane);
+        w.filtered[v] = w.filtered[v] & !(1 << lane) | (filtered as u64) << lane;
+    };
+    if !d16 {
+        for (k, &x) in vals.iter().enumerate() {
+            set(w, vdata + k, x);
+        }
+        return;
+    }
+    let h = |x: u32| if ints { x & 0xffff } else { f64_to_f16(f32::from_bits(x) as f64) };
+    for k in (0..vals.len()).step_by(2) {
+        let v = vdata + k / 2;
+        let x = if k + 1 < vals.len() { h(vals[k]) | h(vals[k + 1]) << 16 } else { w.v[v][lane] & 0xffff_0000 | h(vals[k]) };
+        set(w, v, x);
+    }
 }
 
 /// `(x >> off[4:0]) & ((1 << width) - 1)`, sign-extended from `width` when `signed`. The
@@ -1961,6 +1986,13 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             // inferred for the four mad forms: product rounded, then the sum.
             "v_mad_f32" => fres(ftz(fa(0)? * fa(1)?) + fa(2)?),
             "v_fma_f32" => fres(fa(0)?.mul_add(fa(1)?, fa(2)?)),
+            // V_FMA_LEGACY_F32 (VOP3 320) and V_FMAC_LEGACY_F32 (VOP2 6): "DX9 rules, 0.0 * x
+            // = 0.0", else fused (inferred: the product of a zero is +0.0 before the add).
+            "v_fma_legacy_f32" | "v_fmac_legacy_f32" => {
+                let (a, b) = (fa(0)?, fa(1)?);
+                let c = if name == "v_fma_legacy_f32" { fa(2)? } else { ftz(f32::from_bits(w.v[dst as usize][lane])) };
+                fres(if a == 0.0 || b == 0.0 { 0.0 + c } else { a.mul_add(b, c) })
+            }
             "v_mac_f32" => fres(ftz(fa(0)? * fa(1)?) + ftz(f32::from_bits(w.v[dst as usize][lane]))),
             "v_fmac_f32" => fres(fa(0)?.mul_add(fa(1)?, ftz(f32::from_bits(w.v[dst as usize][lane])))),
             "v_madmk_f32" => fres(ftz(fa(0)? * lit()) + fa(1)?),

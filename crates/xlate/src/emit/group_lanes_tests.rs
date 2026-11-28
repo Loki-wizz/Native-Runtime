@@ -172,6 +172,9 @@ fn the_group_form_takes_the_listed_programs() {
             Err(e) => format!("refused: {e}"),
             Ok(s) => {
                 eprintln!("{key}: translated, {} bytes of DXIL", s.dxil.len());
+                if let Ok(d) = std::env::var("LANEH_DUMP") {
+                    let _ = std::fs::write(format!(r"{d}\{key}.dxil"), &s.dxil);
+                }
                 let valid = v.as_mut().map(|v| v.validate(&mut s.dxil.clone()).map_err(|e| format!("{e:?}")));
                 match (valid, &host) {
                     (Some(Err(e)), _) => format!("invalid: {}", e.chars().take(120).collect::<String>()),

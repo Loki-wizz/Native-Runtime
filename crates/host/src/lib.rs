@@ -25,6 +25,7 @@ pub mod inflate;
 pub mod meter;
 pub mod paths;
 mod overlay;
+pub use overlay::place_game_window;
 mod pe;
 pub mod stills;
 mod timer;

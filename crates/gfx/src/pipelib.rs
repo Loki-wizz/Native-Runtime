@@ -293,7 +293,8 @@ unsafe impl Send for Lib {}
 /// The library; its lock is the one store and serialize share.
 static LIB: Mutex<Option<Lib>> = Mutex::new(None);
 
-const MAGIC: &[u8; 8] = b"VICTPLB2";
+// 3: streams stored with their padding zeroed (a library of 2 holds leftovers that refuse loads).
+const MAGIC: &[u8; 8] = b"VICTPLB3";
 
 /// This machine's header: magic, adapter vendor, device, subsystem, revision, driver version.
 fn header(dev: &ID3D12Device) -> [u8; 64] {
@@ -448,6 +449,14 @@ pub(crate) fn graphics(stream: &mut [u8], make: impl FnOnce(&D3D12_PIPELINE_STAT
         UNKEYED.hit();
         return make(&desc);
     };
+    // The bytes no field owns, zeroed in what Direct3D 12 sees too: a library compares the whole
+    // stream at a load, so one pipeline stored with one stack's leftovers refused every later
+    // stream of the same key (2,636 of gate4b's descriptions were such twins).
+    if stream.len() >= 0x2b0 {
+        for r in padding() {
+            stream[r].fill(0);
+        }
+    }
     if !prebuilding() {
         asked(key, &row, &programs);
     }
@@ -463,6 +472,7 @@ pub(crate) fn graphics(stream: &mut [u8], make: impl FnOnce(&D3D12_PIPELINE_STAT
         _ => {
             let p = make(&desc)?;
             MADE.hit();
+            made_in_prebuild(key);
             store(key, &p);
             p
         }
@@ -497,6 +507,7 @@ pub(crate) fn compute(desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC, cs: &[u8], make:
         _ => {
             let p = make(desc)?;
             MADE.hit();
+            made_in_prebuild(key);
             store(key, &p);
             p
         }
@@ -753,6 +764,14 @@ fn prebuilding() -> bool {
     PREBUILDING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The keys the prebuild made (not loaded): written beside the library as `prebuild-made.txt`.
+static PREBUILD_MADE: Mutex<Vec<u128>> = Mutex::new(Vec::new());
+fn made_in_prebuild(key: u128) {
+    if prebuilding() {
+        PREBUILD_MADE.lock().unwrap().push(key);
+    }
+}
+
 /// One recorded description (`<run>.pipelines.tsv`, programs.rs `describe`): the game's stream
 /// with its pointers zeroed, each stage's container (name, digest, hash), the input layout.
 struct Description {
@@ -837,7 +856,7 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
         cache.lock().unwrap().insert(hash.to_string(), c.clone());
         c
     };
-    let (made0, loaded0, unkeyed0) = (MADE.get(), LOADED.get(), UNKEYED.get());
+    let (made0, loaded0, unkeyed0, miss0) = (MADE.get(), LOADED.get(), UNKEYED.get(), LOAD_MISSES.get());
     let (built, refused, no_container) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     let next = AtomicUsize::new(0);
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -892,17 +911,20 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
         }
     });
     let build_s = t1.elapsed().as_secs_f64();
+    let made_keys: String = PREBUILD_MADE.lock().unwrap().iter().map(|k| hex(*k) + "
+").collect();
+    let _ = std::fs::write(dir().join("prebuild-made.txt"), made_keys);
     let t2 = std::time::Instant::now();
     flush();
     let flush_s = t2.elapsed().as_secs_f64();
     let held = LIB.lock().unwrap().as_ref().map_or(0, |l| l.held.len());
     let size = LIB.lock().unwrap().as_ref().and_then(|l| std::fs::metadata(lib_file(&l.header)).ok()).map_or(0, |m| m.len());
-    let (made, loaded, unkeyed) = (MADE.get() - made0, LOADED.get() - loaded0, UNKEYED.get() - unkeyed0);
+    let (made, loaded, unkeyed, misses) = (MADE.get() - made0, LOADED.get() - loaded0, UNKEYED.get() - unkeyed0, LOAD_MISSES.get() - miss0);
     let marks = std::mem::take(marks.get_mut().unwrap());
     let per_k: Vec<String> = marks.windows(2).map(|w| format!("{:.1}", w[1].1 - w[0].1)).collect();
     PREBUILDING.store(false, Relaxed);
     format!(
-        "prebuild: {} descriptions from {} lists on {workers} threads, engine cache {}\n  built {} (made {made}, loaded from the library {loaded}), refused {}, container missing {}, unkeyed {unkeyed}\n  build {build_s:.1} s ({:.1} s per thousand), library write {flush_s:.1} s, total {:.1} s\n  library: {held_before} keys before, {held} after, {:.1} MB\n  seconds per thousand, in order: {}",
+        "prebuild: {} descriptions from {} lists on {workers} threads, engine cache {}\n  built {} (made {made}, loaded from the library {loaded}), refused {}, container missing {}, unkeyed {unkeyed}, held but refused at load {misses}\n  build {build_s:.1} s ({:.1} s per thousand), library write {flush_s:.1} s, total {:.1} s\n  library: {held_before} keys before, {held} after, {:.1} MB\n  seconds per thousand, in order: {}",
         rows.len(),
         lists.len(),
         crate::engine::dir().display(),

@@ -82,6 +82,9 @@ struct Bind {
     cbv: bool,
     /// A buffer descriptor's stride (its V# word 1 bits 29:16; 0 raw).
     stride: u32,
+    /// The engine compare: this texture's view type where the engine's program views
+    /// textures of one access as two kinds (from the lifted record, [`engine_textures`]).
+    view: String,
     table: u32,
     dword: u32,
     addr: u64,
@@ -139,7 +142,7 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
             let uav = matches!(x, Param::Uav { .. });
             let bytes = if uav { vec![0; SIZE] } else { pattern(n, SIZE, ints) };
             // A root view's Bind: table u32::MAX, dword = its parameter index.
-            binds.push(Bind { typed: false, cbv: false, stride: 0, table: u32::MAX, dword: k as u32, addr: at(n), bytes: bytes.clone(), texture: false, uav });
+            binds.push(Bind { typed: false, cbv: false, stride: 0, view: String::new(), table: u32::MAX, dword: k as u32, addr: at(n), bytes: bytes.clone(), texture: false, uav });
             mem.map(at(n), bytes);
             set(&mut user, base + off as usize, at(n) as u32)?;
             set(&mut user, base + off as usize + 1, (at(n) >> 32) as u32)?;
@@ -160,7 +163,7 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
             // A 2D image: T# base / 256, format 77 (32_32_32_32 float), TEX x TEX, dst_sel XYZW,
             // linear (as lane F's check).
             let px = pattern(n, 16 * (TEX * TEX) as usize, false);
-            binds.push(Bind { typed: false, cbv: false, stride: 0, table: b.table, dword: b.dword, addr: at(n), bytes: px.clone(), texture: true, uav: b.kind == 0x303 });
+            binds.push(Bind { typed: false, cbv: false, stride: 0, view: String::new(), table: b.table, dword: b.dword, addr: at(n), bytes: px.clone(), texture: true, uav: b.kind == 0x303 });
             mem.map(at(n), px);
             let (b8, m) = (at(n) >> 8, TEX - 1);
             let q0 = b8 | 77 << 52 | (m & 3) << 62;
@@ -169,7 +172,7 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
         } else {
             let x = if b.kind == 0x303 { vec![0; SIZE] } else { pattern(n, SIZE, ints) };
             let typed = typed.contains(&(b.table, b.dword));
-            binds.push(Bind { typed, cbv: b.kind == 0x302, stride: 0, table: b.table, dword: b.dword, addr: at(n), bytes: x.clone(), texture: false, uav: b.kind == 0x303 });
+            binds.push(Bind { typed, cbv: b.kind == 0x302, stride: 0, view: String::new(), table: b.table, dword: b.dword, addr: at(n), bytes: x.clone(), texture: false, uav: b.kind == 0x303 });
             mem.map(at(n), x);
             let d: Vec<u32> = if typed && heap {
                 // The engine's typed views (four 32-bit floats): stride 16, SIZE / 16 records,
@@ -908,14 +911,18 @@ fn make_view(w: &Warp, b: &Bind, s: u32, ty: &str, keep: &mut Vec<ID3D12Resource
             keep.push(r);
             f
         }
-        "Texture2D" | "Texture3D" | "Texture2DArray" | "RWTexture2D" | "RWTexture3D" | "RWTexture2DArray" if b.texture => {
+        // A 1D view: row 0 of the console's 2D texture (inferred: the console's 1D read at x
+        // reads the texel a 2D read at (x, 0) does).
+        "Texture1D" | "Texture2D" | "Texture3D" | "Texture2DArray" | "RWTexture2D" | "RWTexture3D" | "RWTexture2DArray" if b.texture => {
             let rw = base_ty.starts_with("RW");
             let three = base_ty.ends_with("3D");
             let array = base_ty.ends_with("Array");
+            let one = base_ty.ends_with("1D");
+            let rows = if one { 1 } else { TEX as u32 };
             let desc = D3D12_RESOURCE_DESC {
-                Dimension: if three { D3D12_RESOURCE_DIMENSION_TEXTURE3D } else { D3D12_RESOURCE_DIMENSION_TEXTURE2D },
+                Dimension: if three { D3D12_RESOURCE_DIMENSION_TEXTURE3D } else if one { D3D12_RESOURCE_DIMENSION_TEXTURE1D } else { D3D12_RESOURCE_DIMENSION_TEXTURE2D },
                 Width: TEX,
-                Height: TEX as u32,
+                Height: rows,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
                 Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
@@ -929,7 +936,7 @@ fn make_view(w: &Warp, b: &Bind, s: u32, ty: &str, keep: &mut Vec<ID3D12Resource
                 w.dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tx).map_err(|e| format!("texture: {e}"))?;
                 let tx = tx.unwrap();
                 let (src, _) = w.buffer(&b.bytes, b.bytes.len() as u64, false);
-                let foot = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, Width: TEX as u32, Height: TEX as u32, Depth: 1, RowPitch: 16 * TEX as u32 } };
+                let foot = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, Width: TEX as u32, Height: rows, Depth: 1, RowPitch: 16 * TEX as u32 } };
                 let from = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&src), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: foot } };
                 let to = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&tx), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
                 w.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
@@ -951,7 +958,9 @@ fn make_view(w: &Warp, b: &Bind, s: u32, ty: &str, keep: &mut Vec<ID3D12Resource
                     keep.push(src);
                     gfx::uav_facts(Some(desc), Some(&vd))
                 } else {
-                    let vd = if three {
+                    let vd = if one {
+                        D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1D, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture1D: D3D12_TEX1D_SRV { MipLevels: 1, ..Default::default() } } }
+                    } else if three {
                         D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() } } }
                     } else if array {
                         D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() } } }
@@ -1410,18 +1419,28 @@ fn heap_kinds(disassembly: &str) -> std::collections::BTreeSet<(u32, bool)> {
 /// parameter index in space 1, static samplers s<n> space0. Raw buffer views and RGBA32F 2D
 /// images only: a program making any other kind of heap view is refused (not bound yet).
 /// How the engine's program `dis` (its disassembly) views heap buffers, for (SRVs, UAVs): 0
-/// raw, 1 typed, 2 both (which binding is which: [`engine_typed`]); any kind other than raw,
-/// typed, constant buffer, 2D texture or sampler is refused (not bound yet).
-fn engine_kinds(dis: &str) -> Result<(u8, u8), String> {
+/// raw, 1 typed, 2 both (which binding is which: [`engine_typed`]); and its textures, for
+/// (SRVs, UAVs): the one kind of each (2D, 3D or 2D array; a program viewing textures of one
+/// access as two kinds is refused); any other kind is refused (not bound yet).
+fn engine_kinds(dis: &str) -> Result<(u8, u8, [&'static str; 2]), String> {
     let k = heap_kinds(dis);
+    let mut tex = ["Texture2D", "Texture2D"];
+    for uav in [false, true] {
+        let kinds: Vec<u32> = k.iter().filter(|x| x.1 == uav && matches!(x.0, 1 | 2 | 4 | 7)).map(|x| x.0).collect();
+        if uav && kinds.contains(&1) {
+            return Err("a 1D UAV texture (not bound yet)".into());
+        }
+        tex[uav as usize] = match kinds.first() {
+            _ if kinds.len() > 1 => "mixed", Some(1) => "Texture1D", Some(4) => "Texture3D", Some(7) => "Texture2DArray", _ => "Texture2D" };
+    }
     let state = |uav| match (k.contains(&(10, uav)), k.contains(&(11, uav))) { (true, true) => 2, (true, false) => 1, _ => 0 };
     // 2 Texture2D, 10 TypedBuffer, 11 RawBuffer, 13 CBuffer, 14 Sampler (the heap samplers:
     // point and wrap, as zero S#s).
-    if let Some(k) = k.iter().copied().find(|&(k, _)| ![2, 10, 11, 13, 14].contains(&k)) {
+    if let Some(k) = k.iter().copied().find(|&(k, _)| ![1, 2, 4, 7, 10, 11, 13, 14].contains(&k)) {
         let name = ["invalid", "Texture1D", "Texture2D", "Texture2DMS", "Texture3D", "TextureCube", "Texture1DArray", "Texture2DArray", "Texture2DMSArray", "TextureCubeArray", "TypedBuffer", "RawBuffer", "StructuredBuffer", "CBuffer", "Sampler", "TBuffer", "RTAccelerationStructure"].get(k.0 as usize).copied().unwrap_or("another kind");
         return Err(format!("a heap view of DXIL resource kind {name}{} (not bound yet)", if k.1 { " UAV" } else { "" }));
     }
-    Ok((state(false), state(true)))
+    Ok((state(false), state(true), tex))
 }
 
 /// The buffer bindings (layout table, dword) the engine views typed, from [`engine_kinds`]: all
@@ -1429,7 +1448,7 @@ fn engine_kinds(dis: &str) -> Result<(u8, u8), String> {
 /// writes typed (`amd_fmt`: a `buffer_load/store_format` takes its descriptor's format, which
 /// the engine reads through a typed view; inferred that the record and the container's program
 /// use the same bindings so).
-fn engine_typed(key: &str, p: &shader::store::Program, env: &shader::lift::Env, kinds: (u8, u8)) -> Vec<(u32, u32)> {
+fn engine_typed(key: &str, p: &shader::store::Program, env: &shader::lift::Env, kinds: (u8, u8, [&str; 2])) -> Vec<(u32, u32)> {
     let lifted = if kinds.0 == 2 || kinds.1 == 2 { shader::lift::lift_with(key, p, env).ok().map(|l| typed_views(&l, env)) } else { None };
     shader::layout::parse(&p.layout).bindings.iter().filter(|b| b.dwords < 8).filter(|b| {
         let k = match b.kind { 0x300 => kinds.0, 0x303 => kinds.1, _ => 0 };
@@ -1439,7 +1458,22 @@ fn engine_typed(key: &str, p: &shader::store::Program, env: &shader::lift::Env, 
 
 /// `twin`: the bytes of a mesh compute twin's output (root UAV MESH_TWIN_UAV), read back as
 /// address u64::MAX.
-fn on_warp_engine(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], binds: &[Bind], twin: Option<u64>) -> Result<Vec<(u64, Vec<u8>)>, String> {
+/// Where the engine's program views textures of one access as two kinds ([`engine_kinds`]'s
+/// "mixed"): each texture binding's (layout table, dword) view type as the record's lifted
+/// program declares it (inferred: the container's program views them so too).
+fn engine_textures(key: &str, p: &shader::store::Program, env: &shader::lift::Env, kinds: &(u8, u8, [&str; 2])) -> Result<HashMap<(u32, u32), String>, String> {
+    if !kinds.2.contains(&"mixed") {
+        return Ok(HashMap::new());
+    }
+    let l = shader::lift::lift_with(key, p, env).map_err(|_| "textures viewed as two kinds, and the record does not lift".to_string())?;
+    let rs = env.rootsig.as_ref().ok_or("no root signature")?;
+    let tables: Vec<&Vec<(shader::rootsig::Range, u32)>> = rs.params.iter().filter_map(|x| if let Param::Table { ranges, .. } = x { Some(ranges) } else { None }).collect();
+    let view_tables: Vec<usize> = (0..tables.len()).filter(|&t| !tables[t].iter().all(|r| r.0 == shader::rootsig::Range::Sampler)).collect();
+    Ok(l.views.iter().filter(|v| v.ty.contains("Texture")).filter_map(|v| Some(((*view_tables.get(v.table)? as u32, 8 * v.index), v.ty.clone()))).collect())
+}
+
+/// `tex`: the kind of the engine's texture views, SRV and UAV ([`engine_kinds`]).
+fn on_warp_engine(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], binds: &[Bind], twin: Option<u64>, tex: [&str; 2]) -> Result<Vec<(u64, Vec<u8>)>, String> {
     if !hs.root_cbvs.is_empty() {
         return Err("a root CBV (not bound yet)".into());
     }
@@ -1452,9 +1486,13 @@ fn on_warp_engine(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], bind
         if s >= SLOTS {
             return Err("a view past the check's heap".into());
         }
+        let rw = format!("RW{}", tex[1]);
         let ty = match (b.texture, b.uav, b.cbv, b.typed) {
-            (true, false, ..) => "Texture2D",
-            (true, true, ..) => "RWTexture2D",
+            (true, ..) if !b.view.is_empty() => b.view.as_str(),
+            (true, false, ..) if tex[0] == "mixed" => return Err("a texture the lifted record does not view, of a program viewing two kinds".into()),
+            (true, true, ..) if tex[1] == "mixed" => return Err("a texture the lifted record does not view, of a program viewing two kinds".into()),
+            (true, false, ..) => tex[0],
+            (true, true, ..) => rw.as_str(),
             (false, _, true, _) => "CBuffer",
             (false, false, _, true) => "Typed4",
             (false, true, _, true) => "RWTyped4",
@@ -1671,7 +1709,7 @@ fn the_engines_compute_programs_agree_with_the_reference() {
         translated += 1;
         let kinds = match dxc.disassemble(&hs.dxil).map_err(|e| format!("disassembly: {e}")).and_then(|d| engine_kinds(&d)) {
             Ok(k) => k,
-            Err(e) => { no(reason(&e)); continue }
+            Err(e) => { no(e); continue }
         };
         // The buffer bindings the engine views typed: their console descriptors typed too.
         let typed = engine_typed(key, &p, env, kinds);
@@ -1741,7 +1779,12 @@ fn the_engines_compute_programs_agree_with_the_reference() {
         if std::env::var_os("VICTORY_COMPARE_TRACE").is_some() {
             eprintln!("engine on WARP: {key}");
         }
-        let pc = match on_warp_engine(&mut w, &hs, &cuser, &binds, None) {
+        let mut binds = binds;
+        match engine_textures(key, &p, env, &kinds) {
+            Ok(m) => binds.iter_mut().filter(|b| b.texture).for_each(|b| b.view = m.get(&(b.table, b.dword)).cloned().unwrap_or_default()),
+            Err(e) => { no(e); continue }
+        }
+        let pc = match on_warp_engine(&mut w, &hs, &cuser, &binds, None, kinds.2) {
             Ok(x) => x,
             Err(e) => { no(reason(&e)); continue }
         };
@@ -1875,7 +1918,8 @@ fn the_engines_mesh_programs_agree_with_the_reference() {
     let mut w = Warp::new();
     let one = std::env::var("VICTORY_COMPUTE_KEY").ok();
     let only: Option<usize> = std::env::var("VICTORY_COMPUTE_LIMIT").ok().and_then(|v| v.parse().ok());
-    let (mut translated, mut ran, mut both, mut same_out) = (0usize, 0usize, 0usize, 0usize);
+    let (mut translated, mut ran, mut both, mut same_out, mut half_rows) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut record_stops, mut record_differ): (BTreeMap<String, usize>, BTreeMap<String, usize>) = Default::default();
     let (mut agree, mut near, mut disagree, mut unchecked): (Vec<String>, Vec<(String, String)>, Vec<(String, String)>, BTreeMap<String, Vec<String>>) = Default::default();
     for key in keys.iter().filter(|k| one.as_ref().is_none_or(|o| o == *k)).take(only.unwrap_or(usize::MAX)) {
         let mut no = |r: String| unchecked.entry(r).or_default().push(key.clone());
@@ -1890,7 +1934,7 @@ fn the_engines_mesh_programs_agree_with_the_reference() {
         translated += 1;
         let kinds = match dxc.disassemble(&hs.dxil).map_err(|e| format!("disassembly: {e}")).and_then(|d| engine_kinds(&d)) {
             Ok(k) => k,
-            Err(e) => { no(reason(&e)); continue }
+            Err(e) => { no(e); continue }
         };
         let typed = engine_typed(key, &p, env, kinds);
         let cprog = xlate::Container::parse(&container).ok().and_then(|c| xlate::native::native_programs(c.part(xlate::FourCC::DXIL)?.data).ok()).and_then(|v| v.into_iter().find(|n| n.stage == xlate::native::HwStage::Ms));
@@ -1928,17 +1972,26 @@ fn the_engines_mesh_programs_agree_with_the_reference() {
                 }
             }
         }
+        if got.is_none() && one.is_some() {
+            eprintln!("{key}: {why}");
+        }
         let Some(((_, c), user, binds, mem0)) = got else { no(format!("the group runner stops on the container's program: {}", reason(&why))); continue };
         ran += 1;
         // User data dword i is SGPR 8 + i in a mesh program (xlate HwStage::user_sgpr).
         let udata: Vec<u32> = user.iter().skip(8).copied().collect();
-        let rows = lay.rows.len() as u64;
+        // The twin's rows per vertex: the highest signature row + 1 (xlate twin_store).
+        let rows = lay.rows.iter().map(|r| r.2 as u64 + 1).max().unwrap_or(0);
         let tri0 = 16 + lay.max_vertices as u64 * rows * 16;
         let bytes = tri0 + lay.max_primitives as u64 * 16;
         if std::env::var_os("VICTORY_COMPARE_TRACE").is_some() {
             eprintln!("engine mesh on WARP: {key}");
         }
-        let pc = match on_warp_engine(&mut w, &hs, &udata, &binds, Some(bytes)) {
+        let mut binds = binds;
+        match engine_textures(key, &p, env, &kinds) {
+            Ok(m) => binds.iter_mut().filter(|b| b.texture).for_each(|b| b.view = m.get(&(b.table, b.dword)).cloned().unwrap_or_default()),
+            Err(e) => { no(e); continue }
+        }
+        let pc = match on_warp_engine(&mut w, &hs, &udata, &binds, Some(bytes), kinds.2) {
             Ok(x) => x,
             Err(e) => { no(reason(&e)); continue }
         };
@@ -1949,18 +2002,23 @@ fn the_engines_mesh_programs_agree_with_the_reference() {
             no("the console's counts are above the engine's maxima".into());
             continue;
         }
-        let mut param = 0u32;
-        for (k, (sem, _, _)) in lay.rows.iter().enumerate() {
-            let console = if sem == "SV_POSITION" {
-                Some(&c.pos)
-            } else {
-                param += 1;
-                c.params.get(&(param - 1))
-            };
+        // Each console export to its signature row: the position (pos0) to SV_POSITION's row,
+        // `exp param<n>` to its MeshIo row (per-vertex only: param bit 7 clear). 16-bit rows
+        // (fp16) are set aside and counted: how the twin stores them is lane G's to say.
+        let mut sources: Vec<(u32, String, &Vec<[u32; 4]>)> = vec![];
+        if let Some(r) = lay.rows.iter().find(|r| r.0 == "SV_POSITION") {
+            sources.push((r.2, "SV_POSITION".into(), &c.pos));
+        }
+        for o in mio.outputs.iter().filter(|o| o.param & 0x80 == 0) {
+            match c.params.get(&(o.param as u32)) {
+                Some(v) if !o.fp16 => sources.push((o.row as u32, format!("param {}", o.param), v)),
+                _ => half_rows += 1,
+            }
+        }
+        for (k, what, console) in &sources {
             for i in 0..c.verts as u64 {
                 for j in 0..4u64 {
-                    let y = console.map_or(0, |v| v[i as usize][j as usize]);
-                    words.push((format!("vertex {i} {sem} row {k}.{}", ["x", "y", "z", "w"][j as usize]), y, word(16 + (i * rows + k as u64) * 16 + 4 * j)));
+                    words.push((format!("vertex {i} {what} row {k}.{}", ["x", "y", "z", "w"][j as usize]), console[i as usize][j as usize], word(16 + (i * rows + *k as u64) * 16 + 4 * j)));
                 }
             }
         }
@@ -1989,15 +2047,30 @@ fn the_engines_mesh_programs_agree_with_the_reference() {
             Some(d) => disagree.push((key.clone(), format!("{d} ({count} words)"))),
         }
         // (b) the record's mesh program from the same inputs.
-        if let Ok(o) = group::mesh_waves(64, nt_of(env), 0, &user).and_then(|wv| group::run_group(&rcode, wv, MESH_LDS, mem0, 2_000_000)).and_then(|g| group::mesh_outputs(&g)) {
-            both += 1;
-            same_out += (o == c) as usize;
+        match group::mesh_waves(64, nt_of(env), 0, &user).and_then(|wv| group::run_group(&rcode, wv, MESH_LDS, mem0, 2_000_000)).and_then(|g| group::mesh_outputs(&g)) {
+            Ok(o) => {
+                both += 1;
+                if o == c {
+                    same_out += 1;
+                } else {
+                    let what = if (o.verts, o.prims) != (c.verts, c.prims) { format!("counts {} {} against {} {}", o.verts, o.prims, c.verts, c.prims) } else if o.pos != c.pos { "positions".into() } else if o.tris != c.tris { "primitives".into() } else { "parameters".into() };
+                    *record_differ.entry(what).or_default() += 1;
+                }
+            }
+            Err(e) => *record_stops.entry(reason(&e)).or_default() += 1,
         }
     }
     let compared = agree.len() + near.len() + disagree.len();
     eprintln!("engine mesh compare over {} scene mesh programs: translated {translated}, the container's program runs to its end {ran}, compared {compared}", keys.len());
     eprintln!("  (a) engine against the container's program: agrees {}, within {ULPS} ulps {}, disagrees {}", agree.len(), near.len(), disagree.len());
     eprintln!("  (b) container's program against the record's: same outputs {same_out} of {both}");
+    eprintln!("  16-bit output rows set aside (not compared): {half_rows}");
+    for (r, n) in &record_differ {
+        eprintln!("  {n:5}  container and record outputs differ in {r}");
+    }
+    for (r, n) in &record_stops {
+        eprintln!("  {n:5}  the record's program stops: {r}");
+    }
     for (k, d) in &near {
         eprintln!("  within {ULPS} ulps {k}: {d}");
     }

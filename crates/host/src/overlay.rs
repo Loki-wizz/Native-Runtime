@@ -19,6 +19,8 @@ extern "system" {
     fn GetClientRect(w: usize, r: *mut [i32; 4]) -> i32;
     fn FillRect(dc: usize, r: *const [i32; 4], brush: usize) -> i32;
     fn DrawTextW(dc: usize, text: *const u16, n: i32, r: *mut [i32; 4], format: u32) -> i32;
+    fn SystemParametersInfoW(action: u32, n: u32, p: *mut [i32; 4], f: u32) -> i32;
+    fn SetWindowPos(w: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
 }
 #[link(name = "gdi32", kind = "raw-dylib")]
 extern "system" {
@@ -115,4 +117,22 @@ pub(crate) fn show(line: &str) {
     }
     *TEXT.lock().unwrap_or_else(|e| e.into_inner()) = line.to_string();
     unsafe { InvalidateRect(w, std::ptr::null(), 0) };
+}
+
+/// The game's window on the right half of the desktop's work area, where the owner watches runs
+/// (`VICTORY_WINDOW=asis` leaves it where the game put it). Asynchronous: the window's own thread
+/// moves it when it next reads its messages, so the caller never waits on the game.
+pub fn place_game_window(w: usize) {
+    if w == 0 || std::env::var_os("VICTORY_WINDOW").is_some_and(|v| v == "asis") {
+        return;
+    }
+    let mut r = [0i32; 4];
+    unsafe {
+        if SystemParametersInfoW(0x30, 0, &mut r, 0) == 0 {
+            return; // SPI_GETWORKAREA
+        }
+        let half = (r[2] - r[0]) / 2;
+        // SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+        SetWindowPos(w, 0, r[0] + half, r[1], half, r[3] - r[1], 0x4014);
+    }
 }
