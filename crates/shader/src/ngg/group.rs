@@ -272,6 +272,16 @@ fn has_point(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>) -> bool
     })
 }
 
+/// A group-level point inside a loop, at any depth.
+fn in_loop(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>) -> bool {
+    ns.iter().any(|n| match n {
+        Node::Loop(b) => has_point(b, code, votes),
+        Node::If { then, els, .. } => in_loop(then, code, votes) || in_loop(els, code, votes),
+        Node::Block(b) => in_loop(b, code, votes),
+        _ => false,
+    })
+}
+
 /// Cut a (simplified) node list at its group-level points. `votes`: the (instruction,
 /// register) pairs some wave test reads.
 fn split(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>, path: &[(Test, bool)]) -> Result<Segments, String> {
@@ -350,7 +360,7 @@ fn split(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>, path: &[(Te
             }
             Node::Block(b) | Node::Loop(b) => {
                 if has_point(b, code, votes) {
-                    return Err(format!("a group-level point inside a {}", if matches!(x, Node::Loop(_)) { "loop" } else { "block left by a jump" }));
+                    return Err(format!("a group-level point inside a {}", if in_loop(std::slice::from_ref(x), code, votes) { "loop" } else { "block left by a jump" }));
                 }
                 push(&mut segs, x.clone());
             }

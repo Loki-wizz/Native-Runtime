@@ -49,15 +49,16 @@ float fmaf(float a, float b, float c) {\n\
 // V_FMA_MIXLO/HI_F16: the exact a * b + c rounded once to f16. The double sum and its TwoSum
 // error give the exact value; rounding it toward zero to f32 and setting the last bit when inexact
 // (round to odd, 24 bits >= 11 + 2) makes the f16 rounding the single one.\n\
-uint amd_fma_f16(float a, float b, float c) {\n\
+uint fma_rto(float a, float b, float c) {\n\
     a = ftz(a); b = ftz(b); c = ftz(c);\n\
     double p = (double)a * (double)b, dc = (double)c, sm = p + dc, bb = sm - p;\n\
     double e = (p - (sm - bb)) + (dc - bb);\n\
     float f = (float)sm;\n\
     if (abs((double)f) > abs(sm) || ((double)f == sm && e != 0.0 && ((e > 0.0) != (sm > 0.0)))) f = asfloat(asuint(f) - 1u);\n\
     if ((double)f != sm || e != 0.0) f = asfloat(asuint(f) | 1u);\n\
-    return f16rne(asuint(f));\n\
+    return asuint(f);\n\
 }\n\
+uint amd_fma_f16(float a, float b, float c) { return f16rne(fma_rto(a, b, c)); }\n\
 // V_CMP_CLASS (guide 12.6): bit 0 signaling NaN, 1 quiet NaN, 2 -inf, 3 -normal, 4 -denormal,
 // 5 -0, 6 +0, 7 +denormal, 8 +normal, 9 +inf; tested on the raw bits.\n\
 bool amd_class(uint s, uint e, uint f, uint emax, uint quiet, uint m) {\n\

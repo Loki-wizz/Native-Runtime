@@ -774,6 +774,14 @@ fn lift(out: &str) -> Result<(), String> {
         per.push_str(&rows(&progs[*k].0, progs[*k].1.stage, r));
     }
     std::fs::write(dir.join(stage_only.map_or("lift.tsv".to_string(), |s| format!("lift-s{s}.tsv"))), per).map_err(|e| e.to_string())?;
+    // The constant-buffer form of the programs just written, on index.tsv's first line (gfx
+    // compares it with VICTORY_REAL_CONSTANTS and stops by name on a mismatch).
+    if let Ok(t) = std::fs::read_to_string(dir.join("index.tsv")) {
+        let (first, rest) = t.split_once(char::from(10)).unwrap_or((&t, ""));
+        let first: Vec<&str> = first.split(char::from(9)).filter(|w| !w.starts_with("constants=")).collect();
+        let mode = if shader::lift::real_constants() { "constants=real" } else { "constants=raw" };
+        std::fs::write(dir.join("index.tsv"), format!("{}{}{mode}{}{rest}", first.join(&char::from(9).to_string()), char::from(9), char::from(10))).map_err(|e| e.to_string())?;
+    }
     // Runtime lookup check: a lifted program's own container must lead back to it.
     let (mut back, mut other, mut none) = (0, 0, 0);
     for (k, r) in &results {

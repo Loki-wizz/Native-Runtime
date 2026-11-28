@@ -59,6 +59,9 @@ pub(super) struct Snap {
 pub(super) fn merge(c: &mut Ctx, states: &[Snap]) {
     let mut m = states[0].clone();
     let mut poison = BTreeSet::new();
+    // A lane mask is a register pair (wave64): its high half goes with it; a descriptor dword
+    // is one register (lane G, 154dc06).
+    let pairs: BTreeSet<u32> = states.iter().flat_map(|x| x.masks.iter().copied()).collect();
     for x in &states[1..] {
         for (k, v) in m.sym.clone() {
             if x.sym.get(&k) != Some(&v) {
@@ -88,7 +91,9 @@ pub(super) fn merge(c: &mut Ctx, states: &[Snap]) {
     restore(c, &m);
     for r in poison {
         c.written_s.remove(&r);
-        c.written_s.remove(&(r + 1));
+        if pairs.contains(&r) {
+            c.written_s.remove(&(r + 1));
+        }
     }
 }
 
@@ -765,6 +770,7 @@ pub(super) fn tinst(c: &mut Ctx, code: &[Inst], k: usize, act: crate::structure:
     if i.enc == Enc::Sopp {
         return match name {
             "s_endpgm" | "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_setprio" | "s_waitcnt_depctr" => Ok(()),
+            "s_round_mode" => round_mode(c, i),
             "s_sendmsg" if stage == NGG => ngg_msg(c, i),
             "s_barrier" if stage == NGG => refuse("s_barrier outside the group cut"),
             "s_barrier" => compute::barrier(c),

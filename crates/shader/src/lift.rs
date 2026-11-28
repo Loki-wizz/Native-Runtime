@@ -261,6 +261,8 @@ struct Ctx {
     snapped: BTreeSet<usize>,
     /// Lane H's state (compute.rs).
     h: compute::State,
+    /// f16 results round toward zero (s_round_mode), else to nearest even.
+    f16_rtz: bool,
 }
 
 /// A scalar register is about to take a number: it stops being a symbol or a known constant.
@@ -423,6 +425,26 @@ pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
     lift_with(key, p, &Env::default())
 }
 
+/// VICTORY_REAL_CONSTANTS=1 at conversion: constant buffers are read as real constant buffers
+/// at the game's own register (lane C binds CBVs there; the game's constants are on the 256-byte
+/// line by lane X's patch). Off: raw views plus a remainder. The cache records which
+/// (index.tsv's first line, `constants=real` / `constants=raw`), and gfx stops on a mismatch.
+pub fn real_constants() -> bool {
+    std::env::var("VICTORY_REAL_CONSTANTS").is_ok_and(|v| v == "1")
+}
+
+/// S_ROUND_MODE (guide 12.5 SOPP; MODE.FP_ROUND: bits 1:0 fp32, 3:2 fp16 and fp64; 0 nearest
+/// even, 3 toward zero): the f16 results after it round toward zero (`c.f16_rtz`). fp32 rounding
+/// other than nearest even, and toward +/- infinity, are refused by name.
+fn round_mode(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    let m = i.w[0] & 0xffff;
+    if m & 3 != 0 || !matches!(m >> 2 & 3, 0 | 3) || m >> 4 != 0 {
+        return refuse(format!("s_round_mode {m:#x} (fp32 rounding other than nearest even, or f16 toward an infinity)"));
+    }
+    c.f16_rtz = m >> 2 & 3 == 3;
+    Ok(())
+}
+
 /// Separates a refusal from the tree walk's own reason.
 pub const TREE_WHY: &str = " [tree: ";
 /// Separates the refusals of one program (the straight walk records every one it meets; the
@@ -450,7 +472,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
             // The tree walk's refusal for this program and this build of the crate, remembered
             // (the structurer is the slow part, and it runs again for every program it accepts).
             let tk = key.bytes().map(u32::from).chain(p.code.chunks(4).map(|w| u32::from_le_bytes([w[0], w[1], *w.get(2).unwrap_or(&0), *w.get(3).unwrap_or(&0)])))
-                .fold(0x84222325cbf29ce4u64, |h, w| (h ^ w as u64).wrapping_mul(0x100000001b3));
+                .fold(0x84222325cbf29ce4u64 ^ real_constants() as u64, |h, w| (h ^ w as u64).wrapping_mul(0x100000001b3));
             let tc = &caches()[1];
             let tree = match tc.get(tk) {
                 Some(t) => Err(t),
@@ -473,7 +495,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
         sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), views: Vec::new(), view_list: Vec::new(), vslots: BTreeSet::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
-        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: None, iid: false, bary: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), uni: BTreeSet::new(), never_skip: false, votes: BTreeSet::new(), wave_scc: BTreeSet::new(), wave_any_at: BTreeSet::new(), w64: false, cur: 0, off: 0, low_ok: false, errs: Vec::new(), dead: BTreeSet::new(), stage: p.stage, snapped: BTreeSet::new(), ngg: None, gl: Default::default(), h: Default::default() };
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: None, iid: false, bary: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), uni: BTreeSet::new(), never_skip: false, votes: BTreeSet::new(), wave_scc: BTreeSet::new(), wave_any_at: BTreeSet::new(), w64: false, cur: 0, off: 0, low_ok: false, errs: Vec::new(), dead: BTreeSet::new(), stage: p.stage, snapped: BTreeSet::new(), f16_rtz: false, ngg: None, gl: Default::default(), h: Default::default() };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
@@ -609,6 +631,11 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
                     c.cond.push(t);
                 }
                 "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_setprio" | "s_waitcnt_depctr" => {}
+                "s_round_mode" => {
+                    if let Err(e) = round_mode(&mut c, i) {
+                        c.refused(i, e);
+                    }
+                }
                 "s_barrier" => {
                     if let Err(e) = compute::barrier(&mut c) {
                         c.refused(i, e);
@@ -686,6 +713,18 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
             c.outs.push((format!("nointerpolation float4 pf{n} : ATTRFLAT{n};"), format!("pf{n}")));
         }
     }
+    // Screen-door fade (list slot 142; lane C's root constants at b3): the game's per-quad sample
+    // mask, 16 bits a pixel, pixel (x & 1, y & 1) at bit 16 * ((y & 1) * 2 + (x & 1)) (AMD's
+    // PA_SC_AA_MASK layout), written as the pixel's coverage. All ones (lane C's default) is no
+    // fade. VICTORY_FADE_MASK=0: not declared (a root signature without the parameter).
+    let fade = p.stage == PIXEL && c.ngg.is_none() && std::env::var("VICTORY_FADE_MASK").map_or(true, |v| v != "0");
+    let ins = if fade {
+        writeln!(h, "cbuffer lane_c_fade : register(b3, space{LANE_C_SPACE}) {{ uint2 fade_; }};").unwrap();
+        let pos = if ins.starts_with("In ") { String::new() } else { format!("{}float4 fpos_ : SV_Position", if ins.is_empty() { "" } else { ", " }) };
+        format!("{ins}{pos}{}out uint cov_ : SV_Coverage", if ins.is_empty() && pos.is_empty() { "" } else { ", " })
+    } else {
+        ins
+    };
     // A pixel program with no colour export (null export only) declares no colour output.
     let void = c.outs.is_empty();
     // Lane H: groupshared memory and helpers (typed image access serves every stage).
@@ -727,6 +766,10 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     }
     if c.pos_used {
         writeln!(h, "    uint pos_fixed_ = (uint(i.pos_.x) & 0xffffu) | (uint(i.pos_.y) << 16);").unwrap();
+    }
+    if fade {
+        let q = if ins.starts_with("In ") { "i.pos_" } else { "fpos_" };
+        writeln!(h, "    cov_ = (((uint({q}.y) & 1u) != 0u ? fade_.y : fade_.x) >> ((uint({q}.x) & 1u) * 16u)) & 0xffffu;").unwrap();
     }
     h.push_str(&c.pre);
     if c.tree {
@@ -852,7 +895,7 @@ mod tests {
         // Null export only: no colour output is declared.
         let n = prog(PIXEL, &[0xf800_0890, 0x8080_8080, 0xbf81_0000, isa::S_CODE_END]);
         let ln = lift("t", &n).unwrap();
-        assert!(ln.hlsl.contains("void main()") && !ln.hlsl.contains("SV_Target"), "{}", ln.hlsl);
+        assert!(ln.hlsl.contains("void main(float4 fpos_ : SV_Position, out uint cov_ : SV_Coverage)") && !ln.hlsl.contains("SV_Target"), "{}", ln.hlsl);
         d.compile(&ln.hlsl, ln.profile, DXC_ARGS).unwrap();
         // v_mov_b32 v0, v5 reads v5 before any write.
         let q = prog(PIXEL, &[0x7e00_0305, 0xbf81_0000, isa::S_CODE_END]);
@@ -1241,6 +1284,16 @@ mod tests {
         let p = prog(PIXEL, &[0x7e02_02f2, 0x0a04_02fa, 0xff00_5501, 0xf800_0801, 0x8080_8002, 0xbf81_0000, isa::S_CODE_END]);
         let l = lift("t", &p).unwrap();
         assert!(l.hlsl.contains("QuadReadLaneAt(v1, 1u)"), "{}", l.hlsl);
+        crate::dxc::Dxc::new().unwrap().compile(&l.hlsl, l.profile, DXC_ARGS).unwrap();
+    }
+
+    // v_mov v1, 0xffff ; v_mov v2, 1 ; v_cmp_le_i16 vcc, v1, v2 (-1 <= 1 as i16) ;
+    // v_mov v4, 1.0 ; v_cndmask v3, 0, v4, vcc ; exp mrt0 v3 ; s_endpgm.
+    #[test]
+    fn i16_compare_reads_signed_low_halves() {
+        let p = prog(PIXEL, &[0x7e02_02ff, 0x0000_ffff, 0x7e04_0281, 0x7d16_0501, 0x7e08_02f2, 0x0206_0880, 0xf800_0801, 0x8080_8003, 0xbf81_0000, isa::S_CODE_END]);
+        let l = lift("t", &p).unwrap();
+        assert!(l.hlsl.contains("asint(asuint(asint(v1 << 16u) >> 16)) <= asint(asuint(asint(v2 << 16u) >> 16))"), "{}", l.hlsl);
         crate::dxc::Dxc::new().unwrap().compile(&l.hlsl, l.profile, DXC_ARGS).unwrap();
     }
 

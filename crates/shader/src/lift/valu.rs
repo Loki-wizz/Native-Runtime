@@ -442,7 +442,7 @@ pub(super) fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         "v_cvt_f32_f16" => format!("asuint(f16tof32({} >> {}u))", s[0], if i.enc == Enc::Vop3 && i.w[0] >> 11 & 1 == 1 { 16 } else { 0 }),
         "v_cvt_f16_f32" => {
             let hi = i.enc == Enc::Vop3 && i.w[0] >> 14 & 1 == 1;
-            let h = format!("f16rne({})", s[0]);
+            let h = format!("{}({})", if c.f16_rtz { "f16rtz" } else { "f16rne" }, s[0]);
             match (hi, c.written_v.contains(&dst) || c.half.contains(&dst)) {
                 (false, false) => {
                     c.half.insert(dst);
@@ -595,8 +595,9 @@ pub(super) fn fma_mix(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     // The f16 forms are one fused operation into f16 (one rounding), not f32 then f16.
     // ponytail: clamp on the f16 forms clamps the f16 result (saturate of its f32 value).
     let h16 = {
-        let g = format!("amd_fma_f16({}, {}, {})", a[0], a[1], a[2]);
-        if clamp { format!("f16rne(asuint(saturate(f16tof32({g}))))") } else { g }
+        let r = if c.f16_rtz { "f16rtz" } else { "f16rne" };
+        let g = format!("{r}(fma_rto({}, {}, {}))", a[0], a[1], a[2]);
+        if clamp { format!("{r}(asuint(saturate(f16tof32({g}))))") } else { g }
     };
     let d = format!("v{dst}");
     let e = match name {
@@ -738,6 +739,14 @@ pub(super) fn vopc(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         return refuse(format!("{name} with modifiers"));
     }
     let (fa, fb) = (fmod(&a, abs & 1 == 1, neg & 1 == 1), fmod(&b, abs >> 1 & 1 == 1, neg >> 1 & 1 == 1));
+    // 16-bit compares (guide 12.6) read the low halves: f16 values compare as their exact f32
+    // widening (NaN stays NaN), i16 sign-extended, u16 zero-extended.
+    let (ty, fa, fb, a, b) = match ty {
+        "f16" if op != "class" => ("f32", format!("f16tof32({a})"), format!("f16tof32({b})"), a, b),
+        "i16" => ("i32", fa, fb, format!("asuint(asint({a} << 16u) >> 16)"), format!("asuint(asint({b} << 16u) >> 16)")),
+        "u16" => ("u32", fa, fb, format!("({a} & 0xffffu)"), format!("({b} & 0xffffu)")),
+        _ => (ty, fa, fb, a, b),
+    };
     let e = match (ty, op) {
         (_, "f") => "false".to_string(),
         (_, "t" | "tru") => "true".to_string(),
