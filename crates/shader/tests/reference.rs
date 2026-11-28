@@ -816,7 +816,7 @@ fn resources_with(l: &shader::lift::Lifted, p: &shader::store::Program, env: &sh
             sregs.push((r + 1, (at(n) >> 32) as u32));
         }
     }
-    // User tables: one 4 KiB table each, zero (unbound) except the buffer descriptors.
+    // User tables: at least 4 KiB each, zero (unbound) except the buffer descriptors.
     let spaces: Vec<u32> = rs.params.iter().filter_map(|x| if let Param::Table { space, .. } = x { Some(*space) } else { None }).collect();
     let mut tables = vec![vec![0u8; 4096]; spaces.len()];
     // Heap view (k, i) is range i of the k-th table that holds views (lane C's order).
@@ -851,8 +851,13 @@ fn resources_with(l: &shader::lift::Lifted, p: &shader::store::Program, env: &sh
             // dst_sel XYZW, format 32_FLOAT, OOB_SELECT 3 (raw).
             vec![at(n) as u32, (at(n) >> 32) as u32 & 0xffff, SIZE as u32, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 3 << 28]
         };
+        // A table grows to hold its highest binding (each is mapped 64 KiB apart).
+        let t = &mut tables[b.table as usize];
+        if t.len() < o + 4 * v.len() {
+            t.resize(o + 4 * v.len(), 0);
+        }
         for (k, d) in v.iter().enumerate() {
-            tables[b.table as usize][o + 4 * k..o + 4 * k + 4].copy_from_slice(&d.to_le_bytes());
+            t[o + 4 * k..o + 4 * k + 4].copy_from_slice(&d.to_le_bytes());
         }
     }
     if l.hlsl.contains("SamplerDescriptorHeap") {
