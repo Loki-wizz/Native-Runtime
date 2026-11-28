@@ -259,9 +259,12 @@ fn free_range(va: usize, len: usize) {
     }
 }
 
-/// The graphics heap on the card: all five parts (one placeholder the game split, exe: X-75), on
-/// one GPU upload heap at the heap's own address, so the game's one buffer over its last three
-/// parts (exe: X-416) is one card buffer. It moves at the first map into any part, once the game
+/// The graphics heap on the card: from its tables-and-constants part to its end, the span of the
+/// game's one buffer (exe: X-216, X-416), on one GPU upload heap at the game's own address, so
+/// that buffer is one card buffer. The parts below it hold only descriptor slots of the view table
+/// (exe: X-231), which the processor writes and reads and the card never reads (gfx translates
+/// them), so they stay PC memory. (Where the view table's ring in the tables part ends and the
+/// constants begin is request B-09.) It moves at the first map into any part, once the game
 /// has declared parts over the whole placeholder (its splits are its own VirtualFree calls, which
 /// would fail on a card heap's mapping), or at `attach_device` if the device comes later, bytes
 /// carried. Pages mapped into it afterwards are shown by copying their bytes in (`show_on_card`).
@@ -285,15 +288,16 @@ pub(crate) fn graphics_heap_mapped(at: Option<usize>) {
 }
 
 fn move_graphics_heap(regions: &[crate::Region], gh: &crate::Region) {
-    let (lo, hi) = (gh.base, gh.base + gh.size);
-    let declared: usize = regions.iter().filter(|r| r.home == crate::Home::Part && r.base >= lo && r.base + r.size <= hi).map(|r| r.size).sum();
+    let (base, hi) = (gh.base, gh.base + gh.size);
+    let lo = regions.iter().find(|r| r.what == "graphics heap part (tables and constants)" && r.base >= base && r.base < hi).map_or(base, |r| r.base);
+    let declared: usize = regions.iter().filter(|r| r.home == crate::Home::Part && r.base >= base && r.base + r.size <= hi).map(|r| r.size).sum();
     if declared != gh.size {
         if WAITING.hit() == 1 {
             host::log!("mem: the graphics heap waits for its parts: {} of {} MiB declared", declared >> 20, gh.size >> 20);
         }
         return;
     }
-    if !GH_DONE.lock().unwrap().insert(lo) {
+    if !GH_DONE.lock().unwrap().insert(base) {
         return;
     }
     let stale = crate::homes::homes_over(lo, hi - lo);
@@ -307,7 +311,7 @@ fn move_graphics_heap(regions: &[crate::Region], gh: &crate::Region) {
             crate::set_home(lo, hi - lo, &buffer, 0);
             PIECES.lock().unwrap().insert(lo, Piece { len: hi - lo, heap, buffer });
             GRAPHICS_HEAP_ON_CARD.hit();
-            host::log!("mem: the graphics heap's {} MiB (all its parts) at {lo:#x} moved onto a GPU upload heap at the game's address in {:.0} ms", (hi - lo) >> 20, t0.elapsed().as_secs_f64() * 1e3);
+            host::log!("mem: the graphics heap's {} MiB from its tables part at {lo:#x} moved onto a GPU upload heap at the game's address in {:.0} ms", (hi - lo) >> 20, t0.elapsed().as_secs_f64() * 1e3);
         }
         Err(why) => {
             GRAPHICS_HEAP_REFUSED.hit();
@@ -437,13 +441,13 @@ mod probe {
             }
             used += k;
         }
-        let h = crate::home(gh as u64).expect("a home");
-        assert_eq!(h.contiguous, 48 * M as u64, "one card buffer over all the parts, the first included");
-        assert_eq!(unsafe { h.resource.GetDesc() }.Width, 48 * M as u64);
+        let h = crate::home((gh + 8 * M) as u64).expect("a home");
+        assert_eq!(h.contiguous, 40 * M as u64, "one card buffer from the tables part to the end");
+        assert_eq!(unsafe { h.resource.GetDesc() }.Width, 40 * M as u64);
+        assert!(!on_card(gh, 8 * M), "the descriptor slots below it stay PC memory");
         assert_eq!(unsafe { *((gh + 32 * M + 8) as *const u64) }, 0, "a fresh page");
         assert_eq!(unsafe { *((gh + 32 * M) as *const u64) }, 0xcafe, "the first page mapped (cached part) carries its bytes");
-        assert_eq!(crate::home((gh + 8 * M + 8) as u64).map(|x| x.offset), Some(8 * M as u64 + 8));
-        assert_eq!(crate::homes::slow_line(), "", "no bind into PC memory");
+        assert_eq!(crate::home((gh + 8 * M + 8) as u64).map(|x| x.offset), Some(8));
     }
 
     #[test]
