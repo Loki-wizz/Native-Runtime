@@ -29,6 +29,9 @@ static IMAGE_NODES: host::Counter = host::Counter::new("rt: image vertex passes 
 static IMAGE_NO_HOME: host::Counter = host::Counter::new("rt: images not written: the destination has no card buffer with unordered access holding all of it (the structure reads empty)");
 static IMAGE_NO_ROOM: host::Counter = host::Counter::new("rt: rehydrate images not written: larger than the stored blob leaves at the destination (the structure reads empty)");
 static IMAGE_COPIES: host::Counter = host::Counter::new("rt: images copied with a compaction or clone");
+static NO_VIEW: host::Counter = host::Counter::new("rt: top levels left out of the registry: gfx made no view of our structure (its rays find nothing)");
+static IMAGE_STRIDE: host::Counter = host::Counter::new("rt: image geometry with a vertex stride of 0x8000 or more (the console's flag bits?), read as given");
+static IMAGE_INDEX_FORMAT: host::Counter = host::Counter::new("rt: image geometry with an index format other than 16- or 32-bit, read as 32-bit");
 static REGISTRY: host::Counter = host::Counter::new("rt: native ray-tracing registry versions (top levels by game address)");
 
 static BUILDS: host::Counter = host::Counter::new("rt: builds");
@@ -569,7 +572,10 @@ impl Builder {
             Some((va, slot)) if va == s.va => slot,
             _ => match gfx::structure_view(s.va) {
                 Some(slot) => slot,
-                None => return,
+                None => {
+                    NO_VIEW.hit();
+                    return;
+                }
             },
         };
         s.view = Some((s.va, slot));
@@ -826,7 +832,9 @@ impl Builder {
         let refuse = |b: &mut Self, c: &'static host::Counter| {
             c.hit();
             b.unregister(key);
-            b.map.get_mut(&key).unwrap().image = None;
+            if b.map.get_mut(&key).unwrap().image.take().is_some() && !tlas {
+                b.keys_changed();
+            }
             None
         };
         if room.is_some_and(|r| r < bytes) {
@@ -841,6 +849,9 @@ impl Builder {
             shape.hash(&mut h);
             h.finish() & !(1 << 63)
         };
+        if !tlas && self.map[&key].image.is_none() {
+            self.keys_changed();
+        }
         let s = self.map.get_mut(&key).unwrap();
         let fixed = (s.image != Some((sig, bytes))).then(|| {
             IMAGES.hit();
@@ -869,6 +880,12 @@ impl Builder {
                 let (mut vb, mut ib, mut tr) = (dest, dest, dest);
                 if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES && d.Anonymous.Triangles.VertexBuffer.StartAddress != 0 {
                     let t = &d.Anonymous.Triangles;
+                    if t.VertexBuffer.StrideInBytes >= 0x8000 {
+                        IMAGE_STRIDE.hit();
+                    }
+                    if ![DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT].contains(&t.IndexFormat) {
+                        IMAGE_INDEX_FORMAT.hit();
+                    }
                     k[1] = t.VertexBuffer.StrideInBytes as u32;
                     k[2] = t.VertexFormat.0 as u32;
                     k[4] = (t.VertexBuffer.StartAddress & 3) as u32;
@@ -1028,7 +1045,10 @@ impl Builder {
         if let Some((_, va, n)) = self.keys_last {
             return (va, n);
         }
-        let rows: Vec<[u64; 4]> = self.map.iter().filter(|(_, s)| !s.tlas).map(|(k, s)| [*k, s.va, s.geom.0 as u64, 0]).collect();
+        // With images, a bottom level without one is not listed: its instances get the empty
+        // structure and mask 0 (counted), not candidates in a structure the game's walk would
+        // test whatever bytes lie at the destination for.
+        let rows: Vec<[u64; 4]> = self.map.iter().filter(|(_, s)| !s.tlas && (!images() || s.image.is_some())).map(|(k, s)| [*k, s.va, s.geom.0 as u64, 0]).collect();
         let b = self.upload(list, bytes(&rows));
         let at = (b.GetGPUVirtualAddress(), rows.len() as u32);
         if let Some((old, ..)) = self.keys_last.replace((b, at.0, at.1)) {
@@ -1224,10 +1244,15 @@ impl Builder {
         let (Some(from), Some(to)) = (crate::dest_home(src, bytes), crate::dest_home(dest, bytes)) else {
             IMAGE_NO_HOME.hit();
             self.unregister(dest);
+            if self.map.get_mut(&dest).unwrap().image.take().is_some() {
+                self.keys_changed();
+            }
             return false;
         };
         IMAGE_COPIES.hit();
-        self.map.get_mut(&dest).unwrap().image = Some((sig, bytes));
+        if self.map.get_mut(&dest).unwrap().image.replace((sig, bytes)).is_none() && !tlas {
+            self.keys_changed();
+        }
         if tlas {
             self.register(dest, sig as u32);
         }
@@ -1242,11 +1267,12 @@ impl Builder {
     /// Structures arriving from disk, rebuilt from the geometry in the descriptions the game
     /// passes beside each stored blob. `blobs` (or each description's source, when it is null)
     /// is the stored blob's processor address, checked for presence: a request without one is refused.
-    pub unsafe fn rehydrate(&mut self, list: &ID3D12GraphicsCommandList4, descs: &[D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC], blobs: *const u64, home: Home) -> HRESULT {
+    /// Also returns whether the list's compute state changed (the image passes ran).
+    pub unsafe fn rehydrate(&mut self, list: &ID3D12GraphicsCommandList4, descs: &[D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC], blobs: *const u64, home: Home) -> (HRESULT, bool) {
         for (i, d) in descs.iter().enumerate() {
             let blob = if blobs.is_null() { d.SourceAccelerationStructureData } else { *blobs.add(i) };
             if blob == 0 || d.DestAccelerationStructureData == 0 {
-                return E_INVALIDARG;
+                return (E_INVALIDARG, false);
             }
         }
         let mut batch = Vec::new();
@@ -1282,8 +1308,8 @@ impl Builder {
         }
         // The game sized each destination from the stored console blob, which we do not know:
         // only the alignment is sure, so a rebuild evicts nothing beside it.
-        self.build_spans(list, &batch, home, Some(ALIGN), Some(&rooms));
-        HRESULT(0)
+        let changed = self.build_spans(list, &batch, home, Some(ALIGN), Some(&rooms));
+        (HRESULT(0), changed)
     }
 }
 

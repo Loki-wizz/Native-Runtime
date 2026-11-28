@@ -476,7 +476,7 @@ impl Game {
         unsafe { rt::at::copy(self.this(), &g.list, dest, src, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT) };
     }
     fn rehydrate(&self, g: &Gpu, d: &[D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC], blobs: &[u64]) -> HRESULT {
-        unsafe { rt::at::rehydrate(self.this(), &g.list, d, blobs.as_ptr(), &home) }
+        unsafe { rt::at::rehydrate(self.this(), &g.list, d, blobs.as_ptr(), &home) }.0
     }
 }
 impl Drop for Game {
