@@ -81,6 +81,11 @@ pub(crate) fn urge(id: usize) -> bool {
     true
 }
 
+/// `id`'s work is still in the queue (no worker has started it).
+pub(crate) fn queued(id: usize) -> bool {
+    Q.lock().unwrap().as_ref().is_some_and(|q| q.jobs.contains_key(&id))
+}
+
 /// `id`'s work taken back unmade (the game released it), if no worker has started it.
 pub(crate) fn forget(id: usize) -> Option<Work> {
     let w = Q.lock().unwrap().as_mut()?.jobs.remove(&id);

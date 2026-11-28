@@ -3720,6 +3720,15 @@ fn ready(list: *mut c_void) -> bool {
     if p.is_null() {
         return true;
     }
+    // A pipeline that was not made in time once is not waited for again (gate6d: three draws on
+    // one such pipeline, 10 s each, and the game's watchdog ends a frame that takes 30 s). Its
+    // draws are skipped at once until it is made.
+    static STUCK: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    static STUCK_SKIPS: host::Counter = host::Counter::new("gfx: draws and dispatches skipped at once: their pipeline was not made in time before and is still not made");
+    if pre(p).pending.load(Acquire) && STUCK.lock().unwrap().contains(&(p as usize)) {
+        STUCK_SKIPS.hit();
+        return false;
+    }
     if pre(p).pending.load(Acquire) {
         WAITED.hit();
         let _part = part(208, "part a draw waiting for its pipeline");
@@ -3731,9 +3740,11 @@ fn ready(list: *mut c_void) -> bool {
         // ponytail: a 50 us sleep poll while a worker finishes (a driver compile is ms); an event
         // per pipeline if this shows in the part lines.
         while pre(p).pending.load(Acquire) {
-            if start.elapsed() > std::time::Duration::from_secs(10) {
+            if start.elapsed() > std::time::Duration::from_secs(3) {
                 WAITING.hit();
-                return host::stop!("gfx: a pipeline not made in 10 s (the draw skipped)", false);
+                STUCK.lock().unwrap().push(p as usize);
+                host::log!("gfx: pipeline {p:p} (game key {:?}) not made in 3 s: its work is {} (its draws are skipped until it is made)", pre(p).game_key.get(), if later::queued(p as usize) { "still queued" } else { "taken by a worker or this thread and not finished" });
+                return host::stop!("gfx: a pipeline not made in 3 s (the draw skipped)", false);
             }
             std::thread::sleep(std::time::Duration::from_micros(50));
         }
