@@ -2511,6 +2511,45 @@ mod tests {
         assert!(card.open_batch().is_none());
     }
 
+    /// The cost of one unmap conversion with no lock contention, ea1's case: a 2048x2048 A8
+    /// linear texture gfx made and the game writes through a map (4 MiB). Begin (under the
+    /// lock), fill (outside it) and finish (under it), each timed.
+    #[test]
+    fn an_unmap_conversion_costs() {
+        let device = warp();
+        let mut card = D3dCard::new(device.clone(), |_, _| {}).unwrap();
+        let m: &'static mut [u8] = Box::leak(vec![0u8; 4 << 20].into_boxed_slice());
+        let va = m.as_ptr() as u64;
+        let d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 2048, Height: 2048, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x100), Flags: D3D12_RESOURCE_FLAGS(0x300000), ..Default::default() };
+        let pdesc = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, Flags: D3D12_RESOURCE_FLAG_NONE, ..d };
+        let res = card.committed(&pdesc).unwrap();
+        drop(card.texture_mapped(va, va, &res, &d));
+        let n = 20u32;
+        let (mut begin, mut fill, mut finish) = (0f64, 0f64, 0f64);
+        for k in 0..n {
+            m.iter_mut().step_by(4096).for_each(|b| *b = k as u8);
+            let t0 = std::time::Instant::now();
+            let jobs = card.mapped_frame(Some(va), &|_, _| false);
+            let t1 = std::time::Instant::now();
+            let filled: Vec<Job> = jobs.into_iter().map(|(mut j, cpu, len)| {
+                j.fill(unsafe { std::slice::from_raw_parts(cpu as *const u8, len) });
+                j
+            }).collect();
+            let t2 = std::time::Instant::now();
+            for j in filled {
+                assert!(card.finish_whole(j));
+            }
+            card.flush().unwrap();
+            let t3 = std::time::Instant::now();
+            begin += (t1 - t0).as_secs_f64();
+            fill += (t2 - t1).as_secs_f64();
+            finish += (t3 - t2).as_secs_f64();
+            wait_idle(&mut card);
+        }
+        let ms = |x: f64| x * 1000.0 / n as f64;
+        eprintln!("an unmap conversion of 4 MiB: begin {:.2} ms, fill {:.2} ms, finish {:.2} ms (WARP, no contention)", ms(begin), ms(fill), ms(finish));
+    }
+
     #[test]
     fn a_written_texture_is_converted_at_its_view_and_again_at_a_rewrite() {
         let device = warp();
