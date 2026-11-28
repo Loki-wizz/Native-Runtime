@@ -157,7 +157,7 @@ struct Plane {
 // exe: X-124
 /// Queue slot 32: (plane count, planes, parameters).
 pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes: *const u8, _params: *const c_void) -> HRESULT {
-    let _ours = crate::ours();
+    let _ours = crate::ours_at(109, "present");
     if n == 0 {
         EMPTY_PRESENTS.hit();
         return S_OK;
@@ -481,7 +481,7 @@ fn to_bgra_reads_each_surface_format() {
 /// Device slot 78: (output, interval length in microseconds, intervals per frame, flags).
 /// Recorded and logged; the frame rate is the game's own (PLAN section 6).
 pub(crate) unsafe extern "system" fn set_frame_interval(_dev: *mut c_void, _output: *mut c_void, length_us: u32, period: u32, flags: u32) -> HRESULT {
-    let _ours = crate::ours();
+    let _ours = crate::ours_at(110, "set_frame_interval");
     host::log!("gfx: frame interval {length_us} us, period {period}, flags {flags:#x}");
     INTERVAL_US.store(length_us, Relaxed);
     S_OK
@@ -543,7 +543,7 @@ fn paced_wait(timeout_ms: u32) -> bool {
 // exe: X-119, C-01#12
 /// Device slot 79: (event type, offset in microseconds, output, flags). Logged.
 pub(crate) unsafe extern "system" fn schedule_frame_event(_dev: *mut c_void, ty: u32, offset_us: u32, _output: *mut c_void, flags: u32) -> HRESULT {
-    let _ours = crate::ours();
+    let _ours = crate::ours_at(111, "schedule_frame_event");
     host::log!("gfx: frame event {ty} scheduled at {offset_us} us, flags {flags:#x}");
     S_OK
 }
@@ -553,7 +553,7 @@ pub(crate) unsafe extern "system" fn schedule_frame_event(_dev: *mut c_void, ty:
 /// zero timeout only for the next frame's token, and waits with a timeout before it presents:
 /// that wait is the swap chain's frame-latency wait.
 pub(crate) unsafe extern "system" fn wait_frame_event(_dev: *mut c_void, _ty: u32, timeout_ms: u32, _output: *mut c_void, _flags: u32, token: *mut u64) -> HRESULT {
-    let _ours = crate::ours();
+    let _ours = crate::ours_at(112, "wait_frame_event");
     if timeout_ms != 0 && !paced_wait(timeout_ms) {
         return HRESULT::from_win32(WAIT_TIMEOUT.0);
     }
@@ -577,7 +577,7 @@ pub(crate) unsafe extern "system" fn wait_frame_event(_dev: *mut c_void, _ty: u3
 // exe: C-01#13
 /// Device slot 81: (token, kinds, count in/out, records). No statistics yet: count 0, counted.
 pub(crate) unsafe extern "system" fn frame_statistics(_dev: *mut c_void, _token: u64, _kinds: u32, count: *mut u32, _out: *mut c_void) -> HRESULT {
-    let _ours = crate::ours();
+    let _ours = crate::ours_at(113, "frame_statistics");
     FRAME_STATS.hit();
     if !count.is_null() {
         unsafe { *count = 0 };
