@@ -992,13 +992,24 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .find(|p| {
             matches!(
                 p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::Gs
             )
         })
         .ok_or(ShaderError::Unsupported {
             offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
+            what: "a container without a vertex, pixel, compute, mesh or geometry program",
         })?;
+    // (lane G) legacy geometry: translated under its setup (`crate::legacy_gs`), the global
+    // table's one load made its constant
+    if native.stage == HwStage::Gs {
+        match crate::legacy_gs::setup() {
+            None => {
+                let g = crate::legacy_gs::Setup::of(&c, &native.code)?;
+                return crate::legacy_gs::with_setup(g, || translate_plain(container));
+            }
+            Some(g) => native.code = g.rewrite(&native.code)?,
+        }
+    }
     let hash = crate::name_hash(container);
     let listed = if NATIVE_OFF_HERE.get() >= 2 { Some(false) } else { native_listed(&hash) };
     let _native_here = NativeHere(NATIVE_HERE.replace(listed));

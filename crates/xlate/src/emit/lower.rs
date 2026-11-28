@@ -417,6 +417,8 @@ struct Lower<'a> {
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
+    /// (lane G) Legacy geometry: the vertices emitted so far (the program is one straight line).
+    gs_emits: u32,
     /// How lane masks become data.
     mask_data: MaskData,
     /// The instruction being lowered may read lane masks as data.
@@ -2335,6 +2337,13 @@ impl<'a> Lower<'a> {
             HashSet::new()
         };
         let mut no_barrier = HashSet::new();
+        // (lane G) legacy geometry (`crate::legacy_gs`): a geometry shader, its LDS the thread's own
+        if x.native.stage == HwStage::Gs
+            && let Some(g) = crate::legacy_gs::setup()
+        {
+            s.geometry = Some(super::shader::Geometry { max_vertices: g.max_vertices });
+            s.lds_dwords = g.lds_dwords;
+        }
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
@@ -2381,6 +2390,7 @@ impl<'a> Lower<'a> {
             }
         }
         Lower {
+            gs_emits: 0,
             rt_levels: None,
             rt_masks: None,
             s,
@@ -3417,6 +3427,14 @@ impl<'a> Lower<'a> {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
         }
+        if self.s.geometry.is_some()
+            && let Some(g) = crate::legacy_gs::setup()
+        {
+            if self.x.p.blocks.len() != 1 {
+                return Err(unsupported(0, "a legacy geometry program with branches"));
+            }
+            self.gs_prologue(&g);
+        }
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
@@ -3725,6 +3743,7 @@ impl<'a> Lower<'a> {
                 let n = self.s.m.i32(self.x.mesh_stride);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
             }
+            Input::Constant(k) => return Val::I32(self.s.m.i32(k)),
             Input::MergedWaveInfo => {
                 // shortcut: only the wave index (bits 24-27) is set; the
                 // console's other bits (lane counts) are read by no program.
@@ -6392,6 +6411,71 @@ impl<'a> Lower<'a> {
     // program's count are culled and vertices past it unused; this costs
     // the host the unused vertex and primitive slots. Pass the program's own
     // counts if that shows in frame time.
+    /// (lane G) Legacy geometry: each input vertex's signature rows into the ESGS region of the
+    /// thread's LDS, register r column c at the vertex's offset + 4r + c dwords (X-677), where
+    /// the program reads them.
+    fn gs_prologue(&mut self, g: &crate::legacy_gs::Setup) {
+        let e = self.s.entry;
+        let lds = self.s.lds();
+        let inputs = self.s.inputs.clone();
+        for k in 0..3u32 {
+            for (id, el) in inputs.iter().enumerate() {
+                let Some(row) = el.row else { continue };
+                for c in 0..el.cols {
+                    let (name, ty) = if el.comp == 9 { ("loadInput.f32", self.s.t.f32) } else { ("loadInput.i32", self.s.t.i32) };
+                    let args = [self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(c), self.s.m.i32(k)];
+                    let v = self.s.op(e, name, Attr::ReadNone, ty, 4, &args);
+                    let v = if el.comp == 9 { self.as_int(v) } else { v };
+                    let at = self.s.m.i32(k * g.es_stride + 4 * row + u32::from(el.col + c));
+                    let ptr = self.s.m.element(e, lds, at);
+                    self.s.m.store(e, ptr, v);
+                }
+            }
+        }
+    }
+
+    /// (lane G) Legacy geometry's `s_sendmsg`: an emit stores the vertex the program wrote to the
+    /// GSVS region (emit e, register r, column c at the base + e * rows * 4 + 4r + c dwords,
+    /// X-677) as the outputs and emits it; a cut ends the strip; done ends nothing.
+    fn gs_message(&mut self, imm: u16) -> Result<(), Why> {
+        let g = crate::legacy_gs::setup().ok_or("a geometry program outside legacy_gs")?;
+        let (msg, op, stream) = (imm & 0xF, imm >> 4 & 3, imm >> 8 & 3);
+        let c = self.cur;
+        let void = self.s.t.void;
+        let s0 = self.s.m.i8(0);
+        match (msg, op) {
+            (2, 2) if stream == 0 => {
+                if self.gs_emits >= g.max_vertices {
+                    return Err("a legacy geometry emit past the maximum");
+                }
+                let lds = self.s.lds();
+                let outputs = self.s.outputs.clone();
+                let base = g.gsvs_dword + self.gs_emits * g.out_rows * 4;
+                for (id, el) in outputs.iter().enumerate() {
+                    let Some(row) = el.row else { continue };
+                    for col in 0..el.cols {
+                        let at = self.s.m.i32(base + 4 * row + u32::from(el.col + col));
+                        let ptr = self.s.m.element(c, lds, at);
+                        let v = self.s.m.load(c, ptr);
+                        let (name, v) = if el.comp == 9 { ("storeOutput.f32", self.as_float(v)) } else { ("storeOutput.i32", v) };
+                        self.s.outputs[id].usage |= 1 << col;
+                        let args = [self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(col), v];
+                        self.s.op(c, name, Attr::NoUnwind, void, 5, &args);
+                    }
+                }
+                self.s.op(c, "emitStream", Attr::NoUnwind, void, 97, &[s0]);
+                self.gs_emits += 1;
+                Ok(())
+            }
+            (2, 1) if stream == 0 => {
+                self.s.op(c, "cutStream", Attr::NoUnwind, void, 98, &[s0]);
+                Ok(())
+            }
+            (3, _) => Ok(()),
+            _ => Err("a legacy geometry message other than emit, cut or done on stream 0"),
+        }
+    }
+
     fn mesh_prologue(&mut self, mut mesh: super::shader::Mesh) -> Result<(), Why> {
         let threads = self.s.threads.expect("mesh")[0];
         if mesh.topology != 2 {
@@ -6485,6 +6569,10 @@ impl<'a> Lower<'a> {
     }
 
     fn lane_index(&mut self) -> V {
+        if self.s.geometry.is_some() {
+            // (lane G) each legacy geometry thread is lane 0 of a wave of its own
+            return self.s.m.i32(0);
+        }
         if self.s.mesh.is_some() {
             // The console's lane: mesh code reads no other lanes, so host
             // waves need not match the console's.
@@ -7165,6 +7253,9 @@ impl<'a> Lower<'a> {
         let r = match &inst.fields {
             Fields::Sop { .. } if super::loop_capped(inst.machine.offset) => self.sop(inst).and_then(|()| self.count_loop_cap(inst)),
             Fields::Sop { .. } => self.sop(inst),
+            Fields::Sopp { imm } if name == "s_sendmsg" && self.s.geometry.is_some() => {
+                self.gs_message(*imm)
+            }
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV
@@ -12188,6 +12279,10 @@ impl<'a> Lower<'a> {
                 let a = s(self, 0)?;
                 self.s
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 32, &[a])
+            }
+            "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" if self.s.geometry.is_some() => {
+                // (lane G) legacy geometry: each thread is lane 0, no lane below it
+                s(self, 1)?
             }
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
                 // Bits of the mask's low (high) half below this lane, plus src1:
