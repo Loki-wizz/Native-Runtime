@@ -3260,14 +3260,14 @@ fn tree_body(c: &mut Ctx, code: &[Inst], stage: u32, weights_ok: bool) -> Result
 /// Emit nodes; Ok(true) when control falls off the end.
 fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], frames: &mut Vec<Frame>, stage: u32, weights_ok: bool, conds: &BTreeMap<usize, BTreeSet<u32>>) -> Result<bool, String> {
     use crate::structure::{ops, Node, Test};
-    fn lane_jump(ns: &[Node], under: bool) -> bool {
+    fn lane_jump(ns: &[Node], under: bool, never_skip: bool) -> bool {
         ns.iter().any(|n| match n {
             Node::Break(_) | Node::Continue(_) => under,
             Node::If { test, then, els } => {
-                let u = under || !matches!(test, Test::Uniform(_));
-                lane_jump(then, u) || lane_jump(els, u)
+                let u = under || !matches!(test, Test::Uniform(_)) && !(never_skip && matches!(test, Test::Wave(_)));
+                lane_jump(then, u, never_skip) || lane_jump(els, u, never_skip)
             }
-            Node::Block(b) | Node::Loop(b) => lane_jump(b, under),
+            Node::Block(b) | Node::Loop(b) => lane_jump(b, under, never_skip),
             _ => false,
         })
     }
@@ -3275,7 +3275,7 @@ fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], frames: &mu
         // After a node that leaves this frame (or an outer one) under a lane test, the rest of
         // the frame's body runs on fewer threads.
         if let Some(f) = frames.last_mut() {
-            if !f.diverged && lane_jump(std::slice::from_ref(n), false) {
+            if !f.diverged && lane_jump(std::slice::from_ref(n), false, c.never_skip) {
                 f.diverged = true;
                 c.lane_depth += 1;
             }
@@ -3354,7 +3354,8 @@ fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], frames: &mu
                 };
                 let s0 = snap(c);
                 c.depth += 1;
-                let lane = !matches!(test, Test::Uniform(_));
+                // A wave test proven never to skip is `if (true)`: every thread takes it together.
+                let lane = !matches!(test, Test::Uniform(_)) && !(c.never_skip && matches!(test, Test::Wave(_)));
                 c.lane_depth += lane as u32;
                 let hk = compute::enter_if(c, test);
                 writeln!(c.body, "    if ({e}) {{").unwrap();
