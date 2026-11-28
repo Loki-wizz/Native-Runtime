@@ -1041,9 +1041,46 @@ pub(crate) struct ListState {
     pub threads: [u32; 3],
     /// The DispatchX being made runs the pipeline's bounded form (`Bounded`).
     pub bounded: bool,
+    /// The title root signature set last on this side of the list (its object; 0: none since
+    /// the reset) and the title root parameters bound since it last changed, bit n parameter n.
+    sig: usize,
+    since: u64,
+    /// The game list, for the contract check's call traces (trace.rs).
+    pub list: usize,
 }
 
+static SIGNATURE_CHANGES: host::Counter = host::Counter::new("gfx: engine title root signatures changed on a list (the root arguments kept, as the console keeps them)");
+static ARGS_CARRIED: host::Counter = host::Counter::new("gfx: engine draws reading a root argument bound on the list only before its root signature last changed (the console reads the new signature's place: right only where it is the old one's)");
+
 impl ListState {
+    /// Set{Compute,Graphics}RootSignature. The console's rule (xgs12_10.dll, both functions):
+    /// the list takes the signature's parameter-to-place map and writes the heap bases at its
+    /// places; no root argument is cleared, and each later bind is written at the place the
+    /// signature then current gives its parameter. So nothing is dropped here (Direct3D 12 on
+    /// the PC would make every argument stale); what was bound before a change is marked.
+    pub(crate) fn signature(&mut self, s: usize) {
+        if s != self.sig {
+            if self.sig != 0 {
+                SIGNATURE_CHANGES.hit();
+            }
+            self.sig = s;
+            self.since = 0;
+        }
+    }
+    fn mark(&mut self, param: u32) {
+        if param < 64 {
+            self.since |= 1 << param;
+        }
+    }
+    /// Whether title root parameter `param` was bound on this list since its root signature last
+    /// changed (false also for one never bound).
+    pub(crate) fn fresh(&self, param: u32) -> bool {
+        param < 64 && self.since >> param & 1 != 0
+    }
+    /// A value at `param` bound only before the root signature last changed.
+    fn carried(&self, param: u32) -> bool {
+        !self.fresh(param) && (get(&self.tables, param).is_some() || get(&self.views, param).is_some() || self.consts.get(param as usize).is_some_and(|c| !c.is_empty()))
+    }
     pub(crate) fn reset(&mut self) {
         let (mut consts, user_buf) = (std::mem::take(&mut self.consts), std::mem::take(&mut self.user_buf));
         consts.iter_mut().for_each(Vec::clear);
@@ -1051,6 +1088,7 @@ impl ListState {
     }
     pub(crate) fn table(&mut self, param: u32, h: u64) {
         set(&mut self.tables, param, h);
+        self.mark(param);
     }
     /// The game handle of the table the title bound at root parameter `param`.
     pub(crate) fn table_of(&self, param: u32) -> Option<u64> {
@@ -1067,9 +1105,11 @@ impl ListState {
             v.resize(end, 0);
         }
         v[off as usize..end].copy_from_slice(unsafe { std::slice::from_raw_parts(src, n as usize) });
+        self.mark(param);
     }
     pub(crate) fn view(&mut self, param: u32, addr: u64) {
         set(&mut self.views, param, addr);
+        self.mark(param);
     }
     /// The census: each root view the title bound, its game address and first four words.
     pub(crate) fn views_text(&self) -> String {
@@ -1190,6 +1230,10 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
         }
         va => Some((i, va)),
     });
+    let reads = |u: &User| matches!(u.kind, UserKind::Table | UserKind::ViewAddress { .. } | UserKind::Constants);
+    if layout.user.iter().flat_map(|u| &u.1).any(|u| reads(u) && st.carried(u.param as u32)) || layout.views.iter().any(|v| st.carried(v.0 as u32)) {
+        ARGS_CARRIED.hit();
+    }
     contract::check(st, layout, &views);
     fill_holes(st, layout);
     let remainders = layout.remainders.map(|i| {
@@ -1372,5 +1416,50 @@ fn format_kind(f: u32) -> (bool, bool) {
         3 | 7 | 12 | 17 | 22 | 25 | 30 | 36 | 42 | 47 | 50 | 57 | 62 => (true, false),
         4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => (true, true),
         _ => (false, false),
+    }
+}
+
+#[cfg(test)]
+mod list_state_tests {
+    use super::ListState;
+
+    fn bound(st: &ListState) -> (Option<u64>, Option<u64>, usize) {
+        (st.table_of(1), super::get(&st.views, 2), st.consts.get(3).map_or(0, Vec::len))
+    }
+
+    #[test]
+    fn a_root_signature_change_keeps_every_root_argument_and_marks_them() {
+        let mut st = ListState::default();
+        st.signature(0x100);
+        st.table(1, 0xa0);
+        st.view(2, 0xb0);
+        st.constants(3, 2, [7u32, 8].as_ptr(), 0);
+        assert!(st.fresh(1) && st.fresh(2) && st.fresh(3) && !st.fresh(4), "bound since the signature");
+        // The same signature again (the game's graphics flush sets it at every pipeline): the
+        // places are the same, nothing is marked.
+        st.signature(0x100);
+        assert!(st.fresh(1) && st.fresh(2) && st.fresh(3));
+        // Another signature: the console clears nothing; each value is now carried.
+        st.signature(0x200);
+        assert_eq!(bound(&st), (Some(0xa0), Some(0xb0), 2));
+        assert!(!st.fresh(1) && st.carried(1) && st.carried(2) && st.carried(3) && !st.carried(4));
+        // Bound again under the new one: fresh.
+        st.table(1, 0xa8);
+        assert!(st.fresh(1) && !st.carried(1) && st.carried(2));
+        assert_eq!(st.table_of(1), Some(0xa8));
+    }
+
+    #[test]
+    fn binds_before_the_first_signature_are_carried_and_a_reset_clears_all() {
+        let mut st = ListState::default();
+        st.table(1, 0xa0);
+        assert!(st.fresh(1), "no signature yet: bound on the list");
+        st.signature(0x100);
+        assert!(st.carried(1), "bound under no signature: placed where the list's old map said");
+        st.reset();
+        assert_eq!(bound(&st), (None, None, 0));
+        assert!(!st.carried(1) && !st.fresh(1));
+        st.signature(0x100);
+        assert!(!st.carried(1), "never bound on this list is not carried");
     }
 }

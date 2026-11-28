@@ -2338,7 +2338,7 @@ fn world(timing: bool) {
     }
     st.view(7, 0x5300_0000_0000);
     let kinds = [
-        &ROOT_UNBOUND, &ROOT_NO_BYTES, &ROOT_SHORT, &ROOT_TEXTURE, &ROOT_CBV_OFF256, &LIMIT_NO_VIEW, &TABLE_UNBOUND, &TABLE_OFF_RING,
+        &ROOT_UNBOUND, &ROOT_NO_BYTES, &ROOT_SHORT, &ROOT_TEXTURE, &ROOT_CBV_OFF256, &LIMIT_NO_VIEW, &TABLE_UNBOUND,
         &CONSTANTS_UNSET, &VIEW_ADDRESS_ZERO, &ENTRY_OUTSIDE, &ENTRY_UNWRITTEN, &ENTRY_ACCESS, &ENTRY_KIND, &ENTRY_FORM,
         &ENTRY_DIMENSION, &ENTRY_SHORT, &ENTRY_LAYOUT, &SLOTS_UNSET, &RT_UNSET,
     ];
@@ -2347,6 +2347,28 @@ fn world(timing: bool) {
     // The check is off in release test builds and under VICTORY_CONTRACTS=0: nothing to count.
     for (k, b) in kinds.iter().zip(&before).filter(|_| on()) {
         assert!(k.get() > *b, "named: {}", k.name);
+    }
+    // Lane I1: a table in the view table outside the ring is right in the engine path (it reaches
+    // the program as its offset there, each entry through the slot table): no kind names it. Root
+    // arguments bound on the list only before its root signature changed (the console keeps them,
+    // by place) are named as carried, each kind once.
+    let bind_c = engine::parse("stage\tCs\nuser_dwords\t2\nuser\t0\t13\tTable\t0\nuser\t1\t4\tConstants\t0\nroot_srv\t3\n").unwrap();
+    let (rs_c, l_c) = engine::root_signature(&dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind_c)]).unwrap();
+    let mut sc = engine::ListState::default();
+    sc.signature(1);
+    sc.table(13, view_table(dev).0 as u64);
+    sc.constants(4, 1, [5u32].as_ptr(), 0);
+    sc.view(3, args_va as u64 + 0x100);
+    let counts = |ks: &[&host::Counter]| ks.iter().map(|k| k.get()).collect::<Vec<_>>();
+    let carried = [&TABLE_CARRIED, &CONSTANTS_CARRIED, &ROOT_CARRIED];
+    let (k0, c0) = (counts(&kinds), counts(&carried));
+    engine::before_draw(&mut sc, &rs_c, &l_c);
+    assert_eq!((counts(&kinds), counts(&carried)), (k0.clone(), c0.clone()), "all bound under the signature, the table off the ring: nothing named");
+    sc.signature(2);
+    engine::before_draw(&mut sc, &rs_c, &l_c);
+    assert_eq!(counts(&kinds), k0, "the same values: only the carried kinds");
+    for (k, b) in carried.iter().zip(&c0).filter(|_| on()) {
+        assert_eq!(k.get(), b + 1, "named: {}", k.name);
     }
     // R9: every root parameter a layout declares is bound (a root view has no bounds), and every
     // table entry a bind file says the program reads holds a view of its own: the slot table (not

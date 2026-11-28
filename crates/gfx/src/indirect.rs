@@ -89,6 +89,7 @@ pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void
     let Some((shape, _stride)) = signature(sig) else {
         return host::stop!("gfx: ExecuteIndirect with a signature the game did not make at slot 41 (left out)", ());
     };
+    crate::trace::note(this, crate::trace::What::Indirect, shape as u64, max as u64, 0);
     if !crate::ready(this) {
         return;
     }

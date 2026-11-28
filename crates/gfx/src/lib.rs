@@ -48,6 +48,7 @@ pub use roots::CONSTANT_SPACE;
 pub use views::{copy_descriptor, host_slot_of, set_view_ring, FACT_WORDS, REMAINDER_SPACE};
 #[cfg(test)]
 mod tests;
+mod trace;
 
 // ---------------------------------------------------------------------------------------------
 // The imports this crate answers.
@@ -79,6 +80,8 @@ pub fn use_warp() {
 }
 
 static DEBUG_ERRORS: host::Counter = host::Counter::new("gfx: debug layer errors");
+/// The path of the Direct3D error rows of the verdict table (host verdict.rs).
+static DEBUG_ROUTED: host::Counter = host::Counter::new("gfx: devices whose debug-layer messages reach the log");
 static DEBUG_OOM: host::Counter = host::Counter::new("gfx: debug layer out-of-memory errors (returned to the caller as E_OUTOFMEMORY, not stopped)");
 static DEBUG_WARNINGS: host::Counter = host::Counter::new("gfx: debug layer warnings");
 static DEBUG_LAYER: AtomicBool = AtomicBool::new(false);
@@ -421,8 +424,11 @@ fn queues_report(prefix: &str) {
         // for 20 s and everything else waited on it; this names its lists).
         if let (Ok(st), Some(done)) = (p.stamps.try_lock(), done) {
             if let Some(st) = st.as_ref() {
-                for (value, what) in st.in_flight(done) {
+                for (value, what, lists) in st.in_flight(done) {
                     host::log!("{prefix}:   not finished by the card: signal {value}: {what}");
+                    for l in lists {
+                        trace::dump(l as *mut c_void, &format!("{prefix}: in signal {value}, not finished by the card"));
+                    }
                 }
             }
         }
@@ -527,6 +533,8 @@ fn make_device() -> windows::core::Result<ID3D12Device> {
             });
             if routed.is_err() {
                 DEBUG_LAYER.store(false, Relaxed);
+            } else {
+                DEBUG_ROUTED.hit();
             }
         }
         Ok(dev)
@@ -779,6 +787,8 @@ struct Pre {
     eng: Mutex<engine::ListState>,
     /// The same for compute.
     ceng: Mutex<engine::ListState>,
+    /// Lists (diag): the last binding and draw calls (trace.rs).
+    trace: trace::Ring,
     /// Lists (diag): the game handle of each graphics root table bound (roots 0..8).
     tables: [AtomicU64; 8],
     /// Pipelines (diag): draws whose bound views were logged (the first three).
@@ -4887,7 +4897,7 @@ fn submit(this: usize, game: &[usize]) {
         }
         let value = q.signalled.load(Relaxed) + 1;
         if let Some(st) = stamps.as_mut() {
-            st.submitted(value, format!("queue {this:p}, {} lists {:x?}", game.len(), game.iter().map(|&l| object_name(real_of(l))).take(40).collect::<Vec<_>>()));
+            st.submitted(value, format!("queue {this:p}, {} lists {:x?}", game.len(), game.iter().map(|&l| object_name(real_of(l))).take(40).collect::<Vec<_>>()), game.iter().map(|&l| l as usize).collect());
         }
         let hr = (v.Signal)(r, fence.as_raw(), value);
         if hr.is_err() {
@@ -5302,6 +5312,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     }
     p.eng.lock().unwrap().reset();
     p.ceng.lock().unwrap().reset();
+    trace::note(this, trace::What::Reset, 0, 0, 0);
     p.marked.store(0, Relaxed);
     p.rt_dirty.store(true, Relaxed);
     p.variant.store(std::ptr::null_mut(), Relaxed);
@@ -5511,6 +5522,7 @@ fn engine_apply(list: *mut c_void, compute: bool) {
     st.quad_mask = !fade;
     st.fp16 = pre(p).fp16.load(Relaxed);
     st.program = (pre(p).number.load(Relaxed) & ((1 << 30) - 1)) as u32;
+    st.list = list as usize;
     let a = engine::before_draw(&mut st, root, layout);
     drop(st);
     // The user data's buffers go back to the list for its next draw (no allocation per draw).
@@ -5640,6 +5652,7 @@ fn cursor_unmoved(list: *mut c_void) {
 }
 unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, first: u32, first_inst: u32) {
     let _ours = crate::ours_at(61, "list_draw");
+    trace::note(this, trace::What::Draw { indexed: false }, verts as u64, insts as u64, 0);
     tally(DRAW);
     cursor_unmoved(this);
     if !ready(this) {
@@ -5666,6 +5679,7 @@ unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, f
 }
 unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: u32, first: u32, base: i32, first_inst: u32) {
     let _ours = crate::ours_at(62, "list_draw_indexed");
+    trace::note(this, trace::What::Draw { indexed: true }, idx as u64, insts as u64, 0);
     tally(DRAW);
     cursor_unmoved(this);
     if !ready(this) {
@@ -5692,6 +5706,7 @@ unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: 
 }
 unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
     let _ours = crate::ours_at(63, "list_dispatch");
+    trace::note(this, trace::What::Dispatch, x as u64, y as u64, z as u64);
     tally(DISPATCH);
     cursor_unmoved(this);
     if !ready(this) {
@@ -5746,6 +5761,9 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
 static DISPATCH_CUT: host::Counter = host::Counter::new("gfx: dispatches past the PC's 65,535 groups in a dimension it cannot run in parts (cut there)");
 static DISPATCH_X_FLAGS: host::Counter = host::Counter::new("gfx: DispatchX calls with console flags (the PC dispatch has none; counted)");
 unsafe extern "system" fn list_dispatch_x(this: *mut c_void, x: u32, y: u32, z: u32, flags: u32) {
+    if flags != 0 {
+        trace::note(this, trace::What::Dispatch, x as u64, y as u64 | (flags as u64) << 32, z as u64);
+    }
     if flags != 0 && DISPATCH_X_FLAGS.hit() <= 16 {
         host::log!("gfx: list slot 80: DispatchX {x}x{y}x{z} flags {flags:#x} from {}", host::callers(3));
     }
@@ -5816,6 +5834,7 @@ static THREAD_DISPATCHES: host::Counter = host::Counter::new("gfx: DispatchX cal
 /// without its programs is skipped and counted, as draws are); lane G owns the mesh programs.
 unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
     let _ours = crate::ours_at(64, "list_dispatch_mesh");
+    trace::note(this, trace::What::Mesh, x as u64, y as u64, z as u64);
     tally(MESH);
     cursor_unmoved(this);
     if !ready(this) {
@@ -5914,6 +5933,7 @@ unsafe extern "system" fn list_begin_query(this: *mut c_void, heap: *mut c_void,
 /// List slots 37/38: one root constant; the game's parameters keep their indices (roots.rs).
 unsafe extern "system" fn list_compute_constant(this: *mut c_void, i: u32, value: u32, off: u32) {
     let _ours = crate::ours_at(66, "list_compute_constant");
+    trace::note(this, trace::What::Constants { compute: true }, i as u64 | (off as u64) << 8 | 1 << 16, value as u64, 0);
     if engine::on() {
         return pre(this).ceng.lock().unwrap().constants(i, 1, &value, off);
     }
@@ -5924,6 +5944,7 @@ unsafe extern "system" fn list_compute_constant(this: *mut c_void, i: u32, value
 }
 unsafe extern "system" fn list_graphics_constant(this: *mut c_void, i: u32, value: u32, off: u32) {
     let _ours = crate::ours_at(67, "list_graphics_constant");
+    trace::note(this, trace::What::Constants { compute: false }, i as u64 | (off as u64) << 8 | 1 << 16, value as u64, 0);
     if engine::on() {
         return pre(this).eng.lock().unwrap().constants(i, 1, &value, off);
     }
@@ -6112,6 +6133,10 @@ unsafe extern "system" fn list_resolve_query(this: *mut c_void, heap: *mut c_voi
 /// game's parameters keep their indices (gfx's own come after them, roots.rs).
 unsafe extern "system" fn list_compute_constants(this: *mut c_void, i: u32, n: u32, src: *const c_void, off: u32) {
     let _ours = crate::ours_at(72, "list_compute_constants");
+    if cfg!(debug_assertions) {
+        let (b, c) = trace::words(src as *const u32, n);
+        trace::note(this, trace::What::Constants { compute: true }, i as u64 | (off as u64) << 8 | (n as u64) << 16, b, c);
+    }
     if engine::on() {
         return pre(this).ceng.lock().unwrap().constants(i, n, src as *const u32, off);
     }
@@ -6122,6 +6147,10 @@ unsafe extern "system" fn list_compute_constants(this: *mut c_void, i: u32, n: u
 }
 unsafe extern "system" fn list_graphics_constants(this: *mut c_void, i: u32, n: u32, src: *const c_void, off: u32) {
     let _ours = crate::ours_at(73, "list_graphics_constants");
+    if cfg!(debug_assertions) {
+        let (b, c) = trace::words(src as *const u32, n);
+        trace::note(this, trace::What::Constants { compute: false }, i as u64 | (off as u64) << 8 | (n as u64) << 16, b, c);
+    }
     if engine::on() {
         return pre(this).eng.lock().unwrap().constants(i, n, src as *const u32, off);
     }
@@ -6406,6 +6435,7 @@ unsafe extern "system" fn list_stencil_ref(this: *mut c_void, s: u32) {
 }
 unsafe extern "system" fn list_set_pipeline(this: *mut c_void, p: *mut c_void) {
     let _ours = crate::ours_at(86, "list_set_pipeline");
+    trace::note(this, trace::What::Pipeline, if p.is_null() { 0 } else { pre(p).number.load(Relaxed) }, p as u64, 0);
     tally(BIND);
     first_bind(p);
     pre(this).pipeline.store(p, Relaxed);
@@ -6829,7 +6859,9 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
 unsafe extern "system" fn list_compute_root_signature(this: *mut c_void, s: *mut c_void) {
     let _ours = crate::ours_at(90, "list_compute_root_signature");
     pre(this).compute_root.store(s, Relaxed);
+    trace::note(this, trace::What::RootSignature { compute: true }, s as u64, root_key_of(s), 0);
     if engine::on() {
+        pre(this).ceng.lock().unwrap().signature(s as usize);
         return;
     }
     unsafe {
@@ -6850,9 +6882,11 @@ unsafe extern "system" fn list_compute_root_signature(this: *mut c_void, s: *mut
 unsafe extern "system" fn list_graphics_root_signature(this: *mut c_void, s: *mut c_void) {
     let _ours = crate::ours_at(91, "list_graphics_root_signature");
     pre(this).graphics_root.store(s, Relaxed);
+    trace::note(this, trace::What::RootSignature { compute: false }, s as u64, root_key_of(s), 0);
     // Engine runs: the PC list holds the drawing pipeline's engine root signature (set at its
-    // draw), not the title's.
+    // draw), not the title's; the title's root arguments stay as they are (engine.rs ListState).
     if engine::on() {
+        pre(this).eng.lock().unwrap().signature(s as usize);
         return;
     }
     unsafe {
@@ -6872,6 +6906,10 @@ unsafe extern "system" fn list_graphics_root_signature(this: *mut c_void, s: *mu
             (v.SetGraphicsRootShaderResourceView)(r, i, va);
         }
     }
+}
+/// gfx's key of a title root signature (its blob's hash; 0: none), for the call trace.
+fn root_key_of(s: *mut c_void) -> u64 {
+    if s.is_null() { 0 } else { pre(s).root_key.get().copied().unwrap_or(0) }
 }
 fn root_info<'a>(s: *mut c_void) -> Option<&'a roots::RootInfo> {
     if s.is_null() { None } else { pre(s).root.get() }
@@ -6898,6 +6936,7 @@ fn table_start(s: *mut c_void, root: u32, h: u64) -> Option<(u32, u32, u32)> {
 /// whenever the list's packet buffer is full, which ours always is.
 unsafe extern "system" fn list_compute_table(this: *mut c_void, root: u32, h: u64) {
     let _ours = crate::ours_at(92, "list_compute_table");
+    trace::note(this, trace::What::Table { compute: true }, root as u64, h, 0);
     if engine::on() {
         return pre(this).ceng.lock().unwrap().table(root, h);
     }
@@ -6911,6 +6950,7 @@ unsafe extern "system" fn list_compute_table(this: *mut c_void, root: u32, h: u6
 }
 unsafe extern "system" fn list_graphics_table(this: *mut c_void, root: u32, h: u64) {
     let _ours = crate::ours_at(93, "list_graphics_table");
+    trace::note(this, trace::What::Table { compute: false }, root as u64, h, 0);
     unsafe {
         let (v, r) = pc::<List>(this);
         if let Some(t) = pre(this).tables.get(root as usize) {
@@ -6979,6 +7019,7 @@ pub(crate) fn sink_va() -> u64 {
 /// address): the game's address made the card address of its home (the ring place first).
 unsafe extern "system" fn list_compute_root_srv(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours_at(94, "list_compute_root_srv");
+    trace::note(this, trace::What::RootView { compute: true, kind: 1 }, root as u64, addr, 0);
     if engine::on() {
         return pre(this).ceng.lock().unwrap().view(root, addr);
     }
@@ -6989,6 +7030,7 @@ unsafe extern "system" fn list_compute_root_srv(this: *mut c_void, root: u32, ad
 }
 unsafe extern "system" fn list_graphics_root_srv(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours_at(95, "list_graphics_root_srv");
+    trace::note(this, trace::What::RootView { compute: false, kind: 1 }, root as u64, addr, 0);
     if engine::on() {
         return pre(this).eng.lock().unwrap().view(root, addr);
     }
@@ -6999,6 +7041,7 @@ unsafe extern "system" fn list_graphics_root_srv(this: *mut c_void, root: u32, a
 }
 unsafe extern "system" fn list_compute_root_uav(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours_at(96, "list_compute_root_uav");
+    trace::note(this, trace::What::RootView { compute: true, kind: 2 }, root as u64, addr, 0);
     if engine::on() {
         return pre(this).ceng.lock().unwrap().view(root, addr);
     }
@@ -7009,6 +7052,7 @@ unsafe extern "system" fn list_compute_root_uav(this: *mut c_void, root: u32, ad
 }
 unsafe extern "system" fn list_graphics_root_uav(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours_at(97, "list_graphics_root_uav");
+    trace::note(this, trace::What::RootView { compute: false, kind: 2 }, root as u64, addr, 0);
     if engine::on() {
         return pre(this).eng.lock().unwrap().view(root, addr);
     }
@@ -7020,6 +7064,7 @@ unsafe extern "system" fn list_graphics_root_uav(this: *mut c_void, root: u32, a
 /// Slots 41/42, SetCompute/GraphicsRootConstantBufferView(root, address): raw root SRVs (roots.rs).
 unsafe extern "system" fn list_compute_root_cbv(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours_at(98, "list_compute_root_cbv");
+    trace::note(this, trace::What::RootView { compute: true, kind: 0 }, root as u64, addr, 0);
     if engine::on() {
         return pre(this).ceng.lock().unwrap().view(root, addr);
     }
@@ -7037,6 +7082,7 @@ unsafe extern "system" fn list_compute_root_cbv(this: *mut c_void, root: u32, ad
 }
 unsafe extern "system" fn list_graphics_root_cbv(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours_at(99, "list_graphics_root_cbv");
+    trace::note(this, trace::What::RootView { compute: false, kind: 0 }, root as u64, addr, 0);
     if engine::on() {
         return pre(this).eng.lock().unwrap().view(root, addr);
     }

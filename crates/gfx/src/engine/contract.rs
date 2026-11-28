@@ -2,6 +2,7 @@
 //! dispatch or mesh dispatch, what each program's `.bind` says it reads against what gfx bound.
 //! Run the first few times a pipeline meets a shape of bindings, cached after. Each failure is counted
 //! by kind ("gfx: contract: ...") and logged once per pipeline, binding and kind; never a stop.
+//! The first failure of each kind for a pipeline also writes the list's call trace (trace.rs).
 
 use super::{get, Access, Bind, Entry, Form, Layout, ListState, UserKind};
 use std::collections::{HashMap, HashSet};
@@ -17,18 +18,23 @@ pub(crate) fn on() -> bool {
 macro_rules! kinds {
     ($($name:ident: $text:literal,)*) => {
         $(pub(crate) static $name: host::Counter = host::Counter::new(concat!("gfx: contract: ", $text));)*
+        /// Every kind (the verdict table names each: host verdict.rs).
+        #[cfg(test)]
+        pub(crate) static ALL: &[&host::Counter] = &[$(&$name),*];
     };
 }
 kinds! {
     ROOT_UNBOUND: "a root view the program reads that the title never bound (the sink buffer: reads give 0)",
+    ROOT_CARRIED: "a root view the program reads bound on the list only before its root signature last changed (right only where the new signature's place is the old one's)",
     ROOT_NO_BYTES: "a root view with no home or under 16 bytes behind it (limit 0: reads give 0)",
     ROOT_SHORT: "a root view with fewer bytes behind it than the program reads",
     ROOT_TEXTURE: "a program reading a texture through a root view (a root view is a buffer)",
     ROOT_CBV_OFF256: "a root constant buffer off the 256-byte line (not set)",
     LIMIT_NO_VIEW: "a root-view limit word (Other(272)) for a parameter with no root view",
     TABLE_UNBOUND: "a descriptor table the program reads that the title never bound (0 given)",
-    TABLE_OFF_RING: "a descriptor table outside the view ring (not bound)",
+    TABLE_CARRIED: "a descriptor table the program reads bound on the list only before its root signature last changed (right only where the new signature's place is the old one's)",
     CONSTANTS_UNSET: "a constant the program reads that the title never set (0 given)",
+    CONSTANTS_CARRIED: "a constant the program reads set on the list only before its root signature last changed (right only where the new signature's place is the old one's)",
     VIEW_ADDRESS_ZERO: "a view-address word with no buffer view's address behind it (0 given)",
     ENTRY_OUTSIDE: "a table entry the program reads outside the view table",
     ENTRY_UNWRITTEN: "a table entry the program reads that gfx never put a view in (a stale or never-made descriptor)",
@@ -47,6 +53,9 @@ kinds! {
 static CHECKS: host::Counter = host::Counter::new("gfx: contract: pipelines and binding sets checked");
 static SEEN: Mutex<Option<HashMap<u64, u8>>> = Mutex::new(None);
 static LOGGED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+/// The (pipeline, kind) pairs whose list trace was written, and how many were (at most 60 a run).
+static TRACED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+const TRACES: usize = 60;
 
 /// A draw's shape: the pipeline's layout and which tables, root views and title memory the
 /// title bound (not their values: the ring hands out new tables every draw).
@@ -63,6 +72,7 @@ struct Ctx<'a> {
     program: u32,
     bind: &'a Bind,
     layout: usize,
+    list: usize,
 }
 
 impl Ctx<'_> {
@@ -73,6 +83,16 @@ impl Ctx<'_> {
         let first = LOGGED.lock().unwrap().get_or_insert_with(HashSet::new).insert(h.finish());
         if first && kind.get() <= 64 {
             host::log!("{}: pipeline {} program {} ({}): {binding}: expected {expected}, found {found}", kind.name, self.program, self.bind.key, self.bind.stage);
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.layout, kind.name).hash(&mut h);
+        let trace = {
+            let mut g = TRACED.lock().unwrap();
+            let t = g.get_or_insert_with(HashSet::new);
+            t.len() < TRACES && t.insert(h.finish())
+        };
+        if trace {
+            crate::trace::dump(self.list as *mut std::ffi::c_void, &format!("{}: pipeline {}: {binding}", kind.name, self.program));
         }
     }
 }
@@ -94,25 +114,25 @@ pub(crate) fn check(st: &ListState, layout: &Layout, views: &[(u8, u32, u8, u64,
     CHECKS.hit();
     let lay = layout as *const Layout as usize;
     if layout.slots.is_some() && super::slot_table().is_none() {
-        let c = Ctx { program: st.program, bind: &layout.binds[0], layout: lay };
+        let c = Ctx { program: st.program, bind: &layout.binds[0], layout: lay, list: st.list };
         c.fail(&SLOTS_UNSET, "t255", "the slot table", "none");
     }
     if layout.remainders.is_some() && crate::views::remainders_va().is_none() {
-        let c = Ctx { program: st.program, bind: &layout.binds[0], layout: lay };
+        let c = Ctx { program: st.program, bind: &layout.binds[0], layout: lay, list: st.list };
         c.fail(&REMAINDERS_UNSET, "t244", "the remainder table", "none");
     }
     if layout.rt.is_some() && crate::memdir::rt_table() == 0 {
-        let c = Ctx { program: st.program, bind: &layout.binds[0], layout: lay };
+        let c = Ctx { program: st.program, bind: &layout.binds[0], layout: lay, list: st.list };
         c.fail(&RT_UNSET, "t249", "the ray-tracing registry", "none");
     }
     if layout.memory.is_some() && st.memory.is_none() {
-        let c = Ctx { program: st.program, bind: &layout.binds[0], layout: lay };
+        let c = Ctx { program: st.program, bind: &layout.binds[0], layout: lay, list: st.list };
         c.fail(&MEMORY_UNMADE, "title memory", "its directory", "none");
     }
     for b in &layout.binds {
-        let c = Ctx { program: st.program, bind: b, layout: lay };
+        let c = Ctx { program: st.program, bind: b, layout: lay, list: st.list };
         users(&c, st, views);
-        roots(&c, b, views);
+        roots(&c, st, b, views);
         entries(&c, st, b);
     }
 }
@@ -121,10 +141,15 @@ fn users(c: &Ctx, st: &ListState, views: &[(u8, u32, u8, u64, u64, u32)]) {
     for u in &c.bind.user {
         let at = || format!("user dword {} (parameter {})", u.dword, u.param);
         match u.kind {
+            // A table anywhere in the view table is right in the engine path: it reaches the
+            // program as its byte offset there and each entry through the slot table
+            // (table_value); the ring rule is the other path's (views.rs host_table).
             UserKind::Table | UserKind::ViewAddress { .. } => match get(&st.tables, u.param as u32) {
                 None => c.fail(&TABLE_UNBOUND, &at(), "a descriptor table", "none bound"),
-                Some(h) if crate::views::get().is_some_and(|v| v.game_slot(h as usize).is_some() && v.table_start(h).is_none()) => c.fail(&TABLE_OFF_RING, &at(), "a table in the view ring", &format!("{h:#x}")),
                 Some(h) => {
+                    if !st.fresh(u.param as u32) {
+                        c.fail(&TABLE_CARRIED, &at(), "a table bound under the root signature", &format!("{h:#x}, bound before it was set"));
+                    }
                     if matches!(u.kind, UserKind::ViewAddress { high: false }) && crate::views::address(h as usize + u.in_param as usize * 4) == 0 {
                         c.fail(&VIEW_ADDRESS_ZERO, &at(), "a buffer view's address", &format!("none at {:#x}", h as usize + u.in_param as usize * 4));
                     }
@@ -133,6 +158,8 @@ fn users(c: &Ctx, st: &ListState, views: &[(u8, u32, u8, u64, u64, u32)]) {
             UserKind::Constants => {
                 if st.consts.get(u.param as usize).is_none_or(|v| v.len() <= u.in_param as usize) {
                     c.fail(&CONSTANTS_UNSET, &at(), &format!("constant {}", u.in_param), "not set");
+                } else if !st.fresh(u.param as u32) {
+                    c.fail(&CONSTANTS_CARRIED, &at(), &format!("constant {} set under the root signature", u.in_param), "set before it was set");
                 }
             }
             UserKind::RootLimit => {
@@ -145,7 +172,7 @@ fn users(c: &Ctx, st: &ListState, views: &[(u8, u32, u8, u64, u64, u32)]) {
     }
 }
 
-fn roots(c: &Ctx, b: &Bind, views: &[(u8, u32, u8, u64, u64, u32)]) {
+fn roots(c: &Ctx, st: &ListState, b: &Bind, views: &[(u8, u32, u8, u64, u64, u32)]) {
     let mine = |kind: u8, i: u8| match kind {
         0 => b.root_cbv.contains(&i),
         1 => b.root_srv.contains(&i),
@@ -156,6 +183,9 @@ fn roots(c: &Ctx, b: &Bind, views: &[(u8, u32, u8, u64, u64, u32)]) {
         if addr == 0 {
             c.fail(&ROOT_UNBOUND, &at, "a bound view", "none");
             continue;
+        }
+        if !st.fresh(gp as u32) {
+            c.fail(&ROOT_CARRIED, &at, "a view bound under the root signature", &format!("{addr:#x}, bound before it was set"));
         }
         if limit == 0 {
             c.fail(&ROOT_NO_BYTES, &at, "bytes behind it", &format!("none at {addr:#x}"));
@@ -287,5 +317,13 @@ fn layout_ok(c: &Ctx, game: usize, at: &str, uav: bool) {
     };
     if !ok {
         c.fail(&ENTRY_LAYOUT, at, if uav { "the unordered-access layout" } else { "a readable layout" }, &format!("layout {}", l.0));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn every_contract_kind_is_a_verdict_row() {
+    for k in ALL {
+        assert!(host::verdict::has_row(k.name), "host verdict.rs has no row {:?}", k.name);
     }
 }

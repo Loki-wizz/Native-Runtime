@@ -1,0 +1,125 @@
+//! The per-list call trace (diag and test builds; nothing in release): the last [`KEEP`] binding
+//! and draw calls of each game list, cleared at its reset, written to the log oldest first by
+//! [`dump`]: at the first failure of each contract kind for a pipeline (engine/contract.rs, at
+//! most 60 a run) and for every list a stall report names (lib.rs `queues_report`).
+
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::sync::Mutex;
+
+/// Calls kept per list.
+pub(crate) const KEEP: usize = 256;
+
+/// A traced call. `compute` says which side of the list (Direct3D 12 keeps the two apart).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum What {
+    /// a: the title's root signature object, b: gfx's key of it (its blob's hash; 0 none).
+    RootSignature { compute: bool },
+    /// a: title root parameter, b: the game handle.
+    Table { compute: bool },
+    /// a: parameter | offset << 8 | count << 16, b: words 0 and 1, c: words 2 and 3.
+    Constants { compute: bool },
+    /// a: parameter, b: the title's address; kind 0 CBV, 1 SRV, 2 UAV.
+    RootView { compute: bool, kind: u8 },
+    /// a: gfx's pipeline number, b: the game object.
+    Pipeline,
+    /// a: vertices or indices, b: instances.
+    Draw { indexed: bool },
+    /// a, b, c: the groups (threads for a DispatchX in threads, b's high half its flags).
+    Dispatch,
+    Mesh,
+    /// a: the argument shape (indirect.rs's Shape, by its order), b: at most this many commands.
+    Indirect,
+    Reset,
+}
+
+/// One list's ring.
+#[derive(Default)]
+pub(crate) struct Ring(Mutex<VecDeque<(What, u64, u64, u64)>>);
+
+fn on() -> bool {
+    cfg!(debug_assertions)
+}
+
+fn ring<'a>(list: *mut c_void) -> &'a Ring {
+    &crate::pre(list).trace
+}
+
+/// A call on game list `list`. A reset clears the ring first.
+pub(crate) fn note(list: *mut c_void, what: What, a: u64, b: u64, c: u64) {
+    if !on() || list.is_null() {
+        return;
+    }
+    push(ring(list), what, a, b, c);
+}
+
+fn push(r: &Ring, what: What, a: u64, b: u64, c: u64) {
+    let mut q = r.0.lock().unwrap();
+    if what == What::Reset {
+        q.clear();
+    }
+    if q.len() == KEEP {
+        q.pop_front();
+    }
+    q.push_back((what, a, b, c));
+}
+
+/// Root constants' first four words packed into two (b, c of [`What::Constants`]).
+pub(crate) fn words(src: *const u32, n: u32) -> (u64, u64) {
+    let w = |i: u32| if i < n && !src.is_null() { (unsafe { *src.add(i as usize) }) as u64 } else { 0 };
+    (w(0) | w(1) << 32, w(2) | w(3) << 32)
+}
+
+fn line(e: &(What, u64, u64, u64)) -> String {
+    let side = |c: bool| if c { "compute" } else { "graphics" };
+    let &(what, a, b, c) = e;
+    match what {
+        What::RootSignature { compute } => format!("{} root signature {a:#x} (key {b:#x})", side(compute)),
+        What::Table { compute } => format!("{} table: parameter {a}, game handle {b:#x}", side(compute)),
+        What::Constants { compute } => format!("{} constants: parameter {}, offset {}, count {}, first words {:x?}", side(compute), a & 0xff, a >> 8 & 0xff, a >> 16, [b as u32, (b >> 32) as u32, c as u32, (c >> 32) as u32]),
+        What::RootView { compute, kind } => format!("{} root {}: parameter {a}, address {b:#x}", side(compute), ["CBV", "SRV", "UAV"][kind.min(2) as usize]),
+        What::Pipeline => format!("pipeline {a} ({b:#x})"),
+        What::Draw { indexed } => format!("{} {a} x {b}", if indexed { "indexed draw" } else { "draw" }),
+        What::Dispatch => format!("dispatch {a}x{}x{c}{}", b & 0xffff_ffff, if b >> 32 != 0 { format!(" flags {:#x}", b >> 32) } else { String::new() }),
+        What::Mesh => format!("mesh dispatch {a}x{b}x{c}"),
+        What::Indirect => format!("ExecuteIndirect {}, at most {b}", ["Draw", "DrawIndexed", "Dispatch", "Mesh", "Console69"].get(a as usize).unwrap_or(&"?")),
+        What::Reset => "reset".into(),
+    }
+}
+
+/// The ring's lines, oldest first (try_lock: a stall report may run while a thread holds it).
+fn lines(r: &Ring) -> Option<Vec<String>> {
+    r.0.try_lock().ok().map(|q| q.iter().map(line).collect())
+}
+
+/// Write list `list`'s ring to the log, oldest first, one line per call.
+pub(crate) fn dump(list: *mut c_void, why: &str) {
+    if !on() || list.is_null() {
+        return;
+    }
+    match lines(ring(list)) {
+        Some(ls) => {
+            host::log!("gfx: trace: list {list:p} ({why}): its last {} calls since its reset, oldest first", ls.len());
+            for (i, l) in ls.iter().enumerate() {
+                host::log!("gfx: trace:   {i}: {l}");
+            }
+        }
+        None => host::log!("gfx: trace: list {list:p} ({why}): its ring is held"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_ring_keeps_the_last_calls_and_a_reset_clears_it() {
+    let r = Ring::default();
+    for i in 0..KEEP as u64 + 10 {
+        push(&r, What::Table { compute: true }, 1, i, 0);
+    }
+    let ls = lines(&r).unwrap();
+    assert_eq!(ls.len(), KEEP);
+    assert_eq!(ls[0], "compute table: parameter 1, game handle 0xa", "oldest first, the first ten gone");
+    push(&r, What::Reset, 0, 0, 0);
+    let (b, c) = words([1u32, 2, 3, 4, 5].as_ptr(), 3);
+    push(&r, What::Constants { compute: false }, 2 | 4 << 8 | 3 << 16, b, c);
+    assert_eq!(lines(&r).unwrap(), ["reset", "graphics constants: parameter 2, offset 4, count 3, first words [1, 2, 3, 0]"]);
+}
