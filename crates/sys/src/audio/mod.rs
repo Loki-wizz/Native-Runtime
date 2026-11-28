@@ -21,12 +21,27 @@ static HEAPS: host::Counter = host::Counter::new("sys: audio heaps made (PC memo
 static ALLOCS: host::Counter = host::Counter::new("sys: audio memory blocks handed out");
 static COMMANDS: host::Counter = host::Counter::new("sys: audio commands answered with empty results (VICTORY_SOUND off: no decode)");
 static DSP: host::Counter = host::Counter::new("sys: audio effect calls answered (the round trip with VICTORY_SOUND=1, else nothing)");
-static ALIGNED: host::Counter = host::Counter::new("sys: audio blocks aligned past 64 KiB (VirtualAlloc2 with an address requirement)");
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" {
     fn VirtualAlloc(addr: usize, size: usize, kind: u32, protect: u32) -> usize;
     fn VirtualFree(addr: usize, size: usize, kind: u32) -> i32;
+}
+#[link(name = "kernelbase", kind = "raw-dylib")]
+extern "system" {
+    fn VirtualAlloc2(process: isize, addr: usize, size: usize, kind: u32, protect: u32, params: *mut [u64; 2], count: u32) -> usize;
+}
+
+/// Zeroed memory at any power-of-two alignment: past the 64 KiB Windows gives every
+/// allocation, through VirtualAlloc2's address requirements.
+fn zeroed_aligned(size: usize, align: usize) -> usize {
+    if align <= 0x10000 {
+        return zeroed(size);
+    }
+    // MEM_ADDRESS_REQUIREMENTS {lowest, highest, alignment}; MEM_EXTENDED_PARAMETER {type 1, it}.
+    let mut req = [0usize, 0, align];
+    let mut p = [1u64, req.as_mut_ptr() as u64];
+    unsafe { VirtualAlloc2(-1, 0, size.max(1), 0x3000, 0x04, &mut p, 1) }
 }
 
 fn zeroed(size: usize) -> usize {
@@ -45,32 +60,13 @@ pub(crate) unsafe extern "system" fn create_heap(size: usize, x: u32) -> i32 {
     0
 }
 
-/// Zeroed memory at a multiple of `align` (any power of two): Windows' allocations already
-/// start on 64 KiB; past that, VirtualAlloc2 with an address requirement.
-fn zeroed_aligned(size: usize, align: usize) -> usize {
-    if align <= 0x10000 {
-        return zeroed(size);
-    }
-    use windows::Win32::System::Memory::*;
-    ALIGNED.hit();
-    let mut req = MEM_ADDRESS_REQUIREMENTS { Alignment: align, ..Default::default() };
-    let mut p = MEM_EXTENDED_PARAMETER::default();
-    p.Anonymous1._bitfield = MemExtendedParameterAddressRequirements.0 as u64;
-    p.Anonymous2.Pointer = &mut req as *mut _ as *mut _;
-    // SAFETY: a new private allocation; the parameter outlives the call.
-    unsafe { VirtualAlloc2(None, None, size.max(1), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE.0, Some(&mut [p])) as usize }
-}
-
 // ApuAlloc(out address, heap, size, alignment, kind) -> HRESULT: zeroed memory at the
-// alignment asked (a power of two; 0 is none).
+// alignment asked (any power of two).
 pub(crate) unsafe extern "system" fn alloc(out: *mut usize, _heap: usize, size: u32, align: u32, kind: u32) -> i32 {
     if out.is_null() || (align != 0 && !align.is_power_of_two()) {
         return 0x8007_0057u32 as i32;
     }
     let p = zeroed_aligned(size as usize, align as usize);
-    if p != 0 {
-        BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).insert(p, size as usize);
-    }
     if ALLOCS.hit() <= 4 {
         host::log!("sys: audio block {size:#x} bytes, alignment {align:#x}, kind {kind} at {p:#x}");
     }
@@ -78,15 +74,10 @@ pub(crate) unsafe extern "system" fn alloc(out: *mut usize, _heap: usize, size: 
     if p == 0 { 0x8007_000eu32 as i32 } else { 0 }
 }
 
-/// The blocks handed out: start to size (a free drops the numbers of pointers inside it).
-static BLOCKS: Mutex<std::collections::BTreeMap<usize, usize>> = Mutex::new(std::collections::BTreeMap::new());
-
 // ApuFree(address) -> HRESULT.
 pub(crate) unsafe extern "system" fn free(p: usize) -> i32 {
     if p != 0 {
-        if let Some(size) = BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&p) {
-            forget_numbers(p, size);
-        }
+        unmap(p);
         VirtualFree(p, 0, 0x8000);
     }
     0
@@ -131,8 +122,7 @@ pub(crate) unsafe extern "system" fn hal_create(out: *mut usize) -> i32 {
             2 => hal_third as *const () as usize,
             _ => host::unwritten("sys: audio unit (AcpHal object)", &format!("slot {i}")) as usize,
         }).collect();
-        let table = Box::leak(table.into_boxed_slice());
-        Box::leak(Box::new([table.as_ptr() as usize, 0])) as *const _ as usize
+        Box::leak(Box::new([crate::runtime::guarded_table(&table), 0])) as *const _ as usize
     });
     0
 }
@@ -146,6 +136,8 @@ pub(crate) unsafe extern "system" fn apu_connect(a: *mut usize, base: *mut usize
         }
     }
     if !base.is_null() {
+        // A forced gap: the call carries no voice count, so the block is sized for the 256
+        // voices the game uses (2 MiB, X-261) with room to spare.
         *base = zeroed(4 << 20);
     }
     if opus::on() {
@@ -222,48 +214,62 @@ pub(crate) unsafe extern "system" fn apu_dequeue(_h: usize, rec: *mut u32) -> i3
 // ApuIsVirtualAddressValid(address, alignment) -> yes; ApuMapVirtualAddress(address) -> a
 // "hardware address" the game stores (X-261) and may turn back into the pointer with
 // ApuMapApuAddress(u32) -> pointer or null, which it checks (X-296). Each pointer gets its own
-// number, so the way back is exact; a freed block's numbers are given again.
-struct Numbers {
-    /// Number index to pointer (0: free).
+// number, so the way back is exact; a freed block's number is given out again (`unmap`).
+#[derive(Default)]
+struct Mapped {
+    /// By number - 1: the pointer (0: free).
     all: Vec<usize>,
-    by: std::collections::BTreeMap<usize, u32>,
-    spare: Vec<u32>,
+    by: std::collections::HashMap<usize, u32>,
+    free: Vec<u32>,
 }
-static MAPPED: Mutex<Numbers> = Mutex::new(Numbers { all: Vec::new(), by: std::collections::BTreeMap::new(), spare: Vec::new() });
+static MAPPED: Mutex<Option<Mapped>> = Mutex::new(None);
+
+/// A block freed: its numbers go back (every pointer inside it).
+fn unmap(base: usize) {
+    let mut g = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = g.as_mut() else { return };
+    let mut info = [0usize; 6]; // MEMORY_BASIC_INFORMATION: region size at +0x18
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn VirtualQuery(addr: usize, info: *mut [usize; 6], len: usize) -> usize;
+    }
+    let len = if unsafe { VirtualQuery(base, &mut info, 48) } != 0 { info[3] } else { 1 };
+    let gone: Vec<usize> = m.by.keys().copied().filter(|&p| p >= base && p < base + len).collect();
+    for p in gone {
+        let n = m.by.remove(&p).unwrap();
+        m.all[(n / 0x1000) as usize - 1] = 0;
+        m.free.push(n);
+    }
+}
 pub(crate) unsafe extern "system" fn is_valid(_p: usize, _align: u32) -> i32 {
     1
 }
 pub(crate) unsafe extern "system" fn map_virtual(p: usize) -> u32 {
     let mut g = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&n) = g.by.get(&p) {
+    let m = g.get_or_insert_with(Default::default);
+    if let Some(&n) = m.by.get(&p) {
         return n;
     }
-    let i = match g.spare.pop() {
-        Some(i) => i,
+    let n = match m.free.pop() {
+        Some(n) => n,
         None => {
-            g.all.push(0);
-            g.all.len() as u32 - 1
+            if m.all.len() >= (u32::MAX / 0x1000) as usize {
+                host::stop!("sys: audio hardware addresses: a million blocks mapped at once");
+            }
+            m.all.push(0);
+            m.all.len() as u32 * 0x1000
         }
     };
-    g.all[i as usize] = p;
-    let n = (i + 1) * 0x1000;
-    g.by.insert(p, n);
+    m.all[(n / 0x1000) as usize - 1] = p;
+    m.by.insert(p, n);
     n
 }
 pub(crate) unsafe extern "system" fn map_apu(a: u32) -> usize {
     let g = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
     let i = (a / 0x1000) as usize;
-    if a % 0x1000 == 0 && i >= 1 { g.all.get(i - 1).copied().unwrap_or(0) } else { 0 }
-}
-/// The numbers of pointers inside a freed block `[p, p+size)` go back.
-fn forget_numbers(p: usize, size: usize) {
-    let mut g = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
-    let gone: Vec<(usize, u32)> = g.by.range(p..p + size.max(1)).map(|(&a, &n)| (a, n)).collect();
-    for (a, n) in gone {
-        g.by.remove(&a);
-        let i = n / 0x1000 - 1;
-        g.all[i as usize] = 0;
-        g.spare.push(i);
+    match g.as_ref() {
+        Some(m) if a % 0x1000 == 0 && i >= 1 => m.all.get(i - 1).copied().unwrap_or(0),
+        _ => 0,
     }
 }
 
@@ -302,8 +308,12 @@ pub(crate) unsafe extern "system" fn dsp_ok(_a: usize, _b: usize, _c: usize, _d:
 mod tests {
     use super::*;
 
+    /// The tests that number hardware addresses share the numbering.
+    static NUMBERING: Mutex<()> = Mutex::new(());
+
     #[test]
     fn hardware_addresses_map_back_exactly() {
+        let _one = NUMBERING.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let (a, b) = (map_virtual(0x1_2345_0000), map_virtual(0x2_2345_0000));
             assert_ne!(a, b, "same low 32 bits, different numbers");
@@ -312,24 +322,21 @@ mod tests {
         }
     }
 
-    /// Any power-of-two alignment holds; a freed block's pointer numbers are given again, and
-    /// map back to nothing meanwhile.
     #[test]
-    fn audio_blocks_align_and_their_numbers_come_back() {
+    fn any_alignment_holds_and_a_freed_block_gives_its_number_back() {
+        let _one = NUMBERING.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            for align in [0u32, 0x1000, 0x10000, 0x40000, 0x200000] {
-                let mut p = 0usize;
-                assert_eq!(alloc(&mut p, 0, 0x3000, align, 0), 0);
-                assert!(p != 0 && p % (align.max(1) as usize) == 0, "aligned to {align:#x}");
-                let (a, b) = (map_virtual(p), map_virtual(p + 0x100));
-                assert_eq!((map_apu(a), map_apu(b)), (p, p + 0x100));
-                assert_eq!(free(p), 0);
-                assert_eq!((map_apu(a), map_apu(b)), (0, 0), "freed: its numbers map back to nothing");
-                let c = map_virtual(0x7777_0000 + align as usize);
-                assert!(c == a || c == b, "a freed number is given again");
-            }
-            let mut p = 0usize;
-            assert_ne!(alloc(&mut p, 0, 0x1000, 0x3000, 0), 0, "not a power of two");
+            let mut p = 0;
+            assert_eq!(alloc(&mut p, 0, 0x3000, 0x40_0000, 0), 0);
+            assert!(p != 0 && p % 0x40_0000 == 0, "4 MiB alignment: {p:#x}");
+            let n = map_virtual(p + 0x100);
+            assert_eq!(map_apu(n), p + 0x100);
+            assert_eq!(free(p), 0);
+            assert_eq!(map_apu(n), 0, "the freed block's number maps to nothing");
+            let mut q = 0;
+            assert_eq!(alloc(&mut q, 0, 0x1000, 0, 0), 0);
+            assert_eq!(map_virtual(q), n, "and is given out again");
+            assert_eq!(alloc(&mut q, 0, 0x1000, 3, 0), 0x8007_0057u32 as i32, "not a power of two");
         }
     }
 
