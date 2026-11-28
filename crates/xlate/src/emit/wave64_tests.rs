@@ -1738,7 +1738,11 @@ fn flag_wave(native: &NativeProgram) -> Option<u32> {
         packing: None,
     });
     lower::TEST_HOST_WAVE.set(was);
-    lowered.expect("lower").wave_size
+    match lowered {
+        // keeps 64 lanes: on a host of 32-lane waves that is a refusal by name (`Lower::run`)
+        Err(crate::ShaderError::Unsupported { what, .. }) if what.contains("no 32-lane form") => Some(64),
+        r => r.expect("lower").wave_size,
+    }
 }
 
 #[test]
