@@ -8,6 +8,10 @@ publish.workspace = true
 name = "victory-native"
 path = "src/main.rs"
 
+[[bin]]
+name = "victory-prebuild"
+path = "src/prebuild.rs"
+
 [dependencies]
 host.workspace = true
 sys.workspace = true

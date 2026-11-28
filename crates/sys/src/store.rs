@@ -186,7 +186,7 @@ pub(crate) unsafe extern "system" fn purchase_ui_async(_this: usize, _c: usize, 
     asyncs::finish(block, &UI, E_ABORT, Vec::new());
     S_OK
 }
-pub(crate) unsafe extern "system" fn redeem_ui_async(_this: usize, _c: usize, _token: *const i8, _ids: usize, _n: u32, _no_csv: bool, block: *mut Block) -> i32 {
+pub(crate) unsafe extern "system" fn redeem_ui_async(_this: usize, _c: usize, _token: *const i8, _ids: usize, _n: usize, _no_csv: bool, block: *mut Block) -> i32 {
     asyncs::finish(block, &UI, E_ABORT, Vec::new());
     S_OK
 }

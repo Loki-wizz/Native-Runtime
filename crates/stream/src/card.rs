@@ -565,7 +565,11 @@ impl D3dCard {
         // Half the per-resource range: the software renderer reports 32 bits yet refuses a
         // reserved buffer of the whole 2^32 bytes (E_OUTOFMEMORY), so the probe below never has
         // to fail; on the card (40 bits) the window is far below either.
-        let mut part = (size.min(1u64 << (bits - 1)) / tile).max(1) * tile;
+        // And at most 8 GiB a part: a buffer view's first element must fit 32 bits (Direct3D
+        // error 31 on a raw view 18 GiB into one 24 GiB buffer, then the device is removed), which
+        // 8 GiB keeps for every element of 2 bytes or more.
+        // ponytail: a 1-byte typed view past 4 GiB of a part still fails; halve again if one shows.
+        let mut part = (size.min(1u64 << (bits - 1)).min(8 << 30) / tile).max(1) * tile;
         let parts = loop {
             let made: windows::core::Result<Vec<ID3D12Resource>> = (0..size.div_ceil(part))
                 .map(|k| {

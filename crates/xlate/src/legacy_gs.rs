@@ -54,7 +54,11 @@ fn rows(c: &Container, cc: FourCC) -> Result<u32, ShaderError> {
     let (n, base) = (u(0)? as usize, u(4)? as usize);
     let mut top = 0;
     for i in 0..n {
-        top = top.max(u(base + 32 * i + 20)? + 1);
+        // (a system value with no register, SV_PrimitiveID's -1, takes no row)
+        let reg = u(base + 32 * i + 20)?;
+        if reg != u32::MAX {
+            top = top.max(reg + 1);
+        }
     }
     Ok(top)
 }

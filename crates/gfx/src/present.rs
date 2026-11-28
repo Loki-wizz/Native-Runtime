@@ -198,6 +198,7 @@ pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes:
 static DEFERRED_PRESENTS: host::Counter = host::Counter::new("gfx: presents kept in order behind a held submit (on the queue worker)");
 
 fn present_now(queue: *mut c_void, surface: *mut c_void, rect: RECT, k: u64) -> HRESULT {
+    crate::census_presented(surface);
     let res = unsafe { typed::<ID3D12Resource>(surface) };
     let desc = unsafe { res.GetDesc() };
     let mut guard = PRESENTER.lock().unwrap();
@@ -482,7 +483,61 @@ fn to_bgra_reads_each_surface_format() {
 pub(crate) unsafe extern "system" fn set_frame_interval(_dev: *mut c_void, _output: *mut c_void, length_us: u32, period: u32, flags: u32) -> HRESULT {
     let _ours = crate::ours();
     host::log!("gfx: frame interval {length_us} us, period {period}, flags {flags:#x}");
+    INTERVAL_US.store(length_us, Relaxed);
     S_OK
+}
+
+/// The console's frame interval (slot 78's length): its frame events come once an interval.
+static INTERVAL_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The next interval boundary a frame-event wait may return at (microseconds of `clock`).
+static NEXT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PACED: host::Counter = host::Counter::new("gfx: frame-event waits held to the console's frame interval (slot 78's length)");
+
+/// The interval boundary a wait at `now` returns at: the next one after `now`, and never one
+/// before `next` (each boundary once).
+fn next_boundary(now: u64, len: u64, next: u64) -> u64 {
+    ((now / len) + 1).max(next.div_ceil(len)) * len
+}
+
+#[cfg(test)]
+#[test]
+fn frame_waits_return_once_a_boundary() {
+    assert_eq!(next_boundary(10, 100, 0), 100);
+    assert_eq!(next_boundary(100, 100, 200), 200, "the boundary just returned is not returned again");
+    assert_eq!(next_boundary(450, 100, 200), 500, "a late wait takes the next boundary, not a missed one");
+}
+
+fn clock_us() -> u64 {
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+/// A frame-event wait as the console's: it returns at the next boundary of the frame interval the
+/// game set (an origin event at offset 0 is the interval's start), once per boundary, so the game
+/// loop runs at the console's rate and not at the PC's (gate4c: about 300 presents a second
+/// against the game's 33,333 us). `VICTORY_FRAME_PACE=0`: not held. False: the timeout came first.
+fn paced_wait(timeout_ms: u32) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let len = INTERVAL_US.load(Relaxed) as u64;
+    if len == 0 || !*ON.get_or_init(|| std::env::var("VICTORY_FRAME_PACE").as_deref() != Ok("0")) {
+        return true;
+    }
+    let now = clock_us();
+    let target = next_boundary(now, len, NEXT_US.load(Relaxed));
+    if target - now > timeout_ms as u64 * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
+        return false;
+    }
+    PACED.hit();
+    // Sleep to a millisecond before, then yield to the boundary.
+    if target - now > 1500 {
+        std::thread::sleep(std::time::Duration::from_micros(target - now - 1000));
+    }
+    while clock_us() < target {
+        std::thread::yield_now();
+    }
+    NEXT_US.store(target + len, Relaxed);
+    true
 }
 
 // exe: X-119, C-01#12
@@ -499,6 +554,9 @@ pub(crate) unsafe extern "system" fn schedule_frame_event(_dev: *mut c_void, ty:
 /// that wait is the swap chain's frame-latency wait.
 pub(crate) unsafe extern "system" fn wait_frame_event(_dev: *mut c_void, _ty: u32, timeout_ms: u32, _output: *mut c_void, _flags: u32, token: *mut u64) -> HRESULT {
     let _ours = crate::ours();
+    if timeout_ms != 0 && !paced_wait(timeout_ms) {
+        return HRESULT::from_win32(WAIT_TIMEOUT.0);
+    }
     if timeout_ms != 0 {
         let h = WAITABLE.load(Acquire);
         if h == 0 {

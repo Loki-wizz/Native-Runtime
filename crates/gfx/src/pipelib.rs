@@ -293,7 +293,8 @@ unsafe impl Send for Lib {}
 /// The library; its lock is the one store and serialize share.
 static LIB: Mutex<Option<Lib>> = Mutex::new(None);
 
-const MAGIC: &[u8; 8] = b"VICTPLB2";
+// 3: streams stored with their padding zeroed (a library of 2 holds leftovers that refuse loads).
+const MAGIC: &[u8; 8] = b"VICTPLB3";
 
 /// This machine's header: magic, adapter vendor, device, subsystem, revision, driver version.
 fn header(dev: &ID3D12Device) -> [u8; 64] {
@@ -356,9 +357,18 @@ fn load<T>(key: u128, f: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows
     // A library busy storing or serializing is a miss (the pipeline is made), never a wait: the
     // game's threads do not stand behind the driver's work under the library's lock (gate4a's
     // 30-second stall stood in this lock while the driver compiled).
-    let Ok(g) = LIB.try_lock() else {
-        BUSY.hit();
-        return None;
+    // With pipelines made on workers (later.rs) only workers load: they wait their turn (a miss
+    // would compile what the library holds; c-async1: 100,007 busy misses with 16 workers).
+    let g = if crate::later::on() {
+        LIB.lock().unwrap()
+    } else {
+        match LIB.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                BUSY.hit();
+                return None;
+            }
+        }
     };
     let lib = g.as_ref().filter(|l| l.held.contains(&key)).map(|l| l.lib.clone())?;
     drop(g);
@@ -380,6 +390,12 @@ static PENDING: Mutex<Vec<(u128, ID3D12PipelineState)>> = Mutex::new(Vec::new())
 static BUSY: host::Counter = host::Counter::new("gfx: pipeline library busy at a load or store (a load made anew, a store left to the flusher)");
 
 fn store(key: u128, p: &ID3D12PipelineState) {
+    if prebuilding() {
+        if let Some(l) = LIB.lock().unwrap().as_mut() {
+            store_in(l, key, p);
+        }
+        return;
+    }
     let Ok(mut g) = LIB.try_lock() else {
         BUSY.hit();
         PENDING.lock().unwrap().push((key, p.clone()));
@@ -433,7 +449,17 @@ pub(crate) fn graphics(stream: &mut [u8], make: impl FnOnce(&D3D12_PIPELINE_STAT
         UNKEYED.hit();
         return make(&desc);
     };
-    asked(key, &row, &programs);
+    // The bytes no field owns, zeroed in what Direct3D 12 sees too: a library compares the whole
+    // stream at a load, so one pipeline stored with one stack's leftovers refused every later
+    // stream of the same key (2,636 of gate4b's descriptions were such twins).
+    if stream.len() >= 0x2b0 {
+        for r in padding() {
+            stream[r].fill(0);
+        }
+    }
+    if !prebuilding() {
+        asked(key, &row, &programs);
+    }
     if let Some(p) = take(key) {
         MAP_HITS.hit();
         return Ok(p);
@@ -446,6 +472,7 @@ pub(crate) fn graphics(stream: &mut [u8], make: impl FnOnce(&D3D12_PIPELINE_STAT
         _ => {
             let p = make(&desc)?;
             MADE.hit();
+            made_in_prebuild(key);
             store(key, &p);
             p
         }
@@ -465,7 +492,9 @@ pub(crate) fn compute(desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC, cs: &[u8], make:
         return make(desc);
     };
     let (key, row) = compute_key(root, cs);
-    asked(key, &row, &[(row.stages[0].1, cs.to_vec())]);
+    if !prebuilding() {
+        asked(key, &row, &[(row.stages[0].1, cs.to_vec())]);
+    }
     if let Some(p) = take(key) {
         MAP_HITS.hit();
         return Ok(p);
@@ -478,6 +507,7 @@ pub(crate) fn compute(desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC, cs: &[u8], make:
         _ => {
             let p = make(desc)?;
             MADE.hit();
+            made_in_prebuild(key);
             store(key, &p);
             p
         }
@@ -723,6 +753,189 @@ fn rebuild(dev: &ID3D12Device, roots: &Mutex<HashMap<u128, Option<ID3D12RootSign
     };
     drop(root);
     p
+}
+
+// ---- the prebuild ----
+
+/// Set while the prebuild runs: a store waits for the library's lock (the game's try-lock would
+/// park tens of thousands of live pipelines for the flusher).
+static PREBUILDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn prebuilding() -> bool {
+    PREBUILDING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The keys the prebuild made (not loaded): written beside the library as `prebuild-made.txt`.
+static PREBUILD_MADE: Mutex<Vec<u128>> = Mutex::new(Vec::new());
+fn made_in_prebuild(key: u128) {
+    if prebuilding() {
+        PREBUILD_MADE.lock().unwrap().push(key);
+    }
+}
+
+/// One recorded description (`<run>.pipelines.tsv`, programs.rs `describe`): the game's stream
+/// with its pointers zeroed, each stage's container (name, digest, hash), the input layout.
+struct Description {
+    root_key: u64,
+    stages: Vec<(String, [u8; 16], String)>,
+    layout: Vec<Element>,
+    stream: Vec<u8>,
+}
+
+fn read_descriptions(lists: &[PathBuf], seen: &mut HashSet<String>) -> Vec<Description> {
+    let mut out = Vec::new();
+    for p in lists {
+        let Ok(t) = std::fs::read_to_string(p) else {
+            host::log!("gfx: prebuild: {} not read", p.display());
+            continue;
+        };
+        for l in t.lines().skip(1) {
+            let c: Vec<&str> = l.split('\t').collect();
+            if c.len() < 6 || !seen.insert(c[0].to_string()) {
+                continue;
+            }
+            let stages = c[3].split(';').filter(|x| !x.is_empty()).filter_map(|x| {
+                let mut it = x.split(':');
+                let (name, d, h) = (it.next()?, it.next()?, it.next()?);
+                let d: [u8; 16] = (0..16).map(|i| u8::from_str_radix(d.get(2 * i..2 * i + 2)?, 16).ok()).collect::<Option<Vec<u8>>>()?.try_into().ok()?;
+                Some((name.to_string(), d, h.to_string()))
+            });
+            let layout = c[4].split(';').filter(|x| !x.is_empty()).filter_map(|x| {
+                let mut it = x.split(',');
+                let name = it.next()?.to_string();
+                let f: Vec<u32> = it.map(|v| v.parse().ok()).collect::<Option<_>>()?;
+                Some((name, f.try_into().ok()?))
+            });
+            let stream = (0..c[5].len() / 2).map(|i| u8::from_str_radix(&c[5][2 * i..2 * i + 2], 16).ok()).collect::<Option<Vec<u8>>>();
+            if let (Some(root_key), Some(stream)) = (u64::from_str_radix(c[2], 16).ok(), stream) {
+                out.push(Description { root_key, stages: stages.collect(), layout: layout.collect(), stream });
+            }
+        }
+    }
+    out
+}
+
+/// The program stages' places in the game's stream (programs.rs STAGES: {type, pointer, length}).
+fn stage_place(name: &str) -> Option<usize> {
+    Some(match name {
+        "VS" => 0x10,
+        "PS" => 0x28,
+        "DS" => 0x40,
+        "HS" => 0x58,
+        "GS" => 0x70,
+        _ => return None,
+    })
+}
+
+/// The prebuild, before the game ever starts (`victory-prebuild`): every description the lists
+/// hold, replayed through gfx's own pipeline path (`programs::make` / `make_compute`, the game's
+/// calls' code) on all cores, so each pipeline is built under the very key a run asks for, then
+/// stored in this cache's library (`cache_dir/pipelines`). The containers come from the shader
+/// cache (`shader/containers/<hash>.dxbc`), checked against the recorded digest. Needs the
+/// engine path (`VICTORY_SHADERS=engine`: the lifter's pipelines take the game's root signature)
+/// and a diag build with `VICTORY_MISSING_PROGRAMS=skip` (a refused description is counted).
+pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    if !crate::engine::on() {
+        return "prebuild: VICTORY_SHADERS=engine is required (the lifter's pipelines need the game's root signatures)".into();
+    }
+    if std::env::var_os("VICTORY_RUN").is_some() {
+        return "prebuild: VICTORY_RUN is set: the replay would write over that run's pipelines.tsv".into();
+    }
+    PREBUILDING.store(true, Relaxed);
+    let t0 = std::time::Instant::now();
+    *LIB.lock().unwrap() = open(dev);
+    let held_before = LIB.lock().unwrap().as_ref().map_or(0, |l| l.held.len());
+    let rows = read_descriptions(lists, &mut HashSet::new());
+    let containers = host::paths::cache_dir().join("shader").join("containers");
+    let cache: Mutex<HashMap<String, Option<std::sync::Arc<Vec<u8>>>>> = Mutex::new(HashMap::new());
+    let container = |hash: &str, digest: &[u8; 16]| -> Option<std::sync::Arc<Vec<u8>>> {
+        if let Some(c) = cache.lock().unwrap().get(hash) {
+            return c.clone();
+        }
+        let c = std::fs::read(containers.join(format!("{hash}.dxbc"))).ok().filter(|b| b.get(4..20) == Some(&digest[..])).map(std::sync::Arc::new);
+        cache.lock().unwrap().insert(hash.to_string(), c.clone());
+        c
+    };
+    let (made0, loaded0, unkeyed0, miss0) = (MADE.get(), LOADED.get(), UNKEYED.get(), LOAD_MISSES.get());
+    let (built, refused, no_container) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut marks = Mutex::new(Vec::new());
+    let t1 = std::time::Instant::now();
+    std::thread::scope(|sc| {
+        for _ in 0..workers {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, Relaxed);
+                let Some(d) = rows.get(i) else { break };
+                let progs: Option<Vec<(String, std::sync::Arc<Vec<u8>>)>> = d.stages.iter().map(|(n, dg, h)| Some((n.clone(), container(h, dg)?))).collect();
+                let Some(progs) = progs else {
+                    no_container.fetch_add(1, Relaxed);
+                    continue;
+                };
+                let ok = if progs.len() == 1 && progs[0].0 == "CS" {
+                    crate::errors_expected(|| crate::programs::make_compute(dev, &progs[0].1, None, d.root_key)).is_ok()
+                } else {
+                    let mut s = d.stream.clone();
+                    if s.len() < LAYOUT_COUNT + 4 || progs.iter().any(|(n, _)| stage_place(n).is_none()) {
+                        refused.fetch_add(1, Relaxed);
+                        continue;
+                    }
+                    for (n, c) in &progs {
+                        let at = stage_place(n).unwrap();
+                        s[at + 8..at + 16].copy_from_slice(&(c.as_ptr() as u64).to_le_bytes());
+                        s[at + 16..at + 24].copy_from_slice(&(c.len() as u64).to_le_bytes());
+                    }
+                    let names: Vec<std::ffi::CString> = d.layout.iter().map(|(n, _)| std::ffi::CString::new(n.as_str()).unwrap_or_default()).collect();
+                    let mut elements = vec![0u8; d.layout.len() * ELEMENT];
+                    for (k, ((_, f), nm)) in d.layout.iter().zip(&names).enumerate() {
+                        let e = &mut elements[k * ELEMENT..(k + 1) * ELEMENT];
+                        e[..8].copy_from_slice(&(nm.as_ptr() as u64).to_le_bytes());
+                        for (j, v) in f.iter().enumerate() {
+                            e[8 + 4 * j..12 + 4 * j].copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    if !d.layout.is_empty() {
+                        s[LAYOUT_PTR..LAYOUT_PTR + 8].copy_from_slice(&(elements.as_ptr() as u64).to_le_bytes());
+                    }
+                    crate::errors_expected(|| crate::programs::make(dev, &s, std::ptr::null_mut(), d.root_key)).is_ok()
+                };
+                if ok {
+                    let n = built.fetch_add(1, Relaxed) + 1;
+                    if n % 1000 == 0 {
+                        marks.lock().unwrap().push((n, t1.elapsed().as_secs_f64()));
+                    }
+                } else {
+                    refused.fetch_add(1, Relaxed);
+                }
+            });
+        }
+    });
+    let build_s = t1.elapsed().as_secs_f64();
+    let made_keys: String = PREBUILD_MADE.lock().unwrap().iter().map(|k| hex(*k) + "
+").collect();
+    let _ = std::fs::write(dir().join("prebuild-made.txt"), made_keys);
+    let t2 = std::time::Instant::now();
+    flush();
+    let flush_s = t2.elapsed().as_secs_f64();
+    let held = LIB.lock().unwrap().as_ref().map_or(0, |l| l.held.len());
+    let size = LIB.lock().unwrap().as_ref().and_then(|l| std::fs::metadata(lib_file(&l.header)).ok()).map_or(0, |m| m.len());
+    let (made, loaded, unkeyed, misses) = (MADE.get() - made0, LOADED.get() - loaded0, UNKEYED.get() - unkeyed0, LOAD_MISSES.get() - miss0);
+    let marks = std::mem::take(marks.get_mut().unwrap());
+    let per_k: Vec<String> = marks.windows(2).map(|w| format!("{:.1}", w[1].1 - w[0].1)).collect();
+    PREBUILDING.store(false, Relaxed);
+    format!(
+        "prebuild: {} descriptions from {} lists on {workers} threads, engine cache {}\n  built {} (made {made}, loaded from the library {loaded}), refused {}, container missing {}, unkeyed {unkeyed}, held but refused at load {misses}\n  build {build_s:.1} s ({:.1} s per thousand), library write {flush_s:.1} s, total {:.1} s\n  library: {held_before} keys before, {held} after, {:.1} MB\n  seconds per thousand, in order: {}",
+        rows.len(),
+        lists.len(),
+        crate::engine::dir().display(),
+        built.load(Relaxed),
+        refused.load(Relaxed),
+        no_container.load(Relaxed),
+        build_s * 1000.0 / built.load(Relaxed).max(1) as f64,
+        t0.elapsed().as_secs_f64(),
+        size as f64 / 1048576.0,
+        per_k.join(" "),
+    )
 }
 
 #[cfg(test)]

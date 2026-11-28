@@ -719,12 +719,6 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
             LaneExit::Indirect => return None,
         }
     }
-    let mut pred: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (b, s) in succ.iter().enumerate() {
-        for &t in s {
-            pred[t].push(b);
-        }
-    }
     // post-dominators (bitsets; a virtual exit after every End)
     let words = n.div_ceil(64);
     let full = vec![u64::MAX; words];
@@ -759,33 +753,18 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
         let mut seen = vec![false; n];
         let mut stack: Vec<usize> = succ[d].clone();
         while let Some(b) = stack.pop() {
+            if b == d {
+                // the branch's own block, met again: a loop the lane branch leaves or repeats
+                // (a waterfall's `execnz` back edge, a loop's header), which each lane runs its
+                // own number of times (it post-dominates itself, so the test below skips it)
+                seen[d] = true;
+                continue;
+            }
             if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 {
                 continue;
             }
             seen[b] = true;
             stack.extend(succ[b].iter().copied());
-        }
-        // and a loop the lane branch leaves or repeats (a waterfall's `execnz` back edge, say):
-        // its blocks post-dominate the branch, yet each lane runs them its own number of
-        // times, so not every lane is there on every pass (blocks on a cycle through `d`)
-        let mut from = vec![false; n];
-        let mut stack: Vec<usize> = succ[d].clone();
-        while let Some(b) = stack.pop() {
-            if !std::mem::replace(&mut from[b], true) {
-                stack.extend(succ[b].iter().copied());
-            }
-        }
-        if from[d] {
-            let mut to = vec![false; n];
-            let mut stack = vec![d];
-            while let Some(b) = stack.pop() {
-                if !std::mem::replace(&mut to[b], true) {
-                    stack.extend(pred[b].iter().copied());
-                }
-            }
-            for b in 0..n {
-                seen[b] |= from[b] && to[b];
-            }
         }
         regions.push((d, seen));
     }
@@ -4135,6 +4114,11 @@ impl<'a> Lower<'a> {
                 };
             }
             Input::Barycentric { kind, index } => return self.barycentric(kind, index),
+            // (a legacy geometry program: the host's own, `primitiveID`)
+            Input::PrimitiveId if crate::legacy_gs::setup().is_some() => {
+                let i32t = self.s.t.i32;
+                return Val::I32(self.s.op(self.s.entry, "primitiveID.i32", Attr::ReadNone, i32t, 108, &[]));
+            }
             Input::PrimitiveId => return Val::Missing("the primitive id"),
             // The console code tests it against 0 (`v_cmp_ne_u32`), as the
             // host's value can be.
