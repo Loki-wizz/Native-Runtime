@@ -889,7 +889,7 @@ fn envs() -> std::collections::HashMap<String, shader::lift::Env> {
         let Ok(d) = std::fs::read(dir.join("containers").join(format!("{}.dxbc", f[6]))) else { continue };
         let rootsig = shader::container::chunk(&d, b"PRIV").and_then(|c| shader::rootsig::decode(c, tag).ok());
         let psv_inputs = shader::container::chunk(&d, b"PSV0").and_then(|c| shader::sig::psv(c).ok()).map(|p| p.inputs);
-        out.insert(f[0].to_string(), shader::lift::Env { rootsig, psv_inputs, numthreads: None, pos_read: None, mesh: None });
+        out.insert(f[0].to_string(), shader::lift::Env { rootsig, psv_inputs, numthreads: None, ..Default::default() });
     }
     out
 }

@@ -657,7 +657,18 @@ fn lift(out: &str) -> Result<(), String> {
     // LIFT_ONLY=key,key: lift just those, print each outcome, write no report or table.
     let only = std::env::var("LIFT_ONLY").ok();
     if let Some(o) = &only {
-        progs.retain(|(k, _)| o.split(',').any(|x| x == k));
+        // LIFT_ONLY=@file: every 16-hex-digit field of the file's lines is a key (so a TSV with
+        // a key column works as it is).
+        let keys: std::collections::HashSet<String> = match o.strip_prefix('@') {
+            Some(f) => std::fs::read_to_string(f)
+                .map_err(|e| format!("{f}: {e}"))?
+                .split(|ch: char| ch.is_whitespace() || ch == ',')
+                .filter(|w| w.len() == 16 && w.chars().all(|ch| ch.is_ascii_hexdigit()))
+                .map(String::from)
+                .collect(),
+            None => o.split(',').map(String::from).collect(),
+        };
+        progs.retain(|(k, _)| keys.contains(k));
     }
     let dir = host::paths::cache_dir().join("shader");
     // Each program's root signature and packed input signature, from its container (joined
@@ -704,7 +715,7 @@ fn lift(out: &str) -> Result<(), String> {
                         }
                         std::fs::write(dir.join("hlsl").join(format!("{key}.hlsl")), &l.hlsl).map_err(|e| e.to_string())?;
                         let d = dxc.as_ref().map_err(|e| e.clone())?;
-                        let obj = d.compile(&l.hlsl, l.profile, shader::lift::DXC_ARGS).map_err(|e| format!("DXC: {}", e.lines().next().unwrap_or("")))?;
+                        let obj = d.compile(&l.hlsl, l.profile, shader::lift::DXC_ARGS).map_err(|e| format!("DXC: {}", e.lines().find(|l| l.contains("error")).or(e.lines().next()).unwrap_or("")))?;
                         let signed = obj.get(4..20).is_some_and(|d| d.iter().any(|&b| b != 0));
                         std::fs::write(dir.join("dxil").join(format!("{key}.dxil")), obj).map_err(|e| e.to_string())?;
                         Ok(signed)
@@ -741,21 +752,27 @@ fn lift(out: &str) -> Result<(), String> {
             Ok(_) => lifted += 1,
             Err(e) => {
                 // Group by reason with register numbers and names kept: they are the work sheet.
-                let g = if e.starts_with("reads input register") { "reads input register (inputs need the pipeline's input registers)".to_string() } else { e.clone() };
+                let e = e.split(shader::lift::TREE_WHY).next().unwrap_or(e);
+                let g = if e.starts_with("reads input register") { "reads input register (inputs need the pipeline's input registers)".to_string() } else { e.to_string() };
                 reasons.entry(g).or_default().push(&progs[*k].0);
             }
         }
     }
     let refused = results.len() - lifted;
     // Per program: key, stage, outcome (validated / compiled / the refusal reason).
-    let mut per = String::from("key\tstage\tresult\n");
+    // A refusal after a failed tree walk carries the walk's own reason in a fourth column.
+    let mut per = String::from("key\tstage\tresult\ttree\n");
     for (k, r) in &results {
         let res = match r {
             Ok(true) => "validated".to_string(),
             Ok(false) => "compiled".to_string(),
             Err(e) => e.replace('\t', " "),
         };
-        per.push_str(&format!("{}\t{}\t{res}\n", progs[*k].0, progs[*k].1.stage));
+        let (res, tree) = match res.split_once(shader::lift::TREE_WHY) {
+            Some((r, t)) => (r.to_string(), t.strip_suffix(']').unwrap_or(t).to_string()),
+            None => (res, String::new()),
+        };
+        per.push_str(&format!("{}\t{}\t{res}\t{tree}\n", progs[*k].0, progs[*k].1.stage));
     }
     std::fs::write(dir.join("lift.tsv"), per).map_err(|e| e.to_string())?;
     // Runtime lookup check: a lifted program's own container must lead back to it.
