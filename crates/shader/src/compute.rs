@@ -787,17 +787,18 @@ fn typed_helper(c: &mut Ctx, tex: &str, store: bool) -> String {
 const FMT_CLASS: &str = "uint fmt_class(uint f) { switch (f) { case 3: case 7: case 12: case 17: case 22: case 25: case 30: case 36: case 42: case 47: case 50: case 57: case 62: return 1u; case 4: case 8: case 14: case 18: case 32: case 38: case 43: case 52: case 59: case 64: return 2u; default: return 0u; } }";
 
 /// IMAGE_LOAD of a typed view (guide 12.16, 8.2): the element at the view's first mip, its
-/// channels in DMASK order. `regs` are the address VGPRs (x, y, z or slice by DIM).
-pub(super) fn image_load(c: &mut Ctx, i: &Inst, tex: &str, regs: &[u32], dmask: u32) -> Result<(), String> {
+/// channels in DMASK order. `a` are the integer address components (x, y, z or slice by DIM)
+/// as HLSL int expressions.
+pub(super) fn image_load(c: &mut Ctx, i: &Inst, tex: &str, a: &[String], dmask: u32) -> Result<(), String> {
     let name = i.name().unwrap();
     let srsrc = i.f(52, 48) * 4;
     let uav = matches!(c.sym.get(&srsrc), Some(Sym::Desc(b, 0)) if c.bindings[*b].kind == 0x303);
     let s = image_slot(c, srsrc, false, name)?;
-    let a: Vec<String> = regs.iter().map(|&r| c.src(256 + r, None)).collect::<Result<_, _>>()?;
     let (t, at) = if uav {
-        (format!("RW{tex}"), if a.len() == 1 { a[0].clone() } else { format!("uint{}({})", a.len(), a.join(", ")) })
+        let u: Vec<String> = a.iter().map(|x| format!("uint({x})")).collect();
+        (format!("RW{tex}"), if u.len() == 1 { u[0].clone() } else { format!("uint{}({})", u.len(), u.join(", ")) })
     } else {
-        (tex.to_string(), format!("int{}({}, 0)", a.len() + 1, a.iter().map(|x| format!("int({x})")).collect::<Vec<_>>().join(", ")))
+        (tex.to_string(), format!("int{}({}, 0)", a.len() + 1, a.join(", ")))
     };
     let f = typed_helper(c, &t, false);
     writeln!(c.body, "    {{ uint4 r_ = {f}({s}, {at});").unwrap();

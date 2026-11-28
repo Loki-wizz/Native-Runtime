@@ -1369,7 +1369,11 @@ fn mimg_load(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let regs: Vec<u32> = if nsa == 0 { (0..n).map(|k| vaddr + k).collect() } else { std::iter::once(vaddr).chain((0..n - 1).map(|k| i.w[2 + k as usize / 4] >> (8 * (k % 4)) & 0xff)).collect() };
     // Lane H: typed by the view's format at run time (integer formats move integers).
     let _ = (vdata, srsrc);
-    compute::image_load(c, i, tex, &regs, dmask)
+    let mut a = Vec::new();
+    for r in regs {
+        a.push(format!("int({})", c.src(256 + r, None)?));
+    }
+    compute::image_load(c, i, tex, &a, dmask)
 }
 
 /// V_FMA_MIX_F32 / V_FMA_MIXLO_F16 / V_FMA_MIXHI_F16 (RDNA 2 guide, 12.10 VOP3P): a fused
