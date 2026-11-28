@@ -3861,14 +3861,14 @@ fn wait_gate(at: usize, value: u64) {
     let start = std::time::Instant::now();
     let mut tries = 0u32;
     while unsafe { &*p }.load(Acquire) < value {
-        // ponytail: 1 s, then submitted without its gate (gate6h: four gates of one frame
+        // ponytail: 10 s, then submitted without its gate (gate6h: four gates of one frame
         // never opened, 10 s each, past the game's 30 s watchdog). The hold is too wide: the
         // console waits in the middle of a list, we hold the whole submission, so a write
         // another queue's gate needs can sit behind our own hold. Narrow the hold to the list
         // with the wait (HANDOFF-2026-11-28.md) and put the long limit back.
-        if start.elapsed() > std::time::Duration::from_secs(1) {
-            host::log!("gfx: a gate at {at:#x} for {value} still reads {} after 1 s", unsafe { &*p }.load(Acquire));
-            host::stop!("gfx: a submit's gate not open in 1 s (submitted without it)", break);
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            host::log!("gfx: a gate at {at:#x} for {value} still reads {} after 10 s", unsafe { &*p }.load(Acquire));
+            host::stop!("gfx: a submit's gate not open in 10 s (submitted without it)", break);
         }
         // A few tries, then the thread sleeps (the gate is plain memory: nothing signals it).
         tries += 1;
@@ -4662,19 +4662,36 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
     let _ours = crate::ours_at(42, "queue_execute");
     host::frames::submitted();
     let game: Vec<usize> = unsafe { std::slice::from_raw_parts(lists, n as usize) }.iter().map(|&l| l as usize).collect();
-    let gates: Vec<(usize, u64)> = game.iter().flat_map(|&l| std::mem::take(&mut *pre(l as *mut c_void).memory_waits.lock().unwrap())).collect();
+    // Each list's own gates (the kit's Wait64BitValueX: the card's front end stops at that point of
+    // the list until the memory compares true). Lists BEFORE a gated list go to the queue first: the
+    // console has run them when it reaches the wait, and one of them may hold the write another
+    // queue's gate needs (gate6h: two queues held each other when the whole submission was held).
+    // ponytail: a wait in the middle of a list is still taken at its list's start; splitting the
+    // list at the wait is the exact form (HANDOFF-2026-11-28.md, item 4).
+    let gates: Vec<Vec<(usize, u64)>> = game.iter().map(|&l| std::mem::take(&mut *pre(l as *mut c_void).memory_waits.lock().unwrap())).collect();
     let q = this as usize;
-    if gates.is_empty() && !queued_work(this) {
+    if gates.iter().all(|g| g.is_empty()) && !queued_work(this) {
         return submit(q, &game);
     }
     for &l in &game {
         pre(l as *mut c_void).queued.fetch_add(1, AcqRel);
     }
     in_order(this, true, move || {
-        for &(at, value) in &gates {
-            wait_gate(at, value);
+        let mut from = 0;
+        for (i, g) in gates.iter().enumerate() {
+            if g.is_empty() {
+                continue;
+            }
+            if i > from {
+                BEFORE_GATE.hit();
+                submit(q, &game[from..i]);
+                from = i;
+            }
+            for &(at, value) in g {
+                wait_gate(at, value);
+            }
         }
-        submit(q, &game);
+        submit(q, &game[from..]);
         for &l in &game {
             pre(l as *mut c_void).queued.fetch_sub(1, AcqRel);
             let _g = SUBMITTED.0.lock().unwrap();
@@ -4682,6 +4699,8 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
         }
     });
 }
+
+static BEFORE_GATE: host::Counter = host::Counter::new("gfx: parts of a submission sent to the queue before a later list's gate (the lists ahead of the wait)");
 
 /// The game's lists to the real queue (after their gates, on the worker when one is held).
 static RUN_AGAIN_WAITS: host::Counter = host::Counter::new("gfx: lists submitted again before their last run finished (waited for it: the PC runs a list once at a time)");
