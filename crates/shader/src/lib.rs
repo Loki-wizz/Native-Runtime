@@ -4,6 +4,7 @@ pub mod cache;
 pub mod link;
 pub mod census;
 pub mod container;
+pub mod fssm;
 pub mod dxc;
 pub mod isa;
 pub mod isa_ops;
