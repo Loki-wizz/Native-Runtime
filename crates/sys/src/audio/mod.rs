@@ -312,15 +312,16 @@ pub(crate) unsafe extern "system" fn dsp_connect(a: usize, b: u32, c: u32, limit
 }
 
 // XDspActivate(connection, desc, out status, out handle) (X-517) and XDspSubmitCommand(handle,
-// command, out ticket) (X-518): silent, they succeed and do nothing; with sound on, lane E's
-// round trip answers them (B = A, the ticket completes) so the game's effect streams flow.
+// command, out ticket) (X-518): lane E's round trip answers them, sound on or off (B = A, the
+// ticket completes): the game reads the status record it is handed and waits on its ticket, so a
+// silent answer that hands back none would stop the first in-game minute (ENGINE-ASKS section 5).
 pub(crate) unsafe extern "system" fn dsp_activate(conn: usize, desc: *const u8, status: *mut usize, handle: *mut usize) -> i32 {
     DSP.hit();
-    if opus::on() { dsp::activate(conn, desc, status, handle) } else { 0 }
+    dsp::activate(conn, desc, status, handle)
 }
 pub(crate) unsafe extern "system" fn dsp_submit(h: usize, cmd: *const u8, ticket: *mut u32) -> i32 {
     DSP.hit();
-    if opus::on() { dsp::submit(h, cmd, ticket) } else { 0 }
+    dsp::submit(h, cmd, ticket)
 }
 pub(crate) unsafe extern "system" fn dsp_ok(_a: usize, _b: usize, _c: usize, _d: usize) -> i32 {
     DSP.hit();
