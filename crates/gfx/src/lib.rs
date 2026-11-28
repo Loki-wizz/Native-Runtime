@@ -4670,6 +4670,50 @@ unsafe extern "system" fn dev_create_command_signature(this: *mut c_void, desc: 
 /// Slot 35: (count, lists, the frame's token, flags). The token and flags are the console's
 /// frame bookkeeping; the lists go to the real queue as they are.
 // exe: X-122
+/// Stand-in list objects, each with a closed PC list, by list type. A held submission takes one
+/// for each of its lists and gives it back when its lists have gone to the queue.
+static STAND_INS: Mutex<Vec<(i32, usize)>> = Mutex::new(Vec::new());
+static HANDED_OVER: host::Counter = host::Counter::new("gfx: lists of a held submission handed to a stand-in (the game's list takes a closed spare: its reset never waits for the hold)");
+
+/// The game's list `l` hands what it recorded to a stand-in: its PC list, its last run, the
+/// resources it holds, its copies out and its timestamp pages; and takes the stand-in's closed PC
+/// list for its next recording. A held submission owns what it runs (gate6o: a game thread sat in
+/// this list's reset until the hold ended, and so never recorded the list whose bottom-of-pipe
+/// value would have opened the gate: the frame stood still for the gates' 10 s each).
+/// None: no stand-in could be made; the list stays and its reset waits as before.
+unsafe fn hand_over(l: *mut c_void) -> Option<(*mut c_void, i32)> {
+    let (v, r) = unsafe { pc::<List>(l) };
+    let ty = unsafe { (v.base__.GetType)(r) };
+    let spare = {
+        let mut p = STAND_INS.lock().unwrap();
+        p.iter().position(|x| x.0 == ty.0).map(|i| p.swap_remove(i).1)
+    };
+    let s = match spare {
+        Some(s) => s as *mut c_void,
+        None => unsafe {
+            let list = List::from_raw_borrowed(&r)?;
+            let mut dev: Option<ID3D12Device> = None;
+            list.GetDevice(&mut dev).ok()?;
+            let dev = dev?;
+            let a: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).ok()?;
+            let n: List = dev.CreateCommandList(0, ty, &a, None).ok()?;
+            n.Close().ok()?;
+            // Its first allocator lives as long as the list (the game's reset names its own).
+            std::mem::forget(a);
+            wrap_raw(Kind::List, n.into_raw()) as *mut c_void
+        },
+    };
+    unsafe { std::ptr::swap(&raw mut (*(l as *mut Obj)).real, &raw mut (*(s as *mut Obj)).real) };
+    let (a, b) = (pre(l), pre(s));
+    std::mem::swap(&mut *a.last_run.lock().unwrap(), &mut *b.last_run.lock().unwrap());
+    *b.held.lock().unwrap() = std::mem::take(&mut *a.held.lock().unwrap());
+    *b.copy_outs.lock().unwrap() = std::mem::take(&mut *a.copy_outs.lock().unwrap());
+    *b.stamp_pages.lock().unwrap() = std::mem::take(&mut *a.stamp_pages.lock().unwrap());
+    OPEN_LISTS.lock().unwrap().retain(|&o| o != l as usize);
+    HANDED_OVER.hit();
+    Some((s, ty.0))
+}
+
 unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const *mut c_void, _token: u64, _flags: u32) {
     let _ours = crate::ours_at(42, "queue_execute");
     host::frames::submitted();
@@ -4685,10 +4729,16 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
     if gates.iter().all(|g| g.is_empty()) && !queued_work(this) {
         return submit(q, &game);
     }
-    for &l in &game {
-        pre(l as *mut c_void).queued.fetch_add(1, AcqRel);
+    // Each list handed to a stand-in (its type kept, to give the stand-in back); one that could
+    // not be stays queued, and its reset waits.
+    let run: Vec<(usize, Option<i32>)> = game.iter().map(|&l| unsafe { hand_over(l as *mut c_void) }.map_or((l, None), |(s, ty)| (s as usize, Some(ty)))).collect();
+    for (&l, r) in game.iter().zip(&run) {
+        if r.1.is_none() {
+            pre(l as *mut c_void).queued.fetch_add(1, AcqRel);
+        }
     }
     in_order(this, true, move || {
+        let lists: Vec<usize> = run.iter().map(|r| r.0).collect();
         let mut from = 0;
         for (i, g) in gates.iter().enumerate() {
             if g.is_empty() {
@@ -4696,18 +4746,23 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
             }
             if i > from {
                 BEFORE_GATE.hit();
-                submit(q, &game[from..i]);
+                submit(q, &lists[from..i]);
                 from = i;
             }
             for &(at, value) in g {
                 wait_gate(at, value);
             }
         }
-        submit(q, &game[from..]);
-        for &l in &game {
-            pre(l as *mut c_void).queued.fetch_sub(1, AcqRel);
-            let _g = SUBMITTED.0.lock().unwrap();
-            SUBMITTED.1.notify_all();
+        submit(q, &lists[from..]);
+        for (&l, r) in game.iter().zip(&run) {
+            match r.1 {
+                Some(ty) => STAND_INS.lock().unwrap().push((ty, r.0)),
+                None => {
+                    pre(l as *mut c_void).queued.fetch_sub(1, AcqRel);
+                    let _g = SUBMITTED.0.lock().unwrap();
+                    SUBMITTED.1.notify_all();
+                }
+            }
         }
     });
 }
