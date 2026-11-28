@@ -186,6 +186,19 @@ pub(crate) unsafe fn serialize(d: &D3D12_VERSIONED_ROOT_SIGNATURE_DESC, blob: *m
             }
         }
     };
+    // The console's places of the title's own parameters (places.rs), before ours are added.
+    let kinds: Vec<(u8, u32)> = list.iter().map(|(p, _)| match p.ParameterType {
+        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => (crate::places::TABLE, 1),
+        D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => (crate::places::CONSTANTS, unsafe { p.Anonymous.Constants.Num32BitValues }),
+        _ => (crate::places::VIEW, 2),
+    }).collect();
+    let flags = unsafe {
+        match d.Version {
+            D3D_ROOT_SIGNATURE_VERSION_1_0 => d.Anonymous.Desc_1_0.Flags.0,
+            D3D_ROOT_SIGNATURE_VERSION_1_1 => d.Anonymous.Desc_1_1.Flags.0,
+            _ => d.Anonymous.Desc_1_2.Flags.0,
+        }
+    };
     let (ps, _keep) = extend(list);
     let n = ps.len() as u32;
     let out = unsafe {
@@ -210,6 +223,10 @@ pub(crate) unsafe fn serialize(d: &D3D12_VERSIONED_ROOT_SIGNATURE_DESC, blob: *m
     };
     let mut e: Option<ID3DBlob> = None;
     let r = unsafe { D3D12SerializeVersionedRootSignature(&out, blob, Some(&mut e)) };
+    if let (true, Some(b)) = (r.is_ok(), unsafe { blob.as_ref() }.and_then(|b| b.as_ref())) {
+        let bytes = unsafe { std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()) };
+        crate::places::remember(bytes, crate::places::of(&kinds, flags as u32));
+    }
     if let Some(e) = &e {
         let t = unsafe { std::slice::from_raw_parts(e.GetBufferPointer() as *const u8, e.GetBufferSize()) };
         host::log!("gfx: root signature serializer says: {}", String::from_utf8_lossy(t).trim_end_matches(' '));

@@ -17,22 +17,21 @@ const MESHES: &str = "gfx: mesh dispatches";
 const VIEWS: &str = "gfx: views made into the view cache (first of their kind)";
 const DEBUG: &str = "gfx: devices whose debug-layer messages reach the log";
 const READ_BACKS: &str = "stream: read-backs of textures the card writes, into the game's memory in the console layout";
+const CELLS: &str = "gfx: cells the card waits on or writes (list slots 74, 72), each with a PC fence";
 const SENDS: &str = "stream: sends converted and copied on a stream worker, outside the pool's lock";
 
 const ROWS: &[Row] = &[
     // The contract check at engine draws (gfx engine/contract.rs): what a program's .bind says it
     // reads against what gfx bound. Each kind's meaning and false causes: lanes/i1-handback.md.
-    ("gfx: contract: a root view the program reads that the title never bound (the sink buffer: reads give 0)", CHECKS),
-    ("gfx: contract: a root view the program reads bound on the list only before its root signature last changed (right only where the new signature's place is the old one's)", CHECKS),
+    ("gfx: contract: a root view the program reads at a place nothing on the list wrote (the sink buffer: reads give 0)", CHECKS),
     ("gfx: contract: a root view with no home or under 16 bytes behind it (limit 0: reads give 0)", CHECKS),
     ("gfx: contract: a root view with fewer bytes behind it than the program reads", CHECKS),
     ("gfx: contract: a program reading a texture through a root view (a root view is a buffer)", CHECKS),
     ("gfx: contract: a root constant buffer off the 256-byte line (not set)", CHECKS),
     ("gfx: contract: a root-view limit word (Other(272)) for a parameter with no root view", CHECKS),
-    ("gfx: contract: a descriptor table the program reads that the title never bound (0 given)", CHECKS),
-    ("gfx: contract: a descriptor table the program reads bound on the list only before its root signature last changed (right only where the new signature's place is the old one's)", CHECKS),
-    ("gfx: contract: a constant the program reads that the title never set (0 given)", CHECKS),
-    ("gfx: contract: a constant the program reads set on the list only before its root signature last changed (right only where the new signature's place is the old one's)", CHECKS),
+    ("gfx: contract: a descriptor table the program reads at a place nothing on the list wrote (0 given)", CHECKS),
+    ("gfx: contract: a constant the program reads at a place nothing on the list wrote (0 given)", CHECKS),
+    ("gfx: contract: a root argument the program reads at a place another kind of argument wrote (the console reads those dwords as it)", CHECKS),
     ("gfx: contract: a view-address word with no buffer view's address behind it (0 given)", CHECKS),
     ("gfx: contract: a table entry the program reads outside the view table", CHECKS),
     ("gfx: contract: a table entry the program reads that gfx never put a view in (a stale or never-made descriptor)", CHECKS),
@@ -60,14 +59,17 @@ const ROWS: &[Row] = &[
     ("gfx: unordered-access views on a depth plane with no twin (the console's 16-bit depth with stencil, made 24-bit: null)", VIEWS),
     ("gfx: descriptor copies from a game slot gfx never made a view in (a record the game wrote itself; the card gets a stale or never-made descriptor)", VIEWS),
     // Sink binds: a root view, index or vertex buffer bound at the sink (reads give 0).
-    ("gfx: engine draws with a root view the title had not bound (the sink buffer, limit 0: the program reads 0 there)", DRAWS),
+    ("gfx: engine draws with a root view at a place nothing on the list wrote (the sink buffer, limit 0: the program reads 0 there)", DRAWS),
     ("gfx: root views with under 16 bytes behind them (bound to the sink buffer, limit 0)", DRAWS),
     ("gfx: engine root constant buffers off the 256-byte line (bound at the sink: zeros)", DRAWS),
     ("WENT ON gfx: a root view at an address with no home (bound to the sink buffer)", DRAWS),
     ("WENT ON gfx: an index or vertex buffer at an address with no home (bound to the sink buffer)", DRAWS),
-    // Unset tables and views; arguments carried across a root signature change (gfx engine.rs).
-    ("gfx: engine draws with a user-data table the title had not bound (0 given)", DRAWS),
-    ("gfx: engine draws reading a root argument bound on the list only before its root signature last changed (the console reads the new signature's place: right only where it is the old one's)", "gfx: engine title root signatures changed on a list (the root arguments kept, as the console keeps them)"),
+    // Unset tables and views (a place nothing on the list wrote; gfx engine.rs, places.rs), a
+    // place another kind wrote, and signatures with no place map (their arguments by parameter).
+    ("gfx: engine draws with a user-data table at a place nothing on the list wrote (0 given)", DRAWS),
+    ("gfx: engine draws reading a root argument at a place another kind of argument wrote (the console reads those dwords as it)", "gfx: engine title root signatures changed on a list (its root arguments kept by place, as the console keeps them)"),
+    ("gfx: title root signatures with no place map (a blob gfx did not serialize: their root arguments kept by parameter)", ""),
+    ("gfx: title root arguments bound at a parameter the root signature set does not have (no place: kept by parameter only)", DRAWS),
     ("gfx: title root arguments at a parameter past 63 (a root signature has at most 64: dropped)", DRAWS),
     ("gfx: engine-run draws with a pipeline not made from engine programs (its root arguments not set)", DRAWS),
     // Zero-bound root tables: a table the program reads bound at the zero buffer.
@@ -84,9 +86,10 @@ const ROWS: &[Row] = &[
     ("gfx: dispatches past the PC's 65,535 groups in a dimension it cannot run in parts (cut there)", DISPATCHES),
     ("gfx: DispatchX calls in threads with a partial last group run whole (no bounded form, or not made yet)", "gfx: DispatchX calls in threads (flag 0x20), made groups of the program's size (the last group runs whole)"),
     ("gfx: engine draws with a screen-door mask drawn solid (their pixel program has no fade form, or the pipeline none)", DRAWS),
-    // Gate time-outs: a wait of the game's ended by a limit of ours.
-    ("WENT ON gfx: a submit's gate not open in 10 s (submitted without it)", "gfx: submits held on a queue worker for a gate the processor had not yet opened"),
-    ("WENT ON gfx: timestamps to the game's addresses: the card not past their submission in 10 s (copied anyway)", "gfx: timestamps copied to their game address after their submission"),
+    // The game's GPU waits and value writes (gfx sched.rs: real fences, no time limits): a wait
+    // that may pass early, and one left out.
+    ("gfx: value writes lower than their cell's last (a fence only rises: later waits on it may pass early)", CELLS),
+    ("WENT ON gfx: a cell's fence could not be made (its waits and writes left out)", CELLS),
     // Direct3D errors (the debug layer's, routed into the log): total and distinct.
     ("gfx: debug layer errors", DEBUG),
     ("gfx: distinct Direct3D errors (<run>.d3d-messages.tsv)", DEBUG),
@@ -176,8 +179,8 @@ fn a_hit_row_shows_its_count_and_an_unhit_one_zero_beside_its_path() {
     let t = table(&fired);
     let row = |n: &str| t.iter().find(|l| l.0 == n).cloned().unwrap_or_else(|| panic!("no row {n}"));
     assert_eq!(row("gfx: contract: a texture entry of another dimension than the program's"), ("gfx: contract: a texture entry of another dimension than the program's".into(), 7, CHECKS, 40));
-    assert_eq!(row("gfx: contract: a constant the program reads that the title never set (0 given)").1, 0);
-    assert_eq!(row("gfx: contract: a constant the program reads that the title never set (0 given)").3, 40, "the zero beside its path's count");
+    assert_eq!(row("gfx: contract: a constant the program reads at a place nothing on the list wrote (0 given)").1, 0);
+    assert_eq!(row("gfx: contract: a constant the program reads at a place nothing on the list wrote (0 given)").3, 40, "the zero beside its path's count");
     assert_eq!(row("gfx: draws skipped (program missing)").1..=row("gfx: draws skipped (program missing)").3, 0..=0, "unhit, and its path never ran");
     assert_eq!(row("WENT ON gfx: something new").1, 2, "a stop that went on has a row by its family");
     assert_eq!(row("gfx: contract: a kind not in the rows").3, 40);

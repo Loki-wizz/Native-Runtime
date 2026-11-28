@@ -2350,25 +2350,36 @@ fn world(timing: bool) {
     }
     // Lane I1: a table in the view table outside the ring is right in the engine path (it reaches
     // the program as its offset there, each entry through the slot table): no kind names it. Root
-    // arguments bound on the list only before its root signature changed (the console keeps them,
-    // by place) are named as carried, each kind once.
+    // arguments are kept by place (places.rs): a signature with the same places reads them
+    // (nothing named); one whose places moved reads each parameter at its own place: a place
+    // nothing wrote, and one another kind of argument wrote, are named.
+    use crate::places::{of, CONSTANTS as C, TABLE as T, VIEW as V};
+    let mut a_kinds = vec![(T, 1); 14];
+    (a_kinds[3], a_kinds[4]) = ((V, 2), (C, 1));
     let bind_c = engine::parse("stage\tCs\nuser_dwords\t2\nuser\t0\t13\tTable\t0\nuser\t1\t4\tConstants\t0\nroot_srv\t3\n").unwrap();
     let (rs_c, l_c) = engine::root_signature(&dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind_c)]).unwrap();
     let mut sc = engine::ListState::default();
-    sc.signature(1);
+    sc.signature(1, Some(of(&a_kinds, 0).compute));
     sc.table(13, view_table(dev).0 as u64);
     sc.constants(4, 1, [5u32].as_ptr(), 0);
     sc.view(3, args_va as u64 + 0x100);
     let counts = |ks: &[&host::Counter]| ks.iter().map(|k| k.get()).collect::<Vec<_>>();
-    let carried = [&TABLE_CARRIED, &CONSTANTS_CARRIED, &ROOT_CARRIED];
-    let (k0, c0) = (counts(&kinds), counts(&carried));
+    let k0 = counts(&kinds);
+    let o0 = OTHER_KIND.get();
     engine::before_draw(&mut sc, &rs_c, &l_c);
-    assert_eq!((counts(&kinds), counts(&carried)), (k0.clone(), c0.clone()), "all bound under the signature, the table off the ring: nothing named");
-    sc.signature(2);
+    assert_eq!((counts(&kinds), OTHER_KIND.get()), (k0.clone(), o0), "all bound under the signature, the table off the ring: nothing named");
+    sc.signature(2, Some(of(&a_kinds, 0).compute));
     engine::before_draw(&mut sc, &rs_c, &l_c);
-    assert_eq!(counts(&kinds), k0, "the same values: only the carried kinds");
-    for (k, b) in carried.iter().zip(&c0).filter(|_| on()) {
-        assert_eq!(k.get(), b + 1, "named: {}", k.name);
+    assert_eq!((counts(&kinds), OTHER_KIND.get()), (k0.clone(), o0), "the same places: read through them, nothing named");
+    // Two dwords of constants first: every later place moves by one.
+    let mut b_kinds = a_kinds.clone();
+    b_kinds[0] = (C, 2);
+    sc.signature(3, Some(of(&b_kinds, 0).compute));
+    let (t0, c0) = (TABLE_UNBOUND.get(), CONSTANTS_UNSET.get());
+    engine::before_draw(&mut sc, &rs_c, &l_c);
+    if on() {
+        assert!(TABLE_UNBOUND.get() > t0 && CONSTANTS_UNSET.get() > c0, "table 13 and the constants at places nothing wrote");
+        assert!(OTHER_KIND.get() > o0, "the root view at a place the old view and constants wrote");
     }
     // R9: every root parameter a layout declares is bound (a root view has no bounds), and every
     // table entry a bind file says the program reads holds a view of its own: the slot table (not

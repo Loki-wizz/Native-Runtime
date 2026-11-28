@@ -109,6 +109,30 @@ pub(crate) fn device_of(r: *mut c_void) -> Option<ID3D12Device> {
     d
 }
 
+/// The numbers the progress marks copy from: an upload buffer of 0, 1, 2, ... (one for the run).
+const NUMBERS: u32 = 1 << 16;
+fn numbers(r: *mut c_void) -> Option<&'static ID3D12Resource> {
+    static N: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+    N.get_or_init(|| {
+        let dev = device_of(r)?;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: NUMBERS as u64 * 4, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+        };
+        let mut b: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut b) }.ok()?;
+        let b = b?;
+        let mut p = std::ptr::null_mut();
+        unsafe { b.Map(0, None, Some(&mut p)) }.ok()?;
+        for i in 0..NUMBERS {
+            unsafe { *(p as *mut u32).add(i as usize) = i };
+        }
+        unsafe { b.Unmap(0, None) };
+        Some(b)
+    })
+    .as_ref()
+}
+
 /// One interval: from its timestamp to the next, on one pipeline.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Mark {
@@ -116,6 +140,8 @@ pub(crate) struct Mark {
     pub(crate) draws: u32,
     pub(crate) dispatches: u32,
     pub(crate) indirect: u32,
+    /// Thread groups of its direct dispatches (x * y * z, summed).
+    pub(crate) groups: u64,
 }
 
 pub(crate) struct Rec {
@@ -124,6 +150,10 @@ pub(crate) struct Rec {
     marks: Vec<Mark>,
     /// Timestamps written: one per mark, then the end.
     stamps: u32,
+    /// Where the card is: after each timestamp the card copies that timestamp's number (from 1)
+    /// into this read-back buffer's first word, so a submission that never ends still says which
+    /// mark the card last passed (the stall report). Made fresh, never pooled: 0 is "not begun".
+    progress: Option<ID3D12Resource>,
     pub(crate) census: crate::argcensus::Copies,
 }
 
@@ -150,7 +180,26 @@ impl Rec {
         }
         unsafe { (v.EndQuery)(r, self.pages[p].heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, i) };
         self.stamps += 1;
+        // The progress mark: this timestamp's number, copied by the card at this point of the list.
+        if self.progress.is_none() {
+            self.progress = device_of(r).and_then(|d| readback(&d, 64));
+        }
+        if let (Some(to), Some(from)) = (&self.progress, numbers(r)) {
+            unsafe { (v.CopyBufferRegion)(r, to.as_raw(), 0, from.as_raw(), (self.stamps % NUMBERS) as u64 * 4, 4) };
+        }
         true
+    }
+
+    /// What the card has passed of this recording: `None` not begun, else the mark it last passed
+    /// (its index and the mark; `None` there: the end, the list is done). Read while in flight.
+    fn reached(&self) -> Option<Option<(usize, Mark)>> {
+        let b = self.progress.as_ref()?;
+        let mut p = std::ptr::null_mut();
+        unsafe { b.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 4 }), Some(&mut p)) }.ok()?;
+        let k = unsafe { std::ptr::read_volatile(p as *const u32) };
+        unsafe { b.Unmap(0, Some(&D3D12_RANGE::default())) };
+        // (Numbers wrap at NUMBERS: the stamps are fewer in every list seen.)
+        (k != 0).then(|| self.marks.get(k as usize - 1).filter(|_| k < self.stamps || self.marks.len() as u32 == self.stamps).map(|m| (k as usize - 1, *m)))
     }
 
     /// The timestamps, read back (the submission is done).
@@ -210,7 +259,7 @@ pub(crate) fn opened(list: *mut c_void) {
     static HOOKED: std::sync::Once = std::sync::Once::new();
     HOOKED.call_once(|| host::on_write(write));
     ANY.store(true, Relaxed);
-    let mut rec = Rec { times, pages: Vec::new(), marks: vec![Mark { pipeline: UNSET, draws: 0, dispatches: 0, indirect: 0 }], stamps: 0, census: Default::default() };
+    let mut rec = Rec { times, pages: Vec::new(), marks: vec![Mark { pipeline: UNSET, draws: 0, dispatches: 0, indirect: 0, groups: 0 }], stamps: 0, progress: None, census: Default::default() };
     if times {
         rec.stamp(v, r);
     }
@@ -223,7 +272,7 @@ pub(crate) fn cut(list: *mut c_void) {
     with_open(list, |rec| {
         let (v, r) = unsafe { crate::pc::<List>(list) };
         if rec.times && rec.marks.last().unwrap().pipeline != GATE && rec.stamp(v, r) {
-            rec.marks.push(Mark { pipeline: GATE, draws: 0, dispatches: 0, indirect: 0 });
+            rec.marks.push(Mark { pipeline: GATE, draws: 0, dispatches: 0, indirect: 0, groups: 0 });
         }
     });
 }
@@ -252,7 +301,7 @@ pub(crate) fn call(list: *mut c_void, what: Use, indirect: bool) {
         } else if new {
             let (v, r) = unsafe { crate::pc::<List>(list) };
             if rec.stamp(v, r) {
-                rec.marks.push(Mark { pipeline: n, draws: 0, dispatches: 0, indirect: 0 });
+                rec.marks.push(Mark { pipeline: n, draws: 0, dispatches: 0, indirect: 0, groups: 0 });
             }
         }
         let m = rec.marks.last_mut().unwrap();
@@ -267,6 +316,11 @@ pub(crate) fn call(list: *mut c_void, what: Use, indirect: bool) {
         let mut g = NAMES.lock().unwrap();
         g.get_or_insert_with(Default::default).entry(n).or_insert_with(|| pre(p).programs.get().cloned().unwrap_or_default());
     }
+}
+
+/// A direct dispatch of `n` thread groups (after its `call`): added to the list's current mark.
+pub(crate) fn groups(list: *mut c_void, n: u64) {
+    with_open(list, |rec| rec.marks.last_mut().unwrap().groups += n);
 }
 
 /// At the list's close, before the PC list's: the end timestamp and the pages resolved.
@@ -389,7 +443,7 @@ fn report(s: &Sub, quiet: bool) {
     let names = if quiet { NAMES.try_lock().ok() } else { Some(NAMES.lock().unwrap()) };
     for (list, m, ms) in all.iter().take(8) {
         let programs = names.as_ref().and_then(|n| n.as_ref()).and_then(|n| n.get(&m.pipeline)).map_or("", |s| s.as_str());
-        host::log!("gfx: pass time: list {list} pipeline {} [{programs}] {ms:.2} ms, {} draws, {} dispatches, {} indirect", shown(m.pipeline), m.draws, m.dispatches, m.indirect);
+        host::log!("gfx: pass time: list {list} pipeline {} [{programs}] {ms:.2} ms, {} draws, {} dispatches ({} groups), {} indirect", shown(m.pipeline), m.draws, m.dispatches, m.groups, m.indirect);
     }
 }
 
@@ -419,6 +473,19 @@ pub(crate) fn stall(prefix: &str, fence: Option<&ID3D12Fence>) -> Vec<Vec<u32>> 
         for (name, rec) in &s.lists {
             let passes: Vec<String> = rec.marks.iter().map(|m| format!("{} ({} draws, {} dispatches, {} indirect)", shown(m.pipeline), m.draws, m.dispatches, m.indirect)).collect();
             host::log!("{prefix}:   not finished by the card: signal {}: list {name} ran pipelines {}", s.value, if rec.times { passes.join(", ") } else { "(not timed)".into() });
+            // Where the card is in this list (the progress marks).
+            if rec.times {
+                let names = NAMES.try_lock().ok();
+                let at = match rec.reached() {
+                    None => "not begun by the card".to_string(),
+                    Some(None) => "done by the card".to_string(),
+                    Some(Some((k, m))) => {
+                        let programs = names.as_ref().and_then(|n| n.as_ref()).and_then(|n| n.get(&m.pipeline)).map_or("", |s| s.as_str());
+                        format!("THE CARD IS HERE: past mark {} of {}, in or after pipeline {} [{programs}] ({} draws, {} dispatches of {} groups, {} indirect)", k + 1, rec.marks.len(), shown(m.pipeline), m.draws, m.dispatches, m.groups, m.indirect)
+                    }
+                };
+                host::log!("{prefix}:   card progress: signal {}: list {name}: {at}", s.value);
+            }
             seen.extend(crate::argcensus::peek(prefix, &rec.census));
         }
     }
@@ -544,8 +611,9 @@ pub(crate) mod tests {
             let ms = 1e3 / unsafe { q.GetTimestampFrequency() }.unwrap() as f64;
             let iv = rec.intervals(ms);
             assert_eq!(rec.stamps, 4, "start, two changes, end");
+            assert!(matches!(rec.reached(), Some(None)), "the progress mark reads the end once the card ran the list: {:?}", rec.reached());
             let marks: Vec<Mark> = iv.iter().map(|x| x.0).collect();
-            assert_eq!(marks, [101, 102, 103].iter().zip(1..).map(|(&p, k)| Mark { pipeline: p, draws: 0, dispatches: k, indirect: if p == 103 { 3 } else { 0 } }).collect::<Vec<_>>());
+            assert_eq!(marks, [101, 102, 103].iter().zip(1..).map(|(&p, k)| Mark { pipeline: p, draws: 0, dispatches: k, indirect: if p == 103 { 3 } else { 0 }, groups: 0 }).collect::<Vec<_>>());
             assert!(iv.iter().all(|x| x.1 >= 0.0 && x.1 < 10_000.0), "{iv:?}");
             drop(rec);
             collect(false);

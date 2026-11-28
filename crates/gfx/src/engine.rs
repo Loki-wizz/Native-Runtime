@@ -19,6 +19,7 @@
 pub(crate) mod contract;
 
 use std::collections::HashMap;
+use crate::places::{self, Slot, DWORDS};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1074,15 +1075,34 @@ pub(crate) struct ListState {
     /// The DispatchX being made runs the pipeline's bounded form (`Bounded`).
     pub bounded: bool,
     /// The title root signature set last on this side of the list (its object; 0: none since
-    /// the reset) and the title root parameters bound since it last changed, bit n parameter n.
+    /// the reset) and its places (None: none, or one with no place map: arguments by parameter).
     sig: usize,
-    since: u64,
+    map: Option<Arc<[Slot]>>,
+    /// The user data by place (places.rs), made at the first bind.
+    store: Option<Box<Store>>,
+    /// By parameter of the signature now: values read from a place written under an earlier
+    /// signature (right: the console reads the same), and from a place another kind of argument
+    /// wrote (the console reads those dwords as this argument).
+    carried: u64,
+    other: u64,
     /// The game list, for the contract check's call traces (trace.rs).
     pub list: usize,
 }
 
-static SIGNATURE_CHANGES: host::Counter = host::Counter::new("gfx: engine title root signatures changed on a list (the root arguments kept, as the console keeps them)");
-static ARGS_CARRIED: host::Counter = host::Counter::new("gfx: engine draws reading a root argument bound on the list only before its root signature last changed (the console reads the new signature's place: right only where it is the old one's)");
+/// One side's user data by place: each dword's value, what wrote it (0: nothing since the
+/// list's reset; else places::TABLE, CONSTANTS, VIEW), and a table handle's high half (the
+/// console keeps 32 bits at a table's place, the heap gives the rest).
+struct Store {
+    dw: [u32; DWORDS],
+    hi: [u32; DWORDS],
+    who: [u8; DWORDS],
+}
+
+static SIGNATURE_CHANGES: host::Counter = host::Counter::new("gfx: engine title root signatures changed on a list (its root arguments kept by place, as the console keeps them)");
+static PLACES_CARRIED: host::Counter = host::Counter::new("gfx: engine draws reading a root argument through a place written under an earlier root signature (right by the console's place map)");
+static PLACES_OTHER: host::Counter = host::Counter::new("gfx: engine draws reading a root argument at a place another kind of argument wrote (the console reads those dwords as it)");
+static PLACED_LATE: host::Counter = host::Counter::new("gfx: lists with root arguments bound before a root signature with places, placed by the first one");
+static PARAMS_PAST_SIGNATURE: host::Counter = host::Counter::new("gfx: title root arguments bound at a parameter the root signature set does not have (no place: kept by parameter only)");
 
 impl ListState {
     /// The list records on a new PC list (sched.rs, a cut): the engine root signature is set
@@ -1092,44 +1112,145 @@ impl ListState {
     }
     /// Set{Compute,Graphics}RootSignature. The console's rule (xgs12_10.dll, both functions):
     /// the list takes the signature's parameter-to-place map and writes the heap bases at its
-    /// places; no root argument is cleared, and each later bind is written at the place the
-    /// signature then current gives its parameter. So nothing is dropped here (Direct3D 12 on
-    /// the PC would make every argument stale); what was bound before a change is marked.
-    pub(crate) fn signature(&mut self, s: usize) {
-        if s != self.sig {
-            if self.sig != 0 {
-                SIGNATURE_CHANGES.hit();
+    /// places; no root argument is cleared, each later bind is written at the place the signature
+    /// then current gives its parameter, and a draw reads each parameter at its place under the
+    /// signature set now. So a change keeps the user data and reads the new signature's
+    /// parameters out of it.
+    pub(crate) fn signature(&mut self, s: usize, map: Option<Arc<[Slot]>>) {
+        if s == self.sig {
+            return;
+        }
+        if self.sig != 0 {
+            SIGNATURE_CHANGES.hit();
+        }
+        self.sig = s;
+        let had = std::mem::replace(&mut self.map, map).is_some();
+        (self.carried, self.other) = (0, 0);
+        let Some(m) = self.map.clone() else { return };
+        if had {
+            self.heap_bases(&m);
+            return self.read_places(&m);
+        }
+        // Bound with no places so far (before the list's first signature): placed by this one.
+        let mut late = false;
+        for (q, sl) in m.iter().enumerate().take(64).filter(|(_, s)| s.kind != places::HEAP) {
+            let at = sl.place as usize;
+            match sl.kind {
+                places::TABLE => if let Some(h) = get(&self.tables, q as u32) {
+                    self.write(at, &[h as u32], places::TABLE, (h >> 32) as u32);
+                    late = true;
+                },
+                places::VIEW => if let Some(a) = get(&self.views, q as u32) {
+                    self.write(at, &[a as u32, (a >> 32) as u32], places::VIEW, 0);
+                    late = true;
+                },
+                _ => if let Some(c) = self.consts.get(q).filter(|c| !c.is_empty()).cloned() {
+                    self.write(at, &c, places::CONSTANTS, 0);
+                    late = true;
+                },
             }
-            self.sig = s;
-            self.since = 0;
+        }
+        if late {
+            PLACED_LATE.hit();
+        }
+        self.heap_bases(&m);
+    }
+    /// The heap bases the console writes at the signature's own places at every set (its
+    /// SetDynamicResourcesToShaderInputs): a later parameter read there reads one.
+    fn heap_bases(&mut self, m: &[Slot]) {
+        for sl in m.iter().filter(|s| s.kind == places::HEAP) {
+            self.write(sl.place as usize, &[0], places::HEAP, 0);
         }
     }
-    fn mark(&mut self, param: u32) {
+    /// The parameters of signature map `m`, read out of the user data by place.
+    fn read_places(&mut self, m: &[Slot]) {
+        let base_hi = crate::views::get().map_or(0, |v| (v.base() as u64 >> 32) as u32);
+        let Self { store, tables, views, consts, carried, other, .. } = self;
+        *tables = Params::default();
+        *views = Params::default();
+        consts.iter_mut().for_each(Vec::clear);
+        let Some(st) = store else { return };
+        for (q, sl) in m.iter().enumerate().take(64).filter(|(_, s)| s.kind != places::HEAP) {
+            let p = sl.place as usize;
+            let at = |i: usize| (p + i < DWORDS && st.who[p + i] != 0).then(|| (st.dw[p + i], st.who[p + i], st.hi[p + i]));
+            let bit = 1u64 << q;
+            match sl.kind {
+                places::TABLE => if let Some((w, who, hi)) = at(0) {
+                    let hi = if who == places::TABLE { hi } else {
+                        *other |= bit;
+                        base_hi
+                    };
+                    set(tables, q as u32, (hi as u64) << 32 | w as u64);
+                    *carried |= bit;
+                },
+                places::VIEW => if let (Some((lo, a, _)), Some((hi, b, _))) = (at(0), at(1)) {
+                    if a != places::VIEW || b != places::VIEW {
+                        *other |= bit;
+                    }
+                    set(views, q as u32, (hi as u64) << 32 | lo as u64);
+                    *carried |= bit;
+                },
+                _ => {
+                    // The constants written from the place on (one nothing wrote ends them).
+                    let n = (0..sl.n as usize).take_while(|&i| at(i).is_some()).count();
+                    if n > 0 {
+                        if consts.len() <= q {
+                            consts.resize_with(q + 1, Vec::new);
+                        }
+                        consts[q].extend_from_slice(&st.dw[p..p + n]);
+                        if st.who[p..p + n].iter().any(|&w| w != places::CONSTANTS) {
+                            *other |= bit;
+                        }
+                        *carried |= bit;
+                    }
+                }
+            }
+        }
+    }
+    /// `words` at place `at` (a bind under the signature now).
+    fn write(&mut self, at: usize, words: &[u32], who: u8, hi: u32) {
+        let st = self.store.get_or_insert_with(|| Box::new(Store { dw: [0; DWORDS], hi: [0; DWORDS], who: [0; DWORDS] }));
+        for (i, &w) in words.iter().enumerate().filter(|(i, _)| at + i < DWORDS) {
+            (st.dw[at + i], st.who[at + i], st.hi[at + i]) = (w, who, hi);
+        }
+    }
+    /// A bind at `param`: its place under the signature now (None: no places, or no such
+    /// parameter, counted); it is no longer carried.
+    fn bound(&mut self, param: u32) -> Option<usize> {
         if param < 64 {
-            self.since |= 1 << param;
+            self.carried &= !(1 << param);
+            self.other &= !(1 << param);
+        }
+        let m = self.map.as_ref()?;
+        match m.get(param as usize).filter(|s| s.kind != places::HEAP) {
+            Some(sl) => Some(sl.place as usize),
+            None => {
+                PARAMS_PAST_SIGNATURE.hit();
+                None
+            }
         }
     }
-    /// Whether title root parameter `param` was bound on this list since its root signature last
-    /// changed (false also for one never bound).
-    pub(crate) fn fresh(&self, param: u32) -> bool {
-        param < 64 && self.since >> param & 1 != 0
-    }
-    /// The parameters holding a value bound only before the root signature last changed.
+    /// The parameters read through a place an earlier signature's bind wrote.
     pub(crate) fn carried_bits(&self) -> u64 {
-        let consts = self.consts.iter().take(64).enumerate().filter(|c| !c.1.is_empty()).fold(0u64, |b, (i, _)| b | 1 << i);
-        (self.tables.set | self.views.set | consts) & !self.since
+        self.carried
     }
-    fn carried(&self, param: u32) -> bool {
-        param < 64 && self.carried_bits() >> param & 1 != 0
+    /// The parameters read at a place another kind of argument wrote.
+    pub(crate) fn other_bits(&self) -> u64 {
+        self.other
     }
     pub(crate) fn reset(&mut self) {
-        let (mut consts, user_buf) = (std::mem::take(&mut self.consts), std::mem::take(&mut self.user_buf));
+        let (mut consts, user_buf, mut store) = (std::mem::take(&mut self.consts), std::mem::take(&mut self.user_buf), self.store.take());
         consts.iter_mut().for_each(Vec::clear);
-        *self = ListState { consts, user_buf, ..ListState::default() };
+        if let Some(st) = store.as_mut() {
+            st.who = [0; DWORDS];
+        }
+        *self = ListState { consts, user_buf, store, ..ListState::default() };
     }
     pub(crate) fn table(&mut self, param: u32, h: u64) {
         set(&mut self.tables, param, h);
-        self.mark(param);
+        if let Some(at) = self.bound(param) {
+            self.write(at, &[h as u32], places::TABLE, (h >> 32) as u32);
+        }
     }
     /// The game handle of the table the title bound at root parameter `param`.
     pub(crate) fn table_of(&self, param: u32) -> Option<u64> {
@@ -1145,12 +1266,17 @@ impl ListState {
         if v.len() < end {
             v.resize(end, 0);
         }
-        v[off as usize..end].copy_from_slice(unsafe { std::slice::from_raw_parts(src, n as usize) });
-        self.mark(param);
+        let words = unsafe { std::slice::from_raw_parts(src, n as usize) };
+        v[off as usize..end].copy_from_slice(words);
+        if let Some(at) = self.bound(param) {
+            self.write(at + off as usize, words, places::CONSTANTS, 0);
+        }
     }
     pub(crate) fn view(&mut self, param: u32, addr: u64) {
         set(&mut self.views, param, addr);
-        self.mark(param);
+        if let Some(at) = self.bound(param) {
+            self.write(at, &[addr as u32, (addr >> 32) as u32], places::VIEW, 0);
+        }
     }
     /// The census: each root view the title bound, its game address and first four words.
     pub(crate) fn views_text(&self) -> String {
@@ -1162,9 +1288,9 @@ impl ListState {
 }
 
 static MEMORY_UNMADE: host::Counter = host::Counter::new("gfx: title-memory binds with no directory (it could not be made: the program reads zeros)");
-static VIEWS_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a root view the title had not bound (the sink buffer, limit 0: the program reads 0 there)");
+static VIEWS_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a root view at a place nothing on the list wrote (the sink buffer, limit 0: the program reads 0 there)");
 static RT_TABLE_UNSET: host::Counter = host::Counter::new("gfx: engine draws that trace with no ray-tracing registry yet (t249 the empty one: no ray traced)");
-static TABLES_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a user-data table the title had not bound (0 given)");
+static TABLES_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a user-data table at a place nothing on the list wrote (0 given)");
 static SAMPLER_TABLES: host::Counter = host::Counter::new("gfx: engine user-data sampler tables");
 
 /// The user-data value of a table bound at game handle `h`: a view table's first descriptor's
@@ -1271,9 +1397,15 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
         }
         va => Some((i, va)),
     });
-    let reads = |u: &User| matches!(u.kind, UserKind::Table | UserKind::ViewAddress { .. } | UserKind::Constants);
-    if layout.user.iter().flat_map(|u| &u.1).any(|u| reads(u) && st.carried(u.param as u32)) || layout.views.iter().any(|v| st.carried(v.0 as u32)) {
-        ARGS_CARRIED.hit();
+    // The title parameters the programs read, against those read through an earlier
+    // signature's place or another kind's.
+    let reads = layout.user.iter().flat_map(|u| &u.1).filter(|u| matches!(u.kind, UserKind::Table | UserKind::ViewAddress { .. } | UserKind::Constants)).map(|u| u.param)
+        .chain(layout.views.iter().map(|v| v.0)).filter(|&p| p < 64).fold(0u64, |b, p| b | 1 << p);
+    if st.carried & reads != 0 {
+        PLACES_CARRIED.hit();
+    }
+    if st.other & reads != 0 {
+        PLACES_OTHER.hit();
     }
     contract::check(st, layout, &views);
     fill_holes(st, layout);
@@ -1470,44 +1602,103 @@ fn format_kind(f: u32) -> (bool, bool) {
 #[cfg(test)]
 mod list_state_tests {
     use super::ListState;
+    use crate::places::{of, CONSTANTS, TABLE, VIEW};
+    use std::sync::Arc;
 
-    fn bound(st: &ListState) -> (Option<u64>, Option<u64>, usize) {
-        (st.table_of(1), super::get(&st.views, 2), st.consts.get(3).map_or(0, Vec::len))
+    fn gfx(kinds: &[(u8, u32)]) -> Option<Arc<[crate::places::Slot]>> {
+        Some(of(kinds, 0).graphics)
     }
 
     #[test]
-    fn a_root_signature_change_keeps_every_root_argument_and_marks_them() {
+    fn a_signature_with_the_same_places_reads_what_the_last_one_bound() {
         let mut st = ListState::default();
-        st.signature(0x100);
-        st.table(1, 0xa0);
-        st.view(2, 0xb0);
-        st.constants(3, 2, [7u32, 8].as_ptr(), 0);
-        assert!(st.fresh(1) && st.fresh(2) && st.fresh(3) && !st.fresh(4), "bound since the signature");
-        // The same signature again (the game's graphics flush sets it at every pipeline): the
-        // places are the same, nothing is marked.
-        st.signature(0x100);
-        assert!(st.fresh(1) && st.fresh(2) && st.fresh(3));
-        // Another signature: the console clears nothing; each value is now carried.
-        st.signature(0x200);
-        assert_eq!(bound(&st), (Some(0xa0), Some(0xb0), 2));
-        assert!(!st.fresh(1) && st.carried(1) && st.carried(2) && st.carried(3) && !st.carried(4));
-        // Bound again under the new one: fresh.
-        st.table(1, 0xa8);
-        assert!(st.fresh(1) && !st.carried(1) && st.carried(2));
-        assert_eq!(st.table_of(1), Some(0xa8));
+        let a = [(TABLE, 1), (VIEW, 2), (CONSTANTS, 2)];
+        st.signature(0x100, gfx(&a));
+        st.table(0, 0x7_0000_00a0);
+        st.view(1, 0xb0_0000_00c0);
+        st.constants(2, 2, [7u32, 8].as_ptr(), 0);
+        assert_eq!((st.carried_bits(), st.other_bits()), (0, 0));
+        // The same signature again: nothing changes.
+        st.signature(0x100, gfx(&a));
+        assert_eq!(st.carried_bits(), 0);
+        // Another signature, the same places for its first three parameters, a fourth after them.
+        st.signature(0x200, gfx(&[(TABLE, 1), (VIEW, 2), (CONSTANTS, 2), (TABLE, 1)]));
+        assert_eq!((st.table_of(0), super::get(&st.views, 1), st.consts[2].as_slice()), (Some(0x7_0000_00a0), Some(0xb0_0000_00c0), &[7u32, 8][..]));
+        assert_eq!((st.carried_bits(), st.other_bits()), (0b111, 0), "read through carried places, all of their own kind");
+        assert_eq!(st.table_of(3), None, "a place nothing wrote");
+        st.table(0, 0x7_0000_00a8);
+        assert_eq!(st.carried_bits(), 0b110, "bound again: its own");
     }
 
     #[test]
-    fn binds_before_the_first_signature_are_carried_and_a_reset_clears_all() {
+    fn a_signature_with_other_places_reads_each_parameter_at_its_own_place() {
+        let mut st = ListState::default();
+        // A: constants x2 at 8, 9 and a table at 10.
+        st.signature(0x100, gfx(&[(CONSTANTS, 2), (TABLE, 1)]));
+        st.constants(0, 2, [0x11u32, 0x22].as_ptr(), 0);
+        st.table(1, 0x7_0000_0400);
+        // B: tables at 8, 9, 10: its parameter 2 is A's parameter 1; its 0 and 1 read A's
+        // constants' dwords as tables (the heap's high half).
+        st.signature(0x200, gfx(&[(TABLE, 1), (TABLE, 1), (TABLE, 1)]));
+        assert_eq!(st.table_of(2), Some(0x7_0000_0400));
+        assert_eq!((st.table_of(0).map(|h| h as u32), st.table_of(1).map(|h| h as u32)), (Some(0x11), Some(0x22)));
+        assert_eq!((st.carried_bits(), st.other_bits()), (0b111, 0b011));
+        // C: a root view at 8, 9 (the constants' dwords), constants x3 at 10..12: one written.
+        st.signature(0x300, gfx(&[(VIEW, 2), (CONSTANTS, 3)]));
+        assert_eq!(super::get(&st.views, 0), Some(0x22_0000_0011));
+        assert_eq!(st.consts[1].as_slice(), &[0x400u32][..], "a table's dword, then two nothing wrote");
+        assert_eq!(st.other_bits(), 0b11);
+        // Back to A: its own values again (nothing was written meanwhile).
+        st.signature(0x100, gfx(&[(CONSTANTS, 2), (TABLE, 1)]));
+        assert_eq!((st.consts[0].as_slice(), st.table_of(1), st.other_bits()), (&[0x11u32, 0x22][..], Some(0x7_0000_0400), 0));
+    }
+
+    #[test]
+    fn a_heap_base_the_signature_set_wrote_is_another_kind_to_a_later_parameter() {
+        let mut st = ListState::default();
+        // A: one table at 8 and, with the view heap indexed directly, its base at 9.
+        st.signature(0x100, Some(of(&[(TABLE, 1)], 0x400).graphics));
+        st.table(0, 0x7_0000_00a0);
+        // B: two tables, at 8 and 9: the second reads A's heap base.
+        st.signature(0x200, gfx(&[(TABLE, 1), (TABLE, 1)]));
+        assert_eq!((st.carried_bits(), st.other_bits()), (0b11, 0b10));
+        // A parameter past B's own (its heap base place) is no parameter: kept by number only.
+        st.signature(0x300, Some(of(&[(TABLE, 1)], 0x400).graphics));
+        st.table(1, 0x7_0000_00b0);
+        assert_eq!(st.table_of(1), Some(0x7_0000_00b0));
+    }
+
+    #[test]
+    fn compute_places_and_the_spill_are_kept_the_same_way() {
+        let mut st = ListState::default();
+        let mut kinds = vec![(TABLE, 1); 11];
+        kinds.push((VIEW, 2)); // compute: past the registers, at 16
+        let cs = of(&kinds, 0).compute;
+        assert_eq!(cs[11].place, 16);
+        st.signature(0x100, Some(cs));
+        st.view(11, 0x1234_5678_9abc);
+        let mut k2 = vec![(TABLE, 1); 12];
+        k2.push((VIEW, 2)); // its view at 16 too
+        st.signature(0x200, Some(of(&k2, 0).compute));
+        assert_eq!(super::get(&st.views, 12), Some(0x1234_5678_9abc));
+        assert_eq!(st.table_of(11), None, "place 15 nothing wrote (the view went to the spill)");
+    }
+
+    #[test]
+    fn binds_before_a_signature_with_places_are_placed_by_it_and_a_reset_clears_all() {
         let mut st = ListState::default();
         st.table(1, 0xa0);
-        assert!(st.fresh(1), "no signature yet: bound on the list");
-        st.signature(0x100);
-        assert!(st.carried(1), "bound under no signature: placed where the list's old map said");
+        st.signature(0x100, gfx(&[(TABLE, 1), (TABLE, 1)]));
+        assert_eq!(st.table_of(1), Some(0xa0));
+        st.signature(0x200, gfx(&[(TABLE, 1), (TABLE, 1)]));
+        assert_eq!(st.table_of(1), Some(0xa0), "placed at 9 by the first signature");
+        // A signature with no place map keeps the arguments by parameter.
+        st.signature(0x300, None);
+        assert_eq!(st.table_of(1), Some(0xa0));
         st.reset();
-        assert_eq!(bound(&st), (None, None, 0));
-        assert!(!st.carried(1) && !st.fresh(1));
-        st.signature(0x100);
-        assert!(!st.carried(1), "never bound on this list is not carried");
+        assert_eq!((st.table_of(1), st.carried_bits()), (None, 0));
+        st.signature(0x100, gfx(&[(TABLE, 1), (TABLE, 1)]));
+        st.signature(0x200, gfx(&[(TABLE, 1), (TABLE, 1)]));
+        assert_eq!(st.table_of(1), None, "the reset cleared the places");
     }
 }

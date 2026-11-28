@@ -24,17 +24,15 @@ macro_rules! kinds {
     };
 }
 kinds! {
-    ROOT_UNBOUND: "a root view the program reads that the title never bound (the sink buffer: reads give 0)",
-    ROOT_CARRIED: "a root view the program reads bound on the list only before its root signature last changed (right only where the new signature's place is the old one's)",
+    ROOT_UNBOUND: "a root view the program reads at a place nothing on the list wrote (the sink buffer: reads give 0)",
     ROOT_NO_BYTES: "a root view with no home or under 16 bytes behind it (limit 0: reads give 0)",
     ROOT_SHORT: "a root view with fewer bytes behind it than the program reads",
     ROOT_TEXTURE: "a program reading a texture through a root view (a root view is a buffer)",
     ROOT_CBV_OFF256: "a root constant buffer off the 256-byte line (not set)",
     LIMIT_NO_VIEW: "a root-view limit word (Other(272)) for a parameter with no root view",
-    TABLE_UNBOUND: "a descriptor table the program reads that the title never bound (0 given)",
-    TABLE_CARRIED: "a descriptor table the program reads bound on the list only before its root signature last changed (right only where the new signature's place is the old one's)",
-    CONSTANTS_UNSET: "a constant the program reads that the title never set (0 given)",
-    CONSTANTS_CARRIED: "a constant the program reads set on the list only before its root signature last changed (right only where the new signature's place is the old one's)",
+    TABLE_UNBOUND: "a descriptor table the program reads at a place nothing on the list wrote (0 given)",
+    CONSTANTS_UNSET: "a constant the program reads at a place nothing on the list wrote (0 given)",
+    OTHER_KIND: "a root argument the program reads at a place another kind of argument wrote (the console reads those dwords as it)",
     VIEW_ADDRESS_ZERO: "a view-address word with no buffer view's address behind it (0 given)",
     ENTRY_OUTSIDE: "a table entry the program reads outside the view table",
     ENTRY_UNWRITTEN: "a table entry the program reads that gfx never put a view in (a stale or never-made descriptor)",
@@ -58,11 +56,11 @@ static TRACED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 const TRACES: usize = 60;
 
 /// A draw's shape: the pipeline's layout, which tables, root views and title memory the title
-/// bound (not their values: the ring hands out new tables every draw), and which were bound only
-/// before the root signature last changed.
+/// bound (not their values: the ring hands out new tables every draw), and which are read through
+/// an earlier signature's place or another kind's.
 fn shape(st: &ListState, layout: &Layout) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (layout as *const Layout as usize, st.tables.set, st.views.set, st.memory.is_some(), st.carried_bits()).hash(&mut h);
+    (layout as *const Layout as usize, st.tables.set, st.views.set, st.memory.is_some(), st.carried_bits(), st.other_bits()).hash(&mut h);
     h.finish()
 }
 
@@ -138,6 +136,11 @@ pub(crate) fn check(st: &ListState, layout: &Layout, views: &[(u8, u32, u8, u64,
     }
 }
 
+/// Whether title parameter `p` is read at a place another kind of argument wrote.
+fn other(st: &ListState, p: u8) -> bool {
+    p < 64 && st.other_bits() >> p & 1 != 0
+}
+
 fn users(c: &Ctx, st: &ListState, views: &[(u8, u32, u8, u64, u64, u32)]) {
     for u in &c.bind.user {
         let at = || format!("user dword {} (parameter {})", u.dword, u.param);
@@ -148,8 +151,8 @@ fn users(c: &Ctx, st: &ListState, views: &[(u8, u32, u8, u64, u64, u32)]) {
             UserKind::Table | UserKind::ViewAddress { .. } => match get(&st.tables, u.param as u32) {
                 None => c.fail(&TABLE_UNBOUND, &at(), "a descriptor table", "none bound"),
                 Some(h) => {
-                    if !st.fresh(u.param as u32) {
-                        c.fail(&TABLE_CARRIED, &at(), "a table bound under the root signature", &format!("{h:#x}, bound before it was set"));
+                    if other(st, u.param) {
+                        c.fail(&OTHER_KIND, &at(), "a table at its place", &format!("{h:#x} made of another argument's dwords"));
                     }
                     if matches!(u.kind, UserKind::ViewAddress { high: false }) && crate::views::address(h as usize + u.in_param as usize * 4) == 0 {
                         c.fail(&VIEW_ADDRESS_ZERO, &at(), "a buffer view's address", &format!("none at {:#x}", h as usize + u.in_param as usize * 4));
@@ -159,8 +162,8 @@ fn users(c: &Ctx, st: &ListState, views: &[(u8, u32, u8, u64, u64, u32)]) {
             UserKind::Constants => {
                 if st.consts.get(u.param as usize).is_none_or(|v| v.len() <= u.in_param as usize) {
                     c.fail(&CONSTANTS_UNSET, &at(), &format!("constant {}", u.in_param), "not set");
-                } else if !st.fresh(u.param as u32) {
-                    c.fail(&CONSTANTS_CARRIED, &at(), &format!("constant {} set under the root signature", u.in_param), "set before it was set");
+                } else if other(st, u.param) {
+                    c.fail(&OTHER_KIND, &at(), &format!("constant {} at its place", u.in_param), "another argument's dwords");
                 }
             }
             UserKind::RootLimit => {
@@ -185,8 +188,8 @@ fn roots(c: &Ctx, st: &ListState, b: &Bind, views: &[(u8, u32, u8, u64, u64, u32
             c.fail(&ROOT_UNBOUND, &at, "a bound view", "none");
             continue;
         }
-        if !st.fresh(gp as u32) {
-            c.fail(&ROOT_CARRIED, &at, "a view bound under the root signature", &format!("{addr:#x}, bound before it was set"));
+        if other(st, gp) {
+            c.fail(&OTHER_KIND, &at, "a view at its place", &format!("{addr:#x} made of another argument's dwords"));
         }
         if limit == 0 {
             c.fail(&ROOT_NO_BYTES, &at, "bytes behind it", &format!("none at {addr:#x}"));

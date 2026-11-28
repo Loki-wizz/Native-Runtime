@@ -29,6 +29,7 @@ mod frames;
 mod viewcache;
 mod indirect;
 mod pipelib;
+mod places;
 mod present;
 mod card;
 mod engine;
@@ -816,6 +817,8 @@ struct Pre {
     graphics_root: AtomicPtr<c_void>,
     /// Root signatures: where our parameters are (roots.rs).
     root: OnceLock<roots::RootInfo>,
+    /// Root signatures: the console's places of the title's parameters (places.rs).
+    places: OnceLock<Arc<places::Places>>,
     /// Lists: upload buffers of slot 148 (processor address, bytes, buffer) and the last's bytes used.
     uploads: Mutex<(Vec<(usize, usize, ID3D12Resource)>, usize)>,
 }
@@ -1760,6 +1763,9 @@ unsafe extern "system" fn dev_create_root_signature(this: *mut c_void, node: u32
     let hr = unsafe { give(Kind::RootSig, typed::<ID3D12Device>(this).CreateRootSignature::<ID3D12RootSignature>(0, b), out, "a root signature") };
     if hr.is_ok() {
         let _ = pre(unsafe { *out }).root.set(roots::info(b));
+        if let Some(p) = places::recall(b) {
+            let _ = pre(unsafe { *out }).places.set(p);
+        }
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         b.hash(&mut h);
@@ -5510,6 +5516,7 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
         return;
     }
     passes::call(this, uses::Use::Dispatch, false); // lane I2
+    passes::groups(this, x as u64 * y as u64 * z as u64);
     census(this, format_args!("dispatch {x}x{y}x{z}"));
     label(this, true);
     // The PC dispatches at most 65,535 groups in each dimension: x runs in parts below (engine
@@ -6618,7 +6625,7 @@ unsafe extern "system" fn list_compute_root_signature(this: *mut c_void, s: *mut
     pre(this).compute_root.store(s, Relaxed);
     trace::note(this, trace::What::RootSignature { compute: true }, s as u64, root_key_of(s), 0);
     if engine::on() {
-        pre(this).ceng.lock().unwrap().signature(s as usize);
+        pre(this).ceng.lock().unwrap().signature(s as usize, places_of(s, true));
         return;
     }
     unsafe {
@@ -6643,7 +6650,7 @@ unsafe extern "system" fn list_graphics_root_signature(this: *mut c_void, s: *mu
     // Engine runs: the PC list holds the drawing pipeline's engine root signature (set at its
     // draw), not the title's; the title's root arguments stay as they are (engine.rs ListState).
     if engine::on() {
-        pre(this).eng.lock().unwrap().signature(s as usize);
+        pre(this).eng.lock().unwrap().signature(s as usize, places_of(s, false));
         return;
     }
     unsafe {
@@ -6663,6 +6670,13 @@ unsafe extern "system" fn list_graphics_root_signature(this: *mut c_void, s: *mu
             (v.SetGraphicsRootShaderResourceView)(r, i, va);
         }
     }
+}
+/// A title root signature's places on one side (None: no signature, or no place map).
+fn places_of(s: *mut c_void, compute: bool) -> Option<Arc<[places::Slot]>> {
+    if s.is_null() {
+        return None;
+    }
+    pre(s).places.get().map(|p| if compute { p.compute.clone() } else { p.graphics.clone() })
 }
 /// gfx's key of a title root signature (its blob's hash; 0: none), for the call trace.
 fn root_key_of(s: *mut c_void) -> u64 {
