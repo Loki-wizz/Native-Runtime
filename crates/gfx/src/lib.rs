@@ -4711,6 +4711,10 @@ unsafe extern "system" fn fence_value_cell(this: *mut c_void) -> *mut u64 {
                     // message came with it), so say which it is: a removal, with the reason, or
                     // a signal of all ones (reason Ok).
                     host::log!("gfx: a fence the game reads (slot 12) completed at all ones: device removal reason {:?}", device().map(|d| unsafe { d.GetDeviceRemovedReason() }));
+                    // A removal the debug layer did not announce (gate5p: DEVICE_HUNG at the first world
+                    // frame): the card's own record of what it was executing, once.
+                    static REPORTED: std::sync::Once = std::sync::Once::new();
+                    REPORTED.call_once(removal_report);
                     // ponytail: removal ends the watch; the game reads -1 and takes its removal path.
                     return;
                 }
