@@ -265,14 +265,16 @@ impl Shader {
         let i32t = self.t.i32;
         let lds = self.lds();
         let (w0, w1, z) = (self.m.i32(slot + 64), self.m.i32(slot + 65), self.m.i32(0));
-        // lane 0 clears the words (after the barrier that ended their last use)
+        // lane 0 clears the words (after the barrier that ended their last use); the others AND
+        // with all ones, leaving them as lane 0 makes them (a plain store of a value read before
+        // would race with its clear)
         self.group_sync(block);
         let first = self.m.cmp(block, pred::EQ, lane, z);
+        let ones = self.m.i32(u32::MAX);
+        let keep = self.m.select(block, first, z, ones);
         for w in [w0, w1] {
             let p = self.m.element(block, lds, w);
-            let old = self.m.load(block, p);
-            let v = self.m.select(block, first, z, old);
-            self.m.store(block, p, v);
+            self.m.atomic(block, Rmw::And, p, keep);
         }
         self.group_sync(block);
         let (k5, k31, one) = (self.m.i32(5), self.m.i32(31), self.m.i32(1));
