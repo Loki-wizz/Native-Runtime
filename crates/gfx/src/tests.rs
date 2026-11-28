@@ -1250,3 +1250,256 @@ fn depth_stencil_planes_copy_to_and_from_colour_textures() {
         assert_eq!(errors(), was, "{name}: {:?}", d3d_ledger::rows_with(""));
     }
 }
+
+/// lane H: the depth and stencil reads of the two-plane depth textures (D32S8 made 19, the
+/// console's D16S8 made 45): each plane's own formats are views of the texture, not another
+/// family (8cb469b made them null), and the device takes them on the debug layer.
+#[test]
+fn planar_depth_reads_are_views_of_their_texture() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| make_device().unwrap()).unwrap().join().unwrap();
+    if !debug_layer_on() {
+        println!("no debug layer here: not checked");
+        return;
+    }
+    let errors = || d3d_ledger::rows_with("").iter().filter(|r| r.0 == "ERROR").map(|r| r.2).sum::<u64>();
+    for (tex, views) in [(DXGI_FORMAT_R32G8X24_TYPELESS, [(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, 0u32), (DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, 1)]), (DXGI_FORMAT_D24_UNORM_S8_UINT, [(DXGI_FORMAT_R24_UNORM_X8_TYPELESS, 0), (DXGI_FORMAT_X24_TYPELESS_G8_UINT, 1)])] {
+        let d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: tex, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..Default::default() };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_DEPTH_WRITE, None, &mut r) }.unwrap();
+        let r = r.unwrap();
+        let heap: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default() }) }.unwrap();
+        for (f, plane) in views {
+            assert!(viewcache::format_fits(r.as_raw(), f), "format {} on {} judged another family", f.0, tex.0);
+            let was = errors();
+            let v = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: f,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, PlaneSlice: plane, ..Default::default() } },
+            };
+            unsafe { dev.CreateShaderResourceView(&r, Some(&v), heap.GetCPUDescriptorHandleForHeapStart()) };
+            assert_eq!(errors(), was, "view {} plane {plane} of {}: {:?}", f.0, tex.0, d3d_ledger::rows_with(""));
+        }
+        // Another family stays null.
+        assert!(!viewcache::format_fits(r.as_raw(), DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!viewcache::format_fits(r.as_raw(), if tex.0 == 19 { DXGI_FORMAT_R24_UNORM_X8_TYPELESS } else { DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS }));
+    }
+}
+
+/// lane H: the depth twin's bytes, compared both ways on WARP's debug layer, for the two-plane
+/// formats the game's 1440p targets use (D32S8 made 19: depth R32 and stencil R8 twins; the
+/// console's D16S8 made 45: the stencil twin). Depth -> twin: each slice cleared to its own depth
+/// and stencil through a depth view, the game's barrier into the unordered layout, each twin
+/// subresource read back. Twin -> depth: the twins written through their unordered views (a
+/// whole value and a rect of another), the game's barrier out of it, each plane of the depth
+/// texture read back through its copyable footprint.
+#[test]
+fn depth_twin_bytes_go_across_both_ways() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| make_device().unwrap()).unwrap().join().unwrap();
+    if !debug_layer_on() {
+        println!("no debug layer here: not checked");
+        return;
+    }
+    let dev: ID3D12Device10 = dev.cast().unwrap();
+    let errors = || d3d_ledger::rows_with("").iter().filter(|r| r.0 == "ERROR").map(|r| r.2).sum::<u64>();
+    const W: u32 = 64;
+    const H: u32 = 32;
+    const SLICES: u32 = 2;
+    // (depth texture format, its depth view's format, whether the depth plane has a twin)
+    for (f, dsv_format, depth_twin) in [(DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, true), (DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D24_UNORM_S8_UINT, false)] {
+        let was = errors();
+        let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: W as u64, Height: H, DepthOrArraySize: SLICES as u16, MipLevels: 1, Format: f, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..Default::default() };
+        let depth: ID3D12Resource = unsafe {
+            let mut r = std::ptr::null_mut();
+            let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut r).unwrap();
+            ID3D12Resource::from_raw(r)
+        };
+        let tw = twin::make(&dev, &d).expect("the twin");
+        assert_eq!(tw.plane(0).is_some(), depth_twin);
+        let stencil = tw.plane(1).expect("a stencil twin").clone();
+        let dz = |s: u32| [0.25f32, 0.5][s as usize];
+        let ds = |s: u32| [0x5au8, 0xa5][s as usize];
+        // Written through the twins: (whole, rect over the left half) per slice.
+        let tz = |s: u32| [(0.75f32, 0.125f32), (0.875, 0.375)][s as usize];
+        let ts = |s: u32| [(0xc3u8, 0x3cu8), (0x11, 0x22)][s as usize];
+        // Readback: (resource, subresource, footprint in one buffer).
+        let mut reads: Vec<(ID3D12Resource, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> = Vec::new();
+        let mut total = 0u64;
+        let mut plan = |r: &ID3D12Resource, sub: u32| {
+            let rd = unsafe { r.GetDesc() };
+            let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut size = 0u64;
+            unsafe { dev.GetCopyableFootprints(&rd, sub, 1, total, Some(&mut fp), None, None, Some(&mut size)) };
+            total = (fp.Offset + size).next_multiple_of(512);
+            reads.push((r.clone(), sub, fp));
+        };
+        // Depth -> twin reads (the twins' subresources), then twin -> depth reads (both planes).
+        for s in 0..SLICES {
+            if let Some(z) = tw.plane(0) {
+                plan(z, s);
+            }
+            plan(&stencil, s);
+        }
+        let first_depth_read = (SLICES * if depth_twin { 2 } else { 1 }) as usize;
+        for p in 0..2 {
+            for s in 0..SLICES {
+                plan(&depth, s + p * SLICES);
+            }
+        }
+        let rb: ID3D12Resource = unsafe {
+            let bd = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: total, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+            let mut r: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut r).unwrap();
+            r.unwrap()
+        };
+        unsafe {
+            let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+            let a: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let l: ID3D12GraphicsCommandList7 = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+            let tb = |r: &ID3D12Resource, sync: (D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC), acc: (D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS), lay: (D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT)| {
+                let b = [D3D12_TEXTURE_BARRIER {
+                    SyncBefore: sync.0,
+                    SyncAfter: sync.1,
+                    AccessBefore: acc.0,
+                    AccessAfter: acc.1,
+                    LayoutBefore: lay.0,
+                    LayoutAfter: lay.1,
+                    pResource: std::mem::transmute_copy(r),
+                    Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                    Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                }];
+                l.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: b.as_ptr() } }]);
+            };
+            let copy_out = |i: usize| {
+                let (r, sub, fp) = &reads[i];
+                let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(r), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *sub } };
+                let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&rb), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *fp } };
+                l.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            };
+            // The game's barrier, as list_enhanced_barriers rewrites and sends it, with the twin's copies.
+            let w = |lo: i32, hi: i32| lo as u32 as u64 | (hi as u32 as u64) << 32;
+            let game = |before: D3D12_BARRIER_LAYOUT, after: D3D12_BARRIER_LAYOUT, acc: (D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS)| {
+                let mut e = [w(D3D12_BARRIER_SYNC_ALL.0, D3D12_BARRIER_SYNC_ALL.0), w(acc.0.0, acc.1.0), 0, depth.as_raw() as u64, u32::MAX as u64, 0, 0, 0];
+                let (mut b, mut af) = (before.0 as u32, after.0 as u32);
+                let op = twin::rewrite(&mut e, &tw, &mut b, &mut af);
+                e[2] = b as u64 | (af as u64) << 32;
+                if op == Some(twin::Op::Leave) {
+                    twin::leave(&l, &depth, &tw, [u32::MAX as u64, 0, 0]);
+                }
+                let g = [1u64 | 1 << 32, e.as_ptr() as u64];
+                (Interface::vtable(&l).Barrier)(l.as_raw(), 1, g.as_ptr() as *const D3D12_BARRIER_GROUP);
+                if op == Some(twin::Op::Enter) {
+                    twin::enter(&l, &depth, &tw, [u32::MAX as u64, 0, 0]);
+                }
+                op
+            };
+            // Depth side: each slice its own depth and stencil.
+            let dsv_heap: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV, NumDescriptors: SLICES, ..Default::default() }).unwrap();
+            let dsv_inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV) as usize;
+            for s in 0..SLICES {
+                let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dsv_heap.GetCPUDescriptorHandleForHeapStart().ptr + s as usize * dsv_inc };
+                let v = D3D12_DEPTH_STENCIL_VIEW_DESC { Format: dsv_format, ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY, Flags: D3D12_DSV_FLAG_NONE, Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_DSV { MipSlice: 0, FirstArraySlice: s, ArraySize: 1 } } };
+                dev.CreateDepthStencilView(&depth, Some(&v), h);
+                l.ClearDepthStencilView(h, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, dz(s), ds(s), None);
+            }
+            assert_eq!(game(D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, (D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS)), Some(twin::Op::Enter));
+            // The twins as entered.
+            for r in tw.resources() {
+                tb(r, (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY), (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE), (D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COPY_SOURCE));
+            }
+            for i in 0..first_depth_read {
+                copy_out(i);
+            }
+            for r in tw.resources() {
+                tb(r, (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW), (D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS), (D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS));
+            }
+            // Twin side: written through the views gfx makes for the game's (a whole value, then a rect).
+            let n = 2 * SLICES;
+            let gpu: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: n, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }).unwrap();
+            let cpu: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: n, ..Default::default() }).unwrap();
+            l.SetDescriptorHeaps(&[Some(gpu.clone())]);
+            let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            let rect = [windows::Win32::Foundation::RECT { left: 0, top: 0, right: W as i32 / 2, bottom: H as i32 }];
+            let mut k = 0u32;
+            for s in 0..SLICES {
+                // (the game's view format, the twin, whole and rect values as uint)
+                let mut jobs: Vec<(DXGI_FORMAT, &ID3D12Resource, u32, u32)> = vec![(DXGI_FORMAT_R8_UINT, &stencil, ts(s).0 as u32, ts(s).1 as u32)];
+                if let Some(z) = tw.plane(0) {
+                    jobs.push((DXGI_FORMAT_R32_UINT, z, tz(s).0.to_bits(), tz(s).1.to_bits()));
+                }
+                for (gf, r, whole, part) in jobs {
+                    let v = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: twin::view_format(gf, r), ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_UAV { MipSlice: 0, FirstArraySlice: s, ArraySize: 1, PlaneSlice: 0 } } };
+                    let c = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.GetCPUDescriptorHandleForHeapStart().ptr + (k * inc) as usize };
+                    let gc = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: gpu.GetCPUDescriptorHandleForHeapStart().ptr + (k * inc) as usize };
+                    let gg = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.GetGPUDescriptorHandleForHeapStart().ptr + (k * inc) as u64 };
+                    dev.CreateUnorderedAccessView(r, None, Some(&v), c);
+                    dev.CreateUnorderedAccessView(r, None, Some(&v), gc);
+                    l.ClearUnorderedAccessViewUint(gg, c, r, &[whole; 4], &[]);
+                    l.ClearUnorderedAccessViewUint(gg, c, r, &[part; 4], &rect);
+                    k += 1;
+                }
+            }
+            assert_eq!(game(D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE)), Some(twin::Op::Leave));
+            tb(&depth, (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY), (D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_SOURCE), (D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_COPY_SOURCE));
+            for i in first_depth_read..reads.len() {
+                copy_out(i);
+            }
+            l.Close().unwrap();
+            q.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            q.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(errors(), was, "format {}: errors {:?}", f.0, d3d_ledger::rows_with(""));
+        let mut p: *mut c_void = std::ptr::null_mut();
+        unsafe { rb.Map(0, None, Some(&mut p)) }.unwrap();
+        let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, total as usize) };
+        let texel = |i: usize, x: u32, y: u32| -> u32 {
+            let fp = &reads[i].2;
+            let size = if fp.Footprint.Format == DXGI_FORMAT_R8_TYPELESS || fp.Footprint.Format == DXGI_FORMAT_R8_UINT { 1 } else { 4 };
+            let o = fp.Offset as usize + y as usize * fp.Footprint.RowPitch as usize + x as usize * size;
+            if size == 1 { bytes[o] as u32 } else { u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap()) }
+        };
+        let mut bad = Vec::new();
+        let mut check = |what: String, i: usize, left: u32, right: u32, mask: u32| {
+            for (x, want) in [(0, left), (W / 2 - 1, left), (W / 2, right), (W - 1, right)] {
+                for y in [0, H - 1] {
+                    let got = texel(i, x, y) & mask;
+                    if got != want & mask {
+                        bad.push(format!("{what} at ({x},{y}): {got:#x}, want {:#x}", want & mask));
+                    }
+                }
+            }
+        };
+        let mut i = 0;
+        for s in 0..SLICES {
+            if depth_twin {
+                check(format!("format {} depth -> twin, slice {s}", f.0), i, dz(s).to_bits(), dz(s).to_bits(), u32::MAX);
+                i += 1;
+            }
+            check(format!("format {} stencil -> twin, slice {s}", f.0), i, ds(s) as u32, ds(s) as u32, 0xff);
+            i += 1;
+        }
+        for s in 0..SLICES {
+            let at = first_depth_read + s as usize;
+            if depth_twin {
+                check(format!("format {} twin -> depth plane, slice {s}", f.0), at, tz(s).1.to_bits(), tz(s).0.to_bits(), u32::MAX);
+            } else {
+                // No depth twin: the plane keeps its cleared depth (24-bit unorm in the low bits).
+                let d24 = (dz(s) as f64 * 16777215.0).round() as u32;
+                check(format!("format {} depth plane kept, slice {s}", f.0), at, d24, d24, 0xff_ffff);
+            }
+            check(format!("format {} twin -> stencil plane, slice {s}", f.0), at + SLICES as usize, ts(s).1 as u32, ts(s).0 as u32, 0xff);
+        }
+        unsafe { rb.Unmap(0, None) };
+        println!("format {}: {} reads compared, footprint formats {:?}", f.0, reads.len(), reads.iter().map(|r| r.2.Footprint.Format.0).collect::<Vec<_>>());
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+}

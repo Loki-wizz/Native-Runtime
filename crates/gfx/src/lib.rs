@@ -2057,7 +2057,7 @@ fn uav_on_dropped(real: *mut c_void, desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_D
             ..Default::default()
         });
         if twin::VIEWS.get() <= 8 {
-            host::log!("gfx: a depth twin view: game format {} dimension {} on {}x{}x{} format {}", v.Format.0, v.ViewDimension.0, d.Width, d.Height, d.DepthOrArraySize, d.Format.0);
+            host::log!("gfx: a depth twin view: game format {} dimension {} plane {} on {}x{}x{} format {}{}", v.Format.0, v.ViewDimension.0, twin::view_plane(&v), d.Width, d.Height, d.DepthOrArraySize, d.Format.0, if t.plane(twin::view_plane(&v)).is_none() { " (no twin of that plane: null)" } else { "" }); // lane H: the plane
         }
         // The plane it names: the twin of that plane, its plane 0.
         let plane = twin::view_plane(&v);

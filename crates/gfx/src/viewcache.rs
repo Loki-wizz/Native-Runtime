@@ -116,13 +116,15 @@ static OTHER_FAMILY: host::Counter = host::Counter::new("gfx: views in a format 
 /// Whether a view in format `f` can be made on texture `res`: its own format, none, or one of the
 /// formats the texture was made castable to. A BC1 view of a BC7 texture is the game's new
 /// texture at an address that still holds the old one (gate4y: error 28, then device removal).
-fn format_fits(res: *mut c_void, f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool {
+pub(crate) fn format_fits(res: *mut c_void, f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool {
     let Some(d) = (unsafe { ID3D12Resource::from_raw_borrowed(&res) }).map(|r| unsafe { r.GetDesc() }) else { return true };
     if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || f.0 == 0 || f == d.Format {
         return true;
     }
     let depth = d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0;
-    let ok = crate::castable_formats(d.Format, depth).contains(&f);
+    // lane H: the two-plane depth formats take no cast list; their planes' own formats are one
+    // family (D32S8 19-22, D24S8 44-47: the game's depth and stencil reads of its 1440p targets).
+    let ok = crate::castable_formats(d.Format, depth).contains(&f) || crate::planar(d.Format) && crate::planar(f) && (d.Format.0 <= 22) == (f.0 <= 22);
     if !ok && OTHER_FAMILY.hit() <= 4 {
         host::log!("gfx: a view in format {} on a texture of format {} ({}x{}, {} levels): made null", f.0, d.Format.0, d.Width, d.Height, d.MipLevels);
     }
