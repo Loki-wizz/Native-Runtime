@@ -1668,6 +1668,11 @@ impl D3dCard {
     }
 
     /// The queue has passed everything submitted so far.
+    /// The copy queue, for the converter's gate (signalled after the copies it submitted).
+    pub fn copy_queue(&self) -> ID3D12CommandQueue {
+        self.queue.clone()
+    }
+
     pub fn idle(&self) -> bool {
         unsafe { self.fence.GetCompletedValue() >= self.value }
     }
