@@ -127,6 +127,10 @@ pub(crate) struct Bind {
 pub(crate) const SLOT_TABLE: u8 = 255;
 /// Native ray tracing's registry's root SRV register (the engine's SLOT_RT_TABLE; rt's table).
 pub(crate) const RT_TABLE: u8 = 249;
+/// The remainder table's root SRV register (t244 space 1; xlate holds 245..=255): one u32 per host slot, the 0, 4, 8 or
+/// 12 bytes a raw view's start was moved down to its 16-byte line by (the PC takes raw views only
+/// from a 16-byte line); a program adds it to its offsets in that view (lane G).
+pub(crate) const REMAINDERS: u8 = 244;
 
 pub(crate) fn parse(text: &str) -> Result<Bind, String> {
     let mut b = Bind::default();
@@ -509,6 +513,8 @@ pub(crate) struct Layout {
     pub memory: Option<(u32, u32)>,
     /// Native ray tracing's registry: our root parameter.
     pub rt: Option<u32>,
+    /// The remainder table: our root parameter.
+    pub remainders: Option<u32>,
 }
 
 /// The engine root signature for a pipeline's stages (visibility, bind), made once per distinct
@@ -550,6 +556,8 @@ pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBIL
             layout.slots = Some(params.len() as u32);
         } else if kind == 1 && i == RT_TABLE {
             layout.rt = Some(params.len() as u32);
+        } else if kind == 1 && i == REMAINDERS {
+            layout.remainders = Some(params.len() as u32);
         } else if memory.is_some_and(|m| kind == 1 && i == m.0) {
             dir_p = Some(params.len() as u32);
         } else if memory.is_some_and(|m| kind == 2 && i == m.1) {
@@ -872,6 +880,9 @@ mod tests {
         assert_eq!((q.user[0].kind, q.user[1].kind), (super::UserKind::QuadMask { high: false }, super::UserKind::QuadMask { high: true }));
         assert_eq!(b.samplers[0].1.MaxLOD, 12.0);
         assert!(super::parse("root_view\t0\t1\t2\t3\t4\n").is_err(), "an item gfx cannot bind is named");
+        // The remainder table (t244) is a root SRV of its own, beside the slot table.
+        let r = super::parse("root_srv\t255\nroot_srv\t244\n").unwrap();
+        assert_eq!(r.root_srv, vec![255, super::REMAINDERS]);
     }
 }
 
@@ -999,6 +1010,8 @@ pub(crate) struct Apply {
     pub memory: Option<(u32, u64, u32, u64)>,
     /// Native ray tracing's registry: (parameter, its address).
     pub rt: Option<(u32, u64)>,
+    /// The remainder table: (parameter, its address).
+    pub remainders: Option<(u32, u64)>,
 }
 
 pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout: &Layout) -> Apply {
@@ -1059,7 +1072,8 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
         }
         va => Some((i, va)),
     });
-    Apply { root: new_root, user, slots: layout.slots.and_then(|i| slot_table().map(|t| (i, t.2))), views, memory, rt }
+    let remainders = layout.remainders.zip(crate::views::remainders_va());
+    Apply { root: new_root, user, slots: layout.slots.and_then(|i| slot_table().map(|t| (i, t.2))), views, memory, rt, remainders }
 }
 
 // --- The slot table (the old translator's SLOT_STRIDES at t255 in space 1) ------------------------

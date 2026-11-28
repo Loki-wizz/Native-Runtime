@@ -5194,6 +5194,9 @@ fn engine_apply(list: *mut c_void, compute: bool) {
         if let Some((i, va)) = a.rt {
             srv(r, i, va);
         }
+        if let Some((i, va)) = a.remainders {
+            srv(r, i, va);
+        }
         for &(i, kind, addr) in &a.views {
             let gpu = root_view_address(addr, if kind == 2 { mem::Access::Write } else { mem::Access::Read });
             match kind {

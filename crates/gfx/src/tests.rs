@@ -2205,6 +2205,13 @@ fn world(timing: bool) {
     assert!(!again.is_null());
     assert!(call!(again, 2, fn() -> u32,) > 0, "the device keeps its other references");
 
+    // An engine program declaring the remainder table (t244 space 1) beside the slot table gets
+    // a root SRV of its own, bound with the table's address.
+    let bind = engine::parse("stage\tCs\nroot_srv\t255\nroot_srv\t244\n").unwrap();
+    let (_, l) = engine::root_signature(&dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind)]).unwrap();
+    assert!(l.slots.is_some() && l.remainders.is_some() && l.slots != l.remainders && l.views.is_empty());
+    assert!(views::remainders_va().is_some());
+
     // a3: the frame's work reaches the totals at a present (other tests add too: at least ours).
     tallies_to_meter();
     for (k, least) in [(DISPATCH, 4), (INDIRECT, 5)] {
