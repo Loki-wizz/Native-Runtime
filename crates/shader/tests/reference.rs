@@ -851,7 +851,7 @@ fn resources_with(l: &shader::lift::Lifted, p: &shader::store::Program, env: &sh
             // dst_sel XYZW, format 32_FLOAT, OOB_SELECT 3 (raw).
             vec![at(n) as u32, (at(n) >> 32) as u32 & 0xffff, SIZE as u32, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 3 << 28]
         };
-        // A table grows to hold its highest binding (each is mapped 64 KiB apart).
+        // A table grows to hold its highest binding.
         let t = &mut tables[b.table as usize];
         if t.len() < o + 4 * v.len() {
             t.resize(o + 4 * v.len(), 0);
@@ -871,8 +871,10 @@ fn resources_with(l: &shader::lift::Lifted, p: &shader::store::Program, env: &sh
         sregs.push((r as usize, 0x2000_0000));
         mem.map(0x2000_0000, vec![0; 16 * SAMPLERS]);
     }
+    // Tables spaced by the largest, rounded up to 64 KiB, so a grown one overlaps no other.
+    let stride = tables.iter().map(|t| t.len()).max().unwrap_or(0).div_ceil(0x1_0000).max(1) as u64 * 0x1_0000;
     for (t, bytes) in tables.into_iter().enumerate() {
-        let a = 0x1000_0000 + 0x1_0000 * t as u64;
+        let a = 0x1000_0000 + stride * t as u64;
         sregs.push(((base + t as u32) as usize, a as u32));
         mem.map(a, bytes);
     }
