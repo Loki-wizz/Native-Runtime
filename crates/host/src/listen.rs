@@ -207,13 +207,20 @@ pub(crate) fn judged(ret: usize, accepted: bool) {
 
 /// (calls judged, rejected, unjudged) over every listened call.
 pub fn totals() -> (u64, u64, u64) {
-    let sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+    totals_now()
+}
+
+/// `totals` with try_lock throughout (a crash or a stall may have stopped a holder).
+fn totals_now() -> (u64, u64, u64) {
+    let Ok(sites) = SITES.try_lock() else { return (0, 0, 0) };
     let (mut j, mut r, mut all) = (0, 0, 0);
     for s in sites.iter() {
         all += s.calls.load(Ordering::Relaxed);
-        for x in s.callers.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            j += x.accepted + x.rejected;
-            r += x.rejected;
+        if let Ok(c) = s.callers.try_lock() {
+            for x in c.iter() {
+                j += x.accepted + x.rejected;
+                r += x.rejected;
+            }
         }
     }
     (j, r, all.saturating_sub(j))
@@ -221,16 +228,30 @@ pub fn totals() -> (u64, u64, u64) {
 
 /// The file: `logs_dir()\<run>.calls.tsv` (run: `VICTORY_RUN`, else "listen").
 pub fn file() -> std::path::PathBuf {
-    let run = std::env::var("VICTORY_RUN").unwrap_or_else(|_| "listen".into());
-    crate::paths::logs_dir().join(format!("{run}.calls.tsv"))
+    crate::paths::logs_dir().join(format!("{}.calls.tsv", run_name()))
+}
+
+fn run_name() -> String {
+    std::env::var("VICTORY_RUN").unwrap_or_else(|_| "listen".into())
 }
 
 /// Write the calls so far (again each time: the last write is the whole run's).
 pub(crate) fn write() {
     static WRITING: AtomicBool = AtomicBool::new(false);
-    if !on() || WRITING.swap(true, Ordering::AcqRel) {
+    if (!on() && gather() == Gather::Stop) || WRITING.swap(true, Ordering::AcqRel) {
         return;
     }
+    if gather() != Gather::Stop {
+        write_holes();
+    }
+    summary();
+    if on() {
+        write_calls();
+    }
+    WRITING.store(false, Ordering::Release);
+}
+
+fn write_calls() {
     let mut rows: Vec<(u64, String)> = Vec::new();
     // try_lock throughout: a crash or a stall may have stopped a thread holding one.
     if let Ok(sites) = SITES.try_lock() {
@@ -263,7 +284,136 @@ pub(crate) fn write() {
     if let Err(e) = std::fs::write(&p, text) {
         crate::log!("host: listener: {} not written: {e}", p.display());
     }
-    WRITING.store(false, Ordering::Release);
+}
+
+// ---------------------------------------------------------------------------------------
+// Gathering runs (`VICTORY_UNWRITTEN`, diag builds only; a release build ignores it): a call
+// to an unwritten method or import no longer stops the run. It is counted and logged once
+// with its caller, and answered so the game goes on; `<run>.unwritten.tsv` lists every one.
+//   continue: a method answers E_NOTIMPL; an import answers 0 with last error 120
+//             (ERROR_CALL_NOT_IMPLEMENTED)
+//   ok:       0 (S_OK) from either; outputs are left as the caller set them, since the
+//             signature is not known
+// Nothing is concluded from the picture or the timing of such a run: it only gathers.
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Gather {
+    Stop,
+    Continue,
+    Ok,
+}
+
+pub(crate) fn gather() -> Gather {
+    static MODE: OnceLock<Gather> = OnceLock::new();
+    if cfg!(test) {
+        return gather_mode(); // the tests set it as they go
+    }
+    *MODE.get_or_init(|| {
+        let m = gather_mode();
+        if m != Gather::Stop {
+            crate::log!("host: gathering run: unwritten calls answer {} and the game goes on (nothing is concluded from this run's picture or timing)", if m == Gather::Ok { "success" } else { "a failure" });
+        }
+        m
+    })
+}
+
+fn gather_mode() -> Gather {
+    {
+        let m = match std::env::var("VICTORY_UNWRITTEN").as_deref() {
+            Ok("continue") => Gather::Continue,
+            Ok("ok") => Gather::Ok,
+            _ => return Gather::Stop,
+        };
+        if !cfg!(debug_assertions) {
+            crate::log!("host: VICTORY_UNWRITTEN is for diag builds only; this build stops at an unwritten call");
+            return Gather::Stop;
+        }
+        m
+    }
+}
+
+struct Hole {
+    table: String,
+    name: String,
+    answered: &'static str,
+    count: u64,
+    callers: Vec<usize>,
+    more_callers: u64,
+    args: [u64; 4],
+}
+
+static HOLES: Mutex<Vec<Hole>> = Mutex::new(Vec::new());
+static HOLE_CALLS: crate::Counter = crate::Counter::new("host: gathering: calls to unwritten methods and imports answered and gone past");
+
+std::arch::global_asm!(
+    ".globl victory_answer_notimpl",
+    "victory_answer_notimpl:",
+    "mov eax, 0x80004001",
+    "ret",
+    ".globl victory_answer_zero",
+    "victory_answer_zero:",
+    "xor eax, eax",
+    "ret",
+);
+extern "C" {
+    fn victory_answer_notimpl();
+    fn victory_answer_zero();
+}
+
+/// An unwritten `table!name` called from `ret` with `args`: in a gathering run, where to go
+/// instead of stopping (an answer stub); None to stop as before.
+pub(crate) fn unwritten_hit(table: &str, name: &str, method: bool, ret: usize, args: &[u64; 4]) -> Option<usize> {
+    let mode = gather();
+    if mode == Gather::Stop {
+        return None;
+    }
+    let (answer, said): (usize, &'static str) = match (mode, method) {
+        (Gather::Ok, _) => (victory_answer_zero as *const () as usize, "S_OK (0), outputs untouched"),
+        (_, true) => (victory_answer_notimpl as *const () as usize, "E_NOTIMPL"),
+        (_, false) => (victory_answer_zero as *const () as usize, "0, last error 120"),
+    };
+    HOLE_CALLS.hit();
+    let mut h = HOLES.lock().unwrap_or_else(|e| e.into_inner());
+    match h.iter_mut().find(|x| x.table == table && x.name == name) {
+        Some(x) => {
+            x.count += 1;
+            if !x.callers.contains(&ret) {
+                if x.callers.len() < CALLERS {
+                    x.callers.push(ret);
+                } else {
+                    x.more_callers += 1;
+                }
+            }
+        }
+        None => {
+            drop(h);
+            crate::log!("UNWRITTEN {table}!{name} from {}: answered {said}, the run goes on", crate::crash::place(ret));
+            HOLES.lock().unwrap_or_else(|e| e.into_inner()).push(Hole { table: table.into(), name: name.into(), answered: said, count: 1, callers: vec![ret], more_callers: 0, args: *args });
+        }
+    }
+    Some(answer)
+}
+
+fn write_holes() {
+    let Ok(h) = HOLES.try_lock() else { return };
+    let mut text = String::from("table\tslot\tcallers\tcount\targs\tanswered\n");
+    for x in h.iter() {
+        let callers = x.callers.iter().map(|&c| crate::crash::place(c)).collect::<Vec<_>>().join(",");
+        let more = if x.more_callers > 0 { format!(",+{} more", x.more_callers) } else { String::new() };
+        let args = x.args.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(",");
+        text.push_str(&format!("{}\t{}\t{callers}{more}\t{}\t{args}\t{}\n", x.table, x.name, x.count, x.answered));
+    }
+    let p = crate::paths::logs_dir().join(format!("{}.unwritten.tsv", run_name()));
+    let _ = std::fs::create_dir_all(p.parent().unwrap());
+    let _ = std::fs::write(&p, text);
+}
+
+/// The run's one summary line: methods called, unwritten, rejected, unjudged.
+fn summary() {
+    let called = SITES.try_lock().map(|s| s.iter().filter(|x| x.calls.load(Ordering::Relaxed) > 0).count()).unwrap_or(0);
+    let unwritten = HOLES.try_lock().map(|h| h.len()).unwrap_or(0);
+    let (_, rejected, unjudged) = totals_now();
+    crate::log!("SUMMARY methods called {called}, unwritten {unwritten}, rejected {rejected}, unjudged {unjudged}");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -392,7 +542,13 @@ pub(crate) unsafe fn on_exception(code: u32, at: usize, ctx: usize) -> Option<i3
                 crate::log!("host: listener: accepted {label}");
             }
             if orig == 0xcc {
-                return None; // the game's own trap: it goes on to the crash report, named
+                if gather() == Gather::Stop {
+                    return None; // the game's own trap: it goes on to the crash report, named
+                }
+                // A gathering run goes past the trap; what follows it is not to be trusted.
+                crate::log!("host: gathering: went past the game's own trap at {label}");
+                crate::pe::wr(ctx + RIP, at as u64 + 1);
+                return Some(CONTINUE);
             }
             crate::pe::wr(at, orig);
             crate::pe::wr(ctx + RIP, at as u64);
@@ -434,6 +590,33 @@ mod tests {
         assert_eq!(listen("test table", 7, add as *const () as usize), f, "one thunk per entry");
         assert!(c[3].contains('+'), "the caller as module+offset: {}", c[3]);
         let _ = std::fs::remove_file(file());
+    }
+
+    /// A gathering run: an unwritten method answers E_NOTIMPL and an unwritten import 0, the
+    /// caller goes on, and the file lists both with their callers and counts.
+    #[test]
+    fn a_gathering_run_goes_past_unwritten_calls_and_lists_them() {
+        std::env::set_var("VICTORY_UNWRITTEN", "continue");
+        std::env::set_var("VICTORY_LOGS", std::env::temp_dir());
+        std::env::set_var("VICTORY_RUN", format!("gather-test-{}", std::process::id()));
+        let m = crate::unwritten("test iface", "slot 9 (+0x48)") as usize;
+        let i = crate::bind::make_thunk("test.dll", "Missing", 0, 0);
+        type F = unsafe extern "system" fn(u64, u64) -> u32;
+        let (m, i): (F, F) = unsafe { (std::mem::transmute(m), std::mem::transmute(i)) };
+        for _ in 0..2 {
+            assert_eq!(unsafe { m(0x11, 0x22) }, 0x8000_4001, "a method: E_NOTIMPL");
+        }
+        assert_eq!(unsafe { i(1, 2) }, 0, "an import: 0");
+        write_holes();
+        let p = crate::paths::logs_dir().join(format!("{}.unwritten.tsv", run_name()));
+        let text = std::fs::read_to_string(&p).unwrap();
+        let row = text.lines().find(|l| l.starts_with("test iface\t")).expect("the method's row");
+        let c: Vec<&str> = row.split('\t').collect();
+        assert_eq!((c[1], c[3], c[5]), ("slot 9 (+0x48)", "2", "E_NOTIMPL"), "{row}");
+        assert!(c[4].starts_with("0x11,0x22,"), "the first call's arguments: {row}");
+        assert!(text.lines().any(|l| l.starts_with("test.dll\tMissing\t") && l.ends_with("0, last error 120")), "{text}");
+        std::env::remove_var("VICTORY_UNWRITTEN");
+        let _ = std::fs::remove_file(p);
     }
 
     static ANSWER: AtomicU64 = AtomicU64::new(0);

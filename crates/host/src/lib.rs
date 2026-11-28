@@ -129,7 +129,7 @@ macro_rules! stub {
 /// called (and shows in the census at its first touch): for methods of interfaces nobody has
 /// written yet, handed out where the game expects a table of functions.
 pub fn unwritten(what: &str, name: &str) -> *const c_void {
-    bind::make_thunk(what, name, 0, 0) as *const c_void
+    bind::make_thunk_as(what, name, 0, 0, true) as *const c_void
 }
 
 /// Bind every import of `name` from the game's own DLL `dll` to `wrapper` instead, and store

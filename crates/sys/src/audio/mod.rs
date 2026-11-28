@@ -1,20 +1,26 @@
-//! Audio as a silent console audio unit (PLAN section 9: counted silent stubs until the
-//! format is known and XAudio2 plays it). The game makes its heap, shape contexts, the AcpHal
-//! object and the XApu and XDsp connections; every call succeeds, every block it writes is
-//! real memory, and nothing sounds. Its voice commands are answered with the results it
-//! handles, so its 256 voice ids come back. exe: X-260..X-266 (lane X, request A-06); the
-//! result for each command is inferred there. The AcpHal object's other slots stay loud stops.
+//! Audio on the PC. The game's own mixer and its WASAPI Spatial Audio output (Windows' own,
+//! reached by the game through COM, X-538..X-540) are kept; what the console's audio imports
+//! did is answered here: memory blocks, the Opus decode (Windows' Media Foundation decoder,
+//! `opus.rs`, with `VICTORY_SOUND=1`), and the effect round trip (`dsp.rs`).
+//! With the switch off, voice commands are answered with empty results (counted), so the
+//! game's 256 voice ids come back and nothing sounds.
+//! Named gaps:
+//! - the effect the console's DSP applies (B is A, counted);
+//! - XMA2 voices (no Windows decoder; E-10);
+//! - the AcpHal object's other slots, which stop loudly.
+//! exe: X-260..X-266 (request A-06).
 
 mod dsp;
+mod meter;
 mod opus;
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 
-static HEAPS: host::Counter = host::Counter::new("sys: audio heaps made (silent)");
+static HEAPS: host::Counter = host::Counter::new("sys: audio heaps made (PC memory)");
 static ALLOCS: host::Counter = host::Counter::new("sys: audio memory blocks handed out");
-static COMMANDS: host::Counter = host::Counter::new("sys: audio commands taken and dropped (silent)");
-static DSP: host::Counter = host::Counter::new("sys: audio DSP calls answered (silent)");
+static COMMANDS: host::Counter = host::Counter::new("sys: audio commands answered with empty results (VICTORY_SOUND off: no decode)");
+static DSP: host::Counter = host::Counter::new("sys: audio effect calls answered (the round trip with VICTORY_SOUND=1, else nothing)");
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" {
@@ -50,7 +56,7 @@ fn token() -> usize {
 // ApuCreateHeap(size, ...) -> HRESULT.
 pub(crate) unsafe extern "system" fn create_heap(size: usize, x: u32) -> i32 {
     HEAPS.hit();
-    host::log!("sys: audio heap of {} MiB ({x:#x}): silent", size >> 20);
+    host::log!("sys: audio heap of {} MiB ({x:#x}): blocks are PC memory of their own", size >> 20);
     0
 }
 
@@ -85,13 +91,27 @@ pub(crate) unsafe extern "system" fn allocate_shape_contexts(c: *mut u8) -> i32 
         return 0x8007_0057u32 as i32;
     }
     let count = *(c.add(0x10) as *const u32) as usize;
+    let mut kept = SHAPES.lock().unwrap_or_else(|e| e.into_inner());
     for off in (0x18..=0x38).step_by(8) {
-        *(c.add(off) as *mut usize) = zeroed(count * 64);
+        let p = zeroed(count * 64);
+        kept.push(p);
+        *(c.add(off) as *mut usize) = p;
     }
     host::log!("sys: audio shape contexts: {count} (silent)");
     0
 }
+/// The shape-context blocks handed out, freed at release.
+static SHAPES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+// AcpHalReleaseShapeContexts(): frees what allocate handed out. The game calls it with no
+// arguments at audio shutdown and does not look at the result (exe: ANSWERS.tsv row
+// AcpHalReleaseShapeContexts; read at its caller).
 pub(crate) unsafe extern "system" fn release_shape_contexts(_c: *mut u8) -> i32 {
+    for p in SHAPES.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        if p != 0 {
+            VirtualFree(p, 0, 0x8000);
+        }
+    }
     0
 }
 
@@ -135,7 +155,10 @@ pub(crate) unsafe extern "system" fn apu_connect(a: *mut usize, base: *mut usize
         // voices the game uses (2 MiB, X-261) with room to spare.
         *base = zeroed(4 << 20);
     }
-    host::log!("sys: audio processor connected (silent)");
+    if opus::on() {
+        meter::start();
+    }
+    host::log!("sys: audio processor connected (4 MiB of PC memory for the game's voice buffers; X-261 needs 2)");
     0
 }
 pub(crate) unsafe extern "system" fn apu_disconnect(_h: usize) -> i32 {
@@ -271,7 +294,7 @@ pub(crate) unsafe extern "system" fn dsp_connect(a: usize, b: u32, c: u32, limit
     if !out.is_null() {
         *out = token();
     }
-    host::log!("sys: audio DSP connected (silent)");
+    host::log!("sys: audio effect connection made");
     if opus::on() {
         // Lane E: what the connection is given (E-06: the sinks' buffer tables are thought to
         // come from it, X-510), for the XAudio2 sink.

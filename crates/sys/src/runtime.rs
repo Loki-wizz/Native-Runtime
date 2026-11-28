@@ -103,6 +103,7 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
     use crate::asyncs as a;
     use crate::tasks as t;
     use crate::saves as g;
+    use crate::store as s;
     use crate::user as u;
     match iface {
         // The task queue (exe: forwarders read, A-05).
@@ -167,6 +168,30 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
             (4, sandbox_id as *const () as usize),
             (5, app_device_id as *const () as usize),
         ]),
+        // XStore (exe: SYSTEM-SLOTS.md; the GDK's XStore.h order): an offline store. The slots
+        // whose shapes the samples do not settle wait for request B-11.
+        "b09d803c-2414-4a05-82c6-66dfdc9e9a44" | "0dd112ac-7c24-448c-b92b-3960fb5bd30c" => v.extend([
+            (3, s::create_context as *const () as usize),
+            (4, s::close_context as *const () as usize),
+            (5, s::query_products_async as *const () as usize),
+            (6, s::query_products_result as *const () as usize),
+            (9, s::query_products_async as *const () as usize),
+            (10, s::query_products_result as *const () as usize),
+            (15, s::enumerate_products as *const () as usize),
+            (16, s::has_more_pages as *const () as usize),
+            (17, s::next_page_async as *const () as usize),
+            (18, s::query_products_result as *const () as usize),
+            (19, s::close_handle as *const () as usize),
+            (20, s::license_for_package_async as *const () as usize),
+            (21, s::license_for_package_result as *const () as usize),
+            (22, s::license_valid as *const () as usize),
+            (23, s::close_handle as *const () as usize),
+            (28, s::game_license_async as *const () as usize),
+            (29, s::game_license_result as *const () as usize),
+            (55, s::updates_async as *const () as usize),
+            (56, s::updates_count as *const () as usize),
+            (57, s::updates_result as *const () as usize),
+        ]),
         // XGameSave (exe: X-590..X-593, the public header's order).
         "1bfff3af-f14a-40a3-8e35-9ada906593f9" | "704c3f58-e629-4cc2-b197-30511b996fe2" => v.extend([
             (4, g::initialize_async as *const () as usize),
@@ -213,6 +238,8 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
     v
 }
 
+// Every caller goes on when this fails (ANSWERS.tsv, XSpeechSynthesizer slots 9, 15 and 16:
+// the HRESULT is checked and the failure path continues; X-486).
 static NO_SPEECH: host::Counter = host::Counter::new("sys: text-to-speech asked (answered: not implemented; the game goes on without narration)");
 unsafe extern "system" fn no_speech(_this: usize) -> i32 {
     if NO_SPEECH.hit() == 1 {
@@ -222,7 +249,10 @@ unsafe extern "system" fn no_speech(_this: usize) -> i32 {
 }
 
 /// Not a packaged process: the game's content is its folder (G:), with no package store to
-/// ask for chunks or languages.
+/// ask for chunks or languages. The game takes false at two places and goes on (ANSWERS.tsv,
+/// XPackage slot 4). At one, it skips the package id and an install-progress monitor: nothing
+/// installs here. At the other, it skips the chunk-selector walk that picks its region and
+/// language flags, and keeps the build's defaults.
 static PACKAGED: host::Counter = host::Counter::new("sys: XPackage asked whether packaged (answered: no)");
 unsafe extern "system" fn is_packaged(_this: usize) -> bool {
     if PACKAGED.hit() == 1 {

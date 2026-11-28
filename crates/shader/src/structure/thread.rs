@@ -516,8 +516,13 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
     }
     // Each wave test's register comes from the nearest writers back from the test.
     let mut wave_votes = std::collections::BTreeSet::new();
-    for node in &nodes {
-        let Exit::Wave { cond, .. } = &node.exit else { continue };
+    // One search per (test, register), however many copies of the test the graph holds.
+    let tests: std::collections::BTreeSet<(usize, u32)> = nodes.iter().filter_map(|node| match &node.exit {
+        Exit::Wave { cond, .. } => Some((cond.at, cond.reg)),
+        _ => None,
+    }).collect();
+    for &(at, reg) in &tests {
+        let cond = Cond { reg, at };
         let mut seen = std::collections::HashSet::new();
         let mut work = vec![cond.at];
         while let Some(k) = work.pop() {
