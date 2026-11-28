@@ -457,6 +457,16 @@ pub(crate) fn debug_first() {
                     if let Some(d) = debug {
                         host::log!("gfx: device step: enable debug layer ...");
                         d.EnableDebugLayer();
+                        // VICTORY_D3D_GBV=1: Direct3D's GPU-based validation. It instruments every
+                        // shader and names, with the draw, a descriptor that is uninitialised, of the
+                        // wrong kind, past the heap, or a resource in the wrong state: the faults that
+                        // otherwise only show as a hung card (gate5o to gate5v). Slow; diagnosis only.
+                        if std::env::var("VICTORY_D3D_GBV").as_deref() == Ok("1") {
+                            if let Ok(d1) = d.cast::<ID3D12Debug1>() {
+                                d1.SetEnableGPUBasedValidation(true);
+                                host::log!("gfx: device step: GPU-based validation on (VICTORY_D3D_GBV=1)");
+                            }
+                        }
                         host::log!("gfx: device step: enable debug layer done");
                         DEBUG_LAYER.store(true, Relaxed);
                     }
@@ -1931,7 +1941,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     let Some(h) = dest(h) else { return };
     let dev = unsafe { typed::<ID3D12Device>(this) };
     let (addr, bytes) = if desc.is_null() { (0, 0) } else { unsafe { *desc } };
-    views::set_owner(game, OWNER_AT | addr as usize);
+    views::set_owner(game, OWNER_AT | addr as usize, 0);
     let raw = |first: u64, n: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
         ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -2032,7 +2042,7 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
     views::set_address(game, 0);
     let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
     views::set_facts(h.ptr, srv_facts(rd, unsafe { desc.as_ref() }));
-    views::set_owner(h.ptr, res as usize);
+    views::set_owner(h.ptr, res as usize, view_dim(rd, unsafe { desc.as_ref() }.map(|d| d.ViewDimension.0)));
     let _shown = Shown(h.ptr);
     let Some(h) = dest(h) else { return };
     unsafe {
@@ -2109,7 +2119,7 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
     views::set_address(game, 0);
     let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
     views::set_facts(h.ptr, uav_facts(rd, unsafe { desc.as_ref() }));
-    views::set_owner(h.ptr, res as usize);
+    views::set_owner(h.ptr, res as usize, view_dim(rd, unsafe { desc.as_ref() }.map(|d| d.ViewDimension.0)));
     let _shown = Shown(h.ptr);
     let Some(h) = dest(h) else { return };
     unsafe {
@@ -3012,6 +3022,24 @@ pub fn uav_facts(r: Option<D3D12_RESOURCE_DESC>, v: Option<&D3D12_UNORDERED_ACCE
     [0x102, format, r.Width as u32, r.Height, r.DepthOrArraySize as u32, 1, slice, 0x1688]
 }
 
+/// A view's Direct3D 12 view dimension (shader-resource and unordered-access views share the
+/// numbers used here): the description's, else the whole resource's.
+fn view_dim(r: Option<D3D12_RESOURCE_DESC>, desc: Option<i32>) -> u32 {
+    if let Some(d) = desc {
+        return d as u32;
+    }
+    let Some(r) = r else { return 0 };
+    let array = r.DepthOrArraySize > 1;
+    match r.Dimension {
+        D3D12_RESOURCE_DIMENSION_BUFFER => 1,
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => 2 + array as u32,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D if r.SampleDesc.Count > 1 => 6 + array as u32,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => 4 + array as u32,
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => 8,
+        _ => 0,
+    }
+}
+
 fn buffer_elem(format: u32) -> u64 {
     format_bytes(format).unwrap_or_else(|| {
         host::log!("gfx: a typed buffer view of format {format} over a split resource");
@@ -3153,7 +3181,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
     let (r, v) = unsafe { (*res, *view) };
     views::set_facts(game, srv_facts(Some(r), Some(&v)));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
-    views::set_owner(game, OWNER_AT | addr as usize);
+    views::set_owner(game, OWNER_AT | addr as usize, v.ViewDimension.0 as u32);
     match home_at(&r, addr, mem::Access::Read) {
         AtHome::Buffer(home) => {
             let b = unsafe { v.Anonymous.Buffer };
@@ -3194,7 +3222,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
     let (mut r, v) = unsafe { (*res, *view) };
     r.Flags.0 &= 0x5ff; // the console's 0x20000 (X-213) has no PC meaning
     views::set_facts(game, uav_facts(Some(r), Some(&v)));
-    views::set_owner(game, OWNER_AT | unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) } as usize);
+    views::set_owner(game, OWNER_AT | unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) } as usize, v.ViewDimension.0 as u32);
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
     match home_at(&r, addr, mem::Access::Write) {
         AtHome::Buffer(home) => {
@@ -4266,6 +4294,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
         }
         hr
     };
+    let by_stream = streamed.is_some();
     let hr = match streamed {
         Some(t) => {
             STREAMED.hit();
@@ -4371,6 +4400,13 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     let o = wrap(Kind::Resource, unsafe { ID3D12Resource::from_raw(real) });
     pre(o as *mut c_void).at.store(va, Relaxed);
     pre(o as *mut c_void).streamed.store(is_streamed, Relaxed);
+    // The layout a texture is made in is its layout until the game's first barrier: without it
+    // a read-back or write-back before that barrier named COMMON for a texture made in the
+    // unordered layout and its submission was refused (ERROR 1334, gate5v, at the world's door).
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && !by_stream {
+        pre(o as *mut c_void).layout.store((layout.0 as u32).wrapping_add(1), Relaxed);
+    }
+
     pre(o as *mut c_void).own_home.store(own_home, Relaxed);
     let _ = pre(o as *mut c_void).game_desc.set(GameDesc::of1(unsafe { &*desc }));
     if let Some(ps) = parts {
@@ -5022,7 +5058,7 @@ fn fill_report(at: u64) -> String {
 }
 
 /// `views::set_owner` for a view made at a game address: the address with this bit.
-const OWNER_AT: usize = 1 << 63;
+pub(crate) const OWNER_AT: usize = 1 << 63;
 
 /// Diag: the first three draws of each pipeline log, per graphics root table bound, its first
 /// eight views: their facts, and what each was made over (the game resource and its game desc,
@@ -5204,8 +5240,7 @@ fn engine_apply(list: *mut c_void, compute: bool) {
         if let Some((i, va)) = a.remainders {
             srv(r, i, va);
         }
-        for &(i, kind, addr) in &a.views {
-            let gpu = root_view_address(addr, if kind == 2 { mem::Access::Write } else { mem::Access::Read });
+        for &(_, i, kind, addr, gpu, _) in &a.views {
             match kind {
                 0 if gpu % 256 != 0 => {
                     off_256("an engine root constant buffer", addr, gpu, &ENGINE_ROOT_CBVS_OFF256);
@@ -5885,6 +5920,7 @@ unsafe extern "system" fn list_slot128(_this: *mut c_void, rec: *const [u32; 2])
     }
 }
 
+static COPY_DEST_BACK: host::Counter = host::Counter::new("gfx: buffers returned to COMMON after a copy into them (so later uses in the list promote afresh)");
 unsafe extern "system" fn list_copy_buffer_region(this: *mut c_void, dst: *mut c_void, dst_off: u64, src: *mut c_void, src_off: u64, n: u64) {
     let _ours = crate::ours_at(78, "list_copy_buffer_region");
     still_home(dst, "a buffer copy into");
@@ -5898,6 +5934,16 @@ unsafe extern "system" fn list_copy_buffer_region(this: *mut c_void, dst: *mut c
             let (s, soff, sl) = part_at(src, src_off + done);
             let k = n.min(dl).min(sl);
             (v.CopyBufferRegion)(r, d, doff, s, soff, k);
+            // The PC promotes a COMMON buffer to the copy-destination state at this copy and keeps
+            // it there for the rest of the list, so any later read of it in the same list (as
+            // indirect arguments, a view, a copy source) is refused: ERROR 538 at the world's door
+            // (gate5i to gate5v: the game copies its indirect records into the pool and executes
+            // from it, with no barrier, as the console allows). Back to COMMON at once, for every
+            // buffer whose state gfx does not itself track, so each later use promotes afresh.
+            if legacy_state(dst).is_none() {
+                COPY_DEST_BACK.hit();
+                legacy_transition(v, r, d, D3D12_RESOURCE_STATE_COPY_DEST.0, D3D12_RESOURCE_STATE_COMMON.0);
+            }
             done += k;
             n -= k;
         }
@@ -6503,27 +6549,38 @@ fn root_view_address(addr: u64, access: mem::Access) -> u64 {
     if addr == 0 {
         return 0;
     }
+    root_view(addr, access).0
+}
+
+static ROOT_VIEWS_SHORT: host::Counter = host::Counter::new("gfx: root views with under 16 bytes behind them (bound to the sink buffer, limit 0)");
+
+/// A root view's card address and the bytes behind it to the end of its home, saturated to
+/// u32::MAX (lane G's USER_ROOT_LIMIT: no access of the program leaves them). No home, a
+/// texture's home or under 16 bytes: the sink buffer and 0 (every read gives 0, no write lands).
+pub(crate) fn root_view(addr: u64, access: mem::Access) -> (u64, u32) {
     let _part = part(202, "part root view address (mem::gpu_at)");
-    let Some((gpu, _)) = mem::gpu_at(addr, access, 0) else {
+    let Some((gpu, bytes)) = mem::gpu_at(addr, access, 0).filter(|&(gpu, _)| gpu != 0) else {
         if host::go_on("gfx: a root view at an address with no home (bound to the sink buffer)") {
             host::log!("gfx: root view at {addr:#x} has no home");
         }
-        return sink_va();
+        return (sink_va(), 0);
     };
-    if gpu % 4 != 0 {
-        if host::go_on("gfx: a root view off the 4-byte line (bound at the line below)") {
-            host::log!("gfx: root view at {addr:#x}, card address {gpu:#x}");
-        }
-        return gpu & !3;
+    let bytes = bytes + gpu % 4;
+    if gpu % 4 != 0 && host::go_on("gfx: a root view off the 4-byte line (bound at the line below)") {
+        host::log!("gfx: root view at {addr:#x}, card address {gpu:#x}");
     }
-    gpu
+    if bytes < 16 {
+        ROOT_VIEWS_SHORT.hit();
+        return (sink_va(), 0);
+    }
+    (gpu & !3, bytes.min(u32::MAX as u64) as u32)
 }
 
 /// What a root view, index or vertex buffer with no home is bound to: a zeroed card buffer of
 /// `SINK` bytes the card may read and write (0: none could be made).
 // ponytail: one 4 MiB buffer; a game view larger than it reads past it (none seen).
 const SINK: u64 = 4 << 20;
-fn sink_va() -> u64 {
+pub(crate) fn sink_va() -> u64 {
     static S: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
     S.get_or_init(|| {
         let dev = device()?;

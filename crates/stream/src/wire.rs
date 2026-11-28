@@ -43,7 +43,9 @@ static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 /// Threads of normal priority waiting for the wire lock: background ones wait their turn.
 static FOREGROUND_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// The step-aside on (a test measures without it).
-static PRIORITY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+// Off: in gate5u the workers' yield loops took 12-24 processor-seconds a second whenever a
+// normal thread waited, and the holders ran starved (a hold of the unmap's begin 17.7 ms).
+static PRIORITY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LONG_WAITS: host::Counter = host::Counter::new("stream: holds of the wire lock past 2 s while others waited");
 /// Held time by site: (takes, nanoseconds held, nanoseconds others waited to take it there).
 static HOLDS: Mutex<Vec<(&'static str, u64, u64, u64)>> = Mutex::new(Vec::new());
@@ -642,10 +644,18 @@ fn mapped_frame(only: Option<u64>) {
 fn mapped_frame_now(only: Option<u64>) {
     let jobs = {
         let mut g = wire_lock!();
-        match live(&mut g).and_then(|l| l.card.as_mut()) {
+        let t = std::time::Instant::now();
+        let l = live(&mut g);
+        host::meter::count("stream: microseconds entering the pool at an unmap (settle; under the wire lock)", t.elapsed().as_micros() as u64, false);
+        let t = std::time::Instant::now();
+        let jobs = match l.and_then(|l| l.card.as_mut()) {
             Some(c) => c.mapped_frame(only, &crate::bink::is_plane),
             None => return,
+        };
+        if only.is_some() {
+            host::meter::count("stream: microseconds beginning unmap conversions (under the wire lock)", t.elapsed().as_micros() as u64, false);
         }
+        jobs
     };
     fill_and_finish(jobs);
 }
@@ -1045,6 +1055,7 @@ mod tests {
         let before = measure();
         PRIORITY_ON.store(true, std::sync::atomic::Ordering::Relaxed);
         let after = measure();
+        PRIORITY_ON.store(false, std::sync::atomic::Ordering::Relaxed);
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         for w in workers {
             w.join().unwrap();
