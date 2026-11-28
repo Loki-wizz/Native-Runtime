@@ -365,6 +365,7 @@ fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), Stri
     }
     // The pages under it now: (address, section, offset), and their bytes.
     crate::watch::moving(va, len);
+    crate::census::opening(va, len);
     let mut ev = Vec::new();
     let carried: Vec<(usize, usize, u64, Vec<u8>)> = {
         let mut s = crate::state();
@@ -395,6 +396,7 @@ fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), Stri
                 BYTES_CARRIED.add((carried.len() * PAGE) as u64);
             }
             crate::watch::moved(va, len);
+            crate::census::remade(va, len);
             Ok((heap, res))
         }
         other => {

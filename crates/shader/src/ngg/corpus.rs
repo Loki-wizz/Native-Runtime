@@ -22,49 +22,73 @@ mod tests {
         v
     }
 
-    /// A program's lifter environment from its container (as shader-tool's lift does).
-    pub(crate) fn env(key: &str) -> crate::lift::Env {
+    /// Each program's container hash (index.tsv), read once.
+    pub(crate) fn hashes() -> std::collections::HashMap<String, String> {
         let dir = host::paths::cache_dir().join("shader");
-        let sites = crate::pack::Sites::load(&host::paths::sites_dir().join("shader.pack.txt")).unwrap();
-        let tag = sites.get("priv_tag").unwrap() as u16;
-        let hash = std::fs::read_to_string(dir.join("index.tsv")).unwrap().lines().find_map(|l| l.strip_prefix(&format!("{key}\t")).map(|r| r.split('\t').nth(5).unwrap().to_string())).unwrap();
+        std::fs::read_to_string(dir.join("index.tsv")).unwrap().lines().skip(1).map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            (f[0].to_string(), f[6].to_string())
+        }).collect()
+    }
+
+    /// A program's lifter environment from its container (as shader-tool's lift does), and its
+    /// mesh limits.
+    pub(crate) fn env(hash: &str, tag: u16) -> (crate::lift::Env, Option<[u32; 3]>) {
+        let dir = host::paths::cache_dir().join("shader");
         let d = std::fs::read(dir.join("containers").join(format!("{hash}.dxbc"))).unwrap();
         let psv = crate::container::chunk(&d, b"PSV0");
-        crate::lift::Env {
+        let e = crate::lift::Env {
             rootsig: crate::container::chunk(&d, b"PRIV").and_then(|c| crate::rootsig::decode(c, tag).ok()),
             psv_inputs: psv.and_then(|c| crate::sig::psv(c).ok()).map(|p| p.inputs),
             numthreads: psv.and_then(crate::sig::psv_numthreads),
-            // Lane D's wiring adds the mesh limits: `mesh: psv.and_then(crate::ngg::emit::psv_mesh)`.
+            // Lane D's wiring adds the mesh limits (the second value) as `mesh`.
             ..Default::default()
-        }
+        };
+        (e, psv.and_then(crate::ngg::emit::psv_mesh))
     }
 
-    /// The ten shortest programs that emit every primitive, lifted through the skeleton and
-    /// compiled by DXC as mesh shaders; refusals counted by reason. NGG_N sets how many.
+    /// The NGG_N (default 10) shortest programs that emit every primitive, lifted through the
+    /// skeleton and compiled by DXC as mesh shaders, over 8 worker threads; refusals counted by
+    /// reason.
     #[test]
     #[ignore]
     fn lift_every_primitive() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
         let n: usize = std::env::var("NGG_N").map_or(10, |v| v.parse().unwrap());
-        let dxc = crate::dxc::Dxc::new().unwrap();
-        let mut why: std::collections::BTreeMap<String, Vec<String>> = Default::default();
-        let (mut lifted, mut valid) = (0, 0);
-        for (k, p) in class("every primitive").iter().take(n) {
-            let e = env(k);
-            let r = crate::lift::lift_with(k, p, &e).and_then(|l| {
-                lifted += 1;
-                dxc.compile(&l.hlsl, l.profile, crate::lift::DXC_ARGS).map_err(|e| format!("DXC: {}", e.lines().next().unwrap_or("")))
-            });
-            match r {
-                Ok(_) => valid += 1,
-                Err(e) => why.entry(e).or_default().push(k.clone()),
+        let progs: Vec<_> = class("every primitive").into_iter().take(n).collect();
+        let hashes = hashes();
+        let tag = crate::pack::Sites::load(&host::paths::sites_dir().join("shader.pack.txt")).unwrap().get("priv_tag").unwrap() as u16;
+        let next = AtomicUsize::new(0);
+        let (lifted, valid) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let why: Mutex<std::collections::BTreeMap<String, Vec<String>>> = Default::default();
+        let t0 = std::time::Instant::now();
+        std::thread::scope(|sc| {
+            for _ in 0..8 {
+                sc.spawn(|| {
+                    let dxc = crate::dxc::Dxc::new().unwrap();
+                    while let Some((k, p)) = progs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        #[allow(unused_mut)]
+                        let (mut e, _mesh) = env(&hashes[k], tag);
+                        let r = crate::lift::lift_with(k, p, &e).and_then(|l| {
+                            lifted.fetch_add(1, Ordering::Relaxed);
+                            dxc.compile(&l.hlsl, l.profile, crate::lift::DXC_ARGS).map_err(|e| format!("DXC: {}", e.lines().next().unwrap_or("")))
+                        });
+                        match r {
+                            Ok(_) => {
+                                valid.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => why.lock().unwrap().entry(e).or_default().push(k.clone()),
+                        }
+                    }
+                });
             }
-            println!("{k} {} dwords, threads {:?}", p.code.len() / 4, e.numthreads);
-        }
-        println!("{n} programs: {lifted} lifted, {valid} compiled and validated as mesh shaders");
-        let mut v: Vec<_> = why.into_iter().collect();
+        });
+        println!("{} programs in {:.1} s: {} lifted, {} compiled and validated as mesh shaders", progs.len(), t0.elapsed().as_secs_f64(), lifted.into_inner(), valid.into_inner());
+        let mut v: Vec<_> = why.into_inner().unwrap().into_iter().collect();
         v.sort_by_key(|x| std::cmp::Reverse(x.1.len()));
         for (w, ks) in v {
-            println!("{:4}  {w}  ({})", ks.len(), ks.iter().take(3).cloned().collect::<Vec<_>>().join(", "));
+            println!("{:5}  {w}  ({})", ks.len(), ks.iter().take(3).cloned().collect::<Vec<_>>().join(", "));
         }
     }
 }
@@ -89,6 +113,88 @@ mod launch {
         println!("{} programs of {class}", progs.len());
         for ((r, f), c) in v.iter().filter(|x| x.1 * 100 >= progs.len()) {
             println!("{c:5}  {r:4}  {f}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod timing {
+    /// Where the structurer's time goes on mesh programs: the structured form (thread graph and
+    /// tree) against the check on synthetic lanes, for both wave sizes as the lifter asks.
+    /// NGG_N programs spread over the class by length (default 60).
+    #[test]
+    #[ignore]
+    fn structurer_time() {
+        use std::time::Instant;
+        let n: usize = std::env::var("NGG_N").map_or(60, |v| v.parse().unwrap());
+        let progs = super::tests::class(&std::env::var("NGG_CLASS").unwrap_or("every primitive".into()));
+        let step = (progs.len() / n).max(1);
+        let (mut t_form, mut t_check, mut count) = (0f64, 0f64, 0);
+        let mut slow: Vec<(f64, String, usize)> = Vec::new();
+        for (k, p) in progs.iter().step_by(step).take(n) {
+            let code = crate::isa::decode(&p.code).unwrap();
+            for w64 in [true, false] {
+                let a = Instant::now();
+                let f = crate::structure::check::structured(&code, w64);
+                let b = Instant::now();
+                if f.is_ok() {
+                    let _ = crate::structure::structure(&code, w64, 64);
+                }
+                let c = Instant::now();
+                t_form += (b - a).as_secs_f64();
+                t_check += (c - b).as_secs_f64();
+                slow.push(((c - a).as_secs_f64(), format!("{k} w64 {w64} {}", if f.is_ok() { "ok" } else { "refused" }), code.len()));
+            }
+            count += 1;
+        }
+        slow.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        println!("{count} programs: form {t_form:.1} s, check (incl. a second form) {t_check:.1} s; per 1,000 programs {:.0} s", (t_form + t_check) * 1000.0 / count as f64);
+        for (t, w, len) in slow.iter().take(8) {
+            println!("{t:8.2} s  {w}  {len} instructions");
+        }
+    }
+}
+
+#[cfg(test)]
+mod timing_split {
+    /// One program (NGG_KEY): the check's two halves per seed, wave simulation and tree run.
+    #[test]
+    #[ignore]
+    fn check_split() {
+        use std::time::Instant;
+        let key = std::env::var("NGG_KEY").unwrap();
+        let b = std::fs::read(crate::programs_dir().join(format!("{key}.prog"))).unwrap();
+        let code = crate::isa::decode(&crate::store::Program::from_bytes(&b).unwrap().code).unwrap();
+        let st = crate::structure::check::structured(&code, true).unwrap();
+        let (mut tw, mut tt) = (0f64, 0f64);
+        for s in 0..64u64 {
+            let seed = crate::structure::sim::mix(0x5eed, s);
+            let a = Instant::now();
+            let (w, _) = crate::structure::sim::wave(&code, 64, seed, 60_000);
+            let b = Instant::now();
+            let t = crate::structure::check::run_tree(&st.body, &st, &code, 64, seed, 240_000);
+            let c = Instant::now();
+            tw += (b - a).as_secs_f64();
+            tt += (c - b).as_secs_f64();
+            if s == 0 {
+                println!("trace lengths: wave lane0 {}, tree lane0 {}", w[0].len(), t[0].0.len());
+            }
+        }
+        println!("64 seeds: wave {tw:.3} s, tree {tt:.3} s");
+    }
+}
+
+#[cfg(test)]
+mod why_structure {
+    /// The structurer's verdict on one program (NGG_KEY) for each wave size.
+    #[test]
+    #[ignore]
+    fn verdict() {
+        let key = std::env::var("NGG_KEY").unwrap();
+        let b = std::fs::read(crate::programs_dir().join(format!("{key}.prog"))).unwrap();
+        let code = crate::isa::decode(&crate::store::Program::from_bytes(&b).unwrap().code).unwrap();
+        for w64 in [true, false] {
+            println!("w64 {w64}: {:?}", crate::structure::structure(&code, w64, 64).map(|_| "ok").map_err(|e| e.why));
         }
     }
 }

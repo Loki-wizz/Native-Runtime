@@ -13,7 +13,8 @@ pub struct Thread {
     /// Wave64: vcc and exec are register pairs (wave32 looks at the low register only).
     pub w64: bool,
     pub r: Regs,
-    pub runs: HashMap<usize, u32>,
+    /// Runs of each instruction so far, by instruction index (sized on first use).
+    pub runs: Vec<u32>,
     pub trace: Trace,
     /// The thread's bit of the last mask result an instruction tested (scc of a mask op).
     pub scc_bit: bool,
@@ -34,7 +35,7 @@ impl Thread {
         r.v[EXEC as usize] = 0;
         r.v[EXEC as usize + 1] = 0;
         set_bit(&mut r, EXEC, l, true);
-        Thread { l, w64, r, runs: HashMap::new(), trace: Trace::new(), scc_bit: false, scc_any: false, votes: HashMap::new(), steps: 0, path: Vec::new() }
+        Thread { l, w64, r, runs: Vec::new(), trace: Trace::new(), scc_bit: false, scc_any: false, votes: HashMap::new(), steps: 0, path: Vec::new() }
     }
 
     pub fn act(&self) -> bool {
@@ -60,10 +61,13 @@ impl Thread {
         }
         debug_assert_eq!(active, self.act());
         if vector(i) {
+            if self.runs.len() < code.len() {
+                self.runs.resize(code.len(), 0);
+            }
             let read = vmask_src(i).map_or(2, |s| bit(&self.r, s, l) as u8);
             if let Some(d) = vmask_dst(i) {
                 let b = if active {
-                    let n = self.runs.entry(k).or_insert(0);
+                    let n = &mut self.runs[k];
                     *n += 1;
                     lane_bit(seed, k, l, *n)
                 } else {
@@ -80,8 +84,7 @@ impl Thread {
                     self.trace.push((k as u32, read));
                 }
             } else if active {
-                let n = self.runs.entry(k).or_insert(0);
-                *n += 1;
+                self.runs[k] += 1;
                 self.trace.push((k as u32, read));
             }
             // v_readlane / v_readfirstlane write a scalar register whatever exec is.
@@ -318,8 +321,9 @@ impl Simt<'_> {
                                 self.t[l].r.scc = self.t[l].scc_any;
                             }
                         }
+                        let lane_scc = self.lane_scc.contains(&k);
                         for &l in &live {
-                            self.t[l].run(self.code, k, active, self.seed, self.lane_scc.contains(&k));
+                            self.t[l].run(self.code, k, active, self.seed, lane_scc);
                         }
                         if self.wave_any_at.contains(&k) {
                             let any = live.iter().any(|&l| self.t[l].scc_bit);

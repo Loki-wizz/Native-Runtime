@@ -41,7 +41,12 @@ pub(crate) struct Views {
     /// slot behind it (u32::MAX: none yet), for programs that index the view heap directly.
     slot_table: ID3D12Resource,
     slot_ptr: usize,
+    /// Host slots gfx has put a view in (a bit each): a copy from one it never wrote hands the
+    /// card a stale or never-made descriptor.
+    written: Box<[std::sync::atomic::AtomicU64]>,
 }
+
+static UNWRITTEN_SOURCES: host::Counter = host::Counter::new("gfx: descriptor copies from a game slot gfx never made a view in (a record the game wrote itself; the card gets a stale or never-made descriptor)");
 
 static VIEWS: OnceLock<Views> = OnceLock::new();
 static PERSISTENT: host::Counter = host::Counter::new("gfx: game view slots given a host slot");
@@ -80,6 +85,7 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
         ring: OnceLock::new(),
         slot_table,
         slot_ptr: slot_ptr as usize,
+        written: (0..HOST_SLOTS.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     };
     if VIEWS.set(v).is_err() {
         host::stop!("gfx: a second placed view heap");
@@ -147,10 +153,18 @@ impl Views {
     pub(crate) fn slot_at(&self, game: usize) -> Option<u32> {
         self.slot_of(game).map(|s| self.host_slot(s))
     }
+    fn mark(&self, h: u32) {
+        self.written[h as usize / 64].fetch_or(1 << (h % 64), Relaxed);
+    }
+    fn was_written(&self, h: u32) -> bool {
+        self.written[h as usize / 64].load(Relaxed) & (1 << (h % 64)) != 0
+    }
     /// After a write into the mirror at a game address: show it to the card.
     pub(crate) fn publish(&self, dev: &ID3D12Device, game: usize) {
         if let Some(s) = self.slot_of(game) {
-            let h = self.host_slot(s) as usize * self.incr;
+            let hs = self.host_slot(s);
+            self.mark(hs);
+            let h = hs as usize * self.incr;
             let (to, from) = (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + h }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + h });
             unsafe { dev.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
         }
@@ -185,6 +199,7 @@ pub(crate) fn own_view(res: &ID3D12Resource, d: &D3D12_SHADER_RESOURCE_VIEW_DESC
         host::stop!("gfx: more live views than the driver's 1,000,000 host slots hold");
     }
     let at = n as usize * v.incr;
+    v.mark(n);
     unsafe {
         dev.CreateShaderResourceView(res, Some(d), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.mirror_cpu + at });
         dev.CopyDescriptorsSimple(1, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.host_cpu + at }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.mirror_cpu + at }, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -217,6 +232,15 @@ pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
         host::log!("gfx: descriptor copy {src:#x} -> {dst:#x} outside the view table");
         host::stop!("gfx: a descriptor copy outside the view table");
     };
+    // A source in the table that gfx never made a view in: the game wrote that record itself
+    // (the constants function's no-call path writes card address + tag and size + tag, X-569).
+    if crate::in_heaps(src).is_none() && v.slot_at(src).is_some_and(|h| !v.was_written(h)) {
+        UNWRITTEN_SOURCES.hit();
+        if UNWRITTEN_SOURCES.get() <= 8 {
+            let rec: [u64; 4] = unsafe { std::ptr::read_unaligned(src as *const [u64; 4]) };
+            host::log!("gfx: a descriptor copy {src:#x} -> {dst:#x} from a slot gfx never wrote; the game's record there: {rec:x?}");
+        }
+    }
     unsafe { dev.CopyDescriptorsSimple(1, d, s, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     v.publish(&dev, dst);
     set_remainder(dst, remainder(src));
