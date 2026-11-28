@@ -231,13 +231,26 @@ pub fn file() -> std::path::PathBuf {
     crate::paths::logs_dir().join(format!("{}.calls.tsv", run_name()))
 }
 
-fn run_name() -> String {
+pub fn run_name() -> String {
     std::env::var("VICTORY_RUN").unwrap_or_else(|_| "listen".into())
+}
+
+static AT_WRITE: std::sync::RwLock<Vec<fn()>> = std::sync::RwLock::new(Vec::new());
+
+/// A higher crate's own gathering file, written with the calls: at exit, stop, crash and stall
+/// (each must be quick and take no lock a stopped thread may hold).
+pub fn on_write(f: fn()) {
+    AT_WRITE.write().unwrap_or_else(|e| e.into_inner()).push(f);
 }
 
 /// Write the calls so far (again each time: the last write is the whole run's).
 pub(crate) fn write() {
     static WRITING: AtomicBool = AtomicBool::new(false);
+    if let Ok(fs) = AT_WRITE.try_read() {
+        for f in fs.iter() {
+            f();
+        }
+    }
     if (!on() && gather() == Gather::Stop) || WRITING.swap(true, Ordering::AcqRel) {
         return;
     }

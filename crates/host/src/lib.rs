@@ -14,9 +14,10 @@ use std::sync::Mutex;
 
 mod bind;
 mod crash;
-pub use crash::STALL_HOOK;
+pub use crash::{callers, STALL_HOOK};
 mod listen;
-pub use listen::{listen, listen_table};
+pub use crash::place;
+pub use listen::{listen, listen_table, on_write, run_name};
 pub mod inflate;
 pub mod meter;
 pub mod paths;

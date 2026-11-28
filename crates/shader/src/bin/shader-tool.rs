@@ -670,6 +670,11 @@ fn lift(out: &str) -> Result<(), String> {
         };
         progs.retain(|(k, _)| keys.contains(k));
     }
+    // LIFT_STAGE=n: lift one stage only; the sheet goes to lift-s<n>.tsv so lift.tsv stays whole.
+    let stage_only: Option<u32> = std::env::var("LIFT_STAGE").ok().and_then(|s| s.parse().ok());
+    if let Some(s) = stage_only {
+        progs.retain(|(_, p)| p.stage == s);
+    }
     let dir = host::paths::cache_dir().join("shader");
     // Each program's root signature and packed input signature, from its container (joined
     // by layout hash).
@@ -732,8 +737,9 @@ fn lift(out: &str) -> Result<(), String> {
     let mut results = results.into_inner().unwrap();
     results.sort_by_key(|r| r.0);
     if only.is_some() {
+        println!("key\tstage\tresult\ttree");
         for (k, r) in &results {
-            println!("{}	{:?}", progs[*k].0, r);
+            print!("{}", rows(&progs[*k].0, progs[*k].1.stage, r));
         }
         return Ok(());
     }
@@ -753,8 +759,10 @@ fn lift(out: &str) -> Result<(), String> {
             Err(e) => {
                 // Group by reason with register numbers and names kept: they are the work sheet.
                 let e = e.split(shader::lift::TREE_WHY).next().unwrap_or(e);
-                let g = if e.starts_with("reads input register") { "reads input register (inputs need the pipeline's input registers)".to_string() } else { e.to_string() };
-                reasons.entry(g).or_default().push(&progs[*k].0);
+                for e in e.split(shader::lift::ALSO) {
+                    let g = if e.starts_with("reads input register") { "reads input register (inputs need the pipeline's input registers)".to_string() } else { e.to_string() };
+                    reasons.entry(g).or_default().push(&progs[*k].0);
+                }
             }
         }
     }
@@ -763,18 +771,9 @@ fn lift(out: &str) -> Result<(), String> {
     // A refusal after a failed tree walk carries the walk's own reason in a fourth column.
     let mut per = String::from("key\tstage\tresult\ttree\n");
     for (k, r) in &results {
-        let res = match r {
-            Ok(true) => "validated".to_string(),
-            Ok(false) => "compiled".to_string(),
-            Err(e) => e.replace('\t', " "),
-        };
-        let (res, tree) = match res.split_once(shader::lift::TREE_WHY) {
-            Some((r, t)) => (r.to_string(), t.strip_suffix(']').unwrap_or(t).to_string()),
-            None => (res, String::new()),
-        };
-        per.push_str(&format!("{}\t{}\t{res}\t{tree}\n", progs[*k].0, progs[*k].1.stage));
+        per.push_str(&rows(&progs[*k].0, progs[*k].1.stage, r));
     }
-    std::fs::write(dir.join("lift.tsv"), per).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join(stage_only.map_or("lift.tsv".to_string(), |s| format!("lift-s{s}.tsv"))), per).map_err(|e| e.to_string())?;
     // Runtime lookup check: a lifted program's own container must lead back to it.
     let (mut back, mut other, mut none) = (0, 0, 0);
     for (k, r) in &results {
@@ -839,4 +838,19 @@ Pixel programs with no colour output (null export only, emitted as `void main`):
     std::fs::write(out, o).map_err(|e| e.to_string())?;
     host::log!("lift: {lifted} lifted and compiled, {refused} refused, report {out}");
     Ok(())
+}
+
+/// lift.tsv rows of one program: key, stage, outcome (validated / compiled / a refusal reason),
+/// the tree walk's own reason. A refused program has one row per reason.
+fn rows(key: &str, stage: u32, r: &Result<bool, String>) -> String {
+    let e = match r {
+        Ok(true) => return format!("{key}\t{stage}\tvalidated\t\n"),
+        Ok(false) => return format!("{key}\t{stage}\tcompiled\t\n"),
+        Err(e) => e.replace(['\t', '\n'], " "),
+    };
+    let (e, tree) = match e.split_once(shader::lift::TREE_WHY) {
+        Some((r, t)) => (r.to_string(), t.strip_suffix(']').unwrap_or(t).to_string()),
+        None => (e, String::new()),
+    };
+    e.split(shader::lift::ALSO).map(|x| format!("{key}\t{stage}\t{x}\t{tree}\n")).collect()
 }

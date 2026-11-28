@@ -657,9 +657,12 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
     };
     let (dim, dmask, unrm, r128) = (i.f(5, 3), i.f(11, 8), i.f(12, 12) == 1, i.f(15, 15) == 1);
     let a16 = i.f(62, 62) == 1;
+    // 2D array (DIM 5): image_load only, address x, y, slice (table 42); the T#'s DEPTH is the
+    // last array slice (table 45). inferred: slices are stored one after another, as 3D's.
     let three = dim == 2;
-    if !(dim == 1 || three && !r128 && !gather) || i.f(16, 16) == 1 || i.f(17, 17) == 1 || a16 && (!load || three || i.f(2, 1) > 0) || i.f(63, 63) == 1 {
-        return refuse(format!("dimension {dim} (2D, or 3D with a 256-bit T#), or TFE, LWE, A16 (but a 2D image_load's) or D16"));
+    let array = dim == 5;
+    if !(dim == 1 || (three || array && load) && !r128 && !gather) || i.f(16, 16) == 1 || i.f(17, 17) == 1 || a16 && (!load || three || i.f(2, 1) > 0) || i.f(63, 63) == 1 {
+        return refuse(format!("dimension {dim} (2D, or 3D or a 2D-array load with a 256-bit T#), or TFE, LWE, A16 (but a 2D image_load's) or D16"));
     }
     if gather && dmask.count_ones() != 1 {
         return refuse(format!("a gather with DMASK {dmask:#x}"));
@@ -684,7 +687,10 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
     let height = (tq2 >> 14 & 0xffff) + 1;
     let dst_sel = [0, 3, 6, 9].map(|k| (tq2 >> (32 + k) & 7) as u32);
     let (base_level, last_level, sw_mode) = (tq2 >> 44 & 0xf, tq2 >> 48 & 0xf, tq2 >> 52 & 0x1f);
-    let depth = if three { (t(4) & 0x1fff) + 1 } else { 1 };
+    let depth = if three || array { (t(4) & 0x1fff) + 1 } else { 1 };
+    if array && t(4) >> 16 & 0x1fff != 0 {
+        return refuse("a 2D array view with a base array slice other than 0");
+    }
     if sw_mode != 0 || base_level != 0 {
         return refuse(format!("surface SW mode {sw_mode} or base level {base_level} (only linear, level 0)"));
     }
@@ -743,7 +749,7 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
         };
         let (x, y, z) = if load {
             let (x, y) = if a16 { let v = w.v[addr[0]][lane]; (v & 0xffff, v >> 16) } else { (w.v[addr[0]][lane], w.v[addr[1]][lane]) };
-            let z = if three { w.v[addr[2]][lane] } else { 0 };
+            let z = if three || array { w.v[addr[2]][lane] } else { 0 };
             // inferred: the guide gives no value for an address past the surface; it reads 0 in
             // every component, D3D's rule for an out-of-bounds Load (the HLSL side's).
             if x as u64 >= width || y as u64 >= height || z as u64 >= depth {
@@ -866,15 +872,18 @@ fn smem(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
         let base = d0 | (d1 & 0xffff) << 32;
         let (stride, records) = (d1 >> 16, d2);
         let off = imm as u64 + soff;
-        // ponytail: the guide's bounds rule for scalar buffer reads (m_size) is not explicit;
-        // a read past num_records bytes is refused until a program shows what it expects.
-        if stride == 0 && off + 4 * n as u64 > records {
-            return refuse(format!("buffer read at {off:#x} + {} past num_records {records:#x}", 4 * n));
-        }
         if stride != 0 {
             return refuse("buffer read with a nonzero stride (bounds rule not stated)");
         }
-        (base + off) & !3
+        // Guide 7.5: "If the memory address is out-of-range (clamped), the operation is not
+        // performed for any Dwords that are out-of-range." inferred: such a dword reads 0 (D3D's
+        // rule for an out-of-bounds buffer read, the HLSL side's); num_records counts bytes.
+        let at = (base + off) & !3;
+        for k in 0..n {
+            let v = if (off & !3) + 4 * k as u64 + 4 > records { 0 } else { mem.dword(at + 4 * k as u64)? };
+            sdst(w, sdata + k, v)?;
+        }
+        return Ok(());
     } else {
         let base = w.s[sbase as usize] as u64 | (w.s[sbase as usize + 1] as u64) << 32;
         (base as i64 + imm) as u64 + soff & !3
@@ -1375,7 +1384,8 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         Enc::Vop3 => {
             // OPSEL (13.3.4 table 82): [11] src0, [12] src1 high half. Executed only for the
             // 16-bit multiplies of V_MAD_U32_U16 / V_MAD_I32_I16.
-            let halves = matches!(name, "v_mad_u32_u16" | "v_mad_i32_i16");
+            // V_PERMLANE16/X16 overload OPSEL[0] as FI and OPSEL[1] as BOUND_CTRL (12.12).
+            let halves = matches!(name, "v_mad_u32_u16" | "v_mad_i32_i16" | "v_permlane16_b32" | "v_permlanex16_b32");
             if i.f(14, 11) != 0 && !(halves && i.f(14, 13) == 0) {
                 return refuse("with opsel");
             }
@@ -1493,6 +1503,44 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         w.v[dst as usize][lane] = v;
         return Ok(());
     }
+    // V_PERMLANE16_B32 / V_PERMLANEX16_B32 (12.12 opcodes 887, 888): lane i
+    // of each row of 16 takes S0 from lane lanesel[4i + 3:4i] of its own row (X16: of the other
+    // row of its pair), lanesel = {S2, S1}. inferred: an inactive source lane reads 0 unless FI
+    // (OPSEL[0]), as DPP's FI (13.3.9); BOUND_CTRL has no lane out of range to act on.
+    if name == "v_permlane16_b32" || name == "v_permlanex16_b32" {
+        if !(256..512).contains(&srcs[0]) {
+            return refuse("a permlane source 0 that is not a VGPR");
+        }
+        let (src0, fi) = ((srcs[0] - 256) as usize, i.f(11, 11) == 1);
+        let sel = src(w, i, srcs[1], 0)? as u64 | (src(w, i, srcs[2], 0)? as u64) << 32;
+        let exec = w.exec();
+        let (old, taint, filt) = (w.v[src0], w.approx[src0], w.filtered[src0]);
+        for lane in (0..w.lanes as usize).filter(|l| exec >> l & 1 == 1) {
+            let row = if name == "v_permlanex16_b32" { (lane >> 4) ^ 1 } else { lane >> 4 };
+            let from = row * 16 + (sel >> (4 * (lane & 15)) & 15) as usize;
+            let live = exec >> from & 1 == 1 || fi;
+            w.v[dst as usize][lane] = if live { old[from] } else { 0 };
+            let bit = |m: u64| (live && m >> from & 1 == 1) as u64;
+            w.approx[dst as usize] = w.approx[dst as usize] & !(1 << lane) | bit(taint) << lane;
+            w.filtered[dst as usize] = w.filtered[dst as usize] & !(1 << lane) | bit(filt) << lane;
+        }
+        return Ok(());
+    }
+    // V_SWAP_B32 (12.8 VOP1 opcode 101): D and S0 (VGPRs) trade values, with their taints.
+    if name == "v_swap_b32" {
+        if !(256..512).contains(&srcs[0]) || sdwa.is_some() || dpp.is_some() {
+            return refuse("a swap with a source that is not a VGPR, or SDWA or DPP");
+        }
+        let (a, b, exec) = (dst as usize, (srcs[0] - 256) as usize, w.exec());
+        for lane in (0..w.lanes as usize).filter(|l| exec >> l & 1 == 1) {
+            (w.v[a][lane], w.v[b][lane]) = (w.v[b][lane], w.v[a][lane]);
+        }
+        for m in [&mut w.approx, &mut w.filtered] {
+            let (x, y) = (m[a], m[b]);
+            (m[a], m[b]) = (x & !exec | y & exec, y & !exec | x & exec);
+        }
+        return Ok(());
+    }
     // V_LSHLREV_B64 / V_LSHRREV_B64 / V_ASHRREV_I64: D.u64 = S1.u64 shifted by S0[5:0].
     if matches!(name, "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64") {
         let exec = w.exec();
@@ -1592,10 +1640,15 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                         _ => return refuse("not executed yet"),
                     }
                 }
-                "u32" | "i32" => {
-                    let (a, b) = (r(0)?, r(1)?);
+                // V_CMP_*_I16 / _U16 (12.9 opcodes 137-175): the low halves, signed or not.
+                "u32" | "i32" | "u16" | "i16" => {
+                    let (a, b) = match ty {
+                        "u16" => (r(0)? & 0xffff, r(1)? & 0xffff),
+                        "i16" => (r(0)? as u16 as i16 as i32 as u32, r(1)? as u16 as i16 as i32 as u32),
+                        _ => (r(0)?, r(1)?),
+                    };
                     let (x, y) = (a as i32, b as i32);
-                    let s = ty == "i32";
+                    let s = ty.starts_with('i');
                     match op {
                         "f" => false,
                         "lt" => if s { x < y } else { a < b },
@@ -1633,6 +1686,9 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                 fres((r(0)? >> (8 * n) & 0xff) as f32)
             }
             // V_MUL_HI_I32 (12.12 opcode 364): D.i = (S0.i * S1.i) >> 32.
+            // V_MAD_U32_U24 / V_MAD_I32_I24 (opcodes 323, 322): D = S0[23:0] * S1[23:0] + S2.
+            "v_mad_u32_u24" => (r(0)? & 0xff_ffff).wrapping_mul(r(1)? & 0xff_ffff).wrapping_add(r(2)?),
+            "v_mad_i32_i24" => ((r(0)? << 8) as i32 >> 8).wrapping_mul((r(1)? << 8) as i32 >> 8).wrapping_add(r(2)? as i32) as u32,
             "v_mul_hi_i32" => ((r(0)? as i32 as i64 * r(1)? as i32 as i64) >> 32) as u32,
             // V_MAD_U32_U16 / V_MAD_I32_I16 (opcodes 883, 885): D = S0.16 * S1.16 + S2.32, the
             // halves by OPSEL.
@@ -1782,7 +1838,8 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
     if let Some(d) = sdwa {
         // A float to integer convert's result is an integer: its DST_SEL applies.
         let int_out = matches!(name, "v_cvt_u32_f32" | "v_cvt_i32_f32");
-        if float && (d >> 16 & 7 != 6 || d >> 24 & 7 != 6 || !int_out && d >> 8 & 7 != 6) {
+        // A VOP1 has no source 1: its SRC1_SEL is not read.
+        if float && (d >> 16 & 7 != 6 || i.enc == Enc::Vop2 && d >> 24 & 7 != 6 || !int_out && d >> 8 & 7 != 6) {
             return refuse("SDWA sub-dword select on a float operation");
         }
     }

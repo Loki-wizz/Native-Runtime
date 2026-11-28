@@ -441,7 +441,8 @@ pub fn wave(code: &[Inst], lanes: u32, seed: u64, cap: usize) -> (Vec<Trace>, En
         set_bit(&mut r, EXEC, l, true);
     }
     let mut traces = vec![Trace::new(); lanes as usize];
-    let mut runs = vec![std::collections::HashMap::<usize, u32>::new(); lanes as usize];
+    // Runs of each instruction per lane, flat: lane * code.len() + instruction.
+    let mut runs = vec![0u32; lanes as usize * code.len()];
     let mut pc = 0usize;
     // Lanes on only for a whole-wave section: their work there is not theirs.
     let mut helpers = 0u64;
@@ -494,7 +495,7 @@ pub fn wave(code: &[Inst], lanes: u32, seed: u64, cap: usize) -> (Vec<Trace>, En
                 if !helper {
                     traces[l as usize].push((pc as u32, b));
                 }
-                let n = runs[l as usize].entry(pc).or_insert(0);
+                let n = &mut runs[l as usize * code.len() + pc];
                 if !helper {
                     *n += 1;
                 }

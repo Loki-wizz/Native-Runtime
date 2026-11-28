@@ -157,9 +157,16 @@ fn scalar_loads_read_through_a_pointer_and_a_buffer_descriptor() {
     let d = run(&code, w.clone(), &mem, 100).unwrap();
     assert_eq!(&d.wave.s[4..8], &vsharp);
     assert_eq!((d.wave.s[8], d.wave.s[9]), (0xc003, 0xc004), "base 0x2_0000_2000 + 0x8 + 4");
-    // Past num_records (0x40 bytes) is refused, not read as zero.
-    w.s[10] = 0x3c;
-    assert!(run(&code, w, &mem, 100).err().unwrap().contains("past num_records"));
+    // Guide 7.5: dwords past num_records (0x40 bytes) are not read; they give 0 (inferred).
+    w.s[10] = 0x34;
+    let d = run(&code, w.clone(), &mem, 100).unwrap();
+    assert_eq!((d.wave.s[8], d.wave.s[9]), (0xc00f, 0), "0x3c is the last dword in range");
+    // A zero (unbound) V# from the table: num_records 0, every dword 0.
+    let mut zero = Memory::default();
+    zero.map(0x1_0000_0100, vec![0; 0x20]);
+    w.s[8] = 0xdead;
+    let d = run(&code, w, &zero, 100).unwrap();
+    assert_eq!((d.wave.s[8], d.wave.s[9]), (0, 0));
 }
 
 #[test]
@@ -612,4 +619,59 @@ fn gather4_returns_one_component_of_the_footprints_four_texels_in_gather_order()
     let d = run(&code, w, &mem, 100).unwrap();
     let got: Vec<u32> = (10..14).map(|v| d.wave.v[v][0]).collect();
     assert_eq!(got, [55, 56, 52, 51], "(x0, y1), (x1, y1), (x1, y0), (x0, y0), green");
+}
+
+#[test]
+fn a_2d_array_load_reads_its_slice() {
+    let mut p = vec![];
+    p.extend(mimg256("image_load", 1, 5, 10, 0)); // v10 = texel (v0, v1) of slice v2
+    p.push(sopp("s_endpgm", 0));
+    let mut w = Wave::new(32);
+    // 2 x 1 texels, 3 slices (DEPTH = last slice 2), format 20 (32_UINT); type 13 (2D array).
+    w.s[8..16].copy_from_slice(&tsharp(0x8000, 20, 2, 1, 3, 13));
+    let mut mem = Memory::default();
+    mem.map(0x8000, (0..6u32).flat_map(|t| (100 + t).to_le_bytes()).collect());
+    (w.v[0][0], w.v[1][0], w.v[2][0], w.v[0][1], w.v[1][1], w.v[2][1]) = (1, 0, 2, 0, 0, 3);
+    w.set_mask(EXEC, 3);
+    let mut words = p.clone();
+    words.push(isa::S_CODE_END);
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let d = run(&code, w, &mem, 100).unwrap();
+    assert_eq!((d.wave.v[10][0], d.wave.v[10][1]), (105, 0), "slice 2, texel 1; slice 3 is past the array");
+}
+
+#[test]
+fn permlanes_swizzle_within_and_across_rows_and_24_bit_mads() {
+    // The guide's rotation: lanesel {s1, s0} = {0x0fedcba9, 0x87654321}.
+    // v_permlane16_b32 v1, v0, s0, s1 ; v_permlanex16_b32 v2, v0, s0, s1 ; v_mad_u32_u24 v3, v4, v5, v6
+    let (a, b, c) = (vop3("v_permlane16_b32", 1, [V, 0, 1]), vop3("v_permlanex16_b32", 2, [V, 0, 1]), vop3("v_mad_u32_u24", 3, [V + 4, V + 5, V + 6]));
+    let p = [a[0], a[1], b[0], b[1], c[0], c[1], sopp("s_endpgm", 0)];
+    let mut w = Wave::new(32);
+    (w.s[0], w.s[1]) = (0x8765_4321, 0x0fed_cba9);
+    for l in 0..32 {
+        w.v[0][l] = 100 + l as u32;
+    }
+    (w.v[4][0], w.v[5][0], w.v[6][0]) = (0xff00_0003, 0x0100_0005, 7);
+    let d = exec_prog(&p, w).wave;
+    for l in 0..32 {
+        let next = l / 16 * 16 + (l + 1) % 16;
+        assert_eq!(d.v[1][l], 100 + next as u32, "lane {l} from lane {next} of its row");
+        assert_eq!(d.v[2][l], 100 + (next ^ 16) as u32, "lane {l} from the other row");
+    }
+    assert_eq!(d.v[3][0], 3 * 5 + 7, "the high bytes are not multiplied");
+}
+
+#[test]
+fn sixteen_bit_compares_read_low_halves_and_swap_trades_registers() {
+    // v_cmp_lt_i16 vcc, v1, v2 ; v_cmp_lt_u16 s[4:5]... (VOP3: sdst s4) ; v_swap_b32 v3, v4
+    let u = vop3("v_cmp_lt_u16", 4, [V + 1, V + 2, 0]);
+    let p = [vopc("v_cmp_lt_i16", V + 1, 2), u[0], u[1], vop1("v_swap_b32", 3, V + 4), sopp("s_endpgm", 0)];
+    let mut w = Wave::new(32);
+    // Lane 0: 0xffff (-1 signed, 65535 unsigned) against 1; the high halves differ the other way.
+    (w.v[1][0], w.v[2][0], w.v[3][0], w.v[4][0]) = (0x0000_ffff, 0xffff_0001, 7, 9);
+    w.set_mask(EXEC, 1);
+    let d = exec_prog(&p, w).wave;
+    assert_eq!(d.s[VCC as usize] & 1, 1, "-1 < 1 signed");
+    assert_eq!(d.s[4] & 1, 0, "65535 < 1 is false unsigned");
+    assert_eq!((d.v[3][0], d.v[4][0]), (9, 7));
 }

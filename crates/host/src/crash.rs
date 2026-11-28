@@ -215,7 +215,7 @@ fn code_name(c: u32) -> &'static str {
 }
 
 /// `module+offset`, by symbol for our own program.
-pub(crate) fn place(addr: usize) -> String {
+pub fn place(addr: usize) -> String {
     if let Some(s) = crate::bind::mapped_place(addr) {
         return s;
     }
@@ -365,7 +365,7 @@ fn walk_into(ctx: &mut Context, out: &mut [usize]) -> usize {
 
 /// This thread's callers outside our own program, unwound through every registered table:
 /// the frames of ours at the top (the reporter itself, a thunk) are left out.
-pub(crate) fn callers(n: usize) -> String {
+pub fn callers(n: usize) -> String {
     let mut ctx = Context([0; 1232]);
     unsafe { RtlCaptureContext(&mut ctx) };
     let (me, size) = (OUR_IMAGE.load(Ordering::Relaxed), OUR_SIZE.load(Ordering::Relaxed));
