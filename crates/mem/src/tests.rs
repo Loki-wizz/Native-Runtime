@@ -741,6 +741,14 @@ fn over_the_budget_the_givers_are_asked_for_the_excess() {
     assert_eq!(given, (500 + 256) << 20, "never more than asked");
 }
 
+/// Contract R5: over the budget with no giver registered (gate5v: stream had none), nothing is
+/// asked, nothing given, and nothing stops (a stop would end this test's process).
+#[test]
+fn over_the_budget_with_no_giver_nothing_happens() {
+    assert_eq!(residency::ask(&[], 12_000 << 20, 9_200 << 20), 0);
+    assert_eq!(residency::ask(&[], u64::MAX, 1), 0);
+}
+
 /// Streamed textures' memory (stream's, no buffers in it) gets low residency priority; the
 /// game's targets, the pool and any buffer keep the normal one.
 #[test]
