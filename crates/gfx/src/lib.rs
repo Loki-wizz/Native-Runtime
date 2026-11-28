@@ -4834,8 +4834,9 @@ fn card_address(addr: u64) -> u64 {
     if addr == 0 {
         return 0;
     }
-    match mem::home_for(addr, mem::Access::Read) {
-        Some(h) => h.gpu,
+    // mem's address-only lookup (lane B a61ffca): no resource clone or driver call per bind.
+    match mem::gpu_at(addr, mem::Access::Read) {
+        Some((gpu, _)) => gpu,
         None => {
             host::log!("gfx: a buffer bound at {addr:#x} has no home");
             host::stop!("gfx: an index or vertex buffer at an address with no home");
@@ -5949,15 +5950,15 @@ fn root_view_address(addr: u64, access: mem::Access) -> u64 {
     if addr == 0 {
         return 0;
     }
-    let Some(home) = mem::home_for(addr, access) else {
+    let Some((gpu, _)) = mem::gpu_at(addr, access) else {
         host::log!("gfx: root constant buffer at {addr:#x} has no home");
         host::stop!("gfx: a root constant buffer at an address with no home");
     };
-    if home.gpu % 4 != 0 {
-        host::log!("gfx: root constant buffer at {addr:#x}, card address {:#x}", home.gpu);
+    if gpu % 4 != 0 {
+        host::log!("gfx: root constant buffer at {addr:#x}, card address {gpu:#x}");
         host::stop!("gfx: a root constant buffer off the 4-byte line");
     }
-    home.gpu
+    gpu
 }
 /// Slots 43-46, SetCompute/GraphicsRootShaderResourceView and ...UnorderedAccessView(root,
 /// address): the game's address made the card address of its home (the ring place first).
