@@ -701,6 +701,8 @@ struct Pre {
     fade_form: OnceLock<Arc<engine::Fade>>,
     /// Lists: the fade form of the current pipeline is on the PC list.
     fade_on: AtomicBool,
+    /// Pipelines: the colour targets the console exports as FP16 (engine user data 0x10e).
+    fp16: AtomicU32,
     /// Pipelines: their programs (census).
     programs: OnceLock<String>,
     /// Lists: the render targets and depth target bound (census: real resource, format, size).
@@ -2818,6 +2820,7 @@ fn pipeline_made(o: *mut c_void, r: Result<ID3D12PipelineState, programs::Lacks>
     if let Some(t) = programs::take_programs() {
         let _ = pre(o).programs.set(t);
     }
+    pre(o).fp16.store(programs::take_fp16(), Relaxed);
     match r {
         Ok(p) => unsafe { AtomicPtr::from_ptr(&raw mut (*(o as *mut Obj)).real).store(p.into_raw(), Release) },
         Err(lacks) => {
@@ -4270,6 +4273,7 @@ fn engine_apply(list: *mut c_void, compute: bool) {
     };
     let mut st = if compute { &pre(list).ceng } else { &pre(list).eng }.lock().unwrap();
     st.quad_mask = !fade;
+    st.fp16 = pre(p).fp16.load(Relaxed);
     let a = engine::before_draw(&mut st, root, layout);
     drop(st);
     unsafe {
