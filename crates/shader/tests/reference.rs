@@ -698,7 +698,10 @@ fn resources_with(l: &shader::lift::Lifted, p: &shader::store::Program, env: &sh
             }
             let texture = name.starts_with("tx");
             // Root constants are small integers: programs use them as heap indices.
-            let bytes = if name.starts_with("lane_c_") {
+            let bytes = if name == "lane_c_fade" {
+                // Lane C's fade mask: every sample kept (no fade).
+                vec![0xff; SIZE]
+            } else if name.starts_with("lane_c_") {
                 vec![0; SIZE]
             } else if name.starts_with("rc") {
                 (0..SIZE as u32 / 4).flat_map(|j| (1 + (j * 37 + n as u32 * 11) % 61).to_le_bytes()).collect()
