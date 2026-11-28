@@ -25,16 +25,47 @@ const LAYERS: [&str; 7] = ["gfx", "mem", "stream", "rt", "sys", "shader", "host"
 /// Our layer's time in nanoseconds, by layer, since the last present.
 static OURS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 static OURS_WAIT: AtomicU64 = AtomicU64::new(0);
+/// Waits inside our calls (`waiting`), nanoseconds since the last present: the paced wait.
+static PACED: AtomicU64 = AtomicU64::new(0);
+/// The frame interval the game asked to be paced to (microseconds; 0: none).
+static PACING_US: AtomicU64 = AtomicU64::new(0);
 
-/// Time inside our own functions, counted when the guard drops.
-pub struct Ours(Layer, Instant);
+thread_local! {
+    /// This thread's waits inside our calls so far (nanoseconds): taken out of `Ours`.
+    static WAITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Time inside our own functions, counted when the guard drops: our layer's working time,
+/// without the waits inside it (`waiting`).
+pub struct Ours(Layer, Instant, u64);
 pub fn ours(l: Layer) -> Ours {
-    Ours(l, Instant::now())
+    Ours(l, Instant::now(), WAITED.get())
 }
 impl Drop for Ours {
     fn drop(&mut self) {
-        OURS[self.0 as usize].fetch_add(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let waited = WAITED.get() - self.2;
+        OURS[self.0 as usize].fetch_add((self.1.elapsed().as_nanos() as u64).saturating_sub(waited), Ordering::Relaxed);
     }
+}
+
+/// A wait inside one of our calls that the console's call makes too: the frame pacing, the
+/// frame-latency wait, the present's wait for the display and for the card. Not our working
+/// time; totalled as the frame's "paced wait".
+pub struct Waiting(Instant);
+pub fn waiting() -> Waiting {
+    Waiting(Instant::now())
+}
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let ns = self.0.elapsed().as_nanos() as u64;
+        WAITED.set(WAITED.get() + ns);
+        PACED.fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+/// The frame interval the game's frames are paced to (microseconds), for the headline.
+pub fn pacing(us: u32) {
+    PACING_US.store(us as u64, Ordering::Relaxed);
 }
 
 /// A wait we created (milliseconds): a frame with much of it is labelled *ours*.
@@ -49,6 +80,7 @@ struct Frame {
     rt: f64,
     ours: [f64; 7],
     wait: f64,
+    paced: f64,
     /// Work left out in this frame (the counts marked `left_out`).
     left_out: u64,
 }
@@ -185,7 +217,7 @@ pub fn gauge(name: &'static str, value: f64) {
 
 fn frame(m: &mut Meter, now: Instant) {
     let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / 1e6;
-    let mut f = Frame { card: m.card, rt: m.rt, wait: take(&OURS_WAIT), left_out: LEFT_OUT.swap(0, Ordering::Relaxed), ..Default::default() };
+    let mut f = Frame { card: m.card, rt: m.rt, wait: take(&OURS_WAIT), paced: take(&PACED), left_out: LEFT_OUT.swap(0, Ordering::Relaxed), ..Default::default() };
     for (i, o) in OURS.iter().enumerate() {
         f.ours[i] = take(o);
     }
@@ -234,8 +266,26 @@ fn summary(fs: &[Frame]) -> String {
         (t > 0.0).then(|| format!("{} {t:.2}", LAYERS[i]))
     }).collect();
     let n = |l| fs.iter().filter(|f| f.label() == l).count();
-    format!("{} frames, frame ms median {:.1} worst {:.1}, card ms median {:.1}, ours ms/frame [{}], labels card {} processor {} ours {}",
+    let paced = fs.iter().map(|f| f.paced).sum::<f64>() / fs.len().max(1) as f64;
+    format!("{} frames, frame ms median {:.1} worst {:.1}, card ms median {:.1}, ours ms/frame [{}] working, paced wait ms/frame {paced:.2}, labels card {} processor {} ours {}",
         fs.len(), pct(&mut ms, 0.5), worst, pct(&mut card, 0.5), ours.join(", "), n(Label::Card), n(Label::Processor), n(Label::Ours))
+}
+
+/// The overlay's first line, in plain words: a frame's time as the game's own, our layer's
+/// working time on the game's threads, and the waits inside our calls that pace it (the
+/// console's own pacing, the frame-latency and display waits); then the card's time and the
+/// display's (call to screen), which run beside it. The game's part is what is left: frame
+/// less ours less the paced wait. Medians and means of the second's frames.
+fn headline(fs: &[Frame], display: Option<f64>) -> String {
+    let per = |f: &dyn Fn(&Frame) -> f64| fs.iter().map(f).sum::<f64>() / fs.len().max(1) as f64;
+    let frame = pct(&mut fs.iter().map(|f| f.ms).collect(), 0.5);
+    let ours = per(&|f| f.ours.iter().sum());
+    let paced = per(&|f| f.paced);
+    let card = pct(&mut fs.iter().map(|f| f.card).collect(), 0.5);
+    let display = display.map_or(String::new(), |d| format!(", display {d:.1}"));
+    let us = PACING_US.load(Ordering::Relaxed);
+    let pacing = if us > 0 { format!(" ({:.0} fps pacing)", 1e6 / us as f64) } else { String::new() };
+    format!("frame {frame:.1} ms = game {:.1} + ours {ours:.1} + paced wait {paced:.1}; card {card:.1}{display}{pacing}", (frame - ours - paced).max(0.0))
 }
 
 /// Start the instruments: a line a second in the log once presents begin.
@@ -269,14 +319,17 @@ pub(crate) fn start() {
                 let sleeps = crate::timer::line();
                 let gauges: Vec<String> = GAUGES.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|x| format!("{} {:.0}", x.0, x.1)).collect();
                 let sleeps = if gauges.is_empty() { sleeps } else { format!("{sleeps}, gauges [{}]", gauges.join(", ")) };
-                let l = (!new.is_empty()).then(|| format!("{}{}, process processor ms/s {:.0}{counts}{sleeps}", summary(new), crate::frames::line(), now - cpu));
+                let l = (!new.is_empty()).then(|| {
+                    let (frames, display) = crate::frames::line();
+                    (headline(new, display), format!("{}{frames}, process processor ms/s {:.0}{counts}{sleeps}", summary(new), now - cpu))
+                });
                 cpu = now;
                 m.line_from = m.frames.len();
                 l
             };
-            if let Some(l) = line {
-                crate::log!("sec {sec}: {l}");
-                crate::overlay::show(&format!("sec {sec}: {l}"));
+            if let Some((head, l)) = line {
+                crate::log!("sec {sec}: {l}, in words: {head}");
+                crate::overlay::show(&format!("{head}\r\nsec {sec}: {l}"));
             }
         }
     });
@@ -378,5 +431,21 @@ mod tests {
         assert_eq!(pct(&mut v, 0.5), 2.0);
         let run = |a: f64, b: f64| [f(a, 0.0, 0.0); 4].into_iter().chain([f(b, 0.0, 0.0); 4]).collect::<Vec<_>>();
         assert!(settled(&run(33.0, 34.0)).2 && !settled(&run(33.0, 36.0)).2 && !settled(&[]).2);
+    }
+
+    #[test]
+    fn a_wait_inside_our_call_is_paced_not_ours() {
+        let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / 1e6;
+        take(&OURS[Layer::Shader as usize]);
+        take(&PACED);
+        {
+            let _o = ours(Layer::Shader);
+            let _w = waiting();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        let (o, p) = (take(&OURS[Layer::Shader as usize]), take(&PACED));
+        assert!(o < 5.0 && p >= 30.0, "ours {o} ms, paced {p} ms");
+        let f = Frame { ms: 33.3, card: 0.4, ours: [0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], paced: 0.8, ..Default::default() };
+        assert_eq!(headline(&[f], Some(5.1)), "frame 33.3 ms = game 31.9 + ours 0.6 + paced wait 0.8; card 0.4, display 5.1");
     }
 }

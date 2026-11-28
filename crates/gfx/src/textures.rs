@@ -113,6 +113,7 @@ unsafe fn real_location(l: *const D3D12_TEXTURE_COPY_LOCATION) -> D3D12_TEXTURE_
 /// List slot 85: (dst LOCATION*, x, y, z, src LOCATION*, BOX* or NULL, u32 0), CopyTextureRegion
 /// with one trailing word.
 pub(crate) unsafe extern "system" fn list_copy_texture_region_85(this: *mut c_void, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX, _zero: u32) {
+    let _ours = crate::ours_at(115, "list_copy_texture_region_85");
     COPIES.hit();
     unsafe {
         let (d, s) = (real_location(dst), real_location(src));
@@ -129,6 +130,7 @@ pub(crate) unsafe extern "system" fn list_copy_texture_region_85(this: *mut c_vo
 // exe: X-463
 /// List slot 86: (dst, src, u32 0), CopyResource with one trailing word.
 pub(crate) unsafe extern "system" fn list_copy_resource_86(this: *mut c_void, dst: *mut c_void, src: *mut c_void, _zero: u32) {
+    let _ours = crate::ours_at(116, "list_copy_resource_86");
     WHOLE.hit();
     if pre(dst).parts.get().is_some() || pre(src).parts.get().is_some() {
         host::stop!("gfx: a whole-resource copy of a resource in parts");

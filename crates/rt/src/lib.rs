@@ -13,7 +13,7 @@ use windows::core::HRESULT;
 use windows::Win32::Graphics::Direct3D12::*;
 
 pub mod builder;
-pub use builder::{BatchedDesc2, Builder, GeometryEntry, Home, INSTANCE_ENTRY};
+pub use builder::{images, BatchedDesc2, Builder, GeometryEntry, Home, INSTANCE_ENTRY};
 
 static CURRENT: AtomicPtr<Mutex<Builder>> = AtomicPtr::new(std::ptr::null_mut());
 static KNOBS: host::Counter = host::Counter::new("rt: build option with no Direct3D 12 counterpart (64-bit Morton codes)");
@@ -35,6 +35,20 @@ pub fn mem_home(game: u64, bytes: u64) -> Option<u64> {
         return None;
     }
     Some(h.gpu)
+}
+
+static DEST_NOT_WRITABLE: host::Counter = host::Counter::new("rt: image destinations whose home is no buffer the card writes (unordered access, not a structure-only buffer) holding the whole image");
+
+/// The card address of `bytes` bytes at game destination `game` that a pass of ours writes (an
+/// image, `builder::images`): `mem`'s home holding them all as one buffer with unordered access.
+pub fn dest_home(game: u64, bytes: u64) -> Option<u64> {
+    let h = mem::home_covering(game, bytes, mem::Access::Write)?;
+    let f = unsafe { h.resource.GetDesc() }.Flags.0;
+    let ok = h.is_buffer() && h.contiguous >= bytes && f & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 && f & D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE.0 == 0;
+    if !ok {
+        DEST_NOT_WRITABLE.hit();
+    }
+    ok.then_some(h.gpu)
 }
 
 fn with<R>(f: impl FnOnce(&mut Builder) -> R) -> R {
@@ -119,7 +133,9 @@ unsafe extern "system" fn prebuild(this: *mut c_void, inputs: *const D3D12_BUILD
 }
 
 unsafe extern "system" fn copy(this: *mut c_void, game_list: *mut c_void, dest: u64, src: u64, mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) {
-    at::copy(this, &list(game_list), dest, src, mode);
+    if at::copy(this, &list(game_list), dest, src, mode) {
+        gfx::restore_compute(game_list);
+    }
     release(this);
 }
 
@@ -127,7 +143,10 @@ unsafe extern "system" fn rehydrate(this: *mut c_void, game_list: *mut c_void, c
     if count == 0 || descs.is_null() {
         return HRESULT(0);
     }
-    let hr = at::rehydrate(this, &list(game_list), std::slice::from_raw_parts(descs, count as usize), blobs, &mem_home);
+    let (hr, changed) = at::rehydrate(this, &list(game_list), std::slice::from_raw_parts(descs, count as usize), blobs, &mem_home);
+    if changed {
+        gfx::restore_compute(game_list);
+    }
     release(this);
     hr
 }
@@ -151,10 +170,12 @@ pub mod at {
     pub unsafe fn build(this: *mut c_void, list: &ID3D12GraphicsCommandList4, descs: &[BatchedDesc2], home: Home) -> bool {
         this_builder(this).build_batched(list, descs, home)
     }
-    pub unsafe fn copy(this: *mut c_void, list: &ID3D12GraphicsCommandList4, dest: u64, src: u64, mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) {
+    /// One copy; true when the list's compute state must be put back.
+    pub unsafe fn copy(this: *mut c_void, list: &ID3D12GraphicsCommandList4, dest: u64, src: u64, mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) -> bool {
         this_builder(this).copy(list, dest, src, mode)
     }
-    pub unsafe fn rehydrate(this: *mut c_void, list: &ID3D12GraphicsCommandList4, descs: &[D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC], blobs: *const u64, home: Home) -> HRESULT {
+    /// One rehydrate call: its result, and whether the list's compute state must be put back.
+    pub unsafe fn rehydrate(this: *mut c_void, list: &ID3D12GraphicsCommandList4, descs: &[D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC], blobs: *const u64, home: Home) -> (HRESULT, bool) {
         this_builder(this).rehydrate(list, descs, blobs, home)
     }
 }
