@@ -39,6 +39,7 @@ mod pcrange;
 mod programs;
 mod roots;
 mod stamps;
+mod states;
 mod textures;
 mod twin;
 mod uses;
@@ -121,6 +122,8 @@ unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D1
     if bad {
         DEBUG_ERRORS.hit();
         LAST_DEBUG_ERROR.with(|e| *e.borrow_mut() = format!("{}: {text}", id.0));
+        #[cfg(test)]
+        states::ERROR_TEXTS.lock().unwrap().push(format!("{}: {text}", id.0));
     }
     if sev == D3D12_MESSAGE_SEVERITY_WARNING {
         DEBUG_WARNINGS.hit();
@@ -766,9 +769,8 @@ struct Pre {
     pending: AtomicBool,
     /// Compute pipelines: lane D's bounded form (DispatchX in threads, a partial last group).
     bounded: OnceLock<Arc<engine::Bounded>>,
-    /// Buffers made with a legacy state: the last legacy state gfx gave them, plus one (0: none
-    /// known: made with a layout, or not a buffer of ours).
-    legacy: AtomicU32,
+    /// Lists: the buffers used so far and the state the debug layer holds for each (states.rs).
+    bufs: Mutex<states::Bufs>,
     /// Pipelines: the game's description's key (pipelib::game_*_key; 0: none).
     game_key: OnceLock<u128>,
     /// Pipelines: a list has bound it this run.
@@ -876,11 +878,6 @@ unsafe fn give<T: Interface>(kind: Kind, r: windows::core::Result<T>, out: *mut 
             failed!(e.code())
         }
     }
-}
-
-/// A buffer's legacy state as gfx last set it (None: not tracked).
-pub(crate) fn legacy_state(o: *mut c_void) -> Option<i32> {
-    (kind_of(o) == Some(Kind::Resource)).then(|| pre(o).legacy.load(Relaxed)).filter(|&s| s != 0).map(|s| (s - 1) as i32)
 }
 
 /// A legacy transition of the whole of `real` on the PC list `(v, r)`.
@@ -2603,9 +2600,6 @@ unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const 
     let res = unsafe { ID3D12Resource::from_raw(real) };
     let o = wrap(Kind::Resource, res.clone());
     let _ = pre(o as *mut c_void).game_desc.set(game);
-    if pd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && unsafe { (*props).Type } == D3D12_HEAP_TYPE_DEFAULT {
-        pre(o as *mut c_void).legacy.store(state.0 as u32 + 1, Relaxed);
-    }
     // A texture made in a legacy state is in that state's layout until the first barrier.
     if pd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
         pre(o as *mut c_void).layout.store((layout_of_state(state.0).0 as u32).wrapping_add(1), Relaxed);
@@ -4121,8 +4115,8 @@ fn resolve_stamps(this: *mut c_void) {
         unsafe { (v.ResolveQueryData)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, 0, s.outs.len() as u32, s.back.as_raw(), 0) };
         for (i, res, off) in &s.gpu {
             unsafe {
+                states::write(this, res.as_raw(), D3D12_RESOURCE_STATE_COPY_DEST.0);
                 (v.ResolveQueryData)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, *i, 1, res.as_raw(), *off);
-                copied_into(v, r, std::ptr::null_mut(), res.as_raw());
             }
         }
     }
@@ -5230,6 +5224,7 @@ unsafe extern "system" fn list_close(this: *mut c_void) -> HRESULT {
     let _ours = crate::ours_at(57, "list_close");
     cursor_unmoved(this);
     resolve_stamps(this);
+    states::close(this);
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.Close)(r)
@@ -5238,6 +5233,7 @@ unsafe extern "system" fn list_close(this: *mut c_void) -> HRESULT {
 unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipeline: *mut c_void) -> HRESULT {
     let _ours = crate::ours_at(58, "list_reset");
     host::frames::issuing();
+    states::reset(this);
     // A submission of this list still on a queue worker must reach the real queue first (a real
     // list may be reset only once executed). A wait of ours, metered.
     // A submission of this list still held on a queue worker keeps the PC list it was recorded
@@ -6102,9 +6098,8 @@ unsafe extern "system" fn list_resolve_query(this: *mut c_void, heap: *mut c_voi
     unsafe {
         let (v, r) = pc::<List>(this);
         let Some(ty) = pcrange::query_type(ty) else { return };
-        let back = copying_into(v, r, dst, d);
+        states::write(this, d, D3D12_RESOURCE_STATE_COPY_DEST.0);
         (v.ResolveQueryData)(r, real_of(heap), ty, start, n, d, doff);
-        copied_back(v, r, dst, d, back);
     }
 }
 // exe: X-462
@@ -6228,45 +6223,6 @@ unsafe extern "system" fn list_slot128(_this: *mut c_void, rec: *const [u32; 2])
     }
 }
 
-static COPY_DEST_BACK: host::Counter = host::Counter::new("gfx: buffers returned to COMMON after a copy into them (so later uses in the list promote afresh)");
-
-/// A copy-class write (a copy or a query resolve) into game resource `game` (real `real`), just
-/// recorded: a buffer whose state gfx does not track goes back to the common state at once. The
-/// PC promotes a common buffer to the copy-destination state at the write and keeps it there for
-/// the rest of the list, so a later read in the same list (indirect arguments, a view, a copy
-/// source) is refused: ERROR 538's class (the console needs no barrier there).
-static COPY_DEST_MOVED: host::Counter = host::Counter::new("gfx: copies into a buffer the game keeps in a state that is not a copy destination (moved there for the copy and back: the console needs no barrier)");
-
-/// Before a copy-class write into the buffer `game`/`real`: a buffer whose state the game tracks
-/// and that is not a copy destination there (the game keeps its indirect-argument buffer in that
-/// state and copies its records in with no barrier, as the console allows: ERROR 538, and the
-/// refused copy leaves the arguments stale, gate6u2) is moved to the copy state for the write.
-/// The state to give back to `copied_back`.
-pub(crate) unsafe fn copying_into(v: &<List as Interface>::Vtable, r: *mut c_void, game: *mut c_void, real: *mut c_void) -> Option<i32> {
-    let s = legacy_state(game).filter(|&s| s != 0 && s & D3D12_RESOURCE_STATE_COPY_DEST.0 == 0)?;
-    if unsafe { ID3D12Resource::from_raw_borrowed(&real) }.is_none_or(|x| unsafe { x.GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-        return None;
-    }
-    COPY_DEST_MOVED.hit();
-    unsafe { legacy_transition(v, r, real, s, D3D12_RESOURCE_STATE_COPY_DEST.0) };
-    Some(s)
-}
-
-/// After the write: back to the state `copying_into` moved it from, or `copied_into`'s rule.
-pub(crate) unsafe fn copied_back(v: &<List as Interface>::Vtable, r: *mut c_void, game: *mut c_void, real: *mut c_void, back: Option<i32>) {
-    match back {
-        Some(s) => unsafe { legacy_transition(v, r, real, D3D12_RESOURCE_STATE_COPY_DEST.0, s) },
-        None => unsafe { copied_into(v, r, game, real) },
-    }
-}
-
-pub(crate) unsafe fn copied_into(v: &<List as Interface>::Vtable, r: *mut c_void, game: *mut c_void, real: *mut c_void) {
-    if legacy_state(game).is_some() || unsafe { ID3D12Resource::from_raw_borrowed(&real) }.is_none_or(|x| unsafe { x.GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-        return;
-    }
-    COPY_DEST_BACK.hit();
-    unsafe { legacy_transition(v, r, real, D3D12_RESOURCE_STATE_COPY_DEST.0, D3D12_RESOURCE_STATE_COMMON.0) };
-}
 unsafe extern "system" fn list_copy_buffer_region(this: *mut c_void, dst: *mut c_void, dst_off: u64, src: *mut c_void, src_off: u64, n: u64) {
     let _ours = crate::ours_at(78, "list_copy_buffer_region");
     still_home(dst, "a buffer copy into");
@@ -6279,15 +6235,12 @@ unsafe extern "system" fn list_copy_buffer_region(this: *mut c_void, dst: *mut c
             let (d, doff, dl) = part_at(dst, dst_off + done);
             let (s, soff, sl) = part_at(src, src_off + done);
             let k = n.min(dl).min(sl);
-            let back = copying_into(v, r, dst, d);
+            // The game copies its indirect records into the pool and executes from it with no
+            // barrier, as the console allows (gate5i to gate6w2: errors 538 and 527): the states
+            // the debug layer holds, from the one model.
+            states::read(this, s, D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+            states::write(this, d, D3D12_RESOURCE_STATE_COPY_DEST.0);
             (v.CopyBufferRegion)(r, d, doff, s, soff, k);
-            // The PC promotes a COMMON buffer to the copy-destination state at this copy and keeps
-            // it there for the rest of the list, so any later read of it in the same list (as
-            // indirect arguments, a view, a copy source) is refused: ERROR 538 at the world's door
-            // (gate5i to gate5v: the game copies its indirect records into the pool and executes
-            // from it, with no barrier, as the console allows). Back to COMMON at once, for every
-            // buffer whose state gfx does not itself track, so each later use promotes afresh.
-            copied_back(v, r, dst, d, back);
 
             done += k;
             n -= k;
@@ -6319,10 +6272,10 @@ unsafe extern "system" fn list_copy_texture_region(this: *mut c_void, dst: *cons
             return;
         }
         let (v, r) = pc::<List>(this);
-        let (dg, dr) = (*(dst as *const *mut c_void), d.pResource.as_ref().map_or(std::ptr::null_mut(), |p| p.as_raw()));
-        let back = copying_into(v, r, dg, dr);
+        let raw = |l: &D3D12_TEXTURE_COPY_LOCATION| l.pResource.as_ref().map_or(std::ptr::null_mut(), |p| p.as_raw());
+        states::read(this, raw(&s), D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+        states::write(this, raw(&d), D3D12_RESOURCE_STATE_COPY_DEST.0);
         (v.CopyTextureRegion)(r, &d, x, y, z, &s, bx);
-        copied_back(v, r, dg, dr, back);
     }
 }
 unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void, src: *mut c_void) {
@@ -6337,9 +6290,9 @@ unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void
             return;
         }
         let (v, r) = pc::<List>(this);
-        let back = copying_into(v, r, dst, real_of(dst));
+        states::read(this, real_of(src), D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+        states::write(this, real_of(dst), D3D12_RESOURCE_STATE_COPY_DEST.0);
         (v.CopyResource)(r, real_of(dst), real_of(src));
-        copied_back(v, r, dst, real_of(dst), back);
     }
 }
 // exe: X-699 (list slot 19, +0x98)
@@ -6434,9 +6387,8 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
         still_home(unsafe { *((b as *const u8).add(32 * k + 8) as *const *mut c_void) }, "a barrier");
     }
     // A barrier is 32 bytes: type, flags, then resource pointers at 8 (and 16 for aliasing).
-    // A split resource's barrier is one per part: a UAV barrier goes to every part (shaders write
-    // the in-place parts too); a transition only to card parts, as the others are processor-visible
-    // heaps' buffers shared with other resources, which keep their one state.
+    // A split resource's barrier is one per part, a UAV barrier or a transition: each part is a
+    // buffer with one state in the model (states.rs), its home's for a window of one.
     let mut raw: Vec<[usize; 4]> = Vec::with_capacity(n as usize);
     for &w in unsafe { std::slice::from_raw_parts(b as *const [usize; 4], n as usize) } {
         let mut w = w;
@@ -6445,9 +6397,6 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
         if w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION.0 as u32 {
             w[2] = w[2] & 0xffff_ffff | (pcrange::state((w[2] >> 32) as i32) as u32 as usize) << 32;
             w[3] = w[3] & !0xffff_ffff | pcrange::state(w[3] as u32 as i32) as u32 as usize;
-            if kind_of(w[1] as *mut c_void) == Some(Kind::Resource) && pre(w[1] as *mut c_void).legacy.load(Relaxed) != 0 {
-                pre(w[1] as *mut c_void).legacy.store(w[3] as u32 + 1, Relaxed);
-            }
         }
         let aliasing = w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_ALIASING.0 as u32;
         if aliasing && (is_split(w[1] as *mut c_void) || is_split(w[2] as *mut c_void)) {
@@ -6460,13 +6409,25 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
         }
         if !aliasing && is_split(w[1] as *mut c_void) {
             let uav = w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_UAV.0 as u32;
-            for p in pre(w[1] as *mut c_void).parts.get().unwrap().iter().filter(|p| p.card || uav) {
+            // (A part on an upload heap keeps GENERIC_READ for life: no transition there.)
+            for p in pre(w[1] as *mut c_void).parts.get().unwrap().iter().filter(|p| p.card || uav || states::holds(this, p.res.as_raw())) {
                 w[1] = p.res.as_raw() as usize;
+                if !uav {
+                    let Some(b) = states::game_transition(this, w[1] as *mut c_void, (w[2] >> 32) as u32 as i32, w[3] as u32 as i32) else { continue };
+                    w[2] = w[2] & 0xffff_ffff | (b as u32 as usize) << 32;
+                }
                 raw.push(w);
             }
             continue;
         }
+        let game_buffer = kind_of(w[1] as *mut c_void) == Some(Kind::Resource) && pre(w[1] as *mut c_void).game_desc.get().is_some_and(|d| d.0.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
         w[1] = real_of(w[1] as *mut c_void) as usize;
+        // A buffer's transition from the state the debug layer holds for it (states.rs): the
+        // game's before-state is about its own window; the home has one state.
+        if game_buffer && w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION.0 as u32 {
+            let Some(b) = states::game_transition(this, w[1] as *mut c_void, (w[2] >> 32) as u32 as i32, w[3] as u32 as i32) else { continue };
+            w[2] = w[2] & 0xffff_ffff | (b as u32 as usize) << 32;
+        }
         if aliasing {
             // Most of ours are committed resources, which the PC refuses in an aliasing barrier
             // (Close fails): the barrier for every resource instead.

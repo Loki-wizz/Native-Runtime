@@ -2005,7 +2005,7 @@ fn world(timing: bool) {
     // ExecuteIndirect from a card buffer the game made in the copy state and copied its records
     // into (no barrier: the console needs none; the PC refused it, ERROR 538 in gate5i).
     let ab = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf(256, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST);
-    let moved = indirect::ARGUMENT_STATES.get();
+    let counts = crate::states::counts();
     open();
     call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)].as_ptr());
     call!(list, 15, fn(P, u64, P, u64, u64), ab, 0, args, 48, 12);
@@ -2018,27 +2018,23 @@ fn world(timing: bool) {
     // The same from a buffer gfx does not track the state of (gate5v's ERROR 538: the write-only
     // pool's opened buffer, a window of a home, resting in the common state), copied into and
     // executed from in the same list.
-    // Made in the common state (slot 27), its tracked state then dropped: what mem's pool buffer is to gfx.
     let pool = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf(65536, uav), D3D12_RESOURCE_STATE_COMMON);
-    pre(pool).legacy.store(0, Relaxed);
-    assert!(legacy_state(pool).is_none());
-    let back = COPY_DEST_BACK.get();
-    let arguments_back = indirect::ARGUMENTS_BACK.get();
     call!(list, 15, fn(P, u64, P, u64, u64), pool, 0x100, args, 48, 12);
     set(56, 1200);
     call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, pool, 0x100, std::ptr::null_mut(), 0);
-    assert!(COPY_DEST_BACK.get() > back, "back to the common state after the copy into it");
     // Copied into again after the call, in the same list (gate6a's ERROR 538 and 527: the call
     // had promoted it to the indirect-argument state, which a copy may not write), and executed
     // from once more.
-    assert_eq!(indirect::ARGUMENTS_BACK.get(), arguments_back + 1, "back to the common state after the call");
     call!(list, 15, fn(P, u64, P, u64, u64), pool, 0x100, args, 48, 12);
     call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, pool, 0x100, std::ptr::null_mut(), 0);
     call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)].as_ptr());
     call!(list, 86, fn(P, P, u32), rb_out, out, 0);
     submit(4);
     wait(4);
-    assert_eq!(indirect::ARGUMENT_STATES.get(), moved + 2, "the argument and the count buffer");
+    // The argument and count buffers moved from the copy state to the indirect one (2), the pool
+    // the same twice, and once to the copy state between.
+    let now = crate::states::counts();
+    assert!(now[1] >= counts[1] + 4 && now[0] >= counts[0] + 1, "{counts:?} -> {now:?}");
     assert_eq!(read(rb_out, 64)[52..60], [1100, 1101, 1102, 1103, 1200, 1201, 1202, 1203], "dispatched from the copied records");
 
     // ERROR 1334's class: a texture's creation layout is its recorded layout until its first
@@ -2391,9 +2387,164 @@ fn world(timing: bool) {
         assert!(TALLIED[k].get() >= least, "{}: {}", TALLIED[k].name, TALLIED[k].get());
     }
 
+    states_on_homes(StatesKit { dev, dev12: &dev12, list, queue, fence, sigs: &sigs, args, out, rb_out, cpipe, vpipe, wait: &wait, read: &read, open: &open, compute_binds: &compute_binds, buf: &buf });
+
     if debug_layer_on() {
         assert_eq!(debug_errors(), errors_before, "no debug-layer errors");
     }
+}
+
+/// What `world` hands the resource-state tests (lane S).
+struct StatesKit<'a> {
+    dev: P,
+    dev12: &'a ID3D12Device,
+    list: P,
+    queue: P,
+    fence: P,
+    sigs: &'a [P],
+    args: P,
+    out: P,
+    rb_out: P,
+    cpipe: P,
+    vpipe: P,
+    wait: &'a dyn Fn(u64),
+    read: &'a dyn Fn(P, usize) -> Vec<u32>,
+    open: &'a dyn Fn(),
+    compute_binds: &'a dyn Fn(u32),
+    buf: &'a dyn Fn(u64, D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC,
+}
+
+/// Lane S: buffers that are windows of one home (one real resource), as the game's are, used
+/// the ways the run's errors 527 and 538 came from. Every list starts its buffers in COMMON
+/// (the debug layer's own model: a buffer decays to COMMON at the end of each
+/// ExecuteCommandLists, whatever it was made in), so each case is one submission.
+fn states_on_homes(k: StatesKit) {
+    let StatesKit { dev, dev12, list, queue, fence, sigs, args, out, rb_out, cpipe, vpipe, wait, read, open, compute_binds, buf } = k;
+    let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let e0 = debug_errors();
+    let c0 = crate::states::counts();
+    let texts = || crate::states::ERROR_TEXTS.lock().unwrap().iter().map(|t| t.chars().take(300).collect::<String>()).collect::<Vec<_>>();
+    crate::states::ERROR_TEXTS.lock().unwrap().clear();
+    // The home: game memory opened for the card as a heap with one buffer over it, as mem's
+    // `buffer_over` makes the write-only pool's (a custom heap: today's "promotes" guess says no),
+    // and three game buffers made inside it (slot 133).
+    let len = 1usize << 16;
+    let mem_at = unsafe { windows::Win32::System::Memory::VirtualAlloc(None, len, windows::Win32::System::Memory::MEM_RESERVE | windows::Win32::System::Memory::MEM_COMMIT, windows::Win32::System::Memory::PAGE_READWRITE) };
+    let heap: ID3D12Heap = unsafe { dev12.cast::<ID3D12Device3>().unwrap().OpenExistingHeapFromAddress(mem_at) }.expect("game memory opened as a heap");
+    let home: ID3D12Resource = {
+        let d = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | uav, ..buf(len as u64, uav) };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev12.CreatePlacedResource(&heap, 0, &d, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let home_va = 0x5300_0000_0000usize;
+    mem::set_home(home_va, len, &home, 0);
+    let window = |off: usize| {
+        let d = buf(256, uav);
+        let d1 = D3D12_RESOURCE_DESC1 { Dimension: d.Dimension, Width: d.Width, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: d.SampleDesc, Layout: d.Layout, Flags: d.Flags, ..Default::default() };
+        let mut o: P = std::ptr::null_mut();
+        assert!(call!(dev, 133, fn(u64, *const D3D12_RESOURCE_DESC1, i32, *const c_void, *const GUID, *mut P) -> HRESULT, (home_va + off) as u64, &d1, -1, std::ptr::null(), &NO_IID, &mut o).is_ok());
+        assert_eq!(real_of(o), home.as_raw(), "a window of the home");
+        o
+    };
+    let (w1, w2, w3) = (window(0x100), window(0x1000), window(0x2000));
+    // A buffer the game tracks the state of (slot 27), made in the copy state.
+    let tracked = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf(256, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST);
+    // A second list for a submission of two.
+    let (mut alloc2, mut list2): (P, P) = (std::ptr::null_mut(), std::ptr::null_mut());
+    assert!(call!(dev, 9, fn(u32, *const GUID, *mut P) -> HRESULT, 0, &NO_IID, &mut alloc2).is_ok());
+    assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[0u32, 2, 1, 0], alloc2, std::ptr::null_mut(), &NO_IID, &mut list2).is_ok());
+    assert!(call!(list2, 9, fn() -> HRESULT,).is_ok());
+    let set = |base: u32, tag: u32| call!(list, 39, fn(u32, u32, *const u32, u32), 0, 2, [base, tag].as_ptr(), 0);
+    let copy_in = |l: P, dst: P| call!(l, 15, fn(P, u64, P, u64, u64), dst, 0, args, 48, 12);
+    let ei = |dst: P, base: u32, tag: u32| {
+        set(base, tag);
+        call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, dst, 0, std::ptr::null_mut(), 0);
+    };
+    let out_back = |l: P| {
+        call!(l, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)].as_ptr());
+        call!(l, 86, fn(P, P, u32), rb_out, out, 0);
+    };
+    let run = |lists: &[P], value: u64| {
+        for &l in lists {
+            assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
+        }
+        call!(queue, 35, fn(u32, *const P, u64, u32), lists.len() as u32, lists.as_ptr(), 0, 0);
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, value).is_ok());
+        wait(value);
+    };
+
+    // 1. Copy, ExecuteIndirect, copy, ExecuteIndirect in one list, on a window of the home and on
+    //    the tracked buffer; then a second list in the same submission copies into both again
+    //    (gate6w2's 538 and 527: the home promoted to the indirect-argument state by the call, a
+    //    copy into it later in the submission).
+    open();
+    call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)].as_ptr());
+    compute_binds(0);
+    copy_in(list, w1);
+    ei(w1, 0, 1400);
+    copy_in(list, w1);
+    ei(w1, 4, 1500);
+    copy_in(list, tracked);
+    ei(tracked, 8, 1600);
+    copy_in(list, tracked);
+    ei(tracked, 12, 1700);
+    assert!(call!(alloc2, 8, fn() -> HRESULT,).is_ok());
+    assert!(call!(list2, 10, fn(P, P) -> HRESULT, alloc2, std::ptr::null_mut()).is_ok());
+    copy_in(list2, w1);
+    copy_in(list2, tracked);
+    out_back(list2);
+    run(&[list, list2], 20);
+    assert_eq!(read(rb_out, 16)[0..16], [1400, 1401, 1402, 1403, 1500, 1501, 1502, 1503, 1600, 1601, 1602, 1603, 1700, 1701, 1702, 1703], "dispatched from the copied records");
+    let e1 = debug_errors();
+    let c1 = crate::states::counts();
+    // The model moved them (not a quiet zero): reads after the copies, writes after the calls,
+    // both buffers back to COMMON at list A's close and again at list B's.
+    assert!(c1[1] >= c0[1] + 4 && c1[0] >= c0[0] + 2 && c1[4] >= c0[4] + 4, "{c0:?} -> {c1:?}");
+    println!("states 1 (copy, indirect, copy, indirect; a second list copies again): {} errors {:?}", e1 - e0, texts());
+
+    // 2. A root UAV write into the home (a dispatch), then an index read of the same bytes (a draw).
+    open();
+    call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)].as_ptr());
+    compute_binds(0);
+    call!(list, 45, fn(u32, u64), 2, (home_va + 0x2000) as u64);
+    set(0, 0);
+    call!(list, 14, fn(u32, u32, u32), 1, 1, 1);
+    call!(list, 25, fn(P), vpipe);
+    call!(list, 20, fn(D3D_PRIMITIVE_TOPOLOGY), D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    call!(list, 46, fn(u32, u64), 2, call!(out, 11, fn() -> u64,));
+    call!(list, 40, fn(u32, u32, *const u32, u32), 0, 2, [48u32, 1800].as_ptr(), 0);
+    let ibv = D3D12_INDEX_BUFFER_VIEW { BufferLocation: (home_va + 0x2000) as u64, SizeInBytes: 12, Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT };
+    call!(list, 47, fn(*const D3D12_INDEX_BUFFER_VIEW), &ibv);
+    call!(list, 13, fn(u32, u32, u32, i32, u32), 3, 1, 0, 0, 0);
+    out_back(list);
+    run(&[list], 21);
+    assert_eq!(read(rb_out, 51)[48..51], [1800, 1801, 1802], "drawn with the indices the dispatch wrote");
+    let e2 = debug_errors();
+    println!("states 2 (a root UAV write, then an index read of the same home): {} errors {:?}", e2 - e1, texts());
+    let _ = (w3, cpipe);
+
+    // 3. The game's legacy barriers on a window of the home, after another window of it was used:
+    //    the home has one state, and the game's before-state is about its window only.
+    open();
+    call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)].as_ptr());
+    compute_binds(0);
+    copy_in(list, w2);
+    ei(w2, 16, 1900);
+    copy_in(list, w1);
+    call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(w1, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)].as_ptr());
+    ei(w1, 20, 2000);
+    call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(w1, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST)].as_ptr());
+    copy_in(list, w1);
+    out_back(list);
+    run(&[list], 22);
+    assert_eq!(read(rb_out, 24)[16..24], [1900, 1901, 1902, 1903, 2000, 2001, 2002, 2003], "dispatched from both windows");
+    let e3 = debug_errors();
+    let c3 = crate::states::counts();
+    assert!(c3[2] >= c1[2] + 2, "the game's two transitions on the window sent from the home's state: {c1:?} -> {c3:?}");
+    println!("states 3 (the game's legacy barriers on a window of the home): {} errors {:?}", e3 - e2, texts());
+    mem::clear_home(home_va, 1);
+    assert_eq!((e1 - e0, e2 - e1, e3 - e2), (0, 0, 0), "debug-layer errors in the state cases: {:?}", texts());
 }
 
 /// Lane D's bounded (.tc) compute forms from an engine cache, made on WARP with the root

@@ -17,7 +17,7 @@
 //! dispatch; nothing of the argument buffer is read.
 
 use std::ffi::c_void;
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT};
+use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
 
 /// What a signature's one argument is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,8 +49,6 @@ impl Shape {
 /// The game's signatures: object -> (shape, stride).
 
 pub(crate) static CALLS: host::Counter = host::Counter::new("gfx: ExecuteIndirect calls");
-pub(crate) static ARGUMENT_STATES: host::Counter = host::Counter::new("gfx: ExecuteIndirect argument buffers moved to the indirect-argument state for the call (their legacy state was another)");
-pub(crate) static ARGUMENTS_BACK: host::Counter = host::Counter::new("gfx: ExecuteIndirect argument and count buffers in the common state returned to it after the call (so a later copy into them in the submission promotes afresh)");
 static BIG_COUNTS: host::Counter = host::Counter::new("gfx: ExecuteIndirect calls with more commands than the console's 65,535 (named in the log)");
 static CONSOLE69: host::Counter =host::Counter::new("gfx: ExecuteIndirect with the console 0x69 signature (answered as a dispatch)");
 
@@ -119,56 +117,15 @@ pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void
         // Engine runs: the root arguments on the PC list, as at a direct mesh dispatch or dispatch.
         crate::engine_apply(this, shape != Shape::Mesh);
     }
-    // An argument buffer in a legacy state other than indirect arguments (the game made it in
-    // the copy state and copies its records in; the console needs no barrier, the PC refuses:
-    // ERROR 538, gate5i): moved there for the call and back after.
-    // The count buffer the same (the PC reads it as an indirect argument too).
-    let away = |o: *mut c_void| crate::legacy_state(o).filter(|&s| s != 0 && s & D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0 == 0);
-    let moved = away(args);
-    let count_moved = (!count.is_null() && c != a).then(|| away(count)).flatten();
+    // The argument and count buffers are read as indirect arguments: from the state the debug
+    // layer holds for them (states.rs; the game copies its records in with no barrier, as the
+    // console allows: errors 538 and 527, gate5i to gate6w2).
+    crate::states::read(this, a, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0);
+    crate::states::read(this, c, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0);
     unsafe {
         let (v, r) = crate::pc::<crate::List>(this);
-        for (res, m) in [(a, moved), (c, count_moved)] {
-            if let Some(s) = m {
-                ARGUMENT_STATES.hit();
-                crate::legacy_transition(v, r, res, s, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0);
-            }
-        }
         (v.ExecuteIndirect)(r, crate::real_of(sig), max, a, a_off, c, c_off);
-        static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if crate::first(&SEEN, 12) {
-            host::log!("gfx: ExecuteIndirect: args object {args:p} real {a:p} (tracked state {:?}, promotes {}), count object {count:p} real {c:p} (tracked state {:?}), max {max}", crate::legacy_state(args), promotes(a), crate::legacy_state(count));
-        }
-        for (game, res, m) in [(args, a, moved), (count, c, count_moved)] {
-            if let Some(s) = m {
-                crate::legacy_transition(v, r, res, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0, s);
-            } else if !res.is_null() && (game == args || c != a) && crate::legacy_state(game).is_none_or(|s| s == 0) && promotes(res) {
-                // (Also a buffer with no game object behind it: gate6v2 still had ERROR 538 on a
-                // buffer the call had promoted, and nothing returned it.)
-                // In the common state (untracked, or tracked as common), the call promoted it to
-                // the indirect-argument state, where it stays to the end of the ExecuteCommandLists:
-                // a later copy into it in the same submission is refused (ERROR 538, gate6a) and
-                // copied_into's COPY_DEST before-state no longer matches (527). Back to common at
-                // once, so its next use promotes afresh, as copied_into does after a copy.
-                // ponytail: assumes the call was its only read since it was last common; a buffer
-                // also promoted to another read state in this submission would make this a 527.
-                ARGUMENTS_BACK.hit();
-                crate::legacy_transition(v, r, res, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0, D3D12_RESOURCE_STATE_COMMON.0);
-            }
-        }
     }
-}
-
-/// Whether an untracked buffer rests in the common state: one in a default or GPU-upload heap,
-/// or reserved (no heap properties), which every creation path but slot 27's makes common (slot
-/// 27's default-heap buffers are tracked). An upload heap's is GENERIC_READ and a read-back
-/// heap's COPY_DEST for life; a custom heap's untracked creation state is not known.
-fn promotes(real: *mut c_void) -> bool {
-    use windows::Win32::Graphics::Direct3D12::*;
-    use windows::core::Interface;
-    let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&real) }) else { return false };
-    let (mut p, mut f) = (D3D12_HEAP_PROPERTIES::default(), D3D12_HEAP_FLAGS::default());
-    unsafe { r.GetHeapProperties(Some(&mut p), Some(&mut f)) }.is_err() || matches!(p.Type, D3D12_HEAP_TYPE_DEFAULT | D3D12_HEAP_TYPE_GPU_UPLOAD)
 }
 
 #[cfg(test)]

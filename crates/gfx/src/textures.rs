@@ -123,8 +123,10 @@ pub(crate) unsafe extern "system" fn list_copy_texture_region_85(this: *mut c_vo
         let (v, r) = pc::<List>(this);
         if let (Some(d), Some(s)) = (&d, &s) {
             if !crate::copy_unlike(d, s) {
+                let raw = |l: &D3D12_TEXTURE_COPY_LOCATION| l.pResource.as_ref().map_or(std::ptr::null_mut(), |p| windows::core::Interface::as_raw(p));
+                crate::states::read(this, raw(s), D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+                crate::states::write(this, raw(d), D3D12_RESOURCE_STATE_COPY_DEST.0);
                 (v.CopyTextureRegion)(r, d, x, y, z, s, bx);
-                crate::copied_into(v, r, *(dst as *const *mut c_void), d.pResource.as_ref().map_or(std::ptr::null_mut(), |p| windows::core::Interface::as_raw(p)));
             }
         }
         // The locations hold the real resources without a reference of their own.
@@ -158,9 +160,9 @@ pub(crate) unsafe extern "system" fn list_copy_resource_86(this: *mut c_void, ds
     }
     unsafe {
         let (v, r) = pc::<List>(this);
-        let back = crate::copying_into(v, r, dst, real_of(dst));
+        crate::states::read(this, real_of(src), D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+        crate::states::write(this, real_of(dst), D3D12_RESOURCE_STATE_COPY_DEST.0);
         (v.CopyResource)(r, real_of(dst), real_of(src));
-        crate::copied_back(v, r, dst, real_of(dst), back);
     }
 }
 
