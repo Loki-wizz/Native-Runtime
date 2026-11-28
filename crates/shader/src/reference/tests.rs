@@ -271,6 +271,29 @@ fn point_sampling_reads_texels_through_t_and_s_descriptors() {
     assert_eq!((d.wave.v[12][0], d.wave.v[12][1]), (b(1.0), b(0.0)), "0.3 < 96/255 passes, 0.4 does not");
 }
 
+#[test]
+fn bilinear_sampling_weights_four_texels_and_marks_the_result_filtered() {
+    let o = op(Enc::Mimg, "image_sample_lz");
+    let mut p = vec![0xf000_0000 | (o & 0x7f) << 18 | o >> 7 | 1 << 15 | 0b0001 << 8 | 1 << 3, 12 / 4 << 21 | 8 / 4 << 16 | 10 << 8];
+    p.push(sopp("s_endpgm", 0));
+    p.push(isa::S_CODE_END);
+    let mut w = Wave::new(32);
+    // T# as in the point test (4 x 2, 8_8_8_8_UNORM); S#: clamp both axes, mag and min bilinear.
+    let (wm1, hm1) = (3u32, 1u32);
+    w.s[8..12].copy_from_slice(&[0x80, 56 << 20 | (wm1 & 3) << 30, wm1 >> 2 | hm1 << 14 | 1 << 31, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 9 << 28]);
+    w.s[12..16].copy_from_slice(&[2 | 2 << 3, 0, 1 << 20 | 1 << 22, 0]);
+    let mut mem = Memory::default();
+    mem.map(0x8000, (0..8u32).flat_map(|t| [t as u8 * 16, 0, 0, 0xff]).collect());
+    // (0.5, 0.5): x = 1.5, y = 0.5, so texels (1, 0), (2, 0), (1, 1), (2, 1) a quarter each.
+    (w.v[0][0], w.v[1][0]) = (0.5f32.to_bits(), 0.5f32.to_bits());
+    let code = isa::decode(&p.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let d = run(&code, w, &mem, 100).unwrap();
+    let r = f32::from_bits(d.wave.v[10][0]);
+    assert!((r - 56.0 / 255.0).abs() < 1e-6, "(16 + 32 + 80 + 96) / 4 / 255, got {r}");
+    assert_eq!(d.wave.filtered[10] & 1, 1, "a filtered sample is marked");
+    assert_eq!(d.wave.approx[10] & 1, 0);
+}
+
 /// REF_TALLY=<program key>: which instructions of a program the reference refuses, run one at a
 /// time on an empty wave (memory refusals mean the instruction itself is executed).
 #[test]
