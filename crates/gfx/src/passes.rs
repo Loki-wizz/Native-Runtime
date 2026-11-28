@@ -157,6 +157,13 @@ pub(crate) struct Rec {
     pub(crate) census: crate::argcensus::Copies,
 }
 
+impl Rec {
+    /// The mark a call made now falls in (its index; the census ties each copy to it).
+    pub(crate) fn mark_now(&self) -> usize {
+        self.marks.len() - 1
+    }
+}
+
 impl Drop for Rec {
     fn drop(&mut self) {
         POOL.lock().unwrap_or_else(|e| e.into_inner()).append(&mut self.pages);
@@ -474,19 +481,21 @@ pub(crate) fn stall(prefix: &str, fence: Option<&ID3D12Fence>) -> Vec<Vec<u32>> 
             let passes: Vec<String> = rec.marks.iter().map(|m| format!("{} ({} draws, {} dispatches, {} indirect)", shown(m.pipeline), m.draws, m.dispatches, m.indirect)).collect();
             host::log!("{prefix}:   not finished by the card: signal {}: list {name} ran pipelines {}", s.value, if rec.times { passes.join(", ") } else { "(not timed)".into() });
             // Where the card is in this list (the progress marks).
+            let mut here = None;
             if rec.times {
                 let names = NAMES.try_lock().ok();
                 let at = match rec.reached() {
                     None => "not begun by the card".to_string(),
                     Some(None) => "done by the card".to_string(),
                     Some(Some((k, m))) => {
+                        here = Some(k);
                         let programs = names.as_ref().and_then(|n| n.as_ref()).and_then(|n| n.get(&m.pipeline)).map_or("", |s| s.as_str());
                         format!("THE CARD IS HERE: past mark {} of {}, in or after pipeline {} [{programs}] ({} draws, {} dispatches of {} groups, {} indirect)", k + 1, rec.marks.len(), shown(m.pipeline), m.draws, m.dispatches, m.groups, m.indirect)
                     }
                 };
                 host::log!("{prefix}:   card progress: signal {}: list {name}: {at}", s.value);
             }
-            seen.extend(crate::argcensus::peek(prefix, &rec.census));
+            seen.extend(crate::argcensus::peek(prefix, &rec.census, here));
         }
     }
     seen

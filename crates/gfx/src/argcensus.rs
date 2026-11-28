@@ -86,6 +86,11 @@ struct Sample {
     words: usize,
     at: At,
     late: bool,
+    /// The list's mark the call fell in (passes.rs), and whether it is one of a key's 8 samples
+    /// (logged when done); the rest are copied only for the stall report, which prints the ones
+    /// at the mark the card is in.
+    mark: usize,
+    logged: bool,
     /// Processor samples: the words as the submit found them (the processor's writes are done by
     /// then; the read when done may show a later frame's).
     at_submit: std::sync::OnceLock<Vec<u32>>,
@@ -144,10 +149,12 @@ fn state_of(real: *mut c_void) -> State {
     }
 }
 
-/// Whether a sample is read by the processor (the card cannot copy from the buffer): a
-/// read-back heap's, or a custom heap's with write-back pages.
+/// Whether a sample is read by the processor (the card cannot copy from the buffer): a read-back
+/// heap's only (it stays a copy destination). A custom heap's, write-back pages too, is copied by
+/// the card right before the call: arguments the card writes earlier in the submission are read
+/// as the call reads them, not as the memory held them at submit (lane I2 round 3).
 fn by_processor(state: State) -> bool {
-    matches!(state, State::Readback) || matches!(state, State::Custom(c) if c == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK.0)
+    matches!(state, State::Readback)
 }
 
 /// Past what the PC takes: a group count over 65,535 a side or 2^22 in all, a vertex or index
@@ -187,7 +194,8 @@ unsafe fn census(list: *mut c_void, sites: [usize; 2], kind: Shape, real: *mut c
             true
         }
     };
-    if !take {
+    // (Past a key's 8 samples, with pass times on: still copied by the card, for the stall report.)
+    if !take && (by_processor(key.state) || !crate::passes::times_on()) {
         return;
     }
     let words = match kind {
@@ -210,10 +218,10 @@ unsafe fn census(list: *mut c_void, sites: [usize; 2], kind: Shape, real: *mut c
             unsafe { (v.CopyBufferRegion)(r, dst, at, real, off, words as u64 * 4) };
             At::Card(page, at)
         };
-        rec.census.samples.push(Sample { key, words, at, late, at_submit: Default::default() });
+        rec.census.samples.push(Sample { key, words, at, late, mark: rec.mark_now(), logged: take, at_submit: Default::default() });
         Some(())
     });
-    if taken.flatten().is_none() {
+    if taken.flatten().is_none() && take {
         UNREAD.hit();
     }
 }
@@ -266,6 +274,11 @@ fn words(c: &Copies, s: &Sample) -> Option<(Vec<u32>, String)> {
     }
 }
 
+/// A sample in the stall report: a logged one, or any at the mark the card is in.
+fn shown(logged: bool, mark: usize, here: Option<usize>) -> bool {
+    logged || Some(mark) == here
+}
+
 fn line(s: &Sample, w: &[u32], big: bool, tail: &str) -> String {
     format!(
         "gfx: indirect args: site {} (from {}) kind {:?} state {}: {w:?}{}{}{tail}",
@@ -284,7 +297,7 @@ pub(crate) fn done(c: &Copies, quiet: bool) {
         return;
     }
     let mut g = if quiet { ROWS.try_lock().ok() } else { Some(ROWS.lock().unwrap()) };
-    for s in &c.samples {
+    for s in c.samples.iter().filter(|s| s.logged) {
         let Some((w, tail)) = words(c, s) else {
             UNREAD.hit();
             continue;
@@ -307,13 +320,15 @@ pub(crate) fn done(c: &Copies, quiet: bool) {
 /// The stall report: a record whose submission the card has not finished, its samples as the card
 /// has left them (a copy sits right before its call, so the call the card is in has its arguments
 /// read; one the card has not reached reads zero). Nothing is consumed; no lock is taken.
-/// Returns the words read.
-pub(crate) fn peek(prefix: &str, c: &Copies) -> Vec<Vec<u32>> {
+/// `here`: the mark the card is in (passes.rs), whose every call's arguments are printed, sampled
+/// or not. Returns the words read.
+pub(crate) fn peek(prefix: &str, c: &Copies, here: Option<usize>) -> Vec<Vec<u32>> {
     let mut all = Vec::new();
-    for s in &c.samples {
+    for s in c.samples.iter().filter(|s| shown(s.logged, s.mark, here)) {
         if let Some((w, tail)) = words(c, s) {
             let big = huge(s.key.kind, &w);
-            host::log!("{prefix}:   {} (its submission not finished: as the card left it){tail}", line(s, &w, big, "").trim_start_matches("gfx: "));
+            let at = if Some(s.mark) == here { " (THE CALL THE CARD IS IN, or one of its pass's)" } else { "" };
+            host::log!("{prefix}:   {} (its submission not finished: as the card left it){at}{tail}", line(s, &w, big, "").trim_start_matches("gfx: "));
             all.push(w);
         }
     }
@@ -425,7 +440,9 @@ mod tests {
         let obj = |r: &ID3D12Resource| wrap(Kind::Resource, r.clone()) as *mut c_void;
         let (o_card, o_copied, o_upload, o_cup, o_cback) = (obj(&by_card), obj(&copied), obj(&in_upload), obj(&in_custom_up), obj(&in_custom_back));
 
-        crate::passes::TEST.set(Some((false, true)));
+        // (Pass times on too: past a key's 8 samples every call is still copied, for the stall report,
+        // and none of those is logged or counted as read.)
+        crate::passes::TEST.set(Some((true, true)));
         let real: List = unsafe { dev.CreateCommandList(0, ty, &alloc, None) }.unwrap();
         let list = wrap(Kind::List, real.clone()) as *mut c_void;
         crate::passes::opened(list);
@@ -459,8 +476,7 @@ mod tests {
         crate::passes::submitted(q.as_raw(), &stuck, 1, &[list]);
         let seen = crate::passes::stall("STALL test", Some(&stuck));
         assert_eq!(seen.len(), 12, "every sample of the unfinished submission");
-        assert_eq!(seen.iter().filter(|w| **w == [4, 1, 1]).count(), 1, "the processor's sample: {seen:?}");
-        assert!(seen.iter().filter(|w| **w != [4, 1, 1]).all(|w| *w == [0, 0, 0]), "the card has run none: {seen:?}");
+        assert!(seen.iter().all(|w| *w == [0, 0, 0]), "the card has run none, custom heaps' copies too: {seen:?}");
         crate::submit(qo as usize, &[list as usize]);
         crate::passes::tests::wait(&q, &f, 2);
         crate::passes::collect(false);
@@ -485,7 +501,7 @@ mod tests {
         assert_eq!(common, [(1, 1, 1, [2, 1, 1, 0, 0], 0), (1, 1, 1, [3, 1, 1, 0, 0], 0)]);
         assert_eq!(row(State::Upload), (9, 8, 8, [1, 2, 1, 0, 0], 0), "nine calls, eight sampled");
         assert_eq!(row(State::Custom(cpu(D3D12_HEAP_TYPE_UPLOAD))), (1, 1, 1, [1, 1, 2, 0, 0], 0), "an upload-like custom heap, copied by the card");
-        assert_eq!(row(State::Custom(cpu(D3D12_HEAP_TYPE_READBACK))), (1, 1, 1, [4, 1, 1, 0, 0], 0), "a read-back-like custom heap, read by the processor");
+        assert_eq!(row(State::Custom(cpu(D3D12_HEAP_TYPE_READBACK))), (1, 1, 1, [4, 1, 1, 0, 0], 0), "a read-back-like custom heap, copied by the card");
     }
 
     #[test]
@@ -497,6 +513,7 @@ mod tests {
         let was = errors();
         assert!(huge(Shape::Dispatch, &[70000, 1, 1]) && huge(Shape::Mesh, &[2048, 2048, 2]) && huge(Shape::Draw, &[(1 << 24) + 1, 1, 0, 0]));
         assert!(!huge(Shape::Console69, &[2, 1, 1]) && !huge(Shape::DrawIndexed, &[1 << 24, 1, 0, 0, 0]));
+        assert!(shown(true, 3, None) && shown(false, 6, Some(6)) && !shown(false, 5, Some(6)) && !shown(false, 0, None), "the stall prints the samples and every call at the card's mark");
         body(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT, 2, Shape::Dispatch);
         body(&dev, D3D12_COMMAND_LIST_TYPE_COMPUTE, 0x69, Shape::Console69);
         if crate::debug_layer_on() {
