@@ -212,7 +212,7 @@ pub(crate) fn read_back(o: *mut c_void) -> bool {
     let (at, Some(d)) = (p.at.load(Relaxed), p.game_desc.get().map(|g| g.0)) else { return false };
     let l = crate::texture_layout(o).unwrap_or(0);
     let r = unsafe { typed::<ID3D12Resource>(o) };
-    READ_BACK.get().is_some_and(|f| f(at, r, &d, l))
+    READ_BACK.get().is_some_and(|f| f(at, r, &d, l, 1))
 }
 
 /// Once a frame (after a present): stream converts the mapped textures whose bytes changed.

@@ -1147,6 +1147,12 @@ fn engine_buffer_views_keep_the_titles_form_on_their_line() {
     assert_eq!(title_first(32, u64::MAX, 4, 8, true), Some(8));
     assert_eq!(title_first(36, u64::MAX, 4, 8, true), None);
     // the console's views carry a format and a stride: typed where they agree, else structured
+    // The host ring: the game's (X-715: 108 chunks of 8,192 slots) where it fits; on the 3080's
+    // 1,000,000 beside the game's 360,448 other slots, 54 chunks (game chunk k on host chunk k mod
+    // 54); a ring that is no whole number of chunks and does not fit has none.
+    assert_eq!(views::ring_size(884_736, 360_448, 1 << 21), Some(884_736));
+    assert_eq!(views::ring_size(884_736, 360_448, 1_000_000), Some(54 * 8192));
+    assert_eq!(views::ring_size(884_736 + 1, 360_448, 1_000_000), None);
     assert_eq!(title_buffer_form(DXGI_FORMAT_R8G8B8A8_UNORM, 4), (DXGI_FORMAT_R8G8B8A8_UNORM, 0));
     assert_eq!(title_buffer_form(DXGI_FORMAT_R8G8B8A8_UNORM, 16), (DXGI_FORMAT_UNKNOWN, 16));
     assert_eq!(title_buffer_form(DXGI_FORMAT_UNKNOWN, 24), (DXGI_FORMAT_UNKNOWN, 24));
@@ -1995,14 +2001,17 @@ fn world(timing: bool) {
     open();
     call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)].as_ptr());
     call!(list, 15, fn(P, u64, P, u64, u64), ab, 0, args, 48, 12);
+    // Its count from a buffer made and filled the same way (the count read as an indirect argument too).
+    let cb = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf(256, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST);
+    call!(list, 15, fn(P, u64, P, u64, u64), cb, 0, args, 20, 4);
     compute_binds(0);
     set(52, 1100);
-    call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, ab, 0, std::ptr::null_mut(), 0);
+    call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, ab, 0, cb, 0);
     call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)].as_ptr());
     call!(list, 86, fn(P, P, u32), rb_out, out, 0);
     submit(4);
     wait(4);
-    assert_eq!(indirect::ARGUMENT_STATES.get(), moved + 1);
+    assert_eq!(indirect::ARGUMENT_STATES.get(), moved + 2, "the argument and the count buffer");
     assert_eq!(read(rb_out, 64)[52..56], [1100, 1101, 1102, 1103], "dispatched from the copied records");
 
     // Device slots 18 and 19: buffer views past their buffer's end, gate5g's shapes (the console
@@ -2070,6 +2079,11 @@ fn world(timing: bool) {
     call!(list, 85, fn(*const Loc, u32, u32, u32, *const Loc, *const D3D12_BOX, u32), &Loc(rb, 1, 0, foot), 0, 0, 0, &Loc(d16, 0, 0, D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default()), std::ptr::null(), 0);
     // Slot 86 as X-710 has it: a depth texture copied onto itself, flag 0x10 (left out).
     call!(list, 86, fn(P, P, u32), depth, depth, 0x10);
+    // Slot 129 over the PC's mesh limits (65,535 a side, 2^22 in all): left out.
+    let over = MESH_OVER.get();
+    call!(list, 129, fn(u32, u32, u32), 70_000, 1, 1);
+    call!(list, 129, fn(u32, u32, u32), 4096, 4096, 1);
+    assert_eq!(MESH_OVER.get(), over + 2);
     submit(6);
     wait(6);
     assert_eq!((DEPTH_PLANE_UNLIKE.get(), textures::SELF_COPIES.get()), (unlike + 1, selfs + 1));

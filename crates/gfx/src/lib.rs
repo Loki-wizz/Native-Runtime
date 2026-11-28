@@ -3652,7 +3652,8 @@ pub(crate) fn tallies_to_meter() {
 }
 
 static WAITING: host::Counter =host::Counter::new("gfx: draws and dispatches skipped waiting for a pipeline being made (theory: 0; only a pipeline not made in 10 s)");
-static WAITED: host::Counter = host::Counter::new("gfx: draws and dispatches that waited for their pipeline (a first bind on a cold cache)");
+pub(crate) static MESH_OVER: host::Counter = host::Counter::new("gfx: mesh dispatches over the PC's group limits (65,535 a side, 2^22 in all: left out)");
+static WAITED: host::Counter =host::Counter::new("gfx: draws and dispatches that waited for their pipeline (a first bind on a cold cache)");
 static MADE_HERE: host::Counter = host::Counter::new("gfx: pipelines a draw made on its own thread (no worker had started them)");
 
 /// A draw or dispatch may go: its pipeline is made (a pipeline made late is set on the PC list
@@ -4468,7 +4469,9 @@ unsafe extern "system" fn dev_create_command_signature(this: *mut c_void, desc: 
     let mut args: Vec<[u32; 4]> = unsafe { std::slice::from_raw_parts(d.pArgumentDescs as *const [u32; 4], d.NumArgumentDescs as usize) }.to_vec();
     for a in &mut args {
         if a[0] == 0x69 {
-            host::log!("gfx: console indirect argument type 0x69 (stride {}) answered as a dispatch", d.ByteStride);
+            // The kit's DISPATCH_SINGLE (L2): three group counts and the dispatch flags of the
+            // signature (0x20: the counts are threads, as DispatchX's).
+            host::log!("gfx: console indirect argument type 0x69 (stride {}, dispatch flags {:#x}) answered as a dispatch", d.ByteStride, a[1]);
             a[0] = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32;
         }
     }
@@ -5477,6 +5480,15 @@ unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, 
     if !ready(this) {
         return;
     }
+    // The PC's mesh dispatch: at most 65,535 groups a side and 2^22 in all; past that the card's
+    // behaviour is undefined (a hang ends the run). Left out, counted, the first 8 named.
+    if x > 65535 || y > 65535 || z > 65535 || x as u64 * y as u64 * z as u64 > 1 << 22 {
+        if MESH_OVER.hit() <= 8 {
+            let p = pre(this).pipeline.load(Relaxed);
+            host::log!("gfx: a mesh dispatch of {x}x{y}x{z} groups (over the PC's limits) with pipeline {}", if p.is_null() { 0 } else { pre(p).number.load(Relaxed) });
+        }
+        return;
+    }
     uses::count(this, uses::Use::Mesh); // lane H: <run>.pipeline-uses.tsv
     if let Some(l) = lacking(this) {
         return programs::skipped(l, false);
@@ -5491,6 +5503,9 @@ unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, 
     if engine::on() {
         engine_apply(this, false);
     }
+    if left_out(this) {
+        return;
+    }
     // gate5q: the card hung in the first DispatchMesh of a depth pass; which pipeline and counts.
     {
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -5503,6 +5518,33 @@ unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, 
         let (v, r) = pc::<ID3D12GraphicsCommandList6>(this);
         (v.DispatchMesh)(r, x, y, z)
     }
+}
+
+/// DIAGNOSTIC ONLY, off unless VICTORY_LEAVE_OUT=<container digest>[,..] is set: the mesh
+/// dispatches of pipelines whose stages name one of those containers are left out and counted.
+/// It exists to see the rest of a frame past a program that hangs the card (gate5q: the cascade
+/// shadows' skinned draw); it is a dropped pass and never a default.
+static LEFT_OUT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static LEFT_OUT_DRAWS: host::Counter = host::Counter::new("gfx: DIAGNOSTIC mesh dispatches left out by VICTORY_LEAVE_OUT (a dropped pass: never a default)");
+pub(crate) fn leave_out_note(n: u64, stages: &str) {
+    static WANT: OnceLock<Vec<String>> = OnceLock::new();
+    let want = WANT.get_or_init(|| std::env::var("VICTORY_LEAVE_OUT").map(|v| v.split(',').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect()).unwrap_or_default());
+    if want.iter().any(|w| stages.contains(w.as_str())) {
+        host::log!("gfx: DIAGNOSTIC pipeline {n} left out by VICTORY_LEAVE_OUT ({stages})");
+        LEFT_OUT.lock().unwrap().push(n);
+    }
+}
+fn left_out(list: *mut c_void) -> bool {
+    let p = pre(list).pipeline.load(Relaxed);
+    if p.is_null() {
+        return false;
+    }
+    let n = pre(p).number.load(Relaxed) as u64;
+    let out = LEFT_OUT.lock().unwrap().contains(&n);
+    if out {
+        LEFT_OUT_DRAWS.hit();
+    }
+    out
 }
 
 static TIMESTAMP_BEGINS: host::Counter = host::Counter::new("gfx: BeginQuery of a timestamp (nothing to begin; left out)");
