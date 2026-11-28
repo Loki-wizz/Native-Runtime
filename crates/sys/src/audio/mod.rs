@@ -1,9 +1,14 @@
-//! Audio as a silent console audio unit (PLAN section 9: counted silent stubs until the
-//! format is known and XAudio2 plays it). The game makes its heap, shape contexts, the AcpHal
-//! object and the XApu and XDsp connections; every call succeeds, every block it writes is
-//! real memory, and nothing sounds. Its voice commands are answered with the results it
-//! handles, so its 256 voice ids come back. exe: X-260..X-266 (lane X, request A-06); the
-//! result for each command is inferred there. The AcpHal object's other slots stay loud stops.
+//! Audio on the PC. The game's own mixer and its WASAPI Spatial Audio output (Windows' own,
+//! reached by the game through COM, X-538..X-540) are kept; what the console's audio imports
+//! did is answered here: memory blocks, the Opus decode (Windows' Media Foundation decoder,
+//! `opus.rs`, with `VICTORY_SOUND=1`), and the effect round trip (`dsp.rs`).
+//! With the switch off, voice commands are answered with empty results (counted), so the
+//! game's 256 voice ids come back and nothing sounds.
+//! Named gaps:
+//! - the effect the console's DSP applies (B is A, counted);
+//! - XMA2 voices (no Windows decoder; E-10);
+//! - the AcpHal object's other slots, which stop loudly.
+//! exe: X-260..X-266 (request A-06).
 
 mod dsp;
 mod opus;
@@ -11,10 +16,11 @@ mod opus;
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 
-static HEAPS: host::Counter = host::Counter::new("sys: audio heaps made (silent)");
+static HEAPS: host::Counter = host::Counter::new("sys: audio heaps made (PC memory)");
 static ALLOCS: host::Counter = host::Counter::new("sys: audio memory blocks handed out");
-static COMMANDS: host::Counter = host::Counter::new("sys: audio commands taken and dropped (silent)");
-static DSP: host::Counter = host::Counter::new("sys: audio DSP calls answered (silent)");
+static COMMANDS: host::Counter = host::Counter::new("sys: audio commands answered with empty results (VICTORY_SOUND off: no decode)");
+static DSP: host::Counter = host::Counter::new("sys: audio effect calls answered (the round trip with VICTORY_SOUND=1, else nothing)");
+static ALIGNED: host::Counter = host::Counter::new("sys: audio blocks aligned past 64 KiB (VirtualAlloc2 with an address requirement)");
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" {
@@ -34,17 +40,36 @@ fn token() -> usize {
 // ApuCreateHeap(size, ...) -> HRESULT.
 pub(crate) unsafe extern "system" fn create_heap(size: usize, x: u32) -> i32 {
     HEAPS.hit();
-    host::log!("sys: audio heap of {} MiB ({x:#x}): silent", size >> 20);
+    host::log!("sys: audio heap of {} MiB ({x:#x}): blocks are PC memory of their own", size >> 20);
     0
 }
 
-// ApuAlloc(out address, heap, size, alignment, kind) -> HRESULT: zeroed memory, page-aligned
-// (alignment up to 64 KiB holds).
+/// Zeroed memory at a multiple of `align` (any power of two): Windows' allocations already
+/// start on 64 KiB; past that, VirtualAlloc2 with an address requirement.
+fn zeroed_aligned(size: usize, align: usize) -> usize {
+    if align <= 0x10000 {
+        return zeroed(size);
+    }
+    use windows::Win32::System::Memory::*;
+    ALIGNED.hit();
+    let mut req = MEM_ADDRESS_REQUIREMENTS { Alignment: align, ..Default::default() };
+    let mut p = MEM_EXTENDED_PARAMETER::default();
+    p.Anonymous1._bitfield = MemExtendedParameterAddressRequirements.0 as u64;
+    p.Anonymous2.Pointer = &mut req as *mut _ as *mut _;
+    // SAFETY: a new private allocation; the parameter outlives the call.
+    unsafe { VirtualAlloc2(None, None, size.max(1), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE.0, Some(&mut [p])) as usize }
+}
+
+// ApuAlloc(out address, heap, size, alignment, kind) -> HRESULT: zeroed memory at the
+// alignment asked (a power of two; 0 is none).
 pub(crate) unsafe extern "system" fn alloc(out: *mut usize, _heap: usize, size: u32, align: u32, kind: u32) -> i32 {
-    if out.is_null() || align > 0x10000 {
+    if out.is_null() || (align != 0 && !align.is_power_of_two()) {
         return 0x8007_0057u32 as i32;
     }
-    let p = zeroed(size as usize);
+    let p = zeroed_aligned(size as usize, align as usize);
+    if p != 0 {
+        BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).insert(p, size as usize);
+    }
     if ALLOCS.hit() <= 4 {
         host::log!("sys: audio block {size:#x} bytes, alignment {align:#x}, kind {kind} at {p:#x}");
     }
@@ -52,9 +77,15 @@ pub(crate) unsafe extern "system" fn alloc(out: *mut usize, _heap: usize, size: 
     if p == 0 { 0x8007_000eu32 as i32 } else { 0 }
 }
 
+/// The blocks handed out: start to size (a free drops the numbers of pointers inside it).
+static BLOCKS: Mutex<std::collections::BTreeMap<usize, usize>> = Mutex::new(std::collections::BTreeMap::new());
+
 // ApuFree(address) -> HRESULT.
 pub(crate) unsafe extern "system" fn free(p: usize) -> i32 {
     if p != 0 {
+        if let Some(size) = BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&p) {
+            forget_numbers(p, size);
+        }
         VirtualFree(p, 0, 0x8000);
     }
     0
@@ -116,7 +147,7 @@ pub(crate) unsafe extern "system" fn apu_connect(a: *mut usize, base: *mut usize
     if !base.is_null() {
         *base = zeroed(4 << 20);
     }
-    host::log!("sys: audio processor connected (silent)");
+    host::log!("sys: audio processor connected (4 MiB of PC memory for the game's voice buffers; X-261 needs 2)");
     0
 }
 pub(crate) unsafe extern "system" fn apu_disconnect(_h: usize) -> i32 {
@@ -187,23 +218,49 @@ pub(crate) unsafe extern "system" fn apu_dequeue(_h: usize, rec: *mut u32) -> i3
 // ApuIsVirtualAddressValid(address, alignment) -> yes; ApuMapVirtualAddress(address) -> a
 // "hardware address" the game stores (X-261) and may turn back into the pointer with
 // ApuMapApuAddress(u32) -> pointer or null, which it checks (X-296). Each pointer gets its own
-// number, so the way back is exact.
-static MAPPED: Mutex<(Vec<usize>, Option<std::collections::HashMap<usize, u32>>)> = Mutex::new((Vec::new(), None));
+// number, so the way back is exact; a freed block's numbers are given again.
+struct Numbers {
+    /// Number index to pointer (0: free).
+    all: Vec<usize>,
+    by: std::collections::BTreeMap<usize, u32>,
+    spare: Vec<u32>,
+}
+static MAPPED: Mutex<Numbers> = Mutex::new(Numbers { all: Vec::new(), by: std::collections::BTreeMap::new(), spare: Vec::new() });
 pub(crate) unsafe extern "system" fn is_valid(_p: usize, _align: u32) -> i32 {
     1
 }
 pub(crate) unsafe extern "system" fn map_virtual(p: usize) -> u32 {
     let mut g = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
-    let (all, by) = &mut *g;
-    *by.get_or_insert_with(Default::default).entry(p).or_insert_with(|| {
-        all.push(p);
-        all.len() as u32 * 0x1000
-    })
+    if let Some(&n) = g.by.get(&p) {
+        return n;
+    }
+    let i = match g.spare.pop() {
+        Some(i) => i,
+        None => {
+            g.all.push(0);
+            g.all.len() as u32 - 1
+        }
+    };
+    g.all[i as usize] = p;
+    let n = (i + 1) * 0x1000;
+    g.by.insert(p, n);
+    n
 }
 pub(crate) unsafe extern "system" fn map_apu(a: u32) -> usize {
     let g = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
     let i = (a / 0x1000) as usize;
-    if a % 0x1000 == 0 && i >= 1 { g.0.get(i - 1).copied().unwrap_or(0) } else { 0 }
+    if a % 0x1000 == 0 && i >= 1 { g.all.get(i - 1).copied().unwrap_or(0) } else { 0 }
+}
+/// The numbers of pointers inside a freed block `[p, p+size)` go back.
+fn forget_numbers(p: usize, size: usize) {
+    let mut g = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    let gone: Vec<(usize, u32)> = g.by.range(p..p + size.max(1)).map(|(&a, &n)| (a, n)).collect();
+    for (a, n) in gone {
+        g.by.remove(&a);
+        let i = n / 0x1000 - 1;
+        g.all[i as usize] = 0;
+        g.spare.push(i);
+    }
 }
 
 // chad.dll, the DSP: connect (.., out handle), activate (0 is success), the rest succeed.
@@ -212,7 +269,7 @@ pub(crate) unsafe extern "system" fn dsp_connect(a: usize, b: u32, c: u32, limit
     if !out.is_null() {
         *out = token();
     }
-    host::log!("sys: audio DSP connected (silent)");
+    host::log!("sys: audio effect connection made");
     if opus::on() {
         // Lane E: what the connection is given (E-06: the sinks' buffer tables are thought to
         // come from it, X-510), for the XAudio2 sink.
@@ -248,6 +305,27 @@ mod tests {
             assert_ne!(a, b, "same low 32 bits, different numbers");
             assert_eq!(map_virtual(0x1_2345_0000), a);
             assert_eq!((map_apu(a), map_apu(b), map_apu(7)), (0x1_2345_0000, 0x2_2345_0000, 0));
+        }
+    }
+
+    /// Any power-of-two alignment holds; a freed block's pointer numbers are given again, and
+    /// map back to nothing meanwhile.
+    #[test]
+    fn audio_blocks_align_and_their_numbers_come_back() {
+        unsafe {
+            for align in [0u32, 0x1000, 0x10000, 0x40000, 0x200000] {
+                let mut p = 0usize;
+                assert_eq!(alloc(&mut p, 0, 0x3000, align, 0), 0);
+                assert!(p != 0 && p % (align.max(1) as usize) == 0, "aligned to {align:#x}");
+                let (a, b) = (map_virtual(p), map_virtual(p + 0x100));
+                assert_eq!((map_apu(a), map_apu(b)), (p, p + 0x100));
+                assert_eq!(free(p), 0);
+                assert_eq!((map_apu(a), map_apu(b)), (0, 0), "freed: its numbers map back to nothing");
+                let c = map_virtual(0x7777_0000 + align as usize);
+                assert!(c == a || c == b, "a freed number is given again");
+            }
+            let mut p = 0usize;
+            assert_ne!(alloc(&mut p, 0, 0x1000, 0x3000, 0), 0, "not a power of two");
         }
     }
 
