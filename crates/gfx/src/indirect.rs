@@ -50,7 +50,8 @@ impl Shape {
 
 pub(crate) static CALLS: host::Counter = host::Counter::new("gfx: ExecuteIndirect calls");
 pub(crate) static ARGUMENT_STATES: host::Counter = host::Counter::new("gfx: ExecuteIndirect argument buffers moved to the indirect-argument state for the call (their legacy state was another)");
-static CONSOLE69: host::Counter = host::Counter::new("gfx: ExecuteIndirect with the console 0x69 signature (answered as a dispatch)");
+static BIG_COUNTS: host::Counter = host::Counter::new("gfx: ExecuteIndirect calls with more commands than the console's 65,535 (named in the log)");
+static CONSOLE69: host::Counter =host::Counter::new("gfx: ExecuteIndirect with the console 0x69 signature (answered as a dispatch)");
 
 /// At slot 41: remember what the game's signature `obj` is. One argument only (the game's five).
 pub(crate) fn signature_made(obj: *mut c_void, args: &[[u32; 4]], stride: u32) {
@@ -94,8 +95,15 @@ pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void
     if let Some(l) = crate::lacking(this) {
         return crate::programs::skipped(l, !shape.draws());
     }
-    if shape == Shape::Console69 {
-        CONSOLE69.hit();
+    // The console takes at most 65,535 commands a call (the kit's limit): a larger count is a
+    // wrong read of the game's call (named, the first 8).
+    if max > 65535 && BIG_COUNTS.hit() <= 8 {
+        host::log!("gfx: ExecuteIndirect {shape:?} with at most {max} commands (over the console's 65,535), count buffer {}", !count.is_null());
+    }
+    if shape == Shape::Console69 && CONSOLE69.hit() <= 8 {
+        let p = crate::pre(this).pipeline.load(std::sync::atomic::Ordering::Relaxed);
+        let t = if p.is_null() { 0 } else { crate::pre(p).threads.load(std::sync::atomic::Ordering::Relaxed) };
+        host::log!("gfx: ExecuteIndirect 0x69 (at most {max}) with pipeline {} of group {}x{}x{}, arguments at +{args_off:#x}, count buffer {}", if p.is_null() { 0 } else { crate::pre(p).number.load(std::sync::atomic::Ordering::Relaxed) }, t & 0x1f_ffff, t >> 21 & 0x1f_ffff, t >> 42 & 0x1f_ffff, !count.is_null());
     }
     if crate::first_draws(this, format_args!("indirect {shape:?} of at most {max}")) {
         return;
