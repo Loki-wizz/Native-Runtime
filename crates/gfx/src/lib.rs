@@ -535,6 +535,7 @@ unsafe extern "system" fn create_device(_adapter: *mut c_void, _params: *const c
     let w = find_window();
     host::log!("gfx: the game's window is {:?}", w.0);
     present::set_window(w);
+    host::place_game_window(w.0 as usize);
     let o = wrap(Kind::Device, dev);
     // exe: X-112, X-253
     // The game reads this byte: when it is set, the game makes its constant-buffer views and its
@@ -1920,7 +1921,7 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
         }
         if let (Some(d), Some(t)) = (desc.as_ref(), (kind_of(res) == Some(Kind::Resource)).then(|| typed::<ID3D12Resource>(res))) {
             if !view_fits(t, d.ViewDimension.0, false, pre(res).at.load(Relaxed)) {
-                return viewcache::srv(dev, std::ptr::null_mut(), Some(&D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format(d.Format), ..*d }), h);
+                return viewcache::srv(dev, std::ptr::null_mut(), Some(&null_srv(d)), h);
             }
         }
         viewcache::srv(dev, real_of(res), desc.as_ref(), h)
@@ -1967,7 +1968,7 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
         }
         if let (Some(d), Some(t)) = (desc.as_ref(), (kind_of(res) == Some(Kind::Resource)).then(|| typed::<ID3D12Resource>(res))) {
             if !view_fits(t, d.ViewDimension.0, true, pre(res).at.load(Relaxed)) {
-                return viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(d.Format), ..*d }), h);
+                return viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null_uav(d)), h);
             }
         }
         if let Some(null) = uav_on_dropped(real_of(res), desc.as_ref()) {
@@ -2715,7 +2716,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
             viewcache::srv(dev, home.resource.as_raw(), Some(&raw_srv(first, n)), h)
         }
         AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, false, addr) => viewcache::srv(dev, t.as_raw(), Some(&v), h),
-        _ => viewcache::srv(dev, std::ptr::null_mut(), Some(&D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format(v.Format), ..v }), h),
+        _ => viewcache::srv(dev, std::ptr::null_mut(), Some(&null_srv(&v)), h),
     }
 }
 
@@ -2763,7 +2764,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             Some(null) => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null), h),
             None => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
         },
-        _ => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(v.Format), ..v }), h),
+        _ => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null_uav(&v)), h),
     }
 }
 
@@ -3467,6 +3468,15 @@ fn raw_span(off: u64, left: u64, bytes: u64) -> (u64, u32, u32) {
     }
     RAW_VIEWS.hit();
     ((off - rem) / 4, (rem + bytes).div_ceil(4).max(1) as u32, rem as u32)
+}
+/// The null view in a game view's shape. A buffer view is the null raw one: the game's buffer
+/// descriptions carry a format and a stride together, which the PC refuses on any view (errors
+/// 28 and 342, and the card then removes the device).
+fn null_srv(v: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    if v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER { raw_srv(0, 0) } else { D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format(v.Format), ..*v } }
+}
+fn null_uav(v: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    if v.ViewDimension == D3D12_UAV_DIMENSION_BUFFER { raw_uav(0, 0) } else { D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(v.Format), ..*v } }
 }
 fn raw_srv(first: u64, n: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     D3D12_SHADER_RESOURCE_VIEW_DESC {
