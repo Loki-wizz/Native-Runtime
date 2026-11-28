@@ -86,8 +86,29 @@ pub fn slot_remap() -> bool {
     if TEST_SLOT_REMAP.get() {
         return true;
     }
+    match SLOT_REMAP_SET.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_REMAP").is_some_and(|v| v == "1"))
+}
+
+/// [`slot_remap`] as set in code (0: the switch's, 1 off, 2 on).
+static SLOT_REMAP_SET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// [`constants_raw`] as set in code (0: the switch's, 1 off, 2 on).
+static CONSTANTS_RAW_SET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets [`slot_remap`] for every translation from now on, whatever the switch says (a cache's
+/// marker, `crate::cache`).
+pub fn set_slot_remap(on: bool) {
+    SLOT_REMAP_SET.store(1 + u8::from(on), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Sets [`constants_raw`] for every translation from now on, whatever the switch says.
+pub fn set_constants_raw(on: bool) {
+    CONSTANTS_RAW_SET.store(1 + u8::from(on), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// `VICTORY_COUNT_UNMADE=1` with [`slot_remap`] (off by default; a counting run: one atomic add
@@ -606,6 +627,11 @@ pub fn constants_raw() -> bool {
     if let Some(on) = CONSTANTS_RAW_HERE.get() {
         return on;
     }
+    match CONSTANTS_RAW_SET.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
 }
@@ -785,7 +811,8 @@ impl Shader {
             return g;
         }
         let arr = self.m.array(self.lds_dwords, self.t.i32);
-        let g = self.m.global("lds", arr, 3);
+        // (lane G) a geometry program's LDS is the thread's own (`crate::legacy_gs`)
+        let g = if self.geometry.is_some() { self.m.private_global("lds", arr) } else { self.m.global("lds", arr, 3) };
         self.lds = Some(g);
         g
     }

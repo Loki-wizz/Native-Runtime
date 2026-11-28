@@ -362,16 +362,20 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 fn load<T>(key: u128, f: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<T>) -> Option<T> {
     // A library busy storing or serializing is a miss (the pipeline is made), never a wait: the
     // game's threads do not stand behind the driver's work under the library's lock (gate4a's
-    // 30-second stall stood in this lock while the driver compiled). The prebuild waits: a miss
-    // there makes the pipeline again (its first cold build made 154,042 for 56,675 keys).
-    let g = if prebuilding() {
+    // 30-second stall stood in this lock while the driver compiled).
+    // With pipelines made on workers (later.rs) only workers load: they wait their turn (a miss
+    // would compile what the library holds; c-async1: 100,007 busy misses with 16 workers). The
+    // prebuild waits too (its first cold build made 154,042 for 56,675 keys).
+    let g = if crate::later::on() || prebuilding() {
         LIB.lock().unwrap()
     } else {
-        let Ok(g) = LIB.try_lock() else {
-            BUSY.hit();
-            return None;
-        };
-        g
+        match LIB.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                BUSY.hit();
+                return None;
+            }
+        }
     };
     let lib = g.as_ref().filter(|l| l.held.contains(&key)).map(|l| l.lib.clone())?;
     drop(g);

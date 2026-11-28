@@ -31,9 +31,8 @@ use std::sync::Mutex;
 
 use shader::pack::{Exe, Pack, Sites};
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
+
+use xlate::cache::{bind, hex, stage_number};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -43,6 +42,74 @@ fn main() {
         if let Err(e) = list(&args[2]) {
             eprintln!("xlate: {e}");
             std::process::exit(1);
+        }
+        return;
+    }
+    // `xlate one <container.dxbc> <out stem>`: one container as `build` translates it (wave 32,
+    // the slot remap, VICTORY_PORT_CBV as set), validated: <stem>.dxil and <stem>.bind, or why not.
+    if args.get(1).map(String::as_str) == Some("one") && args.len() == 4 {
+        xlate::emit::set_host_max_wave(32);
+        // SAFETY: set before any thread starts; the translator reads it once.
+        unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
+        if xlate::emit::constants_raw() {
+            xlate::emit::set_raw_views(xlate::emit::SLOT_STRIDES_COUNT);
+        }
+        let r = std::fs::read(&args[2]).map_err(|e| e.to_string()).and_then(|c| {
+            let mut h = xlate::emit::translate(&c).map_err(|e| e.to_string())?;
+            let mut v = xlate::emit::validator::Validator::load(xlate::emit::validator::Validator::default_path().as_deref())?;
+            v.validate(&mut h.dxil).map_err(|e| format!("validator: {e}"))?;
+            std::fs::write(format!("{}.dxil", args[3]), &h.dxil).map_err(|e| e.to_string())?;
+            std::fs::write(format!("{}.bind", args[3]), bind(&h, &h.dxil)).map_err(|e| e.to_string())
+        });
+        match r {
+            Ok(()) => println!("ok"),
+            Err(e) => {
+                println!("not converted: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+    // `xlate cachefiles <container.dxbc> <cache shader folder>`: `xlate::cache_files` with that
+    // cache's marker, each file compared with the cache's own (the game process's check).
+    // `xlate cachefiles <container> <cache folder> [--write]`: the files `cache_files` makes for
+    // it, compared with the cache's; with --write, written there and its list lines appended.
+    if args.get(1).map(String::as_str) == Some("cachefiles") && (args.len() == 4 || args.len() == 5 && args[4] == "--write") {
+        let write = args.len() == 5;
+        let dir = std::path::PathBuf::from(&args[3]);
+        let r = std::fs::read(&args[2]).map_err(|e| e.to_string()).and_then(|c| {
+            let index = std::fs::read_to_string(dir.join("index.tsv")).map_err(|e| e.to_string())?;
+            let marker = index.lines().next().unwrap_or("");
+            let files = xlate::cache_files(&c, marker)?;
+            let mut differ = 0;
+            for (path, bytes) in &files {
+                if path.ends_with(".tsv") {
+                    print!("{path}: {}", String::from_utf8_lossy(bytes));
+                    if write {
+                        use std::io::Write;
+                        std::fs::OpenOptions::new().append(true).open(dir.join(path)).and_then(|mut f| f.write_all(bytes)).map_err(|e| e.to_string())?;
+                    }
+                    continue;
+                }
+                if write {
+                    match std::fs::read(dir.join(path)) {
+                        Ok(b) if &b == bytes => continue, // (a rectangle stage two programs share)
+                        Ok(_) => return Err(format!("{path} is in the cache already, other bytes")),
+                        Err(_) => {}
+                    }
+                    std::fs::write(dir.join(path), bytes).map_err(|e| e.to_string())?;
+                    println!("{path}: {} bytes, written", bytes.len());
+                    continue;
+                }
+                let same = std::fs::read(dir.join(path)).is_ok_and(|b| &b == bytes);
+                differ += usize::from(!same);
+                println!("{path}: {} bytes, {}", bytes.len(), if same { "the cache's" } else { "NOT the cache's" });
+            }
+            if differ > 0 { Err(format!("{differ} files differ from the cache's")) } else { Ok(()) }
+        });
+        if let Err(e) = r {
+            println!("{e}");
+            std::process::exit(2);
         }
         return;
     }
@@ -190,53 +257,7 @@ fn containers(rpf: &str, all: bool) -> Result<Vec<(String, String, Vec<u8>)>, St
     Ok(out)
 }
 
-fn bind(h: &xlate::emit::HostShader, dxil: &[u8]) -> String {
-    use xlate::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
-    let t = char::from(9);
-    let line = |f: Vec<String>| f.join(&t.to_string()) + "\n";
-    let mut s = line(vec!["xlate".into(), xlate::TRANSLATOR_VERSION.to_string(), env!("VICTORY_SHADER_SOURCE_HASH").into()]);
-    s += &line(vec!["stage".into(), format!("{:?}", h.stage)]);
-    s += &line(vec!["spaces".into(), USER_DATA_SPACE.to_string(), ROOT_CBV_SPACE.to_string(), SAMPLER_SPACE.to_string()]);
-    s += &line(vec!["user_dwords".into(), h.user_data_dwords().to_string()]);
-    for u in &h.user_data {
-        s += &line(vec!["user".into(), u.index.to_string(), u.slot.to_string(), format!("{:?}", u.root), u.dword.to_string()]);
-    }
-    for (n, x) in h.static_samplers.iter().enumerate() {
-        s += &line(vec!["sampler".into(), n.to_string(), x.filter.to_string(), x.address[0].to_string(), x.address[1].to_string(), x.address[2].to_string(), x.mip_lod_bias.to_string(), x.max_anisotropy.to_string(), x.comparison.to_string(), x.border.to_string(), x.min_lod.to_string(), x.max_lod.to_string()]);
-    }
-    for i in &h.root_cbvs {
-        s += &line(vec!["root_cbv".into(), i.to_string()]);
-    }
-    for i in &h.root_srvs {
-        s += &line(vec!["root_srv".into(), i.to_string()]);
-    }
-    for i in &h.root_uavs {
-        s += &line(vec!["root_uav".into(), i.to_string(), (h.written_root_uavs.contains(i) as u8).to_string()]);
-    }
-    for (p, d) in &h.written_table_uavs {
-        s += &line(vec!["table_uav_write".into(), p.to_string(), d.to_string()]);
-    }
-    for v in &h.root_indexed_views {
-        s += &line(vec!["root_view".into(), v.table_slot.to_string(), v.constant_slot.to_string(), v.constant_dword.to_string(), v.byte_offset.to_string(), v.shift.to_string()]);
-    }
-    if let Some([x, y, z]) = shader::container::chunk(dxil, b"PSV0").and_then(shader::sig::psv_numthreads).filter(|_| matches!(h.stage, xlate::HwStage::Cs | xlate::HwStage::Ms)) {
-        s += &line(vec!["threads".into(), x.to_string(), y.to_string(), z.to_string()]);
-    }
-    s
-}
 
-/// The stage column the bar counts (scratch\port\shaderbar.ps1: the native census numbers;
-/// geometry 3).
-fn stage_number(kind: &str) -> &'static str {
-    match kind {
-        "ps" => "0",
-        "vs" => "1",
-        "ms" => "2",
-        "gs" => "3",
-        "cs" => "7",
-        _ => "-",
-    }
-}
 
 /// Returns the number of programs not converted (misses.tsv).
 fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
@@ -262,64 +283,24 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
                     let Some((src, _, c)) = list.get(k) else { break };
                     let key = hex(&c[4..20]);
                     let kind = shader::container::kind(c).map_or("?".to_string(), |x| x.0.to_string());
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| xlate::emit::translate(c)));
-                    let res = match r {
-                        Err(_) => Err("translator panic".to_string()),
-                        Ok(Err(e)) => Err(e.to_string()),
-                        Ok(Ok(mut h)) => match v.as_mut().map_err(|e| e.clone()).and_then(|v| v.validate(&mut h.dxil)) {
-                            Err(e) => Err(format!("validator: {}", e.lines().next().unwrap_or(""))),
-                            Ok(()) => std::fs::write(dxil_dir.join(format!("{key}.dxil")), &h.dxil)
-                                .and_then(|_| std::fs::write(dxil_dir.join(format!("{key}.bind")), bind(&h, &h.dxil)))
-                                .map_err(|e| e.to_string())
-                                .map(|()| {
-                                    // Rectangle lists: the old crate's geometry program for this
-                                    // vertex program (emit::rect: the corner that shares x with
-                                    // one vertex and y with the other, flat values the first's),
-                                    // in gfx's rectgs.tsv form (vertex key, geometry key).
-                                    if matches!(h.stage, xlate::HwStage::Vs) {
-                                        let gs = xlate::emit::rect_list_gs(&h.dxil, None).map_err(|e| e.to_string()).and_then(|mut g| {
-                                            v.as_mut().map_err(|e| e.clone()).and_then(|v| v.validate(&mut g))?;
-                                            Ok(g)
-                                        });
-                                        match gs {
-                                            Ok(g) => {
-                                                let gk = hex(&g[4..20]);
-                                                let _ = std::fs::write(out.join("rectgs").join(format!("{gk}.dxil")), &g);
-                                                rects.lock().unwrap().push((key.clone(), gk));
-                                            }
-                                            Err(e) => rects.lock().unwrap().push((key.clone(), format!("-{}{e}", char::from(9)))),
-                                        }
-                                    }
-                                }),
-                        },
-                    };
-                    // A pixel program's quad-mask form (`xlate::emit::quad_mask`, the title's
-                    // screen-door fade): <key>.qm.dxil and .qm.bind, for draws whose mask is
-                    // not all ones; the plain form keeps early depth testing for the rest.
-                    if res.is_ok() && kind == "ps" {
-                        let q = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| xlate::emit::with_quad_mask(|| xlate::emit::translate(c))));
-                        let q = match q {
-                            Err(_) => Err("translator panic".to_string()),
-                            Ok(Err(e)) => Err(e.to_string()),
-                            Ok(Ok(mut h)) => match v.as_mut().map_err(|e| e.clone()).and_then(|v| v.validate(&mut h.dxil)) {
-                                Err(e) => Err(format!("validator: {}", e.lines().next().unwrap_or(""))),
-                                Ok(()) => std::fs::write(dxil_dir.join(format!("{key}.qm.dxil")), &h.dxil)
-                                    .and_then(|_| std::fs::write(dxil_dir.join(format!("{key}.qm.bind")), bind(&h, &h.dxil)))
-                                    .map_err(|e| e.to_string()),
-                            },
-                        };
-                        if q.is_err() {
-                            for ext in ["qm.dxil", "qm.bind"] {
-                                let _ = std::fs::remove_file(dxil_dir.join(format!("{key}.{ext}")));
-                            }
-                        }
-                        quads.lock().unwrap().push((key.clone(), q));
+                    // (what an earlier build left of this program goes first: a form it no longer has)
+                    for ext in ["dxil", "bind", "qm.dxil", "qm.bind"] {
+                        let _ = std::fs::remove_file(dxil_dir.join(format!("{key}.{ext}")));
                     }
-                    if res.is_err() {
-                        for ext in ["dxil", "bind"] {
-                            let _ = std::fs::remove_file(dxil_dir.join(format!("{key}.{ext}")));
+                    let made = xlate::cache::make(c, &mut v);
+                    let res = made.map(|m| {
+                        for (path, bytes) in &m.files {
+                            let _ = std::fs::write(out.join(path), bytes);
                         }
-                    }
+                        match m.rect {
+                            Some(Ok(gk)) => rects.lock().unwrap().push((key.clone(), gk)),
+                            Some(Err(e)) => rects.lock().unwrap().push((key.clone(), format!("-{}{e}", char::from(9)))),
+                            None => {}
+                        }
+                        if let Some(q) = m.quad {
+                            quads.lock().unwrap().push((key.clone(), q));
+                        }
+                    });
                     let _ = src;
                     rows.lock().unwrap().push((k, kind, key, res));
                 }

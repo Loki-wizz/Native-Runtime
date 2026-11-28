@@ -137,7 +137,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, TABLE_UAVS_ALL, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_REMAP, SLOT_REMAP_BYTES, SLOT_REMAP_TWIN_BYTES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_E5_TARGETS, USER_QUAD_MASK, quad_mask, with_quad_mask, USER_GROUP_BASE, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constants_raw, e5_export, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    constants_raw, set_constants_raw, set_slot_remap, e5_export, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
     slot_remap, count_unmade, SLOT_UNMADE, UNMADE_BIT, bvh_census, SLOT_BVH_CENSUS, CENSUS_DWORDS, CENSUS_WHAT, CENSUS_LOOP_CAP, page_marks, SLOT_PAGE_MARKS, PAGE_MARK_BYTES, page_marks_root, PAGE_MARKS_ROOT_FLAG, USER_ROOT_MARK, read_marks, SLOT_READ_MARKS, READ_MARK_BITS,
     SLOT_RT_TABLE, RT_VERIFY_RAYS, RT_VERIFY_T, RT_VERIFY_HIT, RT_COUNT_NATIVE, RT_COUNT_CONSOLE, RT_COUNT_TRACES, RT_DWORDS,
     RT_VERIFY_BY_PROGRAM, RT_VERIFY_PROGRAMS, RT_VERIFY_EACH, RT_AFTERHIT_BY_PROGRAM, RT_COUNT_REDIRECTED, RT_COUNT_NOT_REDIRECTED, RT_REDIRECT_MISS,
@@ -992,13 +992,24 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .find(|p| {
             matches!(
                 p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::Gs
             )
         })
         .ok_or(ShaderError::Unsupported {
             offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
+            what: "a container without a vertex, pixel, compute, mesh or geometry program",
         })?;
+    // (lane G) legacy geometry: translated under its setup (`crate::legacy_gs`), the global
+    // table's one load made its constant
+    if native.stage == HwStage::Gs {
+        match crate::legacy_gs::setup() {
+            None => {
+                let g = crate::legacy_gs::Setup::of(&c, &native.code)?;
+                return crate::legacy_gs::with_setup(g, || translate_plain(container));
+            }
+            Some(g) => native.code = g.rewrite(&native.code)?,
+        }
+    }
     let hash = crate::name_hash(container);
     let listed = if NATIVE_OFF_HERE.get() >= 2 { Some(false) } else { native_listed(&hash) };
     let _native_here = NativeHere(NATIVE_HERE.replace(listed));
@@ -1082,7 +1093,25 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let st = st?;
     let r = with_program_hash(&hash, || emit(&c, &native, &p, &st, &io, &res));
     LOOP_CAPPED.set(was_capped);
-    r
+    // A host whose waves are at most 32 lanes refuses `WaveSize(64)` at pipeline creation
+    // (NVIDIA: error 622): a program every form left at 64 lanes is a miss by name instead
+    // (CS_AlphTransmissionPrefilterMip and six more: groups of 128 to 1024 with LDS shared over
+    // 32 lanes and cross-half lane code; `VICTORY_WAVE_WHY=1` says why).
+    match r {
+        Ok(h) if lower::host_max_wave() == 32 && wave_size_of(&h.dxil) == Some(64) => Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "a wave64 program with no 32-lane form (the host's waves are 32 lanes)",
+        }),
+        r => r,
+    }
+}
+
+/// The wave size a translated container requires (its PSV0 minimum, where it names one).
+fn wave_size_of(dxil: &[u8]) -> Option<u32> {
+    let c = Container::parse(dxil).ok()?;
+    let psv = c.part(FourCC::PSV0)?.data;
+    let min = u32::from_le_bytes(psv.get(4 + 16..4 + 20)?.try_into().ok()?);
+    (min != 0).then_some(min)
 }
 
 thread_local! {
@@ -1477,6 +1506,12 @@ pub fn emit(
     }
 
     let original = emit_program(c, native, p, st, io, res);
+    if native.wave64 && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+        match &original {
+            Ok((_, wave)) => eprintln!("WAVE64-FIRST wave {wave:?}"),
+            Err(e) => eprintln!("WAVE64-FIRST {e}"),
+        }
+    }
     // `VICTORY_WAVE_TWO_PER_LANE`: a console wave64 program that would take a retry form (level
     // 1), or also one whose first form exchanges (level 2), takes two console lanes per host
     // lane, if it can; never one that runs as two plain halves or needs no lane order at all
@@ -1693,6 +1728,24 @@ pub fn emit(
                 }
             }
         }
+        // Lane H: and two console lanes per host lane, whatever `VICTORY_WAVE_TWO_PER_LANE` says
+        // (exact), on the program and its forms without skips: the only other outcome here is
+        // a wave size of 64, which a 32-lane card refuses (error 622: the pass does not run).
+        // Groups of several console waves reach this point (the forms above take one wave).
+        // (the program itself only where no level tried it already)
+        {
+            let deep = ir::without_skips(p, true);
+            let tries = [(level == 0).then_some(p), forms[1].1.as_ref().map(|f| &f.0), deep.as_ref()];
+            for (k, q) in tries.into_iter().enumerate() {
+                let Some(q) = q else { continue };
+                let again = two_per_lane_try(c, native, q);
+                report(["two lanes per host lane (last resort)", "two lanes per host lane (last resort), without skips", "two lanes per host lane (last resort), without skips, scalars followed"][k], &again);
+                if done(&again) {
+                    return again.map(|(shader, _)| shader);
+                }
+                lower::take_needs();
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
@@ -1762,7 +1815,11 @@ pub(super) fn two_per_lane_try(
             .collect();
         if more.is_empty() {
             let io = io::raise(p, native)?;
-            let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+            // (which descriptor a console wave reads does not depend on how its branches are
+            // lowered: where the wave-wide paths leave a join open, the console lanes' own paths
+            // say which edge the lanes that read it came by; a sampler built inside an `execz`
+            // skip, CS_AlphTransmissionPrefilterMip)
+            let res = track_own_paths(p, native, &st)?;
             if !res.waterfall.compares.is_empty() || !res.waterfall.reads.is_empty() {
                 return Err(ShaderError::Unsupported { offset: 0, what: "a waterfall loop with two console lanes per host lane" });
             }
@@ -1809,7 +1866,7 @@ fn widen(
     loop {
         let st = structure::structure_wide(p, &wide)?;
         let io = io::raise(p, native)?;
-        let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+        let res = track_own_paths(p, native, &st)?;
         lower::take_needs();
         let r = emit_program(c, native, p, &st, &io, &res);
         let needs = lower::take_needs();
@@ -1833,6 +1890,9 @@ fn widen(
         // a hard cap on its widening, refused by name, so a program it cannot take costs a
         // bounded amount of work.
         if lower::group_lanes_on() && (wide.len() + more.len() > GROUP_WIDE_CAP || p.blocks.len() > GROUP_BLOCK_CAP) {
+            if why {
+                eprintln!("WAVE64-GROUP over its cap: {} + {} branches wave-wide, {} blocks", wide.len(), more.len(), p.blocks.len());
+            }
             return Err(ShaderError::Unsupported { offset: 0, what: "the group form: more branches wave-wide than its cap" });
         }
         if why && lower::group_lanes_on() {
@@ -1845,6 +1905,22 @@ fn widen(
             return r;
         }
         wide.extend(more);
+    }
+}
+
+/// Lane H: the resources of `p` lowered with branches taken wave-wide (`st`), and where those
+/// paths leave a descriptor open (a join's edge they cannot rule out, a per-lane copy they cannot
+/// show every reading lane ran), on the program's own paths: which descriptor a console lane
+/// reads does not depend on how its branches are lowered, and the lowering keeps EXEC's effect
+/// per lane (a sampler built inside an `execz` skip in CS_AlphTransmissionPrefilterMip, a
+/// waterfall's descriptor in ProjDecalResolve_Scalarized).
+fn track_own_paths(p: &ir::Program, native: &NativeProgram, st: &structure::Structured) -> Result<resource::Resources, ShaderError> {
+    match resource::track(p, &native.layout, native.stage, Some(st)) {
+        Ok(res) => Ok(res),
+        Err(e) => structure::structure(p)
+            .ok()
+            .and_then(|own| resource::track(p, &native.layout, native.stage, Some(&own)).ok())
+            .ok_or(e),
     }
 }
 

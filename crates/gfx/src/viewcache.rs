@@ -117,7 +117,7 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
     let key = (0, res as usize, 0, words(d));
     view(dev, key, res, std::ptr::null_mut(), dest, |at| unsafe {
         MAKING.set(Some((res as usize, "a shader-resource view", words(d))));
-        let null = d.filter(|d| !fits(res, d.ViewDimension.0)).map(|d| D3D12_SHADER_RESOURCE_VIEW_DESC { Format: null_format(d.Format), ..*d });
+        let null = d.filter(|d| !fits(res, d.ViewDimension.0)).map(null_srv);
         let (r, d) = match &null { Some(n) => (std::ptr::null_mut(), Some(n)), None => (res, d) };
         (Interface::vtable(dev).CreateShaderResourceView)(dev.as_raw(), r, d.map_or(std::ptr::null(), |d| d as *const _), at);
         MAKING.set(None);
@@ -141,6 +141,23 @@ pub(crate) fn making() -> Option<String> {
     Some(format!("{what}: description words {w:x?} (format, dimension, mapping, then the dimension's fields) on resource {res:#x}: {}", r.unwrap_or_else(|| "none".into())))
 }
 
+/// A misfit view's null form. A structured buffer view (a stride, no format) becomes a typed one:
+/// the PC refuses a format beside a stride (errors 28 and 342, then the device is removed).
+fn null_srv(d: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let mut n = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: null_format(d.Format), ..*d };
+    if n.ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
+        n.Anonymous.Buffer.StructureByteStride = 0;
+    }
+    n
+}
+fn null_uav(d: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    let mut n = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: null_format(d.Format), ..*d };
+    if n.ViewDimension == D3D12_UAV_DIMENSION_BUFFER {
+        n.Anonymous.Buffer.StructureByteStride = 0;
+        n.Anonymous.Buffer.CounterOffsetInBytes = 0;
+    }
+    n
+}
 /// A null view needs a format: the view's own, or RGBA8 for none.
 fn null_format(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
     if f.0 == 0 { windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM } else { f }
@@ -214,7 +231,7 @@ pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d:
     let key = (1, res as usize, counter as usize, words(d));
     view(dev, key, res, counter, dest, |at| unsafe {
         MAKING.set(Some((res as usize, "an unordered-access view", words(d))));
-        let null = d.filter(|d| !(d.ViewDimension.0 <= 8 && fits(res, d.ViewDimension.0))).map(|d| D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: null_format(d.Format), ..*d });
+        let null = d.filter(|d| !(d.ViewDimension.0 <= 8 && fits(res, d.ViewDimension.0))).map(null_uav);
         let (r, c, d) = match &null { Some(n) => (std::ptr::null_mut(), std::ptr::null_mut(), Some(n)), None => (res, counter, d) };
         (Interface::vtable(dev).CreateUnorderedAccessView)(dev.as_raw(), r, c, d.map_or(std::ptr::null(), |d| d as *const _), at);
         MAKING.set(None);

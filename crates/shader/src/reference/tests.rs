@@ -832,3 +832,97 @@ fn packed_f16_arithmetic_and_pack() {
     assert_eq!(d.wave.v[6][0] & 0xffff, 0x3e00, "1 * 1 + 0.5");
     assert_eq!(d.wave.v[7][0], 0x3800 << 16 | 0x3c00, "the low halves of S0 and S1");
 }
+
+/// V_SIN/COS_F32: the guide's examples (12.8), and the VOP3 form's NEG taken.
+#[test]
+fn sine_and_cosine_take_turns_and_their_modifiers() {
+    let mut p = vec![];
+    for (k, x) in [0xff80_0000u32, 0xff7f_ffff, 0x8000_0000, 0x3e80_0000].into_iter().enumerate() {
+        p.extend([vop1("v_mov_b32", 1, 255), x, vop1("v_sin_f32", 10 + k as u32, V + 1), vop1("v_cos_f32", 20 + k as u32, V + 1)]);
+    }
+    // v_sin_f32 v30, -v2 (VOP3, NEG bit 61) with v2 = 0.25: sin(-0.25 turn) = -1.
+    p.extend([vop1("v_mov_b32", 2, 255), 0x3e80_0000]);
+    p.extend([0xd400_0000 | op(Enc::Vop3, "v_sin_f32") << 16 | 30, 1 << 29 | (V + 2)]);
+    p.push(sopp("s_endpgm", 0));
+    let d = exec_prog(&p, Wave::new(32));
+    let v = |r: usize| d.wave.v[r][0];
+    assert!(f32::from_bits(v(10)).is_nan() && f32::from_bits(v(20)).is_nan(), "sin, cos of -inf: NaN");
+    assert_eq!((v(11), v(21)), (0, 0x3f80_0000), "-MaxFloat is a whole number of turns");
+    assert_eq!((v(12), v(22)), (0x8000_0000, 0x3f80_0000), "sin(-0) = -0, cos(-0) = 1");
+    assert_eq!(v(13), 0x3f80_0000, "sin(0.25) = 1");
+    assert!(f32::from_bits(v(23)).abs() < 1e-7, "cos(0.25) = 0 (to the f64 rounding of pi/2)");
+    assert_eq!(v(30), 0xbf80_0000, "NEG applies: sin(-0.25) = -1");
+}
+
+#[test]
+fn setreg_of_the_flat_scratch_base_is_kept_as_nothing_and_of_mode_refused() {
+    // s_setreg_imm32_b32 hwreg(FLAT_SCRATCH_LO, 0, 32), 0 ; ... (FLAT_SCRATCH_HI), 0x400 ;
+    // s_movk_i32 s0, 7 (SIMM16 = {size - 1 = 31, offset 0, id}).
+    let setreg = |id: u32| 0xb000_0000 | op(Enc::Sopk, "s_setreg_imm32_b32") << 23 | 31 << 11 | id;
+    let p = [setreg(20), 0, setreg(21), 0x400, 0xb000_0000 | op(Enc::Sopk, "s_movk_i32") << 23 | 7, sopp("s_endpgm", 0)];
+    assert_eq!(exec_prog(&p, Wave::new(64)).wave.s[0], 7);
+    let words = [setreg(1), 0, sopp("s_endpgm", 0), isa::S_CODE_END];
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    assert!(run(&code, Wave::new(64), &Memory::default(), 100).is_err(), "MODE is not kept as nothing");
+}
+
+#[test]
+fn legacy_fma_takes_zero_times_anything_as_zero() {
+    // v1 = 0, v2 = +inf, v3 = 2.0, v4 = 3.0: fma_legacy(v1, v2, v3) = 2 (IEEE: NaN), fma_legacy(v3,
+    // v4, v3) = 8; v5 = 1.0, fmac_legacy v5, v1, v2 = 1.0.
+    let mut p = vec![vop1("v_mov_b32", 1, 128), vop1("v_mov_b32", 2, 255), 0x7f80_0000, vop1("v_mov_b32", 3, 255), 2.0f32.to_bits(), vop1("v_mov_b32", 4, 255), 3.0f32.to_bits()];
+    p.extend(vop3("v_fma_legacy_f32", 6, [V + 1, V + 2, V + 3]));
+    p.extend(vop3("v_fma_legacy_f32", 7, [V + 3, V + 4, V + 3]));
+    p.extend([vop1("v_mov_b32", 5, 255), 1.0f32.to_bits(), vop2("v_fmac_legacy_f32", 5, V + 1, 2), sopp("s_endpgm", 0)]);
+    let d = exec_prog(&p, Wave::new(32));
+    assert_eq!((f32::from_bits(d.wave.v[6][0]), f32::from_bits(d.wave.v[7][0]), f32::from_bits(d.wave.v[5][0])), (2.0, 8.0, 1.0));
+}
+
+#[test]
+fn a_one_d_image_load_reads_x_of_row_zero() {
+    // image_load dim 0 (1D), v10 = texel v0 (v1 = 7 is not an address); lane 1 past the width.
+    let mut p = vec![];
+    p.extend(mimg256("image_load", 1, 0, 10, 0));
+    p.push(sopp("s_endpgm", 0));
+    let mut w = Wave::new(32);
+    w.s[8..16].copy_from_slice(&tsharp(0x8000, 20, 4, 1, 1, 8));
+    let mut mem = Memory::default();
+    mem.map(0x8000, (0..4u32).flat_map(|t| (100 + t).to_le_bytes()).collect());
+    (w.v[0][0], w.v[0][1], w.v[1][0], w.v[1][1]) = (2, 5, 7, 7);
+    let mut words = p.clone();
+    words.push(isa::S_CODE_END);
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let d = run(&code, w, &mem, 100).unwrap();
+    assert_eq!((d.wave.v[10][0], d.wave.v[10][1]), (102, 0));
+}
+
+#[test]
+fn an_all_zero_t_sharp_reads_zero() {
+    // image_load and image_sample_lz through all-zero T# and S#: every DMASK component 0.
+    let mut p = vec![];
+    p.extend(mimg256("image_load", 0b11, 1, 10, 0));
+    p.extend(mimg256("image_sample_lz", 0b1, 1, 12, 0));
+    p.push(sopp("s_endpgm", 0));
+    let mut w = Wave::new(32);
+    (w.v[10][0], w.v[11][0], w.v[12][0]) = (9, 9, 9);
+    let d = exec_prog(&p, w);
+    assert_eq!((d.wave.v[10][0], d.wave.v[11][0], d.wave.v[12][0]), (0, 0, 0));
+}
+
+#[test]
+fn a_d16_image_load_packs_two_components_per_vgpr() {
+    // image_load d16 DMASK 0111 of a 32_32_32_32 float texel (1, -2, 0.5, 3): v10 = halves
+    // (1, -2), v11 = 0.5 in bits 15:0, its high half kept.
+    let mut m = mimg256("image_load", 0b0111, 1, 10, 0);
+    m[1] |= 1 << 31;
+    let p = [m[0], m[1], sopp("s_endpgm", 0)];
+    let mut w = Wave::new(32);
+    w.s[8..16].copy_from_slice(&tsharp(0x8000, 77, 1, 1, 1, 9));
+    w.v[11][0] = 0xabcd_0000;
+    let mut mem = Memory::default();
+    mem.map(0x8000, [1.0f32, -2.0, 0.5, 3.0].iter().flat_map(|x| x.to_bits().to_le_bytes()).collect());
+    let words = [p[0], p[1], p[2], isa::S_CODE_END];
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let d = run(&code, w, &mem, 100).unwrap();
+    assert_eq!((d.wave.v[10][0], d.wave.v[11][0]), (0x3c00 | 0xc000 << 16, 0xabcd_3800));
+}

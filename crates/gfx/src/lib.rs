@@ -30,6 +30,7 @@ mod indirect;
 mod pipelib;
 mod present;
 mod engine;
+mod later;
 mod pcrange;
 mod programs;
 mod roots;
@@ -85,10 +86,14 @@ pub fn debug_layer_on() -> bool {
     DEBUG_LAYER.load(Relaxed)
 }
 
-/// The debug layer's last error, for a refusal's reason (the HRESULT alone says only "invalid").
-static LAST_DEBUG_ERROR: Mutex<String> = Mutex::new(String::new());
+// The debug layer's last error, for a refusal's reason (the HRESULT alone says only "invalid").
+thread_local! {
+    /// The last Direct3D error on this thread (the debug layer calls back on the calling thread:
+    /// pipeline workers each read their own call's).
+    static LAST_DEBUG_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
 pub(crate) fn last_debug_error() -> String {
-    LAST_DEBUG_ERROR.lock().unwrap().clone()
+    LAST_DEBUG_ERROR.with(|e| e.borrow().clone())
 }
 
 thread_local! {
@@ -109,7 +114,7 @@ unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D1
     let bad = sev == D3D12_MESSAGE_SEVERITY_ERROR || sev == D3D12_MESSAGE_SEVERITY_CORRUPTION;
     if bad {
         DEBUG_ERRORS.hit();
-        *LAST_DEBUG_ERROR.lock().unwrap() = format!("{}: {text}", id.0);
+        LAST_DEBUG_ERROR.with(|e| *e.borrow_mut() = format!("{}: {text}", id.0));
     }
     if sev == D3D12_MESSAGE_SEVERITY_WARNING {
         DEBUG_WARNINGS.hit();
@@ -530,6 +535,7 @@ unsafe extern "system" fn create_device(_adapter: *mut c_void, _params: *const c
     let w = find_window();
     host::log!("gfx: the game's window is {:?}", w.0);
     present::set_window(w);
+    host::place_game_window(w.0 as usize);
     let o = wrap(Kind::Device, dev);
     // exe: X-112, X-253
     // The game reads this byte: when it is set, the game makes its constant-buffer views and its
@@ -692,6 +698,18 @@ struct Pre {
     /// Pipelines made from engine programs: their root signature and where the title's root
     /// arguments go in it (engine.rs).
     engine: OnceLock<(ID3D12RootSignature, Arc<engine::Layout>)>,
+    /// Engine pipelines: their fade form (engine.rs Fade), for draws with a screen-door mask.
+    fade_form: OnceLock<Arc<engine::Fade>>,
+    /// Lists: the fade form of the current pipeline is on the PC list.
+    fade_on: AtomicBool,
+    /// Pipelines: their programs (census).
+    programs: OnceLock<String>,
+    /// Lists: the render targets and depth target bound (census: real resource, format, size).
+    targets: Mutex<Vec<Target>>,
+    /// Pipelines: being made on a worker (later.rs).
+    pending: AtomicBool,
+    /// Lists: the plain real pipeline on the PC list (a pipeline made late is set at its draw).
+    pc_pipeline: AtomicPtr<c_void>,
     /// Lists in engine runs: the title's root arguments, kept for the draws (engine.rs).
     eng: Mutex<engine::ListState>,
     /// The same for compute.
@@ -780,7 +798,8 @@ unsafe fn pc<T: Interface>(p: *mut c_void) -> (&'static T::Vtable, *mut c_void) 
     }
 }
 fn real_of(p: *mut c_void) -> *mut c_void {
-    if p.is_null() { p } else { unsafe { (*(p as *const Obj)).real } }
+    // Atomic: a pipeline made on a worker gets its real object after the game holds it.
+    if p.is_null() { p } else { unsafe { AtomicPtr::from_ptr(&raw mut (*(p as *mut Obj)).real).load(Acquire) } }
 }
 unsafe fn typed<'a, T: Interface>(p: *mut c_void) -> &'a T {
     unsafe { T::from_raw_borrowed(&(*(p as *const Obj)).real).unwrap() }
@@ -1902,7 +1921,7 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
         }
         if let (Some(d), Some(t)) = (desc.as_ref(), (kind_of(res) == Some(Kind::Resource)).then(|| typed::<ID3D12Resource>(res))) {
             if !view_fits(t, d.ViewDimension.0, false, pre(res).at.load(Relaxed)) {
-                return viewcache::srv(dev, std::ptr::null_mut(), Some(&D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format(d.Format), ..*d }), h);
+                return viewcache::srv(dev, std::ptr::null_mut(), Some(&null_srv(d)), h);
             }
         }
         viewcache::srv(dev, real_of(res), desc.as_ref(), h)
@@ -1949,7 +1968,7 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
         }
         if let (Some(d), Some(t)) = (desc.as_ref(), (kind_of(res) == Some(Kind::Resource)).then(|| typed::<ID3D12Resource>(res))) {
             if !view_fits(t, d.ViewDimension.0, true, pre(res).at.load(Relaxed)) {
-                return viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(d.Format), ..*d }), h);
+                return viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null_uav(d)), h);
             }
         }
         if let Some(null) = uav_on_dropped(real_of(res), desc.as_ref()) {
@@ -1983,6 +2002,7 @@ fn uav_on_dropped(real: *mut c_void, desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_D
 }
 unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_RENDER_TARGET_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours();
+    census_target(h.ptr, res, unsafe { desc.as_ref() }.map(|d| d.Format.0 as u32));
     still_home(res, "a render-target view");
     let _shown = Shown(h.ptr);
     let h = dest(h);
@@ -2288,10 +2308,17 @@ fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
             (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0, "unordered access"),
             (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0, D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0, "render target"),
         ] {
-            if flags & flag != 0 && !caps::allows(d.Format, depth, need) {
+            // A depth-stencil texture takes neither on a PC whatever its format (Direct3D error
+            // 599 on its allocation, and the game traps on the failure); the console allows both.
+            // ponytail: the flag goes; a view that needs it is a named debug-layer stop, and the
+            // PC form is then a twin colour texture copied to or from the depth one.
+            if flags & flag != 0 && (depth || !caps::allows(d.Format, depth, need)) {
                 caps::dropped(d.Format, what);
                 flags &= !flag;
             }
+        }
+        if depth {
+            flags &= !D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0;
         }
     }
     D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(flags), Layout: pc_layout(d.Dimension, d.Layout), ..*d }
@@ -2587,7 +2614,8 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64, access: mem::Access) -> AtHome {
     }
     if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         tell_gpu_use(GpuUse::Buffer { va: addr, len: r.Width });
-        return match mem::home_for(addr, access) {
+        // The home holding the whole buffer first (a smaller resource's home may sit at its start).
+        return match mem::home_covering(addr, r.Width, access).or_else(|| mem::home_for(addr, access)) {
             Some(h) => AtHome::Buffer(h),
             None => {
                 host::log!("gfx: a view at {addr:#x} ({} bytes) has no home", r.Width);
@@ -2688,7 +2716,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
             viewcache::srv(dev, home.resource.as_raw(), Some(&raw_srv(first, n)), h)
         }
         AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, false, addr) => viewcache::srv(dev, t.as_raw(), Some(&v), h),
-        _ => viewcache::srv(dev, std::ptr::null_mut(), Some(&D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format(v.Format), ..v }), h),
+        _ => viewcache::srv(dev, std::ptr::null_mut(), Some(&null_srv(&v)), h),
     }
 }
 
@@ -2736,7 +2764,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             Some(null) => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null), h),
             None => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
         },
-        _ => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(v.Format), ..v }), h),
+        _ => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null_uav(&v)), h),
     }
 }
 
@@ -2750,20 +2778,63 @@ unsafe extern "system" fn dev_create_pipeline(this: *mut c_void, desc: *const [u
     let stream = unsafe { std::slice::from_raw_parts(ptr as *const u8, size as usize) };
     let root_obj = u64::from_le_bytes(stream[8..16].try_into().unwrap()) as *mut c_void;
     let root = real_of(root_obj);
-    let o = match programs::make(unsafe { typed::<ID3D12Device>(this) }, stream, root, root_key(root_obj)) {
-        Ok(p) => wrap(Kind::Pipeline, p),
-        Err(lacks) => {
-            let o = wrap_raw(Kind::Pipeline, std::ptr::null_mut());
-            let _ = pre(o as *mut c_void).lacks.set(lacks);
-            o
-        }
-    };
-    pre(o as *mut c_void).number.store(programs::last_number(), Relaxed);
-    if let Some(e) = programs::take_engine() {
-        let _ = pre(o as *mut c_void).engine.set(e);
+    let dev = unsafe { typed::<ID3D12Device>(this) }.clone();
+    let key = root_key(root_obj);
+    // Made on a worker (later.rs): the game holds its object at once.
+    if later::on() {
+        let owned = programs::Owned::new(stream);
+        let keep = unsafe { ID3D12RootSignature::from_raw_borrowed(&root) }.cloned();
+        let o = later_pipeline();
+        let at = o as usize;
+        later::push(at, Box::new(move || {
+            let _keep = keep;
+            let r = programs::make(&dev, owned.bytes(), root_raw(&_keep), key);
+            pipeline_made(at as *mut c_void, r);
+        }));
+        unsafe { *out = o };
+        return S_OK;
     }
-    unsafe { *out = o as *mut c_void };
+    let o = wrap_raw(Kind::Pipeline, std::ptr::null_mut()) as *mut c_void;
+    pipeline_made(o, programs::make(&dev, stream, root, key));
+    unsafe { *out = o };
     S_OK
+}
+
+/// A pipeline object for the game whose real pipeline a worker makes: held by the worker too
+/// until made.
+fn later_pipeline() -> *mut c_void {
+    let o = wrap_raw(Kind::Pipeline, std::ptr::null_mut());
+    pre(o as *mut c_void).pending.store(true, Release);
+    unsafe { (*o).refs.fetch_add(1, AcqRel) };
+    o as *mut c_void
+}
+
+fn root_raw(r: &Option<ID3D12RootSignature>) -> *mut c_void {
+    r.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw())
+}
+
+/// A pipeline made (on a worker, or in the game's call): its real pipeline or what it lacks, its
+/// number and engine layouts, then the maker's hold released.
+fn pipeline_made(o: *mut c_void, r: Result<ID3D12PipelineState, programs::Lacks>) {
+    pre(o).number.store(programs::last_number(), Relaxed);
+    if let Some(e) = programs::take_engine() {
+        let _ = pre(o).engine.set(e);
+    }
+    if let Some(f) = programs::take_fade() {
+        let _ = pre(o).fade_form.set(f);
+    }
+    if let Some(t) = programs::take_programs() {
+        let _ = pre(o).programs.set(t);
+    }
+    match r {
+        Ok(p) => unsafe { AtomicPtr::from_ptr(&raw mut (*(o as *mut Obj)).real).store(p.into_raw(), Release) },
+        Err(lacks) => {
+            let _ = pre(o).lacks.set(lacks);
+        }
+    }
+    if pre(o).pending.swap(false, AcqRel) {
+        unsafe { release(o) };
+    }
 }
 
 /// A root signature object's key (a hash of the blob it was made from; 0 for none).
@@ -2879,20 +2950,122 @@ unsafe extern "system" fn dev_create_compute(this: *mut c_void, desc: *const D3D
     let root_obj = unsafe { std::ptr::read(&d.pRootSignature as *const _ as *const *mut c_void) };
     let real_root = (!real_of(root_obj).is_null()).then(|| unsafe { typed::<ID3D12RootSignature>(root_obj).clone() });
     let cs = unsafe { std::slice::from_raw_parts(d.CS.pShaderBytecode as *const u8, d.CS.BytecodeLength) };
-    let o = match programs::make_compute(unsafe { typed::<ID3D12Device>(this) }, cs, real_root, root_key(root_obj)) {
-        Ok(p) => wrap(Kind::Pipeline, p),
-        Err(lacks) => {
-            let o = wrap_raw(Kind::Pipeline, std::ptr::null_mut());
-            let _ = pre(o as *mut c_void).lacks.set(lacks);
-            o
-        }
-    };
-    pre(o as *mut c_void).number.store(programs::last_number(), Relaxed);
-    if let Some(e) = programs::take_engine() {
-        let _ = pre(o as *mut c_void).engine.set(e);
+    let dev = unsafe { typed::<ID3D12Device>(this) }.clone();
+    let key = root_key(root_obj);
+    if later::on() {
+        let cs = cs.to_vec();
+        let o = later_pipeline();
+        let at = o as usize;
+        later::push(at, Box::new(move || {
+            let r = programs::make_compute(&dev, &cs, real_root, key);
+            pipeline_made(at as *mut c_void, r);
+        }));
+        unsafe { *out = o };
+        return S_OK;
     }
-    unsafe { *out = o as *mut c_void };
+    let o = wrap_raw(Kind::Pipeline, std::ptr::null_mut()) as *mut c_void;
+    pipeline_made(o, programs::make_compute(&dev, cs, real_root, key));
+    unsafe { *out = o };
     S_OK
+}
+
+// --- The draw census (VICTORY_CENSUS=1) ------------------------------------------------------
+// For presents 0, 1, 2 and every 300th: each draw's pipeline, its programs, and the targets it
+// draws into, named as the surface the game presents or not: a black frame names what was drawn
+// into what.
+
+#[derive(Clone, Copy, Default)]
+struct Target {
+    real: usize,
+    format: u32,
+    width: u64,
+    height: u32,
+}
+
+fn census_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_CENSUS").as_deref() == Ok("1"))
+}
+
+/// Target views by their game handle (census only).
+static TARGETS: Mutex<Option<std::collections::HashMap<usize, Target>>> = Mutex::new(None);
+/// The real resources of every surface the game presented (census).
+static PRESENTED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+fn census_target(h: usize, res: *mut c_void, format: Option<u32>) {
+    if !census_on() {
+        return;
+    }
+    let real = real_of(res) as usize;
+    let d = (real != 0).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
+    let t = Target { real, format: format.filter(|&f| f != 0).or(d.map(|d| d.Format.0 as u32)).unwrap_or(0), width: d.map_or(0, |d| d.Width), height: d.map_or(0, |d| d.Height) };
+    TARGETS.lock().unwrap().get_or_insert_with(std::collections::HashMap::new).insert(h, t);
+}
+
+fn census_lookup(h: usize) -> Target {
+    TARGETS.lock().unwrap().as_ref().and_then(|m| m.get(&h).copied()).unwrap_or_default()
+}
+
+/// A presented surface (present.rs): remembered for the census.
+pub(crate) fn census_presented(surface: *mut c_void) {
+    if census_on() {
+        let r = real_of(surface) as usize;
+        let mut p = PRESENTED.lock().unwrap();
+        if !p.contains(&r) {
+            p.push(r);
+        }
+    }
+}
+
+/// One census line for a draw or dispatch, on a census present (at most 400 a present).
+fn census(list: *mut c_void, what: std::fmt::Arguments) {
+    if !census_on() {
+        return;
+    }
+    let n = host::meter::presents();
+    if n >= 3 && n % 300 != 0 {
+        return;
+    }
+    static AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    if AT.swap(n, Relaxed) != n {
+        LINES.store(0, Relaxed);
+    }
+    if LINES.fetch_add(1, Relaxed) >= 400 {
+        return;
+    }
+    let p = pre(list).pipeline.load(Relaxed);
+    let (num, progs) = if p.is_null() { (0, String::new()) } else { (pre(p).number.load(Relaxed), pre(p).programs.get().cloned().unwrap_or_default()) };
+    let presented = PRESENTED.lock().unwrap().clone();
+    let targets: Vec<String> = pre(list).targets.lock().unwrap().iter().map(|t| {
+        format!("{} {}x{}{}", t.format, t.width, t.height, if t.real != 0 && presented.contains(&t.real) { " (the presented surface)" } else if t.real == 0 { " (none)" } else { "" })
+    }).collect();
+    host::log!("gfx: census present {n}: {what} on {}: pipeline {num} [{progs}] into [{}]", object_name(real_of(list)), targets.join(", "));
+}
+
+static WAITING: host::Counter = host::Counter::new("gfx: draws and dispatches skipped waiting for a pipeline being made (load time: 0 once warm)");
+
+/// A draw or dispatch may go: its pipeline is made (a pipeline made late is set on the PC list
+/// now); false while a worker still makes it (counted, and it goes to the front).
+fn ready(list: *mut c_void) -> bool {
+    let p = pre(list).pipeline.load(Relaxed);
+    if p.is_null() {
+        return true;
+    }
+    if pre(p).pending.load(Acquire) {
+        WAITING.hit();
+        later::urge(p as usize);
+        return false;
+    }
+    let real = real_of(p);
+    if !real.is_null() && pre(list).pc_pipeline.load(Relaxed) != real && !pre(list).fade_on.load(Relaxed) {
+        pre(list).pc_pipeline.store(real, Relaxed);
+        unsafe {
+            let (v, r) = pc::<List>(list);
+            (v.SetPipelineState)(r, real)
+        }
+    }
+    true
 }
 
 /// The programs a list's current pipeline lacks (skip mode), if it lacks any.
@@ -3296,6 +3469,15 @@ fn raw_span(off: u64, left: u64, bytes: u64) -> (u64, u32, u32) {
     RAW_VIEWS.hit();
     ((off - rem) / 4, (rem + bytes).div_ceil(4).max(1) as u32, rem as u32)
 }
+/// The null view in a game view's shape. A buffer view is the null raw one: the game's buffer
+/// descriptions carry a format and a stride together, which the PC refuses on any view (errors
+/// 28 and 342, and the card then removes the device).
+fn null_srv(v: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    if v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER { raw_srv(0, 0) } else { D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format(v.Format), ..*v } }
+}
+fn null_uav(v: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    if v.ViewDimension == D3D12_UAV_DIMENSION_BUFFER { raw_uav(0, 0) } else { D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(v.Format), ..*v } }
+}
 fn raw_srv(first: u64, n: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
@@ -3414,6 +3596,13 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             None => match mem::home(va) {
             // A buffer inside one home: that home's buffer from the address's offset.
             Some(h) if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && h.contiguous >= d.Width => {
+                real = h.resource.clone().into_raw();
+                parts = Some(vec![Part { offset: 0, len: d.Width, res: h.resource, res_off: h.offset, card: false }]);
+                S_OK
+            }
+            // A buffer with a smaller resource's home at its start (one allocation on the console):
+            // the home holding all of it.
+            Some(_) if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && let Some(h) = mem::home_covering(va, d.Width, mem::Access::Unknown) => {
                 real = h.resource.clone().into_raw();
                 parts = Some(vec![Part { offset: 0, len: d.Width, res: h.resource, res_off: h.offset, card: false }]);
                 S_OK
@@ -3904,6 +4093,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     p.held.lock().unwrap().clear();
     p.compute_root.store(std::ptr::null_mut(), Relaxed);
     p.pipeline.store(pipeline, Relaxed);
+    p.pc_pipeline.store(real_of(pipeline), Relaxed);
     {
         let mut d = p.draw.lock().unwrap();
         d.reset();
@@ -3917,6 +4107,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     }
     p.eng.lock().unwrap().reset();
     p.ceng.lock().unwrap().reset();
+    p.fade_on.store(false, Relaxed);
     // Pages of a recording that was not submitted: not on the card, back to the pool.
     for (_, s) in std::mem::take(&mut *p.stamp_pages.lock().unwrap()) {
         s.put();
@@ -4055,6 +4246,7 @@ fn draw_constants(list: *mut c_void, s2: u32, v0_bias: u32) {
     }
 }
 
+static FADED_SOLID: host::Counter = host::Counter::new("gfx: engine draws with a screen-door mask drawn solid (their pixel program has no fade form, or the pipeline none)");
 static DISPATCH_PARTS: host::Counter = host::Counter::new("gfx: engine dispatch parts past the first (dispatches of more than 65,535 groups in x)");
 static ENGINE_NO_LAYOUT: host::Counter = host::Counter::new("gfx: engine-run draws with a pipeline not made from engine programs (its root arguments not set)");
 static ENGINE_ROOT_CBVS_OFF256: host::Counter = host::Counter::new("gfx: engine root constant buffers off the 256-byte line (not set)");
@@ -4067,7 +4259,36 @@ fn engine_apply(list: *mut c_void, compute: bool) {
         ENGINE_NO_LAYOUT.hit();
         return;
     };
-    let a = engine::before_draw(&mut if compute { &pre(list).ceng } else { &pre(list).eng }.lock().unwrap(), root, layout);
+    // A draw with a screen-door mask (slot 142): the pipeline's fade form on the PC list (lane
+    // D's quad-mask pixel programs), the plain one again after.
+    let fade = if compute { 0 } else { pre(list).fade.load(Relaxed) };
+    let (root, layout) = match (fade != 0).then(|| pre(p).fade_form.get().and_then(|f| f.pipeline().map(|q| (f, q)))).flatten() {
+        Some((f, q)) => {
+            if !pre(list).fade_on.swap(true, Relaxed) {
+                unsafe {
+                    let (v, r) = pc::<List>(list);
+                    (v.SetPipelineState)(r, q.as_raw());
+                }
+            }
+            (&f.root, &f.layout)
+        }
+        None => {
+            if fade != 0 {
+                FADED_SOLID.hit();
+            }
+            if pre(list).fade_on.swap(false, Relaxed) {
+                unsafe {
+                    let (v, r) = pc::<List>(list);
+                    (v.SetPipelineState)(r, real_of(p));
+                }
+            }
+            (root, layout)
+        }
+    };
+    let mut st = if compute { &pre(list).ceng } else { &pre(list).eng }.lock().unwrap();
+    st.quad_mask = !fade;
+    let a = engine::before_draw(&mut st, root, layout);
+    drop(st);
     unsafe {
         let (v, r) = pc::<List>(list);
         let (sig, consts, cbv, srv, uav) = if compute {
@@ -4166,12 +4387,16 @@ fn cursor_unmoved(list: *mut c_void) {
 unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, first: u32, first_inst: u32) {
     let _ours = crate::ours();
     cursor_unmoved(this);
+    if !ready(this) {
+        return;
+    }
     if let Some(l) = lacking(this) {
         return programs::skipped(l, false);
     }
     if first_draws(this, format_args!("draw of {verts} vertices x {insts}")) {
         return;
     }
+    census(this, format_args!("draw of {verts} vertices x {insts}"));
     draw_constants(this, first, first);
     rect_draw(this, first, false);
     bound_views(this);
@@ -4184,12 +4409,16 @@ unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, f
 unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: u32, first: u32, base: i32, first_inst: u32) {
     let _ours = crate::ours();
     cursor_unmoved(this);
+    if !ready(this) {
+        return;
+    }
     if let Some(l) = lacking(this) {
         return programs::skipped(l, false);
     }
     if first_draws(this, format_args!("indexed draw of {idx} x {insts}")) {
         return;
     }
+    census(this, format_args!("indexed draw of {idx} x {insts}"));
     draw_constants(this, base as u32, 0);
     rect_draw(this, 0, true);
     bound_views(this);
@@ -4202,12 +4431,16 @@ unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: 
 unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
     let _ours = crate::ours();
     cursor_unmoved(this);
+    if !ready(this) {
+        return;
+    }
     if let Some(l) = lacking(this) {
         return programs::skipped(l, true);
     }
     if first_draws(this, format_args!("dispatch {x}x{y}x{z}")) {
         return;
     }
+    census(this, format_args!("dispatch {x}x{y}x{z}"));
     label(this, true);
     // Engine runs: the console dispatches any number of groups in x, the PC at most 65,535: a
     // larger dispatch runs in parts, each told its first group (UserKind::GroupBase).
@@ -4250,12 +4483,16 @@ unsafe extern "system" fn list_dispatch_x(this: *mut c_void, x: u32, y: u32, z: 
 unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
     let _ours = crate::ours();
     cursor_unmoved(this);
+    if !ready(this) {
+        return;
+    }
     if let Some(l) = lacking(this) {
         return programs::skipped(l, false);
     }
     if first_draws(this, format_args!("mesh dispatch {x}x{y}x{z}")) {
         return;
     }
+    census(this, format_args!("mesh dispatch {x}x{y}x{z}"));
     bound_views(this);
     label(this, false);
     if engine::on() {
@@ -4650,14 +4887,17 @@ unsafe extern "system" fn list_stencil_ref(this: *mut c_void, s: u32) {
 unsafe extern "system" fn list_set_pipeline(this: *mut c_void, p: *mut c_void) {
     let _ours = crate::ours();
     pre(this).pipeline.store(p, Relaxed);
-    // A pipeline with no real one (skip mode) leaves the list's real pipeline as it was: every
-    // draw and dispatch until the next pipeline is skipped.
-    if real_of(p).is_null() {
+    pre(this).fade_on.store(false, Relaxed);
+    // A pipeline with no real one (skip mode, or still being made) leaves the list's real
+    // pipeline as it was: a pipeline made late is set at its first draw (`ready`).
+    let real = real_of(p);
+    if real.is_null() {
         return;
     }
+    pre(this).pc_pipeline.store(real, Relaxed);
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetPipelineState)(r, real_of(p))
+        (v.SetPipelineState)(r, real)
     }
 }
 /// Slot 26, ResourceBarrier: the barriers with their resources replaced by the real ones.
@@ -5130,6 +5370,13 @@ unsafe extern "system" fn list_clear_target(this: *mut c_void, h: D3D12_CPU_DESC
 unsafe extern "system" fn list_render_targets(this: *mut c_void, n: u32, rts: *const D3D12_CPU_DESCRIPTOR_HANDLE, single: BOOL, ds: *const D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours();
     let count = if single.as_bool() { n.min(1) } else { n };
+    if census_on() {
+        // One range: the handles follow the first by the RTV increment.
+        let incr = device().map_or(0, |d| unsafe { d.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) } as usize);
+        let first = unsafe { params(rts, count) };
+        let hs: Vec<usize> = if single.as_bool() && !first.is_empty() { (0..n as usize).map(|i| first[0].ptr + i * incr).collect() } else { first.iter().map(|h| h.ptr).collect() };
+        *pre(this).targets.lock().unwrap() = hs.into_iter().map(census_lookup).collect();
+    }
     let real: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = unsafe { params(rts, count) }.into_iter().map(dest).collect();
     let d = (!ds.is_null()).then(|| dest(unsafe { *ds }));
     unsafe {
