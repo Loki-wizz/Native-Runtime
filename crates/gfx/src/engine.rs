@@ -199,6 +199,13 @@ pub(crate) fn program(container: &[u8]) -> Result<Program, String> {
         }
         None => (std::fs::read(dir.join(format!("{key}.dxil"))).ok().map(Into::into), cached_bind()),
     };
+    // Not in the offline cache: translated here, on a pipeline worker, and written into it.
+    let (dxil, bind) = match (dxil, bind) {
+        (None, _) | (_, None) if crate::later::on_worker() && translate_here(container, &key) => {
+            (std::fs::read(dir.join(format!("{key}.dxil"))).ok().map(Into::into), cached_bind())
+        }
+        x => x,
+    };
     let p = match (dxil, bind) {
         (Some(dxil), Some(b)) => match parse(&String::from_utf8_lossy(&b)) {
             Ok(bind) => Ok(Program { dxil, bind: Arc::new(bind), key: key.clone() }),
@@ -220,6 +227,47 @@ pub(crate) fn program(container: &[u8]) -> Result<Program, String> {
     };
     C.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, p.clone());
     p
+}
+
+static TRANSLATED_HERE: host::Counter = host::Counter::new("gfx: programs translated at run time: not in the offline cache (0 after one run)");
+static TRANSLATE_REFUSED: host::Counter = host::Counter::new("gfx: programs the conversion engine refused at run time (named in the log)");
+
+/// A container the offline cache lacks, translated with the cache's own settings (its marker) by
+/// the conversion engine and its files written into the cache, its list lines appended: the next
+/// run finds it there. `VICTORY_TRANSLATE_MISSES=0`: not translated.
+fn translate_here(container: &[u8], key: &str) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_TRANSLATE_MISSES").as_deref() != Ok("0")) {
+        return false;
+    }
+    static MARKER: OnceLock<String> = OnceLock::new();
+    let marker = MARKER.get_or_init(|| std::fs::read_to_string(dir().join("index.tsv")).ok().and_then(|t| t.lines().next().map(str::to_string)).unwrap_or_default());
+    let t = std::time::Instant::now();
+    match xlate::cache_files(container, marker) {
+        Ok(files) => {
+            static LISTS: Mutex<()> = Mutex::new(());
+            let d = dir();
+            for (path, bytes) in &files {
+                let to = d.join(path);
+                if path.ends_with(".tsv") {
+                    let _g = LISTS.lock().unwrap();
+                    use std::io::Write;
+                    let _ = std::fs::OpenOptions::new().append(true).create(true).open(&to).and_then(|mut f| f.write_all(bytes));
+                } else {
+                    let _ = to.parent().map(std::fs::create_dir_all);
+                    let _ = std::fs::write(&to, bytes);
+                }
+            }
+            TRANSLATED_HERE.hit();
+            host::log!("gfx: container {key} translated at run time ({} files, {:.0} ms): written into the cache", files.len(), t.elapsed().as_secs_f64() * 1000.0);
+            true
+        }
+        Err(e) => {
+            TRANSLATE_REFUSED.hit();
+            host::log!("gfx: container {key}: the conversion engine refuses it at run time: {e}");
+            false
+        }
+    }
 }
 
 /// A program from the files `<base>.dxil` and `<base>.bind` (None: not there), cached by base.

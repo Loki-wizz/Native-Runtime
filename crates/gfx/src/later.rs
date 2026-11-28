@@ -58,7 +58,17 @@ pub(crate) fn urge(id: usize) {
     }
 }
 
+thread_local! {
+    static WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This thread is a pipeline worker (the game's threads never translate a program).
+pub(crate) fn on_worker() -> bool {
+    WORKER.get()
+}
+
 fn worker() {
+    WORKER.set(true);
     loop {
         let work = {
             let mut g = Q.lock().unwrap();
