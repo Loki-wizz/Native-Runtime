@@ -2,6 +2,11 @@
 //! and the entries. Every key, table address and name hash comes from the exe at run time
 //! through `sites\shader.pack.txt`; this file holds only the format's structure.
 //! exe: X-50..X-61 (verified by lane X, request D-01).
+//!
+//! Known gaps (X-663/X-664; enough for shaders.rpf, which is all the shader path reads):
+//! tables with 2-byte cells (cw = 2, row end 0xffff) and chunk kind 0 are not read (common.rpf,
+//! data.rpf), nor entries encrypted with kind 0x11 (the .fxc effect files, second white-box
+//! cipher). A store-key to container map would need the last; it is parked (X-667).
 
 use std::collections::HashMap;
 use std::fs::File;
