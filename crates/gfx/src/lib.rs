@@ -1841,6 +1841,7 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
     still_home(res, "a shader-resource view");
     let game = h.ptr;
     views::set_remainder(h.ptr, 0);
+    views::set_address(game, 0);
     let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
     views::set_facts(h.ptr, srv_facts(rd, unsafe { desc.as_ref() }));
     views::set_owner(h.ptr, res as usize);
@@ -1854,6 +1855,7 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
             }
             let b = (*desc).Anonymous.Buffer;
             let elem = srv_elem(&*desc);
+            views::set_address(game, pre(res).at.load(Relaxed) + b.FirstElement * elem);
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             // Engine runs: the title's own view (typed, structured or raw) where its start lies on
             // its element's line in the real buffer.
@@ -1882,6 +1884,7 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
     still_home(res, "an unordered-access view");
     let game = h.ptr;
     views::set_remainder(h.ptr, 0);
+    views::set_address(game, 0);
     let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
     views::set_facts(h.ptr, uav_facts(rd, unsafe { desc.as_ref() }));
     views::set_owner(h.ptr, res as usize);
@@ -1901,6 +1904,7 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
             }
             let b = (*desc).Anonymous.Buffer;
             let elem = uav_elem(&*desc);
+            views::set_address(game, pre(res).at.load(Relaxed) + b.FirstElement * elem);
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             if engine::on() {
                 if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0) {
@@ -2628,6 +2632,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
     VIEWS_AT.hit();
     let game = h.ptr;
     views::set_remainder(h.ptr, 0);
+    views::set_address(game, 0);
     let _shown = Shown(h.ptr);
     let h = dest(h);
     let dev = unsafe { typed::<ID3D12Device>(this) };
@@ -2639,7 +2644,17 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
         AtHome::Buffer(home) => {
             let b = unsafe { v.Anonymous.Buffer };
             let elem = srv_elem(&v);
-            let (first, n, rem) = raw_span(home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem), b.NumElements as u64 * elem);
+            let (off, left) = (home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem));
+            views::set_address(game, addr + b.FirstElement * elem);
+            if engine::on() {
+                if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0) {
+                    let (f, stride) = title_buffer_form(pc_format(v.Format), b.StructureByteStride);
+                    let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: f, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, StructureByteStride: stride, ..b } }, ..v };
+                    return viewcache::srv(dev, home.resource.as_raw(), Some(&d), h);
+                }
+                ENGINE_RAW_VIEWS.hit();
+            }
+            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
             set_view_remainder(game, rem);
             viewcache::srv(dev, home.resource.as_raw(), Some(&raw_srv(first, n)), h)
         }
@@ -2658,6 +2673,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
     UAVS_AT.hit();
     let game = h.ptr;
     views::set_remainder(h.ptr, 0);
+    views::set_address(game, 0);
     let _shown = Shown(h.ptr);
     let h = dest(h);
     let dev = unsafe { typed::<ID3D12Device>(this) };
@@ -2673,7 +2689,17 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
                 host::stop!("gfx: an unordered view at a GPU address with a counter");
             }
             let elem = uav_elem(&v);
-            let (first, n, rem) = raw_span(home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem), b.NumElements as u64 * elem);
+            let (off, left) = (home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem));
+            views::set_address(game, addr + b.FirstElement * elem);
+            if engine::on() {
+                if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0) {
+                    let (f, stride) = title_buffer_form(pc_format(v.Format), b.StructureByteStride);
+                    let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: f, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, StructureByteStride: stride, ..b } }, ..v };
+                    return viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&d), h);
+                }
+                ENGINE_RAW_VIEWS.hit();
+            }
+            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
             set_view_remainder(game, rem);
             viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&raw_uav(first, n)), h)
         }
@@ -3991,6 +4017,7 @@ fn draw_constants(list: *mut c_void, s2: u32, v0_bias: u32) {
     }
 }
 
+static DISPATCH_PARTS: host::Counter = host::Counter::new("gfx: engine dispatch parts past the first (dispatches of more than 65,535 groups in x)");
 static ENGINE_NO_LAYOUT: host::Counter = host::Counter::new("gfx: engine-run draws with a pipeline not made from engine programs (its root arguments not set)");
 static ENGINE_ROOT_CBVS_OFF256: host::Counter = host::Counter::new("gfx: engine root constant buffers off the 256-byte line (not set)");
 
@@ -4144,8 +4171,24 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
         return;
     }
     label(this, true);
+    // Engine runs: the console dispatches any number of groups in x, the PC at most 65,535: a
+    // larger dispatch runs in parts, each told its first group (UserKind::GroupBase).
     if engine::on() {
-        engine_apply(this, true);
+        let mut base = 0;
+        loop {
+            let n = (x - base).min(65535);
+            pre(this).ceng.lock().unwrap().group_base = base;
+            engine_apply(this, true);
+            unsafe {
+                let (v, r) = pc::<List>(this);
+                (v.Dispatch)(r, n, y, z)
+            }
+            base += n;
+            if base >= x {
+                return;
+            }
+            DISPATCH_PARTS.hit();
+        }
     }
     unsafe {
         let (v, r) = pc::<List>(this);

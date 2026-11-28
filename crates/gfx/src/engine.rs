@@ -62,10 +62,24 @@ pub(crate) fn dir() -> std::path::PathBuf {
 pub(crate) struct User {
     pub dword: u32,
     pub param: u8,
-    /// A descriptor table (its value is its first descriptor's byte offset in its heap in the
-    /// console's sizes: index x 32 for views, x 16 for samplers) or 32-bit constants.
-    pub table: bool,
+    pub kind: UserKind,
     pub in_param: u32,
+}
+
+/// What a user dword holds.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum UserKind {
+    /// The title's 32-bit constants of the parameter, dword `in_param`.
+    Constants,
+    /// A descriptor table: its first descriptor's byte offset in its heap in the console's
+    /// sizes (index x 32 for views, x 16 for samplers).
+    Table,
+    /// The number of the dispatch's first thread group in x (the engine's group base, 0x107):
+    /// the PC dispatches at most 65,535 groups, so a larger dispatch runs in parts.
+    GroupBase,
+    /// The title address of the buffer view at byte `in_param` x 4 of the parameter's table
+    /// (the engine's view address, 0x101 low dword, 0x102 the bits from 32 up).
+    ViewAddress { high: bool },
 }
 
 /// A program's `.bind`.
@@ -99,12 +113,19 @@ pub(crate) fn parse(text: &str) -> Result<Bind, String> {
             }
             "user_dwords" => b.user_dwords = n(1)?,
             "user" => {
-                let table = match w.get(3).copied() {
-                    Some("Table") => true,
-                    Some("Constants") => false,
+                let kind = match w.get(3).copied() {
+                    Some("Table") => UserKind::Table,
+                    Some("Constants") => UserKind::Constants,
+                    Some("Other(263)") => UserKind::GroupBase,
+                    Some("Other(257)") => UserKind::ViewAddress { high: false },
+                    Some("Other(258)") => UserKind::ViewAddress { high: true },
+                    // ponytail: 0x100, the host's copies of title memory by address (the ray
+                    // tracing structure builder's programs: a directory at t254 and copies in the
+                    // heap): not made; those pipelines are refused by name.
+                    Some("Other(256)") => return Err("user data: the host's copies of title memory by address (not made yet)".into()),
                     other => return Err(format!("user data of kind {other:?}")),
                 };
-                b.user.push(User { dword: n(1)?, param: n(2)? as u8, table, in_param: n(4)? });
+                b.user.push(User { dword: n(1)?, param: n(2)? as u8, kind, in_param: n(4)? });
             }
             "sampler" => b.samplers.push((n(1)?, D3D12_STATIC_SAMPLER_DESC {
                 Filter: D3D12_FILTER(n(2)? as i32),
@@ -345,7 +366,10 @@ mod tests {
     fn a_bind_parses() {
         let b = super::parse("xlate\t2\tabc\nstage\tPs\nspaces\t0\t1\t0\nuser_dwords\t12\nuser\t8\t0\tTable\t0\nsampler\t0\t85\t1\t1\t1\t0\t4\t1\t0\t0\t12\nroot_srv\t255\ntable_uav_write\t0\t8\n").unwrap();
         assert_eq!((b.stage.as_str(), b.user_dwords, b.user.len(), b.samplers.len(), b.root_srv.as_slice()), ("Ps", 12, 1, 1, &[255u8][..]));
-        assert!(b.user[0].table && b.user[0].dword == 8 && b.user[0].param == 0);
+        assert!(b.user[0].kind == super::UserKind::Table && b.user[0].dword == 8 && b.user[0].param == 0);
+        let u = super::parse("user\t5\t0\tOther(263)\t0\nuser\t6\t1\tOther(258)\t8\n").unwrap();
+        assert_eq!((u.user[0].kind, u.user[1].kind, u.user[1].in_param), (super::UserKind::GroupBase, super::UserKind::ViewAddress { high: true }, 8));
+        assert!(super::parse("user\t5\t0\tOther(256)\t0\n").is_err(), "memory by address is refused by name");
         assert_eq!(b.samplers[0].1.MaxLOD, 12.0);
         assert!(super::parse("root_view\t0\t1\t2\t3\t4\n").is_err(), "an item gfx cannot bind is named");
     }
@@ -364,6 +388,8 @@ pub(crate) struct ListState {
     views: HashMap<u32, u64>,
     /// The engine root signature on the PC list now (its pointer; 0: none).
     root: usize,
+    /// The dispatch part's first group in x (UserKind::GroupBase).
+    pub group_base: u32,
 }
 
 impl ListState {
@@ -418,16 +444,18 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
     let user = layout.user.iter().map(|(param, users, n)| {
         let mut vals = vec![0u32; *n as usize];
         for u in users {
-            let v = if u.table {
-                match st.tables.get(&(u.param as u32)) {
-                    Some(&h) => table_value(h),
-                    None => {
-                        TABLES_UNSET.hit();
-                        0
-                    }
+            let table = || st.tables.get(&(u.param as u32)).copied().or_else(|| {
+                TABLES_UNSET.hit();
+                None
+            });
+            let v = match u.kind {
+                UserKind::Table => table().map_or(0, table_value),
+                UserKind::Constants => st.consts.get(&(u.param as u32)).and_then(|c| c.get(u.in_param as usize)).copied().unwrap_or(0),
+                UserKind::GroupBase => st.group_base,
+                UserKind::ViewAddress { high } => {
+                    let a = table().map_or(0, |h| crate::views::address(h as usize + u.in_param as usize * 4));
+                    if high { (a >> 32) as u32 } else { a as u32 }
                 }
-            } else {
-                st.consts.get(&(u.param as u32)).and_then(|c| c.get(u.in_param as usize)).copied().unwrap_or(0)
             };
             if let Some(x) = vals.get_mut(u.dword as usize) {
                 *x = v;
@@ -479,6 +507,32 @@ fn slot_table() -> Option<&'static (ID3D12Resource, usize, u64)> {
         Some((r, p as usize, va))
     })
     .as_ref()
+}
+
+/// The title address of each game slot's buffer view (0: none), for UserKind::ViewAddress; the
+/// slot table's address column holds the same for programs that pick a view by index.
+static ADDRESSES: OnceLock<Box<[std::sync::atomic::AtomicU64]>> = OnceLock::new();
+
+fn addresses() -> &'static [std::sync::atomic::AtomicU64] {
+    ADDRESSES.get_or_init(|| (0..ENTRIES).map(|_| std::sync::atomic::AtomicU64::new(0)).collect())
+}
+
+/// A game slot's buffer view now starts at title address `va` (0: not a buffer view).
+pub(crate) fn slot_address(game: usize, va: u64) {
+    if game >= ENTRIES || !on() {
+        return;
+    }
+    addresses()[game].store(va, std::sync::atomic::Ordering::Relaxed);
+    if let Some(t) = slot_table() {
+        unsafe { *((t.1 + ENTRIES * 4) as *mut u64).add(game) = va };
+    }
+}
+
+pub(crate) fn slot_address_of(game: usize) -> u64 {
+    if game >= ENTRIES || !on() {
+        return 0;
+    }
+    addresses()[game].load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A game slot got host slot `host` (views.rs, at every write and copy).

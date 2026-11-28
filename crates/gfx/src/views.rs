@@ -270,6 +270,7 @@ pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
     v.publish(&dev, dst);
     set_remainder(dst, remainder(src));
     set_facts(dst, facts(src));
+    set_address(dst, address(src));
     carry_owner(dst, src);
 }
 
@@ -332,6 +333,31 @@ pub(crate) fn facts_va() -> Option<u64> {
 /// Remainder and facts of views at handles outside the view table (the game's CPU-only heaps),
 /// by game handle: a copy into the table carries them.
 static SIDE: std::sync::Mutex<std::collections::BTreeMap<usize, (u32, [u32; FACT_WORDS])>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Title addresses of buffer views at handles outside the view table (a copy carries them).
+static SIDE_ADDRESSES: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Engine runs: the title address the buffer view at game address `game` starts at (0: none).
+pub(crate) fn set_address(game: usize, va: u64) {
+    if !crate::engine::on() {
+        return;
+    }
+    match get().and_then(|v| v.slot_of(game)) {
+        Some(s) => crate::engine::slot_address(s, va),
+        None => {
+            SIDE_ADDRESSES.lock().unwrap().insert(game, va);
+        }
+    }
+}
+pub(crate) fn address(game: usize) -> u64 {
+    if !crate::engine::on() {
+        return 0;
+    }
+    match get().and_then(|v| v.slot_of(game)) {
+        Some(s) => crate::engine::slot_address_of(s),
+        None => SIDE_ADDRESSES.lock().unwrap().get(&game).copied().unwrap_or(0),
+    }
+}
 
 /// Set the facts of the view at game address `game`.
 pub(crate) fn set_facts(game: usize, f: [u32; FACT_WORDS]) {
@@ -397,6 +423,7 @@ pub(crate) unsafe extern "system" fn copy_record(src: usize, off: usize, base: u
 
 /// A descriptor copy between game addresses carries the constant remainder.
 pub(crate) fn copy_remainder(dst: usize, src: usize) {
+    set_address(dst, address(src));
     if get().is_some_and(|v| v.slot_at(dst).is_some()) {
         set_remainder(dst, remainder(src));
         set_facts(dst, facts(src));
