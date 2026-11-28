@@ -832,3 +832,24 @@ fn packed_f16_arithmetic_and_pack() {
     assert_eq!(d.wave.v[6][0] & 0xffff, 0x3e00, "1 * 1 + 0.5");
     assert_eq!(d.wave.v[7][0], 0x3800 << 16 | 0x3c00, "the low halves of S0 and S1");
 }
+
+/// V_SIN/COS_F32: the guide's examples (12.8), and the VOP3 form's NEG taken.
+#[test]
+fn sine_and_cosine_take_turns_and_their_modifiers() {
+    let mut p = vec![];
+    for (k, x) in [0xff80_0000u32, 0xff7f_ffff, 0x8000_0000, 0x3e80_0000].into_iter().enumerate() {
+        p.extend([vop1("v_mov_b32", 1, 255), x, vop1("v_sin_f32", 10 + k as u32, V + 1), vop1("v_cos_f32", 20 + k as u32, V + 1)]);
+    }
+    // v_sin_f32 v30, -v2 (VOP3, NEG bit 61) with v2 = 0.25: sin(-0.25 turn) = -1.
+    p.extend([vop1("v_mov_b32", 2, 255), 0x3e80_0000]);
+    p.extend([0xd400_0000 | op(Enc::Vop3, "v_sin_f32") << 16 | 30, 1 << 29 | (V + 2)]);
+    p.push(sopp("s_endpgm", 0));
+    let d = exec_prog(&p, Wave::new(32));
+    let v = |r: usize| d.wave.v[r][0];
+    assert!(f32::from_bits(v(10)).is_nan() && f32::from_bits(v(20)).is_nan(), "sin, cos of -inf: NaN");
+    assert_eq!((v(11), v(21)), (0, 0x3f80_0000), "-MaxFloat is a whole number of turns");
+    assert_eq!((v(12), v(22)), (0x8000_0000, 0x3f80_0000), "sin(-0) = -0, cos(-0) = 1");
+    assert_eq!(v(13), 0x3f80_0000, "sin(0.25) = 1");
+    assert!(f32::from_bits(v(23)).abs() < 1e-7, "cos(0.25) = 0 (to the f64 rounding of pi/2)");
+    assert_eq!(v(30), 0xbf80_0000, "NEG applies: sin(-0.25) = -1");
+}

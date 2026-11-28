@@ -1980,8 +1980,21 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             "v_sqrt_f32" => fres(ftz((fa(0)? as f64).sqrt() as f32)),
             "v_exp_f32" => fres(ftz((fa(0)? as f64).exp2() as f32)),
             "v_log_f32" => fres(ftz((fa(0)? as f64).log2() as f32)),
-            "v_sin_f32" => fres((f32::from_bits(r(0)?) as f64 * std::f64::consts::TAU).sin() as f32),
-            "v_cos_f32" => fres((f32::from_bits(r(0)?) as f64 * std::f64::consts::TAU).cos() as f32),
+            // V_SIN/COS_F32 (12.8): "D.f = sin(S0.f * 2 * PI)", denormals supported (no flush);
+            // the VOP3 form's ABS and NEG apply. Taken over the input's fraction, exact in f64
+            // (the guide's examples: sin(-MaxFloat) = 0, sin(-0) = -0).
+            "v_sin_f32" | "v_cos_f32" => {
+                let mut x = f32::from_bits(r(0)?);
+                if abs & 1 == 1 {
+                    x = x.abs();
+                }
+                if neg & 1 == 1 {
+                    x = -x;
+                }
+                let f = x as f64;
+                let turns = if f.is_finite() { f - f.floor() } else { f64::NAN };
+                fres(if name == "v_sin_f32" { if x == 0.0 { x } else { (turns * std::f64::consts::TAU).sin() as f32 } } else { (turns * std::f64::consts::TAU).cos() as f32 })
+            }
             // V_CVT_F32_F16: D.f32 = f16_to_f32(S0.f16), exact; denormal results flushed.
             "v_cvt_f32_f16" => ftz(f32::from_bits(f16_to_f32(r(0)? & 0xffff))).to_bits(),
             // V_CVT_F16_F32 (12.8 VOP1 opcode 10): D.f16 = flt32_to_flt16(S0.f), "0.5ULP accuracy
