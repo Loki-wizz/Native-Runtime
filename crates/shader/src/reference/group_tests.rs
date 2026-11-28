@@ -177,3 +177,27 @@ fn a_d16_store_format_widens_its_halves() {
         assert_eq!(f32::from_bits(g.mem.dword(base + 8 * lane + 4).unwrap()), -2.0);
     }
 }
+
+/// image_store, 3D with D16 data into a 16_16 float surface: each half copied to its texel's
+/// component at z * height * width + y * width + x; a store past the last slice is dropped.
+#[test]
+fn a_d16_store_into_a_3d_surface_and_one_past_it() {
+    // image_store v[4], v[0:2], s[0:7] dmask:0x3 dim:3D d16 (256-bit T#: R128 0)
+    let words = [0xf000_0000 | 8 << 18 | 0x3 << 8 | 2 << 3, 1 << 31 | 0 << 16 | 4 << 8 | 0, END];
+    let code = program(&words, &["image_store", "s_endpgm"]);
+    let base = 0x8000u64;
+    // T#: format 29 (16_16_FLOAT), 2 x 2 x 2, dst_sel RGBA, linear, type 10 (3D), DEPTH - 1 = 1.
+    let t = [(base >> 8) as u32, 29 << 20 | 1 << 30, 1 << 14 | 1 << 31, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 10 << 28, 1, 0, 0, 0];
+    let mut w = Wave::new(32);
+    w.s[..8].copy_from_slice(&t);
+    for (lane, (x, y, z, d)) in [(1, 1, 1, 0x4000_3c00u32), (0, 0, 2, 0x1234_5678), (0, 0, 0, 0xc000_3800)].into_iter().enumerate() {
+        (w.v[0][lane], w.v[1][lane], w.v[2][lane], w.v[4][lane]) = (x, y, z, d);
+    }
+    w.set_mask(EXEC, 0b111);
+    let mut mem = Memory::default();
+    mem.map(base, vec![0; 32]);
+    let g = run_group(&code, vec![w], 0, mem, 10).unwrap();
+    assert_eq!(g.mem.dword(base + 28).unwrap(), 0x4000_3c00, "texel (1, 1, 1): 1.0, 2.0");
+    assert_eq!(g.mem.dword(base).unwrap(), 0xc000_3800, "texel (0, 0, 0): 0.5, -2.0");
+    assert!((1..7).all(|k| g.mem.dword(base + 4 * k).unwrap() == 0), "the store at z = 2 was dropped");
+}
