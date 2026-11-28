@@ -101,7 +101,7 @@ unsafe extern "system" fn release(_this: usize) -> u32 {
 }
 
 /// The methods written so far, by interface: (slot, function).
-fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
+pub(crate) fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
     let mut v = vec![(0, query_interface as *const () as usize), (1, add_ref as *const () as usize), (2, release as *const () as usize)];
     use crate::asyncs as a;
     use crate::tasks as t;
@@ -137,7 +137,7 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
             (29, t::ensure as *const () as usize),
         ]),
         // Networking (exe: forwarders read, A-05): the connectivity hint and its change notice.
-        "bf2346b2-39af-4658-b5ea-44713c7e83b3" => v.extend([
+        "bf2346b2-39af-4658-b5ea-44713c7e83b3" | "37e56907-2f10-41e8-b72f-36edb185331a" => v.extend([
             // exe: read by lane B, to be validated (B-11).
             (3, n::udp_port as *const () as usize),
             (4, n::udp_port_async as *const () as usize),
@@ -264,7 +264,7 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
             (29, g::submit_result as *const () as usize),
         ]),
         // The rest: a complete install (exe: read by lane B, to be validated (B-11)).
-        "0b9d556e-ab70-43f4-baa0-9999ac4cb040" => v.extend([
+        "0b9d556e-ab70-43f4-baa0-9999ac4cb040" | "af406016-e850-4aa8-a88d-2f3dcb9dac7e" => v.extend([
             (3, p::current_identifier as *const () as usize),
             (4, is_packaged as *const () as usize),
             (5, p::create_monitor as *const () as usize),
@@ -286,7 +286,7 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
         ]),
         // Persistent local storage (exe: forwarders read; slot 4 (size, buffer, used) and the
         // game falls back to G:\settings when it is empty: GetPath).
-        "41a4e10c-5a7e-41d9-8c37-37bde62a07d6" => v.extend([(4, storage_path as *const () as usize), (5, n::space_info as *const () as usize)]),
+        "41a4e10c-5a7e-41d9-8c37-37bde62a07d6" | "f4faf4d4-2d04-4fce-b3e0-474a713a3e84" => v.extend([(4, storage_path as *const () as usize), (5, n::space_info as *const () as usize)]),
         // The runtime's feature query, game events, the accessibility handle pair (exe: read by
         // lane B, to be validated (B-11)).
         "8836fe87-edb9-4fe3-8dad-05f0d2cd5b40" => v.extend([(3, n::feature_available as *const () as usize)]),
@@ -295,8 +295,8 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
         // XSystemGetAnalyticsInfo, XAppCapture's status, the package service (exe: read by lane B, to
         // be validated (B-11)).
         "b884675d-b738-4a9c-815d-9a9a1e0c6c9b" => v.extend([(3, n::analytics_info as *const () as usize)]),
-        "22e672d7-b4e3-406c-bd50-8f0d25236f9e" => v.extend([(5, n::take_screenshot as *const () as usize)]),
-        "eaf669df-5542-4590-99a3-8dc061f837cc" => v.extend([
+        "22e672d7-b4e3-406c-bd50-8f0d25236f9e" | "a4f1aee2-4bf1-4485-b008-a7c26d52ac27" => v.extend([(5, n::take_screenshot as *const () as usize)]),
+        "eaf669df-5542-4590-99a3-8dc061f837cc" | "dfcd4649-4ff8-4043-ba07-35d607df98b0" => v.extend([
             (7, n::profile_card_async as *const () as usize),
             (8, n::profile_card_result as *const () as usize),
             (17, n::text_entry_async as *const () as usize),
@@ -305,7 +305,7 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
         ]),
         // XDisplay (exe: forwarders read; slot 4 (preference, 12-byte info) -> result, and on
         // result 1 the game copies the info and turns HDR on: TryEnableHdrMode).
-        "35f07670-706e-4bfb-9476-090798c5ebf3" => v.extend([(4, hdr_mode as *const () as usize)]),
+        "35f07670-706e-4bfb-9476-090798c5ebf3" | "03f0fe74-fdd9-4e5c-b630-f9339c47acc5" => v.extend([(4, hdr_mode as *const () as usize)]),
         // XSpeechSynthesizer, the narration for accessibility (exe: X-485 to X-487): Windows' own
         // speech synthesizer behind the ten methods the game calls.
         "d722b373-8c4d-4692-9e51-d6ad9b37aa7d" | "3e241977-6237-41e9-8559-102c2d9983f1" => v.extend([
@@ -323,7 +323,7 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
         // The game's process (exe: forwarders read, SYSTEM-SLOTS; slot 3 writes one u32 the game
         // keeps once: XGameGetXboxTitleId; slot 4 (exe path, arguments, user), "create new game
         // process": XLaunchNewGame).
-        "2549f142-6419-4a06-97b5-931aab7c2f34" => v.extend([(3, title_id as *const () as usize), (4, launch_new_game as *const () as usize)]),
+        "2549f142-6419-4a06-97b5-931aab7c2f34" | "973a344e-24bf-4d0f-8457-56c534892b29" => v.extend([(3, title_id as *const () as usize), (4, launch_new_game as *const () as usize)]),
         _ => {}
     }
     v
