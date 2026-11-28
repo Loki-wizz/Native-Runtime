@@ -1108,6 +1108,83 @@ fn a_picked_view_is_read_at_the_slot_the_remap_table_gives() {
     assert_eq!(run(&plain, 2), b[0], "without the remap, index 2 is slot 2");
 }
 
+/// Renderer port 5 under `VICTORY_SLOT_REMAP`: with raw twins at [`super::SLOT_STRIDES_COUNT`],
+/// a raw view picked at index `i` is read at the host slot of the table's second run
+/// (`SLOT_REMAP_TWIN_BYTES`), dword `SLOT_STRIDES_COUNT + i`, not the first run's. Indices
+/// inside the heap and past NVIDIA's 1,000,000 views. WARP only (never the card).
+#[test]
+fn a_raw_twin_is_read_at_the_slot_the_remap_tables_second_run_gives() {
+    use super::{SLOT_REMAP, SLOT_REMAP_TWIN_BYTES, SLOT_STRIDES, SLOT_STRIDES_COUNT};
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x8F06_8500, // s_lshl_b32 s6, s0, 5
+        0xF408_0202,
+        0x0C00_0000, // s_load_dwordx4 s[8:11], s[4:5], s6     (the picked view)
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20  (the UAV, slot 1)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_0000,
+        0x8002_0100, // buffer_load_dword v1, off, s[8:11], 0
+        0xBF8C_0000, // s_waitcnt (all)
+        0x342A_0082, // v_lshlrev_b32 v21, 2, v0
+        0xE070_1000,
+        0x8003_0115, // buffer_store_dword v1, v21, s[12:15], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let was = super::shader::TEST_SLOT_REMAP.replace(true);
+    super::shader::RAW_VIEWS_HERE.set(Some(SLOT_STRIDES_COUNT));
+    let made = build_compute_shader(&native(&words));
+    super::shader::RAW_VIEWS_HERE.set(None);
+    super::shader::TEST_SLOT_REMAP.set(was);
+    let shader = made.expect("the program lowers").0;
+    assert!(shader.root_srvs.contains(&SLOT_STRIDES), "{:?}", shader.root_srvs);
+    // First run: every index to slot 0 (a); second run: the cases' twins to slot 2 (b).
+    let cases = [2u32, 1_000_001];
+    let mut table = vec![0u32; SLOT_REMAP_TWIN_BYTES as usize / 4];
+    // (the UAV, a raw view of the table at slot 1, is read through its twin too: to itself)
+    table[(SLOT_REMAP / 4 + SLOT_STRIDES_COUNT + 1) as usize] = 1;
+    for index in cases {
+        table[(SLOT_REMAP / 4 + SLOT_STRIDES_COUNT + index) as usize] = 2;
+    }
+    let (a, b) = ([0xA0A0_0000u32; 4], [0xB0B0_0000u32; 4]);
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(true) else {
+        eprintln!("no SM 6.6 WARP device; skipped");
+        return;
+    };
+    let (root, pso) = host
+        .compute_pipeline(&shader)
+        .unwrap_or_else(|e| panic!("compute_pipeline failed: {e}"));
+    for index in cases.into_iter().chain([7]) {
+        let mut constants = vec![0; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            if (u.root, u.slot, u.dword) == (RootType::Constants, 0, 0) {
+                constants[u.index as usize] = index;
+            }
+        }
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(constants)), (1, Root::View { srv: true, data: table.clone() })],
+                    views: &[
+                        View::Buffer { data: &a, stride: Stride::Raw },
+                        View::RawUav(THREADS),
+                        View::Buffer { data: &b, stride: Stride::Raw },
+                    ],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+        let want = if index == 7 { a[0] } else { b[0] };
+        assert_eq!(out[0][0], want, "index {index}: its twin's entry in the second run");
+    }
+}
+
 /// `VICTORY_COUNT_UNMADE` (guards lane, ZERO-AUDIT M1): a pick whose remap entry is the null
 /// slot (the table's last entry says which), or carries `UNMADE_BIT`, adds 1 to the root UAV
 /// `u<SLOT_UNMADE>`; a pick of a made slot adds 0, and the flagged one still reads its slot.

@@ -22,7 +22,8 @@ use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 
 static ENGINE_PIPELINES: host::Counter = host::Counter::new("gfx: pipelines made from engine programs (VICTORY_SHADERS=engine)");
-static ENGINE_MISSING: host::Counter = host::Counter::new("gfx: pipelines skipped: a stage with no engine program");
+static ENGINE_MISSING: host::Counter = host::Counter::new("gfx: containers with no engine program in the cache (each once; its pipelines are skipped)");
+static BIND_REFUSED: host::Counter = host::Counter::new("gfx: engine programs whose binding (.bind) gfx refuses (named in the log)");
 static MESH_FORM: host::Counter = host::Counter::new("gfx: pipelines skipped: an engine program whose form is not its place's (vertex, mesh, pixel)");
 static OVERRIDES_USED: host::Counter = host::Counter::new("gfx: engine programs taken from the override folder");
 
@@ -57,15 +58,41 @@ pub(crate) fn dir() -> std::path::PathBuf {
     .clone()
 }
 
+/// Renderer port 5 (the cache's marker `port_cbv=1`, lane D): programs read constant buffers as
+/// raw bytes, a table's through the raw twin of its slot (the slot table's second remap run), a
+/// root one as a root SRV at the title's address. gfx makes constant-buffer views raw views of
+/// the title's bytes (16-byte lines, as the console takes them) and maps each twin to its slot's
+/// own host slot.
+pub(crate) fn port_cbv() -> bool {
+    static P: OnceLock<bool> = OnceLock::new();
+    *P.get_or_init(|| {
+        on() && std::fs::read_to_string(dir().join("index.tsv")).ok().and_then(|t| t.lines().next().map(|l| l.split('\t').any(|x| x == "port_cbv=1"))).unwrap_or(false)
+    })
+}
+
 /// One user-data dword: its place, and the root parameter (and dword in it) that fills it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct User {
     pub dword: u32,
     pub param: u8,
-    /// A descriptor table (its value is its first descriptor's byte offset in its heap in the
-    /// console's sizes: index x 32 for views, x 16 for samplers) or 32-bit constants.
-    pub table: bool,
+    pub kind: UserKind,
     pub in_param: u32,
+}
+
+/// What a user dword holds.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum UserKind {
+    /// The title's 32-bit constants of the parameter, dword `in_param`.
+    Constants,
+    /// A descriptor table: its first descriptor's byte offset in its heap in the console's
+    /// sizes (index x 32 for views, x 16 for samplers).
+    Table,
+    /// The number of the dispatch's first thread group in x (the engine's group base, 0x107):
+    /// the PC dispatches at most 65,535 groups, so a larger dispatch runs in parts.
+    GroupBase,
+    /// The title address of the buffer view at byte `in_param` x 4 of the parameter's table
+    /// (the engine's view address, 0x101 low dword, 0x102 the bits from 32 up).
+    ViewAddress { high: bool },
 }
 
 /// A program's `.bind`.
@@ -99,12 +126,19 @@ pub(crate) fn parse(text: &str) -> Result<Bind, String> {
             }
             "user_dwords" => b.user_dwords = n(1)?,
             "user" => {
-                let table = match w.get(3).copied() {
-                    Some("Table") => true,
-                    Some("Constants") => false,
+                let kind = match w.get(3).copied() {
+                    Some("Table") => UserKind::Table,
+                    Some("Constants") => UserKind::Constants,
+                    Some("Other(263)") => UserKind::GroupBase,
+                    Some("Other(257)") => UserKind::ViewAddress { high: false },
+                    Some("Other(258)") => UserKind::ViewAddress { high: true },
+                    // ponytail: 0x100, the host's copies of title memory by address (the ray
+                    // tracing structure builder's programs: a directory at t254 and copies in the
+                    // heap): not made; those pipelines are refused by name.
+                    Some("Other(256)") => return Err("user data: the host's copies of title memory by address (not made yet)".into()),
                     other => return Err(format!("user data of kind {other:?}")),
                 };
-                b.user.push(User { dword: n(1)?, param: n(2)? as u8, table, in_param: n(4)? });
+                b.user.push(User { dword: n(1)?, param: n(2)? as u8, kind, in_param: n(4)? });
             }
             "sampler" => b.samplers.push((n(1)?, D3D12_STATIC_SAMPLER_DESC {
                 Filter: D3D12_FILTER(n(2)? as i32),
@@ -139,9 +173,9 @@ pub(crate) struct Program {
 
 /// The engine program for a game container (None: not translated, or a `.bind` gfx cannot bind,
 /// logged once).
-pub(crate) fn program(container: &[u8]) -> Option<Program> {
-    let key = shader::overrides::digest(container)?;
-    static C: Mutex<Option<HashMap<String, Option<Program>>>> = Mutex::new(None);
+pub(crate) fn program(container: &[u8]) -> Result<Program, String> {
+    let key = shader::overrides::digest(container).ok_or("not a program container")?;
+    static C: Mutex<Option<HashMap<String, Result<Program, String>>>> = Mutex::new(None);
     if let Some(p) = C.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
         return p.clone();
     }
@@ -160,13 +194,17 @@ pub(crate) fn program(container: &[u8]) -> Option<Program> {
     };
     let p = match (dxil, bind) {
         (Some(dxil), Some(b)) => match parse(&String::from_utf8_lossy(&b)) {
-            Ok(bind) => Some(Program { dxil, bind: Arc::new(bind), key: key.clone() }),
+            Ok(bind) => Ok(Program { dxil, bind: Arc::new(bind), key: key.clone() }),
             Err(e) => {
                 host::log!("gfx: engine program {key}: {e}");
-                None
+                BIND_REFUSED.hit();
+                Err(format!("engine program {key}: its binding refused: {e}"))
             }
         },
-        _ => None,
+        _ => {
+            ENGINE_MISSING.hit();
+            Err(format!("no engine program for container {key}"))
+        }
     };
     C.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, p.clone());
     p
@@ -271,10 +309,7 @@ pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBIL
 pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'static str, &[u8])], keep: &mut Vec<Arc<[u8]>>) -> Result<(ID3D12RootSignature, Arc<Layout>), String> {
     let mut progs = Vec::new();
     for &(off, stage, c) in stages {
-        let Some(p) = program(c) else {
-            ENGINE_MISSING.hit();
-            return Err(format!("{stage}: no engine program"));
-        };
+        let p = program(c).map_err(|e| format!("{stage}: {e}"))?;
         // The program's form must be its place's: a vertex one at a vertex subobject (1), a mesh
         // one at a mesh subobject (the console's 0x18, the PC's 0x19), pixel at the pixel place.
         let number = u32::from_le_bytes(s[off..off + 4].try_into().unwrap());
@@ -318,10 +353,7 @@ static ENGINE_COMPUTE: host::Counter = host::Counter::new("gfx: compute pipeline
 
 /// A compute pipeline's engine program: its root signature, layout and DXIL.
 pub(crate) fn compute(dev: &ID3D12Device, cs: &[u8]) -> Result<(ID3D12RootSignature, Arc<Layout>, Arc<[u8]>), String> {
-    let Some(p) = program(cs) else {
-        ENGINE_MISSING.hit();
-        return Err("CS: no engine program".into());
-    };
+    let p = program(cs).map_err(|e| format!("CS: {e}"))?;
     if p.bind.stage != "Cs" {
         MESH_FORM.hit();
         return Err(format!("CS: an engine program in {} form", p.bind.stage));
@@ -345,7 +377,10 @@ mod tests {
     fn a_bind_parses() {
         let b = super::parse("xlate\t2\tabc\nstage\tPs\nspaces\t0\t1\t0\nuser_dwords\t12\nuser\t8\t0\tTable\t0\nsampler\t0\t85\t1\t1\t1\t0\t4\t1\t0\t0\t12\nroot_srv\t255\ntable_uav_write\t0\t8\n").unwrap();
         assert_eq!((b.stage.as_str(), b.user_dwords, b.user.len(), b.samplers.len(), b.root_srv.as_slice()), ("Ps", 12, 1, 1, &[255u8][..]));
-        assert!(b.user[0].table && b.user[0].dword == 8 && b.user[0].param == 0);
+        assert!(b.user[0].kind == super::UserKind::Table && b.user[0].dword == 8 && b.user[0].param == 0);
+        let u = super::parse("user\t5\t0\tOther(263)\t0\nuser\t6\t1\tOther(258)\t8\n").unwrap();
+        assert_eq!((u.user[0].kind, u.user[1].kind, u.user[1].in_param), (super::UserKind::GroupBase, super::UserKind::ViewAddress { high: true }, 8));
+        assert!(super::parse("user\t5\t0\tOther(256)\t0\n").is_err(), "memory by address is refused by name");
         assert_eq!(b.samplers[0].1.MaxLOD, 12.0);
         assert!(super::parse("root_view\t0\t1\t2\t3\t4\n").is_err(), "an item gfx cannot bind is named");
     }
@@ -364,6 +399,8 @@ pub(crate) struct ListState {
     views: HashMap<u32, u64>,
     /// The engine root signature on the PC list now (its pointer; 0: none).
     root: usize,
+    /// The dispatch part's first group in x (UserKind::GroupBase).
+    pub group_base: u32,
 }
 
 impl ListState {
@@ -418,16 +455,18 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
     let user = layout.user.iter().map(|(param, users, n)| {
         let mut vals = vec![0u32; *n as usize];
         for u in users {
-            let v = if u.table {
-                match st.tables.get(&(u.param as u32)) {
-                    Some(&h) => table_value(h),
-                    None => {
-                        TABLES_UNSET.hit();
-                        0
-                    }
+            let table = || st.tables.get(&(u.param as u32)).copied().or_else(|| {
+                TABLES_UNSET.hit();
+                None
+            });
+            let v = match u.kind {
+                UserKind::Table => table().map_or(0, table_value),
+                UserKind::Constants => st.consts.get(&(u.param as u32)).and_then(|c| c.get(u.in_param as usize)).copied().unwrap_or(0),
+                UserKind::GroupBase => st.group_base,
+                UserKind::ViewAddress { high } => {
+                    let a = table().map_or(0, |h| crate::views::address(h as usize + u.in_param as usize * 4));
+                    if high { (a >> 32) as u32 } else { a as u32 }
                 }
-            } else {
-                st.consts.get(&(u.param as u32)).and_then(|c| c.get(u.in_param as usize)).copied().unwrap_or(0)
             };
             if let Some(x) = vals.get_mut(u.dword as usize) {
                 *x = v;
@@ -448,7 +487,12 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
 const ENTRIES: usize = 1 << 21;
 const STRIDES: usize = 0;
 const REMAP: usize = ENTRIES * 4 + ENTRIES * 8;
-const BYTES: usize = REMAP + ENTRIES * 4;
+/// Port 5: the twin run, the host slot of each game slot's raw twin.
+const TWIN: usize = REMAP + ENTRIES * 4;
+
+fn bytes() -> usize {
+    TWIN + if port_cbv() { ENTRIES * 4 } else { 0 }
+}
 
 static TABLE: OnceLock<Option<(ID3D12Resource, usize, u64)>> = OnceLock::new();
 
@@ -461,7 +505,7 @@ fn slot_table() -> Option<&'static (ID3D12Resource, usize, u64)> {
         let views = crate::views::get()?;
         let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: BYTES as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: bytes() as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
             SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
         };
         let mut r: Option<ID3D12Resource> = None;
@@ -469,22 +513,56 @@ fn slot_table() -> Option<&'static (ID3D12Resource, usize, u64)> {
         let r = r?;
         let mut p = std::ptr::null_mut();
         unsafe { r.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut p)) }.ok()?;
-        let null = views.null_slot(&dev);
+        let null = views.null_slot(&dev, false);
         unsafe {
             std::ptr::write_bytes(p as *mut u8, 0, REMAP);
             std::slice::from_raw_parts_mut((p as usize + REMAP) as *mut u32, ENTRIES).fill(null);
+            if port_cbv() {
+                std::slice::from_raw_parts_mut((p as usize + TWIN) as *mut u32, ENTRIES).fill(views.null_slot(&dev, true));
+            }
         }
-        host::log!("gfx: the engine slot table: {} MiB, null view at host slot {null}", BYTES >> 20);
+        host::log!("gfx: the engine slot table: {} MiB, null view at host slot {null}, port 5 {}", bytes() >> 20, port_cbv());
         let va = unsafe { r.GetGPUVirtualAddress() };
         Some((r, p as usize, va))
     })
     .as_ref()
 }
 
+/// The title address of each game slot's buffer view (0: none), for UserKind::ViewAddress; the
+/// slot table's address column holds the same for programs that pick a view by index.
+static ADDRESSES: OnceLock<Box<[std::sync::atomic::AtomicU64]>> = OnceLock::new();
+
+fn addresses() -> &'static [std::sync::atomic::AtomicU64] {
+    ADDRESSES.get_or_init(|| (0..ENTRIES).map(|_| std::sync::atomic::AtomicU64::new(0)).collect())
+}
+
+/// A game slot's buffer view now starts at title address `va` (0: not a buffer view).
+pub(crate) fn slot_address(game: usize, va: u64) {
+    if game >= ENTRIES || !on() {
+        return;
+    }
+    addresses()[game].store(va, std::sync::atomic::Ordering::Relaxed);
+    if let Some(t) = slot_table() {
+        unsafe { *((t.1 + ENTRIES * 4) as *mut u64).add(game) = va };
+    }
+}
+
+pub(crate) fn slot_address_of(game: usize) -> u64 {
+    if game >= ENTRIES || !on() {
+        return 0;
+    }
+    addresses()[game].load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A game slot got host slot `host` (views.rs, at every write and copy).
 pub(crate) fn slot_mapped(game: usize, host: u32) {
     if let Some(t) = slot_table().filter(|_| game < ENTRIES) {
         unsafe { *((t.1 + REMAP) as *mut u32).add(game) = host };
+        // Port 5: the twin is the slot's own view, raw where the twin is read (constant-buffer
+        // views made raw, the title's raw buffer views).
+        if port_cbv() {
+            unsafe { *((t.1 + TWIN) as *mut u32).add(game) = host };
+        }
     }
 }
 

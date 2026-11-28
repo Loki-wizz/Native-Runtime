@@ -1,7 +1,8 @@
 //! XPackage, written new from the GDK's public documentation, in its PC form: the game folder
 //! is the whole install, every chunk is there, and nothing ever downloads. XPackageIsPackaged
-//! stays false (the orchestrator's decision, pending the region check); the queries behind it
-//! answer as a complete install, so the answers agree whichever way that goes. Runtime
+//! answers yes, as the old layer did on its road into the world (runtime.rs, VICTORY_PACKAGED;
+//! 0: no); the queries behind it answer as a complete install, so the answers agree whichever
+//! way that goes. Runtime
 //! interface af406016/0b9d556e (exe: read by lane B, to be validated (B-11):
 //! scratch\port\exe\answers\B-11-shapes.md; slots 3, 5 and 9 also by the game's own calls).
 
@@ -9,9 +10,23 @@ use crate::asyncs::{self, Block, E_INVALIDARG, S_OK};
 
 const E_NOT_SUFFICIENT_BUFFER: i32 = 0x8007_007Au32 as i32;
 
-/// This install's package identifier: the title id and "pc" (33 bytes at most, as the GDK).
+/// This install's package identifier: the title id in hex, as the old layer gave it on its road
+/// into the world (33 bytes at most, as the GDK).
 fn identifier() -> String {
-    format!("{:08X}_pc", crate::runtime::title().unwrap_or(0))
+    format!("{:08X}", crate::runtime::title().unwrap_or(0))
+}
+
+/// The install's size: the bytes in the game folder, counted once (the old layer's progress).
+fn install_bytes() -> u64 {
+    fn size(dir: &std::path::Path) -> u64 {
+        std::fs::read_dir(dir).map_or(0, |rd| rd.flatten().map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => size(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        }).sum())
+    }
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| size(&host::paths::game_dir()).max(1))
 }
 
 unsafe fn put<T>(out: *mut T, v: T) -> i32 {
@@ -57,7 +72,8 @@ pub(crate) struct Progress {
 }
 // Slot 7: XPackageGetInstallationProgress(monitor, out progress): complete.
 pub(crate) unsafe extern "system" fn progress(_this: usize, _m: usize, out: *mut Progress) {
-    put(out, Progress { total: 1, installed: 1, launch: 1, launchable: true, completed: true });
+    let n = install_bytes();
+    put(out, Progress { total: n, installed: n, launch: n, launchable: true, completed: true });
 }
 // Slot 9: XPackageRegisterInstallationProgressChanged(monitor, ctx, callback, out token): it is
 // already complete, so the callback is kept and never called.
@@ -132,6 +148,12 @@ pub(crate) unsafe extern "system" fn uninstall_package(_this: usize, _id: *const
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packaged_unless_switched_off() {
+        assert!(crate::runtime::packaged_from(None) && crate::runtime::packaged_from(Some("1")));
+        assert!(!crate::runtime::packaged_from(Some("0")));
+    }
 
     #[test]
     fn the_install_is_complete() {

@@ -136,7 +136,7 @@ pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, TABLE_UAVS_ALL, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_REMAP, SLOT_REMAP_BYTES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_E5_TARGETS, USER_GROUP_BASE, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_REMAP, SLOT_REMAP_BYTES, SLOT_REMAP_TWIN_BYTES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_E5_TARGETS, USER_GROUP_BASE, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, e5_export, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
     slot_remap, count_unmade, SLOT_UNMADE, UNMADE_BIT, bvh_census, SLOT_BVH_CENSUS, CENSUS_DWORDS, CENSUS_WHAT, CENSUS_LOOP_CAP, page_marks, SLOT_PAGE_MARKS, PAGE_MARK_BYTES, page_marks_root, PAGE_MARKS_ROOT_FLAG, USER_ROOT_MARK, read_marks, SLOT_READ_MARKS, READ_MARK_BITS,
     SLOT_RT_TABLE, RT_VERIFY_RAYS, RT_VERIFY_T, RT_VERIFY_HIT, RT_COUNT_NATIVE, RT_COUNT_CONSOLE, RT_COUNT_TRACES, RT_DWORDS,
@@ -751,6 +751,58 @@ pub fn with_packed_halves<T>(f: impl FnOnce() -> T) -> T {
     let out = f();
     PACK_HALVES.with(|k| k.set(was));
     out
+}
+
+thread_local! {
+    /// See [`translate_mesh_as_compute`].
+    static MESH_TWIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// (lane G) A mesh program's container translated as its compute twin, for comparing its
+/// outputs bit for bit: the same code and bindings as [`translate`]'s mesh program, a compute
+/// program of its thread group that stores what the mesh program outputs to the root UAV
+/// `u<MESH_TWIN_UAV>` (`shader::MESH_TWIN_UAV`, layout there; listed in `root_uavs`), with the
+/// layout's output rows (upper-case semantic, index, row) and the two maxima.
+pub fn translate_mesh_as_compute(container: &[u8]) -> Result<(HostShader, MeshTwinLayout), ShaderError> {
+    let plain = translate(container)?;
+    let c = Container::parse(&plain.dxil)?;
+    let rows = c.part(FourCC::OSG1).map_or(Ok(Vec::new()), |p| signature(p.data))?;
+    let max = mesh_maxima(&plain.dxil).ok_or(ShaderError::Unsupported { offset: 0, what: "no mesh program" })?;
+    let twin = with_mesh_twin(|| translate(container));
+    let rows = rows.into_iter().map(|e| (e.name.to_ascii_uppercase(), e.index, e.row.unwrap_or(0))).collect();
+    Ok((twin?, MeshTwinLayout { rows, max_vertices: max.0, max_primitives: max.1 }))
+}
+
+/// See [`translate_mesh_as_compute`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshTwinLayout {
+    pub rows: Vec<(String, u32, u32)>,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+}
+
+/// Runs `f` (a translation) making mesh programs as their compute twins.
+pub(crate) fn with_mesh_twin<T>(f: impl FnOnce() -> T) -> T {
+    let was = MESH_TWIN.with(|k| k.replace(true));
+    let out = f();
+    MESH_TWIN.with(|k| k.set(was));
+    out
+}
+
+/// Whether [`translate_mesh_as_compute`] is translating.
+pub(super) fn mesh_twin() -> bool {
+    MESH_TWIN.with(|k| k.get())
+}
+
+/// A translated mesh program's (vertex, primitive) maxima from its `PSV0`.
+fn mesh_maxima(dxil: &[u8]) -> Option<(u32, u32)> {
+    let c = Container::parse(dxil).ok()?;
+    let psv = c.part(FourCC::PSV0)?.data;
+    if psv.get(4 + 24) != Some(&13) {
+        return None;
+    }
+    let u16_at = |at: usize| psv.get(at..at + 2).map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])));
+    Some((u16_at(4 + 12)?, u16_at(4 + 14)?))
 }
 
 /// Whether [`with_packed_halves`] is on.
@@ -1797,7 +1849,7 @@ fn widen(
 }
 
 /// Lane H: the group form's ceilings on widening (branches taken wave-wide, IR blocks).
-const GROUP_WIDE_CAP: usize = 64;
+const GROUP_WIDE_CAP: usize = 256;
 const GROUP_BLOCK_CAP: usize = 4096;
 
 /// The translated program, and the wave size it requires of the host.
@@ -1858,7 +1910,12 @@ fn emit_program(
     if let Some(keep) = LINK_KEEP.with(|k| k.borrow().clone()) {
         let kept = |e: &container::SigElement| e.kind != 0 || keep.contains(&(e.name.to_ascii_uppercase(), e.index));
         match native.stage {
-            HwStage::Ms => outputs.retain(kept),
+            // (lane G) the 16-bit pairs are still reckoned from every output (`packing`), as for
+            // pixel inputs: a cut row moves no other row's partner
+            HwStage::Ms => {
+                packing = Some(outputs.clone());
+                outputs.retain(kept);
+            }
             HwStage::Ps => {
                 packing = Some(inputs.clone());
                 inputs.retain(kept);

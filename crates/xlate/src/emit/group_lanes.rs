@@ -58,6 +58,28 @@ impl Shader {
         }
         let f32t = self.t.f32;
         let float = name.ends_with(".f32");
+        // A sum of doubles (`active_f64_sum`): each lane's two words in two rounds, then the same
+        // balanced tree over the lanes in doubles.
+        if opcode == 119 && name == "waveActiveOp.f64" && self.m.int_value(args[1]) == Some(0) {
+            let f64t = self.m.double();
+            let split_ty = self.m.named_struct("dx.types.splitdouble", vec![i32t, i32t]);
+            let parts = self.op(block, "splitDouble.f64", Attr::ReadNone, split_ty, 102, &[args[0]]);
+            let mut words: [Vec<V>; 2] = [Vec::new(), Vec::new()];
+            for (w, out) in words.iter_mut().enumerate() {
+                let mine = self.m.extract(block, parts, w as u32);
+                self.group_put(block, slot, lane, mine);
+                for j in 0..64 {
+                    let k = self.m.i32(j);
+                    out.push(self.group_get(block, slot, k));
+                }
+                self.group_sync(block);
+            }
+            let mut vals: Vec<V> = (0..64).map(|j| self.op(block, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[words[0][j], words[1][j]])).collect();
+            while vals.len() > 1 {
+                vals = vals.chunks(2).map(|p| self.m.bin(block, Bin::Add, p[0], p[1])).collect();
+            }
+            return vals[0];
+        }
         if name.ends_with(".f64") || name.ends_with(".i64") || name.ends_with(".f16") || name.ends_with(".i16") {
             self.group_bad.get_or_insert("a 64- or 16-bit wave operation in the group form");
             return self.m.undef(ret);
@@ -265,14 +287,16 @@ impl Shader {
         let i32t = self.t.i32;
         let lds = self.lds();
         let (w0, w1, z) = (self.m.i32(slot + 64), self.m.i32(slot + 65), self.m.i32(0));
-        // lane 0 clears the words (after the barrier that ended their last use)
+        // lane 0 clears the words (after the barrier that ended their last use); the others AND
+        // with all ones, leaving them as lane 0 makes them (a plain store of a value read before
+        // would race with its clear)
         self.group_sync(block);
         let first = self.m.cmp(block, pred::EQ, lane, z);
+        let ones = self.m.i32(u32::MAX);
+        let keep = self.m.select(block, first, z, ones);
         for w in [w0, w1] {
             let p = self.m.element(block, lds, w);
-            let old = self.m.load(block, p);
-            let v = self.m.select(block, first, z, old);
-            self.m.store(block, p, v);
+            self.m.atomic(block, Rmw::And, p, keep);
         }
         self.group_sync(block);
         let (k5, k31, one) = (self.m.i32(5), self.m.i32(31), self.m.i32(1));

@@ -25,10 +25,23 @@ pub fn key(c: &[u8]) -> String {
     c[4..20].iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// The game's (mesh, pixel) container pairs, from the native shader cache `shader-tool extract`
-/// made (`entry0.bin`, `index.tsv`, `containers\<layout hash>.dxbc`): each graphics record with a
-/// pixel program in slot 0 and a mesh program in slot 2. Containers by their key.
-pub fn pairs(cache: &Path, store_magic: u32) -> Result<(BTreeSet<(String, String)>, HashMap<String, Vec<u8>>), String> {
+/// What the store's graphics records say of mesh programs, by layout hash
+/// (`shader::container::hash`, the native cache's and `xlate build`'s `layout_hash`).
+#[derive(Default)]
+pub struct Records {
+    /// (mesh, pixel) layout hashes of each record with both.
+    pub pairs: BTreeSet<(String, String)>,
+    /// Mesh programs a record draws with no pixel program (depth only).
+    pub alone: BTreeSet<String>,
+    /// Per mesh program, records whose pixel program is not in the native index.
+    pub unjoined: BTreeMap<String, usize>,
+    /// Records whose mesh program is not in the native index.
+    pub unknown_mesh: usize,
+}
+
+/// The store's graphics records with a mesh program in slot 2 (pixel in slot 0), from the
+/// native shader cache `shader-tool extract` made (`entry0.bin`, `index.tsv`).
+pub fn records(cache: &Path, store_magic: u32) -> Result<Records, String> {
     let data = std::fs::read(cache.join("entry0.bin")).map_err(|e| format!("entry0.bin: {e}"))?;
     let st = shader::store::Store::parse(&data, store_magic)?;
     let mut layout: HashMap<(u32, u32), String> = HashMap::new();
@@ -40,25 +53,49 @@ pub fn pairs(cache: &Path, store_magic: u32) -> Result<(BTreeSet<(String, String
             }
         }
     }
-    let mut by_key: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut load = |h: &str| -> Option<String> {
-        let c = std::fs::read(cache.join("containers").join(format!("{h}.dxbc"))).ok()?;
-        let k = key(&c);
-        by_key.entry(k.clone()).or_insert(c);
-        Some(k)
-    };
-    let mut out = BTreeSet::new();
+    let mut r = Records::default();
     for g in &st.graphics {
         let (pc, mc) = (g.slots[0].0, g.slots[2].0);
-        if pc == shader::store::NONE || mc == shader::store::NONE {
+        if mc == shader::store::NONE {
             continue;
         }
-        let (Some(ph), Some(mh)) = (layout.get(&(pc, 0)), layout.get(&(mc, 2))) else { continue };
-        if let (Some(pk), Some(mk)) = (load(ph), load(mh)) {
-            out.insert((mk, pk));
+        let Some(mh) = layout.get(&(mc, 2)) else {
+            r.unknown_mesh += 1;
+            continue;
+        };
+        if pc == shader::store::NONE {
+            r.alone.insert(mh.clone());
+            continue;
+        }
+        match layout.get(&(pc, 0)) {
+            Some(ph) => {
+                r.pairs.insert((mh.clone(), ph.clone()));
+            }
+            None => *r.unjoined.entry(mh.clone()).or_default() += 1,
         }
     }
-    Ok((out, by_key))
+    Ok(r)
+}
+
+/// The native cache's containers (`containers\<layout hash>.dxbc`), by layout hash, under their
+/// keys: for a run without the archive's own list.
+pub fn cache_containers(cache: &Path, hashes: &BTreeSet<String>) -> HashMap<String, Vec<(String, Vec<u8>)>> {
+    hashes
+        .iter()
+        .filter_map(|h| {
+            let c = std::fs::read(cache.join("containers").join(format!("{h}.dxbc"))).ok()?;
+            Some((h.clone(), vec![(key(&c), c)]))
+        })
+        .collect()
+}
+
+/// The mesh program `ms` drawn with no pixel program: only its system values (the position)
+/// written.
+pub fn fit_alone(ms: &[u8]) -> Result<Fit, String> {
+    let cut = with_linkage(Vec::new(), || translate(ms)).map_err(|e| e.to_string())?;
+    let b = mesh_output_bytes_of(&cut.dxil).ok_or("no mesh program")?;
+    let form = if b <= LIMIT { Form::Trim } else { Form::Pack };
+    Ok(Fit { form, bytes: b, fitted: b, ms: (form == Form::Trim).then_some(cut), ps: None })
 }
 
 /// How a pair fits.
