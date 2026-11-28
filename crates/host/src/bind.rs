@@ -106,6 +106,8 @@ struct Thunk {
     target: usize,
     slot: usize,
     touched: AtomicBool,
+    /// A method of an interface nobody has written (`host::unwritten`), not an import.
+    method: bool,
 }
 
 static TOUCHES: AtomicU64 = AtomicU64::new(0);
@@ -124,6 +126,8 @@ std::arch::global_asm!(
     ".seh_endprologue",
     "movdqu [rsp+0x20], xmm0", "movdqu [rsp+0x30], xmm1", "movdqu [rsp+0x40], xmm2", "movdqu [rsp+0x50], xmm3",
     "mov rcx, r11",
+    "mov rdx, [rsp+0x88]", // the game's return address
+    "lea r8, [rsp+0x68]",  // r9 r8 rdx rcx as pushed
     "call {ft}",
     "movdqu xmm0, [rsp+0x20]", "movdqu xmm1, [rsp+0x30]", "movdqu xmm2, [rsp+0x40]", "movdqu xmm3, [rsp+0x50]",
     "add rsp, 0x68",
@@ -136,13 +140,17 @@ extern "C" {
     fn victory_thunk_common();
 }
 
-extern "C" fn first_touch(t: &Thunk) -> usize {
+extern "C" fn first_touch(t: &Thunk, ret: usize, regs: &[u64; 4]) -> usize {
     let err = unsafe { GetLastError() };
     if !t.touched.swap(true, Ordering::AcqRel) && CENSUS.load(Ordering::Relaxed) {
         let n = TOUCHES.fetch_add(1, Ordering::Relaxed) + 1;
         log!("census {n:>5} {}!{}", t.dll, t.name);
     }
     if t.target == 0 {
+        if let Some(answer) = crate::listen::unwritten_hit(&t.dll, &t.name, t.method, ret, &[regs[3], regs[2], regs[1], regs[0]]) {
+            unsafe { SetLastError(if t.method { err } else { 120 }) }; // ERROR_CALL_NOT_IMPLEMENTED
+            return answer;
+        }
         // The thunk has unwind information, so the walk goes through it into the caller.
         log!("  called from {}", crate::crash::callers(10));
         crate::stop_now(&format!("unwritten import {}!{}", t.dll, t.name));
@@ -157,9 +165,14 @@ extern "C" fn first_touch(t: &Thunk) -> usize {
 /// A generated thunk: logs its first touch in the census, then jumps to `target` (and writes
 /// it into `slot` if one is given), or stops naming itself when `target` is 0.
 pub(crate) fn make_thunk(dll: &str, name: &str, target: usize, slot: usize) -> usize {
+    make_thunk_as(dll, name, target, slot, false)
+}
+
+/// `make_thunk`, saying whether it stands for a method of an interface.
+pub(crate) fn make_thunk_as(dll: &str, name: &str, target: usize, slot: usize, method: bool) -> usize {
     // ponytail: thunks live in read-write-execute pages so one can be added while others
     // run; a few hundred exist in a run (thousands with the listener).
-    let info = Box::leak(Box::new(Thunk { dll: dll.into(), name: name.into(), target, slot, touched: AtomicBool::new(false) }));
+    let info = Box::leak(Box::new(Thunk { dll: dll.into(), name: name.into(), target, slot, touched: AtomicBool::new(false), method }));
     emit_thunk(info as *const Thunk as usize, victory_thunk_common as *const () as usize)
 }
 
