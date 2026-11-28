@@ -114,6 +114,11 @@ pub fn apply_marker(marker: &str) -> Result<(), String> {
     if field("xlate") != Some(&crate::TRANSLATOR_VERSION.to_string()) || field("source") != Some(env!("VICTORY_SHADER_SOURCE_HASH")) {
         return Err(format!("the cache was made by another translator ({marker}); this one is xlate={} source={}", crate::TRANSLATOR_VERSION, env!("VICTORY_SHADER_SOURCE_HASH")));
     }
+    // (switches set here and not in the marker, or the other way: the translations would differ)
+    let (made, here) = (field("switches").unwrap_or(""), set_switches());
+    if made != here {
+        return Err(format!("the cache was made with switches [{made}], this process has [{here}]"));
+    }
     let num = |name: &str| -> Result<u32, String> { field(name).and_then(|v| v.parse().ok()).ok_or(format!("the marker has no {name}: {marker}")) };
     crate::emit::set_host_max_wave(num("max_wave")?);
     crate::emit::set_view_heap_limit(num("view_limit")?);
@@ -130,20 +135,56 @@ pub fn apply_marker(marker: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Switches the translator's source names that never change a translation (the test host's
+/// device, the card lock, the compilers' and validator's paths, the build's own facts), and those
+/// [`marker`] carries as fields of their own.
+const NOT_TRANSLATION: &[&str] = &[
+    "VICTORY_D3D12_DEBUG",
+    "VICTORY_D3D12_ADAPTER",
+    "VICTORY_CARD",
+    "VICTORY_CARD_HELD",
+    "VICTORY_WARP",
+    "VICTORY_DXIL",
+    "VICTORY_PC_DXC",
+    "VICTORY_CONSOLE_DXC",
+    "VICTORY_TEST_NEED_DEVICE",
+    "VICTORY_TEST_HOST_WAVE",
+    "VICTORY_SHADER_SOURCE_HASH",
+    "VICTORY_SHADER_SWITCHES",
+    "VICTORY_SLOT_REMAP",
+    "VICTORY_PORT_CBV",
+    "VICTORY_FP16_RTZ",
+    "VICTORY_E5_EXPORT",
+];
+
+/// Every other `VICTORY_*` switch the translator reads that is set in this process, as
+/// `NAME=value` joined by commas (the marker's `switches`): ones a cache's translations were
+/// made under, which a process must have alike for its own to be the cache's.
+pub fn set_switches() -> String {
+    env!("VICTORY_SHADER_SWITCHES")
+        .split(',')
+        .filter(|n| !n.is_empty() && !NOT_TRANSLATION.contains(n))
+        .filter_map(|n| Some(format!("{n}={}", std::env::var(n).ok()?.trim().replace([',', '\t', '\n'], " "))))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// The marker (a cache's `index.tsv` first line) of the translator's present settings: what
-/// [`apply_marker`] takes back. Every setting that changes a translation is in it.
+/// [`apply_marker`] takes back. Every setting that changes a translation is in it: the host
+/// facts and switches as fields, every other switch set as `switches`.
 pub fn marker() -> String {
     use crate::emit as e;
     let [wave, limit, raw, rdna] = e::host_settings();
     let t = char::from(9);
     format!(
-        "engine=container{t}xlate={}{t}source={}{t}max_wave={wave}{t}view_limit={limit}{t}raw_views={raw}{t}rdna={rdna}{t}slot_remap={}{t}port_cbv={}{t}fp16_rtz={}{t}e5={}",
+        "engine=container{t}xlate={}{t}source={}{t}max_wave={wave}{t}view_limit={limit}{t}raw_views={raw}{t}rdna={rdna}{t}slot_remap={}{t}port_cbv={}{t}fp16_rtz={}{t}e5={}{t}switches={}",
         crate::TRANSLATOR_VERSION,
         env!("VICTORY_SHADER_SOURCE_HASH"),
         e::slot_remap() as u8,
         e::constants_raw() as u8,
         e::fp16_rtz() as u8,
-        e::e5_export()
+        e::e5_export(),
+        set_switches()
     )
 }
 

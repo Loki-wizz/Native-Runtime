@@ -829,7 +829,7 @@ float4 ps(G g) : SV_Target { return float4(g.col.xyz, g.face / 128.0); }
 /// cache with this translator's marker and none of the programs, a vertex and a pixel program
 /// made by `cache_files` with that marker and written into it, read back from it and drawn on
 /// WARP, as the PC compile of the same source draws. The files are the ones `translate` and the
-/// validator make, and a marker of another source is refused by name. WARP only (never the card).
+/// validator make, and a marker of another source, or of other switches set, is refused by name. WARP only (never the card).
 #[test]
 fn a_forced_miss_made_in_process_draws_as_the_pc_compile() {
     const SRC: &str = "[RootSignature(RS)] float4 ps(V i) : SV_Target { return i.col * 2 - float4(i.uv, 0, 0); }";
@@ -849,6 +849,8 @@ fn a_forced_miss_made_in_process_draws_as_the_pc_compile() {
     let marker = crate::cache::marker();
     std::fs::write(cache.join("index.tsv"), format!("{marker}\n")).unwrap();
     let wrong = marker.replace(env!("VICTORY_SHADER_SOURCE_HASH"), "00000000000000000000000000000000");
+    let at = marker.find("switches=").expect("the marker names the switches set");
+    let other = format!("{}switches=VICTORY_NO_SUCH_SWITCH=1", &marker[..at]);
     let mut made = Vec::new();
     for (entry, profile) in [("vs", "vs_6_5"), ("ps", "ps_6_5")] {
         let c = compile(&console, &dir, SRC, entry, profile);
@@ -856,6 +858,8 @@ fn a_forced_miss_made_in_process_draws_as_the_pc_compile() {
         assert!(!cache.join(format!("dxil/{key}.dxil")).exists(), "not a miss");
         let err = crate::cache_files(&c, &wrong).unwrap_err();
         assert!(err.contains("another translator"), "{err}");
+        let err = crate::cache_files(&c, &other).unwrap_err();
+        assert!(err.contains("switches"), "{err}");
         for (path, bytes) in crate::cache_files(&c, &marker).unwrap() {
             use std::io::Write;
             let mut f = std::fs::OpenOptions::new().create(true).append(true).open(cache.join(&path)).unwrap();
