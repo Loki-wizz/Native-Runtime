@@ -115,6 +115,18 @@ fn main() {
     }
     // `xlate dump <shaders.rpf> <dir>`: every container found, a digest seen before included,
     // as <dir>\<n>.dxbc, with dump.tsv (n, digest, bytes, source, name).
+    // `xlate pack <cache shader folder>`: its programs (dxil\, meshpairs\, rectgs\) into one
+    // shader.pack, each read back through one open and compared with its file.
+    if args.get(1).map(String::as_str) == Some("pack") && args.len() == 3 {
+        match pack(std::path::Path::new(&args[2])) {
+            Ok(line) => println!("{line}"),
+            Err(e) => {
+                println!("{e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("dump") && args.len() == 4 {
         let r = containers(&args[2], true).and_then(|list| {
             let dir = std::path::PathBuf::from(&args[3]);
@@ -260,6 +272,29 @@ fn containers(rpf: &str, all: bool) -> Result<Vec<(String, String, Vec<u8>)>, St
 }
 
 
+
+/// [`xlate::cachepack`]: the cache's loose programs into its shader.pack (made new), checked.
+fn pack(dir: &std::path::Path) -> Result<String, String> {
+    use xlate::cachepack::{self, Pack};
+    let t0 = std::time::Instant::now();
+    let loose = cachepack::loose_files(dir);
+    let path = dir.join(cachepack::NAME);
+    // (streamed: a cache of gigabytes is never all in memory)
+    cachepack::write_new(&path, &loose)?;
+    let bytes: u64 = loose.iter().map(|(_, f)| std::fs::metadata(f).map_or(0, |m| m.len())).sum();
+    let before = cachepack::opens(&path);
+    let p = Pack::open(&path)?;
+    let mut differ = 0;
+    for (rel, f) in &loose {
+        differ += usize::from(p.get(rel) != std::fs::read(f).ok());
+    }
+    let opens = cachepack::opens(&path) - before;
+    if differ > 0 || p.paths().len() != loose.len() {
+        return Err(format!("{}: {differ} of {} programs read back unlike their files ({} in the index)", path.display(), loose.len(), p.paths().len()));
+    }
+    let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+    Ok(format!("{}: {} programs, {} MB of {} MB of files, every one read back as its file through {opens} open, in {:.0} s", path.display(), loose.len(), size >> 20, bytes >> 20, t0.elapsed().as_secs_f64()))
+}
 
 /// Returns the number of programs not converted (misses.tsv).
 fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
@@ -416,6 +451,8 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     for (why, (n, eg)) in &reasons {
         report += &format!("  {n:6}  {why}  (e.g. {eg})\n");
     }
+    // The programs as one file too (gfx reads it where it is there, `xlate::cachepack::read`).
+    report += &format!("{}\n", pack(&out)?);
     std::fs::write(out.join("report.txt"), &report).map_err(|e| e.to_string())?;
     print!("{report}");
     print!("misses ({missed}):\n{}", misses.lines().skip(1).map(|l| format!("  {l}\n")).collect::<String>());
