@@ -244,7 +244,16 @@ pub fn scalar(r: &mut Regs, i: &Inst, k: usize, seed: u64) -> Done {
                         let carry = if base == "addc" || base == "subb" { r.scc as u64 } else { 0 };
                         let x = opaque(&[a, b, carry]);
                         write(r, d, x & mask, false, wd);
-                        set_scc(r, x >> 63 != 0, false);
+                        // S_MUL_I32, S_MUL_HI, S_BFM, S_PACK leave scc (the guide); SOP1 only
+                        // S_NOT, S_WQM, S_BCNT, S_QUADMASK, S_ABS write it.
+                        let keeps = if i.enc == Enc::Sop2 {
+                            matches!(base, "mul" | "mul_hi" | "bfm" | "cselect") || base.starts_with("pack")
+                        } else {
+                            !matches!(base, "not" | "wqm" | "bcnt0_i32" | "bcnt1_i32" | "quadmask" | "abs")
+                        };
+                        if !keeps {
+                            set_scc(r, x >> 63 != 0, false);
+                        }
                     }
                 }
             }
@@ -413,7 +422,7 @@ thread_local! {
     pub static WAVE_PATH: std::cell::RefCell<Vec<(u32, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// STRUCTURE_TRACE=lane,reg: print that lane's bit of reg and of exec before each
+/// STRUCTURE_TRACE=lane,reg: print reg (its whole value) and that lane.s bit of exec before each
 /// instruction, in the wave ("W") and per thread ("T"), for finding where they part.
 pub fn trace_at() -> Option<(u32, u32)> {
     static P: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
@@ -436,6 +445,8 @@ pub fn wave(code: &[Inst], lanes: u32, seed: u64, cap: usize) -> (Vec<Trace>, En
     let mut pc = 0usize;
     // Lanes on only for a whole-wave section: their work there is not theirs.
     let mut helpers = 0u64;
+    // Pixels a kill took out that whole-quad mode keeps on for their quad: helpers for good.
+    let mut dead = 0u64;
     if paths() {
         WAVE_PATH.with(|p| p.borrow_mut().clear());
     }
@@ -447,7 +458,7 @@ pub fn wave(code: &[Inst], lanes: u32, seed: u64, cap: usize) -> (Vec<Trace>, En
         }
         let active = |r: &Regs, l: u32| bit(r, EXEC, l);
         if let Some((l, reg)) = trace_at() {
-            eprintln!("W {:x} {} {}", i.off, bit(&r, reg, l) as u8, bit(&r, EXEC, l) as u8);
+            eprintln!("W {:x} {:x} {}", i.off, if reg < 128 { r.v[reg as usize] as u64 } else { r.scc as u64 }, bit(&r, EXEC, l) as u8);
         }
         if ends(i) {
             return (traces, Ending::Ended);
@@ -477,13 +488,18 @@ pub fn wave(code: &[Inst], lanes: u32, seed: u64, cap: usize) -> (Vec<Trace>, En
                     continue;
                 }
                 let b = src.map_or(2, |s| bit(&r, s, l) as u8);
-                if helpers >> l & 1 == 0 {
+                // A helper's runs are not the lane's own (the thread is off there): they get
+                // bits of their own and leave the lane's count alone.
+                let helper = (helpers | dead) >> l & 1 == 1;
+                if !helper {
                     traces[l as usize].push((pc as u32, b));
                 }
                 let n = runs[l as usize].entry(pc).or_insert(0);
-                *n += 1;
+                if !helper {
+                    *n += 1;
+                }
                 if dst.is_some() {
-                    out.push((l, lane_bit(seed, pc, l, *n)));
+                    out.push((l, lane_bit(seed, pc, l, if helper { *n + 1 + (1 << 30) } else { *n })));
                 }
             }
             if let Some(d) = dst {
@@ -502,9 +518,17 @@ pub fn wave(code: &[Inst], lanes: u32, seed: u64, cap: usize) -> (Vec<Trace>, En
             }
         } else {
             let before: u64 = (0..lanes).filter(|&l| bit(&r, EXEC, l)).fold(0, |m, l| m | 1 << l);
+            // S_WQM exec, S0: the lanes S0 has stay the real ones; the rest WQM turns on are
+            // helpers.
+            let real = if quad_helpers(i) && ssrc0(i) < 128 { (0..lanes).filter(|&l| bit(&r, ssrc0(i), l)).fold(0, |m, l| m | 1 << l) } else { before };
             scalar(&mut r, i, pc, seed);
-            if whole_wave(i) || quad_helpers(i) {
-                helpers = !before & if lanes == 64 { u64::MAX } else { (1 << lanes) - 1 };
+            if quad_helpers(i) && ssrc0(i) != EXEC {
+                let after: u64 = (0..lanes).filter(|&l| bit(&r, EXEC, l)).fold(0, |m, l| m | 1 << l);
+                dead |= after & !real;
+                helpers = 0;
+            } else if whole_wave(i) || quad_helpers(i) {
+                let after: u64 = (0..lanes).filter(|&l| bit(&r, EXEC, l)).fold(0, |m, l| m | 1 << l);
+                helpers = after & !real;
             } else if writes_exec(i) {
                 helpers = 0;
             }
