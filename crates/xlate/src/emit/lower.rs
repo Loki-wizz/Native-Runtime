@@ -9070,7 +9070,11 @@ impl<'a> Lower<'a> {
             }
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
-                let n = field(self, 0);
+                // (A title raw view starts its remainder early: so many bytes more.)
+                let mut n = field(self, 0);
+                if let Some(&rem) = self.s.raw_rem.get(&h) {
+                    n = self.s.m.bin(c, Bin::Sub, n, rem);
+                }
                 let stride = used.map_or(0, |u| u.stride);
                 let counted = inst
                     .write(Reg::S(code + first + 2))
@@ -9740,7 +9744,7 @@ impl<'a> Lower<'a> {
                 let per_lane = self.x.res.waterfall.loads.contains(load);
                 let h = self
                     .s
-                    .heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
+                    .heap_handle_at(self.cur, index, sampler, per_lane, props, bounded, true);
                 self.note_view(h, title, sampler, props);
                 self.handles.insert(key, h);
                 let entry = self.table_entry(*load, *first);
@@ -9791,7 +9795,7 @@ impl<'a> Lower<'a> {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
-                let h = self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded);
+                let h = self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded, true);
                 self.note_view(h, phi, sampler, props);
                 self.s.handle_entry.insert(h, super::shader::TABLE_UAVS_ALL);
                 Ok(h)
@@ -9813,7 +9817,7 @@ impl<'a> Lower<'a> {
                 let clear = self.heap_index(b, fb, sampler)?;
                 let title = self.s.m.select(self.cur, cond, set, clear);
                 let (index, bounded) = self.raw_twin(src, title, sampler, props);
-                let h = self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded);
+                let h = self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded, true);
                 self.note_view(h, title, sampler, props);
                 self.s.handle_entry.insert(h, super::shader::TABLE_UAVS_ALL);
                 Ok(h)
@@ -9824,7 +9828,7 @@ impl<'a> Lower<'a> {
                 // index, non-uniform.
                 let title = self.lane_heap_index(src, sampler)?;
                 let (index, bounded) = self.raw_twin(src, title, sampler, props);
-                let h = self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded);
+                let h = self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded, true);
                 self.note_view(h, title, sampler, props);
                 self.s.handle_entry.insert(h, super::shader::TABLE_UAVS_ALL);
                 Ok(h)

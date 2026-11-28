@@ -1541,6 +1541,14 @@ fn on_warp_engine(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], bind
             keep.push(res);
             continue;
         }
+        // The remainder table: every view here starts at its console address (0 bytes early).
+        if kind == 1 && slot == xlate::emit::SLOT_REMAINDERS {
+            let bytes = vec![0u8; xlate::emit::SLOT_STRIDES_COUNT as usize * 4];
+            let (res, _) = w.buffer(&bytes, bytes.len() as u64, false);
+            vas.push(unsafe { res.GetGPUVirtualAddress() });
+            keep.push(res);
+            continue;
+        }
         if kind == 1 && slot == xlate::emit::SLOT_STRIDES {
             let mut t = vec![0u32; xlate::emit::SLOT_STRIDES_COUNT as usize];
             for b in binds.iter().filter(|b| b.table != u32::MAX && !b.texture) {
