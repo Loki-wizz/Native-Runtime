@@ -17,6 +17,7 @@
 //! dispatch; nothing of the argument buffer is read.
 
 use std::ffi::c_void;
+use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
 
 /// What a signature's one argument is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +49,7 @@ impl Shape {
 /// The game's signatures: object -> (shape, stride).
 
 pub(crate) static CALLS: host::Counter = host::Counter::new("gfx: ExecuteIndirect calls");
+pub(crate) static ARGUMENT_STATES: host::Counter = host::Counter::new("gfx: ExecuteIndirect argument buffers moved to the indirect-argument state for the call (their legacy state was another)");
 static CONSOLE69: host::Counter = host::Counter::new("gfx: ExecuteIndirect with the console 0x69 signature (answered as a dispatch)");
 
 /// At slot 41: remember what the game's signature `obj` is. One argument only (the game's five).
@@ -107,9 +109,20 @@ pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void
         // Engine runs: the root arguments on the PC list, as at a direct mesh dispatch or dispatch.
         crate::engine_apply(this, shape != Shape::Mesh);
     }
+    // An argument buffer in a legacy state other than indirect arguments (the game made it in
+    // the copy state and copies its records in; the console needs no barrier, the PC refuses:
+    // ERROR 538, gate5i): moved there for the call and back after.
+    let moved = crate::legacy_state(args).filter(|&s| s != 0 && s & D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0 == 0);
     unsafe {
         let (v, r) = crate::pc::<crate::List>(this);
-        (v.ExecuteIndirect)(r, crate::real_of(sig), max, a, a_off, c, c_off)
+        if let Some(s) = moved {
+            ARGUMENT_STATES.hit();
+            crate::legacy_transition(v, r, a, s, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0);
+        }
+        (v.ExecuteIndirect)(r, crate::real_of(sig), max, a, a_off, c, c_off);
+        if let Some(s) = moved {
+            crate::legacy_transition(v, r, a, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0, s);
+        }
     }
 }
 

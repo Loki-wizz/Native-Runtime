@@ -1973,6 +1973,23 @@ fn world(timing: bool) {
     assert_eq!(SYNC_NONE.get(), sync_none + 3);
     assert_eq!(read(rb, 10240 + 3)[10240..10243], [3, 1, 0], "the copy after the barrier pair ran");
 
+    // ExecuteIndirect from a card buffer the game made in the copy state and copied its records
+    // into (no barrier: the console needs none; the PC refused it, ERROR 538 in gate5i).
+    let ab = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf(256, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST);
+    let moved = indirect::ARGUMENT_STATES.get();
+    open();
+    call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)].as_ptr());
+    call!(list, 15, fn(P, u64, P, u64, u64), ab, 0, args, 48, 12);
+    compute_binds(0);
+    set(52, 1100);
+    call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, ab, 0, std::ptr::null_mut(), 0);
+    call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)].as_ptr());
+    call!(list, 86, fn(P, P, u32), rb_out, out, 0);
+    submit(4);
+    wait(4);
+    assert_eq!(indirect::ARGUMENT_STATES.get(), moved + 1);
+    assert_eq!(read(rb_out, 64)[52..56], [1100, 1101, 1102, 1103], "dispatched from the copied records");
+
     if timing {
         // Each family N times through gfx's table, then the same call on the PC objects.
         const N: usize = 4000;
@@ -2044,8 +2061,8 @@ fn world(timing: bool) {
         }
         let ours = t.elapsed().as_secs_f64() * 1e6 / 256.0;
         let (qv, ql) = unsafe { pc::<ID3D12CommandQueue>(queue) };
-        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 4).is_ok());
-        wait(4);
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 5).is_ok());
+        wait(5);
         let t = std::time::Instant::now();
         // The same work straight: the list between two timing lists, then a fence signal.
         let f2: ID3D12Fence = unsafe { dev12.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
@@ -2056,8 +2073,8 @@ fn world(timing: bool) {
         }
         let raw = t.elapsed().as_secs_f64() * 1e6 / 256.0;
         rows.push(("execute (queue 35)", ours, raw));
-        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 5).is_ok());
-        wait(5);
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 6).is_ok());
+        wait(6);
         println!("call costs on WARP, debug layer {}: microseconds a call (ours through the table, the same call straight, ours less straight)", if debug_layer_on() { "on" } else { "off" });
         for (name, ours, raw) in rows {
             println!("  {ours:>9.2} {raw:>9.2} {:>9.2}  {name}", ours - raw);

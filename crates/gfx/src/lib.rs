@@ -740,6 +740,9 @@ struct Pre {
     pending: AtomicBool,
     /// Compute pipelines: lane D's bounded form (DispatchX in threads, a partial last group).
     bounded: OnceLock<Arc<engine::Bounded>>,
+    /// Buffers made with a legacy state: the last legacy state gfx gave them, plus one (0: none
+    /// known: made with a layout, or not a buffer of ours).
+    legacy: AtomicU32,
     /// Pipelines: the game's description's key (pipelib::game_*_key; 0: none).
     game_key: OnceLock<u128>,
     /// Pipelines: a list has bound it this run.
@@ -844,6 +847,17 @@ unsafe fn give<T: Interface>(kind: Kind, r: windows::core::Result<T>, out: *mut 
             failed!(e.code())
         }
     }
+}
+
+/// A buffer's legacy state as gfx last set it (None: not tracked).
+pub(crate) fn legacy_state(o: *mut c_void) -> Option<i32> {
+    (kind_of(o) == Some(Kind::Resource)).then(|| pre(o).legacy.load(Relaxed)).filter(|&s| s != 0).map(|s| (s - 1) as i32)
+}
+
+/// A legacy transition of the whole of `real` on the PC list `(v, r)`.
+pub(crate) unsafe fn legacy_transition(v: &<List as Interface>::Vtable, r: *mut c_void, real: *mut c_void, before: i32, after: i32) {
+    let b = [0usize, real as usize, 0xffff_ffff | (before as u32 as usize) << 32, after as u32 as usize];
+    unsafe { (v.ResourceBarrier)(r, 1, b.as_ptr() as *const D3D12_RESOURCE_BARRIER) }
 }
 
 /// The real object behind one of ours, with its table. Null stays null.
@@ -2547,6 +2561,9 @@ unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const 
     let res = unsafe { ID3D12Resource::from_raw(real) };
     let o = wrap(Kind::Resource, res.clone());
     let _ = pre(o as *mut c_void).game_desc.set(game);
+    if pd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && unsafe { (*props).Type } == D3D12_HEAP_TYPE_DEFAULT {
+        pre(o as *mut c_void).legacy.store(state.0 as u32 + 1, Relaxed);
+    }
     give_hooked(o, &res, hooked);
     unsafe { *out = o as *mut c_void };
     S_OK
@@ -5792,6 +5809,9 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
         if w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION.0 as u32 {
             w[2] = w[2] & 0xffff_ffff | (pcrange::state((w[2] >> 32) as i32) as u32 as usize) << 32;
             w[3] = w[3] & !0xffff_ffff | pcrange::state(w[3] as u32 as i32) as u32 as usize;
+            if kind_of(w[1] as *mut c_void) == Some(Kind::Resource) && pre(w[1] as *mut c_void).legacy.load(Relaxed) != 0 {
+                pre(w[1] as *mut c_void).legacy.store(w[3] as u32 + 1, Relaxed);
+            }
         }
         let aliasing = w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_ALIASING.0 as u32;
         if aliasing && (is_split(w[1] as *mut c_void) || is_split(w[2] as *mut c_void)) {
