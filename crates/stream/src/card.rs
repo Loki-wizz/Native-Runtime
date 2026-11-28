@@ -149,6 +149,7 @@ fn same_texture(old: &D3D12_RESOURCE_DESC, game: (u64, u32, i32, u16), new_game:
 }
 
 static REMADE: host::Counter = host::Counter::new("stream: textures made anew at an address whose texture was of another format family or fewer levels (the old one dropped)");
+static EVICTED_WRITES: host::Counter = host::Counter::new("stream: processor writes to a streamed texture whose levels are all evicted (nothing converted)");
 static STREAMED_WRITES: host::Counter = host::Counter::new("stream: streamed textures the processor wrote, converted again from the pool's bytes at the unmap (the files' levels and the game's writes)");
 static CONVERTED_AT_MAP: host::Counter = host::Counter::new("stream: mapped textures converted at their first map (bytes written before it)");
 static MAPPED_WRITES: host::Counter = host::Counter::new("stream: levels of gfx-made textures converted after a processor map wrote them (X-393)");
@@ -456,6 +457,8 @@ struct TexRange {
     subs: Vec<u32>,
     len: u64,
     held: bool,
+    /// Held once and freed since (its pages left the GPU view): evicted.
+    evicted: bool,
 }
 
 // SAFETY: Direct3D 12 devices, queues and resources may be used from any thread; the card is
@@ -1056,6 +1059,7 @@ impl D3dCard {
         let r = self.tex_ranges.get_mut(&range).unwrap();
         if !r.held {
             r.held = true;
+            r.evicted = false;
             self.on_card += r.len;
             crate::ledger::held(va, r.len as i64);
         }
@@ -1154,7 +1158,7 @@ impl D3dCard {
         if volume {
             let r = id(va, len);
             ranges.push((va, len, r));
-            self.tex_ranges.insert(r, TexRange { tex: va, subs: (0..mips).collect(), len, held: false });
+            self.tex_ranges.insert(r, TexRange { tex: va, subs: (0..mips).collect(), len, held: false, evicted: false });
         }
         for a in (0..slices).filter(|_| !volume) {
             let base = va + a as u64 * slice as u64;
@@ -1162,13 +1166,13 @@ impl D3dCard {
             if !tail.is_empty() {
                 let r = id(base, block);
                 ranges.push((base, block, r));
-                self.tex_ranges.insert(r, TexRange { tex: va, subs: tail, len: block, held: false });
+                self.tex_ranges.insert(r, TexRange { tex: va, subs: tail, len: block, held: false, evicted: false });
             }
             for (i, l) in levels.iter().enumerate().filter(|(_, l)| l.tail.is_none()) {
                 let gpu = base + l.start as u64;
                 let r = id(gpu, l.len as u64);
                 ranges.push((gpu, l.len as u64, r));
-                self.tex_ranges.insert(r, TexRange { tex: va, subs: vec![a * mips + i as u32], len: l.len as u64, held: false });
+                self.tex_ranges.insert(r, TexRange { tex: va, subs: vec![a * mips + i as u32], len: l.len as u64, held: false, evicted: false });
             }
         }
         let ids = ranges.iter().map(|r| r.2).collect();
@@ -1469,12 +1473,17 @@ impl D3dCard {
         let arrays = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { desc.DepthOrArraySize.max(1) as u32 };
         let mut subs: Vec<u32> = (0..desc.MipLevels as u32 * arrays).collect();
         if reserved {
-            // Only the levels on the card now (their ranges in the GPU view): an evicted level
-            // given tiles here would keep them, its range never freeing them again.
+            // Not the evicted levels (held once, their pages out of the GPU view since): given
+            // tiles here they would keep them, their range never freeing them again. A level
+            // never held is the processor's own (Bink's planes in the pool, gate5h: no file
+            // fills them): it converts, its tiles going back with the texture.
             let t = &self.textures[&va];
-            let held: HashSet<u32> = t.ranges.iter().filter_map(|id| self.tex_ranges.get(id)).filter(|r| r.held).flat_map(|r| r.subs.iter().copied()).collect();
-            subs.retain(|s| held.contains(s));
+            let ranges: Vec<_> = t.ranges.iter().filter_map(|id| self.tex_ranges.get(id)).collect();
+            let held: HashSet<u32> = ranges.iter().filter(|r| r.held).flat_map(|r| r.subs.iter().copied()).collect();
+            let evicted: HashSet<u32> = ranges.iter().filter(|r| r.evicted).flat_map(|r| r.subs.iter().copied()).collect();
+            subs.retain(|s| held.contains(s) || !evicted.contains(s));
             if subs.is_empty() {
+                EVICTED_WRITES.hit();
                 return None;
             }
         }
@@ -1602,6 +1611,7 @@ impl D3dCard {
             return;
         }
         r.held = false;
+        r.evicted = true;
         let (va, subs, len) = (r.tex, r.subs.clone(), r.len);
         self.on_card -= len;
         crate::ledger::held(va, -(len as i64));
@@ -2075,6 +2085,55 @@ mod tests {
         drop(res);
         assert!(card.mapped_frame(None, &|_, _| true).is_empty());
         assert!(card.mapped.is_empty(), "released by gfx: dropped");
+    }
+
+    /// gate5h: a streamed (reserved) texture the game described in the pool but no file fills,
+    /// written by the processor (a Bink plane): every level converts at the write, though no
+    /// range of it was ever held; a level evicted since its range was held is left out.
+    #[test]
+    fn a_processor_write_converts_levels_no_file_filled() {
+        let device = warp();
+        let mut card = D3dCard::new(device.clone(), |_, _| {}).unwrap();
+        let (mapped, va) = game_memory();
+        let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 256, Height: 256, DepthOrArraySize: 1, MipLevels: 3, Format: DXGI_FORMAT_R8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default() };
+        let mut ids = 0u64;
+        assert!(!card.texture(va, &d, &mut |_, _| { ids += 1; ids }).is_empty());
+        let t = &card.textures[&va];
+        if !t.reserved {
+            eprintln!("SKIPPED: the device made no reserved texture");
+            mem::clear_home(0, 0);
+            return;
+        }
+        let (res, desc) = (t.res.clone(), t.desc);
+        let shape = layout::Shape::of(3, 256, 256, 1, 3, 61, 0x105, 1).unwrap();
+        let fill = |mapped: &mut [u8], seed: u8| -> Vec<Vec<u8>> {
+            shape.levels.iter().map(|l| {
+                let lin: Vec<u8> = (0..l.w * l.h).map(|i| (i as u8).wrapping_mul(29).wrapping_add(seed)).collect();
+                layout::tile_level(shape.pattern, l, &lin, l.w, 0, &mut mapped[l.start..]);
+                lin
+            }).collect()
+        };
+        let lin = fill(mapped, 5);
+        let finish = |card: &mut D3dCard, j: Option<(Job, u64, usize)>| {
+            let (mut j, cpu, len) = j.expect("a conversion begun");
+            j.fill(unsafe { std::slice::from_raw_parts(cpu as *const u8, len) });
+            assert!(card.finish_whole(j));
+        };
+        let j = card.begin_wrote(va, va, &res, &desc.clone());
+        finish(&mut card, j);
+        wait_idle(&card);
+        assert!(read_back(&mut card, &res, &desc, 3) == lin, "every level converted, none ever held");
+        // Level 0's range held, then evicted: a write leaves it out, the others convert.
+        let id = *card.textures[&va].ranges.iter().find(|id| card.tex_ranges[*id].subs.contains(&0)).unwrap();
+        card.tex_ranges.get_mut(&id).unwrap().evicted = true;
+        let evicted_subs = card.tex_ranges[&id].subs.clone();
+        let j = card.begin_wrote(va, va, &res, &desc.clone());
+        match &j {
+            Some((Job { what: What::Whole { subs, .. }, .. }, _, _)) => assert!(subs.iter().all(|s| !evicted_subs.contains(s)), "evicted levels left out: {subs:?}"),
+            Some(_) => unreachable!(),
+            None => assert!(evicted_subs.len() == 3, "all evicted"),
+        }
+        mem::clear_home(0, 0);
     }
 
     #[test]
