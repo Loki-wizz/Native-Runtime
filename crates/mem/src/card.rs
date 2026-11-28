@@ -79,7 +79,11 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
     let size = size.div_ceil(LINE) * LINE;
     let mut pool = POOL.lock().unwrap();
     if pool.is_some() {
-        host::stop!("mem: a second write-only pool");
+        host::log!("mem: a second write-only pool of {} MiB: plain PC memory in the window", size >> 20);
+        gap!("mem: a second write-only pool");
+        let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: WINDOW.0 as _, HighestEndingAddress: (WINDOW.1 - 1) as _, Alignment: LINE };
+        let mut p = [crate::address_requirements(&mut req)];
+        return unsafe { VirtualAlloc2(None, None, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE.0, Some(&mut p)) as usize };
     }
     let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: WINDOW.0 as _, HighestEndingAddress: (WINDOW.1 - 1) as _, Alignment: LINE };
     let mut p = [crate::address_requirements(&mut req)];
@@ -380,7 +384,8 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
         let back = if back == base && !unsafe { VirtualAlloc(Some(base as _), size, MEM_COMMIT, PAGE_READWRITE) }.is_null() { back } else { 0 };
         if back != base {
             host::log!("mem: write-only pool: {why}; and its PC memory at {base:#x} could not be taken back");
-            host::stop!("mem: write-only pool lost its address");
+            gap!("mem: write-only pool lost its address");
+            return;
         }
         for (off, b) in &blocks {
             unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (base + off) as *mut u8, b.len()) };

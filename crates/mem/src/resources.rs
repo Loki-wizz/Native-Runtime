@@ -319,7 +319,8 @@ fn move_graphics_heap(regions: &[crate::Region], gh: &crate::Region) {
     let stale = crate::homes::homes_over(lo, hi - lo);
     if stale > 0 {
         host::log!("mem: {stale} homes were made over the graphics heap at {lo:#x} before its move");
-        host::stop!("mem: homes over the graphics heap made before it moved onto the card");
+        gap!("mem: homes over the graphics heap made before it moved onto the card");
+        return; // it stays in PC memory (the slow form): those homes stay right
     }
     let t0 = std::time::Instant::now();
     match to_upload(lo, hi - lo) {
@@ -418,7 +419,8 @@ fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), Stri
             let back = unsafe { VirtualAlloc2(None, Some(va as _), len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None) as usize };
             if back != va {
                 host::log!("mem: the placeholder at {va:#x} could not be taken back: {why}");
-                host::stop!("mem: a placeholder-area range lost its address");
+                gap!("mem: a placeholder-area range lost its address");
+                return Err(format!("{why}; the placeholder could not be taken back"));
             }
             let mut ev = Vec::new();
             {
