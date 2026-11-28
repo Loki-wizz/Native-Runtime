@@ -24,6 +24,7 @@ fn main() {
         Some("structure") if args.len() >= 3 => structure(&args[2..]),
         Some("fssm-dump") if args.len() >= 3 => fssm_dump(&args[2..]),
         Some("fssm-check") => fssm_check(),
+        Some("rectgs") => rectgs(),
         _ => Err("usage: shader-tool extract | census <out.md> | dis <key> | lift <out.md> | ps-inputs <out.md>".into()),
     };
     if let Err(e) = r {
@@ -1067,5 +1068,38 @@ fn write_marker(dir: &std::path::Path) -> Result<(), String> {
         let mode = if shader::lift::real_constants() { "constants=real\trootconst=index\tsamplers=heap" } else { "constants=raw\trootconst=index\tsamplers=heap" };
         std::fs::write(dir.join("index.tsv"), format!("{}{}{mode}{}{rest}", first.join(&char::from(9).to_string()), char::from(9), char::from(10))).map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+/// The rectangle-list geometry programs (shader::rectgs) for every converted vertex program in
+/// the cache: rectgs\<key>.dxil per distinct output struct, and rectgs.tsv (vertex program key,
+/// geometry program key) for gfx, which binds it when a draw's topology is 17.
+fn rectgs() -> Result<(), String> {
+    let dir = host::paths::cache_dir().join("shader");
+    let index = std::fs::read_to_string(dir.join("index.tsv")).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir.join("rectgs")).map_err(|e| e.to_string())?;
+    let d = shader::dxc::Dxc::new()?;
+    let (mut map, mut made, mut none) = (String::new(), 0, 0);
+    for l in index.lines().skip(1) {
+        let f: Vec<&str> = l.split(char::from(9)).collect();
+        if f.get(2) != Some(&"1") || !dir.join("dxil").join(format!("{}.dxil", f[0])).exists() {
+            continue;
+        }
+        let Ok(h) = std::fs::read_to_string(dir.join("hlsl").join(format!("{}.hlsl", f[0]))) else { continue };
+        let Some((k, src)) = shader::rectgs::source(&h) else {
+            none += 1;
+            continue;
+        };
+        let out = dir.join("rectgs").join(format!("{k}.dxil"));
+        if !out.exists() {
+            let obj = d.compile(&src, "gs_6_6", shader::lift::DXC_ARGS).map_err(|e| format!("{}: rect program: {e}", f[0]))?;
+            std::fs::write(&out, obj).map_err(|e| e.to_string())?;
+            std::fs::write(dir.join("rectgs").join(format!("{k}.hlsl")), &src).map_err(|e| e.to_string())?;
+            made += 1;
+        }
+        map.push_str(&format!("{}{}{k}{}", f[0], char::from(9), char::from(10)));
+    }
+    std::fs::write(dir.join("rectgs.tsv"), &map).map_err(|e| e.to_string())?;
+    host::log!("rectgs: {} vertex programs, {made} geometry programs made, {none} without a usable output struct", map.lines().count());
     Ok(())
 }
