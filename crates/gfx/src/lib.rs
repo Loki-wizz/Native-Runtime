@@ -6039,7 +6039,9 @@ static FLAGLESS_LAYOUTS: host::Counter = host::Counter::new("gfx: barriers into 
 static TWIN_BARRIER_LINES: AtomicU32 = AtomicU32::new(0);
 static DEPTH_WRITTEN: host::Counter = host::Counter::new("gfx: depth textures the console lets shaders write: unordered or target layouts taken as depth-write (the shader writes do not reach them yet)");
 static SYNC_NONE: host::Counter = host::Counter::new("gfx: enhanced barrier sides with sync NONE sent with SYNC_ALL (the PC bars other accesses in the same submission)");
-static ENHANCED_BARRIERS: host::Counter = host::Counter::new("gfx: enhanced barriers (list slot 146)");
+pub(crate) static PARKED_COMMON: host::Counter = host::Counter::new("gfx: texture barrier sides with no access in the common layout given the common access (the console's PRESENT park, legal on the PC)");
+static NO_ACCESS_KEPT: host::Counter = host::Counter::new("gfx: texture barrier sides with no access and sync NONE kept (a layout other than common: reused in one submission, error 1417)");
+static ENHANCED_BARRIERS: host::Counter =host::Counter::new("gfx: enhanced barriers (list slot 146)");
 
 /// Diag: once per resource and direction, a barrier with layout 31 on either side, as the game
 /// gave it and as sent to the card.
@@ -6177,15 +6179,27 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
             // later access to the resource in the same ExecuteCommandLists, and SyncBefore NONE
             // any earlier one (error 1417, gate5i and gate5j: the submission dropped, the game's
             // fence never reached, its removal trap). SYNC_ALL there, the accesses as given.
-            // A side whose access is NO_ACCESS keeps NONE: the PC requires NONE there (error 1331,
-            // the merged build's boot: the bad barrier put the list in error, its Reset failed
-            // and the game trapped). Such a resource used again in the same submission is still
-            // error 1417: lane C's to give a real access and sync.
+            // A texture side with NO_ACCESS must keep NONE unless its layout is UNDEFINED (error
+            // 1331, the merged build's boot: the list in error, its Reset failed, the game
+            // trapped). The game's such sides are its frame-end park in PRESENT (31, the common
+            // layout here) and the take-up from it, often in one submission (the logs' shapes):
+            // there the common access, which the common layout allows, and SYNC_ALL. Any other
+            // texture side with no access keeps NONE (counted: a 1417 if reused in the
+            // submission). A buffer has no layout: SYNC_ALL with its access as given.
             for side in [0, 32] {
-                if (e[0] >> side) as u32 == 0 && (e[1] >> side) as u32 != D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32 {
-                    e[0] |= (D3D12_BARRIER_SYNC_ALL.0 as u32 as u64) << side;
-                    SYNC_NONE.hit();
+                if (e[0] >> side) as u32 != 0 {
+                    continue;
                 }
+                if ty == 1 && (e[1] >> side) as u32 == D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32 {
+                    if (e[2] >> side) as u32 != D3D12_BARRIER_LAYOUT_COMMON.0 as u32 {
+                        NO_ACCESS_KEPT.hit();
+                        continue;
+                    }
+                    e[1] = e[1] & !(0xffff_ffffu64 << side) | (D3D12_BARRIER_ACCESS_COMMON.0 as u32 as u64) << side;
+                    PARKED_COMMON.hit();
+                }
+                e[0] |= (D3D12_BARRIER_SYNC_ALL.0 as u32 as u64) << side;
+                SYNC_NONE.hit();
             }
             v.extend_from_slice(&e);
         }

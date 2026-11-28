@@ -2024,6 +2024,37 @@ fn world(timing: bool) {
     call!(dev, 19, fn(P, P, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, usize), small, std::ptr::null_mut(), &wide, ring + 32 * 103);
     assert_eq!(viewcache::PAST_END.get(), past + 3);
 
+    // Slot 146 with the logs' texture shapes (skipiis1, gate5j): a target parked in PRESENT (31)
+    // with no access and sync NONE after, taken up again in the same submission (sync NONE, no
+    // access before), cleared on both sides. The PC refuses NONE there when the target is used
+    // again (1417), and a sync with no access in the common layout (1331).
+    let rt_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default()
+    };
+    let rt = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &rt_desc, D3D12_RESOURCE_STATE_COMMON);
+    let mut rtv_heap: P = std::ptr::null_mut();
+    assert!(call!(dev, 14, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[2u32, 4, 0, 0], &NO_IID, &mut rtv_heap).is_ok());
+    let rtv = call!(rtv_heap, 9, fn() -> usize,);
+    call!(dev, 20, fn(P, *const c_void, usize), rt, std::ptr::null(), rtv);
+    let tex = |sync: [u32; 2], access: [u32; 2], layout: [u32; 2]| {
+        let w = |p: [u32; 2]| p[0] as u64 | (p[1] as u64) << 32;
+        [w(sync), w(access), w(layout), rt as u64, u32::MAX as u64, 0, 0, 0]
+    };
+    let textures = |e: [u64; 8]| call!(list, 146, fn(u32, *const [u64; 2]), 1, &[1u64 | 1 << 32, e.as_ptr() as u64]);
+    let clear = || call!(list, 52, fn(usize, *const [f32; 4], u32, *const c_void), rtv, &[0.0f32; 4], 0, std::ptr::null());
+    let parked = PARKED_COMMON.get();
+    open();
+    textures(tex([0, 0x40], [0x8000_0000, 8], [0, 2])); // common -> target (its first use)
+    clear();
+    textures(tex([0x40, 0], [8, 0x8000_0000], [2, 31])); // the frame-end park
+    textures(tex([0, 0x40], [0x8000_0000, 8], [31, 2])); // taken up again
+    clear();
+    textures(tex([0x40, 0], [8, 0x8000_0000], [2, 31]));
+    submit(5);
+    wait(5);
+    assert_eq!(PARKED_COMMON.get(), parked + 4, "each no-access side in the common layout");
+
     if timing {
         // Each family N times through gfx's table, then the same call on the PC objects.
         const N: usize = 4000;
@@ -2095,8 +2126,8 @@ fn world(timing: bool) {
         }
         let ours = t.elapsed().as_secs_f64() * 1e6 / 256.0;
         let (qv, ql) = unsafe { pc::<ID3D12CommandQueue>(queue) };
-        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 5).is_ok());
-        wait(5);
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 6).is_ok());
+        wait(6);
         let t = std::time::Instant::now();
         // The same work straight: the list between two timing lists, then a fence signal.
         let f2: ID3D12Fence = unsafe { dev12.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
@@ -2107,8 +2138,8 @@ fn world(timing: bool) {
         }
         let raw = t.elapsed().as_secs_f64() * 1e6 / 256.0;
         rows.push(("execute (queue 35)", ours, raw));
-        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 6).is_ok());
-        wait(6);
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 7).is_ok());
+        wait(7);
         println!("call costs on WARP, debug layer {}: microseconds a call (ours through the table, the same call straight, ours less straight)", if debug_layer_on() { "on" } else { "off" });
         for (name, ours, raw) in rows {
             println!("  {ours:>9.2} {raw:>9.2} {:>9.2}  {name}", ours - raw);
