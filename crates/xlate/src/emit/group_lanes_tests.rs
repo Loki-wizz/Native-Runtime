@@ -152,7 +152,7 @@ fn the_group_form_takes_the_listed_programs() {
         eprintln!("LANEH_GROUP_LIST and LANEH_CONTAINERS not set; not run");
         return;
     };
-    let host = Host::new(true).ok();
+    let host = if std::env::var_os("LANEH_CASCADE").is_some() { None } else { Host::new(true).ok() };
     let mut v = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()).ok();
     let mut tally = std::collections::BTreeMap::<String, Vec<String>>::new();
     // a ceiling per run (`LANEH_GROUP_MAX`, default 1)
@@ -163,7 +163,12 @@ fn the_group_form_takes_the_listed_programs() {
         let (Some(key), Some(hash)) = (f.next(), f.next()) else { continue };
         eprintln!("{key} ...");
         let bytes = std::fs::read(format!(r"{dir}\{hash}.dxbc")).unwrap();
-        let what = match super::with_group_first(|| super::translate(&bytes)) {
+        // (`LANEH_CASCADE`: the default cascade at host wave 32, as the engine cache is made)
+        let cascade = std::env::var_os("LANEH_CASCADE").is_some();
+        if cascade {
+            super::set_host_max_wave(32);
+        }
+        let what = match if cascade { super::translate(&bytes) } else { super::with_group_first(|| super::translate(&bytes)) } {
             Err(e) => format!("refused: {e}"),
             Ok(s) => {
                 eprintln!("{key}: translated, {} bytes of DXIL", s.dxil.len());
