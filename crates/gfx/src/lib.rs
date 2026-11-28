@@ -1724,9 +1724,9 @@ fn set_heaps(list: *mut c_void) {
 /// three parts ride one train; then the default, with `=0` the raw-view form.
 pub(crate) fn real_constants() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    // Engine runs read a table's constant buffers through real constant-buffer views (xlate,
-    // VICTORY_PORT_CBV off).
-    *ON.get_or_init(|| std::env::var("VICTORY_REAL_CONSTANTS").as_deref() == Ok("1") || engine::on())
+    // Engine runs read a table's constant buffers through real constant-buffer views, but for a
+    // port-5 cache (engine.rs port_cbv): raw views of the title's bytes, on 16-byte lines.
+    *ON.get_or_init(|| std::env::var("VICTORY_REAL_CONSTANTS").as_deref() == Ok("1") || engine::on() && !engine::port_cbv())
 }
 
 /// The shader-visible sampler heap's GPU start and increment (engine user data for sampler
@@ -1861,6 +1861,7 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
     still_home(res, "a shader-resource view");
     let game = h.ptr;
     views::set_remainder(h.ptr, 0);
+    views::set_address(game, 0);
     let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
     views::set_facts(h.ptr, srv_facts(rd, unsafe { desc.as_ref() }));
     views::set_owner(h.ptr, res as usize);
@@ -1874,6 +1875,7 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
             }
             let b = (*desc).Anonymous.Buffer;
             let elem = srv_elem(&*desc);
+            views::set_address(game, pre(res).at.load(Relaxed) + b.FirstElement * elem);
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             // Engine runs: the title's own view (typed, structured or raw) where its start lies on
             // its element's line in the real buffer.
@@ -1902,6 +1904,7 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
     still_home(res, "an unordered-access view");
     let game = h.ptr;
     views::set_remainder(h.ptr, 0);
+    views::set_address(game, 0);
     let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
     views::set_facts(h.ptr, uav_facts(rd, unsafe { desc.as_ref() }));
     views::set_owner(h.ptr, res as usize);
@@ -1921,6 +1924,7 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
             }
             let b = (*desc).Anonymous.Buffer;
             let elem = uav_elem(&*desc);
+            views::set_address(game, pre(res).at.load(Relaxed) + b.FirstElement * elem);
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             if engine::on() {
                 if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0) {
@@ -2210,12 +2214,12 @@ unsafe extern "system" fn dev_allocation_info1(out: *mut D3D12_RESOURCE_ALLOCATI
 
 // Lane X (orchestrator, 2026-11-27): on device removal the game calls device +0x190 with two
 // handlers, then +0x420(3). Neither is answered yet: each stops with a clear line.
-unsafe extern "system" fn dev_removal_handlers(_this: *mut c_void, a: usize, b: usize) -> HRESULT {
+unsafe extern "system" fn dev_removal_handlers(_this: *mut c_void, a: usize, b: usize, c: usize) {
     let _ours = crate::ours();
-    host::log!("gfx: the game is handling a device removal (device slot 50, handlers {a:#x} {b:#x}); reason {:?}", device().map(|d| unsafe { d.GetDeviceRemovedReason() }));
+    host::log!("gfx: the game is handling a device removal (device slot 50, handlers {a:#x} {b:#x} {c:#x}); reason {:?}", device().map(|d| unsafe { d.GetDeviceRemovedReason() }));
     host::stop!("gfx: the device was removed (the game's removal path, device slot 50, is not answered)");
 }
-unsafe extern "system" fn dev_removal_step(_this: *mut c_void, step: u32) -> HRESULT {
+unsafe extern "system" fn dev_removal_step(_this: *mut c_void, step: u32) {
     let _ours = crate::ours();
     host::log!("gfx: the game is handling a device removal (device slot 132, {step}); reason {:?}", device().map(|d| unsafe { d.GetDeviceRemovedReason() }));
     host::stop!("gfx: the device was removed (the game's removal path, device slot 132, is not answered)");
@@ -2648,6 +2652,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
     VIEWS_AT.hit();
     let game = h.ptr;
     views::set_remainder(h.ptr, 0);
+    views::set_address(game, 0);
     let _shown = Shown(h.ptr);
     let h = dest(h);
     let dev = unsafe { typed::<ID3D12Device>(this) };
@@ -2659,7 +2664,17 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
         AtHome::Buffer(home) => {
             let b = unsafe { v.Anonymous.Buffer };
             let elem = srv_elem(&v);
-            let (first, n, rem) = raw_span(home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem), b.NumElements as u64 * elem);
+            let (off, left) = (home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem));
+            views::set_address(game, addr + b.FirstElement * elem);
+            if engine::on() {
+                if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0) {
+                    let (f, stride) = title_buffer_form(pc_format(v.Format), b.StructureByteStride);
+                    let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: f, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, StructureByteStride: stride, ..b } }, ..v };
+                    return viewcache::srv(dev, home.resource.as_raw(), Some(&d), h);
+                }
+                ENGINE_RAW_VIEWS.hit();
+            }
+            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
             set_view_remainder(game, rem);
             viewcache::srv(dev, home.resource.as_raw(), Some(&raw_srv(first, n)), h)
         }
@@ -2678,6 +2693,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
     UAVS_AT.hit();
     let game = h.ptr;
     views::set_remainder(h.ptr, 0);
+    views::set_address(game, 0);
     let _shown = Shown(h.ptr);
     let h = dest(h);
     let dev = unsafe { typed::<ID3D12Device>(this) };
@@ -2693,7 +2709,17 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
                 host::stop!("gfx: an unordered view at a GPU address with a counter");
             }
             let elem = uav_elem(&v);
-            let (first, n, rem) = raw_span(home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem), b.NumElements as u64 * elem);
+            let (off, left) = (home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem));
+            views::set_address(game, addr + b.FirstElement * elem);
+            if engine::on() {
+                if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0) {
+                    let (f, stride) = title_buffer_form(pc_format(v.Format), b.StructureByteStride);
+                    let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: f, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, StructureByteStride: stride, ..b } }, ..v };
+                    return viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&d), h);
+                }
+                ENGINE_RAW_VIEWS.hit();
+            }
+            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
             set_view_remainder(game, rem);
             viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&raw_uav(first, n)), h)
         }
@@ -2765,10 +2791,9 @@ static ALLOCATOR_SLOT9: host::Counter = host::Counter::new("gfx: command-allocat
 /// Allocator slot 9: (allocator, callback, context), the allocator's command-memory provider. The
 /// host's lists have their own memory and the list cursors stay 0 (X-230), so the provider is never
 /// called; the return is not read.
-unsafe extern "system" fn allocator_slot9(_this: *mut c_void, _f: usize, _context: usize) -> HRESULT {
+unsafe extern "system" fn allocator_slot9(_this: *mut c_void, _f: usize, _context: u64) {
     let _ours = crate::ours();
     ALLOCATOR_SLOT9.hit();
-    S_OK
 }
 
 static LIST_SLOT139: host::Counter = host::Counter::new("gfx: command-list slot 139 calls (Reset with a flags word)");
@@ -2776,7 +2801,7 @@ static LIST_SLOT139: host::Counter = host::Counter::new("gfx: command-list slot 
 // exe: X-434, X-435
 /// List slot 139: (list, allocator, pipeline 0, flags 0), the console's Reset with a flags word; a
 /// failure int3s in the game.
-unsafe extern "system" fn list_slot139(this: *mut c_void, alloc: *mut c_void, pipeline: *mut c_void, flags: usize) -> HRESULT {
+unsafe extern "system" fn list_slot139(this: *mut c_void, alloc: *mut c_void, pipeline: *mut c_void, flags: u32) -> HRESULT {
     let _ours = crate::ours();
     host::frames::issuing();
     LIST_SLOT139.hit();
@@ -2838,7 +2863,7 @@ unsafe extern "system" fn dev_cached_graphics(_this: *mut c_void, desc: *const u
 // exe: X-415
 /// Slot 62: (device, D3D12_COMPUTE_PIPELINE_STATE_DESC {root signature, CS container, node mask
 /// 1}, 0, 0, IID, out) -> HRESULT: a compute pipeline from its converted program (programs.rs).
-unsafe extern "system" fn dev_create_compute(this: *mut c_void, desc: *const D3D12_COMPUTE_PIPELINE_STATE_DESC, _a: usize, _b: usize, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "system" fn dev_create_compute(this: *mut c_void, desc: *const D3D12_COMPUTE_PIPELINE_STATE_DESC, _a: u32, _b: usize, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let _ours = crate::ours();
     note(Kind::Pipeline, riid);
     let d = unsafe { &*desc };
@@ -3034,10 +3059,9 @@ static LIST_TIMESTAMPS: host::Counter = host::Counter::new("gfx: end-of-pipe tim
 // exe: X-438
 /// List slot 71: (list, address, u32 value, 0, u32 mode 0), a 32-bit marker into the frame's
 /// breadcrumb block for hang dumps; nothing in the game reads it back, so it is counted only.
-unsafe extern "system" fn list_slot71(_this: *mut c_void, _at: usize, _value: u32, _x: usize, _mode: u32) -> HRESULT {
+unsafe extern "system" fn list_slot71(_this: *mut c_void, _at: u64, _value: u32, _flush: u32, _mode: u32) {
     let _ours = crate::ours();
     LIST_MARKERS.hit();
-    S_OK
 }
 
 // exe: X-439, X-440
@@ -3050,7 +3074,7 @@ unsafe extern "system" fn list_slot71(_this: *mut c_void, _at: usize, _value: u3
 /// once at the list's close (`list_close`, the form Microsoft's samples use: one resolve per
 /// range at the end, none between the game's commands), and each 8 bytes copied to the address
 /// once the submission has completed. Pages are made once and reused (`STAMP_POOL`).
-unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, value: usize, flush: usize, mode: u32) -> HRESULT {
+unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, value: u64, flush: u32, mode: u32) {
     let _ours = crate::ours();
     LIST_TIMESTAMPS.hit();
     if mode != 1 {
@@ -3065,7 +3089,7 @@ unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, value:
     // address keeps what it held).
     static OFF: OnceLock<bool> = OnceLock::new();
     if *OFF.get_or_init(|| std::env::var("VICTORY_SLOT72").as_deref() == Ok("0")) {
-        return S_OK;
+        return;
     }
     let mut pages = pre(this).stamp_pages.lock().unwrap();
     if pages.last().is_none_or(|(_, s)| s.outs.len() as u32 == STAMPS_PER_PAGE) {
@@ -3083,7 +3107,6 @@ unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, value:
         host::log!("gfx: list slot 72: timestamp {i} of page {page} on list {this:p} to {at:#x}");
     }
     unsafe { (v.EndQuery)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, i) };
-    S_OK
 }
 
 /// At a list's close: each of its timestamp pages resolved in one call, after every command of
@@ -3204,6 +3227,7 @@ fn pc_format(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> windows:
 }
 
 /// A buffer view's element bytes (raw 4, structured its stride, typed its format's).
+static TWIN_TYPED: host::Counter = host::Counter::new("gfx: port-5 buffer views in typed or structured form (their raw twin is the same view)");
 static ENGINE_RAW_VIEWS: host::Counter = host::Counter::new("gfx: engine-run buffer views made raw (their start off their element's line in the real buffer: the program reads them wrong)");
 
 /// The first element of the title's buffer view at byte `off` of a real buffer with `left` bytes
@@ -3223,6 +3247,12 @@ fn title_buffer_form(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, str
 static BOTH_FORM: host::Counter = host::Counter::new("gfx: engine-run buffer views with both a format and a stride (typed where the stride is the format's size, else structured)");
 
 fn title_first(off: u64, left: u64, elem: u64, n: u32, raw: bool) -> Option<u64> {
+    if !raw && !cfg!(test) && engine::port_cbv() {
+        // ponytail: port 5 maps a slot's raw twin to its own view; a typed or structured buffer
+        // view read as raw bytes through its twin needs a raw view of its own (a host slot per
+        // such game slot): counted until a run shows how many.
+        TWIN_TYPED.hit();
+    }
     let line = if raw { 16 } else { elem.max(1) };
     (off % line == 0 && n as u64 * elem <= left).then(|| off / elem.max(1))
 }
@@ -3580,7 +3610,7 @@ static PAGE_UNMAPS: host::Counter = host::Counter::new("gfx: streaming pages unm
 /// mappings after each batch it maps on the processor; the return is not read. Each entry maps
 /// one pool page ({1, pool page index, 1}) or unmaps a run ({2, 0, count}) at the next place in
 /// the region. Answered inline through mem, whose map events reach stream (agreed with lanes B, E).
-unsafe extern "system" fn queue_page_mappings(this: *mut c_void, n: u32, regions: *const PageRegion, pool: u64, _pool_pages: u32, _zero: u64) -> HRESULT {
+unsafe extern "system" fn queue_page_mappings(this: *mut c_void, n: u32, regions: *const PageRegion, pool: u64, _pool_pages: u32, _flags: u32) -> HRESULT {
     let _ours = crate::ours();
     if PAGE_POOL.get().is_none_or(|&(va, _)| va != pool) {
         host::log!("gfx: page mappings for pool {pool:#x}, registered {:?}", PAGE_POOL.get());
@@ -4016,6 +4046,7 @@ fn draw_constants(list: *mut c_void, s2: u32, v0_bias: u32) {
     }
 }
 
+static DISPATCH_PARTS: host::Counter = host::Counter::new("gfx: engine dispatch parts past the first (dispatches of more than 65,535 groups in x)");
 static ENGINE_NO_LAYOUT: host::Counter = host::Counter::new("gfx: engine-run draws with a pipeline not made from engine programs (its root arguments not set)");
 static ENGINE_ROOT_CBVS_OFF256: host::Counter = host::Counter::new("gfx: engine root constant buffers off the 256-byte line (not set)");
 
@@ -4169,8 +4200,24 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
         return;
     }
     label(this, true);
+    // Engine runs: the console dispatches any number of groups in x, the PC at most 65,535: a
+    // larger dispatch runs in parts, each told its first group (UserKind::GroupBase).
     if engine::on() {
-        engine_apply(this, true);
+        let mut base = 0;
+        loop {
+            let n = (x - base).min(65535);
+            pre(this).ceng.lock().unwrap().group_base = base;
+            engine_apply(this, true);
+            unsafe {
+                let (v, r) = pc::<List>(this);
+                (v.Dispatch)(r, n, y, z)
+            }
+            base += n;
+            if base >= x {
+                return;
+            }
+            DISPATCH_PARTS.hit();
+        }
     }
     unsafe {
         let (v, r) = pc::<List>(this);
@@ -4457,8 +4504,9 @@ unsafe extern "system" fn list_slot75(_this: *mut c_void, flag: u32) {
 // exe: X-529
 /// List slot 101: (2, 1) before and (2, 0) after a batch of three or more clears: the console's
 /// bracket; Direct3D 12 needs nothing.
-unsafe extern "system" fn list_clear_bracket(_this: *mut c_void, _kind: u32, _on: u32) {
+unsafe extern "system" fn list_clear_bracket(_this: *mut c_void, _feature: u64, _value: u64) -> u64 {
     CLEAR_BRACKETS.hit();
+    0
 }
 // exe: X-530
 /// List slot 142: (u64 mask), samples kept per 2x2 pixel quad (the AMD sample-mask layout:
@@ -4604,7 +4652,7 @@ unsafe extern "system" fn list_set_pipeline(this: *mut c_void, p: *mut c_void) {
     }
 }
 /// Slot 26, ResourceBarrier: the barriers with their resources replaced by the real ones.
-unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D12_RESOURCE_BARRIER) {
+unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D12_RESOURCE_BARRIER) -> u64 {
     let _ours = crate::ours();
     for k in 0..n as usize {
         still_home(unsafe { *((b as *const u8).add(32 * k + 8) as *const *mut c_void) }, "a barrier");
@@ -4648,6 +4696,9 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
         let (v, r) = pc::<List>(this);
         (v.ResourceBarrier)(r, raw.len() as u32, raw.as_ptr() as *const D3D12_RESOURCE_BARRIER)
     }
+    // The console's barrier actions the call took (D3D12XBOX_RESOURCE_BARRIER_ACTIONS): none of
+    // the console's cache actions on the PC.
+    0
 }
 /// The formats a texture may be viewed as (the console casts any of the same size; lane E's
 /// textures.rs): none for buffers and stencil formats.
@@ -5101,16 +5152,16 @@ unsafe extern "system" fn list_cache_control(_this: *mut c_void, a: u32, b: u32,
 /// Device slot 49: (device, setting, value), called once at device set-up with (0x11f, 1) when
 /// the system's version is new enough; the result is not read. A console runtime setting with no
 /// Direct3D 12 counterpart: accepted.
-unsafe extern "system" fn dev_config_knob(_this: *mut c_void, setting: u32, value: u32) -> HRESULT {
+unsafe extern "system" fn dev_config_knob(_this: *mut c_void, setting: u64, value: u64) -> u64 {
     let _ours = crate::ours();
     host::log!("gfx: console runtime setting {setting:#x} = {value} (device slot 49; no PC counterpart)");
-    S_OK
+    0
 }
 
 /// Device slot 119: (device, buffer, 0x80, 0), called only from the game's device-removal
 /// handler to fill a 128-byte record it saves; the result is not read. A PC device has its own
 /// removal reason (logged): the record stays as the game allocated it.
-unsafe extern "system" fn dev_removed_dump(_this: *mut c_void, _buf: *mut c_void, bytes: u32, _flags: u32) -> HRESULT {
+unsafe extern "system" fn dev_removed_dump(_this: *mut c_void, _at: u64, bytes: u32, _metadata: u64) -> HRESULT {
     let _ours = crate::ours();
     host::log!("gfx: the game asks for a {bytes}-byte device-removal record (device slot 119); reason {:?}", device().map(|d| unsafe { d.GetDeviceRemovedReason() }));
     S_OK

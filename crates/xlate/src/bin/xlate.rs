@@ -46,6 +46,31 @@ fn main() {
         }
         return;
     }
+    // `xlate dump <shaders.rpf> <dir>`: every container found, a digest seen before included,
+    // as <dir>\<n>.dxbc, with dump.tsv (n, digest, bytes, source, name).
+    if args.get(1).map(String::as_str) == Some("dump") && args.len() == 4 {
+        let r = containers(&args[2], true).and_then(|list| {
+            let dir = std::path::PathBuf::from(&args[3]);
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let t = char::from(9);
+            let mut tsv = format!("n{t}digest{t}bytes{t}source{t}name
+");
+            for (n, (src, name, d)) in list.iter().enumerate() {
+                std::fs::write(dir.join(format!("{n}.dxbc")), d).map_err(|e| e.to_string())?;
+                let digest: String = d[4..20].iter().map(|b| format!("{b:02x}")).collect();
+                tsv += &format!("{n}{t}{digest}{t}{}{t}{src}{t}{name}
+", d.len());
+            }
+            std::fs::write(dir.join("dump.tsv"), tsv).map_err(|e| e.to_string())?;
+            eprintln!("xlate dump: {} containers", list.len());
+            Ok(())
+        });
+        if let Err(e) = r {
+            eprintln!("xlate: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let r = match args.get(1).map(String::as_str) {
         Some("build") if args.len() >= 5 && args[3] == "--out" => {
             let num = |flag: &str, default: u32| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|t| t.parse().ok()).unwrap_or(default);
@@ -55,11 +80,21 @@ fn main() {
             // game slot to host slot map; on unless --no-slot-remap).
             xlate::emit::set_host_max_wave(num("--max-wave", 32));
             xlate::emit::set_view_heap_limit(num("--view-limit", 0));
-            xlate::emit::set_raw_views(num("--raw-views", 0));
-            if !args.iter().any(|a| a == "--no-slot-remap") {
+            let remap = !args.iter().any(|a| a == "--no-slot-remap");
+            if remap {
                 // SAFETY: set before any thread starts; the translator reads it once.
                 unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
             }
+            // Renderer port 5 (VICTORY_PORT_CBV=1) reads constant buffers through raw twins;
+            // under the slot remap those are the table's second run, so they start at its
+            // entry count (SLOT_REMAP_TWIN_BYTES) and no other place will do.
+            let twins = xlate::emit::SLOT_STRIDES_COUNT;
+            let raw = num("--raw-views", if remap && xlate::emit::constants_raw() { twins } else { 0 });
+            if remap && raw != 0 && raw != twins {
+                eprintln!("xlate: with the slot remap, --raw-views is {twins} or 0");
+                std::process::exit(1);
+            }
+            xlate::emit::set_raw_views(raw);
             build(&args[2], &args[4], num("--threads", 16) as usize)
         }
         // (lane G) `xlate meshfit <native shader cache> --out <cache folder>`: the mesh programs
@@ -110,7 +145,8 @@ fn list(path: &str) -> Result<(), String> {
 }
 
 /// Every distinct container: (where it came from, its name where the archive gives one, its bytes).
-fn containers(rpf: &str) -> Result<Vec<(String, String, Vec<u8>)>, String> {
+/// `all`: every one found, a digest seen before included (`xlate dump`).
+fn containers(rpf: &str, all: bool) -> Result<Vec<(String, String, Vec<u8>)>, String> {
     let sites = Sites::load(&host::paths::sites_dir().join("shader.pack.txt"))?;
     let exe_path = host::paths::exe();
     let exe = Exe::load(&exe_path)?;
@@ -125,15 +161,30 @@ fn containers(rpf: &str) -> Result<Vec<(String, String, Vec<u8>)>, String> {
             continue;
         }
         for (o, d) in shader::container::scan(&data, &wrap) {
-            if seen.insert(d[4..20].to_vec()) {
+            if seen.insert(d[4..20].to_vec()) || all {
                 out.push((format!("{rpf}@entry{i}+{o:#x}"), shader::container::name_before(&data, o).unwrap_or_default(), d));
             }
         }
     }
-    let raw = std::fs::read(&exe_path).map_err(|e| format!("{}: {e}", exe_path.display()))?;
-    for (o, d) in shader::container::scan_raw(&raw) {
-        if seen.insert(d[4..20].to_vec()) {
-            out.push((format!("exe+{o:#x}"), String::new(), d));
+    // The exe's own and the title's libraries' (XboxBvhBuilder.dll's structure builders, which
+    // the game dispatches: 34 of the programs the old layer's run bound came from there).
+    let mut files = vec![exe_path.clone()];
+    if let Some(dir) = exe_path.parent() {
+        let mut dlls: Vec<_> = std::fs::read_dir(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")))
+            .collect();
+        dlls.sort();
+        files.extend(dlls);
+    }
+    for path in files {
+        let raw = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = if path == exe_path { "exe".to_string() } else { path.file_name().unwrap_or_default().to_string_lossy().into_owned() };
+        for (o, d) in shader::container::scan_raw(&raw) {
+            if seen.insert(d[4..20].to_vec()) || all {
+                out.push((format!("{file}+{o:#x}"), String::new(), d));
+            }
         }
     }
     Ok(out)
@@ -193,12 +244,14 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     let out = std::path::PathBuf::from(out);
     let dxil_dir = out.join("dxil");
     std::fs::create_dir_all(&dxil_dir).map_err(|e| e.to_string())?;
-    let list = containers(rpf)?;
+    let list = containers(rpf, false)?;
     eprintln!("xlate: {} distinct containers ({:.0} s)", list.len(), t0.elapsed().as_secs_f64());
     let next = AtomicUsize::new(0);
     // (index row, stage, Ok or the reason)
     let rows: Mutex<Vec<(usize, String, String, Result<(), String>)>> = Mutex::new(Vec::new());
     let rects: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    // (pixel key, the quad-mask form's result)
+    let quads: Mutex<Vec<(String, Result<(), String>)>> = Mutex::new(Vec::new());
     std::fs::create_dir_all(out.join("rectgs")).map_err(|e| e.to_string())?;
     std::thread::scope(|sc| {
         for _ in 0..threads {
@@ -240,6 +293,28 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
                                 }),
                         },
                     };
+                    // A pixel program's quad-mask form (`xlate::emit::quad_mask`, the title's
+                    // screen-door fade): <key>.qm.dxil and .qm.bind, for draws whose mask is
+                    // not all ones; the plain form keeps early depth testing for the rest.
+                    if res.is_ok() && kind == "ps" {
+                        let q = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| xlate::emit::with_quad_mask(|| xlate::emit::translate(c))));
+                        let q = match q {
+                            Err(_) => Err("translator panic".to_string()),
+                            Ok(Err(e)) => Err(e.to_string()),
+                            Ok(Ok(mut h)) => match v.as_mut().map_err(|e| e.clone()).and_then(|v| v.validate(&mut h.dxil)) {
+                                Err(e) => Err(format!("validator: {}", e.lines().next().unwrap_or(""))),
+                                Ok(()) => std::fs::write(dxil_dir.join(format!("{key}.qm.dxil")), &h.dxil)
+                                    .and_then(|_| std::fs::write(dxil_dir.join(format!("{key}.qm.bind")), bind(&h, &h.dxil)))
+                                    .map_err(|e| e.to_string()),
+                            },
+                        };
+                        if q.is_err() {
+                            for ext in ["qm.dxil", "qm.bind"] {
+                                let _ = std::fs::remove_file(dxil_dir.join(format!("{key}.{ext}")));
+                            }
+                        }
+                        quads.lock().unwrap().push((key.clone(), q));
+                    }
                     if res.is_err() {
                         for ext in ["dxil", "bind"] {
                             let _ = std::fs::remove_file(dxil_dir.join(format!("{key}.{ext}")));
@@ -259,7 +334,7 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     let made = rects.iter().filter(|r| !r.1.starts_with('-')).count();
     std::fs::write(out.join("rectgs.tsv"), rects.iter().map(|(v, g)| format!("{v}{t}{g}\n")).collect::<String>()).map_err(|e| e.to_string())?;
     let [wave, limit, raw, rdna] = xlate::emit::host_settings();
-    let marker = format!("engine=container{t}xlate={}{t}source={}{t}max_wave={wave}{t}view_limit={limit}{t}raw_views={raw}{t}rdna={rdna}{t}slot_remap={}", xlate::TRANSLATOR_VERSION, env!("VICTORY_SHADER_SOURCE_HASH"), xlate::emit::slot_remap() as u8);
+    let marker = format!("engine=container{t}xlate={}{t}source={}{t}max_wave={wave}{t}view_limit={limit}{t}raw_views={raw}{t}rdna={rdna}{t}slot_remap={}{t}port_cbv={}", xlate::TRANSLATOR_VERSION, env!("VICTORY_SHADER_SOURCE_HASH"), xlate::emit::slot_remap() as u8, xlate::emit::constants_raw() as u8);
     let mut index = format!("{marker}\n");
     index += &format!("key{t}layout_hash{t}stage{t}kind{t}name{t}source{t}result\n");
     let mut misses = format!("key{t}stage{t}name{t}reason\n");
@@ -313,12 +388,32 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     }
     std::fs::write(out.join("index.tsv"), index).map_err(|e| e.to_string())?;
     std::fs::write(out.join("misses.tsv"), &misses).map_err(|e| e.to_string())?;
+    let mut quads = quads.into_inner().unwrap();
+    quads.sort_by(|a, b| a.0.cmp(&b.0));
+    let quad_made = quads.iter().filter(|q| q.1.is_ok()).count();
+    let mut quad_why: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut qtsv = format!("key{t}result\n");
+    for (key, q) in &quads {
+        let r = match q {
+            Ok(()) => "ok".to_string(),
+            Err(why) => {
+                *quad_why.entry(why.clone()).or_default() += 1;
+                why.replace(['\t', '\n'], " ")
+            }
+        };
+        qtsv += &format!("{key}{t}{r}\n");
+    }
+    std::fs::write(out.join("quadmask.tsv"), qtsv).map_err(|e| e.to_string())?;
     let mut report = format!("xlate build: {} containers in {:.0} s on {threads} threads\n{marker}\n", rows.len(), t0.elapsed().as_secs_f64());
     for (k, [n, ok]) in &by_kind {
         report += &format!("  {k}: {ok} of {n}\n");
     }
     report += &format!("rect geometry programs: {made} of {} vertex programs\n", rects.len());
     report += &pair_report;
+    report += &format!("quad-mask forms of pixel programs (quadmask.tsv): {quad_made} of {}\n", quads.len());
+    for (why, n) in &quad_why {
+        report += &format!("  {n:6}  {why}\n");
+    }
     report += "not converted:\n";
     for (why, (n, eg)) in &reasons {
         report += &format!("  {n:6}  {why}  (e.g. {eg})\n");

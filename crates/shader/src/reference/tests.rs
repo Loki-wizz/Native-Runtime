@@ -161,6 +161,19 @@ fn scalar_loads_read_through_a_pointer_and_a_buffer_descriptor() {
     w.s[10] = 0x34;
     let d = run(&code, w.clone(), &mem, 100).unwrap();
     assert_eq!((d.wave.s[8], d.wave.s[9]), (0xc00f, 0), "0x3c is the last dword in range");
+    // A stride of 8 with 8 records: the range is 0x40 bytes again (inferred, num_records x
+    // stride), at 0x3c the last dword in it.
+    let mut strided = Memory::default();
+    strided.map(0x1_0000_0100, [vec![0u8; 0x10], [0x2000u32, 0x0008_0002, 8, 0].iter().flat_map(|x| x.to_le_bytes()).collect()].concat());
+    strided.map(0x2_0000_2000, (0..16u32).flat_map(|x| (0xc000 + x).to_le_bytes()).collect());
+    let d = run(&code, w.clone(), &strided, 100).unwrap();
+    assert_eq!((d.wave.s[8], d.wave.s[9]), (0xc00f, 0), "8 records of 8 bytes");
+    // 4 records of 8 bytes: 0x20 bytes, both dwords past it.
+    let mut short = Memory::default();
+    short.map(0x1_0000_0100, [vec![0u8; 0x10], [0x2000u32, 0x0008_0002, 4, 0].iter().flat_map(|x| x.to_le_bytes()).collect()].concat());
+    short.map(0x2_0000_2000, (0..16u32).flat_map(|x| (0xc000 + x).to_le_bytes()).collect());
+    let d = run(&code, w.clone(), &short, 100).unwrap();
+    assert_eq!((d.wave.s[8], d.wave.s[9]), (0, 0), "4 records of 8 bytes end at 0x20");
     // A zero (unbound) V# from the table: num_records 0, every dword 0.
     let mut zero = Memory::default();
     zero.map(0x1_0000_0100, vec![0; 0x20]);
@@ -765,4 +778,57 @@ fn an_f16_convert_writes_the_high_word_through_sdwa() {
     (w.v[1][0], w.v[4][0]) = (2.0f32.to_bits(), 0x1234_3c00);
     w.set_mask(EXEC, 1);
     assert_eq!(exec_prog(&p, w).wave.v[4][0], 0x4000_3c00, "2.0 in the high half, 1.0 kept below");
+}
+
+/// V_PERM_B32 picks bytes of {S0, S1} by S2's selector bytes (0-7 a byte, 8-11 a sign, 12 zero,
+/// 13+ 0xff); V_RCP_IFLAG_F32 is 1 / x; a D16 format load packs two halves per VGPR.
+#[test]
+fn byte_permute_rcp_iflag_and_a_d16_format_load() {
+    let mut p = vec![vop1("v_mov_b32", 1, 255), 0x1122_3344, vop1("v_mov_b32", 2, 255), 0x5566_7788, vop1("v_mov_b32", 3, 255), 0x0d0c_0700];
+    p.extend(vop3("v_perm_b32", 4, [V + 1, V + 2, V + 3]));
+    // Selector 0x0b0a0908: the sign of bytes 7, 5, 3, 1 (0x11, 0x33, 0x55, 0x77 high bits 0) and
+    // one set: v6 = 0x80000000 as S0's byte 7.
+    p.extend([vop1("v_mov_b32", 5, 255), 0x0b0a_0908, vop1("v_mov_b32", 6, 255), 0x8000_0000]);
+    p.extend(vop3("v_perm_b32", 7, [V + 6, V + 2, V + 5]));
+    p.extend([vop1("v_mov_b32", 8, 255), 0x4000_0000, vop1("v_rcp_iflag_f32", 9, V + 8)]);
+    let mubuf = |n: &str, vdata: u32, vaddr: u32, srsrc: u32| [0xe000_0000 | op(Enc::Mubuf, n) << 18 | 1 << 12, 128u32 << 24 | (srsrc / 4) << 16 | vdata << 8 | vaddr];
+    p.extend([vop1("v_mov_b32", 10, 128), vop1("v_mov_b32", 11, 255), 0xdead_beef]);
+    p.extend(mubuf("buffer_load_format_d16_xy", 12, 10, 4));
+    p.extend(mubuf("buffer_load_format_d16_x", 11, 10, 4));
+    p.push(sopp("s_endpgm", 0));
+    let mut w = Wave::new(32);
+    // s[4:7]: raw at 0x3000, 8 bytes, format 64 (32_32_FLOAT), dst_sel X Y.
+    w.s[4..8].copy_from_slice(&[0x3000, 0, 8, 4 | 5 << 3 | 64 << 12 | 3 << 28]);
+    let mut mem = Memory::default();
+    mem.map(0x3000, [1.0f32, -2.0].iter().flat_map(|x| x.to_bits().to_le_bytes()).collect());
+    let mut words = p.clone();
+    words.push(isa::S_CODE_END);
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let d = run(&code, w, &mem, 100).unwrap();
+    assert_eq!(d.wave.v[4][0], 0xff00_1188, "bytes: S1's 0, S0's 3, zero, 0xff");
+    assert_eq!(d.wave.v[7][0], 0xff00_0000, "only S0's byte 7 has its sign set");
+    assert_eq!(d.wave.v[9][0], 0x3f00_0000, "1 / 2");
+    assert_eq!(d.wave.v[12][0], 0x3c00 | 0xc000 << 16, "1.0 and -2.0 as halves");
+    assert_eq!(d.wave.v[11][0], 0xdead_3c00, "one half: the high half kept (inferred)");
+}
+
+/// Packed f16: each half from the halves OPSEL / OPSEL_HI pick, NEG / NEG_HI negating, one
+/// rounding; max takes the non-NaN operand; V_PACK_B32_F16 joins two halves.
+#[test]
+fn packed_f16_arithmetic_and_pack() {
+    // v1 = (lo 1.0, hi 2.0), v2 = (lo 0.5, hi NaN).
+    let mut p = vec![vop1("v_mov_b32", 1, 255), 0x4000_3c00, vop1("v_mov_b32", 2, 255), 0x7e00_3800];
+    p.extend(vop3p("v_pk_add_f16", 3, [V + 1, V + 2, 0], 0, 0b11, 0, 0)); // lo 1+0.5, hi 2+NaN
+    p.extend(vop3p("v_pk_mul_f16", 4, [V + 1, V + 2, 0], 0b01, 0b00, 0b10, 0)); // lo 2*-0.5, hi 1*0.5
+    p.extend(vop3p("v_pk_max_f16", 5, [V + 1, V + 2, 0], 0, 0b11, 0, 0)); // lo max(1,0.5), hi max(2,NaN)
+    p.extend(vop3p("v_pk_fma_f16", 6, [V + 1, V + 1, V + 2], 0, 0b011, 0, 0)); // lo 1*1+0.5, hi 2*2+0.5
+    p.extend(vop3("v_pack_b32_f16", 7, [V + 1, V + 2, 0]));
+    p.push(sopp("s_endpgm", 0));
+    let d = exec_prog(&p, Wave::new(32));
+    assert_eq!(d.wave.v[3][0] & 0xffff, 0x3e00, "1 + 0.5 = 1.5");
+    assert_eq!(d.wave.v[3][0] >> 16 & 0x7c00, 0x7c00, "2 + NaN is a NaN");
+    assert_eq!(d.wave.v[4][0], 0x3800 << 16 | 0xbc00, "hi 1 * 0.5, lo 2 * -0.5");
+    assert_eq!(d.wave.v[5][0], 0x4000 << 16 | 0x3c00, "max keeps 1 and drops the NaN");
+    assert_eq!(d.wave.v[6][0] & 0xffff, 0x3e00, "1 * 1 + 0.5");
+    assert_eq!(d.wave.v[7][0], 0x3800 << 16 | 0x3c00, "the low halves of S0 and S1");
 }
