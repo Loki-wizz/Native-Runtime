@@ -202,6 +202,43 @@ pub fn clear_outer_home(va: usize) {
     drop(gone);
 }
 
+/// The game gave `[va, va+len)` back to Windows: every home over it goes (registered homes that
+/// overlap it, enclosing homes that start in it), and the heaps opened over commits that start in
+/// it (their card buffers go to gfx's deferred release, outside the locks).
+pub(crate) fn forget_range(va: usize, len: usize) -> usize {
+    let end = va.saturating_add(len);
+    let inner: Vec<Entry> = {
+        let mut g = INNER.write().unwrap();
+        let keys: Vec<usize> = g.range(..end).filter(|(&b, e)| b + e.len > va).map(|(&b, _)| b).collect();
+        keys.into_iter().filter_map(|b| g.remove(&b)).collect()
+    };
+    let outer: Vec<(usize, Entry)> = {
+        let mut g = OUTER.write().unwrap();
+        let (gone, keep) = std::mem::take(&mut *g).into_iter().partition(|(b, _)| *b >= va && *b < end);
+        *g = keep;
+        gone
+    };
+    let opened: Vec<Res> = {
+        let mut g = OPENED_HEAPS.lock().unwrap();
+        match g.as_mut() {
+            Some(h) => {
+                let keys: Vec<usize> = h.regions.keys().copied().filter(|&b| b >= va && b < end).collect();
+                keys.into_iter().filter_map(|b| h.regions.remove(&b)).collect()
+            }
+            None => Vec::new(),
+        }
+    };
+    let n = inner.len() + outer.len() + opened.len();
+    drop((inner, outer, opened));
+    n
+}
+
+/// Whether any home lies over `[va, va+len)`.
+pub(crate) fn any_over(va: usize, len: usize) -> bool {
+    let end = va.saturating_add(len);
+    INNER.read().unwrap().range(..end).any(|(&b, e)| b + e.len > va) || OUTER.read().unwrap().iter().any(|(b, e)| *b < end && b + e.len > va)
+}
+
 /// Forget the registered home that starts exactly at `va`.
 pub(crate) fn clear_home_at(va: usize) {
     let gone = INNER.write().unwrap().remove(&va);

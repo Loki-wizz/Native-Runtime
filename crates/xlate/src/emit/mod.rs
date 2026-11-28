@@ -101,6 +101,9 @@ mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
+// (lane G) WARP checks of the engine's mesh form where it may differ from the console.
+#[cfg(all(test, windows))]
+mod mesh_risk_tests;
 mod rect;
 mod sampler;
 mod shader;
@@ -281,6 +284,12 @@ thread_local! {
 /// (lane F) Whether the program being translated on this thread has walks replaced by queries.
 pub(crate) fn rt_query_here() -> bool {
     QUERY_HERE.get()
+}
+
+/// Tests: lower as [`rt_query_here`] would have it.
+#[cfg(test)]
+pub(crate) fn set_query_here(on: bool) {
+    QUERY_HERE.set(on);
 }
 
 struct QueryHere(bool);
@@ -726,6 +735,29 @@ pub fn with_linkage<T>(keep: Vec<(String, u32)>, f: impl FnOnce() -> T) -> T {
     LINK_KEEP.with(|k| *k.borrow_mut() = was);
     out
 }
+
+thread_local! {
+    /// See [`with_packed_halves`].
+    static PACK_HALVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// (lane G) Runs `f` (a translation) with a mesh program's outputs of two 16-bit values per
+/// dword (`fp16_pack2`) kept as the console exports them: one constant `uint4` row of those
+/// dwords in place of the two rows the signature names, which a pixel program made for it
+/// unpacks and interpolates. For mesh programs whose outputs pass D3D12's 32 KiB with every row
+/// the pixel programs they are drawn with read ([`crate::meshfit`]).
+pub fn with_packed_halves<T>(f: impl FnOnce() -> T) -> T {
+    let was = PACK_HALVES.with(|k| k.replace(true));
+    let out = f();
+    PACK_HALVES.with(|k| k.set(was));
+    out
+}
+
+/// Whether [`with_packed_halves`] is on.
+pub(super) fn packed_halves() -> bool {
+    PACK_HALVES.with(|k| k.get())
+}
+
 
 /// The (upper-case name, index) of every element a translated program's input signature
 /// declares (`ISG1`), system values included; `used`: only those it reads (a channel in the
@@ -1833,6 +1865,18 @@ fn emit_program(
             }
             _ => {}
         }
+    }
+    // (lane G) `with_packed_halves`: each row pair of 16-bit values the console packs per dword
+    // becomes one constant uint4 row (the lower row's name and register) of those dwords.
+    if native.stage == HwStage::Ms && packed_halves() {
+        for (row, (pack2, partner)) in lower::half_outputs(&native.io, &outputs) {
+            let Some(at) = outputs.iter().position(|e| e.row == Some(u32::from(row))).filter(|_| pack2) else { continue };
+            let mut packed = outputs[at].clone();
+            (packed.comp, packed.interp, packed.col, packed.cols, packed.half) = (5, 1, 0, 4, false);
+            outputs.retain(|e| e.row != Some(u32::from(row)) && partner.is_none_or(|p| e.row != Some(u32::from(p))));
+            outputs.push(packed);
+        }
+        outputs.sort_by_key(|e| e.row);
     }
     let mut prims = sig(FourCC::PSG1)?;
     prims.retain(|e| !matches!(e.kind, 10 | 30));

@@ -407,23 +407,6 @@ pub fn set_bit(r: &mut Regs, reg: u32, l: u32, b: bool) {
     }
 }
 
-/// The mask bit a vector compare or carry gives every lane alike: one whose inputs are scalar
-/// registers and constants only (no vector register, no per-lane mask), a function of their
-/// values. The console's compiler branches on such a compare with s_cbranch_vccz; a bit drawn
-/// per lane would make that skip look like it depends on the grouping.
-pub fn uniform_bit(r: &Regs, i: &Inst, k: usize, seed: u64, n: u32) -> Option<bool> {
-    if vmask_src(i).is_some() {
-        return None;
-    }
-    let reads = super::regs::regs(i).0;
-    if reads.iter().any(|&x| x >= 128 && x != SCC) {
-        return None;
-    }
-    // The lane's n-th run of k too (not the lane's number): a loop whose compare reads the same
-    // values each turn still ends, and lanes that ran it alike answer alike.
-    Some(reads.iter().filter(|&&x| x < 128 && x != EXEC && x != EXEC + 1).fold(mix(mix(seed, k as u64 | 3 << 44), n as u64), |h, &x| mix(h, r.v[x as usize] as u64)) & 1 == 1)
-}
-
 /// A lane's compare result for its n-th run of instruction k.
 pub fn lane_bit(seed: u64, k: usize, l: u32, n: u32) -> bool {
     mix(mix(mix(seed, k as u64 | 1 << 40), l as u64), n as u64) & 1 == 1
@@ -542,7 +525,7 @@ pub fn wave(code: &[Inst], lanes: u32, seed: u64, cap: usize) -> (Vec<Trace>, En
                 }
                 if dst.is_some() {
                     let nn = if helper { *n + 1 + (1 << 30) } else { *n };
-                    out.push((l, uniform_bit(&r, i, pc, seed, nn).unwrap_or_else(|| lane_bit(seed, pc, l, nn))));
+                    out.push((l, lane_bit(seed, pc, l, nn)));
                 }
             }
             if let Some(d) = dst {
