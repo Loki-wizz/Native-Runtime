@@ -258,8 +258,12 @@ fn translate_here(container: &[u8], key: &str) -> bool {
                     use std::io::Write;
                     let _ = std::fs::OpenOptions::new().append(true).create(true).open(&to).and_then(|mut f| f.write_all(bytes));
                 } else {
+                    // Whole or not at all for the other workers reading the cache: a temporary, renamed.
                     let _ = to.parent().map(std::fs::create_dir_all);
-                    let _ = std::fs::write(&to, bytes);
+                    let tmp = to.with_extension(format!("tmp{}", std::process::id()));
+                    if std::fs::write(&tmp, bytes).is_ok() {
+                        let _ = std::fs::rename(&tmp, &to);
+                    }
                 }
             }
             TRANSLATED_HERE.hit();
