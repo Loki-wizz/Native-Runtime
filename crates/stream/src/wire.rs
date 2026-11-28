@@ -31,8 +31,8 @@ static ARRIVED_OUTSIDE: host::Counter = host::Counter::new("stream: bytes arrive
 /// stream has copied to the card.
 fn report(l: &mut Live) {
     if let Some(c) = l.card.as_mut() {
-        for (range, gpu, len) in c.take_queued() {
-            crate::dstorage::on_worker(Box::new(move || convert(range, gpu, len)));
+        for (range, gpu, len, ticket) in c.take_queued() {
+            crate::dstorage::on_worker(Box::new(move || convert(range, gpu, len, ticket)));
         }
     }
     mem::set_streamed(l.pool.system_pages * TILE, l.card.as_ref().map_or(0, |c| c.on_card));
@@ -168,7 +168,7 @@ pub fn console_size(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DES
 /// converted without it, read through mem's own view of the pool's pages (which stays mapped
 /// whatever the game unmaps meanwhile; a range unmapped or sent again is dropped at the finish),
 /// then put on the copy queue under the lock.
-fn convert(range: u64, gpu: u64, len: u64) {
+fn convert(range: u64, gpu: u64, len: u64, ticket: u64) {
     let (mut job, pages): (Job, Vec<u32>) = {
         let mut g = LIVE.lock().unwrap();
         let Some(l) = live(&mut g) else { return };
@@ -176,37 +176,43 @@ fn convert(range: u64, gpu: u64, len: u64) {
             return;
         }
         let (Some(pages), Some(c)) = (l.pool.pages_of(gpu, len), l.card.as_mut()) else { return };
-        let Some(j) = c.begin(range, gpu, len) else { return };
+        let Some(j) = c.begin(range, gpu, len, ticket) else { return };
         (j, pages)
     };
-    let Some(at) = pages.iter().map(|&p| mem::pool_page_number(p).and_then(mem::page_bytes)).collect::<Option<Vec<_>>>() else {
+    let Some(src) = source(&pages, gpu, len) else {
         host::stub!("stream: a pool page with no view of mem's (send dropped)");
         return;
     };
-    let (off, len) = ((gpu % TILE) as usize, len as usize);
-    let gathered;
-    // The range's pages are in a row in the section most of the time (the game's allocator
-    // hands out runs): read it in place; else gather it.
-    let src: &[u8] = if at.windows(2).all(|w| w[1] as usize == w[0] as usize + TILE as usize) {
-        // SAFETY: mem's view covers the whole section; the pages are in a row.
-        unsafe { std::slice::from_raw_parts(at[0].add(off), len) }
-    } else {
-        GATHERED.hit();
-        let mut v = Vec::with_capacity(len);
-        for (k, p) in at.iter().enumerate() {
-            let lo = if k == 0 { off } else { 0 };
-            let n = (TILE as usize - lo).min(len - v.len());
-            // SAFETY: each pointer is a whole page of mem's view.
-            v.extend_from_slice(unsafe { std::slice::from_raw_parts(p.add(lo), n) });
-        }
-        gathered = v;
-        &gathered
-    };
-    job.fill(src);
+    job.fill(&src);
     let mut g = LIVE.lock().unwrap();
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
         c.finish(job);
     }
+}
+
+/// The `len` bytes of a range at GPU address `gpu` over pool pages `pages`, through mem's own
+/// view of the section. The pages are in a row in the section most of the time (the game's
+/// allocator hands out runs): read in place; else gathered.
+fn source(pages: &[u32], gpu: u64, len: u64) -> Option<std::borrow::Cow<'static, [u8]>> {
+    let at = pages.iter().map(|&p| mem::pool_page_number(p).and_then(mem::page_bytes)).collect::<Option<Vec<_>>>()?;
+    let (off, len) = ((gpu % TILE) as usize, len as usize);
+    if at.windows(2).all(|w| w[1] as usize == w[0] as usize + TILE as usize) {
+        // SAFETY: mem's view covers the whole section and stays mapped; the pages are in a row.
+        return Some(unsafe { std::slice::from_raw_parts(at[0].add(off), len) }.into());
+    }
+    Some(gather(&at, off, len).into())
+}
+
+fn gather(at: &[*mut u8], off: usize, len: usize) -> Vec<u8> {
+    GATHERED.hit();
+    let mut v = Vec::with_capacity(len);
+    for (k, p) in at.iter().enumerate() {
+        let lo = if k == 0 { off } else { 0 };
+        let n = (TILE as usize - lo).min(len - v.len());
+        // SAFETY: each pointer is a whole page of mem's view.
+        v.extend_from_slice(unsafe { std::slice::from_raw_parts(p.add(lo), n) });
+    }
+    v
 }
 
 static GATHERED: host::Counter = host::Counter::new("stream: sends whose pages are not in a row in the section (gathered before converting)");
@@ -351,6 +357,13 @@ mod tests {
         on_gpu_use(gfx::GpuUse::Buffer { va: (gpu + 3 * mem::PAGE + 0x100) as u64, len: data.len() as u64 });
         on_gpu_use(gfx::GpuUse::Buffer { va: (gpu + 3 * mem::PAGE + 0x100) as u64, len: data.len() as u64 });
         assert_eq!(NO_CARD.get(), before + 1);
+        // A worker reads the range through mem's own view of the pages, in a row or gathered.
+        let va = (gpu + 3 * mem::PAGE + 0x100) as u64;
+        let pages = LIVE.lock().unwrap().as_ref().unwrap().pool.pages_of(va, data.len() as u64).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert!(source(&pages, va, data.len() as u64).unwrap()[..] == data[..], "the range through mem's view");
+        let at: Vec<*mut u8> = pages.iter().map(|&p| mem::page_bytes(mem::pool_page_number(p).unwrap()).unwrap()).collect();
+        assert!(gather(&at, 0x100, data.len()) == data, "and gathered page by page");
         // Leaving the GPU window turns the two graphics pages back into system pages.
         mem::unmap_pages(gpu + 3 * mem::PAGE, 2);
         let g = LIVE.lock().unwrap();

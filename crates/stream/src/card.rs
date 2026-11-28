@@ -66,9 +66,9 @@ pub struct D3dCard {
     dropped: Vec<windows::core::IUnknown>,
     /// Bytes of the copies held (what stream has on the card), in console bytes.
     pub on_card: u64,
-    /// Sends for a stream worker (`take_queued`): (range, GPU address, length). Nothing is
-    /// converted or copied where the pool's lock is held; see `Job`.
-    queued: Vec<(u64, u64, u64)>,
+    /// Sends for a stream worker (`take_queued`): (range, GPU address, length, ticket). Nothing
+    /// is converted or copied where the pool's lock is held; see `Job`.
+    queued: Vec<(u64, u64, u64, u64)>,
     /// The latest send of each range: a job finishes only if its range was not sent again or
     /// freed since it began.
     tickets: HashMap<u64, u64>,
@@ -298,7 +298,7 @@ impl D3dCard {
 
     /// The sends queued since the last call, for stream workers: each is `begin`, `Job::fill`
     /// and `finish`.
-    pub fn take_queued(&mut self) -> Vec<(u64, u64, u64)> {
+    pub fn take_queued(&mut self) -> Vec<(u64, u64, u64, u64)> {
         std::mem::take(&mut self.queued)
     }
 
@@ -325,11 +325,14 @@ impl D3dCard {
         Ok(Upload { buf, at: p.cast(), len: len as usize, fps, rows })
     }
 
-    /// The pool's lock held: the objects a queued send needs, made (the card copy of a buffer,
-    /// the upload buffer, the texture's description). None when the range is gone or was
-    /// sent again since (a later job has it), or Direct3D 12 refused.
-    pub fn begin(&mut self, range: u64, gpu: u64, len: u64) -> Option<Job> {
-        let &ticket = self.tickets.get(&range)?;
+    /// The pool's lock held: the objects queued send `ticket` needs, made (the card copy of a
+    /// buffer, the upload buffer, the texture's description). None when the range is gone or
+    /// was sent again since (the later send's job has it), or Direct3D 12 refused.
+    pub fn begin(&mut self, range: u64, gpu: u64, len: u64, ticket: u64) -> Option<Job> {
+        if self.tickets.get(&range) != Some(&ticket) {
+            STALE_JOBS.hit();
+            return None;
+        }
         let made = match self.tex_ranges.get(&range) {
             Some(r) => {
                 let t = &self.textures[&r.tex];
@@ -898,7 +901,7 @@ impl Card for D3dCard {
         self.ticket += 1;
         self.tickets.insert(range, self.ticket);
         QUEUED.hit();
-        self.queued.push((range, gpu, bytes.len() as u64));
+        self.queued.push((range, gpu, bytes.len() as u64, self.ticket));
     }
 
     fn free(&mut self, range: u64) {
@@ -960,8 +963,8 @@ mod tests {
 
     /// What wire's workers do with the queued sends, here at once (each range's bytes at `view`).
     fn drain(card: &mut D3dCard, view: &dyn Fn(u64) -> *const u8) {
-        for (range, gpu, len) in card.take_queued() {
-            if let Some(mut j) = card.begin(range, gpu, len) {
+        for (range, gpu, len, ticket) in card.take_queued() {
+            if let Some(mut j) = card.begin(range, gpu, len, ticket) {
                 j.fill(unsafe { std::slice::from_raw_parts(view(gpu), len as usize) });
                 card.finish(j);
             }
@@ -1320,15 +1323,22 @@ mod tests {
         // a job begun before a newer send is dropped at its finish; a free clears the home.
         card.send(7, va, &bytes[..1000]);
         assert!(card.copy_of(7).is_none() && mem::home(va).is_none());
-        let (range, gpu, len) = card.take_queued()[0];
-        let mut old = card.begin(range, gpu, len).unwrap();
+        let (range, gpu, len, ticket) = card.take_queued()[0];
+        let mut old = card.begin(range, gpu, len, ticket).unwrap();
         card.send(7, va, &bytes[..1000]);
         drain(&mut card, &view);
         let stale = STALE_JOBS.get();
         old.fill(&bytes[..1000]);
         card.finish(old);
-        assert_eq!(STALE_JOBS.get(), stale + 1, "the older job is dropped");
+        assert_eq!(STALE_JOBS.get(), stale + 1, "a job begun before a newer send is dropped at its finish");
         assert_ne!(card.copy_of(7).unwrap().as_raw(), copy.as_raw());
+        assert_eq!(card.on_card, 1000);
+        // Two sends queued before either begins: only the later one is copied.
+        card.send(7, va, &bytes[..1000]);
+        card.send(7, va, &bytes[..1000]);
+        drain(&mut card, &view);
+        assert_eq!(STALE_JOBS.get(), stale + 2, "the earlier of two queued sends begins nothing");
+        assert!(card.copy_of(7).is_some());
         assert_eq!(card.on_card, 1000);
         card.free(7);
         assert!(card.copy_of(7).is_none());
