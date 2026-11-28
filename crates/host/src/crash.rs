@@ -311,6 +311,7 @@ unsafe extern "system" fn reporter(_: *mut c_void) -> u32 {
         log!("  C++ object {:#x}, type information at {}", rd::<usize>(rec + 0x28), place(rd::<usize>(rec + 0x30)));
     }
     let c = ctx.0.as_ptr() as usize;
+    crate::listen::trap_probe(at, c);
     log!("  rcx {:#x} rdx {:#x} r8 {:#x} r9 {:#x} rax {:#x} rsp {:#x}", rd::<u64>(c + 0x80), rd::<u64>(c + 0x88), rd::<u64>(c + 0xb8), rd::<u64>(c + 0xc0), rd::<u64>(c + 0x78), rd::<u64>(c + RSP));
     for (i, f) in walk(&mut ctx, 24).into_iter().enumerate() {
         log!("  {i:>2} {}", place(f));

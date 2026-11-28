@@ -513,6 +513,13 @@ impl Shape {
         kit_proven(self.rows.0, self.rows.1, self.rows.2)
     }
 
+    /// A 1D texture in a swizzled mode (the kit's XG makes no 1D computer in one): read as a 2D
+    /// texture a row high, which the kit proves in that mode (inferred: the console lays a
+    /// swizzled 1D texture out as that 2D one).
+    pub fn proven_as_2d(&self) -> bool {
+        self.rows.2 == 2 && self.rows.0 != 0 && kit_proven(self.rows.0, self.rows.1, 3)
+    }
+
     /// The layout is about to read bytes from the game's files: rows not checked against the
     /// game's textures are counted (the first of each logged).
     pub fn reading_files(&self) {

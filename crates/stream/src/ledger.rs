@@ -41,6 +41,8 @@ impl Route {
 pub enum Proof {
     /// Its mode, element size and dimension agree with the kit's XG texel by texel.
     Kit,
+    /// A swizzled 1D texture read as the 2D one a row high the kit proves (inferred).
+    KitAs2D,
     /// Read by our layout, not proven against the kit.
     SourceWord,
     /// Not read by our layout: no bytes of it can be converted.
@@ -162,6 +164,7 @@ pub fn write() {
         let (dim, w, h, d, mips, fmt, layout) = r.desc;
         let proof = match r.proof {
             Proof::Kit => "kit XG",
+            Proof::KitAs2D => "kit XG as 2D (1D swizzled, inferred)",
             Proof::SourceWord => "source's word",
             Proof::NotRead => "not read",
             Proof::None => "-",

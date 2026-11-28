@@ -390,7 +390,8 @@ mod tests {
         // (width, height, depth or slices, levels) per dimension.
         let shapes: &[(i32, &[(u32, u32, u32, u16)])] = &[
             (2, &[(256, 1, 1, 1), (100, 1, 1, 1), (64, 1, 1, 7), (300, 1, 3, 9)]),
-            (3, &[(256, 128, 1, 1), (100, 37, 1, 1), (64, 64, 1, 7), (512, 256, 2, 10), (1, 1, 1, 1), (200, 120, 1, 8)]),
+            // (2D a row high: what a swizzled 1D texture is read as, `Shape::proven_as_2d`.)
+            (3, &[(256, 128, 1, 1), (100, 37, 1, 1), (64, 64, 1, 7), (512, 256, 2, 10), (1, 1, 1, 1), (200, 120, 1, 8), (128, 1, 1, 1), (300, 1, 1, 1)]),
             (4, &[(32, 32, 32, 1), (20, 9, 17, 1), (32, 32, 32, 6), (64, 32, 16, 7), (40, 24, 33, 6)]),
         ];
         // (mode, element bytes, dimension) -> (shapes compared, first disagreement, not read)

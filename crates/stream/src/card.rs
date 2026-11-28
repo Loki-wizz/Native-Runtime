@@ -94,7 +94,13 @@ impl DescFields for D3D12_RESOURCE_DESC {
 }
 
 fn proof(s: &layout::Shape) -> crate::ledger::Proof {
-    if s.proven() { crate::ledger::Proof::Kit } else { crate::ledger::Proof::SourceWord }
+    if s.proven() {
+        crate::ledger::Proof::Kit
+    } else if s.proven_as_2d() {
+        crate::ledger::Proof::KitAs2D
+    } else {
+        crate::ledger::Proof::SourceWord
+    }
 }
 
 static XG_FIRST: host::Counter = host::Counter::new("xg: addresses XG copied into before any card texture of ours was there");
@@ -130,6 +136,7 @@ static MAPPED: host::Counter = host::Counter::new("stream: textures the processo
 static MAPPED_FRAMES: host::Counter = host::Counter::new("stream: Bink planes converted at a decode (the set just decoded, X-581)");
 static NOT_BINK: host::Counter = host::Counter::new("stream: mapped textures that are no Bink plane (converted at their unmap only: a write after the unmap does not reach the card)");
 static MAPPED_GONE: host::Counter = host::Counter::new("stream: mapped textures no longer converted (their address's home is no longer theirs: released)");
+static GFX_ROWS: host::Counter = host::Counter::new("stream: XG row copies into a texture gfx made itself, put straight onto its resource");
 static STREAMED_WRITES: host::Counter = host::Counter::new("stream: streamed textures the processor wrote, converted again from the pool's bytes at the unmap (the files' levels and the game's writes)");
 static MAPPED_WRITES: host::Counter = host::Counter::new("stream: levels of gfx-made textures converted after a processor map wrote them (X-393)");
 static TILES_FREED: host::Counter = host::Counter::new("stream: 64 KiB card tiles taken back from unmapped texture levels");
@@ -920,6 +927,49 @@ impl D3dCard {
                 FAILED.hit();
                 host::log!("stream: an upload for written texture {va:#x} refused: {e}");
                 None
+            }
+        }
+    }
+
+    /// The XG computer copied linear rows into subresource `sub` of a texture gfx made itself at
+    /// `va` (its resource `res`; no texture of stream's there): the rows go straight onto it, no
+    /// console layout on the way (gate4u: a 128x72 R32 texture of 7 levels filled by XG copies
+    /// that reached nothing on the card). False when its format or subresource is not read.
+    ///
+    /// # Safety
+    /// `src` holds every row of that level at those pitches, for the length of the call.
+    pub unsafe fn rows_into_gfx(&mut self, va: u64, res: &ID3D12Resource, sub: u32, src: *const u8, pitch: usize, plane: usize) -> bool {
+        let desc = unsafe { res.GetDesc() };
+        let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { desc.DepthOrArraySize.max(1) as u32 };
+        let Some((bpe, bc)) = layout::element(desc.Format.0 as u32) else { return false };
+        if sub >= desc.MipLevels as u32 * slices {
+            return false;
+        }
+        let (fps, rows, total) = self.footprints(&desc, &[sub]);
+        let fw = if bc { (fps[0].Footprint.Width as usize).div_ceil(4) } else { fps[0].Footprint.Width as usize };
+        let up = match self.upload_buffer(total, fps, rows) {
+            Ok(up) => up,
+            Err(e) => {
+                FAILED.hit();
+                host::log!("stream: an upload for gfx's texture {va:#x} refused: {e}");
+                return false;
+            }
+        };
+        let mut job = Job { range: 0, ticket: 0, len: total, up, what: What::Rows { va, sub, res: res.clone(), bytes: fw * bpe } };
+        // SAFETY: the caller vouches for `src`.
+        unsafe { job.fill_rows(src, pitch, plane) };
+        match self.copy_levels(res, &[sub], job.up) {
+            Ok(()) => {
+                GFX_ROWS.hit();
+                crate::ledger::made(va, crate::ledger::Route::ProcessorWritten, desc_tuple(&desc), 0, crate::ledger::Proof::None);
+                crate::ledger::note(va, "gfx's own texture, filled by XG row copies");
+                note_fill(va, FILL_ROWS, total);
+                true
+            }
+            Err(e) => {
+                FAILED.hit();
+                host::log!("stream: rows of gfx's texture {va:#x} refused: {e}");
+                false
             }
         }
     }
