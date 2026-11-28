@@ -219,6 +219,8 @@ pub struct D3dCard {
     /// The batch being recorded (its value already taken: `value`), submitted by `flush`.
     open: Option<Slot>,
     batched: u32,
+    /// When the open batch was opened (the flusher's watch logs one left open too long).
+    open_since: Option<std::time::Instant>,
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
@@ -593,7 +595,7 @@ impl D3dCard {
             let _ = fence.SetName(windows::core::w!("stream copy fence"));
         }
         let _ = COPY_FENCE.set(fence.clone());
-        Ok(D3dCard { open: None, batched: 0, device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), retire_small: VecDeque::new() })
+        Ok(D3dCard { open: None, batched: 0, open_since: None, device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), retire_small: VecDeque::new() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
@@ -604,6 +606,7 @@ impl D3dCard {
         let mut s = self.new_slot()?;
         self.value += 1;
         s.value = self.value;
+        self.open_since = Some(std::time::Instant::now());
         Ok(s)
     }
 
@@ -661,6 +664,9 @@ impl D3dCard {
     /// The open batch submitted and signalled (nothing to do without one).
     pub fn flush(&mut self) -> windows::core::Result<()> {
         let Some(s) = self.open.take() else { return Ok(()) };
+        if let Some(t) = self.open_since.take() {
+            host::meter::count("stream: microseconds copy batches stayed open", t.elapsed().as_micros() as u64, false);
+        }
         BATCHES.hit();
         BATCHED.add(self.batched as u64);
         self.batched = 0;
@@ -1870,6 +1876,13 @@ impl D3dCard {
         self.queue.clone()
     }
 
+    /// The open batch: (its fence value, how long it has been open, its copies, the value
+    /// the queue has passed).
+    pub fn open_batch(&self) -> Option<(u64, std::time::Duration, u32, u64)> {
+        let s = self.open.as_ref()?;
+        Some((s.value, self.open_since.map_or(std::time::Duration::ZERO, |t| t.elapsed()), self.batched, unsafe { self.fence.GetCompletedValue() }))
+    }
+
     pub fn idle(&self) -> bool {
         self.open.is_none() && unsafe { self.fence.GetCompletedValue() >= self.value }
     }
@@ -2457,6 +2470,45 @@ mod tests {
 
     fn res_of(card: &D3dCard, va: u64) -> ID3D12Resource {
         card.textures[&va].res.clone()
+    }
+
+    /// A game queue that waits as gfx makes it wait (the value the card's `wait` names): a
+    /// copy left in the open batch holds it, the batch's submission frees it, and the open
+    /// batch is named with its value (the flusher's watch) until then.
+    #[test]
+    fn a_queue_waiting_on_an_open_batch_runs_once_it_is_submitted() {
+        static WAITS: Mutex<Vec<(ID3D12Fence, u64)>> = Mutex::new(Vec::new());
+        fn wait(f: &ID3D12Fence, v: u64) {
+            WAITS.lock().unwrap().push((f.clone(), v));
+        }
+        use std::sync::Mutex;
+        let device = warp();
+        let mut card = D3dCard::new(device.clone(), wait).unwrap();
+        let d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+        let res = card.committed(&d).unwrap();
+        let shape = layout::Shape::of(3, 64, 64, 1, 1, 61, 0x100, 1).unwrap();
+        let bytes = vec![7u8; shape.slice];
+        card.convert_into(&res, &d, &shape.pattern, &shape.levels, &[0], &|_| &bytes[..]).unwrap();
+        let (fence, v) = WAITS.lock().unwrap().last().cloned().expect("the copy named its value");
+        let (bv, _, n, _) = card.open_batch().expect("the copy is in the open batch");
+        assert_eq!((bv, n), (v, 1), "the value waited for is the open batch's");
+        // The game's queue: waits for the value, then marks that its next lists ran.
+        let game: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }) }.unwrap();
+        let ran: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        unsafe {
+            game.Wait(&fence, v).unwrap();
+            game.Signal(&ran, 1).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(unsafe { ran.GetCompletedValue() }, 0, "held while the batch is open");
+        assert!(BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire), "the flusher is told");
+        card.flush().unwrap();
+        let t = std::time::Instant::now();
+        while unsafe { ran.GetCompletedValue() } < 1 {
+            assert!(t.elapsed().as_secs() < 10, "the game's queue never ran after the batch's submission");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(card.open_batch().is_none());
     }
 
     #[test]
