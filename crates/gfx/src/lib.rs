@@ -905,6 +905,18 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     }
     n
 }
+/// Our name on a card object, so a device-removal report says which list or queue it was (the
+/// game's own SetName, when it calls it, replaces it).
+pub(crate) fn name_object(o: &ID3D12Object, name: &str) {
+    let w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let _ = unsafe { o.SetName(PCWSTR(w.as_ptr())) };
+}
+
+/// The first `n` calls of a kind, logged (diagnosis of the card's first frames).
+fn first(count: &std::sync::atomic::AtomicU32, n: u32) -> bool {
+    count.fetch_add(1, Relaxed) < n
+}
+
 unsafe extern "system" fn set_name(this: *mut c_void, name: PCWSTR) -> HRESULT {
     unsafe {
         let (v, r) = pc::<ID3D12Object>(this);
@@ -971,7 +983,11 @@ unsafe fn make_queue(this: *mut c_void, mut d: D3D12_COMMAND_QUEUE_DESC, out: *m
                 return e.code();
             }
         }
-        QUEUES.lock().unwrap().push(q as usize);
+        let mut qs = QUEUES.lock().unwrap();
+        qs.push(q as usize);
+        if let Ok(o) = unsafe { typed::<ID3D12CommandQueue>(q) }.cast::<ID3D12Object>() {
+            name_object(&o, &format!("queue {} type {}", qs.len() - 1, d.Type.0));
+        }
     }
     if hr.is_ok() && d.Type == D3D12_COMMAND_LIST_TYPE_DIRECT {
         let _ = DIRECT_QUEUE.compare_exchange(std::ptr::null_mut(), unsafe { *out } as *mut Obj, AcqRel, Acquire);
@@ -1029,6 +1045,10 @@ unsafe extern "system" fn dev_create_list_console(this: *mut c_void, desc: *cons
         let r: windows::core::Result<ID3D12GraphicsCommandList> = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE(w[0] as i32), a, p);
         let hr = give(Kind::List, r, out, "a command list");
         if hr.is_ok() {
+            static LISTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if let Ok(o) = typed::<ID3D12GraphicsCommandList>(*out).cast::<ID3D12Object>() {
+                name_object(&o, &format!("game list {} type {}", LISTS.fetch_add(1, Relaxed), w[0]));
+            }
             opened(*out);
             set_heaps(*out);
         }
@@ -2378,9 +2398,14 @@ unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, _x: us
             None => host::stop!("gfx: a timestamp page could not be made"),
         }
     }
+    let page = pages.len() - 1;
     let s = &mut pages.last_mut().unwrap().1;
     let i = s.outs.len() as u32;
     s.outs.push(at);
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if first(&N, 32) {
+        host::log!("gfx: list slot 72: timestamp {i} of page {page} on list {this:p} to {at:#x}");
+    }
     // `VICTORY_SLOT72=0`: record nothing on the list (for isolating a card hang; the value delivered is then 0).
     static OFF: OnceLock<bool> = OnceLock::new();
     if *OFF.get_or_init(|| std::env::var("VICTORY_SLOT72").as_deref() == Ok("0")) {
@@ -2671,6 +2696,10 @@ unsafe extern "system" fn dev_create_query_heap(this: *mut c_void, desc: *const 
     note(Kind::QueryHeap, riid);
     let mut d = unsafe { *desc };
     d.NodeMask = 0;
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if first(&N, 16) {
+        host::log!("gfx: query heap of type {} with {} queries", d.Type.0, d.Count);
+    }
     let mut q: Option<ID3D12QueryHeap> = None;
     let r = unsafe { typed::<ID3D12Device>(this).CreateQueryHeap(&d, &mut q) }.map(|()| q.unwrap());
     unsafe { give(Kind::QueryHeap, r, out, "a query heap") }
@@ -3242,6 +3271,10 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
 /// List slot 29: EndQuery(query heap, type, index), Direct3D 12's shape at the console's place.
 unsafe extern "system" fn list_end_query(this: *mut c_void, heap: *mut c_void, ty: D3D12_QUERY_TYPE, i: u32) {
     let _ours = crate::ours();
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if first(&N, 32) {
+        host::log!("gfx: list slot 29: end query {i} of type {} in heap {heap:p} on list {this:p}", ty.0);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.EndQuery)(r, real_of(heap), ty, i)
@@ -3253,6 +3286,15 @@ unsafe extern "system" fn list_end_query(this: *mut c_void, heap: *mut c_void, t
 unsafe extern "system" fn list_resolve_query(this: *mut c_void, heap: *mut c_void, ty: D3D12_QUERY_TYPE, start: u32, n: u32, dst: *mut c_void, off: u64) {
     let _ours = crate::ours();
     let (d, doff, left) = part_at(dst, off);
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if first(&N, 32) {
+        let dd = unsafe { ID3D12Resource::from_raw_borrowed(&d) }.map(|r| {
+            let mut hp = D3D12_HEAP_PROPERTIES::default();
+            let _ = unsafe { r.GetHeapProperties(Some(&mut hp), None) };
+            (unsafe { r.GetDesc() }.Width, hp.Type.0, hp.CPUPageProperty.0, hp.MemoryPoolPreference.0)
+        });
+        host::log!("gfx: list slot 30: resolve queries {start}..+{n} of type {} in heap {heap:p} on list {this:p} to {dst:p}+{off:#x} (real +{doff:#x}; width, heap type, page, pool {dd:?})", ty.0);
+    }
     if left < n as u64 * 8 {
         host::stop!("gfx: query data resolved across a split buffer's parts");
     }
