@@ -878,7 +878,7 @@ fn a_forced_miss_made_in_process_draws_as_the_pc_compile() {
         let mut v = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()).unwrap();
         v.validate(&mut h.dxil).unwrap();
         assert_eq!(dxil, h.dxil, "{entry}: the in-process program is translate's");
-        assert_eq!(bind, crate::cache::bind(&h, &h.dxil), "{entry}: and its binding");
+        assert_eq!(bind, crate::cache::bind(&h, &h.dxil) + &crate::census::contract(&c).unwrap_or_default(), "{entry}: and its binding");
         h.dxil = dxil;
         made.push(h);
     }
