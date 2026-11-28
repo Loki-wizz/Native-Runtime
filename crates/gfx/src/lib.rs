@@ -1857,7 +1857,8 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
             // its element's line in the real buffer.
             if engine::on() {
                 if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0) {
-                    let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format((*desc).Format), Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, ..b } }, ..*desc };
+                    let (f, stride) = title_buffer_form(pc_format((*desc).Format), b.StructureByteStride);
+                    let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: f, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, StructureByteStride: stride, ..b } }, ..*desc };
                     return viewcache::srv(dev, real, Some(&d), h);
                 }
                 ENGINE_RAW_VIEWS.hit();
@@ -1901,7 +1902,8 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             if engine::on() {
                 if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0) {
-                    let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format((*desc).Format), Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, ..b } }, ..*desc };
+                    let (f, stride) = title_buffer_form(pc_format((*desc).Format), b.StructureByteStride);
+                    let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: f, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, StructureByteStride: stride, ..b } }, ..*desc };
                     return viewcache::uav(dev, real, std::ptr::null_mut(), Some(&d), h);
                 }
                 ENGINE_RAW_VIEWS.hit();
@@ -3181,6 +3183,19 @@ static ENGINE_RAW_VIEWS: host::Counter = host::Counter::new("gfx: engine-run buf
 /// The first element of the title's buffer view at byte `off` of a real buffer with `left` bytes
 /// from there, when its start lies on its element's line (a raw view's on 16 bytes) and its
 /// elements fit.
+/// A title buffer view's format and stride in a form Direct3D 12 takes: the console's views carry
+/// both (its buffer descriptor has a format and a stride); the PC's are typed (stride 0) or
+/// structured (format unknown). Both, with the stride the format's size: typed (the same
+/// addressing); a stride of another size: structured.
+fn title_buffer_form(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, stride: u32) -> (windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, u32) {
+    if stride == 0 || f == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN {
+        return (f, stride);
+    }
+    BOTH_FORM.hit();
+    if format_bytes(f.0 as u32) == Some(stride as u64) { (f, 0) } else { (windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN, stride) }
+}
+static BOTH_FORM: host::Counter = host::Counter::new("gfx: engine-run buffer views with both a format and a stride (typed where the stride is the format's size, else structured)");
+
 fn title_first(off: u64, left: u64, elem: u64, n: u32, raw: bool) -> Option<u64> {
     let line = if raw { 16 } else { elem.max(1) };
     (off % line == 0 && n as u64 * elem <= left).then(|| off / elem.max(1))
@@ -4148,6 +4163,9 @@ unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, 
     }
     bound_views(this);
     label(this, false);
+    if engine::on() {
+        engine_draw(this);
+    }
     unsafe {
         let (v, r) = pc::<ID3D12GraphicsCommandList6>(this);
         (v.DispatchMesh)(r, x, y, z)
