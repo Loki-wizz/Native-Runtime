@@ -60,13 +60,17 @@ pub struct Wave {
     /// (v_rcp_f32 and the other transcendentals the guide gives as 1 ULP, not exact): their
     /// outputs are compared within a tolerance, not bit for bit.
     pub approx: Vec<u64>,
+    /// Per vector register, the lanes whose value derives from a filtered (bilinear) sample:
+    /// the filter's weight precision is the hardware's (the guide does not give it), so these
+    /// are compared within a coarser, separately counted tolerance.
+    pub filtered: Vec<u64>,
 }
 
 impl Wave {
     /// All lanes active, every register 0.
     pub fn new(lanes: u32) -> Wave {
         assert!(lanes == 32 || lanes == 64);
-        let mut w = Wave { lanes, s: [0; 128], scc: false, v: vec![[0; 64]; 256], approx: vec![0; 256] };
+        let mut w = Wave { lanes, s: [0; 128], scc: false, v: vec![[0; 64]; 256], approx: vec![0; 256], filtered: vec![0; 256] };
         w.set_mask(EXEC, u64::MAX);
         w
     }
@@ -101,6 +105,8 @@ pub struct Export {
     pub data: Vec<[u32; 4]>,
     /// Per lane, which of the four data registers hold an approximate value.
     pub approx: Vec<[bool; 4]>,
+    /// Per lane, which of the four data registers hold a value derived from a filtered sample.
+    pub filtered: Vec<[bool; 4]>,
 }
 
 impl Export {
@@ -108,6 +114,10 @@ impl Export {
     /// Whether component k of a lane derives from an approximate operation.
     pub fn approximate(&self, lane: usize, k: usize) -> bool {
         self.approx[lane][if self.compr { k / 2 } else { k }]
+    }
+    /// Whether component k of a lane derives from a filtered sample.
+    pub fn filtered(&self, lane: usize, k: usize) -> bool {
+        self.filtered[lane][if self.compr { k / 2 } else { k }]
     }
     pub fn component(&self, lane: usize, k: usize) -> Option<u32> {
         if self.compr {
@@ -351,6 +361,7 @@ fn vintrp(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String
     } else {
         w.approx[vdst] |= exec;
     }
+    w.filtered[vdst] &= !exec;
     Ok(())
 }
 
@@ -620,8 +631,11 @@ fn global(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String
 /// inferred: T#.SW mode 0 is a linear surface, rows of width texels packed tightly (the guide
 /// names the field, not the modes); missing components of a format read 0 (1 for alpha), as
 /// in D3D; a point sample takes texel floor(u * width); PCF passes when `ref FUNC texel.r`.
-/// Refused: bilinear and aniso filters (their weight precision is not in the guide), mip
-/// levels other than 0, other dimensions, offsets, bias, derivatives, A16, D16, TFE, LWE.
+/// Bilinear (S# mag and min filter both 1): the four texels around (u * size - 0.5), weighted by
+/// the fractions, in f64; the results are marked filtered (inferred: the guide names the filter,
+/// not its weight precision, so a filtered value is compared within a tolerance).
+/// Refused: aniso and mixed mag/min filters, bilinear compare (PCF), mip levels other than 0,
+/// other dimensions, offsets, bias, derivatives, A16 (but an image_load's), D16, TFE, LWE.
 fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> {
     // image_load (guide 12.17): integer x, y at the surface's level 0, no sampler; with A16
     // (8.2 "A16 Instructions", PDF page 74) both are 16-bit UINT in one VGPR, x in 15:0.
@@ -668,8 +682,12 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
     let func = s0 >> 12 & 7;
     let unnorm = unrm || s0 >> 15 & 1 == 1;
     let (mag, min, mip) = (s2 >> 20 & 3, s2 >> 22 & 3, s2 >> 26 & 3);
-    if mag != 0 || min != 0 {
-        return refuse("a filter other than point");
+    if mag != min || mag > 1 {
+        return refuse(format!("filters mag {mag} min {min} (point or bilinear only)"));
+    }
+    let bilinear = mag == 1 && !load;
+    if bilinear && pcf {
+        return refuse("a filtered depth compare");
     }
     if clamp.iter().any(|&c| c != 0 && c != 2) {
         return refuse(format!("addressing modes {clamp:?}"));
@@ -689,9 +707,23 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
                 return refuse("a mip level other than 0 (computed or explicit)");
             }
         }
+        let wrap = |x: i64, size: u64, mode: u64| if mode == 0 { x.rem_euclid(size as i64) } else { x.clamp(0, size as i64 - 1) };
         let coord = |u: f32, size: u64, mode: u64| -> i64 {
             let x = if unnorm { u.floor() as i64 } else { (u * size as f32).floor() as i64 };
-            if mode == 0 { x.rem_euclid(size as i64) } else { x.clamp(0, size as i64 - 1) }
+            wrap(x, size, mode)
+        };
+        let texel = |x: i64, y: i64| -> Result<[u32; 4], String> {
+            let at = base + (y as u64 * width + x as u64) * texel_bytes;
+            let mut c = [0u32, 0, 0, if matches!(kind, Kind::Uint | Kind::Sint) { 1 } else { 0x3f80_0000 }];
+            for k in 0..comps as u64 {
+                let b = at + k * bits as u64 / 8;
+                if (b & 3) * 8 + bits as u64 > 32 {
+                    return refuse("a component across a dword boundary");
+                }
+                let d = mem.dword(b & !3)?;
+                c[k as usize] = convert(if bits == 32 { d } else { d >> ((b & 3) * 8) & ((1 << bits) - 1) }, bits, kind);
+            }
+            Ok(c)
         };
         let (x, y) = if load {
             let (x, y) = if a16 { let v = w.v[addr[0]][lane]; (v & 0xffff, v >> 16) } else { (w.v[addr[0]][lane], w.v[addr[1]][lane]) };
@@ -703,15 +735,22 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
         } else {
             (coord(a(0), width, clamp[0]), coord(a(1), height, clamp[1]))
         };
-        let at = base + (y as u64 * width + x as u64) * texel_bytes;
-        let mut c = [0u32, 0, 0, if matches!(kind, Kind::Uint | Kind::Sint) { 1 } else { 0x3f80_0000 }];
-        for k in 0..comps as u64 {
-            let b = at + k * bits as u64 / 8;
-            if (b & 3) * 8 + bits as u64 > 32 {
-                return refuse("a component across a dword boundary");
+        let mut c = texel(x, y)?;
+        if bilinear {
+            if matches!(kind, Kind::Uint | Kind::Sint) {
+                return refuse("a filtered integer format");
             }
-            let d = mem.dword(b & !3)?;
-            c[k as usize] = convert(if bits == 32 { d } else { d >> ((b & 3) * 8) & ((1 << bits) - 1) }, bits, kind);
+            let at = |u: f32, size: u64| { let f = if unnorm { u as f64 } else { u as f64 * size as f64 } - 0.5; (f.floor() as i64, f - f.floor()) };
+            if !a(0).is_finite() || !a(1).is_finite() {
+                return refuse("a filtered sample at a coordinate that is not finite (the guide does not give the filter's answer)");
+            }
+            let ((x0, fx), (y0, fy)) = (at(a(0), width), at(a(1), height));
+            let (xa, xb, ya, yb) = (wrap(x0, width, clamp[0]), wrap(x0 + 1, width, clamp[0]), wrap(y0, height, clamp[1]), wrap(y0 + 1, height, clamp[1]));
+            let t = [texel(xa, ya)?, texel(xb, ya)?, texel(xa, yb)?, texel(xb, yb)?];
+            let wts = [(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy];
+            for k in 0..4 {
+                c[k] = ((0..4).map(|n| f32::from_bits(t[n][k]) as f64 * wts[n]).sum::<f64>() as f32).to_bits();
+            }
         }
         if pcf {
             let (r, t) = (f32::from_bits(w.v[addr[0]][lane]), f32::from_bits(c[0]));
@@ -738,6 +777,8 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
         for k in 0..4 {
             if dmask >> k & 1 == 1 {
                 w.v[v][lane] = sel[k].clone()?;
+                w.approx[v] &= !(1 << lane);
+                w.filtered[v] = w.filtered[v] & !(1 << lane) | (bilinear as u64) << lane;
                 v += 1;
             }
         }
@@ -1138,10 +1179,11 @@ fn vop3p(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
     let opsel_hi = i.f(59, 59) | i.f(60, 60) << 1 | i.f(14, 14) << 2;
     let srcs = [i.f(40, 32), i.f(49, 41), i.f(58, 50)];
     let exec = w.exec();
-    let mut tainted = 0u64;
+    let (mut tainted, mut filt) = (0u64, 0u64);
     for &c in &srcs {
         if c >= 256 {
             tainted |= w.approx[(c - 256) as usize];
+            filt |= w.filtered[(c - 256) as usize];
         }
     }
     for lane in 0..w.lanes as usize {
@@ -1186,6 +1228,7 @@ fn vop3p(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         };
     }
     w.approx[dst] = (w.approx[dst] & !exec) | (tainted & exec);
+    w.filtered[dst] = (w.filtered[dst] & !exec) | (filt & exec);
     Ok(())
 }
 
@@ -1604,15 +1647,19 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
     let exec = exec & dpp_write;
     let transcendental = matches!(name, "v_rcp_f32" | "v_rsq_f32" | "v_sqrt_f32" | "v_exp_f32" | "v_log_f32" | "v_sin_f32" | "v_cos_f32");
     let mut tainted = if transcendental { u64::MAX } else { 0 };
+    let mut filt = 0u64;
     for &c in &srcs {
         if (256..512).contains(&c) {
             tainted |= w.approx[(c - 256) as usize];
+            filt |= w.filtered[(c - 256) as usize];
         }
     }
     if matches!(name, "v_mac_f32" | "v_fmac_f32") {
         tainted |= w.approx[dst as usize];
+        filt |= w.filtered[dst as usize];
     }
     w.approx[dst as usize] = (w.approx[dst as usize] & !exec) | (tainted & exec);
+    w.filtered[dst as usize] = (w.filtered[dst as usize] & !exec) | (filt & exec);
     for lane in 0..w.lanes as usize {
         if exec >> lane & 1 == 1 {
             w.v[dst as usize][lane] = match sdwa {
@@ -1656,7 +1703,8 @@ fn export(w: &Wave, i: &Inst) -> Export {
     let vs: Vec<usize> = (0..4).map(|k| i.f(39 + 8 * k, 32 + 8 * k) as usize).collect();
     let data = (0..64).map(|l| [w.v[vs[0]][l], w.v[vs[1]][l], w.v[vs[2]][l], w.v[vs[3]][l]]).collect();
     let approx = (0..64).map(|l| [0, 1, 2, 3].map(|k| w.approx[vs[k]] >> l & 1 == 1)).collect();
-    Export { target: i.f(9, 4), en: i.f(3, 0), compr: i.f(10, 10) == 1, exec: w.exec(), data, approx }
+    let filtered = (0..64).map(|l| [0, 1, 2, 3].map(|k| w.filtered[vs[k]] >> l & 1 == 1)).collect();
+    Export { target: i.f(9, 4), en: i.f(3, 0), compr: i.f(10, 10) == 1, exec: w.exec(), data, approx, filtered }
 }
 
 #[cfg(test)]
