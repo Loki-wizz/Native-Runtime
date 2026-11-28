@@ -87,6 +87,10 @@ impl Entry {
         Entry { len, res: Res(r.clone()), offset, gpu: if buffer { unsafe { r.GetGPUVirtualAddress() } } else { 0 }, filled: None }
     }
 
+    fn gpu_at(&self, base: usize, va: usize) -> (u64, u64) {
+        let offset = self.offset + (va - base) as u64;
+        (if self.gpu != 0 { self.gpu + offset } else { 0 }, (base + self.len - va) as u64)
+    }
     fn at(&self, base: usize, va: usize) -> GpuHome {
         let offset = self.offset + (va - base) as u64;
         GpuHome { resource: self.res.0.clone(), offset, gpu: if self.gpu != 0 { self.gpu + offset } else { 0 }, contiguous: (base + self.len - va) as u64 }
@@ -285,6 +289,28 @@ pub fn home_for(game: u64, access: Access) -> Option<GpuHome> {
         }
     }
     found
+}
+
+/// The draw path's lookup (vertex and index buffers, root views): the card address of game
+/// address `game` and the bytes contiguous from it, with no resource taken and no call into
+/// Direct3D 12 for a registered home (its address is kept at registration). 0 for a texture's
+/// home. The slow form (PC memory opened for the card) goes through `home_for`, counted there.
+pub fn gpu_at(game: u64, access: Access) -> Option<(u64, u64)> {
+    let va = game as usize;
+    if let Some((&b, e)) = INNER.read().unwrap().range(..=va).next_back() {
+        if va < b + e.len {
+            return Some(e.gpu_at(b, va));
+        }
+    }
+    if let Some(h) = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va < b + e.len).map(|(b, e)| {
+        if e.filled.is_some_and(|f| !f(va as u64)) {
+            UNFILLED.hit();
+        }
+        e.gpu_at(*b, va)
+    }) {
+        return Some(h);
+    }
+    home_for(game, access).map(|h| (h.gpu, h.contiguous))
 }
 
 /// The real GPU address the card reads game GPU address `game` at (the shape `rt` asks for).

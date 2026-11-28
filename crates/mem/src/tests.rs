@@ -498,6 +498,11 @@ fn a_covering_home_holds_the_whole_range_past_an_inner_one() {
     assert_eq!((whole.resource.as_raw(), whole.offset, whole.contiguous), (big.as_raw(), 0, 1 << 20));
     let part = home_covering(at as u64 + 0x100, 0x100, Access::Read).expect("the inner home");
     assert_eq!((part.resource.as_raw(), part.offset), (small.as_raw(), 0x100));
+    // The draw path's lookup answers what `home` does, inner and enclosing alike.
+    for a in [at + 0x100, at + 65536 + 0x40] {
+        let h = home(a as u64).unwrap();
+        assert_eq!(gpu_at(a as u64, Access::Read), Some((h.gpu, h.contiguous)));
+    }
     assert!(home_covering(at as u64, 2 << 20, Access::Read).is_none(), "no home holds more than the range");
     clear_home(at, 65536);
     // A texture's home is no buffer's: a small buffer in the rest of its range is the memory
