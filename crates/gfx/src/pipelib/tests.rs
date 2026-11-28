@@ -111,8 +111,11 @@ fn the_library_keys_stores_reloads_and_warms_pipelines() {
     };
     let mut s1 = stream(&root, &vs, &ps, &el, 1);
     let p1 = graphics(&mut s1, mk).unwrap();
+    let (loaded, repeats) = (LOADED.get(), REPEATS.get());
     let p2 = graphics(&mut s1.clone(), mk).unwrap();
-    assert_eq!((p1.as_raw(), made.load(std::sync::atomic::Ordering::SeqCst)), (p2.as_raw(), 1), "one real pipeline for a repeated stream");
+    assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1, "a repeat is loaded from the library, not made again");
+    assert_eq!((LOADED.get() - loaded, REPEATS.get() - repeats), (1, 1));
+    assert!(MAP.lock().unwrap().as_ref().is_none_or(|m| m.is_empty()), "a game-made pipeline is not held");
 
     // The key: stable when pointers move, new when one program byte changes.
     let k1 = graphics_key(&s1).unwrap().0;
@@ -149,6 +152,8 @@ fn the_library_keys_stores_reloads_and_warms_pipelines() {
     // rows read back from the file, one stale row (its root file gone) dropped.
     *MAP.lock().unwrap() = None;
     *ROOTS.lock().unwrap() = None;
+    // A key the game asked for already this run is not warmed into the map: a fresh run's list.
+    *WARM.lock().unwrap() = None;
     let mut rows = read_warm(&d.join("warm.tsv"));
     assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), [k1, kc], "both rows, in order of first use");
     let mut stale = rows[0].1.clone();
@@ -157,13 +162,18 @@ fn the_library_keys_stores_reloads_and_warms_pipelines() {
     let (warmed, gone) = (WARMED.get(), STALE.get());
     warm_up(&dev, rows);
     assert_eq!((WARMED.get() - warmed, STALE.get() - gone), (2, 1));
-    assert!(mapped(k1).is_some() && mapped(kc).is_some(), "both warmed into the map");
+    let held = |k| MAP.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&k));
+    assert!(held(k1) && held(kc), "both warmed into the map");
     let hits = MAP_HITS.get();
     // (The root registry was rebuilt from the warm-up's own root object; the game's root object
     // is registered again when the game makes it.)
     root_made(root.as_raw() as usize, &blob);
     let _ = graphics(&mut stream(&root, &vs2, &ps2, &el2, 1), |_| panic!("not warmed")).unwrap();
     assert!(MAP_HITS.get() > hits, "a warmed pipeline is a map hit");
+    assert!(!held(k1) && held(kc), "the first ask takes the warmed pipeline out of the map");
+    // Asked already: the warm-up keeps its rebuild out of the map.
+    warm_up(&dev, read_warm(&d.join("warm.tsv")).into_iter().filter(|r| r.0 == k1).collect());
+    assert!(!held(k1), "a pipeline the game asked for is not warmed into the map");
 
     // Another adapter's header starts a fresh library, the old file kept.
     flush();
