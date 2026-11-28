@@ -565,7 +565,14 @@ impl D3dCard {
     /// Runs a slot's list, signals, and keeps `upload` and the copies dropped meanwhile until
     /// the queue passes the value. With `wait`, every queue of the game's waits for the value
     /// before its next lists (texture levels: their home is the texture from its description).
-    fn submit(&mut self, mut s: Slot, upload: ID3D12Resource, wait: bool) -> windows::core::Result<()> {
+    fn submit(&mut self, s: Slot, upload: ID3D12Resource, wait: bool) -> windows::core::Result<()> {
+        let t = std::time::Instant::now();
+        let r = self.submit_now(s, upload, wait);
+        host::meter::count("stream: microseconds submitting copies (under the wire lock)", t.elapsed().as_micros() as u64, false);
+        r
+    }
+
+    fn submit_now(&mut self, mut s: Slot, upload: ID3D12Resource, wait: bool) -> windows::core::Result<()> {
         unsafe {
             s.list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(s.list.cast::<ID3D12CommandList>()?)]);
@@ -590,6 +597,12 @@ impl D3dCard {
         if self.pending.is_empty() {
             return;
         }
+        let t = std::time::Instant::now();
+        self.settle_now();
+        host::meter::count("stream: microseconds settling finished copies (under the wire lock)", t.elapsed().as_micros() as u64, false);
+    }
+
+    fn settle_now(&mut self) {
         let done = unsafe { self.fence.GetCompletedValue() };
         let copies = &mut self.copies;
         self.pending.retain(|&(range, at)| {
@@ -627,7 +640,14 @@ impl D3dCard {
 
     /// `len` bytes of staging, from an upload chunk (made if none has room), placed at the
     /// alignment texture footprints need.
-    fn upload_buffer(&mut self, len: u64, mut fps: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, rows: Vec<u32>) -> windows::core::Result<Upload> {
+    fn upload_buffer(&mut self, len: u64, fps: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, rows: Vec<u32>) -> windows::core::Result<Upload> {
+        let t = std::time::Instant::now();
+        let r = self.upload_buffer_now(len, fps, rows);
+        host::meter::count("stream: microseconds making uploads (under the wire lock)", t.elapsed().as_micros() as u64, false);
+        r
+    }
+
+    fn upload_buffer_now(&mut self, len: u64, mut fps: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, rows: Vec<u32>) -> windows::core::Result<Upload> {
         let n = len.max(1);
         let align = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
         let (c, start) = match self.uploads.take(n, align) {
@@ -1285,6 +1305,13 @@ impl D3dCard {
     /// Gives a reserved texture's subresource card memory if it has none (the packed levels
     /// share one piece).
     fn give_memory(&mut self, va: u64, sub: u32) -> windows::core::Result<()> {
+        let t = std::time::Instant::now();
+        let r = self.give_memory_now(va, sub);
+        host::meter::count("stream: microseconds giving tiles (heaps made, tiles mapped; under the wire lock)", t.elapsed().as_micros() as u64, false);
+        r
+    }
+
+    fn give_memory_now(&mut self, va: u64, sub: u32) -> windows::core::Result<()> {
         let t = &self.textures[&va];
         let packed = sub % t.desc.MipLevels as u32 >= t.packed.NumStandardMips as u32;
         let (start, n) = if packed {
