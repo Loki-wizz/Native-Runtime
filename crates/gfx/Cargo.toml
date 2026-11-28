@@ -8,6 +8,9 @@ publish.workspace = true
 host.workspace = true
 mem.workspace = true
 shader.workspace = true
+# The conversion engine, for a program the offline cache lacks (engine.rs: translated on the
+# pipeline workers, written into the cache).
+xlate = { path = "../xlate" }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
