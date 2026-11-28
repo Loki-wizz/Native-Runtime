@@ -73,6 +73,27 @@ pub struct Structured {
     /// mask, `WaveActiveBallot` of the thread's bit (a bit count is WaveActiveCountBits, the
     /// first set bit the first such lane).
     pub mask_data: std::collections::BTreeSet<(usize, u32)>,
+    /// Which of the structurer's limits were reached, counted (none of them is silent).
+    pub caps: Caps,
+}
+
+/// The structurer's limits and how often each was met for one program.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Caps {
+    /// Seeds whose wave runs ended and were compared lane for lane.
+    pub seeds_compared: u32,
+    /// Seeds whose wave run reached the 60,000-step cap (not compared).
+    pub seeds_capped: u32,
+    /// Structuring rounds (a round merges active and inactive copies where they must meet).
+    pub rounds: u32,
+    /// Past the round cap (4 for cycles, 8 for votes) every instruction was decided at run
+    /// time (`Act::Run` everywhere).
+    pub all_run: bool,
+    /// Instructions the tree runs as `Act::Run` (the thread's bit decided at run time).
+    pub run_instructions: u32,
+    /// Searches for "the thread stays off until the branch target" cut at 4,000 steps (a wave
+    /// test was taken instead).
+    pub skip_searches_cut: u32,
 }
 
 /// Why a program is not structured, by name, and where.
