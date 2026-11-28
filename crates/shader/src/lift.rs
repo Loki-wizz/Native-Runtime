@@ -3230,7 +3230,10 @@ fn mask_op(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     use crate::structure::ops;
     let name = i.name().unwrap();
     let w = ops::wide(i);
-    if w != c.w64 {
+    // Lane G: a 32-bit compare of a copied lane scc (one bit per thread) is not a mask op of
+    // the other width.
+    let scc_cmp = i.enc == Enc::Sopc && [ops::ssrc0(i), ops::ssrc1(i)].iter().any(|r| c.gl.scc_copies.contains(r));
+    if w != c.w64 && !scc_cmp {
         return refuse(format!("{name}: a lane-mask op of the other wave width"));
     }
     let (s0, s1) = (ops::ssrc0(i), ops::ssrc1(i));
@@ -3415,6 +3418,9 @@ fn tinst(c: &mut Ctx, code: &[Inst], k: usize, act: crate::structure::Act, stage
     let lane_copy = c.lane_scc.contains(&k) && i.enc == Enc::Sop1;
     if lane_copy {
         let d = ops::sdst(i).unwrap();
+        if stage == NGG {
+            return mesh::scc_copy(c, d);
+        }
         set_mask(c, d)?;
         writeln!(c.body, "    m{d} = scc_l;").unwrap();
         return Ok(());

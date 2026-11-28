@@ -164,6 +164,26 @@ pub(super) fn mask_const(code: u32) -> Option<String> {
     (129..=192).contains(&code).then(|| format!("((gi & 63u) < 32u && ((({}u) >> (gi & 63u)) & 1u) != 0u)", code - 128))
 }
 
+/// `s_mov_b32 sD, scc` of a lane test's scc (the structurer's lane_scc): this thread's bit, a
+/// single register (not a 64-lane pair), kept as `m{D}`; a compare of it with 0 gives the bit
+/// back (mask_op).
+pub(super) fn scc_copy(c: &mut Ctx, d: u32) -> Result<(), String> {
+    if d >= 104 {
+        return refuse(format!("a lane scc copied into s{d}"));
+    }
+    clobber(c, d)?;
+    c.written_s.remove(&d);
+    if c.masks.insert(d) {
+        let decl = format!("    bool m{d} = false;");
+        if !c.pre.contains(&decl) {
+            writeln!(c.pre, "{decl}").unwrap();
+        }
+    }
+    c.gl.scc_copies.insert(d);
+    writeln!(c.body, "    m{d} = scc_l;").unwrap();
+    Ok(())
+}
+
 /// LDS instructions.
 pub(super) fn ds(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let (t, w) = group::lds(i, &mut |v| c.src(256 + v, None))?;
