@@ -34,6 +34,8 @@ use tree::*;
 mod stage;
 use stage::*;
 mod prelude;
+/// Lane G: descriptor forms built in scalar registers (G13).
+mod views;
 use prelude::*;
 
 pub const PIXEL: u32 = 0;
@@ -608,6 +610,8 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     let numthreads = match p.stage {
         PIXEL => { pixel_prologue(&mut c, env, &code, weights_ok)?; None }
         VERTEX => { vertex_prologue(&mut c, env, &code)?; None }
+        // Lane G: the mesh stage's launch registers are set where its tree is cut (ngg::mesh).
+        NGG => None,
         _ => Some(compute_prologue(&mut c, p, env)?),
     };
     if p.stage == NGG {
