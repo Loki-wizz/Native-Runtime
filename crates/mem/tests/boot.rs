@@ -175,7 +175,7 @@ fn the_boot_sequence_is_answered_without_a_stop() {
     // The device resource the game lays over the graphics heap's last three parts (exe: X-416):
     // one home, the heap's pages laid out in one section by address, so no split.
     let (gh, p2, end) = (v("gh"), v("p2"), v("p4") + size("p4"));
-    assert!(matches!(mem::resource_made(p2 as u64, (end - p2) as u64, Default::default()), mem::ResourceHome::InPlace));
+    assert!(matches!(mem::resource_made(p2 as u64, (end - p2) as u64, Default::default()), mem::ResourceHome::PcMemory));
     assert!(mem::resource_spans(p2 as u64, (end - p2) as u64).is_none(), "one home: not split");
     let (sec, off) = mem::page_at(p2).expect("p2 mapped");
     assert_eq!(off as usize, p2 - gh);

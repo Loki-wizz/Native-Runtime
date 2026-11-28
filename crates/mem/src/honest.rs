@@ -61,6 +61,7 @@ mod tests {
     /// The check can fire: PC memory reads fast.
     #[test]
     fn pc_memory_reads_fast() {
+    let _serial = crate::serial();
         let v = vec![1u64; super::SAMPLE / 8];
         let r = super::read_rate(v.as_ptr() as usize, super::SAMPLE);
         assert!(r > super::FAST, "{r} MB/s");
