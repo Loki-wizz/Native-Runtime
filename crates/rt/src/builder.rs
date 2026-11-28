@@ -199,7 +199,9 @@ unsafe fn buffer(dev: &ID3D12Device5, hp: &D3D12_HEAP_PROPERTIES, size: u64, uav
         host::log!("rt: buffer of {size} bytes refused by the device: {e}");
         host::stop!("rt: the device refused a buffer");
     }
-    r.unwrap()
+    let r = r.unwrap();
+    mem::ledger::resource("rt: acceleration structures and scratch", &r);
+    r
 }
 
 unsafe fn mapped(dev: &ID3D12Device5, hp: &D3D12_HEAP_PROPERTIES, size: u64, uav: bool, state: D3D12_RESOURCE_STATES) -> Mapped {

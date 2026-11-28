@@ -717,6 +717,10 @@ impl ListState {
     pub(crate) fn table(&mut self, param: u32, h: u64) {
         self.tables.insert(param, h);
     }
+    /// The game handle of the table the title bound at root parameter `param`.
+    pub(crate) fn table_of(&self, param: u32) -> Option<u64> {
+        self.tables.get(&param).copied()
+    }
     pub(crate) fn constants(&mut self, param: u32, n: u32, src: *const u32, off: u32) {
         let v = self.consts.entry(param).or_default();
         let end = (off + n) as usize;
