@@ -22,8 +22,8 @@
 //! - **The warm-up**, at device creation: workers (cores − 2, idle priority) rebuild every row of
 //!   the last run's `warm.tsv`. Each is loaded from the library, or made and stored there, then put
 //!   in the map. A row whose root or program file is gone is dropped as stale.
-//! - **The switch**: `VICTORY_PIPELINE_CACHE=off` uses no files and does no warm-up; the map
-//!   still counts.
+//! - **The switch**: `VICTORY_PIPELINE_CACHE=off`: pipelib does nothing (no files, no warm-up,
+//!   no keys or counts); every pipeline is made directly.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -119,6 +119,9 @@ static ROOTS: Mutex<Option<HashMap<usize, u128>>> = Mutex::new(None);
 /// and keep the blob for the warm-up.
 pub(crate) fn root_made(real: usize, blob: &[u8]) -> u128 {
     let k = hash(blob);
+    if !files_on() {
+        return k;
+    }
     ROOTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(real, k);
     if files_on() {
         write_once(&dir().join("roots").join(format!("{}.bin", hex(k))), blob);
@@ -348,6 +351,9 @@ fn store(key: u128, p: &ID3D12PipelineState) {
 /// and the converted programs in place): from the map, the library, or `make` (then stored).
 pub(crate) fn graphics(stream: &mut [u8], make: impl FnOnce(&D3D12_PIPELINE_STATE_STREAM_DESC) -> windows::core::Result<ID3D12PipelineState>) -> windows::core::Result<ID3D12PipelineState> {
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: stream.len(), pPipelineStateSubobjectStream: stream.as_mut_ptr() as *mut _ };
+    if !files_on() {
+        return make(&desc);
+    }
     let Some((key, row, programs)) = graphics_key(stream) else {
         UNKEYED.hit();
         return make(&desc);
@@ -376,6 +382,9 @@ pub(crate) fn graphics(stream: &mut [u8], make: impl FnOnce(&D3D12_PIPELINE_STAT
 /// A compute pipeline (slot 62's standard description, `cs` its converted program): from the
 /// map, the library, or `make` (then stored).
 pub(crate) fn compute(desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC, cs: &[u8], make: impl FnOnce(&D3D12_COMPUTE_PIPELINE_STATE_DESC) -> windows::core::Result<ID3D12PipelineState>) -> windows::core::Result<ID3D12PipelineState> {
+    if !files_on() {
+        return make(desc);
+    }
     let real = desc.pRootSignature.as_ref().map_or(0, |r| r.as_raw() as usize);
     let Some(root) = root_of(real) else {
         UNKEYED.hit();
