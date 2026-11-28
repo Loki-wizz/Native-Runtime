@@ -212,16 +212,25 @@ pub fn opaque_ranges(code: &[Inst]) -> Vec<(u32, u32)> {
 /// order): the region's scalar or mask outputs, which lane A's opaque regions must be told of
 /// (masks) or which must be dead. A first reading: control flow after the region is not
 /// followed, so lane A's check is the proof.
-pub fn region_scalar_outputs(code: &[Inst], (first, last): (u32, u32)) -> Vec<Reg> {
-    let written: BTreeSet<Reg> = code.iter().filter(|i| (first..=last).contains(&i.off)).filter_map(dest).filter(|&r| r < V).collect();
+pub fn region_scalar_outputs(code: &[Inst], range: (u32, u32)) -> Vec<Reg> {
+    region_outputs(code, range).into_iter().filter(|&r| r < V).collect()
+}
+
+/// Every register (scalar, mask, vector as V+n) a region writes that later code reads before
+/// writing it again, in program order (the same first reading as `region_scalar_outputs`).
+pub fn region_outputs(code: &[Inst], (first, last): (u32, u32)) -> Vec<Reg> {
+    // Every register each instruction reads and writes, wide loads and implicit vcc included.
+    use crate::structure::regs::regs;
+    let written: BTreeSet<Reg> = code.iter().filter(|i| (first..=last).contains(&i.off)).flat_map(|i| regs(i).1).collect();
     written
         .into_iter()
         .filter(|&r| {
             for i in code.iter().filter(|i| i.off > last) {
-                if sources(i).contains(&r) || (r == 106 && cndmask(i).is_some()) {
+                let (rd, wr) = regs(i);
+                if rd.contains(&r) {
                     return true;
                 }
-                if dest(i) == Some(r) {
+                if wr.contains(&r) {
                     return false;
                 }
             }
@@ -459,7 +468,7 @@ mod tests {
                 eprintln!("walk region {k} loop {:#x}..={:#x} set-up {setup:x?} stack-only {alone}", span.0, span.1);
                 let at = code.iter().position(|i| i.off == span.1).unwrap_or(0);
                 if let Some(r) = opaque_ranges(&code).into_iter().find(|r| r.0 == span.0) {
-                    eprintln!("  opaque range {:#x}-{:#x} scalar outputs {:?}", r.0, r.1, region_scalar_outputs(&code, r));
+                    eprintln!("  opaque range {:#x}-{:#x} outputs {:?}", r.0, r.1, region_outputs(&code, r).iter().map(|&x| emit::name(x)).collect::<Vec<_>>());
                 }
                 let around: Vec<String> = code[at.saturating_sub(2)..(at + 5).min(code.len())].iter().map(|i| format!("{:x} {} d{} s{}", i.off, i.name().unwrap_or("?"), i.f(22, 16), i.f(7, 0))).collect();
                 eprintln!("  at its end: {around:?}");
@@ -477,9 +486,11 @@ mod tests {
                 let (_, code) = progs.iter().find(|(x, _)| x == k).unwrap();
                 println!("range {at}");
                 for i in code.iter().filter(|i| (h(a)..=h(b)).contains(&i.off)) {
+                    // WALK_OPS_REGS=1: the destination and sources too (registers: v as 256+n).
+                    let regs = if std::env::var_os("WALK_OPS_REGS").is_some() { format!(" d {:?} s {:?}", dest(i), sources(i)) } else { String::new() };
                     match i.lit {
-                        Some(l) => println!("{:x} {} lit {l:#x}", i.off, i.name().unwrap_or("?")),
-                        None => println!("{:x} {}", i.off, i.name().unwrap_or("?")),
+                        Some(l) => println!("{:x} {} lit {l:#x}{regs}", i.off, i.name().unwrap_or("?")),
+                        None => println!("{:x} {}{regs}", i.off, i.name().unwrap_or("?")),
                     }
                 }
             }
