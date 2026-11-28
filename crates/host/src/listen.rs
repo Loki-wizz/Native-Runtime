@@ -586,8 +586,13 @@ mod tests {
         let f = listen("test table", 7, add as *const () as usize);
         assert_ne!(f, add as *const () as usize, "a thunk in front");
         let g: unsafe extern "system" fn(u64, u64, u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(f) };
+        // One call site, so one (table, slot, caller) row even when an optimized profile unrolls the loop.
+        #[inline(never)]
+        fn call(g: unsafe extern "system" fn(u64, u64, u64, u64, u64, u64) -> u64) -> u64 {
+            unsafe { std::hint::black_box(g)(1, 2, 3, 4, 5, 6) }
+        }
         for _ in 0..3 {
-            assert_eq!(unsafe { g(1, 2, 3, 4, 5, 6) }, 654_321);
+            assert_eq!(call(g), 654_321);
         }
         write();
         let text = std::fs::read_to_string(file()).unwrap();

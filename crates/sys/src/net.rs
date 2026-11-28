@@ -122,6 +122,54 @@ pub(crate) unsafe extern "system" fn handle_open(_this: usize, out: *mut usize) 
 }
 pub(crate) unsafe extern "system" fn handle_close(_this: usize, _h: usize) {}
 
+// 1b339674 slot 3 (user handle, out handle): a failure stops the game (its error path does not
+// return); a handle of ours (exe: read by lane B, to be validated (B-11)).
+pub(crate) unsafe extern "system" fn user_handle(_this: usize, _user: usize, out: *mut usize) -> i32 {
+    put(out, &DEFERRAL as *const u8 as usize)
+}
+
+/// XSystemAnalyticsInfo: OS version, hosting OS version (each four u16: major, minor, build,
+/// revision), family and form (64 bytes each).
+#[repr(C)]
+pub(crate) struct AnalyticsInfo {
+    os: [u16; 4],
+    host: [u16; 4],
+    family: [u8; 64],
+    form: [u8; 64],
+}
+/// The version reported (exe: read by lane B, to be validated (B-11)). The game compares it at
+/// device creation: a newer one turns on a console device feature through device slot 49, which
+/// the PC device does not have. This is the newest version that does not ask for it: a forced gap,
+/// named.
+const OS_VERSION: [u16; 4] = [10, 0, 26100, 9627];
+fn text64(t: &str) -> [u8; 64] {
+    let mut b = [0u8; 64];
+    b[..t.len()].copy_from_slice(t.as_bytes());
+    b
+}
+// b884675d slot 3: XSystemGetAnalyticsInfo, returned by value (the caller's buffer comes first
+// and comes back); also sent as telemetry, which goes nowhere.
+pub(crate) unsafe extern "system" fn analytics_info(_this: usize, out: *mut AnalyticsInfo) -> *mut AnalyticsInfo {
+    if !out.is_null() {
+        out.write(AnalyticsInfo { os: OS_VERSION, host: OS_VERSION, family: text64("Windows.Xbox"), form: text64("Xbox Series X") });
+    }
+    out
+}
+
+// 22e672d7 slot 5 (user, 252-byte status): the game keeps only whether it succeeded; nothing is
+// broadcasting or capturing (exe: read by lane B, to be validated (B-11)).
+pub(crate) unsafe extern "system" fn capture_status(_this: usize, _user: usize, _status: *mut u8) -> i32 {
+    S_OK
+}
+
+const E_NOT_SUPPORTED: i32 = 0x8007_0032u32 as i32;
+// eaf669df slots 7, 8, 17, 18, 19: the console's package service, which a PC install has none of.
+// The begins (7, 17) fail and the game takes its own logged failure path; their results are then
+// never asked for (exe: read by lane B, to be validated (B-11)).
+pub(crate) unsafe extern "system" fn package_service(_this: usize) -> i32 {
+    E_NOT_SUPPORTED
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +192,9 @@ mod tests {
             assert_eq!(space_info(0, &mut s), S_OK);
             assert!(s.available > 0 && s.total >= s.available);
             assert!(feature_available(0, 10) && feature_available(0, 20));
+            let mut a = std::mem::zeroed::<AnalyticsInfo>();
+            assert_eq!(analytics_info(0, &mut a), &mut a as *mut _);
+            assert_eq!((std::mem::size_of::<AnalyticsInfo>(), a.os, &a.form[..13]), (0x90, [10, 0, 26100, 9627], &b"Xbox Series X"[..]));
         }
     }
 }
