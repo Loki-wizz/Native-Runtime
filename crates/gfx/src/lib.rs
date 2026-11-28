@@ -24,6 +24,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW, GWL_STYLE, WS_CAPTION};
 
 mod draw;
+mod viewcache;
 mod indirect;
 mod present;
 mod programs;
@@ -115,6 +116,9 @@ unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D1
         DEBUG_OOM.hit();
         return;
     }
+    if bad && text.contains("Device removal") {
+        removal_report();
+    }
     if bad && !EXPECTED.get() {
         host::stop!("gfx: a debug-layer error (the d3d12 ERROR line before)");
     }
@@ -167,11 +171,44 @@ fn step<T>(what: &str, f: impl FnOnce() -> windows::core::Result<T>) -> windows:
     r
 }
 
+/// A device removal in a diag build: every list the card had not finished, by name, with how
+/// far it got and the operations around that point (D3D12_AUTO_BREADCRUMB_OP numbers).
+fn removal_report() {
+    let Some(d) = device().and_then(|d| d.cast::<ID3D12DeviceRemovedExtendedData>().ok()) else { return };
+    unsafe {
+        if let Ok(out) = d.GetAutoBreadcrumbsOutput() {
+            let mut n = out.pHeadAutoBreadcrumbNode;
+            while !n.is_null() {
+                let node = &*n;
+                let (count, last) = (node.BreadcrumbCount as usize, if node.pLastBreadcrumbValue.is_null() { 0 } else { *node.pLastBreadcrumbValue as usize });
+                if last < count && !node.pCommandHistory.is_null() {
+                    let ops = std::slice::from_raw_parts(node.pCommandHistory, count);
+                    let name = |p: windows::core::PCWSTR| if p.is_null() { String::new() } else { p.to_string().unwrap_or_default() };
+                    let near: Vec<i32> = ops[last.saturating_sub(4)..(last + 3).min(count)].iter().map(|o| o.0).collect();
+                    host::log!("gfx: removed while list '{}' on queue '{}' had finished {last} of {count} operations; operations {}.. are {near:?}", name(node.pCommandListDebugNameW), name(node.pCommandQueueDebugNameW), last.saturating_sub(4));
+                }
+                n = node.pNext;
+            }
+        }
+        if let Ok(pf) = d.GetPageFaultAllocationOutput() {
+            host::log!("gfx: removal page fault at card address {:#x}", pf.PageFaultVA);
+        }
+    }
+}
+
 fn make_device() -> windows::core::Result<ID3D12Device> {
     unsafe {
         // Diag builds and tests: the debug layer, its messages into our log (PLAN 16 A).
         // `VICTORY_DEBUG_LAYER=0` leaves it off (for isolating a failure).
         if cfg!(debug_assertions) && std::env::var("VICTORY_DEBUG_LAYER").as_deref() != Ok("0") {
+            // The card's own record of what it was executing, read if the device is removed.
+            let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
+            if D3D12GetDebugInterface(&mut dred).is_ok() {
+                if let Some(s) = dred {
+                    s.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                    s.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                }
+            }
             let mut debug: Option<ID3D12Debug> = None;
             match step("debug interface", || D3D12GetDebugInterface(&mut debug)) {
                 Ok(()) => {
@@ -382,6 +419,8 @@ struct Pre {
     stamps: Mutex<Option<stamps::Stamps>>,
     /// Heaps: the game address of a placed view heap (0: an ordinary heap).
     placed: AtomicUsize,
+    /// Ordinary heaps: the memory of the game's processor handles (X-548; 0: none).
+    shadow: AtomicUsize,
     /// Resources made at a game address (slot 133): that address, told to `mem` at release.
     at: AtomicU64,
     /// Textures `stream` made for a streamed address (slot 133): only stream writes them, and they
@@ -1018,10 +1057,23 @@ unsafe extern "system" fn dev_create_heap(this: *mut c_void, desc: *const D3D12_
         if d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && d.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE {
             let _ = SAMPLERS.compare_exchange(std::ptr::null_mut(), h.as_raw(), AcqRel, Acquire);
         }
-        let start = unsafe { h.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        let real_start = unsafe { h.GetCPUDescriptorHandleForHeapStart() }.ptr;
         let real = unsafe { dev.GetDescriptorHandleIncrementSize(d.Type) } as usize;
         let step = game_step(d.Type, real);
-        HEAPS.lock().unwrap().push(Range { start, end: start + step * d.NumDescriptors as usize, step, real });
+        // exe: X-548, X-549. The game threads its own free list through the heap's processor
+        // memory (a u32 in each free slot), so its handles are memory of its own: gfx gives it
+        // that memory and turns its handles into the driver's (opaque) ones at each use.
+        let bytes = step * d.NumDescriptors as usize;
+        let start = unsafe { windows::Win32::System::Memory::VirtualAlloc(None, bytes, windows::Win32::System::Memory::MEM_RESERVE | windows::Win32::System::Memory::MEM_COMMIT, windows::Win32::System::Memory::PAGE_READWRITE) } as usize;
+        if start == 0 {
+            host::stop!("gfx: no memory for a descriptor heap's game handles");
+        }
+        HEAPS.lock().unwrap().push(Range { start, end: start + bytes, step, real, real_start });
+        let hr = unsafe { give(Kind::Heap, r.clone(), out, "a descriptor heap") };
+        if hr.is_ok() {
+            pre(unsafe { *out }).shadow.store(start, Relaxed);
+        }
+        return hr;
     }
     unsafe { give(Kind::Heap, r, out, "a descriptor heap") }
 }
@@ -1102,7 +1154,10 @@ unsafe extern "system" fn dev_create_root_signature(this: *mut c_void, node: u32
 /// A descriptor heap the game made through us (slot 14): its real start, the end of its game
 /// handles, the game's step and the real one.
 struct Range {
+    /// The game's handles: memory of its own (X-548) from `start` to `end`.
     start: usize,
+    /// The driver's first handle.
+    real_start: usize,
     end: usize,
     step: usize,
     real: usize,
@@ -1111,7 +1166,7 @@ static HEAPS: Mutex<Vec<Range>> = Mutex::new(Vec::new());
 
 /// The real handle behind a game handle in one of our ordinary heaps.
 pub(crate) fn in_heaps(h: usize) -> Option<usize> {
-    HEAPS.lock().unwrap().iter().find(|r| (r.start..r.end).contains(&h)).map(|r| r.start + (h - r.start) / r.step * r.real)
+    HEAPS.lock().unwrap().iter().find(|r| (r.start..r.end).contains(&h)).map(|r| r.real_start + (h - r.start) / r.step * r.real)
 }
 
 // exe: C-01#8
@@ -1199,7 +1254,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     if addr == 0 {
         views::set_remainder(game, 0);
         views::set_facts(game, [0; FACT_WORDS]);
-        return unsafe { dev.CreateShaderResourceView(None, Some(&raw(0, 0)), h) };
+        return viewcache::srv(&dev, std::ptr::null_mut(), Some(&raw(0, 0)), h);
     }
     // exe: X-416. Constants in the graphics heap stay at the game's offsets in its one home (lane
     // B): shaders address that buffer by view offset, so no ring place of their own.
@@ -1223,7 +1278,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     views::set_remainder(game, rem);
     views::set_facts(game, [3, 4, bytes.div_ceil(4), bytes, 0, 0x1688, 1, 0]);
     let d = raw((home.offset - rem as u64) / 4, (rem + bytes).div_ceil(4).max(1));
-    unsafe { dev.CreateShaderResourceView(&home.resource, Some(&d), h) };
+    viewcache::srv(&dev, home.resource.as_raw(), Some(&d), h);
 }
 
 unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
@@ -1235,19 +1290,19 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
     let _shown = Shown(h.ptr);
     let h = dest(h);
     unsafe {
-        let (v, r) = pc::<ID3D12Device>(this);
+        let dev = typed::<ID3D12Device>(this);
         if !desc.is_null() && (*desc).ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
             if res.is_null() {
-                return (v.CreateShaderResourceView)(r, res, &raw_srv(0, 0), h);
+                return viewcache::srv(dev, res, Some(&raw_srv(0, 0)), h);
             }
             let b = (*desc).Anonymous.Buffer;
             let elem = srv_elem(&*desc);
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
             set_view_remainder(game, rem);
-            return (v.CreateShaderResourceView)(r, real, &raw_srv(first, n), h);
+            return viewcache::srv(dev, real, Some(&raw_srv(first, n)), h);
         }
-        (v.CreateShaderResourceView)(r, real_of(res), desc, h)
+        viewcache::srv(dev, real_of(res), desc.as_ref(), h)
     }
 }
 unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
@@ -1259,13 +1314,13 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
     let _shown = Shown(h.ptr);
     let h = dest(h);
     unsafe {
-        let (v, r) = pc::<ID3D12Device>(this);
+        let dev = typed::<ID3D12Device>(this);
         if is_split(counter) {
             host::stop!("gfx: a view counter in a split resource");
         }
         if !desc.is_null() && (*desc).ViewDimension == D3D12_UAV_DIMENSION_BUFFER {
             if res.is_null() {
-                return (v.CreateUnorderedAccessView)(r, res, std::ptr::null_mut(), &raw_uav(0, 0), h);
+                return viewcache::uav(dev, res, std::ptr::null_mut(), Some(&raw_uav(0, 0)), h);
             }
             if !counter.is_null() {
                 host::stop!("gfx: a buffer view with a counter (a raw view has none)");
@@ -1275,9 +1330,9 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
             set_view_remainder(game, rem);
-            return (v.CreateUnorderedAccessView)(r, real, std::ptr::null_mut(), &raw_uav(first, n), h);
+            return viewcache::uav(dev, real, std::ptr::null_mut(), Some(&raw_uav(first, n)), h);
         }
-        (v.CreateUnorderedAccessView)(r, real_of(res), real_of(counter), desc, h)
+        viewcache::uav(dev, real_of(res), real_of(counter), desc.as_ref(), h)
     }
 }
 unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_RENDER_TARGET_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
@@ -1941,10 +1996,10 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
             let elem = srv_elem(&v);
             let (first, n, rem) = raw_span(home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem), b.NumElements as u64 * elem);
             set_view_remainder(game, rem);
-            unsafe { dev.CreateShaderResourceView(&home.resource, Some(&raw_srv(first, n)), h) }
+            viewcache::srv(dev, home.resource.as_raw(), Some(&raw_srv(first, n)), h)
         }
-        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, false, addr) => unsafe { dev.CreateShaderResourceView(&t, Some(&v), h) },
-        _ => unsafe { dev.CreateShaderResourceView(None, Some(&D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format(v.Format), ..v }), h) },
+        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, false, addr) => viewcache::srv(dev, t.as_raw(), Some(&v), h),
+        _ => viewcache::srv(dev, std::ptr::null_mut(), Some(&D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format(v.Format), ..v }), h),
     }
 }
 
@@ -1974,10 +2029,10 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             let elem = uav_elem(&v);
             let (first, n, rem) = raw_span(home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem), b.NumElements as u64 * elem);
             set_view_remainder(game, rem);
-            unsafe { dev.CreateUnorderedAccessView(&home.resource, None, Some(&raw_uav(first, n)), h) }
+            viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&raw_uav(first, n)), h)
         }
-        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, true, addr) => unsafe { dev.CreateUnorderedAccessView(&t, None, Some(&v), h) },
-        _ => unsafe { dev.CreateUnorderedAccessView(None, None, Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(v.Format), ..v }), h) },
+        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, true, addr) => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
+        _ => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(v.Format), ..v }), h),
     }
 }
 
@@ -2311,6 +2366,11 @@ unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, _x: us
     let s = &mut pages.last_mut().unwrap().1;
     let i = s.outs.len() as u32;
     s.outs.push(at);
+    // `VICTORY_SLOT72=0`: record nothing on the list (for isolating a card hang; the value delivered is then 0).
+    static OFF: OnceLock<bool> = OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("VICTORY_SLOT72").as_deref() == Ok("0")) {
+        return S_OK;
+    }
     unsafe {
         (v.EndQuery)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, i);
         (v.ResolveQueryData)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, i, 1, s.back.as_raw(), i as u64 * 8);
@@ -2493,6 +2553,12 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
         _ => None,
     };
     let mut is_streamed = streamed.is_some();
+    // A texture the card never writes (no target or unordered flag) gets its bytes from the
+    // processor through stream's copy queue (written and mapped textures) or from copies: it
+    // stays in the common layout, and the game's barriers on it are dropped, as for streamed ones.
+    let cpu_fed = d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && d.Flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0;
+    let layout = if cpu_fed { D3D12_BARRIER_LAYOUT_COMMON } else { layout };
+    is_streamed |= cpu_fed;
     let hr = match streamed {
         Some(t) => {
             STREAMED.hit();
@@ -2537,12 +2603,6 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             None if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && mem::home(va).is_some() => {
                 IN_PLACE_TEXTURES.hit();
                 let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                // One the card never writes (no target or unordered flag) gets its bytes only from
-                // the processor, through stream's copies (a mapped texture): like a streamed one it
-                // stays in the common layout, and the game's barriers on it are dropped.
-                let gpu_written = d.Flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0;
-                let layout = if gpu_written { layout } else { D3D12_BARRIER_LAYOUT_COMMON };
-                is_streamed |= !gpu_written;
                 let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
                 if hr.is_ok() {
                     mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
@@ -2897,7 +2957,10 @@ unsafe extern "system" fn heap_cpu_start(this: *mut c_void) -> usize {
     if placed != 0 {
         return placed;
     }
-    unsafe { typed::<ID3D12DescriptorHeap>(this).GetCPUDescriptorHandleForHeapStart().ptr }
+    match pre(this).shadow.load(Relaxed) {
+        0 => unsafe { typed::<ID3D12DescriptorHeap>(this).GetCPUDescriptorHandleForHeapStart().ptr },
+        s => s,
+    }
 }
 unsafe extern "system" fn heap_gpu_start(this: *mut c_void) -> u64 {
     let _ours = crate::ours();

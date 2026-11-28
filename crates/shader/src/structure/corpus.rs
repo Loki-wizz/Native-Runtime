@@ -13,10 +13,16 @@ pub fn programs(compute: bool) -> Vec<(String, Program, Vec<Inst>)> {
         eprintln!("skipped: no programs at {}", dir.display());
         return Vec::new();
     };
+    // STRUCTURE_KEYS=<file>: only the keys listed there (one per line), any stage.
+    let keys: Option<std::collections::HashSet<String>> = std::env::var("STRUCTURE_KEYS").ok().map(|f| std::fs::read_to_string(f).unwrap().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect());
+    let compute = compute && keys.is_none();
     let mut out = Vec::new();
     for e in rd.flatten() {
         let p = e.path();
         if p.extension().is_none_or(|x| x != "prog") {
+            continue;
+        }
+        if keys.as_ref().is_some_and(|k| !k.contains(&*p.file_stem().unwrap().to_string_lossy())) {
             continue;
         }
         let Ok(prog) = Program::from_bytes(&std::fs::read(&p).unwrap()) else { continue };
@@ -128,6 +134,7 @@ fn one() {
                     println!("TREE {:?}", st.body);
                     println!("LANE_SCC {:?}", st.lane_scc);
                     println!("VOTES {:?}", st.wave_votes);
+                    println!("MASK_DATA {:?}", st.mask_data);
                 }
             }
             if let Ok(f) = std::env::var("STRUCTURE_TESTS") {
@@ -172,7 +179,8 @@ fn trees_match_the_wave() {
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(16);
     std::thread::scope(|sc| {
         for _ in 0..threads {
-            sc.spawn(|| loop {
+            // Deep trees recurse deeply: a big stack per thread.
+            std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(sc, || loop {
                 let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some((key, prog, code)) = ps.get(k) else { break };
                 let f = facts(code);
@@ -189,7 +197,8 @@ fn trees_match_the_wave() {
                 if k % 200 == 0 {
                     eprintln!("{k} of {}", ps.len());
                 }
-            });
+            })
+            .unwrap();
         }
     });
     let mut rs = results.into_inner().unwrap();
