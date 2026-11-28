@@ -166,6 +166,16 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
         host::meter::count("gfx: pipelines with a program missing", 1, false);
         return Err(record(n, &lacks, None));
     }
+    // Every enum field the PC takes from a fixed set (pcrange); a rect-list pipeline is made as a
+    // triangle one.
+    if let Err(why) = crate::pcrange::stream(&mut s, &elems.iter().map(|e| e.2).collect::<Vec<_>>()) {
+        host::log!("gfx: pipeline {n}: {why}");
+        if !skip_missing() {
+            host::stop!("gfx: a pipeline with a value the PC lacks");
+        }
+        REFUSED_PIPELINES.hit();
+        return Err(record(n, &all, Some(why)));
+    }
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: s.len(), pPipelineStateSubobjectStream: s.as_mut_ptr() as *mut _ };
     let dev2: ID3D12Device2 = dev.cast().unwrap_or_else(|_| host::stop!("gfx: the device has no pipeline streams (ID3D12Device2)"));
     match crate::errors_expected(|| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(&desc) }) {

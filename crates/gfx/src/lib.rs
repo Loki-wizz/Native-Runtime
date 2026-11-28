@@ -28,6 +28,7 @@ mod viewcache;
 mod indirect;
 mod pipelib;
 mod present;
+mod pcrange;
 mod programs;
 mod roots;
 mod stamps;
@@ -1729,7 +1730,8 @@ unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, de
     let h = dest(h);
     unsafe {
         let (v, r) = pc::<ID3D12Device>(this);
-        (v.CreateRenderTargetView)(r, real_of(res), desc, h)
+        let d = desc.as_ref().map(|d| D3D12_RENDER_TARGET_VIEW_DESC { Format: pcrange::format(d.Format, "a render-target view"), ..*d });
+        (v.CreateRenderTargetView)(r, real_of(res), d.as_ref().map_or(std::ptr::null(), |d| d as *const _), h)
     }
 }
 unsafe extern "system" fn dev_create_dsv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_DEPTH_STENCIL_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
@@ -1739,7 +1741,8 @@ unsafe extern "system" fn dev_create_dsv(this: *mut c_void, res: *mut c_void, de
     let h = dest(h);
     unsafe {
         let (v, r) = pc::<ID3D12Device>(this);
-        (v.CreateDepthStencilView)(r, real_of(res), desc, h)
+        let d = desc.as_ref().map(|d| D3D12_DEPTH_STENCIL_VIEW_DESC { Format: pcrange::format(d.Format, "a depth-stencil view"), ..*d });
+        (v.CreateDepthStencilView)(r, real_of(res), d.as_ref().map_or(std::ptr::null(), |d| d as *const _), h)
     }
 }
 // exe: C-01#14
@@ -1879,7 +1882,7 @@ fn console_sampler(c: *const u8) -> D3D12_SAMPLER_DESC {
         AddressW: mode(0x20),
         MipLODBias: f(0x30),
         MaxAnisotropy: u(0x34).clamp(1, 16),
-        ComparisonFunc: D3D12_COMPARISON_FUNC(cmp as i32),
+        ComparisonFunc: pcrange::comparison(cmp),
         BorderColor: [f(0x44), f(0x48), f(0x4c), f(0x50)],
         MinLOD: f(0x24),
         MaxLOD: f(0x28),
@@ -2027,7 +2030,7 @@ fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
             }
         }
     }
-    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(flags), Layout: pc_layout(d.Dimension, d.Layout), ..*d }
+    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(flags), Layout: pc_layout(d.Dimension, d.Layout), Format: pcrange::format(d.Format, "a resource"), ..*d }
 }
 
 /// What this card allows each format, asked once per format (CheckFeatureSupport).
@@ -3117,6 +3120,7 @@ unsafe extern "system" fn dev_create_query_heap(this: *mut c_void, desc: *const 
     note(Kind::QueryHeap, riid);
     let mut d = unsafe { *desc };
     d.NodeMask = 0;
+    d.Type = pcrange::query_heap_type(d.Type);
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if first(&N, 16) {
         host::log!("gfx: query heap of type {} with {} queries", d.Type.0, d.Count);
@@ -3645,6 +3649,7 @@ unsafe extern "system" fn list_index_buffer(this: *mut c_void, v: *const D3D12_I
     let real = (!v.is_null()).then(|| {
         let mut d = unsafe { *v };
         d.BufferLocation = card_address(d.BufferLocation);
+        d.Format = pcrange::format(d.Format, "an index buffer");
         d
     });
     unsafe {
@@ -3931,15 +3936,11 @@ unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void
         (v.CopyResource)(r, real_of(dst), real_of(src))
     }
 }
-/// The console's rect list (D3D_PRIMITIVE_TOPOLOGY_RECTLIST, an Xbox extension): three corners
-/// per rect, the hardware makes the fourth. The PC has no such topology; sent raw, the driver
-/// hangs the card at the first frame that sets it.
-const RECTLIST: i32 = 17;
-static RECTLISTS: host::Counter = host::Counter::new("gfx: rect lists drawn as triangle lists (one triangle of each rect; emulation pending)");
+/// Slot 20. The console's rect list (17) has no PC topology: sent raw, the driver hung the card
+/// at the first frame that set it (pcrange).
 unsafe extern "system" fn list_topology(this: *mut c_void, t: D3D_PRIMITIVE_TOPOLOGY) {
     let _ours = crate::ours();
-    // ponytail: half of each rect is drawn; the rect's fourth corner needs a 6-vertex VS form or a GS.
-    let t = if t.0 == RECTLIST { RECTLISTS.hit(); D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST } else { t };
+    let t = pcrange::topology(t);
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.IASetPrimitiveTopology)(r, t)
