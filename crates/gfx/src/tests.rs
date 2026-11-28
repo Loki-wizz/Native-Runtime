@@ -252,9 +252,9 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     // Our serializer adds lane C's own parameters; the deserializer gives the blob's back.
     assert!(!unsafe { d.GetRootSignatureDesc() }.is_null());
     // Device slots 49 and 119 and queue slots 23 and 24 are answered, not stops.
-    assert!(call!(dev, 49, fn(u32, u32) -> HRESULT, 0x11f, 1).is_ok());
+    assert_eq!(call!(dev, 49, fn(u64, u64) -> u64, 0x11f, 1), 0);
     let mut record = [0u8; 0x80];
-    assert!(call!(dev, 119, fn(*mut u8, u32, u32) -> HRESULT, record.as_mut_ptr(), 0x80, 0).is_ok());
+    assert!(call!(dev, 119, fn(u64, u32, u64) -> HRESULT, record.as_mut_ptr() as u64, 0x80, 0).is_ok());
     assert!(call!(queue, 23, fn(u32) -> HRESULT, 0).is_ok());
     assert!(call!(queue, 24, fn() -> HRESULT,).is_ok());
     // Device slot 101 (a ray-tracing pipeline) fails cleanly with no object.
@@ -477,6 +477,12 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let sdesc = [0x2b0u64, stream.as_ptr() as u64];
     let mut lacking_pipe: P = std::ptr::null_mut();
     assert!(call!(dev, 86, fn(*const [u64; 2], *const GUID, *mut P) -> HRESULT, &sdesc, &NO_IID, &mut lacking_pipe).is_ok());
+    // Made on a worker (later.rs): the game's object is back at once, made a moment later.
+    let t = std::time::Instant::now();
+    while pre(lacking_pipe).pending.load(Acquire) {
+        assert!(t.elapsed().as_secs() < 30, "a pipeline still being made after 30 s");
+        std::thread::yield_now();
+    }
     assert!(real_of(lacking_pipe).is_null() && pre(lacking_pipe).lacks.get().is_some());
     assert_eq!(programs::MISSING_PIPELINES.get(), 1);
 
@@ -572,7 +578,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         call!(list, 126, fn(u32, *const [u32; 2]), 0, &[0u32, 0]);
         call!(list, 128, fn(*const [u32; 2]), &[1u32, 0]);
         // Slot 72 (X-439): an end-of-pipe timestamp to a game address, there once the card is past.
-        assert!(call!(list, 72, fn(usize, usize, usize, u32) -> HRESULT, &mut *stamp as *mut u64 as usize, 0, 0, 1).is_ok());
+        call!(list, 72, fn(usize, u64, u32, u32), &mut *stamp as *mut u64 as usize, 0, 0, 1);
         assert!(call!(list, 9, fn() -> HRESULT,).is_ok());
 
         // The submission thread's order: a token, the lists, a signal, the frame wait, the present.

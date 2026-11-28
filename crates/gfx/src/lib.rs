@@ -30,6 +30,7 @@ mod indirect;
 mod pipelib;
 mod present;
 mod engine;
+mod later;
 mod pcrange;
 mod programs;
 mod roots;
@@ -85,10 +86,14 @@ pub fn debug_layer_on() -> bool {
     DEBUG_LAYER.load(Relaxed)
 }
 
-/// The debug layer's last error, for a refusal's reason (the HRESULT alone says only "invalid").
-static LAST_DEBUG_ERROR: Mutex<String> = Mutex::new(String::new());
+// The debug layer's last error, for a refusal's reason (the HRESULT alone says only "invalid").
+thread_local! {
+    /// The last Direct3D error on this thread (the debug layer calls back on the calling thread:
+    /// pipeline workers each read their own call's).
+    static LAST_DEBUG_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
 pub(crate) fn last_debug_error() -> String {
-    LAST_DEBUG_ERROR.lock().unwrap().clone()
+    LAST_DEBUG_ERROR.with(|e| e.borrow().clone())
 }
 
 thread_local! {
@@ -109,7 +114,7 @@ unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D1
     let bad = sev == D3D12_MESSAGE_SEVERITY_ERROR || sev == D3D12_MESSAGE_SEVERITY_CORRUPTION;
     if bad {
         DEBUG_ERRORS.hit();
-        *LAST_DEBUG_ERROR.lock().unwrap() = format!("{}: {text}", id.0);
+        LAST_DEBUG_ERROR.with(|e| *e.borrow_mut() = format!("{}: {text}", id.0));
     }
     if sev == D3D12_MESSAGE_SEVERITY_WARNING {
         DEBUG_WARNINGS.hit();
@@ -683,6 +688,14 @@ struct Pre {
     /// Pipelines made from engine programs: their root signature and where the title's root
     /// arguments go in it (engine.rs).
     engine: OnceLock<(ID3D12RootSignature, Arc<engine::Layout>)>,
+    /// Engine pipelines: their fade form (engine.rs Fade), for draws with a screen-door mask.
+    fade_form: OnceLock<Arc<engine::Fade>>,
+    /// Lists: the fade form of the current pipeline is on the PC list.
+    fade_on: AtomicBool,
+    /// Pipelines: being made on a worker (later.rs).
+    pending: AtomicBool,
+    /// Lists: the plain real pipeline on the PC list (a pipeline made late is set at its draw).
+    pc_pipeline: AtomicPtr<c_void>,
     /// Lists in engine runs: the title's root arguments, kept for the draws (engine.rs).
     eng: Mutex<engine::ListState>,
     /// The same for compute.
@@ -771,7 +784,8 @@ unsafe fn pc<T: Interface>(p: *mut c_void) -> (&'static T::Vtable, *mut c_void) 
     }
 }
 fn real_of(p: *mut c_void) -> *mut c_void {
-    if p.is_null() { p } else { unsafe { (*(p as *const Obj)).real } }
+    // Atomic: a pipeline made on a worker gets its real object after the game holds it.
+    if p.is_null() { p } else { unsafe { AtomicPtr::from_ptr(&raw mut (*(p as *mut Obj)).real).load(Acquire) } }
 }
 unsafe fn typed<'a, T: Interface>(p: *mut c_void) -> &'a T {
     unsafe { T::from_raw_borrowed(&(*(p as *const Obj)).real).unwrap() }
@@ -2741,20 +2755,60 @@ unsafe extern "system" fn dev_create_pipeline(this: *mut c_void, desc: *const [u
     let stream = unsafe { std::slice::from_raw_parts(ptr as *const u8, size as usize) };
     let root_obj = u64::from_le_bytes(stream[8..16].try_into().unwrap()) as *mut c_void;
     let root = real_of(root_obj);
-    let o = match programs::make(unsafe { typed::<ID3D12Device>(this) }, stream, root, root_key(root_obj)) {
-        Ok(p) => wrap(Kind::Pipeline, p),
-        Err(lacks) => {
-            let o = wrap_raw(Kind::Pipeline, std::ptr::null_mut());
-            let _ = pre(o as *mut c_void).lacks.set(lacks);
-            o
-        }
-    };
-    pre(o as *mut c_void).number.store(programs::last_number(), Relaxed);
-    if let Some(e) = programs::take_engine() {
-        let _ = pre(o as *mut c_void).engine.set(e);
+    let dev = unsafe { typed::<ID3D12Device>(this) }.clone();
+    let key = root_key(root_obj);
+    // Made on a worker (later.rs): the game holds its object at once.
+    if later::on() {
+        let owned = programs::Owned::new(stream);
+        let keep = unsafe { ID3D12RootSignature::from_raw_borrowed(&root) }.cloned();
+        let o = later_pipeline();
+        let at = o as usize;
+        later::push(at, Box::new(move || {
+            let _keep = keep;
+            let r = programs::make(&dev, owned.bytes(), root_raw(&_keep), key);
+            pipeline_made(at as *mut c_void, r);
+        }));
+        unsafe { *out = o };
+        return S_OK;
     }
-    unsafe { *out = o as *mut c_void };
+    let o = wrap_raw(Kind::Pipeline, std::ptr::null_mut()) as *mut c_void;
+    pipeline_made(o, programs::make(&dev, stream, root, key));
+    unsafe { *out = o };
     S_OK
+}
+
+/// A pipeline object for the game whose real pipeline a worker makes: held by the worker too
+/// until made.
+fn later_pipeline() -> *mut c_void {
+    let o = wrap_raw(Kind::Pipeline, std::ptr::null_mut());
+    pre(o as *mut c_void).pending.store(true, Release);
+    unsafe { (*o).refs.fetch_add(1, AcqRel) };
+    o as *mut c_void
+}
+
+fn root_raw(r: &Option<ID3D12RootSignature>) -> *mut c_void {
+    r.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw())
+}
+
+/// A pipeline made (on a worker, or in the game's call): its real pipeline or what it lacks, its
+/// number and engine layouts, then the maker's hold released.
+fn pipeline_made(o: *mut c_void, r: Result<ID3D12PipelineState, programs::Lacks>) {
+    pre(o).number.store(programs::last_number(), Relaxed);
+    if let Some(e) = programs::take_engine() {
+        let _ = pre(o).engine.set(e);
+    }
+    if let Some(f) = programs::take_fade() {
+        let _ = pre(o).fade_form.set(f);
+    }
+    match r {
+        Ok(p) => unsafe { AtomicPtr::from_ptr(&raw mut (*(o as *mut Obj)).real).store(p.into_raw(), Release) },
+        Err(lacks) => {
+            let _ = pre(o).lacks.set(lacks);
+        }
+    }
+    if pre(o).pending.swap(false, AcqRel) {
+        unsafe { release(o) };
+    }
 }
 
 /// A root signature object's key (a hash of the blob it was made from; 0 for none).
@@ -2870,20 +2924,48 @@ unsafe extern "system" fn dev_create_compute(this: *mut c_void, desc: *const D3D
     let root_obj = unsafe { std::ptr::read(&d.pRootSignature as *const _ as *const *mut c_void) };
     let real_root = (!real_of(root_obj).is_null()).then(|| unsafe { typed::<ID3D12RootSignature>(root_obj).clone() });
     let cs = unsafe { std::slice::from_raw_parts(d.CS.pShaderBytecode as *const u8, d.CS.BytecodeLength) };
-    let o = match programs::make_compute(unsafe { typed::<ID3D12Device>(this) }, cs, real_root, root_key(root_obj)) {
-        Ok(p) => wrap(Kind::Pipeline, p),
-        Err(lacks) => {
-            let o = wrap_raw(Kind::Pipeline, std::ptr::null_mut());
-            let _ = pre(o as *mut c_void).lacks.set(lacks);
-            o
-        }
-    };
-    pre(o as *mut c_void).number.store(programs::last_number(), Relaxed);
-    if let Some(e) = programs::take_engine() {
-        let _ = pre(o as *mut c_void).engine.set(e);
+    let dev = unsafe { typed::<ID3D12Device>(this) }.clone();
+    let key = root_key(root_obj);
+    if later::on() {
+        let cs = cs.to_vec();
+        let o = later_pipeline();
+        let at = o as usize;
+        later::push(at, Box::new(move || {
+            let r = programs::make_compute(&dev, &cs, real_root, key);
+            pipeline_made(at as *mut c_void, r);
+        }));
+        unsafe { *out = o };
+        return S_OK;
     }
-    unsafe { *out = o as *mut c_void };
+    let o = wrap_raw(Kind::Pipeline, std::ptr::null_mut()) as *mut c_void;
+    pipeline_made(o, programs::make_compute(&dev, cs, real_root, key));
+    unsafe { *out = o };
     S_OK
+}
+
+static WAITING: host::Counter = host::Counter::new("gfx: draws and dispatches skipped waiting for a pipeline being made (load time: 0 once warm)");
+
+/// A draw or dispatch may go: its pipeline is made (a pipeline made late is set on the PC list
+/// now); false while a worker still makes it (counted, and it goes to the front).
+fn ready(list: *mut c_void) -> bool {
+    let p = pre(list).pipeline.load(Relaxed);
+    if p.is_null() {
+        return true;
+    }
+    if pre(p).pending.load(Acquire) {
+        WAITING.hit();
+        later::urge(p as usize);
+        return false;
+    }
+    let real = real_of(p);
+    if !real.is_null() && pre(list).pc_pipeline.load(Relaxed) != real && !pre(list).fade_on.load(Relaxed) {
+        pre(list).pc_pipeline.store(real, Relaxed);
+        unsafe {
+            let (v, r) = pc::<List>(list);
+            (v.SetPipelineState)(r, real)
+        }
+    }
+    true
 }
 
 /// The programs a list's current pipeline lacks (skip mode), if it lacks any.
@@ -3895,6 +3977,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     p.held.lock().unwrap().clear();
     p.compute_root.store(std::ptr::null_mut(), Relaxed);
     p.pipeline.store(pipeline, Relaxed);
+    p.pc_pipeline.store(real_of(pipeline), Relaxed);
     {
         let mut d = p.draw.lock().unwrap();
         d.reset();
@@ -3908,6 +3991,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     }
     p.eng.lock().unwrap().reset();
     p.ceng.lock().unwrap().reset();
+    p.fade_on.store(false, Relaxed);
     // Pages of a recording that was not submitted: not on the card, back to the pool.
     for (_, s) in std::mem::take(&mut *p.stamp_pages.lock().unwrap()) {
         s.put();
@@ -4046,6 +4130,7 @@ fn draw_constants(list: *mut c_void, s2: u32, v0_bias: u32) {
     }
 }
 
+static FADED_SOLID: host::Counter = host::Counter::new("gfx: engine draws with a screen-door mask drawn solid (their pixel program has no fade form, or the pipeline none)");
 static DISPATCH_PARTS: host::Counter = host::Counter::new("gfx: engine dispatch parts past the first (dispatches of more than 65,535 groups in x)");
 static ENGINE_NO_LAYOUT: host::Counter = host::Counter::new("gfx: engine-run draws with a pipeline not made from engine programs (its root arguments not set)");
 static ENGINE_ROOT_CBVS_OFF256: host::Counter = host::Counter::new("gfx: engine root constant buffers off the 256-byte line (not set)");
@@ -4058,7 +4143,36 @@ fn engine_apply(list: *mut c_void, compute: bool) {
         ENGINE_NO_LAYOUT.hit();
         return;
     };
-    let a = engine::before_draw(&mut if compute { &pre(list).ceng } else { &pre(list).eng }.lock().unwrap(), root, layout);
+    // A draw with a screen-door mask (slot 142): the pipeline's fade form on the PC list (lane
+    // D's quad-mask pixel programs), the plain one again after.
+    let fade = if compute { 0 } else { pre(list).fade.load(Relaxed) };
+    let (root, layout) = match (fade != 0).then(|| pre(p).fade_form.get().and_then(|f| f.pipeline().map(|q| (f, q)))).flatten() {
+        Some((f, q)) => {
+            if !pre(list).fade_on.swap(true, Relaxed) {
+                unsafe {
+                    let (v, r) = pc::<List>(list);
+                    (v.SetPipelineState)(r, q.as_raw());
+                }
+            }
+            (&f.root, &f.layout)
+        }
+        None => {
+            if fade != 0 {
+                FADED_SOLID.hit();
+            }
+            if pre(list).fade_on.swap(false, Relaxed) {
+                unsafe {
+                    let (v, r) = pc::<List>(list);
+                    (v.SetPipelineState)(r, real_of(p));
+                }
+            }
+            (root, layout)
+        }
+    };
+    let mut st = if compute { &pre(list).ceng } else { &pre(list).eng }.lock().unwrap();
+    st.quad_mask = !fade;
+    let a = engine::before_draw(&mut st, root, layout);
+    drop(st);
     unsafe {
         let (v, r) = pc::<List>(list);
         let (sig, consts, cbv, srv, uav) = if compute {
@@ -4157,6 +4271,9 @@ fn cursor_unmoved(list: *mut c_void) {
 unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, first: u32, first_inst: u32) {
     let _ours = crate::ours();
     cursor_unmoved(this);
+    if !ready(this) {
+        return;
+    }
     if let Some(l) = lacking(this) {
         return programs::skipped(l, false);
     }
@@ -4175,6 +4292,9 @@ unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, f
 unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: u32, first: u32, base: i32, first_inst: u32) {
     let _ours = crate::ours();
     cursor_unmoved(this);
+    if !ready(this) {
+        return;
+    }
     if let Some(l) = lacking(this) {
         return programs::skipped(l, false);
     }
@@ -4193,6 +4313,9 @@ unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: 
 unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
     let _ours = crate::ours();
     cursor_unmoved(this);
+    if !ready(this) {
+        return;
+    }
     if let Some(l) = lacking(this) {
         return programs::skipped(l, true);
     }
@@ -4241,6 +4364,9 @@ unsafe extern "system" fn list_dispatch_x(this: *mut c_void, x: u32, y: u32, z: 
 unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
     let _ours = crate::ours();
     cursor_unmoved(this);
+    if !ready(this) {
+        return;
+    }
     if let Some(l) = lacking(this) {
         return programs::skipped(l, false);
     }
@@ -4641,14 +4767,17 @@ unsafe extern "system" fn list_stencil_ref(this: *mut c_void, s: u32) {
 unsafe extern "system" fn list_set_pipeline(this: *mut c_void, p: *mut c_void) {
     let _ours = crate::ours();
     pre(this).pipeline.store(p, Relaxed);
-    // A pipeline with no real one (skip mode) leaves the list's real pipeline as it was: every
-    // draw and dispatch until the next pipeline is skipped.
-    if real_of(p).is_null() {
+    pre(this).fade_on.store(false, Relaxed);
+    // A pipeline with no real one (skip mode, or still being made) leaves the list's real
+    // pipeline as it was: a pipeline made late is set at its first draw (`ready`).
+    let real = real_of(p);
+    if real.is_null() {
         return;
     }
+    pre(this).pc_pipeline.store(real, Relaxed);
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetPipelineState)(r, real_of(p))
+        (v.SetPipelineState)(r, real)
     }
 }
 /// Slot 26, ResourceBarrier: the barriers with their resources replaced by the real ones.
