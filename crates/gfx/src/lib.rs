@@ -33,6 +33,7 @@ mod present;
 mod engine;
 mod later;
 mod memdir;
+pub use memdir::{set_rt_table, structure_view};
 mod pcrange;
 mod programs;
 mod roots;
@@ -2820,7 +2821,7 @@ fn buffer_elem(format: u32) -> u64 {
 
 /// Whether `n` bytes at `p` can be read (committed, readable), to log what a pointer argument holds.
 #[allow(dead_code)]
-pub(crate) fn readable(p: usize, n: usize) -> bool {
+pub fn readable(p: usize, n: usize) -> bool {
     use windows::Win32::System::Memory::*;
     if p < 0x10000 {
         return false;
@@ -3111,16 +3112,79 @@ static VIEW_TABLES: host::Counter = host::Counter::new("gfx: the game's view tab
 static HEAP_WIDE_VIEWS: host::Counter = host::Counter::new("gfx: buffer views of 256 MiB or more (the whole graphics heap, X-416; X-506..508 watch)");
 static HEAP_WIDE: host::Counter = host::Counter::new("gfx: buffers of 256 MiB or more made at a game address (the heap-wide one; more than 1: made again, X-506..508 watch)");
 
-static CACHED_COMPUTE: host::Counter = host::Counter::new("gfx: compute pipelines asked from the game's cached descriptions (slot 67: answered failed, the game falls back to slot 62)");
+static CACHED_COMPUTE: host::Counter = host::Counter::new("gfx: compute pipelines asked from the game's cached descriptions (slot 67)");
+static CACHED_COMPUTE_MADE: host::Counter = host::Counter::new("gfx: slot 67 answered from the store record's container (slot 62's path)");
+static CACHED_COMPUTE_UNKNOWN: host::Counter = host::Counter::new("gfx: slot 67 records with no container known (answered failed: the game falls back to slot 62)");
+
+/// The store's compute record ids (index.tsv's records, stage 7) -> the program's layout hash,
+/// which names its container in the shader cache (`shader/containers/<hash>.dxbc`).
+fn compute_records() -> &'static std::collections::HashMap<u64, String> {
+    static R: OnceLock<std::collections::HashMap<u64, String>> = OnceLock::new();
+    R.get_or_init(|| {
+        let text = std::fs::read_to_string(host::paths::cache_dir().join("shader").join("index.tsv")).unwrap_or_default();
+        let mut m = std::collections::HashMap::new();
+        for l in text.lines().skip(1) {
+            let f: Vec<&str> = l.split('\t').collect();
+            if f.len() > 7 && f[2] == "7" && f[6] != "-" {
+                for r in f[7].split(',').filter_map(|r| u64::from_str_radix(r, 16).ok()) {
+                    m.insert(r, f[6].to_string());
+                }
+            }
+        }
+        m
+    })
+}
+
+/// Every store record id (index.tsv's records, any stage) -> its programs (key, stage).
+fn store_records() -> &'static std::collections::HashMap<u64, Vec<(String, String)>> {
+    static R: OnceLock<std::collections::HashMap<u64, Vec<(String, String)>>> = OnceLock::new();
+    R.get_or_init(|| {
+        let text = std::fs::read_to_string(host::paths::cache_dir().join("shader").join("index.tsv")).unwrap_or_default();
+        let mut m: std::collections::HashMap<u64, Vec<(String, String)>> = std::collections::HashMap::new();
+        for l in text.lines().skip(1) {
+            let f: Vec<&str> = l.split('\t').collect();
+            if f.len() > 7 {
+                for r in f[7].split(',').filter_map(|r| u64::from_str_radix(r, 16).ok()) {
+                    m.entry(r).or_default().push((f[0].to_string(), f[2].to_string()));
+                }
+            }
+        }
+        m
+    })
+}
+
+/// A compute record's container, read once and kept (the game's 2,689 records, a few MB).
+fn record_container(record: u64) -> Option<Arc<Vec<u8>>> {
+    static C: Mutex<Option<std::collections::HashMap<u64, Option<Arc<Vec<u8>>>>>> = Mutex::new(None);
+    if let Some(c) = C.lock().unwrap().as_ref().and_then(|m| m.get(&record).cloned()) {
+        return c;
+    }
+    let c = compute_records().get(&record).and_then(|h| std::fs::read(host::paths::cache_dir().join("shader").join("containers").join(format!("{h}.dxbc"))).ok()).map(Arc::new);
+    C.lock().unwrap().get_or_insert_with(Default::default).insert(record, c.clone());
+    c
+}
 
 // exe: X-411, X-412, X-413, X-414, X-415
 /// Slot 67: (device, the game's cached console description, IID, out) -> HRESULT. The console's
-/// own form of a cached pipeline; when it fails the game makes the pipeline through slot 62 from
-/// the standard description with the program's container, which gfx answers like slot 86.
-unsafe extern "system" fn dev_cached_compute(_this: *mut c_void, desc: *const u8, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+/// own form of a cached pipeline: +0x00 the root signature, +0x58 the store's record id (X-411).
+/// Answered as slot 62 would be from the standard description: the record's program container
+/// (index.tsv's records, the shader cache's containers) with that root signature. A record with
+/// no container known fails, and the game makes the pipeline through slot 62 itself.
+unsafe extern "system" fn dev_cached_compute(this: *mut c_void, desc: *const u8, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let _ours = crate::ours_at(30, "dev_cached_compute");
     CACHED_COMPUTE.hit();
     cached_request_log(67, desc);
+    let cs = (!desc.is_null() && readable(desc as usize, 0x60)).then(|| record_container(unsafe { std::ptr::read_unaligned(desc.add(0x58) as *const u64) })).flatten();
+    if let Some(cs) = cs {
+        CACHED_COMPUTE_MADE.hit();
+        let mut d: D3D12_COMPUTE_PIPELINE_STATE_DESC = unsafe { std::mem::zeroed() };
+        unsafe { std::ptr::write(&mut d.pRootSignature as *mut _ as *mut *mut c_void, std::ptr::read_unaligned(desc as *const *mut c_void)) };
+        d.CS = D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as *const _, BytecodeLength: cs.len() };
+        d.NodeMask = 1;
+        // The root signature stays the game's (a borrowed pointer in the description, never released here).
+        return unsafe { dev_create_compute(this, &d, 0, 0, riid, out) };
+    }
+    CACHED_COMPUTE_UNKNOWN.hit();
     if !out.is_null() {
         unsafe { *out = std::ptr::null_mut() };
     }
@@ -3174,9 +3238,17 @@ unsafe extern "system" fn list_descriptor_heaps(this: *mut c_void, n: u32, heaps
 /// Diag: the first cached-pipeline requests in full (for building them at load, with lane D): the
 /// 0x70-byte record (lane X's survey) and 64 bytes behind each word of it that is readable memory.
 fn cached_request_log(slot: u32, desc: *const u8) {
-    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if !cfg!(debug_assertions) || desc.is_null() || !readable(desc as usize, 0x70) || !first(&N, 6) {
+    static N: [std::sync::atomic::AtomicU32; 2] = [std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)];
+    if !cfg!(debug_assertions) || desc.is_null() || !readable(desc as usize, 0x70) || !first(&N[(slot == 57) as usize], 6) {
         return;
+    }
+    // Where the store's record ids stand in it (any stage's records, index.tsv).
+    if readable(desc as usize, 0x200) {
+        let at: Vec<String> = (0..0x40).filter_map(|k| {
+            let w = unsafe { std::ptr::read_unaligned((desc as *const u64).add(k)) };
+            store_records().get(&w).map(|p| format!("+{:#x} {w:016x} -> {p:?}", k * 8))
+        }).collect();
+        host::log!("gfx: cached pipeline request (slot {slot}): store record ids in its first 0x200 bytes: {at:?}");
     }
     let words: Vec<u64> = (0..14).map(|k| unsafe { std::ptr::read_unaligned((desc as *const u64).add(k)) }).collect();
     host::log!("gfx: cached pipeline request (slot {slot}) from {:#x}: {words:x?}", caller());
@@ -4702,6 +4774,9 @@ fn engine_apply(list: *mut c_void, compute: bool) {
             srv(r, dp, dv);
             uav(r, fp, fv);
         }
+        if let Some((i, va)) = a.rt {
+            srv(r, i, va);
+        }
         for &(i, kind, addr) in &a.views {
             let gpu = root_view_address(addr, if kind == 2 { mem::Access::Write } else { mem::Access::Read });
             match kind {
@@ -5649,7 +5724,8 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 e[2] = before as u64 | (after as u64) << 32;
                 // Subresources word 4: IndexOrFirstMipLevel u32::MAX with no count is the whole texture.
                 if e[4] as u32 == u32::MAX && kind_of(o) == Some(Kind::Resource) {
-                    pre(o).layout.store(after + 1, Relaxed);
+                    // An undefined layout after (u32::MAX) is recorded as not known (0): gate4z panicked here.
+                    pre(o).layout.store(after.wrapping_add(1), Relaxed);
                 }
                 if gb == 31 || ga == 31 {
                     layout31_log(o, &e, gb, ga);

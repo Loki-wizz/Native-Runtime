@@ -122,6 +122,8 @@ pub(crate) struct Bind {
 
 /// The slot table's root SRV register (the old translator's SLOT_STRIDES).
 pub(crate) const SLOT_TABLE: u8 = 255;
+/// Native ray tracing's registry's root SRV register (the engine's SLOT_RT_TABLE; rt's table).
+pub(crate) const RT_TABLE: u8 = 249;
 
 pub(crate) fn parse(text: &str) -> Result<Bind, String> {
     let mut b = Bind::default();
@@ -487,6 +489,8 @@ pub(crate) struct Layout {
     pub views: Vec<(u8, u8, u32)>,
     /// Title memory by address: our root parameters of the directory and the faults buffer.
     pub memory: Option<(u32, u32)>,
+    /// Native ray tracing's registry: our root parameter.
+    pub rt: Option<u32>,
 }
 
 /// The engine root signature for a pipeline's stages (visibility, bind), made once per distinct
@@ -526,6 +530,8 @@ pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBIL
         let ty = [D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV][kind as usize];
         if kind == 1 && i == SLOT_TABLE {
             layout.slots = Some(params.len() as u32);
+        } else if kind == 1 && i == RT_TABLE {
+            layout.rt = Some(params.len() as u32);
         } else if memory.is_some_and(|m| kind == 1 && i == m.0) {
             dir_p = Some(params.len() as u32);
         } else if memory.is_some_and(|m| kind == 2 && i == m.1) {
@@ -847,6 +853,7 @@ impl ListState {
 
 static MEMORY_UNMADE: host::Counter = host::Counter::new("gfx: title-memory binds with no directory (it could not be made: the program reads zeros)");
 static VIEWS_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a root view the title had not bound (left unset: the program reads nothing there)");
+static RT_TABLE_UNSET: host::Counter = host::Counter::new("gfx: engine draws that trace with no ray-tracing registry yet (t249 left unset)");
 static TABLES_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a user-data table the title had not bound (0 given)");
 static SAMPLER_TABLES: host::Counter = host::Counter::new("gfx: engine user-data sampler tables");
 
@@ -871,6 +878,8 @@ pub(crate) struct Apply {
     pub views: Vec<(u32, u8, u64)>,
     /// Title memory: (directory parameter, its address, faults parameter, its address).
     pub memory: Option<(u32, u64, u32, u64)>,
+    /// Native ray tracing's registry: (parameter, its address).
+    pub rt: Option<(u32, u64)>,
 }
 
 pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout: &Layout) -> Apply {
@@ -923,7 +932,14 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
         }
     }).collect();
     let memory = layout.memory.zip(st.memory).map(|((dp, fp), (dv, fv, _))| (dp, dv, fp, fv));
-    Apply { root: new_root, user, slots: layout.slots.and_then(|i| slot_table().map(|t| (i, t.2))), views, memory }
+    let rt = layout.rt.and_then(|i| match crate::memdir::rt_table() {
+        0 => {
+            RT_TABLE_UNSET.hit();
+            None
+        }
+        va => Some((i, va)),
+    });
+    Apply { root: new_root, user, slots: layout.slots.and_then(|i| slot_table().map(|t| (i, t.2))), views, memory, rt }
 }
 
 // --- The slot table (the old translator's SLOT_STRIDES at t255 in space 1) ------------------------

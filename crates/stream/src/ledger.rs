@@ -123,6 +123,8 @@ fn state(r: &Row) -> &'static str {
     match r.route {
         Route::CardWritten => "card-written",
         Route::Unbound => "unbound",
+        // Only XG copies, and no view of the address all run: not a texture the game drew with.
+        _ if r.made == 0 && r.fills[3] > 0 && r.arrived == 0 => "copied, never viewed",
         _ if r.made == 0 => "never made",
         _ if r.proof == Proof::NotRead => "empty (layout not read)",
         _ if r.arrived == 0 => "empty (no bytes arrived)",
@@ -134,14 +136,15 @@ fn state(r: &Row) -> &'static str {
 }
 
 /// The counts the summary line gives: made, filled, empty, layout unproven, card-written,
-/// unbound.
-fn counts(rows: &BTreeMap<u64, Row>) -> [usize; 6] {
-    let mut c = [0; 6];
+/// unbound, copied but never viewed.
+fn counts(rows: &BTreeMap<u64, Row>) -> [usize; 7] {
+    let mut c = [0; 7];
     for r in rows.values() {
         let s = state(r);
         match r.route {
             Route::CardWritten => c[4] += 1,
             Route::Unbound => c[5] += 1,
+            _ if s == "copied, never viewed" => c[6] += 1,
             _ => {
                 c[0] += (r.made > 0) as usize;
                 c[1] += s.starts_with("filled") as usize;
@@ -189,7 +192,7 @@ pub fn write() {
     }
     let c = counts(&g);
     drop(g);
-    host::log!("SUMMARY textures: made {}, filled {}, empty {}, layout unproven {}; card-written {}, unbound views {}", c[0], c[1], c[2], c[3], c[4], c[5]);
+    host::log!("SUMMARY textures: made {}, filled {}, empty {}, layout unproven {}; card-written {}, unbound views {}, XG-copied addresses never viewed {}", c[0], c[1], c[2], c[3], c[4], c[5], c[6]);
     let p = host::paths::logs_dir().join(format!("{}.textures.tsv", host::run_name()));
     let _ = std::fs::create_dir_all(p.parent().unwrap());
     if let Err(e) = std::fs::write(&p, text) {
@@ -212,8 +215,11 @@ mod tests {
         g.insert(4, row(Route::ProcessorWritten, Proof::NotRead, 100, 0, 0));
         g.insert(5, row(Route::CardWritten, Proof::None, 0, 0, 0));
         g.insert(6, row(Route::Streamed, Proof::Kit, 100, 100, 0));
+        let mut copied = row(Route::ProcessorWritten, Proof::None, 0, 0, 0);
+        (copied.made, copied.fills[3]) = (0, 2);
+        g.insert(7, copied);
         let s: Vec<&str> = g.values().map(state).collect();
-        assert_eq!(s, ["filled", "empty (no bytes arrived)", "partial (some ranges on the card)", "empty (layout not read)", "card-written", "evicted (bytes came, then left)"]);
-        assert_eq!(counts(&g), [5, 1, 2, 2, 1, 0]);
+        assert_eq!(s, ["filled", "empty (no bytes arrived)", "partial (some ranges on the card)", "empty (layout not read)", "card-written", "evicted (bytes came, then left)", "copied, never viewed"]);
+        assert_eq!(counts(&g), [5, 1, 2, 2, 1, 0, 1]);
     }
 }
