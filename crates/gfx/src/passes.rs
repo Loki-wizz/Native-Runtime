@@ -109,43 +109,40 @@ pub(crate) fn device_of(r: *mut c_void) -> Option<ID3D12Device> {
     d
 }
 
-/// The progress words of every record: one read-back buffer for the run, mapped for its life, a
-/// word per record (lanes2 and lanes3: a read-back buffer made per recording, a hundred a frame,
-/// slowed every card memory call of the process until the load stood still). A record's slot is
-/// `WORDS` words: 0 its progress word; then a ring of the last `RING` indirect calls the card
-/// began (the census, argcensus.rs), 8 words each from word 8: 0-4 the call's arguments, 7 its
-/// number from 1.
+/// The progress words of every record: a small read-back buffer a record, mapped for its life,
+/// taken from a pool and given back when the record goes, so buffers are made only until the
+/// pool holds the most records ever live at once (lanes2 and lanes3: a buffer made per
+/// recording, a hundred a frame, slowed every card memory call until the load stood still; run 5:
+/// one buffer for every record was written from every queue at once, error 1047 x335). A
+/// record's buffer is `WORDS` words: 0 its progress word; then a ring of the last `RING` indirect
+/// calls the card began (the census, argcensus.rs), 8 words each from word 8: 0-4 the call's
+/// arguments, 7 its number from 1.
 struct Slots {
-    buf: ID3D12Resource,
-    ptr: usize,
+    bufs: Vec<(ID3D12Resource, usize)>,
     free: Vec<u32>,
-    next: u32,
 }
 unsafe impl Send for Slots {}
-static SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
-static NO_SLOT: host::Counter = host::Counter::new("gfx: pass records with no progress word (the progress buffer is full or could not be made)");
+static SLOTS: Mutex<Slots> = Mutex::new(Slots { bufs: Vec::new(), free: Vec::new() });
+static NO_SLOT: host::Counter = host::Counter::new("gfx: pass records with no progress words (their buffer could not be made)");
+static SLOT_BUFFERS: host::Counter = host::Counter::new("gfx: progress buffers made for pass records (pooled: as many as records were ever live at once)");
 
 impl Slots {
-    const COUNT: u32 = 1 << 16;
     const RING: usize = 8;
     const WORDS: usize = 8 + 8 * Self::RING;
-    /// A word for a record on PC list `r`, zeroed (no card copy into it is in flight: its last
+    /// A buffer for a record on PC list `r`, zeroed (no card copy into it is in flight: its last
     /// record is gone, so its last submission was read).
     fn take(r: *mut c_void) -> Option<u32> {
-        let mut g = SLOTS.lock().unwrap();
-        if g.is_none() {
-            let buf = device_of(r).and_then(|d| readback(&d, Self::COUNT as u64 * 4 * Self::WORDS as u64))?;
+        let mut s = SLOTS.lock().unwrap();
+        let slot = s.free.pop().or_else(|| {
+            let buf = device_of(r).and_then(|d| readback(&d, 4 * Self::WORDS as u64))?;
             let mut p = std::ptr::null_mut();
             unsafe { buf.Map(0, None, Some(&mut p)) }.ok()?;
-            *g = Some(Slots { buf, ptr: p as usize, free: Vec::new(), next: 0 });
-        }
-        let s = g.as_mut().unwrap();
-        let slot = s.free.pop().or_else(|| (s.next < Self::COUNT).then(|| {
-            s.next += 1;
-            s.next - 1
-        }));
+            SLOT_BUFFERS.hit();
+            s.bufs.push((buf, p as usize));
+            Some(s.bufs.len() as u32 - 1)
+        });
         match slot {
-            Some(i) => unsafe { std::ptr::write_bytes((s.ptr as *mut u32).add(i as usize * Self::WORDS), 0, Self::WORDS) },
+            Some(i) => unsafe { std::ptr::write_bytes(s.bufs[i as usize].1 as *mut u32, 0, Self::WORDS) },
             None => {
                 NO_SLOT.hit();
             }
@@ -153,17 +150,15 @@ impl Slots {
         slot
     }
     fn give_back(slot: u32) {
-        if let Some(s) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            s.free.push(slot);
-        }
+        SLOTS.lock().unwrap_or_else(|e| e.into_inner()).free.push(slot);
     }
-    fn buffer() -> Option<*mut c_void> {
-        SLOTS.lock().unwrap().as_ref().map(|s| s.buf.as_raw())
+    fn buffer(slot: u32) -> Option<*mut c_void> {
+        SLOTS.lock().unwrap().bufs.get(slot as usize).map(|b| b.0.as_raw())
     }
-    /// The slot's words now (try-lock: the stall report reads it).
+    /// The record's words now (try-lock: the stall report reads it).
     fn read(slot: u32) -> Option<[u32; Self::WORDS]> {
         let g = SLOTS.try_lock().ok()?;
-        g.as_ref().map(|s| unsafe { std::ptr::read_volatile((s.ptr as *const [u32; Self::WORDS]).add(slot as usize)) })
+        g.bufs.get(slot as usize).map(|b| unsafe { std::ptr::read_volatile(b.1 as *const [u32; Self::WORDS]) })
     }
 }
 
@@ -249,8 +244,8 @@ impl Rec {
         if self.progress.is_none() {
             self.progress = Slots::take(r);
         }
-        if let (Some(slot), Some(from), Some(to)) = (self.progress, numbers(r), Slots::buffer()) {
-            unsafe { (v.CopyBufferRegion)(r, to, slot as u64 * 4 * Slots::WORDS as u64, from.as_raw(), (self.stamps % NUMBERS) as u64 * 4, 4) };
+        if let (Some(from), Some(to)) = (numbers(r), self.progress.and_then(Slots::buffer)) {
+            unsafe { (v.CopyBufferRegion)(r, to, 0, from.as_raw(), (self.stamps % NUMBERS) as u64 * 4, 4) };
         }
         true
     }
@@ -263,9 +258,9 @@ impl Rec {
         if self.progress.is_none() {
             self.progress = Slots::take(r);
         }
-        let (Some(slot), Some(nums), Some(to)) = (self.progress, numbers(r), Slots::buffer()) else { return };
+        let (Some(nums), Some(to)) = (numbers(r), self.progress.and_then(Slots::buffer)) else { return };
         self.calls.push((self.marks.len() - 1, kind, from, off));
-        let at = (slot as u64 * Slots::WORDS as u64 + 8 + 8 * ((self.calls.len() - 1) % Slots::RING) as u64) * 4;
+        let at = (8 + 8 * ((self.calls.len() - 1) % Slots::RING) as u64) * 4;
         unsafe { (v.CopyBufferRegion)(r, to, at, real, off, bytes.min(20)) };
         unsafe { (v.CopyBufferRegion)(r, to, at + 28, nums.as_raw(), (self.calls.len() as u32 % NUMBERS) as u64 * 4, 4) };
     }
