@@ -928,6 +928,12 @@ thread_local! {
     pub(crate) static COST: std::cell::RefCell<Option<BTreeMap<String, (usize, usize)>>> = const { std::cell::RefCell::new(None) };
 }
 
+/// (lane G) The instructions left after the clean-up, as "(after clean-up)" (not made: kept out
+/// of the totals of what is made).
+pub(crate) fn cost_after(left: usize) {
+    cost("(after clean-up)", left);
+}
+
 fn cost(what: &str, made: usize) {
     COST.with_borrow_mut(|c| {
         if let Some(c) = c {
@@ -6129,6 +6135,49 @@ impl<'a> Lower<'a> {
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
+        // (lane G) The console's result (the RDNA guide, lane E's reference): +0 where a factor
+        // is ±0 whatever the other, else the IEEE product (-0 where two others underflow).
+        // Shorter forms, each exact on any host:
+        // - a value by itself: (±0)² is +0, an infinity or NaN squared as the console's;
+        if a == b {
+            cost("(legacy mul: by itself)", 1);
+            return m;
+        }
+        let k = |l: &Self, x: V| l.s.m.float_k(x).filter(|k| k.is_finite());
+        // - by a constant 0: +0;
+        if k(self, a) == Some(0.0) || k(self, b) == Some(0.0) {
+            cost("(legacy mul: by zero)", 0);
+            return zero;
+        }
+        let (wa, wb) = (self.s.m.whole(a), self.s.m.whole(b));
+        let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
+        let nz = |l: &Self, x: V| k(l, x).is_some_and(|k| k != 0.0);
+        // - a factor 0 or at least 1 in magnitude (a whole number) by a number, or such a
+        //   factor that is not 0 by anything: no product of nonzero factors underflows, so
+        //   the product is ±0 only where a factor is ±0, and adding +0 makes that +0;
+        if wa && (fb || nz(self, a)) || wb && (fa || nz(self, b)) {
+            cost("(legacy mul: product + 0)", 2);
+            return self.s.m.bin(c, Bin::Add, m, zero);
+        }
+        // - by any other constant neither 0 nor infinite (nor a denormal, which a host may
+        //   flush): only the other factor's zero is the console's +0;
+        let small = |l: &Self, x: V| k(l, x).is_some_and(|k| k.abs() >= f32::MIN_POSITIVE);
+        if small(self, a) || small(self, b) {
+            cost("(legacy mul: one zero test)", 3);
+            let other = if small(self, a) { b } else { a };
+            let z = self.s.m.cmp(c, pred::OEQ, other, zero);
+            return self.s.m.select(c, z, zero, m);
+        }
+        // - a whole number by anything: its zero is +0 (meeting an infinity or NaN too), else
+        //   as the first form.
+        if wa || wb {
+            cost("(legacy mul: a whole number)", 4);
+            let w = if wa { a } else { b };
+            let z = self.s.m.cmp(c, pred::OEQ, w, zero);
+            let p = self.s.m.bin(c, Bin::Add, m, zero);
+            return self.s.m.select(c, z, zero, p);
+        }
+        cost("(legacy mul: both zero tests)", 5);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);

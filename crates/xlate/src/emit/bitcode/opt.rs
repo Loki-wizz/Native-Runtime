@@ -432,6 +432,16 @@ impl Module {
         }
     }
 
+    /// (lane G) A float that is 0 or at least 1 in magnitude whatever the program reads: an
+    /// integer's conversion, or such a constant (a product with it underflows to no zero).
+    pub(crate) fn whole(&self, v: V) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return k == 0.0 || k.is_finite() && k.abs() >= 1.0;
+        }
+        let V::Inst(i) = v else { return false };
+        matches!(self.insts[i as usize].op, Op::Cast(Cast::UiToFp | Cast::SiToFp, _))
+    }
+
     /// For a float that is a number and not an infinity whatever the program
     /// reads: a power of two its magnitude does not pass.
     pub(crate) fn bounded(&self, v: V, depth: u32) -> Option<f32> {

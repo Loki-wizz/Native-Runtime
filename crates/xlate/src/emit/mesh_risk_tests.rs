@@ -980,7 +980,9 @@ fn mesh_dxil_by_console_instruction() {
             });
         }
     });
-    let t = total.into_inner().unwrap();
+    let mut t = total.into_inner().unwrap();
+    let after = t.remove("(after clean-up)").unwrap_or_default();
+    eprintln!("after clean-up: {} DXIL in {} programs", after.1, after.0);
     let (n_all, m_all): (usize, usize) = t.values().fold((0, 0), |a, x| (a.0 + x.0, a.1 + x.1));
     eprintln!("programs {} (translated {}); console instructions {n_all}; DXIL made {m_all} ({:.2} per console instruction)", files.len(), ok.into_inner(), m_all as f64 / n_all.max(1) as f64);
     let mut v: Vec<_> = t.into_iter().collect();
