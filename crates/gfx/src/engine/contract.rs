@@ -57,11 +57,12 @@ static LOGGED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 static TRACED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 const TRACES: usize = 60;
 
-/// A draw's shape: the pipeline's layout and which tables, root views and title memory the
-/// title bound (not their values: the ring hands out new tables every draw).
+/// A draw's shape: the pipeline's layout, which tables, root views and title memory the title
+/// bound (not their values: the ring hands out new tables every draw), and which were bound only
+/// before the root signature last changed.
 fn shape(st: &ListState, layout: &Layout) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (layout as *const Layout as usize, st.tables.set, st.views.set, st.memory.is_some()).hash(&mut h);
+    (layout as *const Layout as usize, st.tables.set, st.views.set, st.memory.is_some(), st.carried_bits()).hash(&mut h);
     h.finish()
 }
 

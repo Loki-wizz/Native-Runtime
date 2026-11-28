@@ -104,6 +104,7 @@ pub fn stop_now(name: &str) -> ! {
 
 pub(crate) fn stop_counts() {
     listen::write();
+    verdict::write();
     for (n, c) in counters() {
         write_log(format_args!("  count {c:>12}  {n}"));
     }

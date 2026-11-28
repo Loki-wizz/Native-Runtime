@@ -140,9 +140,15 @@ fn path_text(p: &str, c: u64) -> String {
     if p.is_empty() { "(the run)".into() } else { format!("{c} {p}") }
 }
 
-/// The block in the log and `<run>.verdict.md` beside it.
+/// The block in the log and `<run>.verdict.md` beside it: at every stop, crash and stall
+/// (`stop_counts`) and at the end (`exit`); the same table twice in a row is written once.
 pub(crate) fn write() {
     let t = table(&crate::counters());
+    static LAST: std::sync::Mutex<Vec<Line>> = std::sync::Mutex::new(Vec::new());
+    match LAST.try_lock() {
+        Ok(mut last) if *last != t => *last = t.clone(),
+        _ => return,
+    }
     let wrong = t.iter().filter(|l| l.1 != 0).count();
     let run = crate::run_name();
     crate::log!("VERDICT {run}: {wrong} of {} rows count a wrong or missing answer (count | row | path count and path)", t.len());

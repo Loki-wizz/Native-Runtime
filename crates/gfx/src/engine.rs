@@ -1077,9 +1077,13 @@ impl ListState {
     pub(crate) fn fresh(&self, param: u32) -> bool {
         param < 64 && self.since >> param & 1 != 0
     }
-    /// A value at `param` bound only before the root signature last changed.
+    /// The parameters holding a value bound only before the root signature last changed.
+    pub(crate) fn carried_bits(&self) -> u64 {
+        let consts = self.consts.iter().take(64).enumerate().filter(|c| !c.1.is_empty()).fold(0u64, |b, (i, _)| b | 1 << i);
+        (self.tables.set | self.views.set | consts) & !self.since
+    }
     fn carried(&self, param: u32) -> bool {
-        !self.fresh(param) && (get(&self.tables, param).is_some() || get(&self.views, param).is_some() || self.consts.get(param as usize).is_some_and(|c| !c.is_empty()))
+        param < 64 && self.carried_bits() >> param & 1 != 0
     }
     pub(crate) fn reset(&mut self) {
         let (mut consts, user_buf) = (std::mem::take(&mut self.consts), std::mem::take(&mut self.user_buf));
