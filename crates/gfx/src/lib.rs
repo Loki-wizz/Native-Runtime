@@ -684,6 +684,8 @@ struct Pre {
     graphics_root: AtomicPtr<c_void>,
     /// Root signatures: where our parameters are (roots.rs).
     root: OnceLock<roots::RootInfo>,
+    /// Lists: upload buffers of slot 148 (processor address, bytes, buffer) and the last's bytes used.
+    uploads: Mutex<(Vec<(usize, usize, ID3D12Resource)>, usize)>,
 }
 const PRE: usize = std::mem::size_of::<Pre>();
 
@@ -1093,6 +1095,13 @@ fn build(k: usize) -> Box<[usize]> {
             (72, list_timestamp_to as *const () as usize),
             (74, list_wait_memory as *const () as usize),
             (146, list_enhanced_barriers as *const () as usize),
+            (80, list_dispatch_x as *const () as usize),
+            (129, list_dispatch_mesh as *const () as usize),
+            (28, list_begin_query as *const () as usize),
+            (37, list_compute_constant as *const () as usize),
+            (38, list_graphics_constant as *const () as usize),
+            (62, list_copy_memory as *const () as usize),
+            (148, list_allocate as *const () as usize),
         ],
         Kind::Fence => &[(8, fence_completed as *const () as usize), (9, fence_set_event as *const () as usize), (10, fence_signal as *const () as usize), (12, fence_value_cell as *const () as usize)],
         Kind::Heap => &[(9, heap_cpu_start as *const () as usize), (10, heap_gpu_start as *const () as usize)],
@@ -3746,6 +3755,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
         d.vbs = Default::default();
     }
     p.memory_waits.lock().unwrap().clear();
+    uploads_reset(this);
     p.fade.store(0, Relaxed);
     for t in &p.tables {
         t.store(0, Relaxed);
@@ -3995,6 +4005,156 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
         (v.Dispatch)(r, x, y, z)
     }
 }
+// exe: kit d3d12_xs.h (D3D12GraphicsCommandList_Function_Table), the old layer's reading
+/// List slot 80: DispatchX(x, y, z, flags): a dispatch with the console's flags (the console's
+/// wave and ordering hints; the PC dispatch has none), as slot 14 otherwise.
+static DISPATCH_X_FLAGS: host::Counter = host::Counter::new("gfx: DispatchX calls with console flags (the PC dispatch has none; counted)");
+unsafe extern "system" fn list_dispatch_x(this: *mut c_void, x: u32, y: u32, z: u32, flags: u32) {
+    if flags != 0 && DISPATCH_X_FLAGS.hit() <= 4 {
+        host::log!("gfx: list slot 80: DispatchX {x}x{y}x{z} flags {flags:#x}");
+    }
+    unsafe { list_dispatch(this, x, y, z) }
+}
+
+// exe: kit d3d12_xs.h (ID3D12GraphicsCommandList6::DispatchMesh)
+/// List slot 129: DispatchMesh(x, y, z): the mesh path of a draw, the same rules (a mesh pipeline
+/// without its programs is skipped and counted, as draws are); lane G owns the mesh programs.
+unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
+    let _ours = crate::ours();
+    cursor_unmoved(this);
+    if let Some(l) = lacking(this) {
+        return programs::skipped(l, false);
+    }
+    if first_draws(this, format_args!("mesh dispatch {x}x{y}x{z}")) {
+        return;
+    }
+    bound_views(this);
+    label(this, false);
+    unsafe {
+        let (v, r) = pc::<ID3D12GraphicsCommandList6>(this);
+        (v.DispatchMesh)(r, x, y, z)
+    }
+}
+
+// exe: kit d3d12_xs.h (BeginQuery(heap, type, index))
+/// List slot 28: BeginQuery(query heap, type, index), Direct3D 12's shape at the console's place.
+unsafe extern "system" fn list_begin_query(this: *mut c_void, heap: *mut c_void, ty: D3D12_QUERY_TYPE, i: u32) {
+    let _ours = crate::ours();
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if first(&N, 8) {
+        host::log!("gfx: list slot 28: begin query {i} of type {} in heap {heap:p} on list {this:p}", ty.0);
+    }
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.BeginQuery)(r, real_of(heap), pcrange::query_type(ty), i)
+    }
+}
+
+// exe: kit d3d12_xs.h (Set{Compute,Graphics}Root32BitConstant(index, value, offset))
+/// List slots 37/38: one root constant; the game's parameters keep their indices (roots.rs).
+unsafe extern "system" fn list_compute_constant(this: *mut c_void, i: u32, value: u32, off: u32) {
+    let _ours = crate::ours();
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.SetComputeRoot32BitConstant)(r, i, value, off)
+    }
+}
+unsafe extern "system" fn list_graphics_constant(this: *mut c_void, i: u32, value: u32, off: u32) {
+    let _ours = crate::ours();
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.SetGraphicsRoot32BitConstant)(r, i, value, off)
+    }
+}
+
+// exe: kit d3d12_xs.h (CopyMemoryToMemoryX(destination, source, bytes, flags)); X-527, X-622
+/// List slot 62: CopyMemoryToMemoryX(destination, source, bytes, flags): a copy between two game
+/// GPU addresses, on the card in the list's order, from the source's home to the destination's
+/// (the texture readback helper copies into a processor buffer this way, then waits on its fence).
+/// Both must be buffers whose homes hold the whole copy: anything else is a named stop.
+static MEMORY_COPIES: host::Counter = host::Counter::new("gfx: memory-to-memory copies between game addresses (list slot 62)");
+unsafe extern "system" fn list_copy_memory(this: *mut c_void, dst: u64, src: u64, bytes: u64, flags: u32) {
+    let _ours = crate::ours();
+    if bytes == 0 {
+        return;
+    }
+    let (Some(d), Some(s)) = (mem::home_for(dst, mem::Access::Write), mem::home_for(src, mem::Access::Read)) else {
+        host::log!("gfx: list slot 62: copy of {bytes} bytes {src:#x} -> {dst:#x} (flags {flags:#x}): an address with no home");
+        host::stop!("gfx: a memory copy between game addresses with no home");
+    };
+    if d.gpu == 0 || s.gpu == 0 || d.contiguous < bytes || s.contiguous < bytes {
+        host::log!("gfx: list slot 62: copy of {bytes} bytes {src:#x} -> {dst:#x}: homes (buffer, bytes left) dst ({}, {}) src ({}, {})", d.gpu != 0, d.contiguous, s.gpu != 0, s.contiguous);
+        host::stop!("gfx: a memory copy whose source or destination is not one buffer for the whole copy");
+    }
+    if MEMORY_COPIES.hit() <= 8 {
+        host::log!("gfx: list slot 62: {bytes} bytes {src:#x} -> {dst:#x} (flags {flags:#x})");
+    }
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.CopyBufferRegion)(r, d.resource.as_raw(), d.offset, s.resource.as_raw(), s.offset, bytes)
+    }
+}
+
+// exe: kit d3d12_xs.h (AllocateFromCommandAllocatorX(bytes, alignment) -> pointer)
+/// List slot 148: AllocateFromCommandAllocatorX(bytes, alignment): memory the list owns until its
+/// next reset, written by the processor and read by the card at the same address (the game's
+/// acceleration-structure builder puts its instance records there). Ours: upload buffers of the
+/// list's, mapped, each registered as the home of its own processor address; the next reset
+/// forgets the homes and gives the buffers to the deferred release. Null on a bad alignment or
+/// a refused buffer, as the console's.
+const UPLOAD_CHUNK: usize = 1 << 20;
+static LIST_UPLOADS: host::Counter = host::Counter::new("gfx: list-owned upload allocations (list slot 148)");
+unsafe extern "system" fn list_allocate(this: *mut c_void, bytes: u32, align: u32) -> *mut u8 {
+    let _ours = crate::ours();
+    let align = (align as usize).max(16);
+    if !align.is_power_of_two() {
+        return std::ptr::null_mut();
+    }
+    let size = bytes as usize;
+    let mut u = pre(this).uploads.lock().unwrap();
+    let fits = |c: &(usize, usize, ID3D12Resource), used: usize| {
+        let at = (c.0 + used).next_multiple_of(align);
+        (at + size <= c.0 + c.1).then_some(at)
+    };
+    let at = match u.0.last().and_then(|c| fits(c, u.1)) {
+        Some(at) => at,
+        None => {
+            let len = (size + align).max(UPLOAD_CHUNK).next_multiple_of(1 << 16);
+            let Some(dev) = device() else { return std::ptr::null_mut() };
+            let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: len as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+            let mut r: Option<ID3D12Resource> = None;
+            let made = unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r) };
+            let Some(r) = made.ok().and(r) else {
+                host::log!("gfx: list slot 148: an upload buffer of {len} bytes refused");
+                return std::ptr::null_mut();
+            };
+            let mut p = std::ptr::null_mut();
+            if unsafe { r.Map(0, Some(&D3D12_RANGE::default()), Some(&mut p)) }.is_err() {
+                return std::ptr::null_mut();
+            }
+            let base = p as usize;
+            mem::set_home(base, len, &r, 0);
+            u.0.push((base, len, r));
+            u.1 = 0;
+            fits(u.0.last().unwrap(), 0).unwrap()
+        }
+    };
+    let c = u.0.last().unwrap().0;
+    u.1 = at + size - c;
+    LIST_UPLOADS.hit();
+    at as *mut u8
+}
+
+/// At a list's reset: its uploads' homes forgotten, their buffers released once the card is past
+/// the list's last recording.
+fn uploads_reset(list: *mut c_void) {
+    let gone = std::mem::take(&mut pre(list).uploads.lock().unwrap().0);
+    for (base, len, _) in &gone {
+        mem::clear_home(*base, *len);
+    }
+    release_after_recorded(gone.into_iter().map(|c| c.2).collect());
+}
+
 // exe: X-439, X-462 (LIST-SLOTS.md)
 /// List slot 29: EndQuery(query heap, type, index), Direct3D 12's shape at the console's place.
 unsafe extern "system" fn list_end_query(this: *mut c_void, heap: *mut c_void, ty: D3D12_QUERY_TYPE, i: u32) {
