@@ -292,6 +292,8 @@ pub(super) fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         let (a, b) = (konst_of(c, s0, i.lit), konst_of(c, s1, i.lit));
         let v = match (i.enc, name) {
             (Enc::Sop1, "s_mov_b32") => a,
+            // S_BREV_B32 (guide 12.3): D = S0 with its bits reversed (masks built by the compiler).
+            (Enc::Sop1, "s_brev_b32") => a.map(u32::reverse_bits),
             (Enc::Sopk, "s_movk_i32") => Some(simm),
             (Enc::Sop2, "s_bfm_b32") => a.zip(b).map(|(a, b)| ((1u32 << (a & 31)).wrapping_sub(1)) << (b & 31)),
             (Enc::Sop2, "s_or_b32") => a.zip(b).map(|(a, b)| a | b),
