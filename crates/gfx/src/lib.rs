@@ -1455,6 +1455,11 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     if real_constants() {
         views::set_remainder(game, 0);
         views::set_facts(game, [3, 4, bytes.div_ceil(4), bytes, 0, 0x1688, 1, 0]);
+        if bytes > 65536 {
+            // A constant buffer view holds 64 KiB at most; the game declared this one a CBV.
+            host::log!("gfx: a constant buffer of {bytes} bytes at {addr:#x}");
+            host::stop!("gfx: a constant buffer over 64 KiB with real constant buffers on");
+        }
         if home.gpu != 0 && home.gpu % 256 == 0 {
             REAL_CBVS.hit();
             return viewcache::cbv(&dev, home.resource.as_raw(), home.gpu, bytes, h);
@@ -2328,9 +2333,10 @@ static CACHED_COMPUTE: host::Counter = host::Counter::new("gfx: compute pipeline
 /// Slot 67: (device, the game's cached console description, IID, out) -> HRESULT. The console's
 /// own form of a cached pipeline; when it fails the game makes the pipeline through slot 62 from
 /// the standard description with the program's container, which gfx answers like slot 86.
-unsafe extern "system" fn dev_cached_compute(_this: *mut c_void, _desc: *const u8, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "system" fn dev_cached_compute(_this: *mut c_void, desc: *const u8, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let _ours = crate::ours();
     CACHED_COMPUTE.hit();
+    cached_request_log(67, desc);
     if !out.is_null() {
         unsafe { *out = std::ptr::null_mut() };
     }
@@ -2381,13 +2387,31 @@ unsafe extern "system" fn list_descriptor_heaps(this: *mut c_void, n: u32, heaps
     }
 }
 
+/// Diag: the first cached-pipeline requests in full (for building them at load, with lane D): the
+/// 0x70-byte record (lane X's survey) and 64 bytes behind each word of it that is readable memory.
+fn cached_request_log(slot: u32, desc: *const u8) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if !cfg!(debug_assertions) || desc.is_null() || !readable(desc as usize, 0x70) || !first(&N, 6) {
+        return;
+    }
+    let words: Vec<u64> = (0..14).map(|k| unsafe { std::ptr::read_unaligned((desc as *const u64).add(k)) }).collect();
+    host::log!("gfx: cached pipeline request (slot {slot}) from {:#x}: {words:x?}", caller());
+    for (k, &w) in words.iter().enumerate() {
+        if w > 0x10000 && readable(w as usize, 64) {
+            let q: Vec<u64> = (0..8).map(|j| unsafe { std::ptr::read_unaligned((w as *const u64).add(j)) }).collect();
+            host::log!("gfx:   word {k} -> {q:x?}");
+        }
+    }
+}
+
 static CACHED_GRAPHICS: host::Counter = host::Counter::new("gfx: graphics pipelines asked from the game's cached descriptions (slot 57: answered failed, the game falls back to slot 86)");
 
 // exe: X-420, X-421 (a failure skips the pre-warm only; the pipeline is made at first use, slot 86)
 /// Slot 57: slot 67's graphics twin, (device, the game's cached console description, IID, out).
-unsafe extern "system" fn dev_cached_graphics(_this: *mut c_void, _desc: *const u8, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "system" fn dev_cached_graphics(_this: *mut c_void, desc: *const u8, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let _ours = crate::ours();
     CACHED_GRAPHICS.hit();
+    cached_request_log(57, desc);
     if !out.is_null() {
         unsafe { *out = std::ptr::null_mut() };
     }
