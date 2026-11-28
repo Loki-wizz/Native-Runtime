@@ -922,6 +922,22 @@ pub(super) fn needs_every_lane(what: &str) -> bool {
 
 /// The blocks where the last lowering on this thread wanted every lane and did not have it
 /// (its "... where not every lane runs" refusals), which it forgets.
+thread_local! {
+    /// (lane G) With `Some`: DXIL instructions made (before dead ones are dropped) per console
+    /// instruction name, with how many there were; also "(prologue)", "(block exits)".
+    pub(crate) static COST: std::cell::RefCell<Option<BTreeMap<String, (usize, usize)>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn cost(what: &str, made: usize) {
+    COST.with_borrow_mut(|c| {
+        if let Some(c) = c {
+            let e = c.entry(what.to_string()).or_default();
+            e.0 += 1;
+            e.1 += made;
+        }
+    });
+}
+
 pub(super) fn take_needs() -> Vec<usize> {
     NEEDS.take()
 }
@@ -3819,7 +3835,9 @@ impl<'a> Lower<'a> {
             self.quad_mask_prologue().map_err(|w| unsupported(0, w))?;
         }
         if let Some(mesh) = self.s.mesh {
+            let n0 = self.s.m.inst_count();
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
+            cost("(prologue)", self.s.m.inst_count() - n0);
             self.block[order[0]] = Some(self.cur);
         }
         if self.s.geometry.is_some()
@@ -3880,7 +3898,9 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             while self.tpl.is_none() && i < p.blocks[b].insts.len() {
+                let n0 = self.s.m.inst_count();
                 self.inst(b, i)?;
+                cost(p.blocks[b].insts[i].name(), self.s.m.inst_count() - n0);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
                         self.section_inst(b, j, i);
@@ -3895,7 +3915,9 @@ impl<'a> Lower<'a> {
                 self.lds_meeting();
             }
             self.tail[b] = Some(self.cur);
+            let n0 = self.s.m.inst_count();
             self.exit(b)?;
+            cost("(block exits)", self.s.m.inst_count() - n0);
         }
         self.fill_phis()?;
         // `page_marks`: a buffer view written through and never marked (a write the marks do
@@ -5858,6 +5880,18 @@ impl<'a> Lower<'a> {
     /// one counts as 2^16, the bound IEEE rounds by, so 65520 and up become infinity.
     /// (`f` is an f32 result of two halves here; rounding it again to 16 bits gives the
     /// rounding of the exact result, 24 bits being more than twice 11 and two.)
+    /// (lane G) `f` as an f16 in the low bits as the console's conversions make it (MODE's
+    /// round to nearest even): the host's conversion, or with `VICTORY_F16_NEAREST=1` the
+    /// exact rounding ([`Self::f16_nearest`]) where the host's rounds toward zero.
+    fn f16_console(&mut self, f: V) -> V {
+        if f16_nearest_on() {
+            self.f16_nearest(f)
+        } else {
+            let (c, i32t) = (self.cur, self.s.t.i32);
+            self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+        }
+    }
+
     fn f16_nearest(&mut self, f: V) -> V {
         let c = self.cur;
         let f32t = self.s.t.f32;
@@ -9494,9 +9528,8 @@ impl<'a> Lower<'a> {
                 let m = self.s.m.i32(0xFFFF);
                 self.s.m.bin(c, Bin::And, x, m)
             } else {
-                let (f, i32t) = (self.as_float(x), self.s.t.i32);
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+                let f = self.as_float(x);
+                self.f16_console(f)
             });
         }
         let mut out = Vec::new();
@@ -11002,9 +11035,7 @@ impl<'a> Lower<'a> {
                     Some(o) => self.i32_of(o)?,
                     None => self.s.m.i32(0),
                 };
-                let h = self
-                    .s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[r]);
+                let h = self.f16_console(r);
                 let (keep, h) = if name == "v_fma_mixhi_f16" {
                     let k16 = self.s.m.i32(16);
                     (0xFFFF, self.s.m.bin(c, Bin::Shl, h, k16))
@@ -11027,11 +11058,16 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_cvt_f16_f32" if v.opsel == 0 => {
-                // Rounded to nearest even (the MODE default) into the low half.
+                // Rounded to nearest even (the MODE default) into the low half. The host's
+                // conversion may round toward zero (WARP's and NVIDIA's do: 1 ulp of the half off
+                // in 10 of 10 scene mesh programs against the reference, lane G 2026-11-28);
+                // `VICTORY_F16_NEAREST=1` rounds as the console ([`f16_nearest_on`]).
                 let a = f(self, 0)?;
-                let r = self
-                    .s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[a]);
+                let r = if f16_nearest_on() {
+                    self.f16_nearest(a)
+                } else {
+                    self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[a])
+                };
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 16-bit result outside a VGPR");
                 };
@@ -12261,8 +12297,7 @@ impl<'a> Lower<'a> {
                 if v.clamp {
                     f = self.unary(7, f);
                 }
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+                self.f16_console(f)
             } else {
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {
@@ -13110,10 +13145,7 @@ impl<'a> Lower<'a> {
                         None => Ok(None),
                     }
                 };
-                let to_f16 = |l: &mut Self, f: V| {
-                    let i32t = l.s.t.i32;
-                    l.s.op(l.cur, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
-                };
+                let to_f16 = |l: &mut Self, f: V| l.f16_console(f);
                 let h = 2 * attribute.channel + u8::from(attribute.high);
                 let c = self.cur;
                 if name == "v_interp_p1ll_f16" {
@@ -14075,9 +14107,7 @@ impl<'a> Lower<'a> {
             xs.push(if *d16 {
                 // shortcut: d16 results are taken as floats (rounded to
                 // nearest even); integer formats would keep 16 bits.
-                let i32t = self.s.t.i32;
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x])
+                self.f16_console(x)
             } else {
                 self.as_int(x)
             });
@@ -14680,9 +14710,7 @@ impl<'a> Lower<'a> {
                 let mut x = None;
                 for ch in (2 * k..(2 * k + 2).min(count)).rev() {
                     let f = self.s.m.extract(c, r, ch);
-                    let mut h = self
-                        .s
-                        .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+                    let mut h = self.f16_console(f);
                     if let Some((int, _)) = integer {
                         let bits = self.as_int(f);
                         let low = self.s.m.i32(0xFFFF);

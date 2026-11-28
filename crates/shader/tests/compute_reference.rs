@@ -1476,15 +1476,22 @@ fn engine_textures(key: &str, p: &shader::store::Program, env: &shader::lift::En
 /// a removal late, at the next resource made) as a "device removed" error; the caller drops
 /// the device and makes a new one.
 fn engine_run(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], binds: &[Bind], twin: Option<u64>, tex: [&str; 2]) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    engine_run_or_draw(w, hs, user, binds, twin, tex, None)
+}
+
+/// As [`engine_run`]; with `draw` (a pixel program), `hs` is a mesh program drawn with it into a
+/// DRAW x DRAW RGBA32F target (one group, `DispatchMesh(1, 1, 1)`), whose texels come back at
+/// address `u64::MAX - 1`.
+fn engine_run_or_draw(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], binds: &[Bind], twin: Option<u64>, tex: [&str; 2], draw: Option<&[u8]>) -> Result<Vec<(u64, Vec<u8>)>, String> {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_warp_engine(w, hs, user, binds, twin, tex)));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_warp_engine(w, hs, user, binds, twin, tex, draw)));
     std::panic::set_hook(hook);
     r.unwrap_or_else(|_| Err("device removed (while it ran)".into()))
 }
 
 /// `tex`: the kind of the engine's texture views, SRV and UAV ([`engine_kinds`]).
-fn on_warp_engine(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], binds: &[Bind], twin: Option<u64>, tex: [&str; 2]) -> Result<Vec<(u64, Vec<u8>)>, String> {
+fn on_warp_engine(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], binds: &[Bind], twin: Option<u64>, tex: [&str; 2], draw: Option<&[u8]>) -> Result<Vec<(u64, Vec<u8>)>, String> {
     if !hs.root_cbvs.is_empty() {
         return Err("a root CBV (not bound yet)".into());
     }
@@ -1588,6 +1595,22 @@ fn on_warp_engine(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], bind
         D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).map_err(|e| format!("root signature: {e}"))?;
         let blob = blob.unwrap();
         let root: ID3D12RootSignature = w.dev.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())).map_err(|e| format!("root signature: {e}"))?;
+        // (lane G) the mesh program drawn: the same bindings as graphics root parameters
+        if let Some(ps) = draw {
+            let pso = mesh_pso(&w.dev, &root, &hs.dxil, ps)?;
+            let texels = draw_target(w, &root, &pso, |l| {
+                l.SetGraphicsRoot32BitConstants(0, n_user, consts.as_ptr() as *const c_void, 0);
+                for (k, (&(_, kind), va)) in views.iter().zip(&vas).enumerate() {
+                    if kind == 2 {
+                        l.SetGraphicsRootUnorderedAccessView(1 + k as u32, *va);
+                    } else {
+                        l.SetGraphicsRootShaderResourceView(1 + k as u32, *va);
+                    }
+                }
+            })?;
+            drop(keep);
+            return Ok(vec![(u64::MAX - 1, texels)]);
+        }
         let pd = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: hs.dxil.as_ptr() as *const c_void, BytecodeLength: hs.dxil.len() }, ..Default::default() };
         let pso: Result<ID3D12PipelineState, _> = w.dev.CreateComputePipelineState(&pd);
         drop(std::mem::ManuallyDrop::into_inner(pd.pRootSignature));
@@ -1948,6 +1971,7 @@ fn the_engines_mesh_programs_agree_with_the_reference() {
     let (mut translated, mut ran, mut both, mut same_out, mut half_rows) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let (mut record_stops, mut record_differ): (BTreeMap<String, usize>, BTreeMap<String, Vec<String>>) = Default::default();
     let (mut agree, mut near, mut disagree, mut unchecked): (Vec<String>, Vec<(String, String)>, Vec<(String, String)>, BTreeMap<String, Vec<String>>) = Default::default();
+    let (mut drawn, mut drawn_differ): (Vec<String>, Vec<String>) = Default::default();
     for key in keys.iter().filter(|k| one.as_ref().is_none_or(|o| o == *k)).take(only.unwrap_or(usize::MAX)) {
         let mut no = |r: String| unchecked.entry(r).or_default().push(key.clone());
         let Ok(b) = std::fs::read(shader::programs_dir().join(format!("{key}.prog"))) else { no("no extracted program".into()); continue };
@@ -2047,11 +2071,36 @@ fn the_engines_mesh_programs_agree_with_the_reference() {
         if let Some(r) = lay.rows.iter().find(|r| r.0 == "SV_POSITION") {
             sources.push((r.2, "SV_POSITION".into(), &c.pos));
         }
+        // (lane G) A 16-bit row: the twin holds each half as its 32-bit float (legacyF16ToF32)
+        // at the row and column the signature gives it. The console's dword: channel c in dword
+        // c, low half; with `pack2` channel c in dword c / 2 (odd channels high), and the next
+        // signature row's channels from dwords 2 and 3.
+        let mut halves: Vec<(u32, String, Vec<[u32; 4]>)> = vec![];
         for o in mio.outputs.iter().filter(|o| o.param & 0x80 == 0) {
             match c.params.get(&(o.param as u32)) {
                 Some(v) if !o.fp16 => sources.push((o.row as u32, format!("param {}", o.param), v)),
-                _ => half_rows += 1,
+                Some(v) => {
+                    // (the second row of a `pack2` pair is the next 16-bit signature row no
+                    // entry names, not always row + 1: set aside, counted)
+                    half_rows += o.pack2 as usize;
+                    for r in 0..1 {
+                        let decoded: Vec<[u32; 4]> = v
+                            .iter()
+                            .map(|d| {
+                                std::array::from_fn(|ch| {
+                                    let (dw, hi) = if o.pack2 { (2 * r + ch / 2, ch & 1) } else { (ch, 0) };
+                                    half_to_f32((d[dw] >> (16 * hi)) as u16)
+                                })
+                            })
+                            .collect();
+                        halves.push((o.row as u32 + r as u32, format!("param {} (16-bit, row +{r})", o.param), decoded));
+                    }
+                }
+                None => half_rows += 1,
             }
+        }
+        for (k, what, v) in &halves {
+            sources.push((*k, what.clone(), v));
         }
         for (k, what, console) in &sources {
             for i in 0..c.verts as u64 {
@@ -2084,6 +2133,33 @@ fn the_engines_mesh_programs_agree_with_the_reference() {
             Some(d) if widest <= ULPS => near.push((key.clone(), format!("{d} ({count} words, at most {widest} ulps)"))),
             Some(d) => disagree.push((key.clone(), format!("{d} ({count} words)"))),
         }
+        // (lane G) `VICTORY_MESH_DRAW=1`: the engine's mesh form itself (xlate::emit::translate,
+        // the DXIL the engine cache holds) drawn on WARP with a white pixel program, from the
+        // same inputs, against a plain PC mesh shader drawing the reference executor's
+        // positions and kept triangles: lit texels of each, and whether the two images are the
+        // same texel for texel.
+        if std::env::var_os("VICTORY_MESH_DRAW").is_some() {
+            let r = (|| -> Result<(usize, usize, usize), String> {
+                let ms = xlate::emit::translate(&container).map_err(|e| format!("engine: {e}"))?;
+                let ps = dxc.compile(WHITE_PS, "ps_6_6", &[])?;
+                let got = engine_run_or_draw(w.as_mut().unwrap(), &ms, &udata, &binds, None, kinds.2, Some(&ps))?;
+                let got = &got.iter().find(|x| x.0 == u64::MAX - 1).ok_or("no target")?.1;
+                let kept: Vec<[u32; 3]> = c.tris.iter().filter(|t| !t.1).map(|t| t.0).collect();
+                if one.is_some() {
+                    let f = |v: &[u32; 4]| v.map(f32::from_bits);
+                    eprintln!("{key}: kept {kept:?}; positions {:?}", c.pos.iter().take(6).map(f).collect::<Vec<_>>());
+                }
+                let want = reference_draw(w.as_mut().unwrap(), &dxc, &c.pos, &kept, &ps)?;
+                let lit = |t: &[u8]| t.chunks(16).filter(|x| x[..4] != [0; 4]).count();
+                let differ = got.chunks(16).zip(want.chunks(16)).filter(|(a, b)| a != b).count();
+                Ok((lit(got), lit(&want), differ))
+            })();
+            match r {
+                Ok((g, wnt, 0)) => drawn.push(format!("{key}: {g} texels lit, the reference {wnt}, same image; {} of {} primitives kept", c.tris.iter().filter(|t| !t.1).count(), c.prims)),
+                Ok((g, wnt, d)) => drawn_differ.push(format!("{key}: {g} texels lit, the reference {wnt}, {d} texels differ")),
+                Err(e) => drawn_differ.push(format!("{key}: not drawn: {}", reason(&e))),
+            }
+        }
         // (b) the record's mesh program from the same inputs.
         match group::mesh_waves(64, nt_of(env), 0, &user).and_then(|wv| group::run_group(&rcode, wv, MESH_LDS, mem0, 2_000_000)).and_then(|g| group::mesh_outputs(&g)) {
             Ok(o) => {
@@ -2103,6 +2179,12 @@ fn the_engines_mesh_programs_agree_with_the_reference() {
     eprintln!("  (a) engine against the container's program: agrees {}, within {ULPS} ulps {}, disagrees {}", agree.len(), near.len(), disagree.len());
     eprintln!("  (b) container's program against the record's: same outputs {same_out} of {both}");
     eprintln!("  16-bit output rows set aside (not compared): {half_rows}");
+    if std::env::var_os("VICTORY_MESH_DRAW").is_some() {
+        eprintln!("  drawn (the engine's mesh form against a plain mesh shader of the reference's outputs): same image {}, differ or not drawn {}", drawn.len(), drawn_differ.len());
+        for d in drawn.iter().chain(&drawn_differ) {
+            eprintln!("    {d}");
+        }
+    }
     for (r, k) in &record_differ {
         eprintln!("  {:5}  container and record outputs differ in {r} (e.g. {})", k.len(), k[..k.len().min(3)].join(", "));
     }
@@ -2125,4 +2207,181 @@ fn the_engines_mesh_programs_agree_with_the_reference() {
 /// A program's thread-group size from its container (PSV0), 128 when it gives none.
 fn nt_of(env: &shader::lift::Env) -> u32 {
     env.numthreads.map_or(128, |n| n[0] * n[1] * n[2])
+}
+
+/// (lane G) The 32-bit float bits of a 16-bit float (exact: every half is a float).
+fn half_to_f32(h: u16) -> u32 {
+    let (s, e, m) = ((h as u32 >> 15) << 31, (h as u32 >> 10) & 0x1f, h as u32 & 0x3ff);
+    match (e, m) {
+        (0, 0) => s,
+        (0, _) => {
+            // subnormal: normalize
+            let mut m = m;
+            let mut e = 127 - 15 + 1;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            s | (e as u32) << 23 | (m & 0x3ff) << 13
+        }
+        (0x1f, _) => s | 0xff << 23 | m << 13,
+        _ => s | (e + 127 - 15) << 23 | m << 13,
+    }
+}
+
+#[test]
+fn half_to_f32_is_exact() {
+    for (h, f) in [(0x3c00u16, 1.0f32), (0xc000, -2.0), (0x0001, 5.960_464_5e-8), (0x7bff, 65504.0), (0x3555, 0.333_251_95)] {
+        assert_eq!(half_to_f32(h), f.to_bits(), "{h:#x}");
+    }
+    assert_eq!(half_to_f32(0x7c00), f32::INFINITY.to_bits());
+}
+
+
+/// (lane G) The draw's target: DRAW x DRAW texels.
+const DRAW: u32 = 128;
+
+/// A pixel program writing 1.0 everywhere it is drawn (reads nothing the mesh side must give).
+const WHITE_PS: &str = "float4 main() : SV_Target { return 1.0; }";
+
+/// A plain PC mesh shader: positions and triangles from two root views, the counts in two root
+/// constants.
+const REFERENCE_MS: &str = "StructuredBuffer<float4> P : register(t0);\nStructuredBuffer<uint4> T : register(t1);\ncbuffer C : register(b0) { uint nv; uint np; };\nstruct V { float4 pos : SV_Position; };\n[outputtopology(\"triangle\")] [numthreads(1, 1, 1)]\nvoid main(out vertices V v[256], out indices uint3 t[256]) {\n  SetMeshOutputCounts(nv, np);\n  for (uint i = 0; i < nv; i++) { v[i].pos = P[i]; }\n  for (uint j = 0; j < np; j++) { t[j] = T[j].xyz; }\n}\n";
+
+/// A mesh pipeline of `ms` and `ps` on `root`: one RGBA32F target, no depth, no culling (as
+/// xlate's `Host::mesh_pipeline_with` makes them).
+fn mesh_pso(dev: &ID3D12Device, root: &ID3D12RootSignature, ms: &[u8], ps: &[u8]) -> Result<ID3D12PipelineState, String> {
+    #[repr(C, align(8))]
+    struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
+    #[repr(C)]
+    struct Stream {
+        root: Sub<*mut c_void>,
+        ms: Sub<D3D12_SHADER_BYTECODE>,
+        ps: Sub<D3D12_SHADER_BYTECODE>,
+        blend: Sub<D3D12_BLEND_DESC>,
+        mask: Sub<u32>,
+        raster: Sub<D3D12_RASTERIZER_DESC>,
+        depth: Sub<D3D12_DEPTH_STENCIL_DESC>,
+        targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+        dsv: Sub<DXGI_FORMAT>,
+        samples: Sub<DXGI_SAMPLE_DESC>,
+    }
+    let mut blend = D3D12_BLEND_DESC::default();
+    for rt in &mut blend.RenderTarget {
+        rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    }
+    let mut targets = D3D12_RT_FORMAT_ARRAY::default();
+    targets.RTFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    targets.NumRenderTargets = 1;
+    let code = |b: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr().cast(), BytecodeLength: b.len() };
+    let mut stream = Stream {
+        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+        ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, code(ms)),
+        ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, code(ps)),
+        blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend),
+        mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, u32::MAX),
+        raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() }),
+        depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC::default()),
+        targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets),
+        dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT_UNKNOWN),
+        samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }),
+    };
+    let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: std::mem::size_of::<Stream>(), pPipelineStateSubobjectStream: (&raw mut stream).cast() };
+    let dev2: ID3D12Device2 = dev.cast().map_err(|e| e.to_string())?;
+    unsafe { dev2.CreatePipelineState(&desc) }.map_err(|e| format!("mesh pipeline refused: {e}"))
+}
+
+/// Draws one mesh group with `pso` into a cleared DRAW x DRAW RGBA32F target (`bind` sets the
+/// root parameters) and returns its texels' bytes.
+fn draw_target(w: &mut Warp, root: &ID3D12RootSignature, pso: &ID3D12PipelineState, bind: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<Vec<u8>, String> {
+    unsafe {
+        let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let td = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: DRAW as u64, Height: DRAW, DepthOrArraySize: 1, MipLevels: 1,
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default()
+        };
+        let mut rt: Option<ID3D12Resource> = None;
+        w.dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut rt).map_err(|e| e.to_string())?;
+        let rt = rt.unwrap();
+        let rtvs: ID3D12DescriptorHeap = w.dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, NodeMask: 0 }).map_err(|e| e.to_string())?;
+        let rtv = rtvs.GetCPUDescriptorHandleForHeapStart();
+        w.dev.CreateRenderTargetView(&rt, None, rtv);
+        let (rb, _) = w.buffer(&[], (DRAW * DRAW * 16) as u64, false);
+        let l = &w.list;
+        l.ClearRenderTargetView(rtv, &[0.0; 4], None);
+        l.SetDescriptorHeaps(&[Some(w.views.clone()), Some(w.samplers.clone())]);
+        l.SetGraphicsRootSignature(root);
+        l.SetPipelineState(pso);
+        bind(l);
+        l.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: DRAW as f32, Height: DRAW as f32, MinDepth: 0.0, MaxDepth: 1.0 }]);
+        l.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: DRAW as i32, bottom: DRAW as i32 }]);
+        l.OMSetRenderTargets(1, Some(&rtv), false, None);
+        let l6: ID3D12GraphicsCommandList6 = l.cast().map_err(|e| format!("no mesh dispatch: {e}"))?;
+        l6.DispatchMesh(1, 1, 1);
+        w.transition(&rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        let foot = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, Width: DRAW, Height: DRAW, Depth: 1, RowPitch: 16 * DRAW } };
+        let to = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&rb), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: foot } };
+        let from = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&rt), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+        l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        w.wait()?;
+        let mut p = std::ptr::null_mut();
+        rb.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+        let out = std::slice::from_raw_parts(p as *const u8, (DRAW * DRAW * 16) as usize).to_vec();
+        rb.Unmap(0, None);
+        drop((rt, rtvs, rb));
+        Ok(out)
+    }
+}
+
+/// The reference's mesh outputs drawn by [`REFERENCE_MS`]: `pos` raw float bits, `tris` the
+/// kept triangles.
+fn reference_draw(w: &mut Warp, dxc: &shader::dxc::Dxc, pos: &[[u32; 4]], tris: &[[u32; 3]], ps: &[u8]) -> Result<Vec<u8>, String> {
+    if pos.len() > 256 || tris.len() > 256 {
+        return Err("more than 256 vertices or primitives".into());
+    }
+    let ms = dxc.compile(REFERENCE_MS, "ms_6_5", &[])?;
+    let root = unsafe {
+        let params = [
+            D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 2 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+            D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV, Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+            D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV, Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 1, RegisterSpace: 0 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+        ];
+        let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 3, pParameters: params.as_ptr(), NumStaticSamplers: 0, pStaticSamplers: std::ptr::null(), Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE };
+        let mut blob: Option<ID3DBlob> = None;
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).map_err(|e| format!("root signature: {e}"))?;
+        let blob = blob.unwrap();
+        let root: ID3D12RootSignature = w.dev.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())).map_err(|e| format!("root signature: {e}"))?;
+        root
+    };
+    let pso = mesh_pso(&w.dev, &root, &ms, ps)?;
+    let pb: Vec<u8> = pos.iter().flat_map(|v| v.iter().flat_map(|x| x.to_le_bytes())).collect();
+    let tb: Vec<u8> = tris.iter().flat_map(|t| [t[0], t[1], t[2], 0].into_iter().flat_map(|x| x.to_le_bytes())).collect();
+    let (pr, _) = w.buffer(&pb, pb.len().max(16) as u64, false);
+    let (tr, _) = w.buffer(&tb, tb.len().max(16) as u64, false);
+    let counts = [pos.len() as u32, tris.len() as u32];
+    let out = draw_target(w, &root, &pso, |l| unsafe {
+        l.SetGraphicsRoot32BitConstants(0, 2, counts.as_ptr() as *const c_void, 0);
+        l.SetGraphicsRootShaderResourceView(1, pr.GetGPUVirtualAddress());
+        l.SetGraphicsRootShaderResourceView(2, tr.GetGPUVirtualAddress());
+    });
+    drop((pr, tr));
+    out
+}
+
+/// (lane G) The draw compare can see a triangle: a known one drawn by the reference path lights
+/// texels, and the same with its corners moved lights a different set.
+#[test]
+fn the_mesh_draw_compare_sees_a_triangle() {
+    let dxc = shader::dxc::Dxc::new().unwrap();
+    let mut w = Warp::new();
+    let ps = dxc.compile(WHITE_PS, "ps_6_6", &[]).unwrap();
+    let f = |v: [f32; 4]| v.map(f32::to_bits);
+    let pos = [f([-1.0, -1.0, 0.5, 1.0]), f([1.0, -1.0, 0.5, 1.0]), f([-1.0, 1.0, 0.5, 1.0])];
+    let a = reference_draw(&mut w, &dxc, &pos, &[[0, 1, 2]], &ps).unwrap();
+    let moved = [pos[0], pos[1], f([1.0, 1.0, 0.5, 1.0])];
+    let b = reference_draw(&mut w, &dxc, &moved, &[[0, 1, 2]], &ps).unwrap();
+    let lit = |t: &[u8]| t.chunks(16).filter(|x| x[..4] != [0; 4]).count();
+    let differ = a.chunks(16).zip(b.chunks(16)).filter(|(x, y)| x != y).count();
+    eprintln!("known triangle: {} texels lit; moved: {}; {differ} texels differ", lit(&a), lit(&b));
+    assert!(lit(&a) > 0 && differ > 0);
 }
