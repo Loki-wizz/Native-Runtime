@@ -739,3 +739,34 @@ pub fn compute_waves(rsrc2: u32, wave_lanes: u32, numthreads: [u32; 3], group: [
 #[cfg(test)]
 #[path = "group_tests.rs"]
 mod tests;
+
+/// A mesh (ES+GS) group's waves as the console launches them (3.12.2, page 24): s0 and s1 the
+/// user data address, s2 the ordered wave id, s3 {TGsize 31:28, WaveInSubgroup 27:24, GSWaveID
+/// 23:16, GSPrimCount 15:8, ESVertCount 7:0}, user data after; EXEC a dummy non-zero value the
+/// program replaces (3.12.1 table 6). `user` holds s0.. as the layout places them (its tables
+/// from s16); s2 and s3 are set here.
+/// inferred (lane G's reading of the programs, lane B's): the waves are 64 lanes; GSWaveID, the
+/// counts and s2 are 0 (the programs take their counts from their records); v5 holds the
+/// group's first thread number, group x threads; EXEC is every lane.
+pub fn mesh_waves(wave_lanes: u32, threads: u32, group: u32, user: &[u32]) -> Result<Vec<Wave>, String> {
+    let waves = threads.div_ceil(wave_lanes);
+    if waves > 15 {
+        return refuse(format!("{waves} waves in a mesh group (TGsize holds 4 bits)"));
+    }
+    Ok((0..waves)
+        .map(|k| {
+            let mut w = Wave::new(wave_lanes);
+            w.s[M0 as usize] = u32::MAX;
+            for (r, &v) in user.iter().enumerate() {
+                w.s[r] = v;
+            }
+            w.s[2] = 0;
+            w.s[3] = waves << 28 | k << 24;
+            for lane in 0..wave_lanes as usize {
+                w.v[5][lane] = group * threads;
+            }
+            w.set_mask(EXEC, if wave_lanes == 64 { u64::MAX } else { u32::MAX as u64 });
+            w
+        })
+        .collect())
+}

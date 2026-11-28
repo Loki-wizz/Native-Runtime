@@ -220,3 +220,15 @@ fn an_nsa_image_store_takes_its_addresses_from_the_named_vgprs() {
     let g = run_group(&code, vec![w], 0, mem, 10).unwrap();
     assert_eq!(g.mem.dword(base + 4 * (4 + 2)).unwrap(), 77, "texel (2, 1), y from v7 not v1");
 }
+
+/// The mesh launch: two 64-lane waves of a 128-thread group, s3's TGsize and wave index, user
+/// data from the layout's registers, v5 the group's first thread.
+#[test]
+fn the_mesh_launch_state() {
+    let user: Vec<u32> = (0..20).map(|r| 100 + r).collect();
+    let ws = mesh_waves(64, 128, 3, &user).unwrap();
+    assert_eq!(ws.len(), 2);
+    assert_eq!((ws[1].s[3] >> 28, ws[1].s[3] >> 24 & 15, ws[0].s[3] >> 24 & 15), (2, 1, 0));
+    assert_eq!((ws[0].s[2], ws[0].s[16], ws[1].v[5][63]), (0, 116, 384));
+    assert_eq!(ws[0].exec(), u64::MAX);
+}
