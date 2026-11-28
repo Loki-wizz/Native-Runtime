@@ -41,6 +41,9 @@ impl Drop for Kit {
 }
 
 static KIT: Mutex<Option<Kit>> = Mutex::new(None);
+/// Kits of write-backs: one is free when the card is past its last copy (its upload buffer and
+/// allocator are then its own again).
+static WRITE_KITS: Mutex<Vec<Kit>> = Mutex::new(Vec::new());
 /// Textures mapped by a lock that may write (mode not 1): written back at their unmap.
 static WRITING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static WRITE_BACKS: host::Counter = host::Counter::new("stream: write-backs of card-written textures the processor wrote through a map (console bytes onto the card at the unmap)");
@@ -146,7 +149,14 @@ fn write_from(dev: &ID3D12Device, queue: &ID3D12CommandQueue, res: &ID3D12Resour
     let mut rows = vec![0u32; subs as usize];
     let mut total = 0u64;
     unsafe { dev.GetCopyableFootprints(&pc, 0, subs, 0, Some(fps.as_mut_ptr()), Some(rows.as_mut_ptr()), None, Some(&mut total)) };
-    let mut guard = KIT.lock().unwrap_or_else(|p| p.into_inner());
+    // A kit of this write's own, free once the card is past its last copy: the game's thread
+    // does not wait for the card here (gate6r: it stood in this unmap behind held work, and so
+    // never submitted the list whose value opens a gate). The copy is on the queue ahead of
+    // whatever the game submits next, which is the order the console gives.
+    let mut guard: Option<Kit> = {
+        let mut free = WRITE_KITS.lock().unwrap_or_else(|p| p.into_inner());
+        free.iter().position(|k| unsafe { k.fence.GetCompletedValue() } >= k.value).map(|i| free.swap_remove(i))
+    };
     let kit = kit(&mut guard, dev)?;
     if kit.up.as_ref().is_none_or(|b| b.1 < total) {
         let bd = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: total, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
@@ -190,13 +200,9 @@ fn write_from(dev: &ID3D12Device, queue: &ID3D12CommandQueue, res: &ID3D12Resour
         queue.ExecuteCommandLists(&[Some(kit.list.cast().map_err(e)?)]);
         kit.value += 1;
         queue.Signal(&kit.fence, kit.value).map_err(e)?;
-        if kit.fence.GetCompletedValue() < kit.value {
-            kit.fence.SetEventOnCompletion(kit.value, kit.event).map_err(e)?;
-            let _wait = host::meter::waiting();
-            if WaitForSingleObject(kit.event, 10_000) != WAIT_OBJECT_0 {
-                return Err("the card did not finish the copy in 10 s".into());
-            }
-        }
+    }
+    if let Some(k) = guard.take() {
+        WRITE_KITS.lock().unwrap_or_else(|p| p.into_inner()).push(k);
     }
     Ok(())
 }
