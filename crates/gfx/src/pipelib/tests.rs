@@ -121,6 +121,16 @@ fn the_library_keys_stores_reloads_and_warms_pipelines() {
     let p2 = graphics(&mut s1.clone(), mk).unwrap();
     assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1, "a repeat is loaded from the library, not made again");
     assert_eq!((LOADED.get() - loaded, REPEATS.get() - repeats, LOAD_MISSES.get() - misses), (1, 1, 0));
+    // A twin with other leftovers in the bytes no field owns: the same key, and loaded, not
+    // refused (what Direct3D 12 compares has its padding zeroed too).
+    let mut twin = s1.clone();
+    for r in padding() {
+        twin[r].fill(0x5a);
+    }
+    assert_eq!(graphics_key(&twin).unwrap().0, k);
+    let loaded = LOADED.get();
+    graphics(&mut twin, mk).unwrap();
+    assert_eq!((made.load(std::sync::atomic::Ordering::SeqCst), LOADED.get() - loaded, LOAD_MISSES.get() - misses), (1, 1, 0), "a padding twin loads");
     // The miss counter can fire: a key the library is said to hold but does not.
     let ps9 = compile("float4 main() : SV_Target { return 0.5; }", windows::core::s!("ps_5_1"));
     let mut s9 = stream(&root, &vs, &ps9, &el, 1);
