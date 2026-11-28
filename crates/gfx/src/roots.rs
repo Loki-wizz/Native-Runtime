@@ -169,8 +169,9 @@ fn extend(list: Vec<Param>) -> (Vec<D3D12_ROOT_PARAMETER1>, Vec<Vec<D3D12_DESCRI
 }
 
 /// Every game root signature lets programs index the view heap (lane D's vertex fetch and slot
-/// table need it; X-327: most set it themselves).
-const HEAP_INDEXED: D3D12_ROOT_SIGNATURE_FLAGS = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+/// table need it; X-327: most set it themselves) and the sampler heap (lane D: the static
+/// samplers' table at its top, `shader::lift::STATIC_SAMPLER_TOP`).
+const HEAP_INDEXED: D3D12_ROOT_SIGNATURE_FLAGS = D3D12_ROOT_SIGNATURE_FLAGS(D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED.0 | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED.0);
 
 /// Serialize a game description the module's way (1.0 descriptions go out as 1.1).
 pub(crate) unsafe fn serialize(d: &D3D12_VERSIONED_ROOT_SIGNATURE_DESC, blob: *mut Option<ID3DBlob>, err: *mut Option<ID3DBlob>) -> windows::core::Result<()> {
@@ -192,7 +193,7 @@ pub(crate) unsafe fn serialize(d: &D3D12_VERSIONED_ROOT_SIGNATURE_DESC, blob: *m
             D3D_ROOT_SIGNATURE_VERSION_1_2 => {
                 let mut r = d.Anonymous.Desc_1_2;
                 (r.NumParameters, r.pParameters) = (n, ps.as_ptr());
-                r.Flags |= HEAP_INDEXED;
+                r.Flags = crate::pcrange::root_flags(r.Flags) | HEAP_INDEXED;
                 D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_2, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_2: r } }
             }
             v => {
@@ -202,7 +203,7 @@ pub(crate) unsafe fn serialize(d: &D3D12_VERSIONED_ROOT_SIGNATURE_DESC, blob: *m
                 } else {
                     d.Anonymous.Desc_1_1
                 };
-                let r = D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: n, pParameters: ps.as_ptr(), Flags: r.Flags | HEAP_INDEXED, ..r };
+                let r = D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: n, pParameters: ps.as_ptr(), Flags: crate::pcrange::root_flags(r.Flags) | HEAP_INDEXED, ..r };
                 D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_1, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: r } }
             }
         }

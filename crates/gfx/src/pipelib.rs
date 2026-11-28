@@ -5,8 +5,11 @@
 //!   the stream with every pointer field zeroed, plus what the pointers point to (the root
 //!   signature's blob, each stage's converted program, the input layout's elements with their
 //!   semantic names). It does not move when pointers move.
-//! - **The in-run map** from key to pipeline. A repeat is a hit, and so is a pipeline the warm-up
-//!   made. Repeats are rare (gate runs: 53,159 made, 53,152 distinct): the warm-up is the win.
+//! - **The in-run map** holds a pipeline only while the warm-up has made it and the game has not
+//!   asked for it yet: the first ask takes it out. A game-made pipeline is never held (the game
+//!   releases its pipelines; a reference here would keep each alive for the run), so a repeat is
+//!   loaded from the library again, counted. Repeats are rare (gate runs: 53,159 made, 53,152
+//!   distinct): the warm-up is the win.
 //! - **On disk** (`cache_dir/pipelines/`):
 //!   - `library.bin`: an `ID3D12PipelineLibrary1` behind a 64-byte header (adapter vendor,
 //!     device, subsystem, revision, driver version). A header of another adapter or driver, or a
@@ -19,15 +22,12 @@
 //! - **The warm-up**, at device creation: workers (cores − 2, idle priority) rebuild every row of
 //!   the last run's `warm.tsv`. Each is loaded from the library, or made and stored there, then put
 //!   in the map. A row whose root or program file is gone is dropped as stale.
-//! - **The switch**: `VICTORY_PIPELINE_CACHE=off` uses no files and does no warm-up; the map
-//!   still counts.
-
-// Not called yet: the three call points (root made, pipeline made, device made) wait on lane C.
-#![allow(dead_code)]
+//! - **The switch**: `VICTORY_PIPELINE_CACHE=off`: pipelib does nothing (no files, no warm-up,
+//!   no keys or counts); every pipeline is made directly.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -53,16 +53,21 @@ fn padding() -> impl Iterator<Item = std::ops::Range<usize>> {
 
 static ASKED: host::Counter = host::Counter::new("gfx: pipelines asked (pipeline library)");
 static DISTINCT: host::Counter = host::Counter::new("gfx: distinct pipeline keys this run");
-static MAP_HITS: host::Counter = host::Counter::new("gfx: pipelines answered from the in-run map (repeats and warm-up)");
+static MAP_HITS: host::Counter = host::Counter::new("gfx: pipelines answered from the warm-up (taken out of the in-run map)");
+static REPEATS: host::Counter = host::Counter::new("gfx: pipelines asked again this run (loaded or made again: game-made ones are not held)");
 static LOADED: host::Counter = host::Counter::new("gfx: pipelines loaded from the pipeline library");
 static MADE: host::Counter = host::Counter::new("gfx: pipelines made and stored in the pipeline library");
 static UNKEYED: host::Counter = host::Counter::new("gfx: pipelines with a root signature pipelib was not told of (made directly, not stored)");
 static WARMED: host::Counter = host::Counter::new("gfx: pipelines rebuilt by the warm-up");
 static STALE: host::Counter = host::Counter::new("gfx: warm-list rows dropped as stale (root or program file gone, or the rebuild refused)");
 
-/// Files in use (the switch).
+/// Files in use (the switch). Tests use files only in their own folder (`TEST_DIR`).
 fn files_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    return TEST_DIR.lock().unwrap().is_some();
+    #[cfg(not(test))]
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(not(test))]
     *ON.get_or_init(|| std::env::var("VICTORY_PIPELINE_CACHE").as_deref() != Ok("off"))
 }
 
@@ -114,6 +119,9 @@ static ROOTS: Mutex<Option<HashMap<usize, u128>>> = Mutex::new(None);
 /// and keep the blob for the warm-up.
 pub(crate) fn root_made(real: usize, blob: &[u8]) -> u128 {
     let k = hash(blob);
+    if !files_on() {
+        return k;
+    }
     ROOTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(real, k);
     if files_on() {
         write_once(&dir().join("roots").join(format!("{}.bin", hex(k))), blob);
@@ -231,6 +239,9 @@ fn asked(key: u128, row: &Row, programs: &[(u128, Vec<u8>)]) {
         (row.clone(), host::meter::presents(), 0)
     });
     e.2 += 1;
+    if e.2 > 1 {
+        REPEATS.hit();
+    }
     w.dirty = true;
     drop(g);
     if files_on() {
@@ -244,12 +255,20 @@ fn asked(key: u128, row: &Row, programs: &[(u128, Vec<u8>)]) {
     }
 }
 
-fn mapped(key: u128) -> Option<ID3D12PipelineState> {
-    MAP.lock().unwrap().as_ref()?.get(&key).cloned()
+/// The warm-up's pipeline for `key`, taken out of the map (the game holds it from here).
+fn take(key: u128) -> Option<ID3D12PipelineState> {
+    MAP.lock().unwrap().as_mut()?.remove(&key)
 }
 
-fn keep(key: u128, p: &ID3D12PipelineState) {
-    MAP.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, p.clone());
+/// A warm-up pipeline into the map, unless the game asked for `key` already this run (it made
+/// or loaded its own; held here it would never be taken). Checked under the map's lock, and
+/// the game's ask is recorded before it takes: none slips between.
+fn keep_warmed(key: u128, p: &ID3D12PipelineState) {
+    let mut m = MAP.lock().unwrap();
+    if WARM.lock().unwrap().as_ref().is_some_and(|w| w.rows.contains_key(&key)) {
+        return;
+    }
+    m.get_or_insert_with(HashMap::new).insert(key, p.clone());
 }
 
 // ---- the library ----
@@ -332,12 +351,15 @@ fn store(key: u128, p: &ID3D12PipelineState) {
 /// and the converted programs in place): from the map, the library, or `make` (then stored).
 pub(crate) fn graphics(stream: &mut [u8], make: impl FnOnce(&D3D12_PIPELINE_STATE_STREAM_DESC) -> windows::core::Result<ID3D12PipelineState>) -> windows::core::Result<ID3D12PipelineState> {
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: stream.len(), pPipelineStateSubobjectStream: stream.as_mut_ptr() as *mut _ };
+    if !files_on() {
+        return make(&desc);
+    }
     let Some((key, row, programs)) = graphics_key(stream) else {
         UNKEYED.hit();
         return make(&desc);
     };
     asked(key, &row, &programs);
-    if let Some(p) = mapped(key) {
+    if let Some(p) = take(key) {
         MAP_HITS.hit();
         return Ok(p);
     }
@@ -354,13 +376,15 @@ pub(crate) fn graphics(stream: &mut [u8], make: impl FnOnce(&D3D12_PIPELINE_STAT
             p
         }
     };
-    keep(key, &p);
     Ok(p)
 }
 
 /// A compute pipeline (slot 62's standard description, `cs` its converted program): from the
 /// map, the library, or `make` (then stored).
 pub(crate) fn compute(desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC, cs: &[u8], make: impl FnOnce(&D3D12_COMPUTE_PIPELINE_STATE_DESC) -> windows::core::Result<ID3D12PipelineState>) -> windows::core::Result<ID3D12PipelineState> {
+    if !files_on() {
+        return make(desc);
+    }
     let real = desc.pRootSignature.as_ref().map_or(0, |r| r.as_raw() as usize);
     let Some(root) = root_of(real) else {
         UNKEYED.hit();
@@ -368,7 +392,7 @@ pub(crate) fn compute(desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC, cs: &[u8], make:
     };
     let (key, row) = compute_key(root, cs);
     asked(key, &row, &[(row.stages[0].1, cs.to_vec())]);
-    if let Some(p) = mapped(key) {
+    if let Some(p) = take(key) {
         MAP_HITS.hit();
         return Ok(p);
     }
@@ -385,7 +409,6 @@ pub(crate) fn compute(desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC, cs: &[u8], make:
             p
         }
     };
-    keep(key, &p);
     Ok(p)
 }
 
@@ -439,6 +462,14 @@ pub(crate) fn flush() {
 
 /// At device creation: open the library, start the flusher, and warm up from the last run's list.
 pub(crate) fn start(dev: &ID3D12Device) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let mut first = false;
+    ONCE.call_once(|| first = true);
+    // Tests drive the library themselves (a game-start test's device would warm and flush
+    // into another test's folder).
+    if !first || cfg!(test) {
+        return;
+    }
     if !files_on() {
         host::log!("gfx: pipeline library off (VICTORY_PIPELINE_CACHE=off): no files, no warm-up");
         return;
@@ -454,8 +485,8 @@ pub(crate) fn start(dev: &ID3D12Device) {
     let dev = dev.clone();
     std::thread::spawn(move || {
         let t = std::time::Instant::now();
-        warm_up(&dev, rows);
-        host::log!("gfx: pipeline warm-up: {} of {n} rows rebuilt, {} stale, in {:.1} s", WARMED.get(), STALE.get(), t.elapsed().as_secs_f64());
+        let (warmed, stale) = warm_up(&dev, rows);
+        host::log!("gfx: pipeline warm-up: {warmed} of {n} rows rebuilt, {stale} stale, in {:.1} s", t.elapsed().as_secs_f64());
     });
 }
 
@@ -488,8 +519,10 @@ fn read_warm(p: &Path) -> Vec<(u128, Row)> {
         .collect()
 }
 
-/// Rebuild each row on worker threads at idle priority, into the map.
-fn warm_up(dev: &ID3D12Device, rows: Vec<(u128, Row)>) {
+/// Rebuild each row on worker threads at idle priority, into the map: (rebuilt, stale).
+fn warm_up(dev: &ID3D12Device, rows: Vec<(u128, Row)>) -> (u64, u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let (warmed, stale) = (AtomicU64::new(0), AtomicU64::new(0));
     let next = std::sync::atomic::AtomicUsize::new(0);
     let roots: Mutex<HashMap<u128, Option<ID3D12RootSignature>>> = Mutex::new(HashMap::new());
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(2).max(1);
@@ -503,19 +536,23 @@ fn warm_up(dev: &ID3D12Device, rows: Vec<(u128, Row)>) {
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some((key, row)) = rows.get(i) else { break };
-                    match rebuild(dev, &roots, *key, row) {
+                    // A refused rebuild is a stale row, not a debug-layer stop.
+                    match crate::errors_expected(|| rebuild(dev, &roots, *key, row)) {
                         Some(p) => {
                             WARMED.hit();
-                            keep(*key, &p);
+                            warmed.fetch_add(1, Relaxed);
+                            keep_warmed(*key, &p);
                         }
                         None => {
                             STALE.hit();
+                            stale.fetch_add(1, Relaxed);
                         }
                     }
                 }
             });
         }
     });
+    (warmed.into_inner(), stale.into_inner())
 }
 
 /// One row's pipeline, made again from its files: from the library, or made and stored.

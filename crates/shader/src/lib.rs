@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod link;
+pub mod rectgs;
 pub mod census;
 pub mod container;
 pub mod fssm;

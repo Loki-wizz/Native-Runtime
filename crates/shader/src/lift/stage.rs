@@ -188,7 +188,13 @@ pub(super) fn pixel_prologue(c: &mut Ctx, env: &Env, code: &[Inst], weights_ok: 
             writeln!(c.body, "    {d} = asuint(bary_.{comp});").unwrap();
         }
     }
-    let front = env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().any(|x| x.kind == 13));
+    // The front face has a block only when the input enable word loads it (bit 12): 996
+    // programs declare SV_IsFrontFace with the word 0xb02, and their code reads the fixed
+    // position right after pos_w (lane X X-633, D-12). Without the word, the declaration decides.
+    let front = match env.ps_ena {
+        Some(e) => e >> 12 & 1 == 1,
+        None => env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().any(|x| x.kind == 13)),
+    };
     if weights_ok && front && !env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().any(|x| x.kind == 3)) {
         // Front face without a position: its block follows the weights.
         let interp = code.iter().any(|i| i.enc == Enc::Vintrp && i.op != 2 || i.name().is_some_and(|n| n.starts_with("v_interp") && n.ends_with("f16")));

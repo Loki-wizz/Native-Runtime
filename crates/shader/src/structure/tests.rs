@@ -139,3 +139,25 @@ fn a_loop_region_has_one_exit_and_its_registers() {
     // The loop alone ends with only the lanes still looping on: refused.
     assert!(super::region::region(&st, &c, 0x4, 0x10).is_err());
 }
+
+/// A quad read (a quad_perm move) inside a per-pixel if sees quads cut by the if: the check
+/// names it in `quad_split`; the same read before the if, with every pixel there, is not named.
+#[test]
+fn a_quad_read_under_a_lane_if_is_named_split_and_one_outside_is_not() {
+    const V_MOV_V2_V0_QUAD_REVERSE: [u32; 2] = [0x7e04_02fa, 0xff00_1b00]; // v_mov_b32 v2, v0 quad_perm:[3,2,1,0]
+    let c = code(&[
+        V_MOV_V2_V0_QUAD_REVERSE[0],
+        V_MOV_V2_V0_QUAD_REVERSE[1],
+        V_CMP_GT_F32_VCC_V0_V1,
+        0xbe80_246a, // s_and_saveexec_b64 s[0:1], vcc
+        0xbf88_0002, // s_cbranch_execz end
+        V_MOV_V2_V0_QUAD_REVERSE[0],
+        V_MOV_V2_V0_QUAD_REVERSE[1],
+        0xbefe_0400, // end: s_mov_b64 exec, s[0:1]
+        S_ENDPGM,
+    ]);
+    assert!(super::check::quad_read(&c[0]) && super::check::quad_read(&c[4]));
+    let (t, n) = check(&c, true, 8).unwrap();
+    assert!(n > 0);
+    assert_eq!(t.quad_split.iter().copied().collect::<Vec<_>>(), vec![4], "{:#?}", t.body);
+}
