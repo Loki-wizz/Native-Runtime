@@ -263,8 +263,11 @@ fn free_range(va: usize, len: usize) {
 /// game's one buffer (exe: X-216, X-416), on one GPU upload heap at the game's own address, so
 /// that buffer is one card buffer. The parts below it hold only descriptor slots of the view table
 /// (exe: X-231), which the processor writes and reads and the card never reads (gfx translates
-/// them), so they stay PC memory. (Where the view table's ring in the tables part ends and the
-/// constants begin is request B-09.) It moves at the first map into any part, once the game
+/// them), so they stay PC memory. The tables part is the game's chunk ring (exe: X-566..X-571):
+/// constants, immediate vertices and per-thread instance data the card reads, interleaved with
+/// the descriptor tables the game fills from the slot records below; only our own translation
+/// reads those tables back, which belongs at the game's table fill (lane C), not in a split of
+/// this range. It moves at the first map into any part, once the game
 /// has declared parts over the whole placeholder (its splits are its own VirtualFree calls, which
 /// would fail on a card heap's mapping), or at `attach_device` if the device comes later, bytes
 /// carried. Pages mapped into it afterwards are shown by copying their bytes in (`show_on_card`).
