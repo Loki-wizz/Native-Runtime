@@ -5516,7 +5516,8 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 e[2] = before as u64 | (after as u64) << 32;
                 // Subresources word 4: IndexOrFirstMipLevel u32::MAX with no count is the whole texture.
                 if e[4] as u32 == u32::MAX && kind_of(o) == Some(Kind::Resource) {
-                    pre(o).layout.store(after + 1, Relaxed);
+                    // An undefined layout after (u32::MAX) is recorded as not known (0): gate4z panicked here.
+                    pre(o).layout.store(after.wrapping_add(1), Relaxed);
                 }
                 if gb == 31 || ga == 31 {
                     layout31_log(o, &e, gb, ga);
