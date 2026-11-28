@@ -65,6 +65,7 @@ pub fn texture_read(at: u64, res: &ID3D12Resource, game: &D3D12_RESOURCE_DESC, a
     let d = desc1(game);
     let Some((size, _)) = layout::console_size(d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0 as u32, console_layout(&d), d.SampleDesc.Count.max(1)) else {
         FAILED.hit();
+        contract!("stream: a texture's read-back succeeds", Some(format!("the texture at {at:#x}: console layout {:#x} format {} not read", d.Layout.0, d.Format.0)));
         host::log!("stream: a read-back of the texture at {at:#x} whose console layout is not read (layout {:#x} format {})", d.Layout.0, d.Format.0);
         return false;
     };
@@ -82,6 +83,7 @@ pub fn texture_read(at: u64, res: &ID3D12Resource, game: &D3D12_RESOURCE_DESC, a
         }
         Err(e) => {
             FAILED.hit();
+            contract!("stream: a texture's read-back succeeds", Some(format!("the texture at {at:#x}: {e}")));
             host::log!("stream: the read-back of the texture at {at:#x} failed: {e}");
             false
         }
@@ -115,6 +117,7 @@ pub fn texture_unmapped(at: u64, res: &ID3D12Resource, game: &D3D12_RESOURCE_DES
         }
         Err(e) => {
             WRITE_FAILED.hit();
+            contract!("stream: a texture's write-back succeeds", Some(format!("the texture at {at:#x}: {e}")));
             host::log!("stream: the write-back of the texture at {at:#x} failed: {e}");
         }
     }

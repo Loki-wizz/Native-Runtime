@@ -74,8 +74,13 @@ impl Runs {
     /// Chunks wholly free, all but the lowest one, given up: their indices are returned (never
     /// used again) for their memory to be released.
     pub fn release_empty(&mut self) -> Vec<usize> {
-        let empty: Vec<usize> = self.free.iter().filter(|&&(c, s, l)| s == 0 && l > 0 && l == self.sizes[c]).map(|r| r.0).skip(1).collect();
-        for &c in &empty {
+        self.release_empties(1).into_iter().map(|e| e.0).collect()
+    }
+
+    /// Chunks wholly free, all but the lowest `keep`, given up: (index, units).
+    pub fn release_empties(&mut self, keep: usize) -> Vec<(usize, u64)> {
+        let empty: Vec<(usize, u64)> = self.free.iter().filter(|&&(c, s, l)| s == 0 && l > 0 && l == self.sizes[c]).map(|r| (r.0, r.2)).skip(keep).collect();
+        for &(c, _) in &empty {
             self.free.retain(|r| r.0 != c);
             self.sizes[c] = 0;
         }

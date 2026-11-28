@@ -795,3 +795,65 @@ fn the_far_rule_runs_as_a_ray_query() {
     assert!((kept[0] == n && kept[1] == 0) || (kept[0] == 0 && kept[1] == n), "one winding faces the ray on every ray, the other on none: {kept:?} of {n}");
     eprintln!("far rule ok on {n} rays: facing kept as far {kept:?}, facing away committed");
 }
+
+/// R11 (gate6a lost the card at a build): the run's errors as input, on WARP with the debug
+/// layer, whose errors fail the test. Index format 53 (the typeless 16-bit form) in the prebuild
+/// query (1162) and in a build (1158) is R16_UINT and builds; a geometry whose home is a texture
+/// (card address 0: the null vertex and index buffers and the fault at 0x0) and one with a vertex
+/// format the PC lacks are left out and named, the builds beside them still made; the debug
+/// layer sees nothing wrong.
+#[test]
+fn the_runs_broken_geometry_never_reaches_the_card() {
+    let _l = LOCK.lock().unwrap();
+    let mut g = Gpu::new();
+    let game = Game::new(&g);
+    let m = quad(1.0);
+    let (vb, _) = g.game_buffer(&bytes(&m.v), 0);
+    let i16: Vec<u16> = m.i.as_ref().unwrap().iter().map(|&i| i as u16).collect();
+    let (ib, _) = g.game_buffer(&bytes(&i16), 0);
+    let tri = |ib: u64, vb: u64, vf: DXGI_FORMAT| D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                IndexFormat: DXGI_FORMAT_R16_TYPELESS,
+                VertexFormat: vf,
+                IndexCount: 6,
+                VertexCount: 4,
+                IndexBuffer: ib,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: vb, StrideInBytes: 12 },
+                ..Default::default()
+            },
+        },
+    };
+    // Game memory homed by a texture (a home with no card address).
+    let tex_game = unsafe {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 256, Height: 256, DepthOrArraySize: 1, MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        g.dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
+        let r = r.unwrap();
+        let at = g.next_game;
+        g.next_game += 0x1000_0000;
+        mem::set_home(at as usize, 256 * 256 * 4, &r, 0);
+        g.keep.push(r);
+        at
+    };
+    let (texture0, format0) = (count("rt: ranges a build reads whose home is a texture (no card address: that geometry is left out)"), count("rt: geometries left out: a console index or vertex format with no PC form"));
+    let good = [tri(ib, vb, DXGI_FORMAT_R32G32B32_FLOAT)];
+    let mixed = [tri(tex_game, tex_game + 0x100, DXGI_FORMAT_R32G32B32_FLOAT), tri(ib, vb, DXGI_FORMAT_R32G32B32_FLOAT)];
+    let no_form = [tri(ib, vb, DXGI_FORMAT_R32G32B32A32_FLOAT)];
+    let mut info = Default::default();
+    unsafe { (game.prebuild)(game.this(), &blas_inputs(&good, 0), std::ptr::null(), &mut info) };
+    assert!(info.ResultDataMaxSizeInBytes > 0);
+    unsafe { (game.prebuild)(game.this(), &blas_inputs(&no_form, 0), std::ptr::null(), &mut info) };
+    game.build(&g, &[batched(A, 0, blas_inputs(&good, 0), &[]), batched(B, 0, blas_inputs(&mixed, 0), &[]), batched(B2, 0, blas_inputs(&no_form, 0), &[])]);
+    g.submit();
+    assert!(count("rt: ranges a build reads whose home is a texture (no card address: that geometry is left out)") > texture0, "the texture's home named");
+    assert!(count("rt: geometries left out: a console index or vertex format with no PC form") > format0, "the format without a PC form named");
+    assert!(rt::structure(A).is_some() && rt::structure(B).is_some(), "the builds beside them still made");
+    drop(game);
+    g.submit();
+}

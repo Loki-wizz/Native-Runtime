@@ -13,11 +13,13 @@ use windows::core::HRESULT;
 use windows::Win32::Graphics::Direct3D12::*;
 
 pub mod builder;
+pub mod valid;
 pub use builder::{images, BatchedDesc2, Builder, GeometryEntry, Home, INSTANCE_ENTRY};
 
 static CURRENT: AtomicPtr<Mutex<Builder>> = AtomicPtr::new(std::ptr::null_mut());
 static KNOBS: host::Counter = host::Counter::new("rt: build option with no Direct3D 12 counterpart (64-bit Morton codes)");
 static SHORT_HOME: host::Counter = host::Counter::new("rt: home shorter than the range a build reads");
+static TEXTURE_HOME: host::Counter = host::Counter::new("rt: ranges a build reads whose home is a texture (no card address: that geometry is left out)");
 
 /// `bytes` bytes at game GPU address `game`, where the card reads them (`mem`'s home). A build
 /// is a bind: stream is told of the range first (through gfx, as for a view), so bytes that
@@ -27,6 +29,14 @@ static SHORT_HOME: host::Counter = host::Counter::new("rt: home shorter than the
 pub fn mem_home(game: u64, bytes: u64) -> Option<u64> {
     gfx::tell_buffer_use(game, bytes);
     let h = mem::home(game)?;
+    // gate6a: a texture's home has card address 0, and a build reading it faults the card.
+    if !h.is_buffer() {
+        TEXTURE_HOME.hit();
+        if TEXTURE_HOME.get() <= 16 {
+            host::log!("rt: the home at {game:#x} is a texture (no card address): the {bytes:#x} bytes a build reads there are left out");
+        }
+        return None;
+    }
     if h.contiguous < bytes {
         SHORT_HOME.hit();
         if SHORT_HOME.get() <= 16 {
@@ -177,7 +187,13 @@ pub mod at {
     /// The constructor: one pointer to our builder in the game's object, the rest zeroed.
     pub unsafe fn make(this: *mut c_void, dev: ID3D12Device5) {
         let words = this as *mut *mut c_void;
-        let Some(b) = Builder::new(dev) else {
+        // DIAGNOSTIC `VICTORY_RT_OFF=1`: no builder at all, so every build, copy and rehydrate is
+        // answered as for none and no structure reaches the card (rays find nothing).
+        let off = std::env::var("VICTORY_RT_OFF").as_deref() == Ok("1");
+        if off {
+            host::log!("rt: DIAGNOSTIC VICTORY_RT_OFF=1: no builder, no structure is built");
+        }
+        let Some(b) = (if off { None } else { Builder::new(dev) }) else {
             // No builder (its programs or buffers refused, counted): calls are answered as for none.
             (this as *mut [usize; 3]).write([0; 3]);
             return;

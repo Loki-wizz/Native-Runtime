@@ -108,9 +108,7 @@ pub struct BatchedDesc2 {
 /// arrived in the streaming pool reach the card before the build reads them.
 pub type Home<'a> = &'a dyn Fn(u64, u64) -> Option<u64>;
 
-fn index_bytes(f: DXGI_FORMAT) -> u64 {
-    if f == DXGI_FORMAT_R16_UINT { 2 } else { 4 }
-}
+use crate::valid::{self, index_bytes};
 
 /// One entry of the per-geometry table (48 bytes), the game's own values from its description.
 #[repr(C)]
@@ -253,6 +251,8 @@ pub struct Builder {
     /// wrote it, read by the processor after the game's own fence (memory kind 3).
     post_gpu: ID3D12Resource,
     post_rb: Mapped,
+    /// 256 bytes of NaN: the inactive primitive a geometry left out becomes ([`valid::emptied`]).
+    nan: Mapped,
     post_cap: u32,
     post_used: u32,
     misses_seen: u32,
@@ -413,11 +413,13 @@ unsafe fn game_geometry(inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_I
 
 /// The game's geometry with every address moved to its home. A geometry whose addresses have
 /// no home is left empty (its index keeps its place). Returns the table entries and the misses.
-unsafe fn translate(g: &mut [D3D12_RAYTRACING_GEOMETRY_DESC], home: Home) -> (Vec<GeometryEntry>, u32) {
+unsafe fn translate(g: &mut [D3D12_RAYTRACING_GEOMETRY_DESC], home: Home, nan: u64) -> (Vec<GeometryEntry>, u32) {
     let mut entries = Vec::with_capacity(g.len());
     let mut missing = 0;
     for d in g.iter_mut() {
         d.Flags = D3D12_RAYTRACING_GEOMETRY_FLAGS(d.Flags.0 & 3);
+        // The PC's formats first (they size the index range); none: left out, named.
+        let formed = valid::form(d);
         if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
             let t = &mut d.Anonymous.Triangles;
             entries.push(GeometryEntry {
@@ -435,25 +437,29 @@ unsafe fn translate(g: &mut [D3D12_RAYTRACING_GEOMETRY_DESC], home: Home) -> (Ve
             let ib = if t.IndexFormat == DXGI_FORMAT_UNKNOWN { Some(0) } else { home(t.IndexBuffer, t.IndexCount as u64 * index_bytes(t.IndexFormat)) };
             let tr = if t.Transform3x4 == 0 { Some(0) } else { home(t.Transform3x4, 48) };
             match (vb, ib, tr) {
+                _ if !formed => valid::emptied(d, nan),
                 (Some(vb), Some(ib), Some(tr)) => {
                     t.VertexBuffer.StartAddress = vb;
                     t.IndexBuffer = ib;
                     t.Transform3x4 = tr;
+                    valid::geometry(d, nan);
                 }
                 _ => {
                     missing += 1;
-                    *t = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC { VertexFormat: t.VertexFormat, ..Default::default() };
+                    valid::emptied(d, nan);
                 }
             }
         } else {
             let a = &mut d.Anonymous.AABBs;
             entries.push(GeometryEntry { vertex_buffer: a.AABBs.StartAddress, vertex_stride: a.AABBs.StrideInBytes as u32, vertex_count: a.AABBCount as u32, flags: d.Flags.0 as u32, ..Default::default() });
             match home(a.AABBs.StartAddress, a.AABBCount * a.AABBs.StrideInBytes) {
-                Some(va) => a.AABBs.StartAddress = va,
+                Some(va) => {
+                    a.AABBs.StartAddress = va;
+                    valid::geometry(d, nan);
+                }
                 None => {
                     missing += 1;
-                    a.AABBCount = 0;
-                    a.AABBs.StartAddress = 0;
+                    valid::emptied(d, nan);
                 }
             }
         }
@@ -545,6 +551,11 @@ impl Builder {
                 geo: buffer(&dev, &heap(D3D12_HEAP_TYPE_DEFAULT), 256, false, D3D12_RESOURCE_STATE_COMMON)?,
                 post_gpu: buffer(&dev, &heap(D3D12_HEAP_TYPE_DEFAULT), POST_SLOTS as u64 * 8, true, D3D12_RESOURCE_STATE_COMMON)?,
                 post_rb: mapped(&dev, &heap(D3D12_HEAP_TYPE_READBACK), POST_SLOTS as u64 * 8, false, D3D12_RESOURCE_STATE_COPY_DEST)?,
+                nan: {
+                    let m = mapped(&dev, &heap(D3D12_HEAP_TYPE_UPLOAD), 256, false, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+                    std::slice::from_raw_parts_mut(m.ptr as *mut f32, 64).fill(f32::NAN);
+                    m
+                },
                 post_cap: POST_SLOTS,
                 dev,
                 map: BTreeMap::new(),
@@ -630,6 +641,20 @@ impl Builder {
             FLAGS_DROPPED.hit();
         }
         i.Flags.0 &= BUILD_FLAGS;
+        // The PC's formats (gate6a's 1162: index format 53); a geometry with none counts as empty.
+        let blas = i.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+        let mut g = if blas { unsafe { game_geometry(&i) } } else { Vec::new() };
+        if blas {
+            for d in &mut g {
+                unsafe {
+                    if !valid::form(d) {
+                        valid::emptied(d, self.nan.buf.GetGPUVirtualAddress());
+                    }
+                }
+            }
+            i.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+            i.Anonymous.pGeometryDescs = g.as_ptr();
+        }
         let mut info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO = Default::default();
         unsafe { self.dev.GetRaytracingAccelerationStructurePrebuildInfo(&i, &mut info) };
         // The game sizes the destination from this: the image must fit there too.
@@ -665,17 +690,10 @@ impl Builder {
             let end = key + span.max(1);
             let dead: Vec<u64> = self.map.range(..end).filter(|(k, s)| **k == key || **k + s.span > key).map(|(k, _)| *k).collect();
             for k in dead {
-                let s = self.map.remove(&k).unwrap();
                 if k != key {
                     EVICTED.hit();
                 }
-                self.geo_free(s.geom);
-                self.post_free.extend(s.post_slot);
-                self.unregister(k);
-                self.pool.free(s.chunk, s.size, &mut self.retired);
-                if let Some((a, b, _)) = s.instances {
-                    self.retired.extend([a, b]);
-                }
+                self.drop_key(k);
             }
             let size = align(size);
             let (chunk, va) = self.pool.alloc(&self.dev, size, &mut self.retired)?;
@@ -685,6 +703,20 @@ impl Builder {
         let s = self.map.get_mut(&key).unwrap();
         s.span = span;
         Some(s)
+    }
+
+    /// The structure at `key` gone: its pool range, table rows, compacted-size slot and registry
+    /// entry freed, its buffers retired after the lists recorded so far.
+    unsafe fn drop_key(&mut self, k: u64) {
+        let Some(s) = self.map.remove(&k) else { return };
+        self.geo_free(s.geom);
+        self.post_free.extend(s.post_slot);
+        self.unregister(k);
+        self.pool.free(s.chunk, s.size, &mut self.retired);
+        if let Some((a, b, _)) = s.instances {
+            self.retired.extend([a, b]);
+        }
+        self.keys_changed();
     }
 
     unsafe fn harvest_misses(&mut self) {
@@ -758,7 +790,7 @@ impl Builder {
             inputs.Anonymous.InstanceDescs = 0;
         } else {
             geoms = game_geometry(&inputs);
-            entries = translate(&mut geoms, home).0;
+            entries = translate(&mut geoms, home, self.nan.buf.GetGPUVirtualAddress()).0;
             inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
             inputs.Anonymous.pGeometryDescs = geoms.as_ptr();
         }
@@ -1184,6 +1216,12 @@ impl Builder {
             }
             p.desc.ScratchAccelerationStructureData = scratch + off;
             off += align(p.scratch);
+            // Nothing that breaks Direct3D 12's rules reaches the card: the structure is dropped
+            // (instances naming it are left out), its image and size report with it.
+            if !valid::build(&p.desc) {
+                self.drop_key(p.key);
+                continue;
+            }
             list.BuildRaytracingAccelerationStructure(&p.desc, if p.post.is_empty() { None } else { Some(&p.post) });
             bottom_before |= !tlas;
             // With an image, the game is told the larger of the compacted size and the image's
@@ -1306,6 +1344,10 @@ impl Builder {
             self.rows_changed = true;
             self.map.get_mut(&dest).unwrap().geom = (base, geom.1.max(mine.1));
             self.keys_changed();
+        }
+        if !valid::copy(dva, va) {
+            self.drop_key(dest);
+            return false;
         }
         list.CopyRaytracingAccelerationStructure(dva, va, mode);
         self.flush_rows(list);

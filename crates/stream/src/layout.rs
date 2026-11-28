@@ -808,6 +808,12 @@ impl Shape {
     /// pattern here, volumes with mips. A 1D texture is laid out as a 2D one a row high (the
     /// source's word, counted).
     pub fn of(dim: i32, width: u64, height: u32, arrays: u16, mips: u16, format: u32, layout: u32, samples: u32) -> Option<Shape> {
+        let s = Self::read(dim, width, height, arrays, mips, format, layout, samples);
+        contract!("stream: a texture's console shape is one this engine reads", unread_shape(s.is_some(), dim, width, height, arrays, mips, format, layout, samples));
+        s
+    }
+
+    fn read(dim: i32, width: u64, height: u32, arrays: u16, mips: u16, format: u32, layout: u32, samples: u32) -> Option<Shape> {
         if !(2..=4).contains(&dim) || samples > 1 || layout & !0xff != 0x100 {
             return None;
         }
@@ -938,6 +944,12 @@ impl Shape {
 /// The bytes and alignment a texture takes in the console layout, from its description's
 /// fields as `Shape::of` takes them: the size the console's driver gives for it, which the
 /// game places textures by. None when the layout is not read here.
+/// The shape's fields named when it is not read.
+#[allow(clippy::too_many_arguments)]
+fn unread_shape(read: bool, dim: i32, width: u64, height: u32, arrays: u16, mips: u16, format: u32, layout: u32, samples: u32) -> Option<String> {
+    (!read).then(|| format!("dimension {dim}, {width}x{height}x{arrays}, {mips} mips, format {format}, layout {layout:#x}, {samples} samples: not read"))
+}
+
 pub fn console_size(dim: i32, width: u64, height: u32, arrays: u16, mips: u16, format: u32, layout: u32, samples: u32) -> Option<(u64, u64)> {
     let s = Shape::of(dim, width, height, arrays, mips, format, layout, samples)?;
     Some(((s.slice * s.arrays as usize) as u64, s.pattern.block_bytes() as u64))
@@ -1005,6 +1017,14 @@ pub fn element(format: u32) -> Option<(usize, bool)> {
 mod tests {
     use super::*;
     use Bit::{X, Y};
+
+    /// A shape this engine does not read (multisampled) is named by its fields.
+    #[test]
+    fn an_unread_shape_is_named() {
+        assert!(Shape::of(3, 64, 64, 1, 1, 28, 0x105, 4).is_none());
+        assert_eq!(unread_shape(false, 3, 64, 64, 1, 1, 28, 0x105, 4).as_deref(), Some("dimension 3, 64x64x1, 1 mips, format 28, layout 0x105, 4 samples: not read"));
+        assert_eq!(unread_shape(true, 3, 64, 64, 1, 1, 28, 0x105, 1), None);
+    }
 
     /// Spans agree with the per-element offset everywhere: every element of every level
     /// (mip tails, volumes, linear chains with odd sizes) detiled and tiled by `detile_level`
