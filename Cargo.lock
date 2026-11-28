@@ -65,6 +65,7 @@ dependencies = [
  "mem",
  "shader",
  "windows",
+ "xlate",
 ]
 
 [[package]]

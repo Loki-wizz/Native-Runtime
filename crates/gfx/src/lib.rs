@@ -33,6 +33,7 @@ mod present;
 mod engine;
 mod later;
 mod memdir;
+pub use memdir::{set_rt_table, structure_view};
 mod pcrange;
 mod programs;
 mod roots;
@@ -2772,7 +2773,7 @@ fn buffer_elem(format: u32) -> u64 {
 
 /// Whether `n` bytes at `p` can be read (committed, readable), to log what a pointer argument holds.
 #[allow(dead_code)]
-pub(crate) fn readable(p: usize, n: usize) -> bool {
+pub fn readable(p: usize, n: usize) -> bool {
     use windows::Win32::System::Memory::*;
     if p < 0x10000 {
         return false;
@@ -4649,6 +4650,9 @@ fn engine_apply(list: *mut c_void, compute: bool) {
         if let Some((dp, dv, fp, fv)) = a.memory {
             srv(r, dp, dv);
             uav(r, fp, fv);
+        }
+        if let Some((i, va)) = a.rt {
+            srv(r, i, va);
         }
         for &(i, kind, addr) in &a.views {
             let gpu = root_view_address(addr, if kind == 2 { mem::Access::Write } else { mem::Access::Read });
