@@ -641,7 +641,8 @@ fn global(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String
 /// 2D: the bilinear footprint's four texels, the one DMASK component of each (after dst_sel).
 /// inferred: the order is D3D's Gather order, (x0, y1), (x1, y1), (x1, y0), (x0, y0); the guide
 /// gives none.
-/// Refused: aniso and mixed mag/min filters, bilinear compare (PCF), filtered 3D, mip levels
+/// A filtered 3D sample weights the eight texels around (u, v, w) * size - 0.5 the same way.
+/// Refused: aniso and mixed mag/min filters, bilinear compare (PCF), mip levels
 /// other than 0, other dimensions, offsets, bias, derivatives, A16 (but a 2D image_load's), D16,
 /// TFE, LWE.
 fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> {
@@ -707,9 +708,6 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
     let bilinear = mag == 1 && !load && !gather;
     if bilinear && pcf {
         return refuse("a filtered depth compare");
-    }
-    if bilinear && three {
-        return refuse("a filtered 3D sample");
     }
     if clamp.iter().any(|&c| c != 0 && c != 2) {
         return refuse(format!("addressing modes {clamp:?}"));
@@ -803,15 +801,24 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
                 return refuse("a filtered integer format");
             }
             let at = |u: f32, size: u64| { let f = if unnorm { u as f64 } else { u as f64 * size as f64 } - 0.5; (f.floor() as i64, f - f.floor()) };
-            if !a(0).is_finite() || !a(1).is_finite() {
+            if !a(0).is_finite() || !a(1).is_finite() || three && !a(2).is_finite() {
                 return refuse("a filtered sample at a coordinate that is not finite (the guide does not give the filter's answer)");
             }
             let ((x0, fx), (y0, fy)) = (at(a(0), width), at(a(1), height));
             let (xa, xb, ya, yb) = (wrap(x0, width, clamp[0]), wrap(x0 + 1, width, clamp[0]), wrap(y0, height, clamp[1]), wrap(y0 + 1, height, clamp[1]));
-            let t = [texel(xa, ya)?, texel(xb, ya)?, texel(xa, yb)?, texel(xb, yb)?];
-            let wts = [(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy];
+            // 3D: the same in z over two slices, eight texels (inferred, as the 2D weights).
+            let ((z0, fz), slices) = if three { (at(a(2), depth), 2) } else { ((0, 0.0), 1) };
+            let mut acc = [0f64; 4];
+            for s in 0..slices {
+                let (z, wz) = if three { (wrap(z0 + s, depth, clamp[2]), if s == 0 { 1.0 - fz } else { fz }) } else { (z, 1.0) };
+                let t = [texel3(xa, ya, z)?, texel3(xb, ya, z)?, texel3(xa, yb, z)?, texel3(xb, yb, z)?];
+                let wts = [(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy];
+                for k in 0..4 {
+                    acc[k] += (0..4).map(|n| f32::from_bits(t[n][k]) as f64 * wts[n] * wz).sum::<f64>();
+                }
+            }
             for k in 0..4 {
-                c[k] = ((0..4).map(|n| f32::from_bits(t[n][k]) as f64 * wts[n]).sum::<f64>() as f32).to_bits();
+                c[k] = (acc[k] as f32).to_bits();
             }
         }
         if pcf {

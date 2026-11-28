@@ -675,3 +675,28 @@ fn sixteen_bit_compares_read_low_halves_and_swap_trades_registers() {
     assert_eq!(d.s[4] & 1, 0, "65535 < 1 is false unsigned");
     assert_eq!((d.v[3][0], d.v[4][0]), (9, 7));
 }
+
+#[test]
+fn a_filtered_3d_sample_weights_eight_texels_and_is_marked_filtered() {
+    let mut p = vec![];
+    p.extend(mimg256("image_sample_lz", 1, 2, 10, 0)); // R at (v0, v1, v2)
+    p.push(sopp("s_endpgm", 0));
+    let mut w = Wave::new(32);
+    // 2 x 2 x 2 texels of format 22 (32_FLOAT): texel z * 4 + y * 2 + x holds 8 * z + 2 * y + x.
+    w.s[8..16].copy_from_slice(&tsharp(0x8000, 22, 2, 2, 2, 10));
+    // S#: clamp to the last texel (2) in x, y, z; mag and min filter bilinear (1).
+    w.s[16..20].copy_from_slice(&[2 | 2 << 3 | 2 << 6, 0, 1 << 20 | 1 << 22, 0]);
+    let mut mem = Memory::default();
+    mem.map(0x8000, (0..8u32).flat_map(|t| ((8 * (t / 4) + 2 * (t / 2 % 2) + t % 2) as f32).to_bits().to_le_bytes()).collect());
+    // (0.5, 0.5, 0.5): the middle of the cube, every texel weighted 1/8: mean of 0..11 corners = 5.5.
+    // (0.375, 0.5, 0.625): fx 0.25, fy 0.5, fz 0.75: 0.25 + 1 + 6 = 7.25.
+    let b = |x: f32| x.to_bits();
+    (w.v[0][0], w.v[1][0], w.v[2][0], w.v[0][1], w.v[1][1], w.v[2][1]) = (b(0.5), b(0.5), b(0.5), b(0.375), b(0.5), b(0.625));
+    w.set_mask(EXEC, 3);
+    let mut words = p.clone();
+    words.push(isa::S_CODE_END);
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let d = run(&code, w, &mem, 100).unwrap();
+    assert_eq!((f32::from_bits(d.wave.v[10][0]), f32::from_bits(d.wave.v[10][1])), (5.5, 7.25));
+    assert_eq!(d.wave.filtered[10] & 3, 3);
+}
