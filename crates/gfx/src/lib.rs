@@ -469,6 +469,9 @@ struct Pre {
     /// Textures `stream` made for a streamed address (slot 133): only stream writes them, and they
     /// stay in the common layout, so the game's barriers on them are dropped (agreed with lane E).
     streamed: AtomicBool,
+    /// Textures: the layout gfx last moved the whole resource to (slot 146), plus one; 0 unknown.
+    /// Read by the present; checked against barriers out of layout 31.
+    layout: AtomicU32,
     /// Slot-133 textures over game memory kept in place: the bytes of the home gfx registered at `at`.
     own_home: AtomicU64,
     /// Resources: the game's own description (console layout and flags), for GetDesc.
@@ -3821,7 +3824,7 @@ fn console_layout(l: u32) -> u32 {
         0..=30 | u32::MAX => l,
         31 => {
             CONSOLE_LAYOUTS.hit();
-            0
+            layout31()
         }
         _ => {
             host::log!("gfx: a barrier layout {l}");
@@ -3830,7 +3833,54 @@ fn console_layout(l: u32) -> u32 {
     }
 }
 
+static LAYOUT_DISAGREES: host::Counter = host::Counter::new("gfx: barriers out of layout 31 where gfx last recorded another layout for the texture");
+
+/// The layout a texture goes to where the game says 31 (DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_
+/// ACCESSIBLE, the game's frame-end layout for its targets). This machine's runtime refuses 31
+/// ("UNKNOWN (31) is incompatible with command list type DIRECT", `layout_31_on_this_runtime`).
+/// COMMON by default: legal on every queue, what the game's 31 allows (direct-queue reads, the
+/// compute queues reading it), and the only layout the present's legacy barriers take. For the
+/// card test `VICTORY_LAYOUT31=generic` (GENERIC_READ, the nearest real layout: reads on direct
+/// and compute queues) or `shader` (SHADER_RESOURCE). The present starts from the layout gfx
+/// last put the surface in (`Pre::layout`), whichever is chosen.
+fn layout31() -> u32 {
+    static L: OnceLock<u32> = OnceLock::new();
+    *L.get_or_init(|| match std::env::var("VICTORY_LAYOUT31").as_deref() {
+        Ok("generic") => D3D12_BARRIER_LAYOUT_GENERIC_READ.0 as u32,
+        Ok("shader") => D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32,
+        _ => D3D12_BARRIER_LAYOUT_COMMON.0 as u32,
+    })
+}
+
+/// The layout gfx last moved texture `o` to (None: not known).
+pub(crate) fn texture_layout(o: *mut c_void) -> Option<u32> {
+    if o.is_null() || kind_of(o) != Some(Kind::Resource) {
+        return None;
+    }
+    match pre(o).layout.load(Relaxed) {
+        0 => None,
+        l => Some(l - 1),
+    }
+}
+
 static ENHANCED_BARRIERS: host::Counter = host::Counter::new("gfx: enhanced barriers (list slot 146)");
+
+/// Diag: once per resource and direction, a barrier with layout 31 on either side, as the game
+/// gave it and as sent to the card.
+fn layout31_log(o: *mut c_void, sent: &[u64], gb: u32, ga: u32) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    static SEEN: Mutex<Option<std::collections::HashSet<(usize, bool)>>> = Mutex::new(None);
+    if !SEEN.lock().unwrap().get_or_insert_with(Default::default).insert((o as usize, ga == 31)) {
+        return;
+    }
+    let w: Vec<u32> = sent.iter().flat_map(|&q| [q as u32, (q >> 32) as u32]).collect();
+    host::log!(
+        "gfx: layout-31 barrier on {o:p} (real {:p}): game layouts {gb} -> {ga}, sent sync {:#x} -> {:#x}, access {:#x} -> {:#x}, layout {} -> {} (31 taken as {})",
+        real_of(o), w[0], w[1], w[2], w[3], w[4], w[5], layout31()
+    );
+}
 
 // exe: X-444, X-445
 /// List slot 146: Barrier(group count, D3D12_BARRIER_GROUP*), the standard enhanced barriers
@@ -3882,9 +3932,27 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
             let mut e = e.to_vec();
             e[res] = real_of(o) as u64;
             if ty == 1 {
-                // LayoutBefore and LayoutAfter: word 2's halves.
-                let (lo, hi) = (console_layout(e[2] as u32), console_layout((e[2] >> 32) as u32));
-                e[2] = lo as u64 | (hi as u64) << 32;
+                // LayoutBefore and LayoutAfter: word 2's halves. 31 on either side is the same
+                // substitution (`layout31`), so the game's "into 31" and its later "out of 31"
+                // name one real layout by construction. The whole texture's "after" is recorded
+                // (in recording order, which the card's order may differ from: so it is not used to
+                // translate, only checked and read by the present).
+                let (gb, ga) = (e[2] as u32, (e[2] >> 32) as u32);
+                let (before, after) = (console_layout(gb), console_layout(ga));
+                if gb == 31 && texture_layout(o).is_some_and(|l| l != before) {
+                    LAYOUT_DISAGREES.hit();
+                    if LAYOUT_DISAGREES.get() <= 8 {
+                        host::log!("gfx: a barrier out of layout 31 on {o:p} where gfx last recorded layout {} (lists recorded out of their run order, or the game's 31 is not where it left the texture)", texture_layout(o).unwrap());
+                    }
+                }
+                e[2] = before as u64 | (after as u64) << 32;
+                // Subresources word 4: IndexOrFirstMipLevel u32::MAX with no count is the whole texture.
+                if e[4] as u32 == u32::MAX && kind_of(o) == Some(Kind::Resource) {
+                    pre(o).layout.store(after + 1, Relaxed);
+                }
+                if gb == 31 || ga == 31 {
+                    layout31_log(o, &e, gb, ga);
+                }
             }
             v.extend_from_slice(&e);
         }

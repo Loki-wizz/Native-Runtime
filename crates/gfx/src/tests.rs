@@ -864,3 +864,81 @@ fn load_probe_warp() {
 fn load_probe_card() {
     load_probe(false)
 }
+
+/// Whether this machine's runtime takes barrier layout 31 itself (Direct3D 12's
+/// DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_ACCESSIBLE, the game's frame-end layout for its
+/// targets), and that each substitute gfx can send for it (COMMON, GENERIC_READ, SHADER_RESOURCE:
+/// `VICTORY_LAYOUT31`) takes the game's own pair cleanly: frame 1 ends RENDER_TARGET -> 31 with
+/// sync and access after NONE / NO_ACCESS, frame 2 begins 31 -> RENDER_TARGET with sync and access
+/// before NONE / NO_ACCESS, in two submissions, on WARP with the debug layer. Answered here:
+/// 31 is refused at Close ("LayoutAfter UNKNOWN (31) is incompatible with command list type
+/// DIRECT"); the three substitutes give no error (a warning that barrier-only lists could say
+/// NONE everywhere is expected).
+#[test]
+fn layout_31_pair_on_this_runtime() {
+    unsafe {
+        let mut dbg: Option<ID3D12Debug> = None;
+        if D3D12GetDebugInterface(&mut dbg).is_ok() {
+            dbg.unwrap().EnableDebugLayer();
+        }
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        let dev: ID3D12Device10 = d.unwrap().cast().unwrap();
+        let Ok(iq) = dev.cast::<ID3D12InfoQueue>() else {
+            println!("no debug layer here: layout 31 not checked");
+            return;
+        };
+        let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let mut value = 0;
+        // (layout sent for 31, whether it must be taken)
+        for (sub, ok) in [(31, false), (0, true), (1, true), (6, true)] {
+            iq.ClearStoredMessages();
+            let desc = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default() };
+            let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut real: *mut c_void = std::ptr::null_mut();
+            let hr = (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_RENDER_TARGET, std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut real);
+            assert!(hr.is_ok(), "{hr:?}");
+            let tex = ID3D12Resource::from_raw(real);
+            let tb = |sb: i32, sa: i32, ab: u32, aa: u32, lb: i32, la: i32| D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(sb), SyncAfter: D3D12_BARRIER_SYNC(sa), AccessBefore: D3D12_BARRIER_ACCESS(ab as i32), AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
+                LayoutBefore: D3D12_BARRIER_LAYOUT(lb), LayoutAfter: D3D12_BARRIER_LAYOUT(la), pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() }, Flags: D3D12_TEXTURE_BARRIER_FLAGS(0),
+            };
+            // The game's values from the card runs, with `sub` for its 31.
+            let pair = [[tb(0x40, 0, 0x8, 0x8000_0000, 2, sub)], [tb(0, 0x40, 0x8000_0000, 0x8, sub, 2)]];
+            let mut closed = true;
+            for b in &pair {
+                let al: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let l: ID3D12GraphicsCommandList7 = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &al, None).unwrap();
+                l.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: b.as_ptr() } }]);
+                if l.Close().is_err() {
+                    closed = false;
+                    break;
+                }
+                q.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+                value += 1;
+                q.Signal(&fence, value).unwrap();
+                while fence.GetCompletedValue() < value {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            let mut text = Vec::new();
+            for i in 0..iq.GetNumStoredMessages() {
+                let mut n = 0usize;
+                let _ = iq.GetMessage(i, None, &mut n);
+                let mut buf = vec![0u64; n / 8 + 1];
+                let m = buf.as_mut_ptr() as *mut D3D12_MESSAGE;
+                if iq.GetMessage(i, Some(m), &mut n).is_ok() && (*m).Severity.0 <= 1 {
+                    text.push(String::from_utf8_lossy(std::slice::from_raw_parts((*m).pDescription, (*m).DescriptionByteLength.saturating_sub(1))).into_owned());
+                }
+            }
+            println!("layout 31 sent as {sub}: closed {closed}, messages {text:?}");
+            assert_eq!(closed && text.is_empty(), ok, "layout {sub}: closed {closed}, {text:?}");
+            assert!(dev.GetDeviceRemovedReason().is_ok());
+            drop(pair.into_iter().flatten().map(|b| std::mem::ManuallyDrop::into_inner(b.pResource)).collect::<Vec<_>>());
+        }
+    }
+}
