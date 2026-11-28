@@ -2010,6 +2010,9 @@ unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, de
         let (v, r) = pc::<ID3D12Device>(this);
         let mut d = desc.as_ref().map(|d| D3D12_RENDER_TARGET_VIEW_DESC { Format: pcrange::format(d.Format, "a render-target view"), ..*d });
         let mut real = real_of(res);
+        if let Some(d) = d.as_mut() {
+            d.Format = packed_view(real, d.Format);
+        }
         if !viewcache::target_fits(real, d.map_or(0, |d| d.ViewDimension.0), false) {
             // A null target needs a description with a format.
             let f = d.map(|d| d.Format).filter(|f| f.0 != 0).unwrap_or(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -2292,6 +2295,39 @@ unsafe extern "system" fn dev_create_fence(this: *mut c_void, value: u64, flags:
     unsafe { give(Kind::Fence, typed::<ID3D12Device>(this).CreateFence::<ID3D12Fence>(value, pcrange::fence_flags(flags)), out, "a fence") }
 }
 
+static PACKED: host::Counter = host::Counter::new("gfx: 16-bit colour textures the console renders to or writes from shaders, made R8G8B8A8 (this card cannot; views follow the texture)");
+
+/// The console renders to and writes from shaders the packed 16-bit colour formats (B5G6R5,
+/// B5G5R5A1, B4G4R4A4); this card does neither (errors 36 and 342 on the views, then the device is
+/// removed). Such a texture is R8G8B8A8: a shader reads and writes the same channels.
+/// ponytail: a byte copy between it and a real 16-bit texture no longer matches; convert there if
+/// a run shows one.
+fn packed_form(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, dim: D3D12_RESOURCE_DIMENSION, flags: i32) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
+    let target = flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 != 0 && !caps::own(f, D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0);
+    let written = flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 && !caps::own(f, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0);
+    if dim != D3D12_RESOURCE_DIMENSION_BUFFER && matches!(f.0, 85 | 86 | 115) && (target || written) {
+        PACKED.hit();
+        return windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+    f
+}
+
+/// A view's format on real resource `res`: a packed 16-bit one follows a texture made R8G8B8A8.
+pub(crate) fn packed_view(res: *mut c_void, f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
+    if !matches!(f.0, 85 | 86 | 115) {
+        return f;
+    }
+    match unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() }.Format) {
+        Some(rf) if rf == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM => rf,
+        _ => f,
+    }
+}
+
+/// Whether a texture of format `f` has a second plane (depth with stencil).
+pub(crate) fn planar(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool {
+    matches!(f.0, 19..=22 | 44..=47)
+}
+
 /// A clear value with its format as the PC names it (the console's D16S8 numbers, 118..120,
 /// are refused there: errors 816 and 817, and the game traps on the failed creation).
 fn pc_clear(c: *const D3D12_CLEAR_VALUE) -> Option<D3D12_CLEAR_VALUE> {
@@ -2310,6 +2346,7 @@ fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
     // D24S8, which takes no unordered access).
     let d = &D3D12_RESOURCE_DESC1 { Format: pcrange::format(d.Format, "a resource"), ..*d };
     let mut flags = pcrange::resource_flags(d.Flags.0);
+    let d = &D3D12_RESOURCE_DESC1 { Format: packed_form(d.Format, d.Dimension, flags), ..*d };
     // What this card allows the format (caps): the console lets more formats be targets or be
     // written by shaders. A flag the format can take directly or through a same-size cast (the
     // castable list every texture is made with) stays; one it cannot take at all goes, named and
