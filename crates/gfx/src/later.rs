@@ -3,6 +3,11 @@
 //! them, from the library when it holds it. A draw or dispatch whose pipeline is still being
 //! made is skipped and counted (load time: 0 once warm); the pipeline it waits for goes to the
 //! front. `VICTORY_PIPELINES_SYNC=1`: made inside the game's call, as before (for proofs).
+//!
+//! As the console makes them (the reference: 58 graphics, 122 compute and 83 mesh pipelines by
+//! the first world frame, each at its first bind): a description is recorded (`park`) and made
+//! only when a list first binds it (`urge`, to the front); only what an earlier run bound is made
+//! ahead (`push`). A recorded one the game releases unbound is never made (`forget`).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -25,10 +30,11 @@ static Q: Mutex<Option<Queue>> = Mutex::new(None);
 static READY: Condvar = Condvar::new();
 
 static QUEUED: host::Counter = host::Counter::new("gfx: pipelines made on workers (the game's call answered at once)");
-static URGED: host::Counter = host::Counter::new("gfx: pipelines a draw waited for, moved to the front of the workers' queue");
+static URGED: host::Counter = host::Counter::new("gfx: pipelines a bind or draw moved to the front of the workers' queue");
+static PARKED: host::Counter = host::Counter::new("gfx: pipeline descriptions recorded (made at their first bind)");
+pub(crate) static FORGOTTEN: host::Counter = host::Counter::new("gfx: pipeline descriptions the game released before any bind (never made)");
 
-/// Make `work` on a worker; `id` names it for `urge` (the game's pipeline object).
-pub(crate) fn push(id: usize, work: Work) {
+fn start() {
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
         // Half the processor: the game's own threads keep the rest (the driver compiles on its own
@@ -39,6 +45,11 @@ pub(crate) fn push(id: usize, work: Work) {
         }
         host::log!("gfx: {n} pipeline workers");
     });
+}
+
+/// Make `work` on a worker; `id` names it for `urge` (the game's pipeline object).
+pub(crate) fn push(id: usize, work: Work) {
+    start();
     QUEUED.hit();
     let mut g = Q.lock().unwrap();
     let q = g.get_or_insert_with(Default::default);
@@ -48,14 +59,36 @@ pub(crate) fn push(id: usize, work: Work) {
     READY.notify_one();
 }
 
-/// A draw waits for `id`: made next.
-pub(crate) fn urge(id: usize) {
+/// Record `work` for `id`: made only once `urge`d (its first bind).
+pub(crate) fn park(id: usize, work: Work) {
+    start();
+    PARKED.hit();
+    Q.lock().unwrap().get_or_insert_with(Default::default).jobs.insert(id, work);
+}
+
+/// A bind or a draw needs `id`: made next (true: it was waiting to be made).
+pub(crate) fn urge(id: usize) -> bool {
     let mut g = Q.lock().unwrap();
-    let Some(q) = g.as_mut() else { return };
-    if q.jobs.contains_key(&id) && !q.urgent.contains(&id) {
+    let Some(q) = g.as_mut() else { return false };
+    if !q.jobs.contains_key(&id) {
+        return false;
+    }
+    if !q.urgent.contains(&id) {
         URGED.hit();
         q.urgent.push_back(id);
+        drop(g);
+        READY.notify_one();
     }
+    true
+}
+
+/// `id`'s work taken back unmade (the game released it), if no worker has started it.
+pub(crate) fn forget(id: usize) -> Option<Work> {
+    let w = Q.lock().unwrap().as_mut()?.jobs.remove(&id);
+    if w.is_some() {
+        FORGOTTEN.hit();
+    }
+    w
 }
 
 thread_local! {
@@ -103,5 +136,33 @@ mod tests {
             w();
         }
         assert_eq!(*ran.lock().unwrap(), vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn a_parked_job_runs_only_once_urged_and_a_forgotten_one_never() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        use std::sync::Arc;
+        // Ids no other test uses (the queue is the process's).
+        let (made, ran) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let r = ran.clone();
+        super::park(0xdead_0001, Box::new(move || {
+            r.fetch_add(1, SeqCst);
+        }));
+        let m = made.clone();
+        super::park(0xdead_0002, Box::new(move || {
+            m.fetch_add(1, SeqCst);
+        }));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(ran.load(SeqCst), 0, "a parked job waits for its bind");
+        assert!(super::urge(0xdead_0001));
+        let t = std::time::Instant::now();
+        while ran.load(SeqCst) == 0 && t.elapsed().as_secs() < 5 {
+            std::thread::yield_now();
+        }
+        assert_eq!(ran.load(SeqCst), 1, "urged: made on a worker");
+        assert!(!super::urge(0xdead_0001), "made: nothing left to urge");
+        assert!(super::forget(0xdead_0002).is_some());
+        assert!(!super::urge(0xdead_0002));
+        assert_eq!(made.load(SeqCst), 0, "forgotten: never made");
     }
 }

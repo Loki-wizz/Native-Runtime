@@ -297,7 +297,9 @@ unsafe fn transition(list: &ID3D12GraphicsCommandList4, r: &ID3D12Resource, befo
 
 const POST_SLOTS: u32 = 8192;
 
-unsafe fn buffer(dev: &ID3D12Device5, hp: &D3D12_HEAP_PROPERTIES, size: u64, uav: bool, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+/// A buffer, or None when the device refuses it (the run goes on: the work that needed it is
+/// skipped, its structure reads empty).
+unsafe fn buffer(dev: &ID3D12Device5, hp: &D3D12_HEAP_PROPERTIES, size: u64, uav: bool, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(256),
@@ -312,19 +314,21 @@ unsafe fn buffer(dev: &ID3D12Device5, hp: &D3D12_HEAP_PROPERTIES, size: u64, uav
     let mut r: Option<ID3D12Resource> = None;
     if let Err(e) = dev.CreateCommittedResource(hp, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r) {
         host::log!("rt: buffer of {size} bytes refused by the device: {e}");
-        host::stop!("rt: the device refused a buffer");
+        return host::stop!("rt: the device refused a buffer", None);
     }
-    let r = r.unwrap();
+    let r = r?;
     mem::ledger::resource("rt: acceleration structures and scratch", &r);
-    r
+    Some(r)
 }
 
-unsafe fn mapped(dev: &ID3D12Device5, hp: &D3D12_HEAP_PROPERTIES, size: u64, uav: bool, state: D3D12_RESOURCE_STATES) -> Mapped {
-    let buf = buffer(dev, hp, size, uav, state);
+unsafe fn mapped(dev: &ID3D12Device5, hp: &D3D12_HEAP_PROPERTIES, size: u64, uav: bool, state: D3D12_RESOURCE_STATES) -> Option<Mapped> {
+    let buf = buffer(dev, hp, size, uav, state)?;
     let mut ptr = std::ptr::null_mut();
-    buf.Map(0, None, Some(&mut ptr)).unwrap();
+    if buf.Map(0, None, Some(&mut ptr)).is_err() || ptr.is_null() {
+        return host::stop!("rt: a buffer of ours could not be mapped", None);
+    }
     std::ptr::write_bytes(ptr as *mut u8, 0, size as usize);
-    Mapped { buf, ptr: ptr as *mut u8 }
+    Some(Mapped { buf, ptr: ptr as *mut u8 })
 }
 
 /// Card memory for structures: large buffers carved at the structure alignment, so a structure
@@ -344,7 +348,7 @@ impl Pool {
     /// Each new chunk holds at least this much, or the structure asking, whichever is larger.
     const CHUNK: u64 = 64 << 20;
 
-    unsafe fn alloc(&mut self, dev: &ID3D12Device5, size: u64, retired: &mut Vec<ID3D12Resource>) -> (usize, u64) {
+    unsafe fn alloc(&mut self, dev: &ID3D12Device5, size: u64, retired: &mut Vec<ID3D12Resource>) -> Option<(usize, u64)> {
         let fits = matches!(self.chunks.last(), Some(Some(c)) if self.head + size <= c.2);
         if !fits {
             let last = self.chunks.len().wrapping_sub(1);
@@ -352,7 +356,7 @@ impl Pool {
                 retired.push(self.chunks[last].take().unwrap().0);
             }
             let n = size.max(Self::CHUNK);
-            let b = buffer(dev, &heap(D3D12_HEAP_TYPE_DEFAULT), n, true, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+            let b = buffer(dev, &heap(D3D12_HEAP_TYPE_DEFAULT), n, true, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
             let va = b.GetGPUVirtualAddress();
             self.chunks.push(Some((b, va, n, 0)));
             self.head = 0;
@@ -363,7 +367,7 @@ impl Pool {
         let va = c.1 + self.head;
         self.head += size;
         c.3 += size;
-        (k, va)
+        Some((k, va))
     }
 
     fn free(&mut self, k: usize, size: u64, retired: &mut Vec<ID3D12Resource>) {
@@ -476,17 +480,19 @@ struct Planned {
 }
 
 impl Builder {
-    pub fn new(dev: ID3D12Device5) -> Builder {
+    /// None (the run goes on with no builder: every structure reads empty) when the device
+    /// refuses our programs or buffers.
+    pub fn new(dev: ID3D12Device5) -> Option<Builder> {
         unsafe {
-            let compile = |src: &str, entry: windows::core::PCSTR| -> ID3DBlob {
+            let compile = |src: &str, entry: windows::core::PCSTR| -> Option<ID3DBlob> {
                 let mut code: Option<ID3DBlob> = None;
                 let mut err: Option<ID3DBlob> = None;
                 if D3DCompile(src.as_ptr() as *const c_void, src.len(), s!("rt"), None, None, entry, s!("cs_5_1"), 0, 0, &mut code, Some(&mut err)).is_err() {
                     let e = err.map(|e| String::from_utf8_lossy(std::slice::from_raw_parts(e.GetBufferPointer() as *const u8, e.GetBufferSize())).into_owned());
                     host::log!("rt: {}: {e:?}", entry.display());
-                    host::stop!("rt: a shader of the builder's did not compile");
+                    return host::stop!("rt: a shader of the builder's did not compile", None);
                 }
-                code.unwrap()
+                code
             };
             let p = |t, reg| D3D12_ROOT_PARAMETER {
                 ParameterType: t,
@@ -510,26 +516,35 @@ impl Builder {
             ];
             let rs = D3D12_ROOT_SIGNATURE_DESC { NumParameters: params.len() as u32, pParameters: params.as_ptr(), ..Default::default() };
             let mut blob: Option<ID3DBlob> = None;
-            D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
-            let blob = blob.unwrap();
-            let root: ID3D12RootSignature = dev.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())).unwrap();
-            let pso_of = |code: ID3DBlob| -> ID3D12PipelineState {
+            if D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).is_err() {
+                return host::stop!("rt: the builder's root signature was refused", None);
+            }
+            let blob = blob?;
+            let Ok(root) = dev.CreateRootSignature::<ID3D12RootSignature>(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())) else {
+                return host::stop!("rt: the builder's root signature was refused", None);
+            };
+            let pso_of = |code: Option<ID3DBlob>| -> Option<ID3D12PipelineState> {
+                let code = code?;
                 let pd = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
                     CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.GetBufferPointer(), BytecodeLength: code.GetBufferSize() },
                     ..Default::default()
                 };
-                let pso: ID3D12PipelineState = dev.CreateComputePipelineState(&pd).unwrap();
+                let pso = dev.CreateComputePipelineState::<ID3D12PipelineState>(&pd);
                 drop(std::mem::ManuallyDrop::into_inner(pd.pRootSignature));
-                pso
+                match pso {
+                    Ok(p) => Some(p),
+                    Err(_) => host::stop!("rt: a program of the builder's was refused by the device", None),
+                }
             };
-            let pso = pso_of(compile(include_str!("patch.hlsl"), s!("main")));
+            let pso = pso_of(compile(include_str!("patch.hlsl"), s!("main")))?;
             let image = include_str!("image.hlsl");
-            let image_pso = [s!("copy"), s!("vertices"), s!("compacted")].map(|e| pso_of(compile(image, e)));
+            let [a, b, c] = [s!("copy"), s!("vertices"), s!("compacted")].map(|e| pso_of(compile(image, e)));
+            let image_pso = [a?, b?, c?];
             let mut b = Builder {
-                geo: buffer(&dev, &heap(D3D12_HEAP_TYPE_DEFAULT), 256, false, D3D12_RESOURCE_STATE_COMMON),
-                post_gpu: buffer(&dev, &heap(D3D12_HEAP_TYPE_DEFAULT), POST_SLOTS as u64 * 8, true, D3D12_RESOURCE_STATE_COMMON),
-                post_rb: mapped(&dev, &heap(D3D12_HEAP_TYPE_READBACK), POST_SLOTS as u64 * 8, false, D3D12_RESOURCE_STATE_COPY_DEST),
+                geo: buffer(&dev, &heap(D3D12_HEAP_TYPE_DEFAULT), 256, false, D3D12_RESOURCE_STATE_COMMON)?,
+                post_gpu: buffer(&dev, &heap(D3D12_HEAP_TYPE_DEFAULT), POST_SLOTS as u64 * 8, true, D3D12_RESOURCE_STATE_COMMON)?,
+                post_rb: mapped(&dev, &heap(D3D12_HEAP_TYPE_READBACK), POST_SLOTS as u64 * 8, false, D3D12_RESOURCE_STATE_COPY_DEST)?,
                 post_cap: POST_SLOTS,
                 dev,
                 map: BTreeMap::new(),
@@ -554,7 +569,7 @@ impl Builder {
                 empty: None,
             };
             b.flush_registry();
-            b
+            Some(b)
         }
     }
 
@@ -571,7 +586,10 @@ impl Builder {
             w.extend([k as u32, (k >> 32) as u32, slot, n, k as u32, (k >> 32) as u32]);
             w.extend([0; 10]);
         }
-        let m = mapped(&self.dev, &heap(D3D12_HEAP_TYPE_UPLOAD), w.len() as u64 * 4, false, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let Some(m) = mapped(&self.dev, &heap(D3D12_HEAP_TYPE_UPLOAD), w.len() as u64 * 4, false, D3D12_RESOURCE_STATE_GENERIC_READ) else {
+            self.registry_changed = true;
+            return;
+        };
         std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, m.ptr, w.len() * 4);
         gfx::set_rt_table(m.buf.GetGPUVirtualAddress());
         if let Some(old) = self.registry.replace(m.buf) {
@@ -641,7 +659,7 @@ impl Builder {
 
     /// The structure keyed at `key`, with room for `size` bytes: the one already there if it fits,
     /// else a new one, after evicting every structure whose game range meets [key, key + span).
-    unsafe fn place(&mut self, key: u64, size: u64, span: u64, tlas: bool) -> &mut Structure {
+    unsafe fn place(&mut self, key: u64, size: u64, span: u64, tlas: bool) -> Option<&mut Structure> {
         let fits = matches!(self.map.get(&key), Some(s) if s.size >= size && s.tlas == tlas);
         if !fits {
             let end = key + span.max(1);
@@ -660,13 +678,13 @@ impl Builder {
                 }
             }
             let size = align(size);
-            let (chunk, va) = self.pool.alloc(&self.dev, size, &mut self.retired);
+            let (chunk, va) = self.pool.alloc(&self.dev, size, &mut self.retired)?;
             self.map.insert(key, Structure { chunk, va, size, span, tlas, updatable: false, geom: (0, 0), instances: None, post_slot: None, image: None, view: None });
             self.keys_changed();
         }
         let s = self.map.get_mut(&key).unwrap();
         s.span = span;
-        s
+        Some(s)
     }
 
     unsafe fn harvest_misses(&mut self) {
@@ -778,7 +796,7 @@ impl Builder {
 
         let n = inputs.NumDescs;
         let dev = self.dev.clone();
-        let s = if update && src_key == key { self.map.get_mut(&key).unwrap() } else { self.place(key, size, span, tlas) };
+        let s = if update && src_key == key { self.map.get_mut(&key).unwrap() } else { self.place(key, size, span, tlas)? };
         s.updatable = flags & ALLOW_UPDATE != 0;
         let va = s.va;
         let mut patch = None;
@@ -786,7 +804,7 @@ impl Builder {
             if s.instances.as_ref().map_or(true, |i| i.2 < n) {
                 let dh = heap(D3D12_HEAP_TYPE_DEFAULT);
                 let st = D3D12_RESOURCE_STATE_COMMON;
-                let old = s.instances.replace((buffer(&dev, &dh, n as u64 * 64, true, st), buffer(&dev, &dh, n as u64 * INSTANCE_ENTRY, true, st), n.max(1)));
+                let old = s.instances.replace((buffer(&dev, &dh, n as u64 * 64, true, st)?, buffer(&dev, &dh, n as u64 * INSTANCE_ENTRY, true, st)?, n.max(1)));
                 if let Some((a, b, _)) = old {
                     GROWTH.hit();
                     self.retired.extend([a, b]);
@@ -932,8 +950,8 @@ impl Builder {
     }
 
     /// One degenerate triangle at the origin: a valid structure that no ray hits.
-    unsafe fn build_empty(&mut self, list: &ID3D12GraphicsCommandList4) {
-        let vb = buffer(&self.dev, &heap(D3D12_HEAP_TYPE_DEFAULT), 256, false, D3D12_RESOURCE_STATE_COMMON);
+    unsafe fn build_empty(&mut self, list: &ID3D12GraphicsCommandList4) -> Option<()> {
+        let vb = buffer(&self.dev, &heap(D3D12_HEAP_TYPE_DEFAULT), 256, false, D3D12_RESOURCE_STATE_COMMON)?;
         let g = [D3D12_RAYTRACING_GEOMETRY_DESC {
             Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
             Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
@@ -956,8 +974,8 @@ impl Builder {
         let mut info = Default::default();
         self.dev.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info);
         let dh = heap(D3D12_HEAP_TYPE_DEFAULT);
-        let s = buffer(&self.dev, &dh, info.ResultDataMaxSizeInBytes, true, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
-        let sc = buffer(&self.dev, &dh, info.ScratchDataSizeInBytes, true, D3D12_RESOURCE_STATE_COMMON);
+        let s = buffer(&self.dev, &dh, info.ResultDataMaxSizeInBytes, true, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
+        let sc = buffer(&self.dev, &dh, info.ScratchDataSizeInBytes, true, D3D12_RESOURCE_STATE_COMMON)?;
         let d = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: s.GetGPUVirtualAddress(),
             Inputs: inputs,
@@ -966,6 +984,7 @@ impl Builder {
         };
         list.BuildRaytracingAccelerationStructure(&d, None);
         self.empty = Some((s, [vb, sc]));
+        Some(())
     }
 
     /// The key snapshot no longer matches: the next instance pass makes a new one.
@@ -1016,11 +1035,11 @@ impl Builder {
     /// card may still read changes under it.
     // ponytail: two committed buffers per change of a table; a staging ring if a counter shows
     // changes every frame.
-    unsafe fn upload(&mut self, list: &ID3D12GraphicsCommandList4, data: &[u8]) -> ID3D12Resource {
+    unsafe fn upload(&mut self, list: &ID3D12GraphicsCommandList4, data: &[u8]) -> Option<ID3D12Resource> {
         let n = data.len() as u64;
-        let dst = buffer(&self.dev, &heap(D3D12_HEAP_TYPE_DEFAULT), n, false, D3D12_RESOURCE_STATE_COMMON);
+        let dst = buffer(&self.dev, &heap(D3D12_HEAP_TYPE_DEFAULT), n, false, D3D12_RESOURCE_STATE_COMMON)?;
         if n != 0 {
-            let st = mapped(&self.dev, &heap(D3D12_HEAP_TYPE_UPLOAD), n, false, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let st = mapped(&self.dev, &heap(D3D12_HEAP_TYPE_UPLOAD), n, false, D3D12_RESOURCE_STATE_GENERIC_READ)?;
             std::ptr::copy_nonoverlapping(data.as_ptr(), st.ptr, data.len());
             // A buffer in the common state is promoted to the copy's state, then handed back to
             // common, so the passes that read it promote it to theirs.
@@ -1028,7 +1047,7 @@ impl Builder {
             transition(list, &dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
             self.retired.push(st.buf);
         }
-        dst
+        Some(dst)
     }
 
     /// The geometry table's rows to the card, on `list`, if any changed.
@@ -1036,6 +1055,11 @@ impl Builder {
         if std::mem::take(&mut self.rows_changed) {
             let rows = std::mem::take(&mut self.rows);
             let g = self.upload(list, bytes(&rows));
+            let Some(g) = g else {
+                self.rows = rows;
+                self.rows_changed = true;
+                return;
+            };
             TABLE_VERSIONS.hit();
             self.rows = rows;
             self.retired.push(std::mem::replace(&mut self.geo, g));
@@ -1043,40 +1067,42 @@ impl Builder {
     }
 
     /// Room for `more` slots, the card's values carried into the larger buffer on `list`.
-    unsafe fn post_room(&mut self, list: &ID3D12GraphicsCommandList4, more: u32) {
+    unsafe fn post_room(&mut self, list: &ID3D12GraphicsCommandList4, more: u32) -> bool {
         let need = self.post_used + more;
         if need <= self.post_cap {
-            return;
+            return true;
         }
         GROWTH.hit();
         let cap = need.max(self.post_cap * 2);
-        let gpu = buffer(&self.dev, &heap(D3D12_HEAP_TYPE_DEFAULT), cap as u64 * 8, true, D3D12_RESOURCE_STATE_COMMON);
-        let rb = mapped(&self.dev, &heap(D3D12_HEAP_TYPE_READBACK), cap as u64 * 8, false, D3D12_RESOURCE_STATE_COPY_DEST);
+        let (Some(gpu), Some(rb)) = (buffer(&self.dev, &heap(D3D12_HEAP_TYPE_DEFAULT), cap as u64 * 8, true, D3D12_RESOURCE_STATE_COMMON), mapped(&self.dev, &heap(D3D12_HEAP_TYPE_READBACK), cap as u64 * 8, false, D3D12_RESOURCE_STATE_COPY_DEST)) else {
+            return false;
+        };
         std::ptr::copy_nonoverlapping(self.post_rb.ptr, rb.ptr, self.post_cap as usize * 8);
         list.CopyBufferRegion(&gpu, 0, &self.post_gpu, 0, self.post_cap as u64 * 8);
         transition(list, &gpu, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
         self.retired.push(std::mem::replace(&mut self.post_gpu, gpu));
         self.retired.push(std::mem::replace(&mut self.post_rb, rb).buf);
         self.post_cap = cap;
+        true
     }
 
     /// The sorted (game address, our address, geometry base) table of every bottom-level
     /// structure, made once per change on `list` (the previous one released as `upload` says).
-    unsafe fn snapshot(&mut self, list: &ID3D12GraphicsCommandList4) -> (u64, u32) {
+    unsafe fn snapshot(&mut self, list: &ID3D12GraphicsCommandList4) -> Option<(u64, u32)> {
         if let Some((_, va, n)) = self.keys_last {
-            return (va, n);
+            return Some((va, n));
         }
         // With images, a bottom level without one is not listed: its instances get the empty
         // structure and mask 0 (counted), not candidates in a structure the game's walk would
         // test whatever bytes lie at the destination for.
         let rows: Vec<[u64; 4]> = self.map.iter().filter(|(_, s)| !s.tlas && (!images() || s.image.is_some())).map(|(k, s)| [*k, s.va, s.geom.0 as u64, 0]).collect();
-        let b = self.upload(list, bytes(&rows));
+        let b = self.upload(list, bytes(&rows))?;
         TABLE_VERSIONS.hit();
         let at = (b.GetGPUVirtualAddress(), rows.len() as u32);
         if let Some((old, ..)) = self.keys_last.replace((b, at.0, at.1)) {
             self.retired.push(old);
         }
-        at
+        Some(at)
     }
 
     /// One batched build call: each description is one build or refit, in order. Returns whether
@@ -1088,11 +1114,13 @@ impl Builder {
     unsafe fn build_spans(&mut self, list: &ID3D12GraphicsCommandList4, descs: &[BatchedDesc2], home: Home, span: Option<u64>, rooms: Option<&[u64]>) -> bool {
         self.harvest_misses();
         let any_top = descs.iter().any(|d| d.desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL);
-        if any_top && self.empty.is_none() {
-            self.build_empty(list);
+        if any_top && self.empty.is_none() && self.build_empty(list).is_none() {
+            return false;
         }
         let compactions = descs.iter().map(|d| slice(d.postbuild, d.num_postbuild).iter().filter(|p| p.InfoType == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE).count() as u32).sum();
-        self.post_room(list, compactions);
+        if !self.post_room(list, compactions) {
+            return false;
+        }
         let plans: Vec<Planned> = descs.iter().enumerate().filter_map(|(i, d)| self.plan(d, home, span, rooms.map(|r| r[i]))).collect();
         if plans.is_empty() {
             self.flush_registry();
@@ -1106,7 +1134,10 @@ impl Builder {
         let total: u64 = plans.iter().map(|p| align(p.scratch)).sum();
         if self.scratch.as_ref().map_or(true, |s| s.1 < total) {
             let size = total.max(self.scratch.as_ref().map_or(0, |s| s.1 * 2));
-            let b = buffer(&self.dev, &heap(D3D12_HEAP_TYPE_DEFAULT), size, true, D3D12_RESOURCE_STATE_COMMON);
+            let Some(b) = buffer(&self.dev, &heap(D3D12_HEAP_TYPE_DEFAULT), size, true, D3D12_RESOURCE_STATE_COMMON) else {
+                self.flush_registry();
+                return false;
+            };
             if let Some((old, _)) = self.scratch.replace((b, size)) {
                 GROWTH.hit();
                 self.retired.push(old);
@@ -1130,7 +1161,9 @@ impl Builder {
                 bottom_before = false;
             }
             if let Some((src, n, ours, table)) = p.patch {
-                let (keys, entries) = self.snapshot(list);
+                // No key list (a refused buffer): this top level is not built this time (it keeps what
+                // it held).
+                let Some((keys, entries)) = self.snapshot(list) else { continue };
                 list.SetComputeRootSignature(&self.root);
                 list.SetPipelineState(&self.pso);
                 let e = self.empty.as_ref().unwrap().0.GetGPUVirtualAddress();
@@ -1195,14 +1228,14 @@ impl Builder {
                 None => None,
                 Some(Fixed::Card(va, len)) => Some((*va, *len)),
                 Some(Fixed::Bytes(f, None)) => {
-                    let st = mapped(&self.dev, &heap(D3D12_HEAP_TYPE_UPLOAD), f.len() as u64, false, D3D12_RESOURCE_STATE_GENERIC_READ);
+                    let Some(st) = mapped(&self.dev, &heap(D3D12_HEAP_TYPE_UPLOAD), f.len() as u64, false, D3D12_RESOURCE_STATE_GENERIC_READ) else { continue };
                     std::ptr::copy_nonoverlapping(f.as_ptr(), st.ptr, f.len());
                     let va = st.buf.GetGPUVirtualAddress();
                     self.retired.push(st.buf);
                     Some((va, f.len() as u64))
                 }
                 Some(Fixed::Bytes(f, Some(n))) => {
-                    let b = self.upload(list, f);
+                    let Some(b) = self.upload(list, f) else { continue };
                     let va = b.GetGPUVirtualAddress();
                     self.headers.insert(*n, b);
                     HEADERS.hit();
@@ -1258,7 +1291,7 @@ impl Builder {
             size = compacted;
         }
         // The game sized the copy's destination from the compacted size we told it.
-        let d = self.place(dest, size, if compacted == 0 { span } else { compacted }, tlas);
+        let Some(d) = self.place(dest, size, if compacted == 0 { span } else { compacted }, tlas) else { return false };
         let (dva, mine) = (d.va, d.geom);
         // The copy gets table entries of its own: the source's range is the source key's, and a
         // later build at that key rewrites it.

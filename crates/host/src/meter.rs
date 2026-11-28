@@ -161,10 +161,25 @@ pub fn boot(what: &str) {
     crate::log!("boot: {:.3} s {what}", since_launch());
 }
 
+/// Every counter that changed since the last such line, with its total: `totals: <s> s, present
+/// <n>: name=total; ...` every 5 s and at the first present, so each phase of a run can be read
+/// back (pipelines asked, bytes streamed, resources made) without a clock in the counters.
+pub(crate) fn totals() {
+    static LAST: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+    let now = crate::counters();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let changed: Vec<String> = now.iter().filter(|c| !last.contains(c)).map(|(n, v)| format!("{n}={v}")).collect();
+    if !changed.is_empty() {
+        crate::log!("totals: {:.1} s, present {}: {}", since_launch(), presents(), changed.join("; "));
+    }
+    *last = now;
+}
+
 /// One present the player sees.
 pub fn present() {
     if PRESENTS.load(Ordering::Relaxed) == 0 {
         boot("first present returned (our Present to Windows)");
+        totals();
     }
     let now = Instant::now();
     {
@@ -327,6 +342,9 @@ pub(crate) fn start() {
                 m.line_from = m.frames.len();
                 l
             };
+            if sec % 5 == 0 {
+                totals();
+            }
             if let Some((head, l)) = line {
                 crate::log!("sec {sec}: {l}, in words: {head}");
                 crate::overlay::show(&format!("{head}\r\nsec {sec}: {l}"));

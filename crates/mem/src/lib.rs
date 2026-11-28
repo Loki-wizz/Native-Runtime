@@ -9,7 +9,8 @@
 //!   pages are pages of a section, mapped as views exactly where the game maps them (`pages`);
 //! - the write-only pool sits in the window [4 GiB, 2^37) and moves onto two processor-writable
 //!   card heaps at the same address once `gfx` hands down the device (`card`).
-//! Anything outside the table stops loudly.
+//! Anything outside the table is answered so the game goes on (`gap!`: counted, logged once);
+//! strict runs (`VICTORY_STRICT=1`) and tests stop there instead.
 //!
 //! **Lock order (mem and its callers).** mem's locks are leaves: mem never calls out while
 //! holding one, so any caller (stream with its wire lock, gfx with its own) may call any mem
@@ -20,6 +21,26 @@
 //! `a_listener_that_locks_does_not_stall_a_thread_holding_its_lock` and
 //! `a_released_home_does_not_stall_a_lookup_from_the_release_hooks_lock_holder` stall on any
 //! change that breaks this.
+
+/// Strict runs (`VICTORY_STRICT=1`) and mem's own tests stop at a gap; other runs go on.
+pub(crate) fn strict() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(test) || *ON.get_or_init(|| std::env::var("VICTORY_STRICT").as_deref() == Ok("1"))
+}
+
+/// Something mem has no full answer for: in a strict run a named stop; otherwise counted, logged
+/// at its first hit, and the caller gives the answer that lets the game go on.
+macro_rules! gap {
+    ($name:literal) => {{
+        if crate::strict() {
+            host::stop!($name);
+        }
+        static C: host::Counter = host::Counter::new(concat!($name, " (answered; the run goes on)"));
+        if C.hit() == 1 {
+            host::log!("GAP {}", $name);
+        }
+    }};
+}
 
 mod budget;
 mod card;
@@ -327,14 +348,24 @@ pub(crate) fn address_requirements(req: &mut MEM_ADDRESS_REQUIREMENTS) -> MEM_EX
 
 pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, flags: u64, protect: u32) -> usize {
     let from = caller();
-    let Some(&c) = CLASSES.iter().find(|c| c.ty == ty && c.flags == flags && c.protect == protect) else {
-        host::log!("mem: XMemVirtualAlloc({addr:#x}, {size:#x}, type {ty:#x}, flags {flags:#x}, protect {protect:#x}) from {from:#x}: class not known");
-        host::stop!("mem: XMemVirtualAlloc: a class outside the table");
+    let c = match CLASSES.iter().find(|c| c.ty == ty && c.flags == flags && c.protect == protect) {
+        Some(&c) => c,
+        None => {
+            host::log!("mem: XMemVirtualAlloc({addr:#x}, {size:#x}, type {ty:#x}, flags {flags:#x}, protect {protect:#x}) from {from:#x}: class not known: plain PC memory");
+            gap!("mem: XMemVirtualAlloc: a class outside the table");
+            class(ty, flags, protect, Kind::ProcessorOnly, Plain, "class not known (plain PC memory)")
+        }
     };
     let size = round_up(size, PAGE);
     if addr != 0 && c.home != Part {
-        host::log!("mem: XMemVirtualAlloc at {addr:#x} for a {} from {from:#x}", c.what);
-        host::stop!("mem: XMemVirtualAlloc: a new region at a given address");
+        host::log!("mem: XMemVirtualAlloc at {addr:#x} for a {} from {from:#x}: plain PC memory there, or the console's failure", c.what);
+        gap!("mem: XMemVirtualAlloc: a new region at a given address");
+        let at = unsafe { VirtualAlloc(Some(addr as _), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        if at != addr {
+            return 0;
+        }
+        state().record(Region { base: at, size, ty, flags, protect, kind: c.kind, home: Plain, what: c.what });
+        return at;
     }
     // The streaming GPU window shares the processor window's view (`streaming::one_window`).
     if c.what == "streaming GPU window" {
@@ -358,8 +389,9 @@ pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, f
             // The console turns the part into a 64 KiB-page reservation; on Windows it stays the
             // placeholder the game's own split left, so pages can be mapped into it.
             if state().region(addr, size).is_none_or(|r| r.home != Placeholder) {
-                host::log!("mem: XMemVirtualAlloc: a {} at {addr:#x} outside our placeholders, from {from:#x}", c.what);
-                host::stop!("mem: XMemVirtualAlloc: a part outside our placeholders");
+                host::log!("mem: XMemVirtualAlloc: a {} at {addr:#x} outside our placeholders, from {from:#x}: the console's failure", c.what);
+                gap!("mem: XMemVirtualAlloc: a part outside our placeholders");
+                return 0;
             }
             addr
         }

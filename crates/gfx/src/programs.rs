@@ -27,7 +27,7 @@ const STAGES: [(usize, &str); 5] = [(0x10, "VS"), (0x28, "PS"), (0x40, "DS"), (0
 /// container, the input layout and its names), for making it after the call returns.
 pub(crate) struct Owned {
     s: Vec<u8>,
-    _blobs: Vec<Vec<u8>>,
+    _blobs: Vec<std::sync::Arc<[u8]>>,
     _names: Vec<std::ffi::CString>,
     _elements: Vec<u8>,
 }
@@ -41,7 +41,7 @@ impl Owned {
         for (off, _) in STAGES {
             let (p, len) = (word(&s, off + 8), word(&s, off + 16));
             if p != 0 && len != 0 {
-                let b = unsafe { std::slice::from_raw_parts(p as *const u8, len) }.to_vec();
+                let b = kept_container(unsafe { std::slice::from_raw_parts(p as *const u8, len) });
                 s[off + 8..off + 16].copy_from_slice(&(b.as_ptr() as u64).to_le_bytes());
                 blobs.push(b);
             }
@@ -64,6 +64,25 @@ impl Owned {
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.s
     }
+}
+
+/// One copy of each container the descriptions waiting for their first bind name (73,820
+/// descriptions name about 16,000), by digest and length.
+fn kept_container(c: &[u8]) -> std::sync::Arc<[u8]> {
+    let d = digest(c);
+    if d == [0; 16] {
+        return c.into();
+    }
+    // Weak: a container no waiting description names is given back.
+    static KEPT: Mutex<Option<std::collections::HashMap<([u8; 16], usize), std::sync::Weak<[u8]>>>> = Mutex::new(None);
+    let mut g = KEPT.lock().unwrap();
+    let m = g.get_or_insert_with(Default::default);
+    if let Some(a) = m.get(&(d, c.len())).and_then(|w| w.upgrade()) {
+        return a;
+    }
+    let a: std::sync::Arc<[u8]> = c.into();
+    m.insert((d, c.len()), std::sync::Arc::downgrade(&a));
+    a
 }
 
 pub(crate) static PIPELINES: host::Counter = host::Counter::new("gfx: pipelines made (slot 86)");
@@ -357,6 +376,7 @@ thread_local! {
     static LAST_ENGINE: std::cell::Cell<Option<(ID3D12RootSignature, std::sync::Arc<crate::engine::Layout>)>> = const { std::cell::Cell::new(None) };
     static LAST_FADE: std::cell::Cell<Option<std::sync::Arc<crate::engine::Fade>>> = const { std::cell::Cell::new(None) };
     static LAST_THREADS: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0; 3]) };
+    static LAST_BOUNDED: std::cell::Cell<Option<std::sync::Arc<crate::engine::Bounded>>> = const { std::cell::Cell::new(None) };
     static LAST_VARIANTS: std::cell::Cell<Option<std::sync::Arc<crate::engine::Variants>>> = const { std::cell::Cell::new(None) };
     static LAST_PROGRAMS: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
     static LAST_FP16: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -373,6 +393,11 @@ pub(crate) fn take_programs() -> Option<String> {
 
 pub(crate) fn take_variants() -> Option<std::sync::Arc<crate::engine::Variants>> {
     LAST_VARIANTS.take()
+}
+
+/// The made compute pipeline's bounded (.tc) form, if its program has one.
+pub(crate) fn take_bounded() -> Option<std::sync::Arc<crate::engine::Bounded>> {
+    LAST_BOUNDED.take()
 }
 
 /// The made compute pipeline's group size ([0; 3]: none known).
@@ -537,6 +562,7 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
                     crate::cbwatch::made(p.as_raw() as usize, &hex(&h), &layout);
                 }
                 LAST_ENGINE.set(Some((root, layout)));
+                LAST_BOUNDED.set(crate::engine::Bounded::of(cs));
                 LAST_PROGRAMS.set(Some(format!("CS {} ({} bytes)", hex(&entry[0].1), cs.len())));
                 Ok(p)
             }

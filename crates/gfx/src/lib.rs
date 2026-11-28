@@ -738,6 +738,12 @@ struct Pre {
     targets: Mutex<Vec<Target>>,
     /// Pipelines: being made on a worker (later.rs).
     pending: AtomicBool,
+    /// Compute pipelines: lane D's bounded form (DispatchX in threads, a partial last group).
+    bounded: OnceLock<Arc<engine::Bounded>>,
+    /// Pipelines: the game's description's key (pipelib::game_*_key; 0: none).
+    game_key: OnceLock<u128>,
+    /// Pipelines: a list has bound it this run.
+    bound: AtomicBool,
     /// Lists: the plain real pipeline on the PC list (a pipeline made late is set at its draw).
     pc_pipeline: AtomicPtr<c_void>,
     /// Lists in engine runs: the title's root arguments, kept for the draws (engine.rs).
@@ -1274,6 +1280,16 @@ unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
 unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     let o = this as *mut Obj;
     let n = unsafe { (*o).refs.fetch_sub(1, AcqRel) } - 1;
+    // Only the workers' hold left on a pipeline not made yet: the game is done with it unbound,
+    // and it is never made (a worker that took it already releases it when made).
+    if n == 1 && unsafe { (*o).kind } == Kind::Pipeline && pre(this).pending.load(Acquire) && later::on() {
+        if let Some(work) = later::forget(this as usize) {
+            drop(work);
+            if pre(this).pending.swap(false, AcqRel) {
+                return unsafe { release(this) };
+            }
+        }
+    }
     if n == 0 {
         unsafe {
             // The real object (and a split resource's parts) outlive every list recorded so far:
@@ -1362,7 +1378,15 @@ fn first(count: &std::sync::atomic::AtomicU32, n: u32) -> bool {
     count.fetch_add(1, Relaxed) < n
 }
 
+static NAMES_UNMADE: host::Counter = host::Counter::new("gfx: names given to pipelines not made yet (not kept)");
+
 unsafe extern "system" fn set_name(this: *mut c_void, name: PCWSTR) -> HRESULT {
+    // ponytail: a pipeline still waiting for its bind (later.rs) has no real object to name; keep
+    // the name in Pre and set it at pipeline_made if device-removal reports need it.
+    if real_of(this).is_null() {
+        NAMES_UNMADE.hit();
+        return S_OK;
+    }
     unsafe {
         let (v, r) = pc::<ID3D12Object>(this);
         (v.SetName)(r, name)
@@ -1487,7 +1511,8 @@ unsafe extern "system" fn dev_create_list_console(this: *mut c_void, desc: *cons
     unsafe {
         let dev = typed::<ID3D12Device>(this);
         let a = typed::<ID3D12CommandAllocator>(alloc);
-        let p = (!pipeline.is_null()).then(|| typed::<ID3D12PipelineState>(pipeline));
+        // A pipeline still being made: none yet on the PC list (set at the first draw, `ready`).
+        let p = (!real_of(pipeline).is_null()).then(|| typed::<ID3D12PipelineState>(pipeline));
         let r: windows::core::Result<ID3D12GraphicsCommandList> = dev.CreateCommandList(0, pcrange::list_type(D3D12_COMMAND_LIST_TYPE(w[0] as i32)), a, p);
         let hr = give(Kind::List, r, out, "a command list");
         if hr.is_ok() {
@@ -1497,6 +1522,11 @@ unsafe extern "system" fn dev_create_list_console(this: *mut c_void, desc: *cons
             }
             opened(*out);
             set_heaps(*out);
+            if !pipeline.is_null() {
+                first_bind(pipeline);
+                pre(*out).pipeline.store(pipeline, Relaxed);
+                pre(*out).pc_pipeline.store(real_of(pipeline), Relaxed);
+            }
         }
         hr
     }
@@ -3118,7 +3148,7 @@ unsafe extern "system" fn dev_create_pipeline(this: *mut c_void, desc: *const [u
         let o = later_pipeline();
         *pre(o).rt_formats.lock().unwrap() = formats;
         let at = o as usize;
-        later::push(at, Box::new(move || {
+        later_or_at_bind(o, pipelib::game_graphics_key(stream, key), Box::new(move || {
             let _keep = keep;
             let r = programs::make(&dev, owned.bytes(), root_raw(&_keep), key);
             pipeline_made(at as *mut c_void, r);
@@ -3142,6 +3172,38 @@ fn later_pipeline() -> *mut c_void {
     o as *mut c_void
 }
 
+static AHEAD: host::Counter = host::Counter::new("gfx: pipelines made ahead (an earlier run bound their description)");
+static MADE_AT_BIND: host::Counter = host::Counter::new("gfx: pipelines made at their first bind (moved to the front of the workers)");
+static BOUND_MADE: host::Counter = host::Counter::new("gfx: pipelines first bound already made (made ahead)");
+
+/// A pipeline the workers make (`o`, its description's key `k`): ahead if an earlier run bound
+/// the description, else at its first bind (`first_bind`).
+fn later_or_at_bind(o: *mut c_void, k: u128, work: Box<dyn FnOnce() + Send>) {
+    let _ = pre(o).game_key.set(k);
+    if pipelib::bound_before(k) {
+        AHEAD.hit();
+        later::push(o as usize, work);
+    } else {
+        later::park(o as usize, work);
+    }
+}
+
+/// A list binds pipeline `p` (slot 86 SetPipelineState, a list's reset or creation): its first
+/// bind this run is recorded for the next run, and one not made yet goes to the workers' front.
+fn first_bind(p: *mut c_void) {
+    if p.is_null() || kind_of(p) != Some(Kind::Pipeline) || pre(p).bound.swap(true, Relaxed) {
+        return;
+    }
+    if let Some(&k) = pre(p).game_key.get() {
+        pipelib::bound_now(k);
+    }
+    if pre(p).pending.load(Acquire) && later::urge(p as usize) {
+        MADE_AT_BIND.hit();
+    } else {
+        BOUND_MADE.hit();
+    }
+}
+
 fn root_raw(r: &Option<ID3D12RootSignature>) -> *mut c_void {
     r.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw())
 }
@@ -3158,6 +3220,9 @@ fn pipeline_made(o: *mut c_void, r: Result<ID3D12PipelineState, programs::Lacks>
     }
     if let Some(v) = programs::take_variants() {
         let _ = pre(o).variants.set(v);
+    }
+    if let Some(b) = programs::take_bounded() {
+        let _ = pre(o).bounded.set(b);
     }
     let [tx, ty, tz] = programs::take_threads();
     pre(o).threads.store(tx as u64 | (ty as u64) << 21 | (tz as u64) << 42, Relaxed);
@@ -3363,10 +3428,11 @@ unsafe extern "system" fn dev_create_compute(this: *mut c_void, desc: *const D3D
     let dev = unsafe { typed::<ID3D12Device>(this) }.clone();
     let key = root_key(root_obj);
     if later::on() {
+        let k = pipelib::game_compute_key(cs, key);
         let cs = cs.to_vec();
         let o = later_pipeline();
         let at = o as usize;
-        later::push(at, Box::new(move || {
+        later_or_at_bind(o, k, Box::new(move || {
             let r = programs::make_compute(&dev, &cs, real_root, key);
             pipeline_made(at as *mut c_void, r);
         }));
@@ -4637,6 +4703,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     // A reset ends the last recording: submitted (its holds went to the queue) or discarded.
     p.held.lock().unwrap().clear();
     p.compute_root.store(std::ptr::null_mut(), Relaxed);
+    first_bind(pipeline);
     p.pipeline.store(pipeline, Relaxed);
     p.pc_pipeline.store(real_of(pipeline), Relaxed);
     {
@@ -4815,6 +4882,13 @@ fn engine_apply(list: *mut c_void, compute: bool) {
     };
     // A draw with a screen-door mask (slot 142): the pipeline's fade form on the PC list (lane
     // D's quad-mask pixel programs), the plain one again after.
+    // A DispatchX with a partial last group: the bounded form's root and layout (list_dispatch_x
+    // set its pipeline).
+    let bounded = compute && pre(list).ceng.lock().unwrap().bounded;
+    let (root, layout) = match bounded.then(|| pre(p).bounded.get().and_then(|b| b.pipeline())).flatten() {
+        Some((_, r, l)) => (r, l),
+        None => (root, layout),
+    };
     let fade = if compute { 0 } else { pre(list).fade.load(Relaxed) };
     let (root, layout) = match (fade != 0).then(|| pre(p).fade_form.get().and_then(|f| f.pipeline().map(|q| (f, q)))).flatten() {
         Some((f, q)) => {
@@ -5082,20 +5156,49 @@ unsafe extern "system" fn list_dispatch_x(this: *mut c_void, x: u32, y: u32, z: 
             host::stop!("gfx: a DispatchX in threads on a pipeline whose group size gfx does not know");
         }
         THREAD_DISPATCHES.hit();
-        // Lane D's ask: how many programs need the bounded (.tc) form at all.
-        if (x % size[0] != 0 || y % size[1] != 0 || z % size[2] != 0) && PARTIAL_GROUPS.hit() <= 32 {
+        let partial = x % size[0] != 0 || y % size[1] != 0 || z % size[2] != 0;
+        if partial && PARTIAL_GROUPS.hit() <= 32 {
             host::log!("gfx: DispatchX of {x}x{y}x{z} threads, group {size:?}: a partial last group (pipeline {} [{}])", pre(p).number.load(Relaxed), pre(p).programs.get().map_or("", |s| s.as_str()));
         }
         let g = |n: u32, s: u32| n.div_ceil(s);
-        // The counts for lane D's bounded programs (UserKind::DispatchThreads), this dispatch only.
-        pre(this).ceng.lock().unwrap().threads = [x, y, z];
+        // A partial last group in an engine run: lane D's bounded form, whose threads past the
+        // counts do nothing (the console masks them); whole groups while it is being made.
+        let form = (partial && engine::on()).then(|| pre(p).bounded.get().and_then(|b| b.pipeline()).map(|f| f.0.as_raw())).flatten();
+        if partial && form.is_none() {
+            PARTIAL_WHOLE.hit();
+        }
+        if let Some(q) = form {
+            BOUNDED_DISPATCHES.hit();
+            unsafe {
+                let (v, r) = pc::<List>(this);
+                (v.SetPipelineState)(r, q)
+            }
+        }
+        // The counts for the bounded programs (UserKind::DispatchThreads), this dispatch only.
+        {
+            let mut c = pre(this).ceng.lock().unwrap();
+            c.threads = [x, y, z];
+            c.bounded = form.is_some();
+        }
         unsafe { list_dispatch(this, g(x, size[0]), g(y, size[1]), g(z, size[2])) };
-        pre(this).ceng.lock().unwrap().threads = [u32::MAX; 3];
+        {
+            let mut c = pre(this).ceng.lock().unwrap();
+            c.threads = [u32::MAX; 3];
+            c.bounded = false;
+        }
+        if form.is_some() {
+            unsafe {
+                let (v, r) = pc::<List>(this);
+                (v.SetPipelineState)(r, pre(this).pc_pipeline.load(Relaxed))
+            }
+        }
         return;
     }
     unsafe { list_dispatch(this, x, y, z) }
 }
 
+static BOUNDED_DISPATCHES: host::Counter = host::Counter::new("gfx: DispatchX calls in threads with a partial last group run with the program's bounded form (its extra threads do nothing)");
+static PARTIAL_WHOLE: host::Counter = host::Counter::new("gfx: DispatchX calls in threads with a partial last group run whole (no bounded form, or not made yet)");
 static PARTIAL_GROUPS: host::Counter = host::Counter::new("gfx: DispatchX calls in threads whose last group is partial (the console masks its extra threads; the PC runs them until lane D's bounded form is bound)");
 static THREAD_DISPATCHES: host::Counter = host::Counter::new("gfx: DispatchX calls in threads (flag 0x20), made groups of the program's size (the last group runs whole)");
 
@@ -5564,6 +5667,7 @@ unsafe extern "system" fn list_stencil_ref(this: *mut c_void, s: u32) {
 }
 unsafe extern "system" fn list_set_pipeline(this: *mut c_void, p: *mut c_void) {
     let _ours = crate::ours_at(86, "list_set_pipeline");
+    first_bind(p);
     pre(this).pipeline.store(p, Relaxed);
     pre(this).fade_on.store(false, Relaxed);
     pre(this).variant.store(std::ptr::null_mut(), Relaxed);

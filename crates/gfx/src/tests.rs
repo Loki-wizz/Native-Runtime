@@ -29,6 +29,24 @@ macro_rules! call {
 
 const NO_IID: GUID = GUID::zeroed();
 
+/// The game's view table (placed once a process, as the game places it once): its address, its
+/// ring's, the heap object.
+fn view_table(dev: P) -> (usize, usize, P) {
+    static T: OnceLock<(usize, usize, usize)> = OnceLock::new();
+    let &(table, ring, heap) = T.get_or_init(|| {
+        let slots = 1_245_184usize;
+        let table = unsafe { windows::Win32::System::Memory::VirtualAlloc(None, slots * 32, windows::Win32::System::Memory::MEM_RESERVE | windows::Win32::System::Memory::MEM_COMMIT, windows::Win32::System::Memory::PAGE_READWRITE) } as usize;
+        assert_ne!(table, 0);
+        let ring = table + (slots - 262_144) * 32;
+        RING_HINTS.lock().unwrap().push(ring as u64);
+        let mut vheap: P = std::ptr::null_mut();
+        let vd = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: slots as u32, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 1 };
+        assert!(unsafe { make_placed(dev, &vd, table, &mut vheap) }.is_ok());
+        (table, ring, vheap as usize)
+    });
+    (table, ring, heap as P)
+}
+
 fn hidden_window() -> HWND {
     unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         unsafe { DefWindowProcW(h, m, w, l) }
@@ -290,14 +308,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let before = refs(&retired);
 
     // The game's view table: its own memory, placed as a heap (X-231), ring at its end (X-216).
-    let slots = 1_245_184usize;
-    let table = unsafe { windows::Win32::System::Memory::VirtualAlloc(None, slots * 32, windows::Win32::System::Memory::MEM_RESERVE | windows::Win32::System::Memory::MEM_COMMIT, windows::Win32::System::Memory::PAGE_READWRITE) } as usize;
-    assert_ne!(table, 0);
-    let ring = table + (slots - 262_144) * 32;
-    RING_HINTS.lock().unwrap().push(ring as u64);
-    let mut vheap: P = std::ptr::null_mut();
-    let vd = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: slots as u32, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 1 };
-    assert!(unsafe { make_placed(dev, &vd, table, &mut vheap) }.is_ok());
+    let (table, ring, vheap) = view_table(dev);
     assert_eq!(call!(vheap, 9, fn() -> usize,), table, "the game int3s unless the heap starts at its address");
     assert_eq!(call!(vheap, 10, fn() -> u64,), table as u64);
     assert_eq!(call!(dev, 15, fn(u32) -> u32, 0), 32, "view records are the console's 32 bytes");
@@ -477,14 +488,16 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let sdesc = [0x2b0u64, stream.as_ptr() as u64];
     let mut lacking_pipe: P = std::ptr::null_mut();
     assert!(call!(dev, 86, fn(*const [u64; 2], *const GUID, *mut P) -> HRESULT, &sdesc, &NO_IID, &mut lacking_pipe).is_ok());
-    // Made on a worker (later.rs): the game's object is back at once, made a moment later.
-    let t = std::time::Instant::now();
-    while pre(lacking_pipe).pending.load(Acquire) {
-        assert!(t.elapsed().as_secs() < 30, "a pipeline still being made after 30 s");
-        std::thread::yield_now();
-    }
-    assert!(real_of(lacking_pipe).is_null() && pre(lacking_pipe).lacks.get().is_some());
-    assert_eq!(programs::MISSING_PIPELINES.get(), 1);
+    // Recorded (later.rs): the game's object is back at once, made only at its first bind.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(pre(lacking_pipe).pending.load(Acquire), "not made before a list binds it");
+    assert_eq!(programs::MISSING_PIPELINES.get(), 0);
+    // The same description released unbound: never made.
+    let mut unbound: P = std::ptr::null_mut();
+    let forgotten = later::FORGOTTEN.get();
+    assert!(call!(dev, 86, fn(*const [u64; 2], *const GUID, *mut P) -> HRESULT, &sdesc, &NO_IID, &mut unbound).is_ok());
+    assert_eq!(call!(unbound, 2, fn() -> u32,), 0, "released: no hold left");
+    assert_eq!(later::FORGOTTEN.get(), forgotten + 1);
 
     let mut stamp = Box::new(0u64);
     let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
@@ -499,6 +512,19 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     for frame in 1..=2u64 {
         assert!(call!(alloc, 8, fn() -> HRESULT,).is_ok());
         assert!(call!(list, 10, fn(P, P) -> HRESULT, alloc, std::ptr::null_mut()).is_ok());
+        if frame == 1 {
+            // Its first bind (slot 25): made on a worker, at the front.
+            call!(list, 25, fn(P), lacking_pipe);
+            call!(list, 25, fn(P), std::ptr::null_mut());
+            let t = std::time::Instant::now();
+            while pre(lacking_pipe).pending.load(Acquire) {
+                assert!(t.elapsed().as_secs() < 30, "a pipeline still being made 30 s after its bind");
+                std::thread::yield_now();
+            }
+            assert!(real_of(lacking_pipe).is_null() && pre(lacking_pipe).lacks.get().is_some());
+            assert_eq!(programs::MISSING_PIPELINES.get(), 1, "the unbound one was never made");
+            assert_eq!(MADE_AT_BIND.get(), 1);
+        }
         if frame == 2 {
             call!(list, 34, fn(P), root_table);
             call!(list, 36, fn(u32, u64), 0, ring as u64);
@@ -507,8 +533,9 @@ fn the_game_start_runs_through_our_tables_on_warp() {
             let vbv = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: (fake + 0x100) as u64, SizeInBytes: 64, StrideInBytes: 16 };
             call!(list, 48, fn(u32, u32, *const D3D12_VERTEX_BUFFER_VIEW), 0, 1, &vbv);
             assert!(pre(list).draw.lock().unwrap().vbs[0].size == 64);
+            let counts = (draw::DRAW_CONSTANTS.get(), draw::OWN_VIEWS.get());
             draw_constants(list, 7, 7);
-            assert_eq!((draw::DRAW_CONSTANTS.get(), draw::OWN_VIEWS.get()), (1, 1));
+            assert_eq!((draw::DRAW_CONSTANTS.get(), draw::OWN_VIEWS.get()), (counts.0 + 1, counts.1 + 1));
             call!(list, 34, fn(P), root_cbvs);
             call!(list, 36, fn(u32, u64), 0, (ring + 4 * 32) as u64);
             call!(list, 42, fn(u32, u64), 1, (fake + 0x200) as u64);
@@ -1596,5 +1623,323 @@ fn twin_sync_cost_on_the_card() {
             println!("{name}: median {:.4} ms, min {:.4}, max {:.4}", ms[ms.len() / 2], ms[0], ms[ms.len() - 1]);
         }
         rb.Unmap(0, None);
+    }
+}
+
+/// The world's calls the old run made and ours had not (ENGINE-ASKS section 5), each through
+/// gfx's table by its console slot with the game's arguments, on WARP with the debug layer, each
+/// checked by what the card wrote: list slots 14, 26, 28, 29, 30, 37, 39, 43, 45, 51, 61 (every
+/// signature kind), 74, 80, 85, 86, 101, 129, 148; device slot 71; slot 6 of a pipeline and a
+/// root signature.
+#[test]
+fn the_worlds_calls_run_through_our_tables_on_warp() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    let errors_before = debug_errors();
+    use_warp();
+    let _window = hidden_window();
+    let vm: unsafe extern "system" fn(*const u32) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
+    assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let dev12 = device().unwrap();
+    let mut queue: P = std::ptr::null_mut();
+    assert!(call!(dev, 8, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[0u32, 0, 0, 1], &NO_IID, &mut queue).is_ok());
+    let (mut alloc, mut list): (P, P) = (std::ptr::null_mut(), std::ptr::null_mut());
+    assert!(call!(dev, 9, fn(u32, *const GUID, *mut P) -> HRESULT, 0, &NO_IID, &mut alloc).is_ok());
+    assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[0u32, 2, 1, 0], alloc, std::ptr::null_mut(), &NO_IID, &mut list).is_ok());
+    assert!(call!(list, 9, fn() -> HRESULT,).is_ok());
+    let mut fence: P = std::ptr::null_mut();
+    assert!(call!(dev, 36, fn(u64, u32, *const GUID, *mut P) -> HRESULT, 0, 0, &NO_IID, &mut fence).is_ok());
+    let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+    // The game's five signatures (slot 41): Draw, DrawIndexed, Dispatch, DispatchMesh, console 0x69.
+    #[repr(C)]
+    struct Sig(u32, u32, *const [u32; 4], u32);
+    let sigs: Vec<P> = [(16u32, 0u32), (20, 1), (12, 2), (12, 10), (12, 0x69)]
+        .iter()
+        .map(|&(stride, ty)| {
+            let arg = [ty, 0, 0, 0];
+            let mut out: P = std::ptr::null_mut();
+            assert!(call!(dev, 41, fn(*const Sig, P, *const GUID, *mut P) -> HRESULT, &Sig(stride, 1, &arg, 0), std::ptr::null_mut(), &NO_IID, &mut out).is_ok());
+            out
+        })
+        .collect();
+
+    // The game's view table with its ring.
+    let (_, ring, vheap) = view_table(dev);
+    // And a shader-visible sampler heap: every list binds both.
+    let mut sheap: P = std::ptr::null_mut();
+    assert!(call!(dev, 14, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[1u32, 0x80, 1, 0], &NO_IID, &mut sheap).is_ok());
+
+    // One root signature for every program: four constants (b0), a root SRV (t0), a root UAV
+    // (u0), a table of one UAV (u1).
+    let ser: unsafe extern "system" fn(*const D3D12_VERSIONED_ROOT_SIGNATURE_DESC, *mut Option<ID3DBlob>, *mut Option<ID3DBlob>) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12SerializeVersionedRootSignature").unwrap().addr) };
+    let range = D3D12_DESCRIPTOR_RANGE1 { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV, NumDescriptors: 1, BaseShaderRegister: 1, ..Default::default() };
+    let view = |ty, reg| D3D12_ROOT_PARAMETER1 { ParameterType: ty, Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: reg, RegisterSpace: 0, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL };
+    let ps = [
+        D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+        view(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+        view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, Anonymous: D3D12_ROOT_PARAMETER1_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: &range } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+    ];
+    let rs = D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_1, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: 4, pParameters: ps.as_ptr(), ..Default::default() } } };
+    let mut blob: Option<ID3DBlob> = None;
+    assert!(unsafe { ser(&rs, &mut blob, std::ptr::null_mut()) }.is_ok());
+    let blob = blob.unwrap();
+    let mut root: P = std::ptr::null_mut();
+    assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob.GetBufferPointer(), blob.GetBufferSize(), &NO_IID, &mut root).is_ok());
+    let real_root = unsafe { typed::<ID3D12RootSignature>(root) }.clone();
+
+    // The programs: each writes out[c.x + i] = c.y + i (plus t0's first word for compute).
+    // Root constants are read by parameter index in space 901 (roots.rs), as converted programs do.
+    const CS: &str = r#"cbuffer C : register(b0, space901) { uint4 c; } ByteAddressBuffer src : register(t0); RWByteAddressBuffer dst : register(u0); RWByteAddressBuffer tab : register(u1);
+        [numthreads(4, 1, 1)] void main(uint3 t : SV_DispatchThreadID) { dst.Store((c.x + t.x) * 4, c.y + src.Load(0) + t.x); if (t.x == 0) tab.Store(c.x * 4, c.z); }"#;
+    const VS: &str = r#"cbuffer C : register(b0, space901) { uint4 c; } RWByteAddressBuffer dst : register(u0);
+        float4 main(uint v : SV_VertexID) : SV_Position { dst.Store((c.x + v) * 4, c.y + v); return float4(0, 0, 0, 1); }"#;
+    const MS: &str = r#"cbuffer C : register(b0, space901) { uint4 c; } RWByteAddressBuffer dst : register(u0); struct V { float4 p : SV_Position; };
+        [numthreads(1, 1, 1)] [outputtopology("triangle")] void main(uint3 g : SV_GroupID, out vertices V v[1], out indices uint3 i[1]) { SetMeshOutputCounts(1, 1); v[0].p = float4(0, 0, 0, 1); i[0] = uint3(0, 0, 0); dst.Store((c.x + g.x) * 4, c.y + g.x); }"#;
+    let dxc = shader::dxc::Dxc::new().expect("dxc");
+    let (cs, vs, ms) = (dxc.compile(CS, "cs_6_0", &[]).unwrap(), dxc.compile(VS, "vs_6_0", &[]).unwrap(), dxc.compile(MS, "ms_6_5", &[]).unwrap());
+    let bc = |b: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr() as *const c_void, BytecodeLength: b.len() };
+    let rd = || std::mem::ManuallyDrop::new(Some(real_root.clone()));
+    let cd = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: rd(), CS: bc(&cs), ..Default::default() };
+    let cpipe = wrap(Kind::Pipeline, unsafe { dev12.CreateComputePipelineState::<ID3D12PipelineState>(&cd) }.unwrap()) as P;
+    let _ = std::mem::ManuallyDrop::into_inner(cd.pRootSignature);
+    // Its group size as pipeline_made keeps it (DispatchX in threads, slot 80).
+    let [tx, ty, tz] = shader::container::chunk(&cs, b"PSV0").and_then(shader::sig::psv_numthreads).unwrap();
+    assert_eq!([tx, ty, tz], [4, 1, 1]);
+    pre(cpipe).threads.store(tx as u64 | (ty as u64) << 21 | (tz as u64) << 42, Relaxed);
+    let mut blend = D3D12_BLEND_DESC::default();
+    for t in &mut blend.RenderTarget {
+        *t = D3D12_RENDER_TARGET_BLEND_DESC { SrcBlend: D3D12_BLEND_ONE, DestBlend: D3D12_BLEND_ZERO, BlendOp: D3D12_BLEND_OP_ADD, SrcBlendAlpha: D3D12_BLEND_ONE, DestBlendAlpha: D3D12_BLEND_ZERO, BlendOpAlpha: D3D12_BLEND_OP_ADD, LogicOp: D3D12_LOGIC_OP_NOOP, RenderTargetWriteMask: 0xf, ..Default::default() };
+    }
+    let rast = D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() };
+    let gd = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: rd(),
+        VS: bc(&vs),
+        BlendState: blend,
+        SampleMask: u32::MAX,
+        RasterizerState: rast,
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let vpipe = wrap(Kind::Pipeline, unsafe { dev12.CreateGraphicsPipelineState::<ID3D12PipelineState>(&gd) }.unwrap()) as P;
+    let _ = std::mem::ManuallyDrop::into_inner(gd.pRootSignature);
+    #[repr(C, align(8))]
+    struct Sub<T>(i32, T);
+    #[repr(C)]
+    struct MeshStream(Sub<*mut c_void>, Sub<D3D12_SHADER_BYTECODE>, Sub<D3D12_RASTERIZER_DESC>, Sub<D3D12_DEPTH_STENCIL_DESC>, Sub<D3D12_BLEND_DESC>);
+    let mut stream = MeshStream(
+        Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE.0, real_root.as_raw()),
+        Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS.0, bc(&ms)),
+        Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER.0, rast),
+        Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL.0, D3D12_DEPTH_STENCIL_DESC::default()),
+        Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND.0, blend),
+    );
+    let sd = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: std::mem::size_of::<MeshStream>(), pPipelineStateSubobjectStream: &mut stream as *mut _ as *mut c_void };
+    let mpipe = wrap(Kind::Pipeline, unsafe { dev12.cast::<ID3D12Device2>().unwrap().CreatePipelineState::<ID3D12PipelineState>(&sd) }.expect("WARP makes mesh pipelines")) as P;
+
+    // Pipeline and root-signature slot 6: SetName on the real object.
+    for o in [cpipe, root] {
+        assert!(call!(o, 6, fn(PCWSTR) -> HRESULT, w!("world test")).is_ok());
+    }
+    let mut n = 64u32;
+    let mut name = [0u16; 32];
+    assert!(unsafe { typed::<ID3D12PipelineState>(cpipe).GetPrivateData(&WKPDID_D3DDebugObjectNameW, &mut n, Some(name.as_mut_ptr() as *mut c_void)) }.is_ok());
+    assert_eq!(String::from_utf16_lossy(&name[..n as usize / 2]).trim_end_matches('\0'), "world test");
+
+    // The memory: the written buffer and a table's buffer on the card at game addresses,
+    // read-backs, the indirect records, a depth target, query heaps.
+    let buf = |w: u64, f: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: w, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: f, ..Default::default()
+    };
+    let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let out = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf(4096, uav), D3D12_RESOURCE_STATE_COMMON);
+    let tab_desc = buf(256, uav);
+    let tab = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &tab_desc, D3D12_RESOURCE_STATE_COMMON);
+    let (out_va, tab_va) = (call!(out, 11, fn() -> u64,), call!(tab, 11, fn() -> u64,));
+    assert!(mem::home(out_va).is_some() && mem::home(tab_va).is_some());
+    let rb_out = committed(dev, D3D12_HEAP_TYPE_READBACK, &buf(4096, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST);
+    let rb = committed(dev, D3D12_HEAP_TYPE_READBACK, &buf(1 << 16, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST);
+    let args = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf(4096, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_GENERIC_READ);
+    let args_va = 0x5200_0000_0000usize;
+    mem::set_home(args_va, 4096, &real_resource(args).unwrap(), 0);
+    let mut a: *mut u32 = std::ptr::null_mut();
+    assert!(call!(args, 8, fn(u32, *const D3D12_RANGE, *mut *mut u32) -> HRESULT, 0, std::ptr::null(), &mut a).is_ok());
+    let a = unsafe { std::slice::from_raw_parts_mut(a, 1024) };
+    a[0..4].copy_from_slice(&[3, 1, 0, 0]); // Draw at 0
+    a[4..9].copy_from_slice(&[3, 1, 0, 0, 0]); // DrawIndexed at 16
+    a[12..15].copy_from_slice(&[1, 1, 1]); // Dispatch at 48
+    a[16..19].copy_from_slice(&[1, 1, 1]); // DispatchMesh at 64
+    a[20..23].copy_from_slice(&[1, 1, 1]); // console 0x69 at 80
+    a[128..131].copy_from_slice(&[0, 1, 2]); // indices at 512
+    let depth_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_D32_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..Default::default()
+    };
+    let depth = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &depth_desc, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    let mut dsv_heap: P = std::ptr::null_mut();
+    assert!(call!(dev, 14, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[3u32, 4, 0, 0], &NO_IID, &mut dsv_heap).is_ok());
+    let dsv = call!(dsv_heap, 9, fn() -> usize,);
+    call!(dev, 21, fn(P, *const c_void, usize), depth, std::ptr::null(), dsv);
+    let (mut occl, mut stamps): (P, P) = (std::ptr::null_mut(), std::ptr::null_mut());
+    assert!(call!(dev, 39, fn(*const [u32; 3], *const GUID, *mut P) -> HRESULT, &[0u32, 2, 1], &NO_IID, &mut occl).is_ok());
+    assert!(call!(dev, 39, fn(*const [u32; 3], *const GUID, *mut P) -> HRESULT, &[1u32, 2, 1], &NO_IID, &mut stamps).is_ok());
+    // Device slot 71: a raw UAV of the table's buffer made at its game address in the ring.
+    #[repr(C)]
+    struct UavAt(D3D12_UNORDERED_ACCESS_VIEW_DESC, u64);
+    assert_eq!(std::mem::size_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>(), 0x28);
+    let at = UavAt(
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: 64, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW } },
+        },
+        tab_va,
+    );
+    let tab_view = ring + 32 * 100;
+    let uavs_at = UAVS_AT.get();
+    call!(dev, 71, fn(*const D3D12_RESOURCE_DESC, *const UavAt, usize), &tab_desc, &at, tab_view);
+    assert_eq!(UAVS_AT.get(), uavs_at + 1);
+
+    let indirect = |k: usize, off: u64| call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[k], 1, args, off, std::ptr::null_mut(), 0);
+    let submit = |value: u64| {
+        assert!(call!(list, 9, fn() -> HRESULT,).is_ok());
+        let lists = [list];
+        call!(queue, 35, fn(u32, *const P, u64, u32), 1, lists.as_ptr(), 0, 0);
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, value).is_ok());
+    };
+    let wait = |value: u64| {
+        assert!(call!(fence, 9, fn(u64, HANDLE) -> HRESULT, value, event).is_ok());
+        assert_eq!(unsafe { WaitForSingleObject(event, 10_000) }, windows::Win32::Foundation::WAIT_OBJECT_0, "the card finished");
+    };
+    let read = |r: P, words: usize| {
+        let mut p: *mut u32 = std::ptr::null_mut();
+        assert!(call!(r, 8, fn(u32, *const D3D12_RANGE, *mut *mut u32) -> HRESULT, 0, std::ptr::null(), &mut p).is_ok());
+        let v = unsafe { std::slice::from_raw_parts(p, words) }.to_vec();
+        call!(r, 9, fn(u32, *const D3D12_RANGE), 0, std::ptr::null());
+        v
+    };
+    let set = |base: u32, tag: u32| call!(list, 39, fn(u32, u32, *const u32, u32), 0, 2, [base, tag].as_ptr(), 0);
+    let gset = |base: u32, tag: u32| call!(list, 40, fn(u32, u32, *const u32, u32), 0, 2, [base, tag].as_ptr(), 0);
+    let open = || {
+        assert!(call!(alloc, 8, fn() -> HRESULT,).is_ok());
+        assert!(call!(list, 10, fn(P, P) -> HRESULT, alloc, std::ptr::null_mut()).is_ok());
+        call!(list, 32, fn(u32, *const P), 2, [vheap, sheap].as_ptr());
+        call!(list, 33, fn(P), root);
+        call!(list, 34, fn(P), root);
+    };
+    // Compute's bindings: slot 148's list-owned upload read by address as a root SRV (43), a root
+    // UAV (45), the table (35).
+    let compute_binds = |first: u32| {
+        call!(list, 25, fn(P), cpipe);
+        let up = call!(list, 148, fn(u32, u32) -> *mut u8, 16, 256);
+        assert!(!up.is_null());
+        unsafe { *(up as *mut u32) = first };
+        call!(list, 43, fn(u32, u64), 1, up as u64);
+        call!(list, 45, fn(u32, u64), 2, out_va);
+        call!(list, 35, fn(u32, u64), 3, tab_view as u64);
+    };
+
+    open();
+    let b = [transition(out, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS), transition(tab, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)];
+    call!(list, 26, fn(u32, *const [usize; 4]), 2, b.as_ptr());
+    compute_binds(7);
+    // Constants by slots 39 and 37 (c.z, the table's word).
+    set(0, 100);
+    call!(list, 37, fn(u32, u32, u32), 0, 55, 2);
+    call!(list, 14, fn(u32, u32, u32), 1, 1, 1);
+    let thread_dispatches = THREAD_DISPATCHES.get();
+    set(8, 200);
+    call!(list, 80, fn(u32, u32, u32, u32), 6, 1, 1, 0x20);
+    assert_eq!(THREAD_DISPATCHES.get(), thread_dispatches + 1);
+    set(16, 300);
+    call!(list, 80, fn(u32, u32, u32, u32), 1, 1, 1, 0);
+    set(20, 400);
+    indirect(2, 48);
+    set(24, 500);
+    indirect(4, 80);
+    // Graphics: an indirect Draw and DrawIndexed (its index buffer at a game address, slot 47),
+    // a root UAV (46), constants (40).
+    call!(list, 25, fn(P), vpipe);
+    call!(list, 20, fn(D3D_PRIMITIVE_TOPOLOGY), D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    call!(list, 46, fn(u32, u64), 2, out_va);
+    gset(32, 600);
+    indirect(0, 0);
+    let ibv = D3D12_INDEX_BUFFER_VIEW { BufferLocation: (args_va + 512) as u64, SizeInBytes: 12, Format: DXGI_FORMAT_R32_UINT };
+    call!(list, 47, fn(*const D3D12_INDEX_BUFFER_VIEW), &ibv);
+    gset(36, 700);
+    indirect(1, 16);
+    // Mesh: an indirect DispatchMesh and slot 129.
+    call!(list, 25, fn(P), mpipe);
+    gset(40, 800);
+    indirect(3, 64);
+    gset(44, 900);
+    call!(list, 129, fn(u32, u32, u32), 2, 1, 1);
+    // Queries (slots 28, 29, 30) into the read-back.
+    call!(list, 28, fn(P, D3D12_QUERY_TYPE, u32), occl, D3D12_QUERY_TYPE_OCCLUSION, 0);
+    call!(list, 29, fn(P, D3D12_QUERY_TYPE, u32), occl, D3D12_QUERY_TYPE_OCCLUSION, 0);
+    call!(list, 29, fn(P, D3D12_QUERY_TYPE, u32), stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+    call!(list, 30, fn(P, D3D12_QUERY_TYPE, u32, u32, P, u64), occl, D3D12_QUERY_TYPE_OCCLUSION, 0, 1, rb, 32768);
+    call!(list, 30, fn(P, D3D12_QUERY_TYPE, u32, u32, P, u64), stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 1, rb, 32776);
+    // Slot 101 (a console clear bracket): answered 0.
+    assert_eq!(call!(list, 101, fn(u64, u64) -> u64, 1, 0), 0);
+    // A depth clear (slot 51), then the texture read back into a buffer (slot 85).
+    call!(list, 51, fn(usize, D3D12_CLEAR_FLAGS, f32, u8, u32, *const RECT), dsv, D3D12_CLEAR_FLAG_DEPTH, 0.25, 0, 0, std::ptr::null());
+    call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE)].as_ptr());
+    let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    unsafe { dev12.GetCopyableFootprints(&depth_desc, 0, 1, 4096, Some(&mut fp), None, None, None) };
+    #[repr(C)]
+    struct Loc(P, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT);
+    assert_eq!(std::mem::size_of::<Loc>(), std::mem::size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+    let (dst, src) = (Loc(rb, 1, 0, fp), Loc(depth, 0, 0, D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default()));
+    call!(list, 85, fn(*const Loc, u32, u32, u32, *const Loc, *const D3D12_BOX, u32), &dst, 0, 0, 0, &src, std::ptr::null(), 0);
+    // Both buffers back: slot 86 (CopyResource with its trailing word) and slot 15.
+    let b = [transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE), transition(tab, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)];
+    call!(list, 26, fn(u32, *const [usize; 4]), 2, b.as_ptr());
+    call!(list, 86, fn(P, P, u32), rb_out, out, 0);
+    call!(list, 15, fn(P, u64, P, u64, u64), rb, 0, tab, 0, 256);
+    submit(1);
+    wait(1);
+
+    let o = read(rb_out, 64);
+    assert_eq!(o[0..4], [107, 108, 109, 110], "Dispatch, constants by 39 and 37, a list upload read by address");
+    assert_eq!(o[8..16], [207, 208, 209, 210, 211, 212, 213, 214], "DispatchX of 6 threads: 2 groups of 4 (the last runs whole)");
+    assert_eq!(o[16..20], [307, 308, 309, 310], "DispatchX in groups");
+    assert_eq!(o[20..24], [407, 408, 409, 410], "indirect Dispatch");
+    assert_eq!(o[24..28], [507, 508, 509, 510], "indirect console 0x69");
+    assert_eq!(o[32..35], [600, 601, 602], "indirect Draw");
+    assert_eq!(o[36..39], [700, 701, 702], "indirect DrawIndexed");
+    assert_eq!(o[40], 800, "indirect DispatchMesh");
+    assert_eq!(o[44..46], [900, 901], "DispatchMesh (slot 129)");
+    let m = read(rb, 8196);
+    assert_eq!([m[0], m[8], m[16], m[20], m[24]], [55; 5], "the table's UAV made at its address (device 71)");
+    assert_eq!(f32::from_bits(m[1024]), 0.25, "the depth clear read back through slot 85");
+    assert_eq!((m[8192], m[8193]), (0, 0), "an occlusion query over no draws");
+    assert!(m[8194] != 0 || m[8195] != 0, "a timestamp resolved");
+
+    // Slot 74: a list that waits on a memory value; its submit is held until the processor opens it.
+    let gate = Box::new(std::sync::atomic::AtomicU64::new(0));
+    open();
+    call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)].as_ptr());
+    call!(list, 74, fn(usize, u32, u64, u32), gate.as_ptr() as usize, 7, 1, 1);
+    compute_binds(0);
+    set(60, 1000);
+    call!(list, 14, fn(u32, u32, u32), 1, 1, 1);
+    call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)].as_ptr());
+    call!(list, 86, fn(P, P, u32), rb_out, out, 0);
+    submit(2);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(call!(fence, 8, fn() -> u64,) < 2, "held while the gate is shut");
+    gate.store(1, Release);
+    wait(2);
+    assert_eq!(read(rb_out, 64)[60..64], [1000, 1001, 1002, 1003], "run once the gate opened");
+
+    if debug_layer_on() {
+        assert_eq!(debug_errors(), errors_before, "no debug-layer errors");
     }
 }

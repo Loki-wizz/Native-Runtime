@@ -151,9 +151,15 @@ extern "C" fn first_touch(t: &Thunk, ret: usize, regs: &[u64; 4]) -> usize {
             unsafe { SetLastError(if t.method { err } else { 120 }) }; // ERROR_CALL_NOT_IMPLEMENTED
             return answer;
         }
-        // The thunk has unwind information, so the walk goes through it into the caller.
-        log!("  called from {}", crate::crash::callers(10));
-        crate::stop_now(&format!("unwritten import {}!{}", t.dll, t.name));
+        // Not bound: the failure the game handles (a method's E_NOTIMPL; an import's 0 with
+        // ERROR_CALL_NOT_IMPLEMENTED). The thunk has unwind information, so the walk goes
+        // through it into the caller.
+        let callers = crate::crash::callers(10);
+        if crate::go_on(&format!("unwritten import {}!{}", t.dll, t.name)) {
+            log!("  called from {callers}");
+        }
+        unsafe { SetLastError(120) };
+        return if t.method { 0x8000_4001 } else { 0 };
     }
     if t.slot != 0 {
         wr(t.slot, t.target);
@@ -266,7 +272,11 @@ impl Host {
                     },
                     None => (0, Kind::WindowsMissing),
                 },
-                Err(e) => crate::stop_now(&format!("host: map {dll}: {e}")),
+                Err(e) => {
+                    // Not mappable: its imports are unbound (they answer failure when called).
+                    crate::go_on(&format!("host: map {dll}: {e}"));
+                    (0, Kind::WindowsMissing)
+                }
             };
             return match wrapped(dll, name, a) {
                 Some(w) => (w, Kind::Host),
@@ -487,7 +497,8 @@ fn start(m: &'static Module) {
     if m.img.is_dll() && m.img.entry_rva() != 0 {
         let ok = unsafe { std::mem::transmute::<usize, Notice>(m.img.base + m.img.entry_rva() as usize)(m.img.base, 1, 0) };
         if ok == 0 {
-            crate::stop_now(&format!("host: {} refused to start", m.name));
+            // Its start notice said no; the game's own code goes on with it as it is.
+            crate::go_on(&format!("host: {} refused to start", m.name));
         }
     }
     host().as_mut().unwrap().go_live(m);
@@ -568,7 +579,10 @@ fn read_sites() -> Vec<Site> {
     files.sort();
     let mut out = Vec::new();
     for f in files {
-        let text = std::fs::read_to_string(&f).unwrap_or_else(|e| crate::stop_now(&format!("host: sites {}: {e}", f.display())));
+        let text = std::fs::read_to_string(&f).unwrap_or_else(|e| {
+            crate::go_on(&format!("host: sites {}: {e}", f.display()));
+            String::new() // its patches are left out
+        });
         for (i, line) in text.lines().enumerate() {
             let line = line.split('#').next().unwrap().trim();
             if line.is_empty() {
@@ -583,80 +597,92 @@ fn read_sites() -> Vec<Site> {
                 }))(),
                 _ => None,
             };
-            out.push(site.unwrap_or_else(|| crate::stop_now(&format!("host: sites {} line {}: cannot read `{line}`", f.display(), i + 1))));
+            match site {
+                Some(s) => out.push(s),
+                None => {
+                    crate::go_on(&format!("host: sites {} line {}: cannot read `{line}`", f.display(), i + 1));
+                }
+            }
         }
     }
     out
 }
 
-fn check_sites(img: &Image, sites: &[Site]) {
-    for s in sites {
+/// The sites whose bytes are the ones they were written for; any other is left out (unpatched).
+fn check_sites(img: &Image, sites: Vec<Site>) -> Vec<Site> {
+    sites.into_iter().filter(|s| {
         if s.rva + s.len > img.size {
-            crate::stop_now(&format!("host: site {} ({}) lies outside the image", s.name, s.file));
+            crate::go_on(&format!("host: site {} ({}) lies outside the image", s.name, s.file));
+            return false;
         }
         let bytes = unsafe { std::slice::from_raw_parts((img.base + s.rva) as *const u8, s.len) };
         if fnv(bytes) != s.hash {
-            crate::stop_now(&format!("host: site {} ({}) does not match: found {:016x}", s.name, s.file, fnv(bytes)));
+            crate::go_on(&format!("host: site {} ({}) does not match: found {:016x}", s.name, s.file, fnv(bytes)));
+            return false;
         }
-    }
+        true
+    }).collect()
 }
 
 fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
     let mut n = 0;
     for s in sites {
         let Some(with) = s.with.first() else { continue };
-        let site_export = |name: &str| -> usize {
+        let made = (|| -> Result<Vec<u8>, String> {
+        let site_export = |name: &str| -> Result<usize, String> {
             match h.ours.get(&("site.dll".to_string(), name.to_string())) {
-                Some(&a) => a,
-                None => crate::stop_now(&format!("host: site {} ({}) names \"site\" {name}, and no crate hands it over", s.name, s.file)),
+                Some(&a) => Ok(a),
+                None => Err(format!("host: site {} ({}) names \"site\" {name}, and no crate hands it over", s.name, s.file)),
             }
         };
         let at = img.base + s.rva;
-        let call_to = |stub: usize| -> Vec<u8> {
+        let call_to = |stub: usize| -> Result<Vec<u8>, String> {
             let rel = stub as i64 - (at as i64 + 5);
             if rel != rel as i32 as i64 {
-                crate::stop_now(&format!("host: site {}: no stub within reach of a call", s.name));
+                return Err(format!("host: site {}: no stub within reach of a call", s.name));
             }
             let mut b = vec![0xe8];
             b.extend((rel as i32).to_le_bytes());
             b.resize(s.len, 0x90);
-            b
+            Ok(b)
         };
         let bytes: Vec<u8> = if with == "call-hook" {
             // call-hook [export ...]: the hooks run in order after the original.
             let names: Vec<&str> = if s.with.len() > 1 { s.with[1..].iter().map(|x| x.as_str()).collect() } else { vec![s.name.as_str()] };
             if s.len != 5 || rd::<u8>(at) != 0xe8 {
-                crate::stop_now(&format!("host: site {} is not a 5-byte call", s.name));
+                return Err(format!("host: site {} is not a 5-byte call", s.name));
             }
             let target = (at as i64 + 5 + rd::<i32>(at + 1) as i64) as usize;
             let mut info = vec![target, hooks_after as *const () as usize, names.len()];
-            info.extend(names.iter().map(|n| site_export(n)));
+            for n in &names {
+                info.push(site_export(n)?);
+            }
             let info = Box::leak(info.into_boxed_slice()).as_ptr() as u64;
             let mut code = vec![0x49, 0xbb];
             code.extend(info.to_le_bytes());
             code.extend([0xff, 0x25, 0, 0, 0, 0]);
             code.extend((victory_hook_common as *const () as u64).to_le_bytes());
-            call_to(near_stub(img, &code))
+            call_to(near_stub(img, &code))?
         } else if with == "inline-call" {
             // inline-call export reg...: code with no call in it is replaced by a call to the
             // export with up to four of the site's registers as arguments; everything else
             // (all registers, flags, the extended state) is kept.
             let (Some(name), regs) = (s.with.get(1), &s.with[2.min(s.with.len())..]) else {
-                crate::stop_now(&format!("host: site {}: inline-call needs an export name", s.name))
+                return Err(format!("host: site {}: inline-call needs an export name", s.name))
             };
             // The extended state must fit the 4 KiB the stub keeps for it.
             let xsave = std::arch::x86_64::__cpuid_count(0xd, 0).ebx;
             if xsave > 0x1000 {
-                crate::stop_now(&format!("host: this processor's extended state is {xsave} bytes; inline calls keep 4096"));
+                return Err(format!("host: this processor's extended state is {xsave} bytes; inline calls keep 4096"));
             }
             if s.len < 5 || regs.len() > 4 {
-                crate::stop_now(&format!("host: site {}: inline-call needs 5 bytes or more and at most 4 registers", s.name));
+                return Err(format!("host: site {}: inline-call needs 5 bytes or more and at most 4 registers", s.name));
             }
-            let mut info = vec![site_export(name), regs.len()];
+            let mut info = vec![site_export(name)?, regs.len()];
             for r in regs {
                 match SAVED.iter().position(|x| x.eq_ignore_ascii_case(r)) {
                     Some(i) => info.push(i),
-                    None => crate::stop_now(&format!("host: site {}: register {r} is not one of {SAVED:?}", s.name)),
+                    None => return Err(format!("host: site {}: register {r} is not one of {SAVED:?}", s.name)),
                 }
             }
             let info = Box::leak(info.into_boxed_slice()).as_ptr() as u64;
@@ -664,11 +690,11 @@ fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
             code.extend(info.to_le_bytes());
             code.extend([0xff, 0x25, 0, 0, 0, 0]);
             code.extend((victory_inline_common as *const () as u64).to_le_bytes());
-            call_to(near_stub(img, &code))
+            call_to(near_stub(img, &code))?
         } else if with == "jmp" {
-            let to = site_export(&s.name);
+            let to = site_export(&s.name)?;
             if s.len < 14 {
-                crate::stop_now(&format!("host: site {} is {} bytes, a jump needs 14", s.name, s.len));
+                return Err(format!("host: site {} is {} bytes, a jump needs 14", s.name, s.len));
             }
             let mut b = vec![0xcc; s.len];
             b[..6].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
@@ -678,7 +704,17 @@ fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
             let b: Option<Vec<u8>> = (0..with.len()).step_by(2).map(|i| with.get(i..i + 2).and_then(|x| u8::from_str_radix(x, 16).ok())).collect();
             match b {
                 Some(b) if b.len() == s.len => b,
-                _ => crate::stop_now(&format!("host: site {}: replacement is not {} hex bytes", s.name, s.len)),
+                _ => return Err(format!("host: site {}: replacement is not {} hex bytes", s.name, s.len)),
+            }
+        };
+        Ok(bytes)
+        })();
+        // A site that cannot be made is left out: the game's own bytes stay.
+        let bytes = match made {
+            Ok(b) => b,
+            Err(e) => {
+                crate::go_on(&e);
+                continue;
             }
         };
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (img.base + s.rva) as *mut u8, s.len) };
@@ -804,7 +840,9 @@ fn near_stub(img: &Image, code: &[u8]) -> usize {
             at += 0x10000;
         };
         if p == 0 {
-            crate::stop_now("host: no memory near the exe for patch stubs");
+            // No room within a call's reach: the sites that need a stub are left out (call_to).
+            crate::go_on("host: no memory near the exe for patch stubs");
+            return 0;
         }
         *page = (p, 0);
     }
@@ -835,8 +873,7 @@ pub(crate) fn run(tables: &[Exports]) -> ! {
     let exe = paths::exe();
     // The exe's range is reserved before anything else of size is allocated.
     let mut img = map_file(&exe).unwrap_or_else(|e| crate::stop_now(&format!("host: map: {e}")));
-    let sites = read_sites();
-    check_sites(&img, &sites);
+    let sites = check_sites(&img, read_sites());
     let relocs = img.relocate().unwrap_or_else(|e| crate::stop_now(&format!("host: exe: {e}")));
     img.preferred = img.base;
     // Before any thread of ours is made: the swap of TLS slots covers only threads alive now.
@@ -1016,7 +1053,13 @@ fn load_runtime(name: &str, flags: u32) -> Option<usize> {
         } else if let Some(m) = h.mods.iter().find(|m| m.name == dll) {
             Some(m.img.base)
         } else if let Some(path) = Host::is_game_dll(&dll) {
-            Some(h.map_dll(&dll, &path).unwrap_or_else(|e| crate::stop_now(&format!("host: map {dll}: {e}"))).img.base)
+            match h.map_dll(&dll, &path) {
+                Ok(m) => Some(m.img.base),
+                Err(e) => {
+                    crate::go_on(&format!("host: map {dll}: {e}"));
+                    None // not loaded: what LoadLibrary answers
+                }
+            }
         } else {
             None
         }
@@ -1306,7 +1349,7 @@ fn pc_path(p: *const u16) -> (Vec<u16>, bool) {
     if drive && !ours(&s) {
         // Any other drive is one the console names and we have not mapped, or a PC path we
         // never handed out: passing it on could read or write a real drive of the owner's.
-        if crate::listen::gather() != crate::listen::Gather::Stop {
+        if crate::listen::gather() != crate::listen::Gather::Stop || !crate::strict() {
             // A gathering run goes on: counted, the first one logged with its callers, and the
             // path sent under a folder of ours that does not exist, so it is not found (and
             // nothing is created: its parent is missing).

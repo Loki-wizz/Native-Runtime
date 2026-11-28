@@ -187,8 +187,14 @@ pub(crate) unsafe fn map(this: *mut c_void, sub: u32, range: *const D3D12_RANGE,
         host::stop!("gfx: the processor maps a texture's subresource other than 0 (X-478 maps 0 with a byte range)");
     }
     if d.Flags.0 & 7 != 0 {
-        host::log!("gfx: the processor maps the texture at {at:#x}, range {:?}, flags {:#x}", (!range.is_null()).then(|| unsafe { ((*range).Begin, (*range).End) }), d.Flags.0);
-        host::stop!("gfx: the processor maps a texture the GPU writes (its bytes are on the card: a copy back into the console layout is needed)");
+        host::log!("gfx: the processor maps the texture at {at:#x} ({}x{} format {}), range {:?}, flags {:#x}", d.Width, d.Height, d.Format.0, (!range.is_null()).then(|| unsafe { ((*range).Begin, (*range).End) }), d.Flags.0);
+        // Answered with the game's own memory until stream's copy back exists: the game reads
+        // what that memory holds, and the card's texture is left as the GPU wrote it.
+        host::stop!("gfx: the processor maps a texture the GPU writes (its bytes are on the card: a copy back into the console layout is needed)", ());
+        if !out.is_null() {
+            unsafe { *out = at as *mut c_void };
+        }
+        return S_OK;
     }
     let Some((mapped, _)) = PROCESSOR_TEXTURES.get() else {
         host::stop!("gfx: the processor maps a texture and no conversion is registered (stream's on_processor_textures)");
@@ -206,6 +212,9 @@ pub(crate) unsafe fn map(this: *mut c_void, sub: u32, range: *const D3D12_RANGE,
 /// after it, which the once-a-frame conversion takes.
 pub(crate) unsafe fn unmap(this: *mut c_void, _sub: u32, _range: *const D3D12_RANGE) {
     TEXTURE_UNMAPS.hit();
+    if pre(this).game_desc.get().is_some_and(|g| g.0.Flags.0 & 7 != 0) {
+        return; // never handed to stream at its map (above)
+    }
     if let Some((_, f)) = PROCESSOR_TEXTURES.get() {
         f(Some(pre(this).at.load(Relaxed)));
     }
