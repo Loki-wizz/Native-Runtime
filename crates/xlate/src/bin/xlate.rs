@@ -46,6 +46,31 @@ fn main() {
         }
         return;
     }
+    // `xlate dump <shaders.rpf> <dir>`: every container found, a digest seen before included,
+    // as <dir>\<n>.dxbc, with dump.tsv (n, digest, bytes, source, name).
+    if args.get(1).map(String::as_str) == Some("dump") && args.len() == 4 {
+        let r = containers(&args[2], true).and_then(|list| {
+            let dir = std::path::PathBuf::from(&args[3]);
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let t = char::from(9);
+            let mut tsv = format!("n{t}digest{t}bytes{t}source{t}name
+");
+            for (n, (src, name, d)) in list.iter().enumerate() {
+                std::fs::write(dir.join(format!("{n}.dxbc")), d).map_err(|e| e.to_string())?;
+                let digest: String = d[4..20].iter().map(|b| format!("{b:02x}")).collect();
+                tsv += &format!("{n}{t}{digest}{t}{}{t}{src}{t}{name}
+", d.len());
+            }
+            std::fs::write(dir.join("dump.tsv"), tsv).map_err(|e| e.to_string())?;
+            eprintln!("xlate dump: {} containers", list.len());
+            Ok(())
+        });
+        if let Err(e) = r {
+            eprintln!("xlate: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let r = match args.get(1).map(String::as_str) {
         Some("build") if args.len() >= 5 && args[3] == "--out" => {
             let num = |flag: &str, default: u32| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|t| t.parse().ok()).unwrap_or(default);
@@ -120,7 +145,8 @@ fn list(path: &str) -> Result<(), String> {
 }
 
 /// Every distinct container: (where it came from, its name where the archive gives one, its bytes).
-fn containers(rpf: &str) -> Result<Vec<(String, String, Vec<u8>)>, String> {
+/// `all`: every one found, a digest seen before included (`xlate dump`).
+fn containers(rpf: &str, all: bool) -> Result<Vec<(String, String, Vec<u8>)>, String> {
     let sites = Sites::load(&host::paths::sites_dir().join("shader.pack.txt"))?;
     let exe_path = host::paths::exe();
     let exe = Exe::load(&exe_path)?;
@@ -135,15 +161,30 @@ fn containers(rpf: &str) -> Result<Vec<(String, String, Vec<u8>)>, String> {
             continue;
         }
         for (o, d) in shader::container::scan(&data, &wrap) {
-            if seen.insert(d[4..20].to_vec()) {
+            if seen.insert(d[4..20].to_vec()) || all {
                 out.push((format!("{rpf}@entry{i}+{o:#x}"), shader::container::name_before(&data, o).unwrap_or_default(), d));
             }
         }
     }
-    let raw = std::fs::read(&exe_path).map_err(|e| format!("{}: {e}", exe_path.display()))?;
-    for (o, d) in shader::container::scan_raw(&raw) {
-        if seen.insert(d[4..20].to_vec()) {
-            out.push((format!("exe+{o:#x}"), String::new(), d));
+    // The exe's own and the title's libraries' (XboxBvhBuilder.dll's structure builders, which
+    // the game dispatches: 34 of the programs the old layer's run bound came from there).
+    let mut files = vec![exe_path.clone()];
+    if let Some(dir) = exe_path.parent() {
+        let mut dlls: Vec<_> = std::fs::read_dir(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")))
+            .collect();
+        dlls.sort();
+        files.extend(dlls);
+    }
+    for path in files {
+        let raw = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = if path == exe_path { "exe".to_string() } else { path.file_name().unwrap_or_default().to_string_lossy().into_owned() };
+        for (o, d) in shader::container::scan_raw(&raw) {
+            if seen.insert(d[4..20].to_vec()) || all {
+                out.push((format!("{file}+{o:#x}"), String::new(), d));
+            }
         }
     }
     Ok(out)
@@ -203,7 +244,7 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     let out = std::path::PathBuf::from(out);
     let dxil_dir = out.join("dxil");
     std::fs::create_dir_all(&dxil_dir).map_err(|e| e.to_string())?;
-    let list = containers(rpf)?;
+    let list = containers(rpf, false)?;
     eprintln!("xlate: {} distinct containers ({:.0} s)", list.len(), t0.elapsed().as_secs_f64());
     let next = AtomicUsize::new(0);
     // (index row, stage, Ok or the reason)
