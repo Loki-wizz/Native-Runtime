@@ -34,6 +34,9 @@ pub struct GpuHome {
     pub gpu: u64,
     /// Bytes from the address that stay contiguous in this home.
     pub contiguous: u64,
+    /// 0: card memory. Else PC memory the card reads over the bus: 1 + the class of the region
+    /// it lies in (`card_reads` counts the bytes bound there).
+    pub pc: u8,
 }
 
 impl GpuHome {
@@ -78,22 +81,28 @@ struct Entry {
     /// An enclosing home's "are this address's bytes there yet" (stream's tiles), asked at
     /// every lookup that lands in it.
     filled: Option<fn(u64) -> bool>,
+    /// `GpuHome::pc`, read once when the home is set.
+    pc: u8,
 }
 
 impl Entry {
-    fn new(len: usize, r: &ID3D12Resource, offset: u64) -> Entry {
+    fn new(va: usize, len: usize, r: &ID3D12Resource, offset: u64) -> Entry {
         // A texture has no GPU address (asking makes the debug layer warn).
         let buffer = unsafe { r.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
-        Entry { len, res: Res(r.clone()), offset, gpu: if buffer { unsafe { r.GetGPUVirtualAddress() } } else { 0 }, filled: None }
+        // A placed resource answers with its heap's properties; a reserved one fails (tiles on the card).
+        let mut p = D3D12_HEAP_PROPERTIES::default();
+        let pc = unsafe { r.GetHeapProperties(Some(&mut p), None) }.is_ok() && !crate::ledger::local(&p);
+        Entry { len, res: Res(r.clone()), offset, gpu: if buffer { unsafe { r.GetGPUVirtualAddress() } } else { 0 }, filled: None, pc: if pc { pc_class(va) } else { 0 } }
     }
 
-    fn gpu_at(&self, base: usize, va: usize) -> (u64, u64) {
+    fn gpu_at(&self, base: usize, va: usize, bytes: u64) -> (u64, u64) {
         let offset = self.offset + (va - base) as u64;
+        reads(self.pc, bytes, Use::Bind);
         (if self.gpu != 0 { self.gpu + offset } else { 0 }, (base + self.len - va) as u64)
     }
     fn at(&self, base: usize, va: usize) -> GpuHome {
         let offset = self.offset + (va - base) as u64;
-        GpuHome { resource: self.res.0.clone(), offset, gpu: if self.gpu != 0 { self.gpu + offset } else { 0 }, contiguous: (base + self.len - va) as u64 }
+        GpuHome { resource: self.res.0.clone(), offset, gpu: if self.gpu != 0 { self.gpu + offset } else { 0 }, contiguous: (base + self.len - va) as u64, pc: self.pc }
     }
 }
 
@@ -138,23 +147,79 @@ fn slow_bind(what: &'static str, a: Access) {
     SLOW[k.min(31)][a as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The slow-form binds so far, by class: "class reads r, writes w, unknown u; ..." (empty: none).
+/// The slow-form binds so far, by class, and the bytes bound in PC memory the card reads over
+/// the bus (`card_reads`): "class reads r, writes w, unknown u, bound b MB, views v MB; ..."
+/// (empty: none).
 pub fn slow_line() -> String {
     let mut out = Vec::new();
     for (k, c) in SLOW.iter().enumerate() {
         let n: Vec<u64> = c.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect();
-        if n.iter().any(|&x| x > 0) {
-            out.push(format!("{} reads {}, writes {}, unknown {}", crate::class_name(k), n[0], n[1], n[2]));
+        let b: Vec<u64> = READ_BYTES[k].iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        if n.iter().chain(&b).any(|&x| x > 0) {
+            out.push(format!("{} reads {}, writes {}, unknown {}, bound {} MB, views {} MB", crate::class_name(k), n[0], n[1], n[2], b[0] >> 20, b[1] >> 20));
         }
     }
     out.join("; ")
+}
+
+/// What a sized use of a home is, for the bytes the card reads over the bus (`card_reads`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Use {
+    /// Bound for the card's work as it is recorded (vertex and index buffers, root views, copies):
+    /// counted at every bind.
+    Bind,
+    /// A view the game writes into its tables (buffer and constant views): counted at each write;
+    /// a table the game writes once and reads every frame counts once.
+    View,
+}
+
+/// Bytes bound in PC memory by class and use (bind, view).
+static READ_BYTES: [[std::sync::atomic::AtomicU64; 2]; 32] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 32];
+static UNSIZED: host::Counter = host::Counter::new("mem: card binds of PC memory with no size given (root views: bytes not counted)");
+
+/// Bytes counted so far for class `k`: (bound, in views written).
+#[cfg(test)]
+pub(crate) fn read_bytes(k: usize) -> (u64, u64) {
+    (READ_BYTES[k][0].load(std::sync::atomic::Ordering::Relaxed), READ_BYTES[k][1].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The class of PC memory at `va`, as `GpuHome::pc` holds it (1 + the region's class).
+fn pc_class(va: usize) -> u8 {
+    let k = crate::region_at(va).map_or(31, |r| crate::class_index(r.what).min(31));
+    k as u8 + 1
+}
+
+/// The card reads `bytes` of home `h` for `use_` (the bind's declared size, never the home's
+/// width: windows reach to an arena's end). Counted only when `h` is PC memory, by class, on the
+/// meter (per second) and in `slow_line` (the run). An upper bound per bind, not bytes fetched;
+/// reads with no bind (raw addresses in ray walks, mesh programs' buffer reads) are not here.
+pub fn card_reads(h: &GpuHome, bytes: u64, use_: Use) {
+    reads(h.pc, bytes, use_);
+}
+
+fn reads(pc: u8, bytes: u64, use_: Use) {
+    if pc == 0 {
+        return;
+    }
+    if bytes == 0 {
+        UNSIZED.hit();
+        return;
+    }
+    let k = (pc - 1) as usize;
+    READ_BYTES[k][use_ as usize].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    static NAMES: [[std::sync::OnceLock<&'static str>; 2]; 32] = [const { [const { std::sync::OnceLock::new() }; 2] }; 32];
+    let name = NAMES[k][use_ as usize].get_or_init(|| {
+        let what = if use_ == Use::Bind { "bound" } else { "in views written" };
+        Box::leak(format!("mem: bytes the card reads from PC memory, {what}: {}", crate::class_name(k)).into_boxed_str())
+    });
+    host::meter::count(name, bytes, false);
 }
 static OPEN_FAILED: host::Counter = host::Counter::new("mem: PC memory refused as a Direct3D 12 heap");
 
 /// Register `[va, va+len)` as living in `resource` from `offset`. Replaces the homes registered
 /// with `set_home` that overlap it; enclosing homes (`set_outer_home`) stay.
 pub fn set_home(va: usize, len: usize, resource: &ID3D12Resource, offset: u64) {
-    let e = Entry::new(len, resource, offset);
+    let e = Entry::new(va, len, resource, offset);
     let mut gone = Vec::new();
     {
         let mut g = INNER.write().unwrap();
@@ -169,13 +234,13 @@ pub fn set_home(va: usize, len: usize, resource: &ID3D12Resource, offset: u64) {
 /// of `set_home` covers the address (one buffer over a whole window, the pool's heaps). Replaces
 /// enclosing homes it overlaps; homes inside it stay and win.
 pub fn set_outer_home(va: usize, len: usize, resource: &ID3D12Resource, offset: u64) {
-    set_outer(va, Entry::new(len, resource, offset));
+    set_outer(va, Entry::new(va, len, resource, offset));
 }
 
 /// `set_outer_home`, with `filled(address)` saying whether that address's bytes are there
 /// yet: every lookup into it that finds them missing is counted (it reads zeros).
 pub fn set_outer_home_filled(va: usize, len: usize, resource: &ID3D12Resource, offset: u64, filled: fn(u64) -> bool) {
-    set_outer(va, Entry { filled: Some(filled), ..Entry::new(len, resource, offset) });
+    set_outer(va, Entry { filled: Some(filled), ..Entry::new(va, len, resource, offset) });
 }
 
 /// Enclosing homes that overlap one another, set together (stream's window parts, lane E: each
@@ -187,7 +252,7 @@ pub fn set_outer_homes_filled(parts: &[(usize, usize, ID3D12Resource)], filled: 
         let mut g = OUTER.write().unwrap();
         let (keep, gone) = std::mem::take(&mut *g).into_iter().partition(|(b, x)| parts.iter().all(|(va, len, _)| b + x.len <= *va || *b >= va + len));
         *g = keep;
-        g.extend(parts.iter().map(|(va, len, r)| (*va, Entry { filled: Some(filled), ..Entry::new(*len, r, 0) })));
+        g.extend(parts.iter().map(|(va, len, r)| (*va, Entry { filled: Some(filled), ..Entry::new(*va, *len, r, 0) })));
         gone
     };
     drop(gone);
@@ -295,22 +360,25 @@ pub fn home_for(game: u64, access: Access) -> Option<GpuHome> {
 /// address `game` and the bytes contiguous from it, with no resource taken and no call into
 /// Direct3D 12 for a registered home (its address is kept at registration). 0 for a texture's
 /// home. The slow form (PC memory opened for the card) goes through `home_for`, counted there.
-pub fn gpu_at(game: u64, access: Access) -> Option<(u64, u64)> {
+pub fn gpu_at(game: u64, access: Access, bytes: u64) -> Option<(u64, u64)> {
     let va = game as usize;
     if let Some((&b, e)) = INNER.read().unwrap().range(..=va).next_back() {
         if va < b + e.len {
-            return Some(e.gpu_at(b, va));
+            return Some(e.gpu_at(b, va, bytes));
         }
     }
     if let Some(h) = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va < b + e.len).map(|(b, e)| {
         if e.filled.is_some_and(|f| !f(va as u64)) {
             UNFILLED.hit();
         }
-        e.gpu_at(*b, va)
+        e.gpu_at(*b, va, bytes)
     }) {
         return Some(h);
     }
-    home_for(game, access).map(|h| (h.gpu, h.contiguous))
+    home_for(game, access).map(|h| {
+        card_reads(&h, bytes, Use::Bind);
+        (h.gpu, h.contiguous)
+    })
 }
 
 /// The real GPU address the card reads game GPU address `game` at (the shape `rt` asks for).
@@ -318,11 +386,11 @@ pub fn gpu_address(game: u64) -> Option<u64> {
     home(game).map(|h| h.gpu)
 }
 
-fn at(r: &ID3D12Resource, offset: u64, contiguous: u64) -> GpuHome {
+fn at(r: &ID3D12Resource, offset: u64, contiguous: u64, pc: u8) -> GpuHome {
     // No Entry here: dropping one hands its resource to the deferred release (a lookup lets go of nothing).
     let buffer = unsafe { r.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
     let gpu = if buffer { unsafe { r.GetGPUVirtualAddress() } } else { 0 };
-    GpuHome { resource: r.clone(), offset, gpu: if gpu != 0 { gpu + offset } else { 0 }, contiguous }
+    GpuHome { resource: r.clone(), offset, gpu: if gpu != 0 { gpu + offset } else { 0 }, contiguous, pc }
 }
 
 fn find(va: usize, access: Access) -> Option<GpuHome> {
@@ -355,7 +423,7 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
     match region.home {
         Home::Plain | Home::WriteOnlyPool => {
             let r = opened(|h| &mut h.regions, region.base, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(region.base as _) }, region.size as u64, &dev)?;
-            Some(at(&r, (va - region.base) as u64, (region.base + region.size - va) as u64))
+            Some(at(&r, (va - region.base) as u64, (region.base + region.size - va) as u64, pc_class(va)))
         }
         Home::Placeholder | Home::Part => {
             let (sec, off, left) = crate::state().pages.view_at(va)?;
@@ -364,7 +432,7 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
                 (s.pages.section_handle(sec)?, s.pages.section_pages(sec)?)
             };
             let r = opened(|h| &mut h.sections, sec, || unsafe { dev.OpenExistingHeapFromFileMapping::<ID3D12Heap>(handle) }, pages * crate::PAGE as u64, &dev)?;
-            Some(at(&r, off, left as u64))
+            Some(at(&r, off, left as u64, pc_class(va)))
         }
     }
 }
