@@ -703,6 +703,9 @@ struct Pre {
     stamp_pages: Mutex<Vec<(u64, StampPage)>>,
     /// Lists: submissions of this list queued on a worker, not yet given to the real queue.
     queued: AtomicU64,
+    /// Lists: submitted since the last reset (a second submit without a reset runs the same
+    /// recording again).
+    submitted_once: std::sync::atomic::AtomicBool,
     /// Queues: fences this queue waits on before its next execute (`wait_before_next_submits`).
     waits: Mutex<Vec<(ID3D12Fence, u64)>>,
     /// Queues: the timestamps that time each submission (lane A's meter).
@@ -4674,6 +4677,16 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
     let _ours = crate::ours_at(42, "queue_execute");
     host::frames::submitted();
     let game: Vec<usize> = unsafe { std::slice::from_raw_parts(lists, n as usize) }.iter().map(|&l| l as usize).collect();
+    // A measure for the stand-in design (HANDOFF-2026-11-28.md): does the game run a closed list
+    // again without resetting it?
+    static RUN_TWICE: host::Counter = host::Counter::new("gfx: lists executed again without a reset since their last execute (the same recording run twice)");
+    for &l in &game {
+        if pre(l as *mut c_void).submitted_once.swap(true, Relaxed) {
+            if RUN_TWICE.hit() <= 8 {
+                host::log!("gfx: list {:#x} executed again without a reset", l);
+            }
+        }
+    }
     // Each list's own gates (the kit's Wait64BitValueX: the card's front end stops at that point of
     // the list until the memory compares true). Lists BEFORE a gated list go to the queue first: the
     // console has run them when it reaches the wait, and one of them may hold the write another
@@ -5154,6 +5167,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     }
     opened(this);
     let p = pre(this);
+    p.submitted_once.store(false, Relaxed);
     // A reset ends the last recording: submitted (its holds and copies out went to the queue)
     // or discarded.
     p.held.lock().unwrap().clear();
