@@ -1,8 +1,10 @@
 //! The console's rectangle lists (topology 17) on the PC: a generated geometry program takes
-//! each three-vertex triangle and sends out a four-vertex strip, the fourth corner opposite v0 at
-//! v1 + v2 - v0 for the position and every interpolated output (lane X X-652: the plane of the
-//! three vertices; the public AMD rule, inferred). Flat outputs (nointerpolation, integers) are
-//! v0's on all four corners, so both triangles see one provoking value. Its outputs are the vertex
+//! each three-vertex triangle and sends out a four-vertex strip. The corner k is the vertex
+//! opposite the longest edge in screen space (SV_Position xy / w; lane C, as Xenia does, so the
+//! console's vertex order is not assumed; for a rectangle it is the v0 of lane X's X-652 rule),
+//! a and b the diagonal's ends, and the fourth vertex a + b - k for the position and every
+//! interpolated output (the plane of the three vertices). Flat outputs (nointerpolation,
+//! integers) are k's on all four, so both triangles see one provoking value. Its outputs are the vertex
 //! program's own, so the pixel program links unchanged. One per distinct vertex output struct,
 //! keyed by the struct's text.
 
@@ -14,10 +16,13 @@ fn out_fields(vs_hlsl: &str) -> Option<Vec<&str>> {
     Some(body.lines().map(str::trim).filter(|l| !l.is_empty()).collect())
 }
 
-/// FNV-1a 64 of the fields' text: the generated program's key.
+/// The generator's rule, part of every key (a new rule makes new programs, never reuses old ones).
+const RULE: &str = "corner opposite the longest screen edge";
+
+/// FNV-1a 64 of the rule and the fields' text: the generated program's key.
 fn key(fields: &[&str]) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in fields.join("\n").bytes() {
+    for b in RULE.bytes().chain(fields.join("\n").bytes()) {
         h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
     }
     format!("{h:016x}")
@@ -30,6 +35,7 @@ pub fn source(vs_hlsl: &str) -> Option<(String, String)> {
     let fields = out_fields(vs_hlsl)?;
     let mut corner = String::new();
     let mut flat = String::new();
+    let mut pos = None;
     for f in &fields {
         let decl = f.strip_suffix(';')?.split(':').next()?.trim();
         if decl.contains('[') {
@@ -37,15 +43,29 @@ pub fn source(vs_hlsl: &str) -> Option<(String, String)> {
         }
         let words: Vec<&str> = decl.split_whitespace().collect();
         let (name, ty) = (*words.last()?, *words.get(words.len().checked_sub(2)?)?);
+        if f.contains(": SV_Position") {
+            pos = Some(name);
+        }
         let is_flat = words.contains(&"nointerpolation") || ty.starts_with("uint") || ty.starts_with("int") || ty.starts_with("bool");
         if is_flat {
-            flat.push_str(&format!("    a.{name} = v[0].{name}; b.{name} = v[0].{name};\n"));
+            flat.push_str(&format!("    a.{name} = k.{name}; b.{name} = k.{name};\n"));
         } else {
-            corner.push_str(&format!("    d.{name} = v[1].{name} + v[2].{name} - v[0].{name};\n"));
+            corner.push_str(&format!("    d.{name} = a.{name} + b.{name} - k.{name};\n"));
         }
     }
+    let p = pos?;
     let hlsl = format!(
-        "struct V {{\n    {}\n}};\n[maxvertexcount(4)]\nvoid main(triangle V v[3], inout TriangleStream<V> s) {{\n    V a = v[1];\n    V b = v[2];\n    V d = v[0];\n{flat}{corner}    s.Append(v[0]);\n    s.Append(a);\n    s.Append(b);\n    s.Append(d);\n}}\n",
+        "struct V {{\n    {}\n}};\n\
+float2 rect_xy(float4 p) {{ return p.xy / p.w; }}\n\
+[maxvertexcount(4)]\n\
+void main(triangle V v[3], inout TriangleStream<V> s) {{\n\
+    float2 p0 = rect_xy(v[0].{p}), p1 = rect_xy(v[1].{p}), p2 = rect_xy(v[2].{p});\n\
+    float e0 = dot(p2 - p1, p2 - p1), e1 = dot(p0 - p2, p0 - p2), e2 = dot(p1 - p0, p1 - p0);\n\
+    V k = v[0], a = v[1], b = v[2];\n\
+    if (e1 > e0 && e1 >= e2) {{ k = v[1]; a = v[2]; b = v[0]; }}\n\
+    else if (e2 > e0 && e2 > e1) {{ k = v[2]; a = v[0]; b = v[1]; }}\n\
+    V d = k;\n\
+{flat}{corner}    s.Append(k);\n    s.Append(a);\n    s.Append(b);\n    s.Append(d);\n}}\n",
         fields.join("\n    ")
     );
     Some((key(&fields), hlsl))
@@ -57,30 +77,47 @@ mod tests {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    const VS: &str = "struct Out {\n    float4 pos : SV_Position;\n    float4 p0 : ATTR0;\n    nointerpolation float4 pf0 : ATTRFLAT0;\n};\n\
-static const float2 at[3] = { float2(-1, 1), float2(1, 1), float2(-1, -1) };\n\
-static const float2 uv[3] = { float2(0, 0), float2(1, 0), float2(0, 1) };\n\
-Out main(uint vid : SV_VertexID) { Out o = (Out)0; o.pos = float4(at[vid], 0, 1); o.p0 = float4(uv[vid], 0, 1); o.pf0 = float4(vid, 7, 0, 1); return o; }";
+    /// A vertex program drawing the target's top left (the corner), top right and bottom left
+    /// in `order`, with the texture coordinate interpolated and the vertex number flat.
+    fn vs(order: [usize; 3]) -> String {
+        let at = ["float2(-1, 1)", "float2(1, 1)", "float2(-1, -1)"];
+        let uv = ["float2(0, 0)", "float2(1, 0)", "float2(0, 1)"];
+        let pick = |t: [&str; 3]| order.map(|k| t[k]).join(", ");
+        format!("struct Out {{
+    float4 pos : SV_Position;
+    float4 p0 : ATTR0;
+    nointerpolation float4 pf0 : ATTRFLAT0;
+}};
+static const float2 at[3] = {{ {} }};
+static const float2 uv[3] = {{ {} }};
+Out main(uint vid : SV_VertexID) {{ Out o = (Out)0; o.pos = float4(at[vid], 0, 1); o.p0 = float4(uv[vid], 0, 1); o.pf0 = float4(vid, 7, 0, 1); return o; }}", pick(at), pick(uv))
+    }
     const PS: &str = "struct In { float4 pos_ : SV_Position; float4 a0 : ATTR0; nointerpolation float4 af0 : ATTRFLAT0; };\n\
 float4 main(In i) : SV_Target0 { return float4(i.a0.xy, i.af0.xy); }";
 
     #[test]
     fn generated_program_keeps_the_fields() {
-        let (k, g) = super::source(VS).unwrap();
+        let (k, g) = super::source(&vs([0, 1, 2])).unwrap();
         assert_eq!(k.len(), 16);
-        assert!(g.contains("d.pos = v[1].pos + v[2].pos - v[0].pos;") && g.contains("a.pf0 = v[0].pf0;") && !g.contains("d.pf0 ="), "{g}");
+        assert!(g.contains("d.pos = a.pos + b.pos - k.pos;") && g.contains("a.pf0 = k.pf0;") && !g.contains("d.pf0 ="), "{g}");
         assert!(super::source("float4 main() : SV_Target0 { return 0; }").is_none());
     }
 
     /// WARP: three vertices of a rectangle list (top left, top right, bottom left of the whole
     /// target) fill every pixel, with the texture coordinate interpolated over the rectangle and
-    /// the flat value v0's everywhere.
+    /// the flat value the corner's everywhere, whichever place the corner has in the list.
     #[test]
     fn a_rect_list_fills_its_rectangle_on_warp() {
+        fills([0, 1, 2], 0.0);
+        fills([1, 2, 0], 2.0);
+    }
+
+    fn fills(order: [usize; 3], corner_vid: f32) {
         let d = crate::dxc::Dxc::new().unwrap();
         let c = |h: &str, p: &str| d.compile(h, p, crate::lift::DXC_ARGS).unwrap();
-        let (_, gs) = super::source(VS).unwrap();
-        let (vs, gs, ps) = (c(VS, "vs_6_6"), c(&gs, "gs_6_6"), c(PS, "ps_6_6"));
+        let vtext = vs(order);
+        let (_, gs) = super::source(&vtext).unwrap();
+        let (vs, gs, ps) = (c(&vtext, "vs_6_6"), c(&gs, "gs_6_6"), c(PS, "ps_6_6"));
         let w = crate::link::Warp::new().unwrap();
         let dev = &w.dev;
         const N: u32 = 16;
@@ -154,8 +191,8 @@ float4 main(In i) : SV_Target0 { return float4(i.a0.xy, i.af0.xy); }";
                 for x in 0..N {
                     let p = &px[((y * N + x) * 4) as usize..][..4];
                     let (u, v) = ((x as f32 + 0.5) / N as f32, (y as f32 + 0.5) / N as f32);
-                    assert!((p[0] - u).abs() < 1e-4 && (p[1] - v).abs() < 1e-4, "pixel {x},{y}: {p:?}, want uv {u},{v}");
-                    assert_eq!((p[2], p[3]), (0.0, 7.0), "pixel {x},{y}: the flat value is v0's");
+                    assert!((p[0] - u).abs() < 1e-4 && (p[1] - v).abs() < 1e-4, "pixel {x},{y}: {p:?}, want uv {u},{v} ({order:?})");
+                    assert_eq!((p[2], p[3]), (corner_vid, 7.0), "pixel {x},{y}: the flat value is the corner's ({order:?})");
                 }
             }
             rb.Unmap(0, None);
