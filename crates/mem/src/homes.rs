@@ -144,12 +144,14 @@ static OPEN_FAILED: host::Counter = host::Counter::new("mem: PC memory refused a
 /// with `set_home` that overlap it; enclosing homes (`set_outer_home`) stay.
 pub fn set_home(va: usize, len: usize, resource: &ID3D12Resource, offset: u64) {
     let e = Entry::new(len, resource, offset);
-    let mut g = INNER.write().unwrap();
-    let gone: Vec<usize> = g.range(..va + len).rev().take_while(|(&b, x)| b + x.len > va || b >= va).filter(|(&b, x)| b + x.len > va).map(|(&b, _)| b).collect();
-    for b in gone {
-        g.remove(&b);
+    let mut gone = Vec::new();
+    {
+        let mut g = INNER.write().unwrap();
+        let over: Vec<usize> = g.range(..va + len).rev().take_while(|(&b, x)| b + x.len > va || b >= va).filter(|(&b, x)| b + x.len > va).map(|(&b, _)| b).collect();
+        gone.extend(over.into_iter().filter_map(|b| g.remove(&b)));
+        gone.extend(g.insert(va, e));
     }
-    g.insert(va, e);
+    drop(gone); // outside the lock: a dropped home's resource goes to gfx's deferred release
 }
 
 /// Register an enclosing home: `[va, va+len)` lives in `resource` from `offset` wherever no home
@@ -167,26 +169,43 @@ pub fn set_outer_home_filled(va: usize, len: usize, resource: &ID3D12Resource, o
 
 fn set_outer(va: usize, e: Entry) {
     let len = e.len;
-    let mut g = OUTER.write().unwrap();
-    g.retain(|(b, x)| b + x.len <= va || *b >= va + len);
-    g.push((va, e));
+    let gone: Vec<(usize, Entry)> = {
+        let mut g = OUTER.write().unwrap();
+        let (keep, gone) = std::mem::take(&mut *g).into_iter().partition(|(b, x)| b + x.len <= va || *b >= va + len);
+        *g = keep;
+        g.push((va, e));
+        gone
+    };
+    drop(gone);
 }
 
 /// Forget the homes of `set_home` starting inside `[va, va+len)` (an unmap, a release).
 /// Enclosing homes stay: a resource released at a window's first page must not take the
 /// window's home with it (`clear_outer_home` removes one).
 pub fn clear_home(va: usize, len: usize) {
-    INNER.write().unwrap().retain(|&b, _| b < va || b >= va + len);
+    let gone: Vec<Entry> = {
+        let mut g = INNER.write().unwrap();
+        let keys: Vec<usize> = g.range(va..va.saturating_add(len)).map(|(&b, _)| b).collect();
+        keys.into_iter().filter_map(|b| g.remove(&b)).collect()
+    };
+    drop(gone);
 }
 
 /// Forget the enclosing home that starts at `va`.
 pub fn clear_outer_home(va: usize) {
-    OUTER.write().unwrap().retain(|(b, _)| *b != va);
+    let gone: Vec<(usize, Entry)> = {
+        let mut g = OUTER.write().unwrap();
+        let (keep, gone) = std::mem::take(&mut *g).into_iter().partition(|(b, _)| *b != va);
+        *g = keep;
+        gone
+    };
+    drop(gone);
 }
 
 /// Forget the registered home that starts exactly at `va`.
 pub(crate) fn clear_home_at(va: usize) {
-    INNER.write().unwrap().remove(&va);
+    let gone = INNER.write().unwrap().remove(&va);
+    drop(gone);
 }
 
 /// The home of game GPU address `game`, or `None` (counted).
