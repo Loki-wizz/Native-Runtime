@@ -40,7 +40,8 @@ impl Lower<'_> {
         }
         let entry = self.s.entry;
         // (translator lane) VICTORY_RT_COMMIT: no forced flags; opaque geometry is the hardware's.
-        let k = self.s.m.i32(if super::super::rt_commit_here() { 0 } else { FORCE_NON_OPAQUE });
+        // (lane F) A program whose walks are queries: no forced flags either.
+        let k = self.s.m.i32(if super::super::rt_commit_here() || super::super::rt_query_here() { 0 } else { FORCE_NON_OPAQUE });
         let i32t = self.s.t.i32;
         let q = self.s.op(entry, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[k]);
         self.s.flags |= flags::RAYTRACING;
@@ -276,6 +277,71 @@ impl Lower<'_> {
                 outs.push((zero, zero));
             }
             let r = self.end_guarded(gate, &outs);
+            for (n, &v) in r.iter().enumerate() {
+                self.write(inst, Reg::V(dst + n as u8), v, guard);
+            }
+            return Ok(());
+        }
+        // (lane F) The whole walk as one query (`crate::rtverify::query_stubs`): [structure
+        // address 0-1, origin, direction, tmin, extent, mask << 24 | ray flags, far] -> [the
+        // committed distance (the extent on a miss), hit (1/0), far]. Opaque triangles commit as
+        // the hardware's; a non-opaque one facing the ray is not committed and its distance goes
+        // to far (the nearest such), one facing away is committed.
+        if inst.name() == "victory_rt_query" {
+            let c = self.cur;
+            let (low_byte, high_byte) = (k(self, 0xFF), k(self, 0xFFFF_FF00));
+            let lo = self.s.m.bin(c, Bin::And, x[0], high_byte);
+            let hi = self.s.m.bin(c, Bin::And, x[1], low_byte);
+            let (found, heap) = self.rt_lookup(lo, hi);
+            let c = self.cur;
+            let f: Vec<V> = x[2..12].iter().map(|&v| self.as_float(v)).collect();
+            let (extent, far_in) = (f[7], f[9]);
+            let i32t = self.s.t.i32;
+            let (f32t, i1, void) = (self.s.t.f32, self.s.t.i1, self.s.t.void);
+            let (trace, done) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(c, Term::CondBr(found, trace, done));
+            self.cur = trace;
+            let q = self.ray_query();
+            let h = self.s.heap_handle(trace, heap, false, true, (16, 0));
+            let k24 = k(self, 24);
+            let mask = self.s.m.bin(trace, Bin::LShr, x[10], k24);
+            let rflags = self.s.m.bin(trace, Bin::And, x[10], low_byte);
+            self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &[q, h, rflags, mask, f[0], f[1], f[2], f[6], f[3], f[4], f[5], extent]);
+            self.rt_count(super::super::shader::RT_COUNT_TRACES);
+            let trace_end = self.cur;
+            let (head, body, commit, cont, after) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(trace_end, Term::Br(head));
+            let far = self.s.m.phi(head, f32t);
+            let more = self.s.op(head, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[q]);
+            self.s.m.terminate(head, Term::CondBr(more, body, after));
+            let front = self.s.op(body, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 191, &[q]);
+            let t = self.s.op(body, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[q]);
+            let nearer = self.s.m.cmp(body, pred::OLT, t, far);
+            let keep = self.s.m.bin(body, Bin::And, front, nearer);
+            let next_far = self.s.m.select(body, keep, t, far);
+            self.s.m.terminate(body, Term::CondBr(front, cont, commit));
+            self.s.op(commit, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[q]);
+            self.s.m.terminate(commit, Term::Br(cont));
+            self.s.m.terminate(cont, Term::Br(head));
+            self.s.m.set_phi(far, vec![(far_in, trace_end), (next_far, cont)]);
+            let status = self.s.op(after, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[q]);
+            let one = k(self, 1);
+            let hit = self.s.m.cmp(after, pred::EQ, status, one);
+            let ct = self.s.op(after, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[q]);
+            let t_out = self.s.m.select(after, hit, ct, extent);
+            let hit = self.s.m.cast(after, super::Cast::ZExt, hit, i32t);
+            self.s.m.terminate(after, Term::Br(done));
+            self.cur = done;
+            let mut out = Vec::new();
+            for (inside, outside) in [(t_out, extent), (far, far_in)] {
+                let v = self.s.m.phi(done, f32t);
+                self.s.m.set_phi(v, vec![(inside, after), (outside, c)]);
+                out.push(v);
+            }
+            let h = self.s.m.phi(done, i32t);
+            self.s.m.set_phi(h, vec![(hit, after), (zero, c)]);
+            let (t_bits, far_bits) = (self.as_int(out[0]), self.as_int(out[1]));
+            let r = self.end_guarded(gate, &[(t_bits, zero), (h, zero), (far_bits, zero)]);
             for (n, &v) in r.iter().enumerate() {
                 self.write(inst, Reg::V(dst + n as u8), v, guard);
             }

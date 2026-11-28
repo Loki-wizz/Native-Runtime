@@ -521,6 +521,18 @@ mod tests {
                 }
             }
         }
+        // WALK_CODE=<raw code file>: the same for code from elsewhere (a container's program):
+        // its sites, and each walk region with its set-up and outputs.
+        if let Ok(path) = std::env::var("WALK_CODE") {
+            let code = crate::isa::decode(&std::fs::read(&path).unwrap()).unwrap();
+            for s in sites(&code) {
+                println!("site {s:x?}");
+            }
+            for r in opaque_ranges(&code) {
+                let st = setup_start(&code, r.0);
+                println!("region {:#x}-{:#x} set-up {st:x?} outputs {:?}", r.0, r.1, region_outputs(&code, r).iter().map(|&x| emit::name(x)).collect::<Vec<_>>());
+            }
+        }
         // WALK_SITES=<key>: each site as `sites` finds it.
         if let Ok(ks) = std::env::var("WALK_SITES") {
             for (k, code) in walk_programs().into_iter().filter(|(x, _)| ks.split(',').any(|k| k == x)) {

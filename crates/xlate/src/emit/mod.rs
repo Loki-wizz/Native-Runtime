@@ -269,6 +269,35 @@ pub(crate) fn rt_commit_here() -> bool {
     COMMIT_HERE.get()
 }
 
+thread_local! {
+    /// (lane F) The program being translated on this thread has walks replaced by queries.
+    static QUERY_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// (lane F) Whether the program being translated on this thread has walks replaced by queries.
+pub(crate) fn rt_query_here() -> bool {
+    QUERY_HERE.get()
+}
+
+struct QueryHere(bool);
+impl Drop for QueryHere {
+    fn drop(&mut self) {
+        QUERY_HERE.set(self.0);
+    }
+}
+
+/// (lane F) `VICTORY_RT_QUERY_PLANS=<file>`: the walks to replace by one ray query each
+/// ([`crate::rtverify::QueryPlan`]), by program hash (game facts: outside the tree).
+fn rt_query_plans() -> &'static [crate::rtverify::QueryPlan] {
+    static P: std::sync::OnceLock<Vec<crate::rtverify::QueryPlan>> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        std::env::var_os("VICTORY_RT_QUERY_PLANS")
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .map(|t| crate::rtverify::QueryPlan::parse(&t).unwrap_or_else(|e| panic!("VICTORY_RT_QUERY_PLANS: {e}")))
+            .unwrap_or_default()
+    })
+}
+
 /// Tests: lower as [`rt_commit_here`] would have it.
 #[cfg(test)]
 pub(crate) fn set_commit_here(on: bool) {
@@ -935,6 +964,16 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
     }
     let _commit_here = CommitHere(COMMIT_HERE.replace(commit));
+    // (lane F) Walks replaced by one ray query each, where this program has plans.
+    let plans: Vec<crate::rtverify::QueryPlan> = rt_query_plans().iter().filter(|p| hash.as_str().starts_with(&p.program)).cloned().collect();
+    let mut query = false;
+    if !plans.is_empty() && !commit {
+        let r = crate::rtverify::query_stubs(&native.code, native.wave64, native.vgprs, &plans)?;
+        native.code = r.code;
+        native.vgprs = r.vgprs;
+        query = r.sites > 0;
+    }
+    let _query_here = QueryHere(QUERY_HERE.replace(query));
     // `VICTORY_RT_LOOP_CAP`: traversal loops that only stop at 2^32 steps stop at the title's
     // own 65,535, as their sibling loops do ([`rt_loop_cap`]).
     let capped = if rt_loop_cap() { loop_cap_patch(&mut native.code) } else { Vec::new() };

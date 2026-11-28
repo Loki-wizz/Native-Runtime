@@ -30,6 +30,10 @@ const REDIRECT: u32 = 0xF0;
 const CHECK: u32 = 0xF1;
 /// (translator lane) `victory_rt_trace`: [`trace_stubs`].
 const TRACE: u32 = 0xF2;
+/// (lane F) The whole walk as one query ([`query_stubs`]).
+const QUERY: u32 = 0xF3;
+/// `s_mov_b32` (SOP1) with the destination and source fields 0.
+const S_MOV_B32: u32 = 0xBE80_0300;
 
 pub struct Rewritten {
     pub code: Vec<u8>,
@@ -273,6 +277,156 @@ pub fn trace_stubs(orig: &[u8], code: &[u8], wave64: bool, vgprs: u16) -> Result
         skipped: Vec::new(),
     }))
 }
+
+/// (lane F) One walk replaced by one ray query: where its loop starts and where it leaves to,
+/// the registers its code reads after it, and the ray's. A plan line (hex offsets; registers
+/// `s<n>` / `v<n>`):
+///
+/// `<program hash prefix> <loop first>-<exit> va=s<n> origin=v,v,v dir=v,v,v extent=v<n>
+///  [tmin=v<n>] mask=<hex> closest|first [hit=v<n>] [far=v<n>] [zero=s<n>,..]`
+///
+/// `va`: an SGPR pair holding the structure's title address at the loop's entry; `exit`: the
+/// one place the walk leaves to (the instruction after its last back edge); `zero`: lane masks
+/// the walk hands on that are 0 for every thread after it (its active mask; the iteration
+/// limit, assumed never reached).
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueryPlan {
+    pub program: String,
+    pub first: usize,
+    pub exit: usize,
+    pub va: u32,
+    pub origin: [u32; 3],
+    pub dir: [u32; 3],
+    pub extent: u32,
+    pub tmin: Option<u32>,
+    pub mask: u8,
+    pub closest: bool,
+    pub hit: Option<u32>,
+    pub far: Option<u32>,
+    pub zero: Vec<u32>,
+}
+
+impl QueryPlan {
+    pub fn parse(text: &str) -> Result<Vec<QueryPlan>, String> {
+        let hex = |x: &str| usize::from_str_radix(x.trim_start_matches("0x"), 16).map_err(|e| format!("{x}: {e}"));
+        let reg = |x: &str, k: char| -> Result<u32, String> { x.strip_prefix(k).and_then(|n| n.parse().ok()).ok_or(format!("register {x}")) };
+        let three = |x: &str| -> Result<[u32; 3], String> {
+            let v: Vec<u32> = x.split(',').map(|r| reg(r, 'v')).collect::<Result<_, _>>()?;
+            v.try_into().map_err(|_| format!("three registers: {x}"))
+        };
+        text.lines()
+            .map(|l| l.split('#').next().unwrap().trim())
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                let mut w = l.split_whitespace();
+                let program = w.next().unwrap().to_string();
+                let (a, b) = w.next().and_then(|r| r.split_once('-')).ok_or(format!("range: {l}"))?;
+                let mut p = QueryPlan { program, first: hex(a)?, exit: hex(b)?, va: 0, origin: [0; 3], dir: [0; 3], extent: 0, tmin: None, mask: 0xFF, closest: true, hit: None, far: None, zero: Vec::new() };
+                let mut va = None;
+                for f in w {
+                    match f.split_once('=') {
+                        Some(("va", r)) => va = Some(reg(r, 's')?),
+                        Some(("origin", r)) => p.origin = three(r)?,
+                        Some(("dir", r)) => p.dir = three(r)?,
+                        Some(("extent", r)) => p.extent = reg(r, 'v')?,
+                        Some(("tmin", r)) => p.tmin = Some(reg(r, 'v')?),
+                        Some(("mask", m)) => p.mask = u8::from_str_radix(m.trim_start_matches("0x"), 16).map_err(|e| format!("mask {m}: {e}"))?,
+                        Some(("hit", r)) => p.hit = Some(reg(r, 'v')?),
+                        Some(("far", r)) => p.far = Some(reg(r, 'v')?),
+                        Some(("zero", r)) => p.zero = r.split(',').map(|x| reg(x, 's')).collect::<Result<_, _>>()?,
+                        None if f == "closest" => p.closest = true,
+                        None if f == "first" => p.closest = false,
+                        _ => return Err(format!("field {f}")),
+                    }
+                }
+                p.va = va.ok_or(format!("no va: {l}"))?;
+                Ok(p)
+            })
+            .collect()
+    }
+}
+
+/// (lane F) Each planned walk replaced by one ray query: the instruction falling into its loop
+/// (or the branch into a rotated loop) goes to a stub that runs it (not the branch), then
+/// `victory_rt_query` on the structure's address, the ray, tmin, extent, mask and flags and the
+/// far distance, moves the committed distance, hit and far to the walk's own registers, zeroes
+/// the lane masks the plan names, and branches to the walk's exit: the loop is never entered.
+/// Eight VGPRs past the program's own. Refused, and why, unless every plan fits.
+pub fn query_stubs(code: &[u8], wave64: bool, vgprs: u16, plans: &[QueryPlan]) -> Result<Rewritten, ShaderError> {
+    let refuse = |what: &'static str| Err(ShaderError::Unsupported { offset: 0, what });
+    if wave64 || u32::from(vgprs) + 8 > 256 {
+        return refuse("a walk query in wave64 code or without 8 VGPRs to spare");
+    }
+    let list = gfx10::decode(code)?;
+    let at = |off: usize| list.partition_point(|i| i.offset < off);
+    let mut jumps: Vec<(usize, usize)> = Vec::new();
+    for inst in &list {
+        if let Flow::Jump(t) | Flow::Branch(t) = gfx10::control(inst, code.len(), |a| list[..at(a)].last())? {
+            jumps.push((inst.offset, t));
+        }
+    }
+    let mut words: Vec<u32> = code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let mut asm = Asm { base: code.len(), words: Vec::new(), fixups: Vec::new(), labels: Vec::new(), far: false };
+    let tmp = u32::from(vgprs);
+    for p in plans {
+        let k = at(p.first);
+        if k == 0 || list.get(k).is_none_or(|i| i.offset != p.first) {
+            return refuse("a walk query's loop not on an instruction");
+        }
+        // The way in: the instruction before the loop, or the branch there into a rotated loop.
+        let before = &list[k - 1];
+        let into_loop = before.name() == Some("s_branch") && jumps.iter().any(|j| j.0 == before.offset && j.1 >= p.first && j.1 < p.exit);
+        if jumps.iter().any(|&(from, t)| t >= p.first && t < p.exit && (from < p.first || from >= p.exit) && from != before.offset) {
+            return refuse("a walk query's loop entered from elsewhere");
+        }
+        if jumps.iter().any(|&(from, t)| from >= p.first && from < p.exit && (t < p.first || t > p.exit)) {
+            return refuse("a walk query's loop left other than to its exit");
+        }
+        let n = before.name().unwrap_or("");
+        if !into_loop && (is_sopp_branch(before) || n.starts_with("s_getpc") || n.starts_with("s_setpc") || n == "s_endpgm" || n.starts_with("victory_") || before.words.len() > 2) {
+            return refuse("the instruction before a walk query's loop cannot move");
+        }
+        let s = asm.here();
+        if !into_loop {
+            asm.words.extend(&before.words);
+        }
+        asm.words.push(v_mov(tmp, p.va));
+        asm.words.push(v_mov(tmp + 1, p.va + 1));
+        asm.words.push(v_mov(tmp + 2, p.tmin.map_or(128, |r| 256 + r)));
+        // RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH (4) for a first-hit walk.
+        asm.words.push(v_mov(tmp + 3, 0xFF));
+        asm.words.push(u32::from(p.mask) << 24 | if p.closest { 0 } else { 4 });
+        // The far distance in: the walk's register, else 0 (unused).
+        asm.words.push(v_mov(tmp + 4, p.far.map_or(128, |r| 256 + r)));
+        let mut a = vec![tmp, tmp + 1];
+        a.extend(p.origin.iter().chain(&p.dir).copied());
+        a.extend([tmp + 2, p.extent, tmp + 3, tmp + 4]);
+        asm.words.extend(pseudo(QUERY, tmp + 5, 0x7, &a, 0));
+        asm.words.push(v_mov(p.extent, 256 + tmp + 5));
+        if let Some(h) = p.hit {
+            asm.words.push(v_mov(h, 256 + tmp + 6));
+        }
+        if let Some(f) = p.far {
+            asm.words.push(v_mov(f, 256 + tmp + 7));
+        }
+        for &z in &p.zero {
+            asm.words.push(S_MOV_B32 | z << 16 | 128);
+        }
+        asm.branch_at(S_BRANCH, p.exit);
+        let w0 = before.offset / 4;
+        let simm = (s as i64 - (before.offset as i64 + 4)) / 4;
+        if !(i64::from(i16::MIN)..=i64::from(i16::MAX)).contains(&simm) || asm.far {
+            return refuse("a walk query's stub too far for a branch");
+        }
+        words[w0] = sopp(S_BRANCH, simm as i32);
+        for w in &mut words[w0 + 1..w0 + before.words.len()] {
+            *w = S_NOP;
+        }
+    }
+    words.extend(asm.finish());
+    Ok(Rewritten { code: words.iter().flat_map(|w| w.to_le_bytes()).collect(), vgprs: vgprs + 8, sites: plans.len(), skipped: Vec::new() })
+}
+
 
 /// Rewrites `code` for verify mode; sites it cannot make safe stay as they are.
 pub fn rewrite(code: &[u8], wave64: bool, vgprs: u16) -> Result<Rewritten, ShaderError> {

@@ -1176,6 +1176,8 @@ pub(super) const MIMG: &[(u16, &str)] = &[
     (0x0f1, "victory_rt_check"),
     // (translator lane) option 2: the walk's trace at its entry (`crate::rtverify::trace_stubs`).
     (0x0f2, "victory_rt_trace"),
+    // (lane F) the whole walk as one ray query (`crate::rtverify::query_stubs`).
+    (0x0f3, "victory_rt_query"),
 ];
 
 pub(super) const FLAT: &[(u16, &str)] = &[
