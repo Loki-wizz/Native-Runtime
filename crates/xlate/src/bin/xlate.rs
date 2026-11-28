@@ -72,7 +72,10 @@ fn main() {
     }
     // `xlate cachefiles <container.dxbc> <cache shader folder>`: `xlate::cache_files` with that
     // cache's marker, each file compared with the cache's own (the game process's check).
-    if args.get(1).map(String::as_str) == Some("cachefiles") && args.len() == 4 {
+    // `xlate cachefiles <container> <cache folder> [--write]`: the files `cache_files` makes for
+    // it, compared with the cache's; with --write, written there and its list lines appended.
+    if args.get(1).map(String::as_str) == Some("cachefiles") && (args.len() == 4 || args.len() == 5 && args[4] == "--write") {
+        let write = args.len() == 5;
         let dir = std::path::PathBuf::from(&args[3]);
         let r = std::fs::read(&args[2]).map_err(|e| e.to_string()).and_then(|c| {
             let index = std::fs::read_to_string(dir.join("index.tsv")).map_err(|e| e.to_string())?;
@@ -82,6 +85,20 @@ fn main() {
             for (path, bytes) in &files {
                 if path.ends_with(".tsv") {
                     print!("{path}: {}", String::from_utf8_lossy(bytes));
+                    if write {
+                        use std::io::Write;
+                        std::fs::OpenOptions::new().append(true).open(dir.join(path)).and_then(|mut f| f.write_all(bytes)).map_err(|e| e.to_string())?;
+                    }
+                    continue;
+                }
+                if write {
+                    match std::fs::read(dir.join(path)) {
+                        Ok(b) if &b == bytes => continue, // (a rectangle stage two programs share)
+                        Ok(_) => return Err(format!("{path} is in the cache already, other bytes")),
+                        Err(_) => {}
+                    }
+                    std::fs::write(dir.join(path), bytes).map_err(|e| e.to_string())?;
+                    println!("{path}: {} bytes, written", bytes.len());
                     continue;
                 }
                 let same = std::fs::read(dir.join(path)).is_ok_and(|b| &b == bytes);
