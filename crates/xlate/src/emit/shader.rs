@@ -493,6 +493,13 @@ pub const USER_FP16_TARGETS: u32 = 0x10e;
 /// all of every group). Asked for by the thread-count form of a compute program
 /// ([`thread_count`]), whose threads past the counts are not launched.
 pub const USER_DISPATCH_THREADS: u32 = 0x10f;
+/// (lane G, with lane C's gfx) `RootType::Other` code of a user-data dword the host sets at a
+/// bind, one for each title root view the program reads or writes (the metadata's `slot`: its
+/// root parameter): the bytes from the view's bound address to the end of the memory behind it
+/// (0: none; the host then binds the view at 16 zero bytes of its own). A load through the view
+/// past them reads 0, a store or atomic is dropped ([`Shader::root_limit`]): no program reaches
+/// memory a root view does not cover, whatever its data.
+pub const USER_ROOT_LIMIT: u32 = 0x110;
 
 thread_local! {
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -807,6 +814,10 @@ pub(crate) struct Shader {
     /// (lane G) The remainder ([`SLOT_REMAINDERS`]) of each raw view handle made from a title
     /// descriptor, which [`Self::op`] adds to its raw accesses' byte offsets.
     pub raw_rem: std::collections::HashMap<V, V>,
+    /// (lane G) The bytes behind each title root view handle ([`USER_ROOT_LIMIT`]): loads
+    /// through it past them read 0 ([`Self::op`]), stores and atomics are guarded by the
+    /// lowering ([`Self::in_limit`]).
+    pub root_limit: std::collections::HashMap<V, V>,
     /// [`page_marks`]: the shader's own view heap index of each buffer view handle made from a
     /// descriptor; of those, the handles stores or atomics take, and the handles whose
     /// writes were marked.
@@ -898,6 +909,7 @@ impl Shader {
             written_table_uavs: Vec::new(),
             handle_entry: std::collections::HashMap::new(),
             raw_rem: std::collections::HashMap::new(),
+            root_limit: std::collections::HashMap::new(),
             view_index: std::collections::HashMap::new(),
             view_written: std::collections::HashSet::new(),
             view_marked: std::collections::HashSet::new(),
@@ -959,6 +971,36 @@ impl Shader {
             }
             _ => args,
         };
+        // (lane G) A load through a title root view: within the bytes behind it, or 0 (read at
+        // the view's first byte, which the host keeps readable, and dropped).
+        if opcode == 139
+            && let Some(&limit) = args.first().and_then(|h| self.root_limit.get(h))
+            && let Some(mask) = args.get(3).and_then(|&m| self.m.int_value(m))
+        {
+            let bytes = 4 * (mask as u32 & 0xF).count_ones().max(1);
+            let ok = self.in_limit(block, args[1], bytes, limit);
+            let zero = self.m.i32(0);
+            let mut a = args.to_vec();
+            a[1] = self.m.select(block, ok, a[1], zero);
+            let limit_key = self.root_limit.remove(&a[0]);
+            let r = self.op(block, name, attr, ret, opcode, &a);
+            if let Some(l) = limit_key {
+                self.root_limit.insert(a[0], l);
+            }
+            let fields: Vec<V> = (0..5)
+                .map(|i| {
+                    let x = self.m.extract(block, r, i);
+                    if i == 4 {
+                        return x;
+                    }
+                    // (every raw load here is `rawBufferLoad.f32`)
+                    let z = self.m.f32(0);
+                    self.m.select(block, ok, x, z)
+                })
+                .collect();
+            self.m.fold(r, fields);
+            return r;
+        }
         if self.mesh_twin && matches!(opcode, 168 | 169 | 171 | 172) {
             return self.twin_store(block, name, opcode, args);
         }
@@ -1015,6 +1057,17 @@ impl Shader {
         let mut all = vec![self.m.i32(opcode)];
         all.extend(args);
         self.m.call(block, f, all)
+    }
+
+    /// (lane G) Whether `bytes` bytes at byte `at` lie within `limit` bytes: `at` below
+    /// `limit - (bytes - 1)`, none where `limit` is less than `bytes`.
+    pub fn in_limit(&mut self, block: usize, at: V, bytes: u32, limit: V) -> V {
+        use super::bitcode::{Bin, pred};
+        let (k, less, zero) = (self.m.i32(bytes), self.m.i32(bytes - 1), self.m.i32(0));
+        let short = self.m.cmp(block, pred::IULT, limit, k);
+        let room = self.m.bin(block, Bin::Sub, limit, less);
+        let room = self.m.select(block, short, zero, room);
+        self.m.cmp(block, pred::IULT, at, room)
     }
 
     /// The handle of the user-data constant buffer, made in the entry block.
