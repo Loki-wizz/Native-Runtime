@@ -554,6 +554,8 @@ mod tests {
         // the registers it computes are read only by the set-up and the loop, and no LDS read
         // outside the walk loops reaches the stack's bytes.
         let (mut outside_progs, mut unproven_lds_progs) = (BTreeSet::new(), BTreeSet::new());
+        // Per program, its set-ups' offsets, and those whose proof fails (named on a drift).
+        let (mut setups_of, mut lost): (BTreeMap<String, Vec<String>>, Vec<String>) = (BTreeMap::new(), vec![]);
         for (key, code) in &progs {
             let succ = successors(code);
             let pred = predecessors(&succ);
@@ -577,8 +579,11 @@ mod tests {
                 }
                 *ev.entry("set-ups (sentinel stores before a walk loop)").or_default() += 1;
                 let (_, alone) = setup(code, &succ, &pred, &loops, k);
+                setups_of.entry(key.clone()).or_default().push(format!("{:#x}", i.off));
                 if alone {
                     *ev.entry("set-ups whose registers are read only by the set-up and the walk loops").or_default() += 1;
+                } else {
+                    lost.push(format!("{key} set-up at {:#x}", i.off));
                 }
             }
             // LDS reads outside the walk loops, and whether their address is a constant past the stack.
@@ -602,7 +607,7 @@ mod tests {
                 }
             }
         }
-        eprintln!("programs using 26, 28 or 90 outside every walk region: {} {outside_progs:?}", outside_progs.len());
+        eprintln!("programs using 13, 14 or 45 outside every walk region: {} {outside_progs:?}", outside_progs.len());
         eprintln!("programs with an LDS read outside the walk loops not proven apart from the stack: {} {unproven_lds_progs:?}", unproven_lds_progs.len());
         for (k, v) in &ev {
             eprintln!("{k}: {v}");
@@ -639,15 +644,16 @@ mod tests {
         // Stack discipline: per site three pushes and one pop at one shared offset.
         assert_eq!((e("walk loops"), e("walk loops with 3 op 13 and 1 op 45 per site, 3 op 14 per wave-uniform site"), e("walk loops whose op 13 and op 45 share one offset")), (397, 397, 397));
         // Decision 1: the set-ups and what they prove.
-        assert_eq!((e("set-ups (sentinel stores before a walk loop)"), e("set-ups whose registers are read only by the set-up and the walk loops")), (78, 78));
-        assert_eq!((e("LDS reads outside walk loops proven past the stack"), e("LDS reads outside walk loops not proven apart from the stack"), unproven_lds_progs.len()), (9, 13, 4));
+        assert_eq!((e("set-ups (sentinel stores before a walk loop)"), e("set-ups whose registers are read only by the set-up and the walk loops")), (78, 78), "set-ups that lost their proof: {lost:#?}
+set-ups per program: {setups_of:#?}");
+        assert_eq!((e("LDS reads outside walk loops proven past the stack"), e("LDS reads outside walk loops not proven apart from the stack"), unproven_lds_progs.len()), (9, 13, 4), "programs with an unproven LDS read: {unproven_lds_progs:?} (LDS_WHY=1 names each read)");
         // Stack geometry, derived per push and pop from its address's producers.
         assert_eq!((e("stack addresses pointer & 0x3fc"), e("stack addresses bfe(state, 2, w) << 2"), e("stack addresses of another form")), (1276, 312, 0));
         // The regions lane A builds: loop span plus set-up offsets, from the public function.
         let setups: Vec<_> = progs.iter().flat_map(|(_, c)| walk_setups(c)).collect();
-        assert_eq!((setups.len(), setups.iter().filter(|s| !s.1.is_empty()).count(), setups.iter().filter(|s| !s.1.is_empty() && s.2).count()), (397, 78, 78));
+        assert_eq!((setups.len(), setups.iter().filter(|s| !s.1.is_empty()).count(), setups.iter().filter(|s| !s.1.is_empty() && s.2).count()), (397, 78, 78), "regions with a set-up whose proof fails: {:#x?}", setups.iter().filter(|s| !s.1.is_empty() && !s.2).map(|s| (s.0, &s.1)).collect::<Vec<_>>());
         // Decision 3: uses outside every region, refused by name until understood.
-        assert_eq!((e("uses of 13, 14, 45 outside every walk region (loop and set-up)"), outside_progs.len()), (16, 8));
+        assert_eq!((e("uses of 13, 14, 45 outside every walk region (loop and set-up)"), outside_progs.len()), (16, 8), "programs with uses outside every region: {outside_progs:?}");
 
     }
 }

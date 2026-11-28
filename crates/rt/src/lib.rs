@@ -16,7 +16,7 @@ pub mod builder;
 pub use builder::{BatchedDesc2, Builder, GeometryEntry, Home, INSTANCE_ENTRY};
 
 static CURRENT: AtomicPtr<Mutex<Builder>> = AtomicPtr::new(std::ptr::null_mut());
-static KNOBS: host::Counter = host::Counter::new("rt: console builder knob (64-bit Morton codes) with no PC meaning");
+static KNOBS: host::Counter = host::Counter::new("rt: build option with no Direct3D 12 counterpart (64-bit Morton codes)");
 static SHORT_HOME: host::Counter = host::Counter::new("rt: home shorter than the range a build reads");
 
 /// `bytes` bytes at game GPU address `game`, where the card reads them (`mem`'s home).
@@ -57,8 +57,8 @@ unsafe fn list(p: *mut c_void) -> ID3D12GraphicsCommandList4 {
     }
 }
 
-// The 7 answers. `this` is the game's storage for the builder object; the console builder writes
-// its first 0x18 bytes and nothing else, so we keep one pointer there and zero the rest.
+// The 7 answers. `this` is the game's storage for the builder object (0x18 bytes, which the game
+// never reads itself): we keep one pointer there and zero the rest.
 
 unsafe extern "system" fn ctor(this: *mut c_void, device: *mut c_void, _no_validation: bool) -> *mut c_void {
     match gfx::real_device5(device) {
