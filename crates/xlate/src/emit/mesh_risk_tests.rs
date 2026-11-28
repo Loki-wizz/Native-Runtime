@@ -161,9 +161,10 @@ enum Handoff {
     /// Nothing: LDS as the group found it. WARP gives zeros; a card need not (groupshared
     /// memory is not cleared), so this draws whatever was left there.
     Nothing,
-    /// The corners, written only after a long chain of dependent integer multiplies the compiler
-    /// cannot drop (its result picks the corner at the end): wave 1 reads before the write lands
-    /// unless the barrier makes it wait.
+    /// The corners, written only after a long chain of dependent integer squares the compiler
+    /// cannot drop or fold (its result picks the corner at the end): wave 1 reads before the write
+    /// lands unless the barrier makes it wait. (A first form, multiplies by one constant, folded
+    /// to one multiply: it passed on the card with no group wait, 2026-11-28.)
     Delayed,
 }
 
@@ -188,7 +189,10 @@ fn handoff(what: Handoff) -> HostShader {
     if what == Handoff::Delayed {
         w.push(0x7E14_0301); // v_mov_b32 v10, v1
         for _ in 0..DELAY {
-            w.extend([0xD569_000A, 0x0001_FF0A, 0x9E37_79B1]); // v_mul_lo_u32 v10, v10, 0x9e3779b1
+            // (a square, then the lane number mixed in: no compiler folds the chain, as it
+            // folds repeated multiplies by one constant into a single multiply)
+            w.extend([0xD569_000A, 0x0002_150A]); // v_mul_lo_u32 v10, v10, v10
+            w.push(0x3A14_1501); // v_xor_b32 v10, v1, v10
         }
         w.extend([
             0x7E18_02FF, 100.0f32.to_bits(), // v_mov_b32 v12, 100.0
@@ -1011,4 +1015,22 @@ fn card_a_delayed_lds_hand_off_waits_at_the_barrier() {
     let got = lit_on(&handoff(Handoff::Delayed), false);
     eprintln!("CARD: delayed LDS hand-off (VICTORY_GROUP_SYNC {}): {got:?} texels, the console's {want}", super::group_sync());
     assert_eq!(got, Ok(want));
+}
+
+/// `VICTORY_MESH_BARRIERS=1`: the barriers (dx.op.barrier and their modes) in the delayed
+/// hand-off's DXIL at this run's `VICTORY_GROUP_SYNC`, with the instruction before each.
+#[test]
+fn delayed_hand_off_barriers() {
+    if std::env::var_os("VICTORY_MESH_BARRIERS").is_none() {
+        return;
+    }
+    let ms = handoff(Handoff::Delayed);
+    let dis = ::shader::dxc::Dxc::new().unwrap().disassemble(&ms.dxil).unwrap();
+    let lines: Vec<&str> = dis.lines().collect();
+    let muls = lines.iter().filter(|l| l.contains(" mul i32 ")).count();
+    let xors = lines.iter().filter(|l| l.contains(" xor i32 ")).count();
+    eprintln!("GROUP_SYNC {}: {muls} i32 multiplies, {xors} xors", super::group_sync());
+    for (k, l) in lines.iter().enumerate().filter(|(_, l)| l.contains("@dx.op.barrier(i32 80")) {
+        eprintln!("  {}\n    <- {}", l.trim(), lines[k.saturating_sub(1)].trim());
+    }
 }
