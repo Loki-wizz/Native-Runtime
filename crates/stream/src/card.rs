@@ -56,6 +56,51 @@ pub(crate) fn note_fill(va: u64, route: usize, bytes: u64) {
     let e = &mut r[route];
     e.0 += 1;
     e.1 += bytes;
+    drop(f);
+    // The ledger's fill kinds: streamed ranges, XG rows, processor maps, XG copies before any
+    // texture, conversions at a written texture's view.
+    if let Some(kind) = match route {
+        FILL_LEVELS => Some(0),
+        FILL_ROWS => Some(1),
+        FILL_MAPPED => Some(2),
+        XG_NO_TEXTURE => Some(3),
+        MADE_WRITTEN => Some(4),
+        _ => None,
+    } {
+        crate::ledger::arrived(va, kind, bytes);
+    }
+}
+
+/// A description's fields for the texture ledger: dim, width, height, depth or slices, levels,
+/// format, layout word.
+pub(crate) fn desc_tuple<D: DescFields>(d: &D) -> (i32, u64, u32, u16, u16, i32, i32) {
+    d.fields()
+}
+
+pub(crate) trait DescFields {
+    fn fields(&self) -> (i32, u64, u32, u16, u16, i32, i32);
+}
+
+impl DescFields for D3D12_RESOURCE_DESC1 {
+    fn fields(&self) -> (i32, u64, u32, u16, u16, i32, i32) {
+        (self.Dimension.0, self.Width, self.Height, self.DepthOrArraySize, self.MipLevels, self.Format.0, self.Layout.0)
+    }
+}
+
+impl DescFields for D3D12_RESOURCE_DESC {
+    fn fields(&self) -> (i32, u64, u32, u16, u16, i32, i32) {
+        (self.Dimension.0, self.Width, self.Height, self.DepthOrArraySize, self.MipLevels, self.Format.0, self.Layout.0)
+    }
+}
+
+fn proof(s: &layout::Shape) -> crate::ledger::Proof {
+    if s.proven() {
+        crate::ledger::Proof::Kit
+    } else if s.proven_as_2d() {
+        crate::ledger::Proof::KitAs2D
+    } else {
+        crate::ledger::Proof::SourceWord
+    }
 }
 
 static XG_FIRST: host::Counter = host::Counter::new("xg: addresses XG copied into before any card texture of ours was there");
@@ -91,6 +136,8 @@ static MAPPED: host::Counter = host::Counter::new("stream: textures the processo
 static MAPPED_FRAMES: host::Counter = host::Counter::new("stream: Bink planes converted at a decode (the set just decoded, X-581)");
 static NOT_BINK: host::Counter = host::Counter::new("stream: mapped textures that are no Bink plane (converted at their unmap only: a write after the unmap does not reach the card)");
 static MAPPED_GONE: host::Counter = host::Counter::new("stream: mapped textures no longer converted (their address's home is no longer theirs: released)");
+static GFX_ROWS: host::Counter = host::Counter::new("stream: XG row copies into a texture gfx made itself, put straight onto its resource");
+static STREAMED_WRITES: host::Counter = host::Counter::new("stream: streamed textures the processor wrote, converted again from the pool's bytes at the unmap (the files' levels and the game's writes)");
 static MAPPED_WRITES: host::Counter = host::Counter::new("stream: levels of gfx-made textures converted after a processor map wrote them (X-393)");
 static TILES_FREED: host::Counter = host::Counter::new("stream: 64 KiB card tiles taken back from unmapped texture levels");
 
@@ -192,11 +239,16 @@ static WINDOW_BYTES: host::Counter = host::Counter::new("stream: bytes copied in
 static BUFFER_BY_WINDOW: host::Counter = host::Counter::new("stream: buffer ranges answered by the window buffer (no copy of their own)");
 
 /// Whether window tile `t` has card memory: one bit a tile, read by binds without a lock.
-static FILLED: std::sync::OnceLock<(u64, u64, Box<[std::sync::atomic::AtomicU64]>)> = std::sync::OnceLock::new();
+/// The newest window's (one a run; a test process makes several): (base, size, bits), leaked.
+static FILLED: std::sync::atomic::AtomicPtr<(u64, u64, Box<[std::sync::atomic::AtomicU64]>)> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+fn filled_bits() -> Option<&'static (u64, u64, Box<[std::sync::atomic::AtomicU64]>)> {
+    // SAFETY: set once per window from a leaked box, never freed.
+    unsafe { FILLED.load(std::sync::atomic::Ordering::Acquire).as_ref() }
+}
 
 fn set_filled(t: u32, on: bool) {
-    if let Some((_, _, bits)) = FILLED.get() {
-        // (A tile past the bits: a later window of a test process; the first one's bits stay.)
+    if let Some((_, _, bits)) = filled_bits() {
         let (Some(word), b) = (bits.get(t as usize / 64), 1u64 << (t % 64)) else { return };
         if on {
             word.fetch_or(b, std::sync::atomic::Ordering::Release);
@@ -208,7 +260,7 @@ fn set_filled(t: u32, on: bool) {
 
 /// Whether the window address `va` has card memory behind it (true outside the window).
 pub fn window_filled(va: u64) -> bool {
-    let Some((base, size, bits)) = FILLED.get() else { return true };
+    let Some((base, size, bits)) = filled_bits() else { return true };
     if va < *base || va >= base + size {
         return true;
     }
@@ -603,7 +655,10 @@ impl D3dCard {
         // view across homes" stop, X-416).
         // ponytail: an eighth of 8 GiB (1 GiB); a game buffer larger than that across a boundary
         // still stops; widen the overlap if one shows.
-        let mut part = (size.min(1u64 << (bits - 1)).min(8 << 30) / tile).max(1) * tile;
+        // 4 GiB, not 8: the card's limit is the view's first BYTE in 32 bits, whatever the element
+        // (gate4x: a structured view, stride 16, first element 293,625,856 = byte 4.7 GiB of an
+        // 8 GiB part: error 31, 279 times, then the device was removed).
+        let mut part = (size.min(1u64 << (bits - 1)).min(4 << 30) / tile).max(1) * tile;
         let spans = |part: u64| -> Vec<(u64, u64)> {
             if size <= part {
                 return vec![(0, size)];
@@ -647,7 +702,7 @@ impl D3dCard {
         }).collect();
         mem::set_outer_homes_filled(&homes, window_filled);
         let words = (size / tile).div_ceil(64) as usize;
-        let _ = FILLED.set((base, size, (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect()));
+        FILLED.store(Box::leak(Box::new((base, size, (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect()))), std::sync::atomic::Ordering::Release);
         self.window = Some(Window { spans: spans.iter().map(|&(at, len)| (at / tile, len / tile)).collect(), parts, runs: HashMap::new(), gens: HashMap::new() });
         Ok(())
     }
@@ -881,6 +936,49 @@ impl D3dCard {
         }
     }
 
+    /// The XG computer copied linear rows into subresource `sub` of a texture gfx made itself at
+    /// `va` (its resource `res`; no texture of stream's there): the rows go straight onto it, no
+    /// console layout on the way (gate4u: a 128x72 R32 texture of 7 levels filled by XG copies
+    /// that reached nothing on the card). False when its format or subresource is not read.
+    ///
+    /// # Safety
+    /// `src` holds every row of that level at those pitches, for the length of the call.
+    pub unsafe fn rows_into_gfx(&mut self, va: u64, res: &ID3D12Resource, sub: u32, src: *const u8, pitch: usize, plane: usize) -> bool {
+        let desc = unsafe { res.GetDesc() };
+        let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { desc.DepthOrArraySize.max(1) as u32 };
+        let Some((bpe, bc)) = layout::element(desc.Format.0 as u32) else { return false };
+        if sub >= desc.MipLevels as u32 * slices {
+            return false;
+        }
+        let (fps, rows, total) = self.footprints(&desc, &[sub]);
+        let fw = if bc { (fps[0].Footprint.Width as usize).div_ceil(4) } else { fps[0].Footprint.Width as usize };
+        let up = match self.upload_buffer(total, fps, rows) {
+            Ok(up) => up,
+            Err(e) => {
+                FAILED.hit();
+                host::log!("stream: an upload for gfx's texture {va:#x} refused: {e}");
+                return false;
+            }
+        };
+        let mut job = Job { range: 0, ticket: 0, len: total, up, what: What::Rows { va, sub, res: res.clone(), bytes: fw * bpe } };
+        // SAFETY: the caller vouches for `src`.
+        unsafe { job.fill_rows(src, pitch, plane) };
+        match self.copy_levels(res, &[sub], job.up) {
+            Ok(()) => {
+                GFX_ROWS.hit();
+                crate::ledger::made(va, crate::ledger::Route::ProcessorWritten, desc_tuple(&desc), 0, crate::ledger::Proof::None);
+                crate::ledger::note(va, "gfx's own texture, filled by XG row copies");
+                note_fill(va, FILL_ROWS, total);
+                true
+            }
+            Err(e) => {
+                FAILED.hit();
+                host::log!("stream: rows of gfx's texture {va:#x} refused: {e}");
+                false
+            }
+        }
+    }
+
     /// The pool's lock held again: filled rows copied in, unless the texture was replaced.
     pub fn finish_rows(&mut self, j: Job) {
         let What::Rows { va, sub, res, .. } = j.what else { unreachable!("finish_rows on a job that is not rows") };
@@ -931,6 +1029,7 @@ impl D3dCard {
         if !r.held {
             r.held = true;
             self.on_card += r.len;
+            crate::ledger::held(va, r.len as i64);
         }
         Ok(())
     }
@@ -943,6 +1042,7 @@ impl D3dCard {
     /// access) or one already made.
     pub fn texture(&mut self, va: u64, d: &D3D12_RESOURCE_DESC1, id: &mut dyn FnMut(u64, u64) -> u64) -> Vec<(u64, u64, u64)> {
         if d.Flags.0 & 7 != 0 {
+            crate::ledger::made(va, crate::ledger::Route::CardWritten, desc_tuple(d), 0, crate::ledger::Proof::None);
             return Vec::new();
         }
         // ponytail: a view (slots 70, 71) describes the same texture with its own mips and format
@@ -967,7 +1067,8 @@ impl D3dCard {
         };
         let read = layout::Shape::of(d.Dimension.0, d.Width, d.Height, arrays, mips as u16, d.Format.0 as u32, layout, d.SampleDesc.Count).map(|s| {
             s.reading_files();
-            (s.pattern, (s.levels, s.slice), s.arrays)
+            let p = proof(&s);
+            (s.pattern, (s.levels, s.slice), s.arrays, p)
         });
         let desc = D3D12_RESOURCE_DESC {
             Dimension: d.Dimension,
@@ -980,7 +1081,8 @@ impl D3dCard {
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             ..Default::default()
         };
-        let Some((pattern, (levels, slice), slices)) = read else {
+        let Some((pattern, (levels, slice), slices, proven)) = read else {
+            crate::ledger::made(va, crate::ledger::Route::Streamed, desc_tuple(d), 0, crate::ledger::Proof::NotRead);
             host::log!("stream: texture at {va:#x} not read: dim {} {}x{}x{} levels {} format {} layout {:#x} samples {}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0, d.SampleDesc.Count);
             host::stub!("stream: a streamed texture whose layout or format is not read (an empty card texture is its home)");
             if let Ok(t) = self.committed(&desc) {
@@ -997,6 +1099,8 @@ impl D3dCard {
                 Ok(r) => (r, false),
                 Err(e) => {
                     FAILED.hit();
+                    crate::ledger::made(va, crate::ledger::Route::Streamed, desc_tuple(d), len, proven);
+                    crate::ledger::note(va, "the card refused the texture");
                     host::log!("stream: texture at {va:#x} ({w}x{h} format {}) refused: {e}", d.Format.0);
                     return Vec::new();
                 }
@@ -1040,6 +1144,7 @@ impl D3dCard {
         }
         let ids = ranges.iter().map(|r| r.2).collect();
         note_fill(va, MADE_POOL, len);
+        crate::ledger::made(va, crate::ledger::Route::Streamed, desc_tuple(d), len, proven);
         self.textures.insert(va, Tex { res, desc, game, len, pattern, levels, reserved, tiling, packed, heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: None, ranges: ids });
         ranges
     }
@@ -1075,6 +1180,7 @@ impl D3dCard {
     /// memory goes at the next fence.
     fn drop_texture(&mut self, va: u64) {
         let Some(t) = self.textures.remove(&va) else { return };
+        crate::ledger::released(va);
         for &id in &t.ranges {
             if let Some(r) = self.tex_ranges.remove(&id).filter(|r| r.held) {
                 self.on_card -= r.len;
@@ -1202,7 +1308,11 @@ impl D3dCard {
     /// home. The address's home is never read from (it may be a card texture). Returns whether
     /// it was made (false when already made, gfx's own, or not read).
     pub fn texture_written(&mut self, va: u64, d: &D3D12_RESOURCE_DESC1) -> bool {
-        if d.Flags.0 & 7 != 0 || self.textures.get(&va).is_some_and(|t| t.game == (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1))) {
+        if d.Flags.0 & 7 != 0 {
+            crate::ledger::made(va, crate::ledger::Route::CardWritten, desc_tuple(d), 0, crate::ledger::Proof::None);
+            return false;
+        }
+        if self.textures.get(&va).is_some_and(|t| t.game == (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1))) {
             return false;
         }
         let layout = if d.Layout.0 == 0 {
@@ -1214,12 +1324,15 @@ impl D3dCard {
         let arrays = d.DepthOrArraySize.max(1);
         let Some(shape) = layout::Shape::of(d.Dimension.0, d.Width, d.Height, arrays, d.MipLevels, d.Format.0 as u32, layout, d.SampleDesc.Count) else {
             host::log!("stream: written texture at {va:#x} not read: dim {} {}x{}x{} levels {} format {} layout {:#x}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0);
+            crate::ledger::made(va, crate::ledger::Route::ProcessorWritten, desc_tuple(d), 0, crate::ledger::Proof::NotRead);
             host::stub!("stream: a processor-written texture whose layout or format is not read (left without a texture home)");
             return false;
         };
         let len = (shape.slice * shape.arrays as usize) as u64;
         if !readable(va, len) {
             host::log!("stream: written texture at {va:#x}: its {len} bytes are not all readable at the address");
+            crate::ledger::made(va, crate::ledger::Route::ProcessorWritten, desc_tuple(d), len, proof(&shape));
+            crate::ledger::note(va, "its bytes are not all readable at its address (not made)");
             host::stub!("stream: a processor-written texture whose bytes are not all readable at its address (not made)");
             return false;
         }
@@ -1258,6 +1371,7 @@ impl D3dCard {
             }
         };
         WRITTEN_MADE.hit();
+        crate::ledger::made(va, crate::ledger::Route::ProcessorWritten, desc_tuple(d), len, proof(&shape));
         note_fill(va, MADE_WRITTEN, len);
         self.textures.insert(va, Tex { res: res.clone(), desc, game: (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1)), len, pattern: shape.pattern, levels: shape.levels, reserved: false, tiling: Vec::new(), packed: D3D12_PACKED_MIP_INFO::default(), heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: Some(va), ranges: Vec::new() });
         let all: Vec<u32> = (0..shape.mips * shape.arrays).collect();
@@ -1286,9 +1400,37 @@ impl D3dCard {
     fn processor_wrote(&mut self, va: u64, cpu: u64, res: &ID3D12Resource, d: &D3D12_RESOURCE_DESC) -> bool {
         if let Some(t) = self.textures.get(&va) {
             if t.source.is_none() {
-                host::log!("stream: the processor wrote a streamed texture at {va:#x}");
-                host::stub!("stream: a processor write into a streamed texture (its levels are sent from the files; not sent again)");
-                return false;
+                // A streamed texture the game writes on the processor as well: the pool's bytes
+                // at `cpu` are the console's (the files' levels and the game's writes), so every
+                // subresource is converted again from them (a reserved one given its tiles).
+                let (len, mips, reserved) = (t.len, t.desc.MipLevels as u32, t.reserved);
+                let arrays = if t.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { t.desc.DepthOrArraySize.max(1) as u32 };
+                let starts: Vec<usize> = (0..mips * arrays).map(|s| (s / mips) as usize * (len / arrays as u64) as usize + t.levels[(s % mips) as usize].start).collect();
+                if !readable(cpu, len) {
+                    host::log!("stream: the processor wrote a streamed texture at {va:#x}: its {len} bytes are not all readable at {cpu:#x}");
+                    host::stub!("stream: a processor write into a streamed texture whose bytes are not all readable (not converted)");
+                    crate::ledger::note(va, "the processor wrote it; its bytes are not all readable (not converted)");
+                    return false;
+                }
+                let subs: Vec<u32> = (0..mips * arrays).collect();
+                let r = (|| -> windows::core::Result<()> {
+                    if reserved {
+                        for &sub in &subs {
+                            self.give_memory(va, sub)?;
+                        }
+                    }
+                    // SAFETY: checked readable just now; the game's own bytes.
+                    let whole = unsafe { std::slice::from_raw_parts(cpu as *const u8, len as usize) };
+                    self.upload_levels(va, &subs, &|sub| &whole[starts[sub as usize]..])
+                })();
+                if let Err(e) = r {
+                    FAILED.hit();
+                    host::log!("stream: streamed texture {va:#x} written by the processor refused: {e}");
+                    return false;
+                }
+                STREAMED_WRITES.hit();
+                note_fill(va, FILL_MAPPED, len);
+                return true;
             }
             let arrays = if t.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { t.desc.DepthOrArraySize.max(1) as u32 };
             let all: Vec<u32> = (0..arrays * t.levels.len() as u32).collect();
@@ -1337,10 +1479,12 @@ impl D3dCard {
         let mips = unsafe { res.GetDesc() }.MipLevels;
         let Some(shape) = layout::Shape::of(d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize.max(1), mips, d.Format.0 as u32, layout, d.SampleDesc.Count) else {
             host::log!("stream: mapped texture at {va:#x} not read: dim {} {}x{}x{} format {} layout {:#x}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Layout.0);
+            crate::ledger::made(va, crate::ledger::Route::ProcessorMapped, desc_tuple(d), 0, crate::ledger::Proof::NotRead);
             host::stub!("stream: a mapped texture whose layout or format is not read (not converted)");
             return;
         };
         MAPPED.hit();
+        crate::ledger::made(va, crate::ledger::Route::ProcessorMapped, desc_tuple(d), (shape.slice * shape.arrays as usize) as u64, proof(&shape));
         self.mapped.insert(va, Mapped { res: res.clone(), desc: *d, cpu, len: shape.slice * shape.arrays as usize, counted: false });
     }
 
@@ -1410,6 +1554,7 @@ impl D3dCard {
         r.held = false;
         let (va, subs, len) = (r.tex, r.subs.clone(), r.len);
         self.on_card -= len;
+        crate::ledger::held(va, -(len as i64));
         FREED.hit();
         let t = self.textures.get_mut(&va).unwrap();
         if !t.reserved {
@@ -1967,12 +2112,16 @@ mod tests {
         }
     }
 
+    /// The window tests one at a time: the filled bits are the newest window's.
+    static WINDOW_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A window larger than a part (the software renderer's parts are 2 GiB: its resources hold
     /// 32 address bits) is parts that overlap by an eighth: a buffer across the first part's end
     /// has one home covering it (gfx's views stay one resource), and bytes of a tile in the
     /// overlap are the same card memory in both parts.
     #[test]
     fn window_parts_overlap_across_their_boundaries() {
+        let _one = WINDOW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
         let (base, window) = (0x10_0000_0000u64, 5u64 << 30);
         card.make_window(base, window).unwrap();
@@ -2042,6 +2191,7 @@ mod tests {
     /// a clear of homes at the window's base keeps its home.
     #[test]
     fn the_window_is_one_card_buffer_filled_at_arrival() {
+        let _one = WINDOW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
         let (base, window) = (0x7_9000_0000u64, 16 * TILE);
         card.make_window(base, window).unwrap();

@@ -151,8 +151,20 @@ fn tail(first: u32) -> Vec<u32> {
 /// runs it, the triangle is the plain one. This checks the hand-off's data path only: WARP draws
 /// the same with `VICTORY_GROUP_SYNC` 0 and 1 (no group wait at all), so it cannot tell whether
 /// barriers in divergent arms hold. That needs the card (lane G, 2026-11-28).
-/// `write`: wave 0 writes the corners (else it leaves LDS as it was: zeros, no triangle).
-fn handoff(write: bool) -> HostShader {
+/// What wave 0 writes to LDS for wave 1.
+#[derive(Clone, Copy, PartialEq)]
+enum Handoff {
+    /// The corners: the plain triangle.
+    Corners,
+    /// Zeros in their place: no triangle (the control).
+    Zeros,
+    /// Nothing: LDS as the group found it. WARP gives zeros; a card need not (groupshared
+    /// memory is not cleared), so this draws whatever was left there.
+    Nothing,
+}
+
+fn handoff(what: Handoff) -> HostShader {
+    let write = what != Handoff::Nothing;
     let mut w = vec![
         0xD765_0001, 0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
         0xD766_0001, 0x0002_02C1, // v_mbcnt_hi_u32_b32 v1, -1, v1
@@ -163,6 +175,9 @@ fn handoff(write: bool) -> HostShader {
     ];
     let branch = w.len() - 1;
     w.extend(corner_code());
+    if what == Handoff::Zeros {
+        w.extend([0x7E06_0280, 0x7E08_0280]); // v_mov_b32 v3, 0; v_mov_b32 v4, 0
+    }
     w.extend([
         if write { 0xD838_0100 } else { 0xBF80_0000 }, // ds_write2_b32 v2, v3, v4 offset1:1 (or s_nop)
         if write { 0x0004_0302 } else { 0xBF80_0000 },
@@ -191,8 +206,10 @@ fn lds_handed_across_barriers_in_wave_index_arms() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let want = expected();
     // (the check can fail: without wave 0's write, wave 1 draws nothing)
-    assert_eq!(lit_on_warp(&handoff(false)), Ok(0));
-    let got = lit_on_warp(&handoff(true));
+    // (the check can fail: with zeros handed over, wave 1 draws nothing; WARP clears LDS)
+    assert_eq!(lit_on_warp(&handoff(Handoff::Zeros)), Ok(0));
+    assert_eq!(lit_on_warp(&handoff(Handoff::Nothing)), Ok(0));
+    let got = lit_on_warp(&handoff(Handoff::Corners));
     eprintln!("LDS hand-off across wave-index barriers (VICTORY_GROUP_SYNC {}): {got:?} texels, the console's {want}", super::group_sync());
     assert_eq!(got, Ok(want));
 }
@@ -286,8 +303,12 @@ fn card_lds_handed_across_barriers_in_wave_index_arms() {
         Err(e) if e.starts_with("skipped") => return eprintln!("{e}"),
         r => r.expect("the plain triangle draws on the card"),
     };
-    assert_eq!(lit_on(&handoff(false), false), Ok(0));
-    let got = lit_on(&handoff(true), false);
+    // (LDS as the group found it: not cleared on a card, so only reported)
+    let left = lit_on(&handoff(Handoff::Nothing), false);
+    let zeros = lit_on(&handoff(Handoff::Zeros), false);
+    let got = lit_on(&handoff(Handoff::Corners), false);
+    eprintln!("CARD: nothing handed over: {left:?} texels; zeros handed over: {zeros:?}");
+    assert_eq!(zeros, Ok(0));
     eprintln!("CARD: LDS hand-off across wave-index barriers (VICTORY_GROUP_SYNC {}): {got:?} texels, the console's {want}", super::group_sync());
     assert_eq!(got, Ok(want));
 }

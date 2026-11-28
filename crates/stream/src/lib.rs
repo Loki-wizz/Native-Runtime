@@ -5,9 +5,11 @@ pub mod bcpack;
 pub mod card;
 pub mod dstorage;
 pub mod layout;
+pub mod ledger;
 pub mod pool;
 mod runs;
 pub mod wire;
+mod watchdog;
 mod xg;
 
 use std::ffi::c_void;

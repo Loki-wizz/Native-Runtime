@@ -891,11 +891,17 @@ pub(crate) fn run(tables: &[Exports]) -> ! {
 
 static EXE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Where the game's exe is mapped (0 before it is).
+pub fn exe_base() -> usize {
+    EXE_BASE.load(Ordering::Acquire)
+}
+
 unsafe extern "system" fn entry_thread(arg: *mut c_void) -> u32 {
     let exe = &*(arg as *const Module);
     LIVE.store(true, Ordering::Release);
     start_pending();
     log!("host: calling the game's entry");
+    crate::meter::boot("the game's entry called");
     for &cb in &exe.tls_callbacks {
         std::mem::transmute::<usize, Notice>(cb)(exe.img.base, 1, 0);
     }

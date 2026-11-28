@@ -274,6 +274,9 @@ pub struct Level {
     /// tail corner's depth in the tail block.
     pub zplane: usize,
     pub tz: usize,
+    /// Elements a row of the level takes in the layout when more than `w` (a linear chain's
+    /// levels are sized from their rounded-up dimensions); 0: `w`.
+    pub pitch: usize,
 }
 
 impl Level {
@@ -284,7 +287,7 @@ impl Level {
         planes
             + match self.tail {
                 None if self.d > 1 || self.zplane > 0 => p.offset3(self.w, self.h, x, y, z),
-                None => p.offset(self.w, x, y),
+                None => p.offset(self.w.max(self.pitch), x, y),
                 Some((ox, oy)) if p.bd > 1 => p.offset3(p.bw, p.bh, ox + x, oy + y, self.tz + z),
                 Some((ox, oy)) => p.offset(p.bw, ox + x, oy + y),
             }
@@ -308,7 +311,7 @@ pub fn chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> Option<(Ve
     if mips <= 1 {
         let (w, h) = size(0);
         let len = p.level_bytes(w, h);
-        return Some((vec![Level { w, h, d: 1, start: 0, len, tail: None, zplane: 0, tz: 0 }], len));
+        return Some((vec![Level { w, h, d: 1, start: 0, len, tail: None, zplane: 0, tz: 0, pitch: 0 }], len));
     }
     let room = (block.trailing_zeros() as usize).checked_sub(4).filter(|&n| n >= 8)?;
     let fits = |i: u32| {
@@ -321,7 +324,7 @@ pub fn chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> Option<(Ve
     let mut levels: Vec<Level> = (0..mips)
         .map(|i| {
             let (lw, lh) = size(i);
-            Level { w: lw, h: lh, d: 1, start: 0, len: block, tail: None, zplane: 0, tz: 0 }
+            Level { w: lw, h: lh, d: 1, start: 0, len: block, tail: None, zplane: 0, tz: 0, pitch: 0 }
         })
         .collect();
     for i in (0..tail_from).rev() {
@@ -365,7 +368,7 @@ fn volume_chain(p: &Pattern, w: usize, h: usize, d: usize, bc: bool, mips: u32) 
     let mut levels: Vec<Level> = (0..mips)
         .map(|i| {
             let (lw, lh, ld) = size(i);
-            Level { w: lw, h: lh, d: ld, start: 0, len: block, tail: None, zplane: 0, tz: 0 }
+            Level { w: lw, h: lh, d: ld, start: 0, len: block, tail: None, zplane: 0, tz: 0, pitch: 0 }
         })
         .collect();
     let mut at = if tail_from < mips { block } else { 0 };
@@ -397,20 +400,24 @@ fn level_elements(w: usize, h: usize, bc: bool, i: u32) -> (usize, usize) {
     if bc { (w.div_ceil(4), h.div_ceil(4)) } else { (w, h) }
 }
 
-/// A linear mip chain: level 0 first, each level's rows on the pattern's lines, the next level
-/// at the next line (the source's word for the console's linear chains, counted for streamed
-/// textures).
+/// A linear mip chain (the kit XG's, checked texel by texel in lane E's oracle test): the
+/// smallest level first, level 0 last, each level's rows on 256-byte lines, a level sized from
+/// its dimensions halved and rounded up (37 rows: 2, 3, 5, 10, 19, 37 down the chain), the
+/// next level right after.
 fn linear_chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> (Vec<Level>, usize) {
-    let mut at = 0;
-    let levels = (0..mips)
+    let mut levels: Vec<Level> = (0..mips)
         .map(|i| {
             let (lw, lh) = level_elements(w, h, bc, i);
-            let len = p.level_bytes(lw, lh);
-            let l = Level { w: lw, h: lh, d: 1, start: at, len, tail: None, zplane: 0, tz: 0 };
-            at += len;
-            l
+            let up = |n: usize| n.div_ceil(1 << i).max(1);
+            let (pw, ph) = if bc { (up(w).div_ceil(4), up(h).div_ceil(4)) } else { (up(w), up(h)) };
+            Level { w: lw, h: lh, d: 1, start: 0, len: p.level_bytes(pw, ph), tail: None, zplane: 0, tz: 0, pitch: pw }
         })
         .collect();
+    let mut at = 0;
+    for l in levels.iter_mut().rev() {
+        l.start = at;
+        at += l.len;
+    }
     (levels, at)
 }
 
@@ -445,6 +452,19 @@ pub fn tile_level(p: &Pattern, l: &Level, src: &[u8], pitch: usize, slice_pitch:
     }
 }
 
+/// The (swizzle mode, element bytes, dimension) whose layout agrees with the owner's console
+/// kit's XG texel by texel and in size, mip chains and odd sizes included (lane E's
+/// `xg::tests::element_offsets_agree_with_the_kits_xg`, which asserts this list both ways).
+/// Dimension as D3D12_RESOURCE_DIMENSION: 2 1D, 3 2D, 4 3D.
+pub fn kit_proven(mode: u32, _bpe: usize, dim: i32) -> bool {
+    match dim {
+        2 => mode == 0,
+        3 => matches!(mode, 0 | 5 | 6 | 9 | 10),
+        4 => mode == 5,
+        _ => false,
+    }
+}
+
 static UNCHECKED: host::Counter = host::Counter::new("stream: streamed textures in a layout taken on the source's word (rows not checked against the game's textures; the first of each logged)");
 
 /// The rows checked: 4KB_S 2D textures at 4, 8 and 16 bytes an element against the game's own
@@ -456,7 +476,7 @@ static UNCHECKED: host::Counter = host::Counter::new("stream: streamed textures 
 /// (streamed): a texture the game writes itself goes through our own XG computer, so its
 /// layout agrees with ours whatever the rows are.
 fn checked(mode: u32, bpe: usize, dim: i32) {
-    if mode == 5 && matches!(dim, 3 | 4) {
+    if kit_proven(mode, bpe, dim) {
         return;
     }
     UNCHECKED.hit();
@@ -488,6 +508,18 @@ pub struct Shape {
 }
 
 impl Shape {
+    /// Whether this layout's mode, element size and dimension are proven against the kit's XG.
+    pub fn proven(&self) -> bool {
+        kit_proven(self.rows.0, self.rows.1, self.rows.2)
+    }
+
+    /// A 1D texture in a swizzled mode (the kit's XG makes no 1D computer in one): read as a 2D
+    /// texture a row high, which the kit proves in that mode (inferred: the console lays a
+    /// swizzled 1D texture out as that 2D one).
+    pub fn proven_as_2d(&self) -> bool {
+        self.rows.2 == 2 && self.rows.0 != 0 && kit_proven(self.rows.0, self.rows.1, 3)
+    }
+
     /// The layout is about to read bytes from the game's files: rows not checked against the
     /// game's textures are counted (the first of each logged).
     pub fn reading_files(&self) {
@@ -517,7 +549,7 @@ impl Shape {
                 return Some(Shape { pattern, levels, slice, mips, arrays: 1, bc, rows: (mode, bpe, dim) });
             }
             let len = pattern.volume_bytes(ew, eh, d);
-            return Some(Shape { pattern, levels: vec![Level { w: ew, h: eh, d, start: 0, len, tail: None, zplane: 0, tz: 0 }], slice: len, mips: 1, arrays: 1, bc, rows: (mode, bpe, dim) });
+            return Some(Shape { pattern, levels: vec![Level { w: ew, h: eh, d, start: 0, len, tail: None, zplane: 0, tz: 0, pitch: 0 }], slice: len, mips: 1, arrays: 1, bc, rows: (mode, bpe, dim) });
         }
         let mips = if mips == 0 { w.max(h).max(1).ilog2() + 1 } else { mips as u32 };
         let pattern = console(mode, bpe)?;
@@ -619,8 +651,8 @@ mod tests {
         assert_eq!((p.bw, p.bh), (32, 16));
         let (ls, total) = chain(p, 64, 64, false, 9).unwrap();
         assert_eq!(total, 4096 + 8192 + 32768);
-        assert_eq!(ls[0], Level { w: 64, h: 64, d: 1, start: 4096 + 8192, len: 32768, tail: None, zplane: 0, tz: 0 });
-        assert_eq!(ls[1], Level { w: 32, h: 32, d: 1, start: 4096, len: 8192, tail: None, zplane: 0, tz: 0 });
+        assert_eq!(ls[0], Level { w: 64, h: 64, d: 1, start: 4096 + 8192, len: 32768, tail: None, zplane: 0, tz: 0, pitch: 0 });
+        assert_eq!(ls[1], Level { w: 32, h: 32, d: 1, start: 4096, len: 8192, tail: None, zplane: 0, tz: 0, pitch: 0 });
         let corners: Vec<_> = ls[2..].iter().map(|l| l.tail.unwrap()).collect();
         assert_eq!(corners, [(16, 0), (8, 8), (0, 12), (0, 8), (8, 4), (8, 0), (0, 4)]);
         assert!(ls[2..].iter().all(|l| l.start == 0 && l.len == 4096));
@@ -679,14 +711,15 @@ mod tests {
         assert!(console_size(3, 4, 4, 1, 1, 28, 0x103, 1).is_none(), "an R mode: not read");
     }
 
-    /// Linear (0x100): rows on 256-byte lines, levels from level 0 up; round-trips.
+    /// Linear (0x100): rows on 256-byte lines, the smallest level first (the kit XG's chain);
+    /// round-trips.
     #[test]
     fn linear_reads_as_rows() {
         let s = Shape::of(3, 300, 5, 1, 3, 65, 0x100, 1).unwrap();
         let p = s.pattern;
         assert_eq!((p.bw, p.bh, p.block_bytes()), (256, 1, 256));
         assert_eq!(p.offset(300, 7, 2), 2 * 512 + 7, "pitch 512 for 300 one-byte elements");
-        assert_eq!(s.levels.iter().map(|l| (l.start, l.len)).collect::<Vec<_>>(), [(0, 512 * 5), (2560, 256 * 2), (3072, 256)], "levels 150 x 2 and 75 x 1, as Direct3D sizes them");
+        assert_eq!(s.levels.iter().map(|l| (l.start, l.len)).collect::<Vec<_>>(), [(1280, 512 * 5), (512, 256 * 3), (0, 512)], "levels 1 and 2 sized 150 x 3 and 75 x 2 rows (halved, rounded up)");
         let l = &s.levels[0];
         let lin: Vec<u8> = (0..300 * 5).map(|i| (i % 253) as u8).collect();
         let mut tiled = vec![0u8; l.len];
@@ -698,11 +731,14 @@ mod tests {
         assert_eq!(console_size(3, 2048, 2048, 1, 1, 65, 0x100, 1), Some((2048 * 2048, 256)), "c-warp63's A8 2048 x 2048");
     }
 
-    /// A texture in a row not checked against the game's textures (64KB_D BC1) is counted.
+    /// A texture in a layout the kit's XG has not proven (256B_S) is counted; a proven one
+    /// (64KB_D BC1) is not.
     #[test]
     fn rows_not_checked_are_counted() {
         let before = UNCHECKED.get();
-        let s = Shape::of(3, 256, 256, 1, 9, 71, 0x10a, 1).unwrap();
+        Shape::of(3, 256, 256, 1, 9, 71, 0x10a, 1).unwrap().reading_files();
+        assert_eq!(UNCHECKED.get(), before, "64KB_D is proven");
+        let s = Shape::of(3, 64, 64, 1, 1, 28, 0x101, 1).unwrap();
         assert_eq!(UNCHECKED.get(), before, "not counted until bytes from the files are read");
         s.reading_files();
         assert!(UNCHECKED.get() > before);

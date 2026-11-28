@@ -89,6 +89,7 @@ struct Meter {
 extern "system" {
     fn GetCurrentProcess() -> isize;
     fn GetProcessTimes(p: isize, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    fn GetSystemTimePreciseAsFileTime(t: *mut u64);
 }
 
 /// Processor time of the whole process (every thread: the game's and ours), milliseconds.
@@ -112,8 +113,27 @@ pub fn presents() -> u64 {
     PRESENTS.load(Ordering::Relaxed)
 }
 
+/// Seconds since the process was created (the launch), from Windows' own clock.
+pub fn since_launch() -> f64 {
+    let (mut created, mut b, mut k, mut u, mut now) = (0, 0, 0, 0, 0);
+    unsafe {
+        GetProcessTimes(GetCurrentProcess(), &mut created, &mut b, &mut k, &mut u);
+        GetSystemTimePreciseAsFileTime(&mut now);
+    }
+    now.saturating_sub(created) as f64 / 1e7
+}
+
+/// A boot milestone, logged as `boot: <seconds since launch> s <what>`: the boot's timeline
+/// (each crate marks its own steps; host marks the game's entry and the first present).
+pub fn boot(what: &str) {
+    crate::log!("boot: {:.3} s {what}", since_launch());
+}
+
 /// One present the player sees.
 pub fn present() {
+    if PRESENTS.load(Ordering::Relaxed) == 0 {
+        boot("first present returned (our Present to Windows)");
+    }
     let now = Instant::now();
     {
         let mut g = meter();
@@ -231,6 +251,14 @@ pub(crate) fn start() {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
             sec += 1;
+            // A run ended by hand: a file `quit-now` in the logs folder ends it as a stop does, with
+            // the counters, the call list and every crate's files written (a forced kill writes none).
+            let quit = crate::paths::logs_dir().join("quit-now");
+            if quit.exists() && std::fs::remove_file(&quit).is_ok() {
+                crate::log!("host: quit-now: the run ends by request at second {sec}");
+                crate::stop_counts();
+                crate::exit(0);
+            }
             let line = {
                 let mut g = meter();
                 let Some(m) = g.as_mut() else { return };

@@ -143,6 +143,12 @@ pub fn start() {
         // what stream filled behind each view (lane C).
         gfx::add_report(crate::card::copy_queue_report);
         gfx::set_fill_reporter(crate::card::fill_report);
+        // The texture ledger with the run's other files: at exit, a stop, a crash, a stall.
+        host::on_write(crate::ledger::write);
+        // Every DirectStorage request not finished, by queue (the game's load watchdog, X-695).
+        host::on_write(crate::dstorage::write_pending);
+        // At the game's load watchdog trap: its stalled entries walked to their records (X-697).
+        host::on_trap(crate::watchdog::at_trap);
     });
 }
 
@@ -227,6 +233,7 @@ fn on_gpu_use(u: gfx::GpuUse) {
     }
 }
 
+static AT_ZERO: host::Counter = host::Counter::new("stream: texture views at address 0 (no texture: unbound on the console too; null views)");
 static EARLY: host::Counter = host::Counter::new("stream: textures described before the device (described when it comes)");
 
 /// A texture the game describes at `va`: its card texture made and its ranges given to the
@@ -238,6 +245,13 @@ fn describe_texture(l: &mut Live, va: u64, desc: windows::Win32::Graphics::Direc
         l.early.push((va, desc));
         return;
     };
+    // A view at address 0: no texture (the game makes some before their array is placed); the
+    // console's T# reads nothing there either. Counted, in the ledger; gfx's view is null.
+    if va == 0 {
+        AT_ZERO.hit();
+        crate::ledger::made(0, crate::ledger::Route::Unbound, crate::card::desc_tuple(&desc), 0, crate::ledger::Proof::None);
+        return;
+    }
     // Outside the window: a texture the game writes itself (gfx asks for any texture
     // view whose address has no texture home).
     if !(l.gpu..l.gpu + l.window).contains(&va) {
@@ -368,7 +382,19 @@ pub unsafe fn xg_rows(base: u64, sub: u32, src: *const u8, pitch: usize, plane: 
         let mut g = wire_lock!();
         let Some(l) = live(&mut g) else { return false };
         let base = if l.cpu != l.gpu && (l.cpu..l.cpu + l.window).contains(&base) { base - l.cpu + l.gpu } else { base };
-        (base, l.card.as_mut().and_then(|c| c.begin_rows(base, sub)))
+        let job = l.card.as_mut().and_then(|c| c.begin_rows(base, sub));
+        // No texture of ours, but one gfx made itself at the address: the rows go onto it.
+        // ponytail: converted under the lock (the textures seen are small); a worker if one is not.
+        if job.is_none() {
+            let gfx = mem::home(base).filter(|h| h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension != windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_BUFFER);
+            if let (Some(c), Some(h)) = (l.card.as_mut(), gfx) {
+                // SAFETY: the caller vouches for `src`.
+                if unsafe { c.rows_into_gfx(base, &h.resource, sub, src, pitch, plane) } {
+                    return true;
+                }
+            }
+        }
+        (base, job)
     };
     let Some(mut job) = job else {
         XG_UNMATCHED.hit();

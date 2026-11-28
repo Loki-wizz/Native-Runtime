@@ -336,10 +336,19 @@ mod tests {
         let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
         let lib = unsafe { LoadLibraryW(windows::core::PCWSTR(wide.as_ptr())) }.unwrap();
         type Create = unsafe extern "C" fn(*const u32, *mut *mut c_void) -> i32;
-        let name = if v[0] == 3 { windows::core::s!("XGCreateTexture2DComputer") } else { windows::core::s!("XGCreateTexture3DComputer") };
+        let name = match v[0] {
+            2 => windows::core::s!("XGCreateTexture1DComputer"),
+            3 => windows::core::s!("XGCreateTexture2DComputer"),
+            _ => windows::core::s!("XGCreateTexture3DComputer"),
+        };
         let f: Create = unsafe { std::mem::transmute(GetProcAddress(lib, name).unwrap()) };
         let (w, h, d, mips, fmt) = (v[1], v[2], v[3], v[4], v[5]);
-        let desc: Vec<u32> = if v[0] == 3 { vec![w, h, mips, d, fmt, 1, 0, 0, 8, 0, 0, 5, 0] } else { vec![w, h, d, mips, fmt, 0, 8, 0, 0, 5, 0] };
+        let mode = v.get(6).copied().unwrap_or(5);
+        let desc: Vec<u32> = match v[0] {
+            2 => vec![w, mips, d, fmt, 0, 8, 0, 0, mode, 0],
+            3 => vec![w, h, mips, d, fmt, 1, 0, 0, 8, 0, 0, mode, 0],
+            _ => vec![w, h, d, mips, fmt, 0, 8, 0, 0, mode, 0],
+        };
         let mut kit = std::ptr::null_mut();
         assert!(unsafe { f(desc.as_ptr(), &mut kit) } >= 0);
         type Size = unsafe extern "C" fn(*mut c_void) -> u64;
@@ -355,10 +364,11 @@ mod tests {
     }
 
     /// The owner's console kit's PC-side XG (`xg_xs.dll`, GXDK bin\Scarlett; VICTORY_KIT_XG
-    /// names another copy) as an oracle: every texel element offset of our computer against the
-    /// kit's (its GetTexelElementOffsetBytes, vtable slot 6 as ours), for the 4KB_S shapes the
-    /// game's streamed textures take that no game texture checked: 1- and 2-byte 2D textures and
-    /// volumes, with the checked 4-, 8- and 16-byte ones alongside. Skipped without the kit.
+    /// names another copy) as the oracle: for every swizzle mode, element size and dimension our
+    /// layout reads, several shapes (odd sizes, mip chains, arrays), every texel element offset
+    /// of our layout against the kit's (its GetTexelElementOffsetBytes, vtable slot 6 as ours)
+    /// and the total size. Prints the table; asserts that `layout::kit_proven` lists exactly the
+    /// combinations that agree on every shape. Skipped without the kit.
     #[test]
     fn element_offsets_agree_with_the_kits_xg() {
         use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -370,62 +380,86 @@ mod tests {
         let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
         let lib = unsafe { LoadLibraryW(windows::core::PCWSTR(wide.as_ptr())) }.unwrap();
         type Create = unsafe extern "C" fn(*const u32, *mut *mut c_void) -> i32;
-        let f2: Create = unsafe { std::mem::transmute(GetProcAddress(lib, windows::core::s!("XGCreateTexture2DComputer")).unwrap()) };
-        let f3: Create = unsafe { std::mem::transmute(GetProcAddress(lib, windows::core::s!("XGCreateTexture3DComputer")).unwrap()) };
+        let get = |n: windows::core::PCSTR| -> Create { unsafe { std::mem::transmute(GetProcAddress(lib, n).unwrap()) } };
+        let makers = [get(windows::core::s!("XGCreateTexture1DComputer")), get(windows::core::s!("XGCreateTexture2DComputer")), get(windows::core::s!("XGCreateTexture3DComputer"))];
         type Offset = unsafe extern "C" fn(*mut c_void, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
+        type Size = unsafe extern "C" fn(*mut c_void) -> u64;
         type Rel = unsafe extern "C" fn(*mut c_void) -> u32;
-        // (dimension 3 2D / 4 3D, width, height, depth or slices, levels, DXGI format)
-        let cases: &[(i32, u32, u32, u32, u16, u32)] = &[
-            (3, 256, 128, 1, 1, 61), (3, 100, 37, 1, 1, 61), (3, 64, 64, 1, 7, 61), (3, 1, 1, 1, 1, 61),
-            (3, 256, 128, 1, 1, 49), (3, 77, 130, 1, 1, 56), (3, 128, 128, 1, 8, 49), (3, 512, 512, 3, 10, 49),
-            (3, 256, 256, 1, 9, 28), (3, 200, 120, 1, 8, 10), (3, 128, 64, 1, 8, 2), (3, 256, 256, 1, 9, 71),
-            (4, 32, 32, 32, 1, 61), (4, 20, 9, 17, 1, 61), (4, 32, 32, 32, 1, 49), (4, 64, 16, 8, 1, 49),
-            (4, 20, 9, 17, 1, 28), (4, 16, 16, 16, 1, 10), (4, 8, 8, 8, 1, 2),
-            // Volumes with mip chains (the game's two: 32^3 R8 x 6, 128^3 BC5 x 8), and others.
-            (4, 32, 32, 32, 6, 61), (4, 128, 128, 128, 8, 83), (4, 64, 64, 64, 7, 28), (4, 64, 32, 16, 7, 49),
-            (4, 100, 60, 20, 7, 10), (4, 16, 16, 16, 5, 2), (4, 256, 256, 64, 9, 71), (4, 40, 24, 33, 6, 61),
+        // One format per element size: 1, 2, 4, 8, 16 bytes, BC1 (8-byte blocks), BC7 (16).
+        let formats = [61u32, 49, 28, 10, 2, 71, 98];
+        // (width, height, depth or slices, levels) per dimension.
+        let shapes: &[(i32, &[(u32, u32, u32, u16)])] = &[
+            (2, &[(256, 1, 1, 1), (100, 1, 1, 1), (64, 1, 1, 7), (300, 1, 3, 9)]),
+            // (2D a row high: what a swizzled 1D texture is read as, `Shape::proven_as_2d`.)
+            (3, &[(256, 128, 1, 1), (100, 37, 1, 1), (64, 64, 1, 7), (512, 256, 2, 10), (1, 1, 1, 1), (200, 120, 1, 8), (128, 1, 1, 1), (300, 1, 1, 1)]),
+            (4, &[(32, 32, 32, 1), (20, 9, 17, 1), (32, 32, 32, 6), (64, 32, 16, 7), (40, 24, 33, 6)]),
         ];
-        let mut bad = vec![];
-        for &(dim, w, h, d, mips, fmt) in cases {
-            let ours_desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION(dim), Width: w as u64, Height: h, DepthOrArraySize: d as u16, MipLevels: mips, Format: DXGI_FORMAT(fmt as i32), SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default() };
-            let mut ours = std::ptr::null_mut();
-            assert_eq!(create_texture_computer((&ours_desc as *const D3D12_RESOURCE_DESC).cast(), &mut ours), S_OK);
-            // XG_TEXTURE2D_DESC / XG_TEXTURE3D_DESC (xg_xs.h): bind flag 8 a shader resource,
-            // swizzle mode 5 (4KB_S).
-            let kit_desc: Vec<u32> = if dim == 3 { vec![w, h, mips as u32, d, fmt, 1, 0, 0, 8, 0, 0, 5, 0] } else { vec![w, h, d, mips as u32, fmt, 0, 8, 0, 0, 5, 0] };
-            let mut kit = std::ptr::null_mut();
-            let hr = unsafe { if dim == 3 { f2(kit_desc.as_ptr(), &mut kit) } else { f3(kit_desc.as_ptr(), &mut kit) } };
-            assert!(hr >= 0, "kit computer for {dim} {w}x{h}x{d} format {fmt}: {hr:#x}");
-            let (ko, oo): (Offset, Offset) = unsafe { (slot(kit, 0x30), slot(ours, 0x30)) };
-            let s = &unsafe { this(ours) }.shape;
-            let (mut checked, mut first) = (0u64, None);
-            for (mip, l) in s.levels.iter().enumerate() {
-                let zs = if dim == 4 { l.d } else { d as usize };
-                for z in 0..zs as u32 {
-                    for y in 0..l.h.max(1) as u32 {
-                        for x in 0..l.w as u64 {
-                            let (a, b) = unsafe { (ko(kit, 0, mip as u32, x, y, z, 0, std::ptr::null_mut()), oo(ours, 0, mip as u32, x, y, z, 0, std::ptr::null_mut())) };
-                            checked += 1;
-                            if a != b && first.is_none() {
-                                first = Some(format!("level {mip} ({x}, {y}, {z}): kit {a:#x}, ours {b:#x}"));
+        // (mode, element bytes, dimension) -> (shapes compared, first disagreement, not read)
+        let mut table: std::collections::BTreeMap<(u32, usize, i32), (u32, Option<String>, u32)> = Default::default();
+        for mode in [0u32, 1, 2, 5, 6, 9, 10] {
+            for &fmt in &formats {
+                for &(dim, list) in shapes {
+                    for &(w, h, d, mips) in list {
+                        let (bpe, bc) = layout::element(fmt).unwrap();
+                        if bc && dim == 2 {
+                            continue;
+                        }
+                        let e = table.entry((mode, bpe, dim)).or_default();
+                        let Some(shape) = layout::Shape::of(dim, w as u64, h, d as u16, mips, fmt, 0x100 | mode, 1) else {
+                            e.2 += 1;
+                            continue;
+                        };
+                        // XG_TEXTURE1D/2D/3D_DESC (xg_xs.h): bind flag 8 a shader resource.
+                        let kit_desc: Vec<u32> = match dim {
+                            2 => vec![w, mips as u32, d, fmt, 0, 8, 0, 0, mode, 0],
+                            3 => vec![w, h, mips as u32, d, fmt, 1, 0, 0, 8, 0, 0, mode, 0],
+                            _ => vec![w, h, d, mips as u32, fmt, 0, 8, 0, 0, mode, 0],
+                        };
+                        let mut kit = std::ptr::null_mut();
+                        let hr = unsafe { makers[(dim - 2) as usize](kit_desc.as_ptr(), &mut kit) };
+                        // A description the kit refuses (1D in a swizzled mode, linear BC) is no
+                        // console texture: nothing to compare.
+                        if hr < 0 {
+                            continue;
+                        }
+                        let ko: Offset = unsafe { slot(kit, 0x30) };
+                        let mut first = None;
+                        'levels: for (mip, l) in shape.levels.iter().enumerate() {
+                            let zs = if dim == 4 { l.d } else { d as usize };
+                            for z in 0..zs {
+                                for y in 0..l.h.max(1) {
+                                    for x in 0..l.w {
+                                        // Ours as our computer answers (element_offset's rule).
+                                        let (slice, zz) = if l.d > 1 || l.zplane > 0 { (0, z) } else { (z, 0) };
+                                        let ours = (slice * shape.slice + l.start + l.offset(shape.pattern, x, y, zz)) as u64;
+                                        let theirs = unsafe { ko(kit, 0, mip as u32, x as u64, y as u32, z as u32, 0, std::ptr::null_mut()) };
+                                        if ours != theirs {
+                                            first = Some(format!("{w}x{h}x{d} levels {mips} format {fmt} level {mip} ({x}, {y}, {z}): kit {theirs:#x}, ours {ours:#x}"));
+                                            break 'levels;
+                                        }
+                                    }
+                                }
                             }
+                        }
+                        let (kit_size, our_size) = (unsafe { (slot::<Size>(kit, 0x18))(kit) }, (shape.slice * shape.arrays as usize) as u64);
+                        if first.is_none() && kit_size != our_size {
+                            first = Some(format!("{w}x{h}x{d} levels {mips} format {fmt}: size kit {kit_size:#x}, ours {our_size:#x}"));
+                        }
+                        unsafe { (slot::<Rel>(kit, 0x08))(kit) };
+                        e.0 += 1;
+                        if e.1.is_none() {
+                            e.1 = first;
                         }
                     }
                 }
             }
-            type Size = unsafe extern "C" fn(*mut c_void) -> u64;
-            let kit_size = unsafe { (slot::<Size>(kit, 0x18))(kit) };
-            let our_size = (s.slice * s.arrays as usize) as u64;
-            if kit_size != our_size && first.is_none() {
-                first = Some(format!("size: kit {kit_size:#x}, ours {our_size:#x}"));
-            }
-            eprintln!("dim {dim} {w}x{h}x{d} levels {mips} format {fmt}: {checked} elements, {}", first.as_deref().unwrap_or("all agree"));
-            if let Some(f) = first {
-                bad.push(format!("dim {dim} {w}x{h}x{d} levels {mips} format {fmt}: {f}"));
-            }
-            unsafe {
-                (slot::<Rel>(kit, 0x08))(kit);
-                (slot::<Rel>(ours, 0x08))(ours);
+        }
+        let mut bad = vec![];
+        for (&(mode, bpe, dim), (n, first, not_read)) in &table {
+            let agree = *n > 0 && first.is_none() && *not_read == 0;
+            eprintln!("mode {mode:2} {bpe:2}-byte dim {dim}: {n} shapes, {not_read} not read: {}", first.as_deref().unwrap_or(if *n > 0 { "all agree" } else { "none compared" }));
+            if layout::kit_proven(mode, bpe, dim) != agree {
+                bad.push(format!("mode {mode} {bpe}-byte dim {dim}: listed proven {}, agrees on every shape {agree}", layout::kit_proven(mode, bpe, dim)));
             }
         }
         assert!(bad.is_empty(), "{bad:#?}");
