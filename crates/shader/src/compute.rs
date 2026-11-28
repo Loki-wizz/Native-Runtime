@@ -27,6 +27,12 @@ pub(super) struct State {
     ldepth: u32,
     gdepth: u32,
     frames: Vec<u8>,
+    /// Per predicated frame (frames bit 4), the convergence state outside it: inside, the frame
+    /// is a converged scope of its own (lane A's predicated loops).
+    outside: Vec<(u32, u32, Vec<Option<(String, bool)>>)>,
+    /// Group-wide votes emitted so far (names ga{n}).
+    #[allow(dead_code)]
+    votes: u32,
     /// Enclosing constructs, innermost last: a lane if's condition and whether its else part is
     /// open, or None for anything else (a frame, a wave or uniform if).
     open: Vec<Option<(String, bool)>>,
@@ -288,7 +294,18 @@ pub(super) fn leave_if(c: &mut Ctx, k: (bool, bool)) {
 
 /// A loop in a multi-wave group may run different counts per wave; a loop holding an end may
 /// end some threads while others go round again.
-pub(super) fn enter_frame(c: &mut Ctx, is_loop: bool, body: &[crate::structure::Node]) {
+/// `live`: Some(this thread's live bit) for lane A's predicated loop, which every thread of the
+/// group runs every iteration (its exits are its own breaks and continues, which clear the live
+/// bit or skip the rest of the round; its body's nodes are guarded through `guard`). Entered
+/// converged, it is a converged scope: barriers at its body's top level and ballots in its
+/// guards (closed and reopened as lane ifs) are group-uniform.
+pub(super) fn enter_frame(c: &mut Ctx, is_loop: bool, body: &[crate::structure::Node], live: Option<&str>) {
+    if live.is_some() && c.h.ldepth == 0 && c.h.gdepth == 0 && !c.h.partial_end {
+        let open = std::mem::take(&mut c.h.open);
+        c.h.outside.push((c.h.ldepth, c.h.gdepth, open));
+        c.h.frames.push(4);
+        return;
+    }
     fn ends(ns: &[crate::structure::Node]) -> bool {
         use crate::structure::Node;
         ns.iter().any(|n| match n {
@@ -322,9 +339,46 @@ pub(super) fn enter_frame(c: &mut Ctx, is_loop: bool, body: &[crate::structure::
 
 pub(super) fn leave_frame(c: &mut Ctx) {
     let f = c.h.frames.pop().unwrap_or(0);
+    if f & 4 != 0 {
+        let (l, g, open) = c.h.outside.pop().unwrap();
+        (c.h.ldepth, c.h.gdepth, c.h.open) = (l, g, open);
+        return;
+    }
     c.h.open.pop();
     c.h.ldepth -= (f & 1) as u32;
     c.h.gdepth -= (f >> 1 & 1) as u32;
+}
+
+/// Lane A's guard around a node of a predicated loop's body (`if ({cond}) {`, cond the live
+/// bit and not continued): a lane if as far as convergence goes, so a ballot inside it closes it
+/// and asks the group with `cond` in its bit.
+#[allow(dead_code)] // until lane A's tree.rs calls it
+pub(super) fn guard(c: &mut Ctx, cond: &str) {
+    c.h.open.push(Some((cond.to_string(), false)));
+    c.h.ldepth += 1;
+}
+
+/// The end of `guard`'s if.
+#[allow(dead_code)] // until lane A's tree.rs calls it
+pub(super) fn unguard(c: &mut Ctx) {
+    c.h.open.pop();
+    c.h.ldepth -= 1;
+}
+
+/// Whether `bit` is set in any thread of the group (an HLSL bool), asked where every thread
+/// of the group is present: a predicated loop's body at its top level, at the end of a round.
+#[allow(dead_code)] // until lane A's tree.rs calls it
+pub(super) fn group_any(c: &mut Ctx, bit: &str) -> Result<String, String> {
+    converged(c, "a predicated loop's vote")?;
+    let n = c.h.votes;
+    c.h.votes += 1;
+    // bal_ is declared once a ballot is counted.
+    c.h.ballots += 1;
+    writeln!(c.pre, "    bool ga{n} = false;").unwrap();
+    writeln!(c.body, "    GroupMemoryBarrierWithGroupSync(); if ((gi & 31u) == 0u) bal_[gi >> 5] = 0u; GroupMemoryBarrierWithGroupSync();").unwrap();
+    writeln!(c.body, "    if ({bit}) InterlockedOr(bal_[gi >> 5], 1u << (gi & 31u)); GroupMemoryBarrierWithGroupSync();").unwrap();
+    writeln!(c.body, "    {{ uint a_ = 0u; for (uint w_ = 0u; w_ < {}u; w_++) a_ |= bal_[w_]; ga{n} = a_ != 0u; }}", c.group.div_ceil(32)).unwrap();
+    Ok(format!("ga{n}"))
 }
 
 /// Before node `n` of the innermost frame's body: a break or continue under a test in `n`
