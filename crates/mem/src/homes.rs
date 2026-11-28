@@ -102,6 +102,7 @@ struct Opened {
 static OPENED_HEAPS: Mutex<Option<Opened>> = Mutex::new(None);
 static UNFILLED: host::Counter = host::Counter::new("mem: binds into the streaming window over tiles with no bytes yet (they read zeros)");
 static NO_HOME: host::Counter = host::Counter::new("mem: GPU addresses with no home");
+static BEFORE_CARD: host::Counter = host::Counter::new("mem: card-only commit looked up before its card resource was made (answered none)");
 static NO_DEVICE: host::Counter = host::Counter::new("mem: GPU homes asked before the device");
 static OPENED: host::Counter = host::Counter::new("mem: PC memory opened as a Direct3D 12 heap for the card (slow form)");
 static SLOW_BINDS: host::Counter = host::Counter::new("mem: card bound PC memory (slow form), every bind");
@@ -199,7 +200,11 @@ pub fn home_for(game: u64, access: Access) -> Option<GpuHome> {
     let va = game as usize;
     let found = find(va, access);
     if found.is_none() {
-        NO_HOME.hit();
+        if crate::region_at(va).is_some_and(|r| crate::resources::card_only(r.what)) {
+            BEFORE_CARD.hit();
+        } else {
+            NO_HOME.hit();
+        }
     }
     found
 }
@@ -229,6 +234,10 @@ fn find(va: usize, access: Access) -> Option<GpuHome> {
         return Some(e.at(*b, va));
     }
     let region = crate::region_at(va)?;
+    // A commit only the card uses: its home is the card resource made over it, none before.
+    if crate::resources::card_only(region.what) {
+        return None;
+    }
     let Some(dev) = crate::card::device() else {
         NO_DEVICE.hit();
         return None;

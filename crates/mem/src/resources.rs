@@ -135,6 +135,10 @@ pub fn resource_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> Resource
     let (va, len) = (va as usize, (len as usize).div_ceil(PAGE) * PAGE);
     let r = match crate::region_at(va) {
         Some(r) if r.what == "write-only placeholder area" && va + len <= r.base + r.size => r,
+        Some(r) if card_only(r.what) && va + len <= r.base + r.size => {
+            TO_CARD.hit();
+            return ResourceHome::Card;
+        }
         _ => {
             // Whole inside a range already on the card (the graphics heap's one buffer): its home.
             let pieces = PIECES.lock().unwrap();
@@ -333,6 +337,14 @@ pub(crate) fn graphics_heap_refused() -> u64 {
 static GRAPHICS_HEAP_REFUSED: host::Counter = host::Counter::new("mem: the graphics heap's one buffer REFUSED by the card, left in PC memory (slow form)");
 /// Whether the graphics heap's card-read parts go onto the card (the default) rather than stay in
 /// PC memory (`VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=0`).
+/// A commit of a class only the card uses. The game makes one resource over each, a depth
+/// target, and the processor never writes it: its making skips the initial-data copy and keeps no
+/// processor pointer (exe: read by lane B, to be validated (B-12)). Its home is that resource,
+/// made on the card; the PC commit only holds the address.
+pub(crate) fn card_only(what: &str) -> bool {
+    what == "graphics read-write commit"
+}
+
 pub(crate) fn graphics_heap_goes_to_card() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_MEM_GRAPHICS_HEAP_ON_CARD").as_deref() != Ok("0"))

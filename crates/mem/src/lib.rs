@@ -518,6 +518,17 @@ extern "system" fn transfer_memory(dir: u32, bytes: u64) -> i32 {
     1
 }
 
+// XMemVirtualQuery(address, info, length) -> bytes written, as VirtualQuery: our memory is
+// Windows memory, so Windows' own answer is the PC one (XboxBvhBuilder.dll imports it; exe:
+// lane X's ANSWERS.tsv; the shape is VirtualQuery's, inferred from the name, to be validated).
+extern "system" fn virtual_query(addr: usize, info: *mut c_void, len: usize) -> usize {
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn VirtualQuery(addr: usize, info: *mut c_void, len: usize) -> usize;
+    }
+    unsafe { VirtualQuery(addr, info, len) }
+}
+
 macro_rules! export {
     ($name:literal, $f:expr) => {
         host::Export { dll: "xmem.dll", name: $name, addr: $f as *const c_void }
@@ -526,7 +537,7 @@ macro_rules! export {
 
 type SiteFn = unsafe extern "system" fn(usize, usize, usize, usize, usize);
 
-static EXPORTS: [host::Export; 14] = [
+static EXPORTS: [host::Export; 15] = [
     // Patch sites of `sites\mem.patches.txt`, called by host after the original call.
     host::Export { dll: "site", name: "mem_chunk_pop_a", addr: ring::chunk_popped as SiteFn as *const c_void },
     host::Export { dll: "site", name: "mem_chunk_pop_b", addr: ring::chunk_popped as SiteFn as *const c_void },
@@ -542,9 +553,10 @@ static EXPORTS: [host::Export; 14] = [
     export!("XMemMapPhysicalPagesScatter", map_physical_pages_scatter as unsafe extern "system" fn(*const u64, u32, *const u64) -> i32),
     export!("XMemTransferMemory", transfer_memory as extern "system" fn(u32, u64) -> i32),
     export!("XMemVirtualAlloc", virtual_alloc as extern "system" fn(usize, usize, u32, u64, u32) -> usize),
+    export!("XMemVirtualQuery", virtual_query as extern "system" fn(usize, *mut c_void, usize) -> usize),
 ];
 
-/// The console-only imports this crate answers (the 12 of xmem.dll), and its patch sites, for
+/// The console-only imports this crate answers (the 13 of xmem.dll), and its patch sites, for
 /// the binder in `host`.
 pub fn exports() -> host::Exports {
     &EXPORTS

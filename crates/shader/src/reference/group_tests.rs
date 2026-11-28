@@ -154,3 +154,26 @@ fn gs_alloc_is_captured() {
     let g = run_group(&code, vec![Wave::new(32)], 0, Memory::default(), 10).unwrap();
     assert_eq!(g.gs_alloc, [(0, 3, 5)]);
 }
+
+/// A D16 store-format into a 32-bit float format: two halves per VGPR, LSBs first, each
+/// widened to its float (8.1.4).
+#[test]
+fn a_d16_store_format_widens_its_halves() {
+    let base = 0x10_0000u64;
+    // buffer_store_format_d16_xy v1, v0, s[0:3], 0 offen
+    let words = [0b111000 << 26 | 133 << 18 | 1 << 12, 0 | 1 << 8 | 0 << 16 | 128 << 24, END];
+    let code = program(&words, &["buffer_store_format_d16_xy", "s_endpgm"]);
+    let vs = [base as u32, (base >> 32) as u32, 4096, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 3 << 28];
+    let mut w = compute_waves(4 << 1, 32, [32, 1, 1], [0; 3], &vs).unwrap().remove(0);
+    for lane in 0..32 {
+        w.v[0][lane] = 8 * lane as u32;
+        w.v[1][lane] = 0x3c00 | 0xc000 << 16; // 1.0, -2.0
+    }
+    let mut mem = Memory::default();
+    mem.map(base, vec![0; 4096]);
+    let g = run_group(&code, vec![w], 0, mem, 10).unwrap();
+    for lane in 0..32u64 {
+        assert_eq!(f32::from_bits(g.mem.dword(base + 8 * lane).unwrap()), 1.0);
+        assert_eq!(f32::from_bits(g.mem.dword(base + 8 * lane + 4).unwrap()), -2.0);
+    }
+}
