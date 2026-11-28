@@ -3541,6 +3541,14 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     // stays in the common layout, and the game's barriers on it are dropped, as for streamed ones.
     let cpu_fed = d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && d.Flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0;
     let layout = if cpu_fed { D3D12_BARRIER_LAYOUT_COMMON } else { layout };
+    // A depth texture the console also lets shaders write (its unordered or target flag went in
+    // `pc_desc1`) cannot start in those layouts on a PC (error 524; the game traps on the failure).
+    let layout = if d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0 && (layout == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS || layout == D3D12_BARRIER_LAYOUT_RENDER_TARGET) {
+        DEPTH_WRITTEN.hit();
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE
+    } else {
+        layout
+    };
     is_streamed |= cpu_fed;
     let hr = match streamed {
         Some(t) => {
@@ -5039,6 +5047,7 @@ pub(crate) fn texture_layout(o: *mut c_void) -> Option<u32> {
     }
 }
 
+static DEPTH_WRITTEN: host::Counter = host::Counter::new("gfx: depth textures the console lets shaders write: unordered or target layouts taken as depth-write (the shader writes do not reach them yet)");
 static ENHANCED_BARRIERS: host::Counter = host::Counter::new("gfx: enhanced barriers (list slot 146)");
 
 /// Diag: once per resource and direction, a barrier with layout 31 on either side, as the game
@@ -5114,7 +5123,21 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 // (in recording order, which the card's order may differ from: so it is not used to
                 // translate, only checked and read by the present).
                 let (gb, ga) = (e[2] as u32, (e[2] >> 32) as u32);
-                let (before, after) = (console_layout(gb), console_layout(ga));
+                let (mut before, mut after) = (console_layout(gb), console_layout(ga));
+                // The same depth textures: a barrier into or out of the unordered or target layout
+                // names depth-write on that side (sync all, access and layout depth-stencil write).
+                // ponytail: the shader writes the console makes there do not reach the texture; the
+                // PC form is a twin colour texture copied into the depth one (lane C).
+                if [before, after].iter().any(|&l| l == 2 || l == 3) && unsafe { ID3D12Resource::from_raw_borrowed(&real_of(o)) }.is_some_and(|r| unsafe { r.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0) {
+                    DEPTH_WRITTEN.hit();
+                    for (side, l) in [(0u32, &mut before), (32, &mut after)] {
+                        if *l == 2 || *l == 3 {
+                            *l = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32;
+                            e[0] = e[0] & !(0xffff_ffffu64 << side) | (D3D12_BARRIER_SYNC_ALL.0 as u64) << side;
+                            e[1] = e[1] & !(0xffff_ffffu64 << side) | (D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u64) << side;
+                        }
+                    }
+                }
                 if gb == 31 && texture_layout(o).is_some_and(|l| l != before) {
                     LAYOUT_DISAGREES.hit();
                     if LAYOUT_DISAGREES.get() <= 8 {
