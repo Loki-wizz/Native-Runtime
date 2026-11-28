@@ -840,6 +840,9 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
             }
             let at = |u: f32, size: u64| (if unnorm { u as f64 } else { u as f64 * size as f64 } - 0.5).floor() as i64;
             let (x0, y0) = (at(a(0), width), at(a(1), height));
+            if [x0, y0].iter().any(|v| v.unsigned_abs() >= 1 << 31) {
+                return refuse("a gather past 2^31 texels (the guide gives no answer there)");
+            }
             let (xa, xb, ya, yb) = (wrap(x0, width, clamp[0]), wrap(x0 + 1, width, clamp[0]), wrap(y0, height, clamp[1]), wrap(y0 + 1, height, clamp[1]));
             let comp = dmask.trailing_zeros() as usize;
             for (n, (tx, ty)) in [(xa, yb), (xb, yb), (xb, ya), (xa, ya)].into_iter().enumerate() {
@@ -859,6 +862,9 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
                 return refuse("a filtered sample at a coordinate that is not finite (the guide does not give the filter's answer)");
             }
             let ((x0, fx), (y0, fy)) = (at(a(0), width), at(a(1), height));
+            if [x0, y0, if three { at(a(2), depth).0 } else { 0 }].iter().any(|v| v.unsigned_abs() >= 1 << 31) {
+                return refuse("a filtered sample past 2^31 texels (the guide gives no answer there)");
+            }
             let (xa, xb, ya, yb) = (wrap(x0, width, clamp[0]), wrap(x0 + 1, width, clamp[0]), wrap(y0, height, clamp[1]), wrap(y0 + 1, height, clamp[1]));
             // 3D: the same in z over two slices, eight texels (inferred, as the 2D weights).
             let ((z0, fz), slices) = if three { (at(a(2), depth), 2) } else { ((0, 0.0), 1) };

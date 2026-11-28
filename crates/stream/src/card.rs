@@ -215,6 +215,9 @@ pub struct D3dCard {
     small_heaps: Vec<Option<ID3D12Heap>>,
     /// Small textures placed (`VICTORY_SMALL_TEXTURES`; a test of reserved levels turns it off).
     small_ok: bool,
+    /// This card's own share of MAPPED_FRAMES, NOT_BINK and MAPPED_WRITES (the counters are the
+    /// process's; tests read these beside other tests' cards).
+    mapped_seen: [u64; 3],
     retire_small: VecDeque<(u64, gfx::CardMark, Run)>,
     /// The batch being recorded (its value already taken: `value`), submitted by `flush`.
     open: Option<Slot>,
@@ -351,6 +354,10 @@ pub fn window_on() -> bool {
 const TILE_CHUNK: u64 = 1024;
 const UPLOAD_CHUNK: u64 = 64 << 20;
 static TILE_HEAPS: host::Counter = host::Counter::new("stream: card heaps made for streamed textures' tiles (64 MiB, more as needed)");
+static SPARES_GIVEN: host::Counter = host::Counter::new("stream: bytes of wholly free card heaps released over the card's budget (the spares too)");
+/// When mem last asked for card memory back (over Windows' budget): no heap is made ahead
+/// for 2 s after.
+pub static OVER_BUDGET: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 static HEAPS_GIVEN_UP: host::Counter = host::Counter::new("stream: card tile heaps released once wholly free (one spare kept)");
 static UPLOAD_CHUNKS: host::Counter = host::Counter::new("stream: upload buffers made for staging (64 MiB, more as needed)");
 
@@ -602,7 +609,7 @@ impl D3dCard {
             let _ = fence.SetName(windows::core::w!("stream copy fence"));
         }
         let _ = COPY_FENCE.set(fence.clone());
-        Ok(D3dCard { open: None, batched: 0, open_since: None, device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), retire_small: VecDeque::new() })
+        Ok(D3dCard { open: None, batched: 0, open_since: None, device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], retire_small: VecDeque::new() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
@@ -1107,6 +1114,7 @@ impl D3dCard {
         match self.copy_levels(&res, &subs, j.up) {
             Ok(()) => {
                 MAPPED_FRAMES.hit();
+                self.mapped_seen[0] += 1;
                 note_fill(va, FILL_MAPPED, len);
                 true
             }
@@ -1469,8 +1477,33 @@ impl D3dCard {
     /// under half a heap free, so a heap made ahead never meets another wholly free one and is
     /// never given straight back (`release_empty` keeps the lowest empty heap).
     pub fn heaps_wanted(&self) -> (ID3D12Device, Option<u64>, Option<u64>) {
-        let low = |r: &Runs, any: bool| (any && r.free_now() < TILE_CHUNK / 2).then(|| r.chunk_for(1));
+        let over = OVER_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed().as_secs() < 2);
+        let low = |r: &Runs, any: bool| (!over && any && r.free_now() < TILE_CHUNK / 2).then(|| r.chunk_for(1));
         (self.device.clone(), low(&self.tiles, !self.tile_heaps.is_empty()), low(&self.page_tiles, self.window.is_some()))
+    }
+
+    /// Over the card's budget (mem's giver, on the flusher): every wholly free heap goes, the
+    /// spares too (texture tiles, the window's, small textures'). A heap is wholly free only
+    /// when every run in it came back, and a run comes back only once the copy queue and the
+    /// game's lists are past its last use (`reclaim`): no mapped tile, no placed texture, no
+    /// copy in flight. Bytes released.
+    pub fn give_spares(&mut self) -> u64 {
+        self.reclaim();
+        let mut bytes = 0;
+        for (c, n) in self.tiles.release_empties(0) {
+            self.tile_heaps[c] = None;
+            bytes += n * crate::pool::TILE;
+        }
+        for (c, n) in self.page_tiles.release_empties(0) {
+            self.page_heaps[c] = None;
+            bytes += n * crate::pool::TILE;
+        }
+        for (c, n) in self.small_tiles.release_empties(0) {
+            self.small_heaps[c] = None;
+            bytes += n * 4096;
+        }
+        SPARES_GIVEN.add(bytes);
+        bytes
     }
 
     /// A heap made ahead joins the tile heaps (`pages`: the window's).
@@ -1711,7 +1744,10 @@ impl D3dCard {
                 match self.textures.get(&va).map(|t| t.source.is_none()) {
                     Some(true) => { STREAMED_WRITES.hit(); }
                     Some(false) => { REWRITES.add(subs.len() as u64); }
-                    None => { MAPPED_WRITES.add(subs.len() as u64); }
+                    None => {
+                        MAPPED_WRITES.add(subs.len() as u64);
+                        self.mapped_seen[2] += subs.len() as u64;
+                    }
                 }
                 let slice = len / arrays as usize;
                 Some((Job { range: 0, ticket: 0, len: len as u64, up, what: What::Whole { va, res, desc, pattern, levels, subs, slice } }, at, len))
@@ -1775,6 +1811,7 @@ impl D3dCard {
                 if !m.counted && !planes(m.cpu, m.len as u64) {
                     m.counted = true;
                     NOT_BINK.hit();
+                    self.mapped_seen[1] += 1;
                 }
                 continue;
             }
@@ -2296,20 +2333,20 @@ mod tests {
         finish(&mut card, jobs);
         wait_idle(&mut card);
         assert!(read_back(&mut card, &res, &pdesc, 3) == lin, "converted at its unmap, every level");
-        let (writes, not_bink) = (MAPPED_WRITES.get(), NOT_BINK.get());
+        let [_, not_bink, writes] = card.mapped_seen;
         fill(mapped, 50);
         assert!(card.mapped_frame(None, &|_, _| false).is_empty());
         assert!(card.mapped_frame(None, &|_, _| false).is_empty());
-        assert_eq!(MAPPED_WRITES.get(), writes, "nothing converted once a frame");
-        assert_eq!(NOT_BINK.get(), not_bink + 1, "no Bink plane: counted once");
+        assert_eq!(card.mapped_seen[2], writes, "nothing converted once a frame");
+        assert_eq!(card.mapped_seen[1], not_bink + 1, "no Bink plane: counted once");
         // A decode of its set: converted from its bytes, the lock's part apart from the fill.
         let lin = fill(mapped, 77);
-        let frames = MAPPED_FRAMES.get();
+        let frames = card.mapped_seen[0];
         assert!(card.begin_planes(&[va + 4096]).is_empty(), "another plane's address");
         let jobs = card.begin_planes(&[va + 16]);
         assert_eq!(jobs.len(), 1);
         finish(&mut card, jobs);
-        assert_eq!(MAPPED_FRAMES.get(), frames + 1);
+        assert_eq!(card.mapped_seen[0], frames + 1);
         wait_idle(&mut card);
         assert!(read_back(&mut card, &res, &pdesc, 3) == lin, "converted at the decode");
         drop(at_map);
@@ -2404,6 +2441,33 @@ mod tests {
 
     /// e3: tiles taken until under half a heap is free ask for a heap ahead; one made off the
     /// card's lock and added serves the next takes with no heap made inline.
+    /// Over budget: a heap holding one live tile is never released, nor one whose last tile
+    /// waits for a copy in flight; once that copy's fence passes, the heap goes, the spare too.
+    #[test]
+    fn over_budget_only_wholly_free_heaps_are_released() {
+        let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
+        let _full = card.tile_run(TILE_CHUNK as u32).unwrap();
+        let one = card.tile_run(1).unwrap();
+        assert_eq!(card.tile_heaps.iter().filter(|h| h.is_some()).count(), 2);
+        assert_eq!(card.give_spares(), 0, "a heap with one live tile stays");
+        assert!(card.tile_heaps.iter().all(|h| h.is_some()));
+        // Its tile let go behind a copy not yet passed (the fence's next value).
+        card.retire_run(true, one[0]);
+        assert_eq!(card.give_spares(), 0, "a heap whose tile a copy in flight may touch stays");
+        assert!(card.tile_heaps[1].is_some());
+        unsafe { card.fence.Signal(card.value + 1) }.unwrap();
+        let mut freed = 0;
+        for _ in 0..200 {
+            freed += card.give_spares();
+            if freed > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(freed, TILE_CHUNK * crate::pool::TILE, "the wholly free heap, the spare, goes");
+        assert!(card.tile_heaps[1].is_none() && card.tile_heaps[0].is_some(), "the heap with live tiles stays");
+    }
+
     #[test]
     fn tile_heaps_are_made_ahead_when_tiles_run_low() {
         let device = warp();

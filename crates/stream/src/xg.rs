@@ -60,6 +60,7 @@ macro_rules! slot_stop {
     ($name:literal) => {{
         // Goes on as E_NOTIMPL (a slot of the interface no call of the game's has reached).
         extern "system" fn f() -> Hr {
+            crate::stub_called($name);
             host::stop!($name, 0x8000_4001u32 as Hr)
         }
         f as *const c_void

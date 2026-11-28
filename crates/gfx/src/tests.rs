@@ -620,6 +620,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         call!(list, 126, fn(u32, *const [u32; 2]), 0, &[0u32, 0]);
         call!(list, 128, fn(*const [u32; 2]), &[1u32, 0]);
         // Slot 72 (X-439): an end-of-pipe timestamp to a game address, there once the card is past.
+        unsafe { std::ptr::write_volatile(&mut *stamp, 0) };
         call!(list, 72, fn(usize, u64, u32, u32), &mut *stamp as *mut u64 as usize, 0, 0, 1);
         assert!(call!(list, 9, fn() -> HRESULT,).is_ok());
 
@@ -654,6 +655,9 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         assert!(call!(fence, 9, fn(u64, HANDLE) -> HRESULT, frame, event).is_ok());
         unsafe { WaitForSingleObject(event, INFINITE) };
         assert_eq!(call!(fence, 8, fn() -> u64,), frame);
+        // The timestamp is at its address once the game's fence says the frame is done (the signal
+        // was held until it was copied), not at some later call.
+        assert_ne!(unsafe { std::ptr::read_volatile(&*stamp) }, 0, "frame {frame}'s slot-72 timestamp absent when its fence signalled");
         if frame == 1 {
             let r = real_resource(readback).unwrap();
             let mut p = std::ptr::null_mut();
@@ -663,8 +667,12 @@ fn the_game_start_runs_through_our_tables_on_warp() {
             assert!(got[16..80].iter().all(|&b| b == 0x5a), "slot 62 copied the upload into the read-back buffer");
         }
     }
-    // Frame 1's timestamp reached its address at frame 2's submit (after frame 1 completed).
-    assert_ne!(unsafe { std::ptr::read_volatile(&*stamp) }, 0, "the slot-72 timestamp was not copied to its address");
+    // Nothing of ours writes there after the fence: the game may free or reuse it (a later copy
+    // landed in a freed block Direct3D had taken back, and the next submit read it as a pointer).
+    unsafe { std::ptr::write_volatile(&mut *stamp, 0x5a5a_5a5a) };
+    drain();
+    assert_eq!(unsafe { std::ptr::read_volatile(&*stamp) }, 0x5a5a_5a5a, "a timestamp written after its fence");
+    assert!(HELD_FOR_STAMPS.get() >= 2);
     let mut freq = 0u64;
     assert!(call!(queue, 18, fn(*mut u64) -> HRESULT, &mut freq).is_ok());
     assert!(freq > 0);
@@ -2007,12 +2015,44 @@ fn world(timing: bool) {
     compute_binds(0);
     set(52, 1100);
     call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, ab, 0, cb, 0);
+    // The same from a buffer gfx does not track the state of (gate5v's ERROR 538: the write-only
+    // pool's opened buffer, a window of a home, resting in the common state), copied into and
+    // executed from in the same list.
+    // Made in the common state (slot 27), its tracked state then dropped: what mem's pool buffer is to gfx.
+    let pool = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf(65536, uav), D3D12_RESOURCE_STATE_COMMON);
+    pre(pool).legacy.store(0, Relaxed);
+    assert!(legacy_state(pool).is_none());
+    let back = COPY_DEST_BACK.get();
+    call!(list, 15, fn(P, u64, P, u64, u64), pool, 0x100, args, 48, 12);
+    set(56, 1200);
+    call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, pool, 0x100, std::ptr::null_mut(), 0);
+    assert!(COPY_DEST_BACK.get() > back, "back to the common state after the copy into it");
     call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)].as_ptr());
     call!(list, 86, fn(P, P, u32), rb_out, out, 0);
     submit(4);
     wait(4);
     assert_eq!(indirect::ARGUMENT_STATES.get(), moved + 2, "the argument and the count buffer");
-    assert_eq!(read(rb_out, 64)[52..56], [1100, 1101, 1102, 1103], "dispatched from the copied records");
+    assert_eq!(read(rb_out, 64)[52..60], [1100, 1101, 1102, 1103, 1200, 1201, 1202, 1203], "dispatched from the copied records");
+
+    // ERROR 1334's class: a texture's creation layout is its recorded layout until its first
+    // barrier, on every creation path (slot 27 by its legacy state, 127 by layout; slot 133's in
+    // a placeholder area, which these tests have none of).
+    let color = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Flags: D3D12_RESOURCE_FLAG_NONE, ..depth_desc };
+    let made_rt = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..color }, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    assert_eq!(texture_layout(made_rt), Some(D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32));
+    let made_srv = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &color, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    assert_eq!(texture_layout(made_srv), Some(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32));
+    let uav_tex = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R32_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+    };
+    let ua = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0;
+    let mut made3: P = std::ptr::null_mut();
+    let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    assert!(call!(dev, 127, fn(*const D3D12_HEAP_PROPERTIES, D3D12_HEAP_FLAGS, *const D3D12_RESOURCE_DESC1, i32, *const c_void, P, u32, *const c_void, *const GUID, *mut P) -> HRESULT,
+        &props, D3D12_HEAP_FLAG_NONE, &uav_tex, ua, std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null(), &NO_IID, &mut made3).is_ok());
+    assert_eq!(texture_layout(made3), Some(ua as u32));
+
 
     // Device slots 18 and 19: buffer views past their buffer's end, gate5g's shapes (the console
     // reads 0 there; the PC refused them, error 31): one wholly past (null), one partly (cut).
@@ -2270,7 +2310,7 @@ fn world(timing: bool) {
         "view\t3\troot\tsrv\traw\t0\t8000\nview\t11\troot\tsrv\ttex2d\t0\t0\n",
         "view\t2\t0\tsrv\traw\t0\t0\nview\t2\t0\tuav\ttex2d\t0\t0\nview\t2\t0\tuav\tstructured\t16\t0\nview\t2\t0\tuav\traw\t0\t1024\n",
         "view\t2\t10\tsrv\ttex3d\t0\t0\nview\t2\t10\tuav\ttex2d\t0\t0\n",
-        "view\t2\t5000\tsrv\traw\t0\t0\nview\t2\t262100\tsrv\traw\t0\t0\nview\t2\theap\tsrv\traw\t0\t0\ntable\t2\t1\n",
+        "view\t2\t5000\tsrv\traw\t0\t0\nview\t2\t262100\tsrv\traw\t0\t0\nview\t2\theap\tsrv\traw\t0\t0\nview\t2\tany\tsrv\traw\t0\t0\ntable\t2\t1\n",
     )).unwrap();
     let (rs, l) = engine::root_signature(&dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind)]).unwrap();
     let mut st = engine::ListState::default();
@@ -2287,10 +2327,43 @@ fn world(timing: bool) {
     ];
     let before: Vec<u64> = kinds.iter().map(|k| k.get()).collect();
     engine::before_draw(&mut st, &rs, &l);
-    for (k, b) in kinds.iter().zip(&before) {
+    // The check is off in release test builds and under VICTORY_CONTRACTS=0: nothing to count.
+    for (k, b) in kinds.iter().zip(&before).filter(|_| on()) {
         assert!(k.get() > *b, "named: {}", k.name);
     }
-    // Cached: the same pipeline with the same bindings is not checked again.
+    // R9: every root parameter a layout declares is bound (a root view has no bounds), and every
+    // table entry a bind file says the program reads holds a view of its own: the slot table (not
+    // made here), the remainder table, the ray-tracing registry (none yet), title memory (no
+    // directory), a game root view the title never bound, and a table whose entries were never
+    // written.
+    let bind9 = engine::parse(concat!(
+        "stage\tCs\nuser_dwords\t1\nuser\t0\t2\tTable\t0\n",
+        "root_srv\t255\nroot_srv\t244\nroot_srv\t249\nroot_srv\t3\nroot_srv\t254\nroot_uav\t253\n",
+        "memory\t254\t2097152\t65536\t2147483648\t253\t13194\n",
+        "view\t2\t7000\tsrv\traw\t0\t0\nview\t2\t7001\tuav\ttex2d\t0\t0\ntable\t2\t2\n",
+    )).unwrap();
+    let (rs9, l9) = engine::root_signature(&dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind9)]).unwrap();
+    let mut st9 = engine::ListState::default();
+    let t9 = ring + 32 * 6000;
+    st9.table(2, t9 as u64);
+    let holes = [0usize, 1, 7000, 7001].map(|e| t9 + e * 32);
+    assert!(holes.iter().all(|&g| views::holds_own(g) == Some(false)), "the entries start never written");
+    let filled = views::NULLS_FILLED.get();
+    let a9 = engine::before_draw(&mut st9, &rs9, &l9);
+    assert!(a9.slots.is_some_and(|s| s.1 != 0) && a9.remainders.is_some_and(|s| s.1 != 0) && a9.rt.is_some_and(|s| s.1 != 0), "t255, t244, t249 bound");
+    assert!(a9.memory.is_some_and(|m| m.1 != 0 && m.3 != 0), "title memory's directory and faults bound");
+    assert!(a9.views.iter().all(|v| v.4 != 0), "every game root view bound");
+    assert!(holes.iter().all(|&g| views::holds_own(g) == Some(true)), "each hole a null view of its own");
+    assert_eq!(views::NULLS_FILLED.get(), filled + 4);
+    engine::before_draw(&mut st9, &rs9, &l9);
+    assert_eq!(views::NULLS_FILLED.get(), filled + 4, "filled once");
+
+    // Cached: a pipeline's shape of bindings is checked its first four draws, then no more (the
+    // table moved, as the ring moves it each draw).
+    for _ in 0..3 {
+        engine::before_draw(&mut st, &rs, &l);
+    }
+    st.table(2, (ring + 32 * 120) as u64);
     let again: Vec<u64> = kinds.iter().map(|k| k.get()).collect();
     engine::before_draw(&mut st, &rs, &l);
     assert_eq!(kinds.iter().map(|k| k.get()).collect::<Vec<_>>(), again);
@@ -2334,4 +2407,23 @@ fn bounded_forms_from_the_engine_cache_make_pipelines_on_warp() {
     }
     println!("bounded forms made on WARP: {made} of {}; {both_refused} refused in both forms (wave size)", keys.len());
     assert!(made > 0);
+}
+
+/// (lane F, R7) A tracing program bound before rt's first registry reads the empty one: a card
+/// address, count 0 and zeros over every byte the lookup reads (header and entry 0, 0-40), so
+/// it finds no structure and traces no ray instead of reading an unset root SRV.
+#[test]
+fn the_empty_ray_tracing_registry_finds_nothing() {
+    unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        let (r, va) = crate::memdir::empty_registry(&d.unwrap()).expect("WARP makes the empty registry");
+        assert_ne!(va, 0);
+        assert!(r.GetDesc().Width >= 80);
+        let mut p = std::ptr::null_mut();
+        r.Map(0, None, Some(&mut p)).unwrap();
+        assert!(std::slice::from_raw_parts(p as *const u32, 20).iter().all(|&w| w == 0));
+    }
 }

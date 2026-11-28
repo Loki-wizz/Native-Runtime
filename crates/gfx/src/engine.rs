@@ -133,11 +133,13 @@ pub(crate) struct Expect {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Entry {
-    /// Index in the parameter's descriptor table.
+    /// Index in the parameter's descriptor table (iew entry: byte offset / 32).
     Table(u32),
     Root,
     /// Picked from the heap by a value in data.
     Heap,
+    /// Picked from the parameter's table at an offset the program computes (lane D).
+    Any,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -162,6 +164,7 @@ fn expect(w: &[&str], line: &str) -> Result<Expect, String> {
     let entry = match w.get(2).copied() {
         Some("root") => Entry::Root,
         Some("heap") => Entry::Heap,
+        Some("any") => Entry::Any,
         _ => Entry::Table(n(2)?),
     };
     let access = match w.get(3).copied() {
@@ -1079,7 +1082,7 @@ impl ListState {
 
 static MEMORY_UNMADE: host::Counter = host::Counter::new("gfx: title-memory binds with no directory (it could not be made: the program reads zeros)");
 static VIEWS_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a root view the title had not bound (the sink buffer, limit 0: the program reads 0 there)");
-static RT_TABLE_UNSET: host::Counter = host::Counter::new("gfx: engine draws that trace with no ray-tracing registry yet (t249 left unset)");
+static RT_TABLE_UNSET: host::Counter = host::Counter::new("gfx: engine draws that trace with no ray-tracing registry yet (t249 the empty one: no ray traced)");
 static TABLES_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a user-data table the title had not bound (0 given)");
 static SAMPLER_TABLES: host::Counter = host::Counter::new("gfx: engine user-data sampler tables");
 
@@ -1172,17 +1175,95 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
             }
         }
     }
-    let memory = layout.memory.zip(st.memory).map(|((dp, fp), (dv, fv, _))| (dp, dv, fp, fv));
+    // Every root parameter the layout declares is bound (a root view has no bounds: one left
+    // unset reads whatever the card finds at its address, a page fault and the device removed):
+    // the real table, else zeros (a read-only zero buffer for what is read; the sink for the
+    // faults buffer, written).
+    let memory = layout.memory.map(|(dp, fp)| match st.memory {
+        Some((dv, fv, _)) => (dp, dv, fp, fv),
+        None => (dp, zero_va(), fp, crate::sink_va()),
+    });
     let rt = layout.rt.and_then(|i| match crate::memdir::rt_table() {
         0 => {
             RT_TABLE_UNSET.hit();
-            None
+            crate::memdir::empty_rt_table().map(|va| (i, va))
         }
         va => Some((i, va)),
     });
     contract::check(st, layout, &views);
-    let remainders = layout.remainders.zip(crate::views::remainders_va());
-    Apply { root: new_root, user, slots: layout.slots.and_then(|i| slot_table().map(|t| (i, t.2))), views, memory, rt, remainders }
+    fill_holes(st, layout);
+    let remainders = layout.remainders.map(|i| {
+        (i, crate::views::remainders_va().unwrap_or_else(|| {
+            ROOTS_ZERO.hit();
+            zero_va()
+        }))
+    });
+    let slots = layout.slots.map(|i| {
+        (i, slot_table().map_or_else(|| {
+            ROOTS_ZERO.hit();
+            zero_va()
+        }, |t| t.2))
+    });
+    Apply { root: new_root, user, slots, views, memory, rt, remainders }
+}
+
+static ROOTS_ZERO: host::Counter = host::Counter::new("gfx: engine root tables bound at the zero buffer (the slot or remainder table not made yet)");
+
+/// A read-only buffer of zeros as large as the largest table a root SRV names (the slot table):
+/// what a declared root SRV with nothing of its own reads.
+fn zero_va() -> u64 {
+    static Z: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+    Z.get_or_init(|| {
+        let dev = crate::device()?;
+        let width = (bytes() as u64).max(crate::views::host_slots() as u64 * 4).next_multiple_of(1 << 16);
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: width, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.ok()?;
+        host::log!("gfx: the zero buffer for unset root tables: {} MiB", width >> 20);
+        r
+    })
+    .as_ref()
+    .map_or(0, |r| unsafe { r.GetGPUVirtualAddress() })
+}
+
+static HOLES: host::Counter = host::Counter::new("gfx: engine draws whose programs read a table entry with no view of its own (given a null view)");
+
+/// Every table entry the stages' bind files say their programs read (`view` lines and `table`
+/// counts) holds a view of its own; one that does not (never written, or its host slot since
+/// another slot's) is given a null view of the program's kind before the draw.
+fn fill_holes(st: &ListState, layout: &Layout) {
+    let Some(dev) = crate::device() else { return };
+    let mut filled = false;
+    for b in &layout.binds {
+        let mut fill = |param: u8, i: u32, uav: bool, dim: u32| {
+            let Some(h) = get(&st.tables, param as u32) else { return };
+            let game = h as usize + i as usize * crate::views::RECORD;
+            if crate::views::holds_own(game) == Some(false) {
+                crate::views::fill_null(&dev, game, uav, dim);
+                filled = true;
+            }
+        };
+        for e in &b.expects {
+            if let Entry::Table(i) = e.entry {
+                fill(e.param, i, e.access == Access::Uav, e.dim);
+            }
+        }
+        for &(param, n) in &b.tables {
+            // ponytail: the first 4,096 entries (bindless ranges are heap-indexed); a raw SRV
+            // where no `view` line names the entry's kind.
+            for i in 0..n.min(4096) {
+                if !b.expects.iter().any(|e| e.param == param && e.entry == Entry::Table(i)) {
+                    fill(param, i, false, 1);
+                }
+            }
+        }
+    }
+    if filled {
+        HOLES.hit();
+    }
 }
 
 // --- The slot table (the old translator's SLOT_STRIDES at t255 in space 1) ------------------------

@@ -171,6 +171,13 @@ fn run(sites: Option<(usize, usize)>, luid: LUID) {
             minute = Some(std::time::Instant::now());
             host::meter::gauge("mem: card heaps that read like PC memory MB", crate::honest::check() as f64);
             host::log!("{}", line(&f, streamed, SYSTEM.load(Ordering::Relaxed), &info, w));
+            // The shared segment: system memory the card reaches (the opened PC memory, what Windows
+            // demotes over the local budget). A create fails for memory only when both are spent.
+            let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            if unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared) }.is_ok() {
+                host::log!("mem: the card's shared segment {} of {} MB budget (local {} of {} MB)", shared.CurrentUsage >> 20, shared.Budget >> 20, info.CurrentUsage >> 20, info.Budget >> 20);
+                host::meter::gauge("mem: card shared segment in use MB", (shared.CurrentUsage >> 20) as f64);
+            }
             // Over the budget: the largest committed resources, to set beside the console's sizes.
             if info.CurrentUsage > info.Budget {
                 for (i, (owner, bytes, what)) in crate::ledger::largest(20).iter().enumerate() {

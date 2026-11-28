@@ -30,6 +30,7 @@ mod viewcache;
 mod indirect;
 mod pipelib;
 mod present;
+mod card;
 mod engine;
 mod later;
 mod memdir;
@@ -504,6 +505,7 @@ fn make_device() -> windows::core::Result<ID3D12Device> {
             host::stop!("gfx: the device has no enhanced barriers (ID3D12Device10): the game's layouts cannot be answered");
         }
         host::log!("gfx: enhanced barriers supported");
+        card::check(&dev);
         host::log!("gfx: view descriptor size on this device: {} (the game is answered 32)", dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV));
         // Once per device object: the device is one per adapter in a process, and a second
         // callback on it would count every message twice (tests make the device again).
@@ -2590,6 +2592,10 @@ unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const 
     if pd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && unsafe { (*props).Type } == D3D12_HEAP_TYPE_DEFAULT {
         pre(o as *mut c_void).legacy.store(state.0 as u32 + 1, Relaxed);
     }
+    // A texture made in a legacy state is in that state's layout until the first barrier.
+    if pd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        pre(o as *mut c_void).layout.store((layout_of_state(state.0).0 as u32).wrapping_add(1), Relaxed);
+    }
     give_hooked(o, &res, hooked);
     unsafe { *out = o as *mut c_void };
     S_OK
@@ -2884,9 +2890,31 @@ unsafe extern "system" fn dev_create_committed3(this: *mut c_void, props: *const
     let res = unsafe { ID3D12Resource::from_raw(real) };
     let o = wrap(Kind::Resource, res.clone());
     let _ = pre(o as *mut c_void).game_desc.set(game);
+    // A texture's creation layout is its layout until the first barrier (as slot 133's).
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        pre(o as *mut c_void).layout.store((layout.0 as u32).wrapping_add(1), Relaxed);
+    }
     give_hooked(o, &res, hooked);
     unsafe { *out = o as *mut c_void };
     S_OK
+}
+
+/// The enhanced-barrier layout a texture made in a legacy state is in (Direct3D 12's mapping).
+fn layout_of_state(s: i32) -> D3D12_BARRIER_LAYOUT {
+    let s = D3D12_RESOURCE_STATES(s);
+    match s {
+        D3D12_RESOURCE_STATE_RENDER_TARGET => D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS => D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE => D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+        D3D12_RESOURCE_STATE_DEPTH_READ => D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ,
+        D3D12_RESOURCE_STATE_COPY_DEST => D3D12_BARRIER_LAYOUT_COPY_DEST,
+        D3D12_RESOURCE_STATE_COPY_SOURCE => D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_RESOLVE_DEST => D3D12_BARRIER_LAYOUT_RESOLVE_DEST,
+        D3D12_RESOURCE_STATE_RESOLVE_SOURCE => D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE,
+        D3D12_RESOURCE_STATE_GENERIC_READ => D3D12_BARRIER_LAYOUT_GENERIC_READ,
+        _ if s.0 & !(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0) == 0 && s.0 != 0 => D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+        _ => D3D12_BARRIER_LAYOUT_COMMON,
+    }
 }
 
 /// exe: X-216
@@ -3972,6 +4000,33 @@ unsafe extern "system" fn list_slot71(_this: *mut c_void, _at: u64, _value: u32,
 unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, value: u64, flush: u32, mode: u32) {
     let _ours = crate::ours_at(38, "list_timestamp_to");
     LIST_TIMESTAMPS.hit();
+    if mode == 0 {
+        // Flags 0 (gate6b): the 64-bit value itself, written when the card reaches this point; the
+        // game gates later GPU work on it (list slot 74). Into PC memory the card writes: by the
+        // card, after every command before it (WriteBufferImmediate, marker-out).
+        static GPU_VALUES: host::Counter = host::Counter::new("gfx: bottom-of-pipe values the card writes into their address's home (list slot 72, flags 0)");
+        static CPU_VALUES: host::Counter = host::Counter::new("gfx: bottom-of-pipe values with no card-written home, written by the processor at the call (earlier than the console)");
+        let (v, r) = unsafe { pc::<List>(this) };
+        match (at % 4 == 0).then(|| mem::home(at as u64)).flatten().filter(|h| h.pc != 0 && h.gpu != 0 && h.contiguous >= 8 && card_writes(&h.resource)) {
+            Some(h) => unsafe {
+                let va = h.resource.GetGPUVirtualAddress() + h.offset;
+                let p = [D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: va, Value: value as u32 }, D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: va + 4, Value: (value >> 32) as u32 }];
+                let m = [D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT; 2];
+                if let Some(l2) = ID3D12GraphicsCommandList2::from_raw_borrowed(&r) {
+                    l2.WriteBufferImmediate(2, p.as_ptr(), Some(m.as_ptr()));
+                }
+                copied_into(v, r, std::ptr::null_mut(), h.resource.as_raw());
+                GPU_VALUES.hit();
+            },
+            None => {
+                // ponytail: no card-written home: the processor writes it now, before the card is
+                // there; hold it to the submission's end (as the timestamps) if a gate opens early.
+                unsafe { (at as *mut u64).write_unaligned(value) };
+                CPU_VALUES.hit();
+            }
+        }
+        return;
+    }
     if mode != 1 {
         host::log!("gfx: list slot 72 with flags {mode:#x} (value {value:#x}, flush {flush:#x}) to {at:#x}");
         host::stop!("gfx: a bottom-of-pipe write that is not a GPU timestamp (list slot 72)", return);
@@ -3996,7 +4051,16 @@ unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, value:
     let page = pages.len() - 1;
     let s = &mut pages.last_mut().unwrap().1;
     let i = s.outs.len() as u32;
-    s.outs.push(at);
+    // Into PC memory the card writes (the game's address is those bytes): resolved there by the
+    // card, as the console writes it. Else copied by the processor before the game's signal.
+    match (at % 8 == 0).then(|| mem::home(at as u64)).flatten().filter(|h| h.pc != 0 && h.gpu != 0 && h.contiguous >= 8 && card_writes(&h.resource)) {
+        Some(h) => {
+            GPU_STAMPS.hit();
+            s.outs.push(0);
+            s.gpu.push((i, h.resource, h.offset));
+        }
+        None => s.outs.push(at),
+    }
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if first(&N, 32) {
         host::log!("gfx: list slot 72: timestamp {i} of page {page} on list {this:p} to {at:#x}");
@@ -4014,7 +4078,19 @@ fn resolve_stamps(this: *mut c_void) {
     let (v, r) = unsafe { pc::<List>(this) };
     for (_, s) in pages.iter() {
         unsafe { (v.ResolveQueryData)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, 0, s.outs.len() as u32, s.back.as_raw(), 0) };
+        for (i, res, off) in &s.gpu {
+            unsafe {
+                (v.ResolveQueryData)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, *i, 1, res.as_raw(), *off);
+                copied_into(v, r, std::ptr::null_mut(), res.as_raw());
+            }
+        }
     }
+}
+
+/// A home's buffer the card may write (not an upload heap's).
+fn card_writes(r: &ID3D12Resource) -> bool {
+    let mut p = D3D12_HEAP_PROPERTIES::default();
+    unsafe { r.GetHeapProperties(Some(&mut p), None) }.is_ok() && p.Type != D3D12_HEAP_TYPE_UPLOAD
 }
 
 /// Timestamp pages not in use: made once, back here after their submission is delivered.
@@ -4027,7 +4103,10 @@ const STAMPS_PER_PAGE: u32 = 64;
 struct StampPage {
     heap: ID3D12QueryHeap,
     back: ID3D12Resource,
+    /// Each timestamp's game address (0: the card writes it, `gpu`).
     outs: Vec<usize>,
+    /// Timestamps the card resolves into their address's home: (index, home buffer, offset).
+    gpu: Vec<(u32, ID3D12Resource, u64)>,
 }
 
 impl StampPage {
@@ -4042,6 +4121,7 @@ impl StampPage {
     /// Back to the pool, empty.
     fn put(mut self) {
         self.outs.clear();
+        self.gpu.clear();
         STAMP_POOL.lock().unwrap().push(self);
     }
 
@@ -4057,11 +4137,13 @@ impl StampPage {
         let mut back: Option<ID3D12Resource> = None;
         unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back) }.ok()?;
         STAMP_PAGES.hit();
-        Some(StampPage { heap: heap?, back: back?, outs: Vec::new() })
+        Some(StampPage { heap: heap?, back: back?, outs: Vec::new(), gpu: Vec::new() })
     }
 }
 
 static STAMP_PAGES: host::Counter = host::Counter::new("gfx: timestamp pages made (list slot 72)");
+static GPU_STAMPS: host::Counter = host::Counter::new("gfx: timestamps the card resolves into their address's home (PC memory it writes)");
+static HELD_FOR_STAMPS: host::Counter = host::Counter::new("gfx: game signals held until the timestamps before them reached their addresses (nothing of ours writes after the game's fence)");
 static STAMPS_DELIVERED: host::Counter = host::Counter::new("gfx: timestamps copied to their game address after their submission");
 
 /// Copy the timestamps of every completed submission of this queue to their game addresses.
@@ -4079,7 +4161,7 @@ fn deliver_stamps(q: &Pre) {
         let mut p = std::ptr::null_mut();
         let n = s.outs.len();
         if unsafe { s.back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: n * 8 }), Some(&mut p)) }.is_ok() {
-            for (i, &at) in s.outs.iter().enumerate() {
+            for (i, &at) in s.outs.iter().enumerate().filter(|x| *x.1 != 0) {
                 unsafe { std::ptr::write_unaligned(at as *mut u64, std::ptr::read((p as *const u64).add(i))) };
             }
             unsafe { s.back.Unmap(0, Some(&D3D12_RANGE::default())) };
@@ -4459,17 +4541,27 @@ static COPIES_OUT_FAILED: host::Counter = host::Counter::new("gfx: copies out of
 
 /// On the queue's worker: the card past `value` on the queue's own fence (10 s at most), then
 /// each copy out made.
-fn copy_outs_then(q: *mut c_void, value: u64, outs: Vec<CopyOut>) {
+/// On a queue's worker: until the queue's own fence reaches `value` (at most 10 s, then `late`).
+fn wait_queue(q: *mut c_void, value: u64, late: &'static str) {
     let fence = pre(q).fence.get().unwrap();
     unsafe {
         if fence.GetCompletedValue() < value {
             let ev = windows::Win32::System::Threading::CreateEventW(None, false, false, None).unwrap_or_default();
             if fence.SetEventOnCompletion(value, ev).is_err() || windows::Win32::System::Threading::WaitForSingleObject(ev, 10_000) != WAIT_OBJECT_0 {
-                host::go_on("gfx: copies out of a texture's home: the card not past their submission in 10 s (made anyway)");
+                host::go_on(late);
             }
             let _ = CloseHandle(ev);
         }
     }
+}
+
+/// Timestamps on the queue the processor still has to copy to the game's memory.
+fn has_cpu_stamps(q: &Pre) -> bool {
+    q.stamp_pages.lock().unwrap().iter().any(|(_, s)| s.outs.iter().any(|&a| a != 0))
+}
+
+fn copy_outs_then(q: *mut c_void, value: u64, outs: Vec<CopyOut>) {
+    wait_queue(q, value, "gfx: copies out of a texture's home: the card not past their submission in 10 s (made anyway)");
     for c in outs {
         if !textures::read_back(c.tex as *mut c_void) {
             COPIES_OUT_FAILED.hit();
@@ -4746,12 +4838,21 @@ unsafe extern "system" fn queue_signal(this: *mut c_void, fence: *mut c_void, va
     // Copies out of a texture's home submitted before this signal: made on the queue's worker
     // once the card is past them, then the signal (later work on the queue follows in order).
     // (Taken in order: behind a held submit they are queued when it runs.)
-    let hold = !pre(this).copy_outs.lock().unwrap().is_empty();
+    // Timestamps (slot 72) the processor copies to their addresses: the same, so nothing of ours
+    // writes into the game's memory after its fence says the work is done (a later write landed
+    // in memory the game had freed and reused).
+    let hold = !pre(this).copy_outs.lock().unwrap().is_empty() || has_cpu_stamps(pre(this));
     in_order(this, hold, move || unsafe {
         let outs = std::mem::take(&mut *pre(q as *mut c_void).copy_outs.lock().unwrap());
         let at = outs.iter().map(|o| o.0).max().unwrap_or(0);
         if !outs.is_empty() {
             copy_outs_then(q as *mut c_void, at, outs.into_iter().map(|o| o.1).collect());
+        }
+        let stamps_at = pre(q as *mut c_void).stamp_pages.lock().unwrap().iter().filter(|(_, s)| s.outs.iter().any(|&a| a != 0)).map(|(v, _)| *v).max();
+        if let Some(at) = stamps_at {
+            HELD_FOR_STAMPS.hit();
+            wait_queue(q as *mut c_void, at, "gfx: timestamps to the game's addresses: the card not past their submission in 10 s (copied anyway)");
+            deliver_stamps(pre(q as *mut c_void));
         }
         let (v, r) = pc::<ID3D12CommandQueue>(q as *mut c_void);
         if value == u64::MAX {
@@ -5157,7 +5258,7 @@ fn draw_constants(list: *mut c_void, s2: u32, v0_bias: u32) {
 static FADED_SOLID: host::Counter = host::Counter::new("gfx: engine draws with a screen-door mask drawn solid (their pixel program has no fade form, or the pipeline none)");
 static DISPATCH_PARTS: host::Counter = host::Counter::new("gfx: engine dispatch parts past the first (dispatches of more than 65,535 groups in x)");
 static ENGINE_NO_LAYOUT: host::Counter = host::Counter::new("gfx: engine-run draws with a pipeline not made from engine programs (its root arguments not set)");
-static ENGINE_ROOT_CBVS_OFF256: host::Counter = host::Counter::new("gfx: engine root constant buffers off the 256-byte line (not set)");
+static ENGINE_ROOT_CBVS_OFF256: host::Counter = host::Counter::new("gfx: engine root constant buffers off the 256-byte line (bound at the sink: zeros)");
 
 /// An engine run's draw or dispatch: the pipeline's engine root signature, user data, slot table
 /// and root views on the PC list, from the title's root arguments kept for the list.
@@ -5243,7 +5344,9 @@ fn engine_apply(list: *mut c_void, compute: bool) {
         for &(_, i, kind, addr, gpu, _) in &a.views {
             match kind {
                 0 if gpu % 256 != 0 => {
+                    // Never left unset (a root view has no bounds): the sink's zeros.
                     off_256("an engine root constant buffer", addr, gpu, &ENGINE_ROOT_CBVS_OFF256);
+                    cbv(r, i, sink_va());
                 }
                 0 => cbv(r, i, gpu),
                 1 => srv(r, i, gpu),
@@ -5796,7 +5899,8 @@ unsafe extern "system" fn list_resolve_query(this: *mut c_void, heap: *mut c_voi
     unsafe {
         let (v, r) = pc::<List>(this);
         let Some(ty) = pcrange::query_type(ty) else { return };
-        (v.ResolveQueryData)(r, real_of(heap), ty, start, n, d, doff)
+        (v.ResolveQueryData)(r, real_of(heap), ty, start, n, d, doff);
+        copied_into(v, r, dst, d);
     }
 }
 // exe: X-462
@@ -5921,6 +6025,19 @@ unsafe extern "system" fn list_slot128(_this: *mut c_void, rec: *const [u32; 2])
 }
 
 static COPY_DEST_BACK: host::Counter = host::Counter::new("gfx: buffers returned to COMMON after a copy into them (so later uses in the list promote afresh)");
+
+/// A copy-class write (a copy or a query resolve) into game resource `game` (real `real`), just
+/// recorded: a buffer whose state gfx does not track goes back to the common state at once. The
+/// PC promotes a common buffer to the copy-destination state at the write and keeps it there for
+/// the rest of the list, so a later read in the same list (indirect arguments, a view, a copy
+/// source) is refused: ERROR 538's class (the console needs no barrier there).
+pub(crate) unsafe fn copied_into(v: &<List as Interface>::Vtable, r: *mut c_void, game: *mut c_void, real: *mut c_void) {
+    if legacy_state(game).is_some() || unsafe { ID3D12Resource::from_raw_borrowed(&real) }.is_none_or(|x| unsafe { x.GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        return;
+    }
+    COPY_DEST_BACK.hit();
+    unsafe { legacy_transition(v, r, real, D3D12_RESOURCE_STATE_COPY_DEST.0, D3D12_RESOURCE_STATE_COMMON.0) };
+}
 unsafe extern "system" fn list_copy_buffer_region(this: *mut c_void, dst: *mut c_void, dst_off: u64, src: *mut c_void, src_off: u64, n: u64) {
     let _ours = crate::ours_at(78, "list_copy_buffer_region");
     still_home(dst, "a buffer copy into");
@@ -5940,10 +6057,8 @@ unsafe extern "system" fn list_copy_buffer_region(this: *mut c_void, dst: *mut c
             // (gate5i to gate5v: the game copies its indirect records into the pool and executes
             // from it, with no barrier, as the console allows). Back to COMMON at once, for every
             // buffer whose state gfx does not itself track, so each later use promotes afresh.
-            if legacy_state(dst).is_none() {
-                COPY_DEST_BACK.hit();
-                legacy_transition(v, r, d, D3D12_RESOURCE_STATE_COPY_DEST.0, D3D12_RESOURCE_STATE_COMMON.0);
-            }
+            copied_into(v, r, dst, d);
+
             done += k;
             n -= k;
         }
@@ -5974,7 +6089,8 @@ unsafe extern "system" fn list_copy_texture_region(this: *mut c_void, dst: *cons
             return;
         }
         let (v, r) = pc::<List>(this);
-        (v.CopyTextureRegion)(r, &d, x, y, z, &s, bx)
+        (v.CopyTextureRegion)(r, &d, x, y, z, &s, bx);
+        copied_into(v, r, *(dst as *const *mut c_void), d.pResource.as_ref().map_or(std::ptr::null_mut(), |p| p.as_raw()));
     }
 }
 unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void, src: *mut c_void) {
@@ -5989,7 +6105,8 @@ unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void
             return;
         }
         let (v, r) = pc::<List>(this);
-        (v.CopyResource)(r, real_of(dst), real_of(src))
+        (v.CopyResource)(r, real_of(dst), real_of(src));
+        copied_into(v, r, dst, real_of(dst));
     }
 }
 // exe: X-699 (list slot 19, +0x98)

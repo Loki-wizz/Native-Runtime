@@ -1564,6 +1564,13 @@ const OEM_KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\OEM";
 static PROFILE_KEY: u8 = 0;
 static PROFILE_ASKED: crate::Counter = crate::Counter::new("host: console profile asked (answered Series X)");
 
+/// 0x64, the Series X (the only profile runs are judged on). DIAGNOSTIC `VICTORY_SERIES_S=1`: 0x60,
+/// the smaller console (the exe's kind 6), to see what the game asks for there.
+fn console_mode() -> u32 {
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *M.get_or_init(|| if std::env::var("VICTORY_SERIES_S").as_deref() == Ok("1") { 0x60 } else { 0x64 })
+}
+
 fn profile_key() -> usize {
     &PROFILE_KEY as *const u8 as usize
 }
@@ -1589,7 +1596,7 @@ unsafe extern "system" fn reg_query_value_ex_w(key: usize, name: *const u16, r: 
         return 2;
     }
     if PROFILE_ASKED.hit() == 1 {
-        log!("host: console profile asked: answered Series X (ConsoleMode 0x64)");
+        log!("host: console profile asked: answered ConsoleMode {:#x} (0x64 Series X; 0x60 the smaller console, DIAGNOSTIC VICTORY_SERIES_S=1)", console_mode());
     }
     if !kind.is_null() {
         *kind = 4;
@@ -1601,7 +1608,7 @@ unsafe extern "system" fn reg_query_value_ex_w(key: usize, name: *const u16, r: 
             }
             return 234;
         }
-        wr(data as usize, 0x64u32);
+        wr(data as usize, console_mode());
     }
     if !size.is_null() {
         *size = 4;

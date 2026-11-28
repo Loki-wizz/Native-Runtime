@@ -88,6 +88,9 @@ pub(crate) struct Views {
     /// Host slots gfx has put a view in (a bit each): a copy from one it never wrote hands the
     /// card a stale or never-made descriptor.
     written: Box<[std::sync::atomic::AtomicU64]>,
+    /// Per host slot: the game slot whose view it holds + 1 (0: none or one of gfx's own). In a
+    /// folded ring a host slot another game slot wrote holds that slot's view, not this one's.
+    by: Box<[AtomicU32]>,
 }
 
 static UNWRITTEN_SOURCES: host::Counter = host::Counter::new("gfx: descriptor copies from a game slot gfx never made a view in (a record the game wrote itself; the card gets a stale or never-made descriptor)");
@@ -103,6 +106,7 @@ pub(crate) fn get() -> Option<&'static Views> {
 /// Make the host heap for the game's view table at `base` with `slots` game slots.
 pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::core::Result<&'static Views> {
     host_slots_on(Some(dev));
+    crate::card::view_table(slots, host_slots());
     let d = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: host_slots(), Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
     let host: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&d) }?;
     mem::ledger::descriptors("gfx: the view table's heap", &host);
@@ -135,6 +139,7 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
         slot_table,
         slot_ptr: slot_ptr as usize,
         written: (0..host_slots().div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        by: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
     };
     if VIEWS.set(v).is_err() {
         host::stop!("gfx: a second placed view heap (the first kept: the second's handles reach no view)", ());
@@ -299,6 +304,7 @@ impl Views {
             let hs = self.host_slot(s);
             self.chunk_written(s);
             self.mark(hs);
+            self.by[hs as usize].store(s as u32 + 1, Relaxed);
             crate::engine::slot_mapped(s, hs);
             let h = hs as usize * self.incr;
             let (to, from) = (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + h }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + h });
@@ -366,6 +372,64 @@ impl Views {
         }
         Some(n)
     }
+}
+
+impl Views {
+    /// Whether the host slot behind game handle `game` holds that slot's own view (None: not in
+    /// the table). Gives no slot a host slot.
+    fn holds_own(&self, game: usize) -> Option<bool> {
+        let s = self.slot_of(game)?;
+        let h = self.in_ring(s).or_else(|| self.map[s].load(Acquire).checked_sub(1));
+        Some(h.is_some_and(|h| self.was_written(h) && self.by[h as usize].load(Relaxed) == s as u32 + 1))
+    }
+}
+
+/// Whether game handle `game` holds a view of its own: written by gfx and not since taken by
+/// another game slot sharing its host slot (None: not in the view table).
+pub(crate) fn holds_own(game: usize) -> Option<bool> {
+    get()?.holds_own(game)
+}
+
+pub(crate) static NULLS_FILLED: host::Counter = host::Counter::new("gfx: table entries a program reads given a null view (never written, or their host slot another slot's)");
+
+/// A null view at game handle `game` of what the program reads there (a raw buffer, or a texture
+/// of view dimension `dim`; `uav` an unordered one): a hole in a table reads zeros, never a stale
+/// or never-made descriptor.
+pub(crate) fn fill_null(dev: &ID3D12Device, game: usize, uav: bool, dim: u32) {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let Some(v) = get() else { return };
+    let Some(h) = v.host_cpu(game) else { return };
+    NULLS_FILLED.hit();
+    unsafe {
+        if uav {
+            let mut d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_UAV_DIMENSION_BUFFER, ..Default::default() };
+            if (2..=10).contains(&dim) {
+                // Cube views are arrays of slices to an unordered view.
+                d.ViewDimension = D3D12_UAV_DIMENSION(if dim >= 9 { 5 } else { dim as i32 });
+                d.Format = DXGI_FORMAT_R32_FLOAT;
+                *(&mut d.Anonymous as *mut _ as *mut [u32; 4]) = [0, 0, 1, 0];
+            } else {
+                d.Anonymous.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+            }
+            dev.CreateUnorderedAccessView(None, None, Some(&d), h);
+        } else {
+            let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, ..Default::default() };
+            if (2..=10).contains(&dim) {
+                d.ViewDimension = D3D12_SRV_DIMENSION(dim as i32);
+                d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                // Every texture form's first words: most detailed mip 0, one level, slice 0, one.
+                *(&mut d.Anonymous as *mut _ as *mut [u32; 4]) = [0, 1, 0, 1];
+            } else {
+                d.Anonymous.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+            }
+            dev.CreateShaderResourceView(None, Some(&d), h);
+        }
+    }
+    v.publish(dev, game);
+    set_remainder(game, 0);
+    set_facts(game, [0; FACT_WORDS]);
+    set_address(game, 0);
+    set_owner(game, 0, dim);
 }
 
 /// The slot table's GPU address, for the root SRV at t2.

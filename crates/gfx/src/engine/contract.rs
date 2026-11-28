@@ -1,17 +1,17 @@
-//! The contract check (diag and test builds; `VICTORY_CONTRACT=0` off): at an engine draw,
+//! The contract check (diag and test builds; `VICTORY_CONTRACTS=0`, every crate's switch, or `VICTORY_CONTRACT=0` off): at an engine draw,
 //! dispatch or mesh dispatch, what each program's `.bind` says it reads against what gfx bound.
-//! Run the first time a pipeline meets a set of bindings, cached after. Each failure is counted
+//! Run the first few times a pipeline meets a shape of bindings, cached after. Each failure is counted
 //! by kind ("gfx: contract: ...") and logged once per pipeline, binding and kind; never a stop.
 
 use super::{get, Access, Bind, Entry, Form, Layout, ListState, UserKind};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(debug_assertions) && std::env::var("VICTORY_CONTRACT").as_deref() != Ok("0"))
+    *ON.get_or_init(|| cfg!(debug_assertions) && ["VICTORY_CONTRACTS", "VICTORY_CONTRACT"].iter().all(|v| std::env::var(v).as_deref() != Ok("0")))
 }
 
 macro_rules! kinds {
@@ -45,20 +45,19 @@ kinds! {
 }
 
 static CHECKS: host::Counter = host::Counter::new("gfx: contract: pipelines and binding sets checked");
-static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+static SEEN: Mutex<Option<HashMap<u64, u8>>> = Mutex::new(None);
 static LOGGED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
-/// The bindings a check depends on, with the layout: one check per distinct set.
-fn bindings(st: &ListState, layout: &Layout) -> u64 {
+/// A draw's shape: the pipeline's layout and which tables, root views and title memory the
+/// title bound (not their values: the ring hands out new tables every draw).
+fn shape(st: &ListState, layout: &Layout) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (layout as *const Layout as usize).hash(&mut h);
-    st.tables.set.hash(&mut h);
-    st.tables.v.hash(&mut h);
-    st.views.set.hash(&mut h);
-    st.views.v.hash(&mut h);
-    st.memory.is_some().hash(&mut h);
+    (layout as *const Layout as usize, st.tables.set, st.views.set, st.memory.is_some()).hash(&mut h);
     h.finish()
 }
+
+/// The draws of each shape checked (the owner: the first few times, never every call).
+const FEW: u8 = 4;
 
 struct Ctx<'a> {
     program: u32,
@@ -84,18 +83,13 @@ pub(crate) fn check(st: &ListState, layout: &Layout, views: &[(u8, u32, u8, u64,
     if !on() {
         return;
     }
-    let key = bindings(st, layout);
     {
         let mut g = SEEN.lock().unwrap();
-        let s = g.get_or_insert_with(HashSet::new);
-        // ponytail: a set cleared at 2^20 sets (the view ring hands out new tables every draw);
-        // an aged set if the re-checks show in a diag frame.
-        if s.len() >= 1 << 20 {
-            s.clear();
-        }
-        if !s.insert(key) {
+        let n = g.get_or_insert_with(HashMap::new).entry(shape(st, layout)).or_insert(0);
+        if *n >= FEW {
             return;
         }
+        *n += 1;
     }
     CHECKS.hit();
     let lay = layout as *const Layout as usize;

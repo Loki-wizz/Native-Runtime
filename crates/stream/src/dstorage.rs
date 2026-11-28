@@ -79,6 +79,7 @@ macro_rules! slot_stop {
     ($name:literal) => {{
         // Goes on as E_NOTIMPL (a slot of the interface no call of the game's has reached).
         extern "system" fn f() -> Hr {
+            crate::stub_called($name);
             host::stop!($name, 0x8000_4001u32 as Hr)
         }
         f as *const c_void
@@ -369,6 +370,7 @@ extern "system" fn is_complete(this: *mut c_void, index: u32) -> u32 {
 
 extern "system" fn get_hresult(this: *mut c_void, index: u32) -> Hr {
     host::stub!("stream: DirectStorage status array +0x20 (no call to it was found in the exe)");
+    crate::stub_called("DirectStorage status array +0x20 (GetHResult)");
     let a = &unsafe { obj::<Arc<StatusArray>>(this) }.inner;
     a.hr.get(index as usize).map_or(E_INVALIDARG, |h| h.load(Ordering::Acquire))
 }
@@ -563,6 +565,12 @@ extern "system" fn close(this: *mut c_void) {
     }
 }
 
+/// A status at `at` set while a request before it is still open (an independent check of
+/// `low`, from the open requests).
+fn status_early(at: u64, open: &BTreeMap<u64, (Request, std::time::Instant, Option<std::time::Instant>)>) -> Option<String> {
+    open.range(..at).next().map(|(&seq, _)| format!("the status after request {} set while request {seq} is open", at.wrapping_sub(1)))
+}
+
 /// Statuses whose requests have all finished become complete, in queue order.
 fn settle(o: &mut Order) {
     while o.above.first() == Some(&o.low) {
@@ -571,6 +579,7 @@ fn settle(o: &mut Order) {
     }
     while o.statuses.front().is_some_and(|s| s.0 <= o.low) {
         let (at, a, i, g) = o.statuses.pop_front().unwrap();
+        contract!("stream: a DirectStorage status is set only once every request before it has finished", status_early(at, &o.open));
         if a.generation[i as usize].load(Ordering::Acquire) == g {
             a.hr[i as usize].store(o.failed, Ordering::Release);
             a.done[i as usize].store(true, Ordering::Release);
@@ -603,8 +612,11 @@ fn settle(o: &mut Order) {
     }
 }
 
-// Workers: one request a thread, half as many threads as the processor has, below the game's
-// threads in priority (the game pins its engine threads; streaming fills what they leave).
+// Workers: one request a thread, half as many threads as the processor has, at normal
+// priority (the console's DirectStorage does not run below the title: below normal, a batch the
+// game waits on sat behind the game's busy threads until Windows' starvation boost, seconds).
+// Requests go first; stream tasks (conversions) take at most half the workers, so a request
+// never waits behind them for a worker.
 
 enum Job {
     /// `log`: the request's archive record number (host::archlog), 0 for none.
@@ -624,6 +636,22 @@ pub(crate) fn on_worker(f: Box<dyn FnOnce() + Send>) {
 struct Workers {
     jobs: Mutex<VecDeque<Job>>,
     ready: Condvar,
+    n: usize,
+}
+
+/// Stream tasks running now (changed under the jobs lock).
+static TASKS_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The next job, under the jobs lock: the first request, else a task while fewer than half the
+/// workers run tasks.
+fn next_job(q: &mut VecDeque<Job>, n: usize) -> Option<Job> {
+    let k = q.iter().position(|j| matches!(j, Job::Request { .. }));
+    let k = k.or_else(|| (!q.is_empty() && TASKS_RUNNING.load(Ordering::Relaxed) < (n / 2).max(1)).then_some(0))?;
+    let j = q.remove(k)?;
+    if matches!(j, Job::Task(_)) {
+        TASKS_RUNNING.fetch_add(1, Ordering::Relaxed);
+    }
+    Some(j)
 }
 
 static WORKERS: OnceLock<&'static Workers> = OnceLock::new();
@@ -707,23 +735,28 @@ static PANICKED: host::Counter = host::Counter::new("stream: requests whose work
 
 fn workers() -> &'static Workers {
     WORKERS.get_or_init(|| {
-        let w: &'static Workers = Box::leak(Box::new(Workers { jobs: Mutex::new(VecDeque::new()), ready: Condvar::new() }));
         let n = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).max(2);
+        let w: &'static Workers = Box::leak(Box::new(Workers { jobs: Mutex::new(VecDeque::new()), ready: Condvar::new(), n }));
         for k in 0..n {
             std::thread::Builder::new()
                 .name(format!("stream worker {k}"))
                 .spawn(move || {
-                    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-                    // SAFETY: this thread's own pseudo-handle.
-                    if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } {
-                        host::log!("stream: worker {k} kept normal priority: {e}");
-                    }
                     let mut buf = Vec::new();
                     loop {
                         let job = {
                             let mut q = w.jobs.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
-                                if let Some(j) = q.pop_front() {
+                                if let Some(j) = next_job(&mut q, w.n) {
+                                    // Marked running before the jobs lock goes, and cleared under
+                                    // the order lock once finished: a request is always queued,
+                                    // running or finished (the pending dump and the tests read it).
+                                    if let Some(slot) = RUNNING.get(k) {
+                                        let mark = match &j {
+                                            Job::Request { seq, order, .. } => (Arc::as_ptr(order) as usize, *seq),
+                                            Job::Task(_) => (0, 0),
+                                        };
+                                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((mark.0, mark.1, std::time::Instant::now()));
+                                    }
                                     break j;
                                 }
                                 q = w.ready.wait(q).unwrap_or_else(|e| e.into_inner());
@@ -732,22 +765,20 @@ fn workers() -> &'static Workers {
                         let (seq, req, order, log) = match job {
                             Job::Request { seq, req, order, log } => (seq, req, order, log),
                             Job::Task(f) => {
-                                if let Some(slot) = RUNNING.get(k) {
-                                    *slot.lock().unwrap() = Some((0, 0, std::time::Instant::now()));
-                                }
                                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
                                     PANICKED.hit();
                                 }
                                 if let Some(slot) = RUNNING.get(k) {
                                     *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 }
+                                // Under the jobs lock, so a worker that saw the task limit full
+                                // is waiting when the wake comes.
+                                drop(w.jobs.lock().map(|_| TASKS_RUNNING.fetch_sub(1, Ordering::Relaxed)));
+                                w.ready.notify_all();
                                 continue;
                             }
                         };
                         let me = k;
-                        if let Some(slot) = RUNNING.get(me) {
-                            *slot.lock().unwrap() = Some((Arc::as_ptr(&order) as usize, seq, std::time::Instant::now()));
-                        }
                         let cancelled = order.lock().unwrap_or_else(|e| e.into_inner()).cancels.iter().any(|&(before, mask, value)| seq < before && req.tag & mask == value);
                         // A panic in a request fails it (named), never loses its sequence number.
                         let hr = if cancelled {
@@ -761,9 +792,6 @@ fn workers() -> &'static Workers {
                         };
                         if req.options & OPT_MEMORY == 0 && req.source != 0 {
                             release::<DsFile>(req.source as *mut c_void);
-                        }
-                        if let Some(slot) = RUNNING.get(me) {
-                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         }
                         if log != 0 {
                             // The bytes in place (or not): before any status is set.
@@ -779,6 +807,9 @@ fn workers() -> &'static Workers {
                         }
                         o.above.insert(seq);
                         o.open.remove(&seq);
+                        if let Some(slot) = RUNNING.get(me) {
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        }
                         FINISHED.hit();
                         settle(&mut o);
                     }
@@ -960,10 +991,15 @@ fn decode_inner(options: u64, bc: u8, src: &[u8], dst: &mut [u8]) -> Hr {
         host::log!("stream: a request with transform {} (option bits 5-7), options {options:#x}", options >> 5 & 7);
         return host::stop!("stream: a request asks for a transform in option bits 5-7 (no chunk of the game's texture files does)", E_FAIL);
     }
+    if options & OPT_ZLIB == 0 && bc == 0 {
+        contract!("stream: a request decodes to its dest_size", crate::decoded_len("uncompressed", src.len(), dst.len()));
+    }
     let r = match (options & OPT_ZLIB != 0, bc) {
         (true, 0) => match inflate::zlib(src, dst) {
-            Ok((_, n)) if n == dst.len() => Ok(()),
-            Ok(_) => Err("zlib: shorter than the destination".to_string()),
+            Ok((_, n)) => {
+                contract!("stream: a request decodes to its dest_size", crate::decoded_len("zlib", n, dst.len()));
+                if n == dst.len() { Ok(()) } else { Err("zlib: shorter than the destination".to_string()) }
+            }
             Err(e) => Err(e.to_string()),
         },
         // DirectStorage's own rule for an uncompressed request: the sizes match. A shorter
@@ -1184,6 +1220,174 @@ mod tests {
         }
     }
 
+    /// Waits for entry 0 of `status`, a status on `queue`. A slow or loaded machine only delays
+    /// it (the workers run below normal and share the pool with other tests' tasks), so there is
+    /// no time limit on the completion itself. It fails at once when the completion is lost:
+    /// every request before the status finished and the entry not set, or a request neither
+    /// finished, queued nor running; and when no request of any queue finished for 120 s.
+    unsafe fn wait_complete(queue: *mut c_void, status: *mut c_void, is_complete: extern "system" fn(*mut c_void, u32) -> u32, what: &str) {
+        let order = unsafe { obj::<Queue>(queue) }.inner.order.clone();
+        let mut progress = (FINISHED.get(), std::time::Instant::now());
+        let mut looked = std::time::Instant::now();
+        while is_complete(status, 0) == 0 {
+            std::thread::yield_now();
+            if looked.elapsed() < std::time::Duration::from_millis(200) {
+                continue;
+            }
+            looked = std::time::Instant::now();
+            if FINISHED.get() != progress.0 {
+                progress = (FINISHED.get(), std::time::Instant::now());
+            }
+            assert!(progress.1.elapsed().as_secs() < 120, "{what}: no request of any queue finished for 120 s (the workers are stuck)");
+            // Under the order lock (settle and every finish run under it); the locks are let go
+            // before a failure, so a failing test never poisons the shared job queue.
+            let lost = {
+                let o = order.lock().unwrap_or_else(|e| e.into_inner());
+                if is_complete(status, 0) != 0 {
+                    break;
+                }
+                match o.statuses.front() {
+                    None => Some("lost completion: no status waiting and the entry not set".to_string()),
+                    Some(s) if s.0 <= o.low => Some(format!("lost completion: every request before the status finished (low {}), the entry not set", o.low)),
+                    Some(_) => {
+                        let jobs = workers().jobs.lock().unwrap_or_else(|e| e.into_inner());
+                        o.open.keys().find(|&&seq| {
+                            let queued = jobs.iter().any(|j| matches!(j, Job::Request { seq: s, order: q, .. } if *s == seq && Arc::ptr_eq(q, &order)));
+                            let running = RUNNING.iter().any(|r| r.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|(q, s, _)| q == Arc::as_ptr(&order) as usize && s == seq));
+                            !queued && !running
+                        }).map(|seq| format!("request {seq} lost: not finished, not queued for a worker, not running"))
+                    }
+                }
+            };
+            if let Some(m) = lost {
+                panic!("{what}: {m}");
+            }
+        }
+    }
+
+    /// The first-use checks name what they find: a decoded length off its dest_size, a status
+    /// set with a request before it open, a stub slot called.
+    #[test]
+    fn the_first_use_checks_name_their_mismatch() {
+        assert_eq!(crate::decoded_len("zlib", 4000, 4096).as_deref(), Some("zlib: 4000 bytes for a dest_size of 4096"));
+        assert_eq!(crate::decoded_len("zlib", 4096, 4096), None);
+        let mut open = BTreeMap::new();
+        let r = memory_request(&[], &mut []);
+        open.insert(3, (r, std::time::Instant::now(), None));
+        assert_eq!(status_early(4, &open).as_deref(), Some("the status after request 3 set while request 3 is open"));
+        assert_eq!(status_early(3, &open), None);
+        // A stub slot (GetHResult has no call in the exe): the site's mismatch line.
+        let (_, status, ..) = unsafe { game_queue() };
+        let hr: extern "system" fn(*mut c_void, u32) -> Hr = unsafe { std::mem::transmute(slot(status, 0x20)) };
+        hr(status, 0);
+        assert!(host::contract::mismatches().iter().any(|l| l.starts_with("contract: stream: a DirectStorage or XG slot with no answer of ours is called: DirectStorage status array +0x20")), "{:?}", host::contract::mismatches());
+    }
+
+    /// The workers now: queued requests and tasks, tasks running, and each worker's job.
+    fn workers_now() -> String {
+        let w = workers();
+        let (r, t) = {
+            let q = w.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            (q.iter().filter(|j| matches!(j, Job::Request { .. })).count(), q.iter().filter(|j| matches!(j, Job::Task(_))).count())
+        };
+        let on: Vec<String> = RUNNING[..w.n]
+            .iter()
+            .enumerate()
+            .map(|(k, s)| match *s.lock().unwrap_or_else(|e| e.into_inner()) {
+                None => format!("{k} idle"),
+                Some((0, _, since)) => format!("{k} task {} ms", since.elapsed().as_millis()),
+                Some((q, seq, since)) => format!("{k} request {seq} of {q:#x} {} ms", since.elapsed().as_millis()),
+            })
+            .collect();
+        format!("queued {r} requests, {t} tasks; tasks running {}; {}", TASKS_RUNNING.load(Ordering::Relaxed), on.join(", "))
+    }
+
+    /// A batch the game waits on completes beside as many normal-priority threads spinning as
+    /// the processor has, with twice as many slow stream tasks queued ahead of it and the wire
+    /// lock held throughout: within a
+    /// bound set by its work (1 s), not by Windows' starvation boost (about 4 s for threads
+    /// below normal).
+    #[test]
+    fn a_batch_completes_beside_spinning_threads_and_queued_tasks() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let n = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let spinners: Vec<_> = (0..n)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        for _ in 0..2 * workers().n {
+            on_worker(Box::new(|| std::thread::sleep(std::time::Duration::from_millis(500))));
+        }
+        let src: Vec<Vec<u8>> = (0..32).map(|i| vec![i as u8; 65536]).collect();
+        let mut dst: Vec<Vec<u8>> = src.iter().map(|s| vec![0u8; s.len()]).collect();
+        let (mut at_submit, mut at_1s) = (String::new(), String::new());
+        let took = unsafe {
+            let (queue, status, enqueue, enqueue_status, submit, is_complete, _) = game_queue();
+            for (s, d) in src.iter().zip(dst.iter_mut()) {
+                enqueue(queue, &memory_request(s, d));
+            }
+            enqueue_status(queue, status, 0);
+            // A holder of the wire lock (a map, an unmap, a card test) does not hold a
+            // completion: arrivals outside the pool's windows never take it.
+            let wire = crate::wire::hold_wire();
+            let t = std::time::Instant::now();
+            submit(queue);
+            at_submit = workers_now();
+            while is_complete(status, 0) == 0 {
+                if at_1s.is_empty() && t.elapsed() >= std::time::Duration::from_secs(1) {
+                    at_1s = workers_now();
+                }
+                std::thread::yield_now();
+            }
+            drop(wire);
+            t.elapsed()
+        };
+        stop.store(true, Ordering::Relaxed);
+        for t in spinners {
+            t.join().unwrap();
+        }
+        assert!(src == dst);
+        eprintln!("32 requests of 64 KiB beside {n} spinning threads and {} queued tasks: {:.1} ms", 2 * workers().n, took.as_secs_f64() * 1e3);
+        assert!(took < std::time::Duration::from_secs(1), "the batch took {took:?}; workers at submit: {at_submit}; at 1 s: {at_1s}");
+    }
+
+    /// `wait_complete` names both kinds of loss: a request dropped before any worker got it, and
+    /// a status whose requests all finished but that never set its entry.
+    #[test]
+    fn a_lost_request_and_a_lost_completion_are_named() {
+        unsafe {
+            let fail = |f: &dyn Fn()| -> String {
+                let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err();
+                e.downcast_ref::<String>().cloned().unwrap_or_default()
+            };
+            let src = vec![3u8; 64];
+            let mut dst = vec![0u8; 64];
+            let (queue, status, enqueue, enqueue_status, _, is_complete, _) = game_queue();
+            enqueue(queue, &memory_request(&src, &mut dst));
+            enqueue_status(queue, status, 0);
+            // Dropped instead of submitted.
+            std::mem::take(&mut *obj::<Queue>(queue).inner.pending.lock().unwrap());
+            let m = fail(&|| wait_complete(queue, status, is_complete, "dropped"));
+            assert!(m.contains("request 0 lost"), "{m}");
+
+            let (queue, status, enqueue, enqueue_status, submit, is_complete, _) = game_queue();
+            enqueue(queue, &memory_request(&src, &mut dst));
+            enqueue_status(queue, status, 0);
+            // A status that will not set its entry when its request finishes.
+            obj::<Arc<StatusArray>>(status).inner.generation[0].fetch_add(1, Ordering::AcqRel);
+            submit(queue);
+            let m = fail(&|| wait_complete(queue, status, is_complete, "unset"));
+            assert!(m.contains("lost completion"), "{m}");
+        }
+    }
+
     fn memory_request(src: &[u8], dst: &mut [u8]) -> Request {
         Request {
             options: OPT_MEMORY,
@@ -1203,7 +1407,7 @@ mod tests {
     /// load-waits.md row 9, as the game runs it on two queues at once: for each id
     /// EnqueueRequest, then EnqueueStatus(array, entry 0), Submit, and IsComplete(0) polled.
     /// When it says complete every byte of the batch is in place (never early), and every batch
-    /// completes (never late: within the test's bound).
+    /// completes (never lost: `wait_complete`).
     #[test]
     fn the_games_batches_on_entry_0_complete_in_order_never_early() {
         let run = || unsafe {
@@ -1218,11 +1422,7 @@ mod tests {
                 enqueue_status(queue, status, 0);
                 assert_eq!(is_complete(status, 0), 0, "batch {batch}: complete before its Submit");
                 submit(queue);
-                let t = std::time::Instant::now();
-                while is_complete(status, 0) == 0 {
-                    assert!(t.elapsed().as_secs() < 10, "batch {batch}: never completed");
-                    std::thread::yield_now();
-                }
+                wait_complete(queue, status, is_complete, &format!("batch {batch}"));
                 for (i, (s, d)) in src.iter().zip(&dst).enumerate() {
                     assert!(s == d, "batch {batch}: request {i}'s bytes not in place when its status said complete");
                 }
@@ -1268,11 +1468,7 @@ mod tests {
             enqueue(queue, &zero);
             enqueue_status(queue, status, 0);
             close(queue);
-            let t = std::time::Instant::now();
-            while is_complete(status, 0) == 0 {
-                assert!(t.elapsed().as_secs() < 10, "a request left at close stayed pending");
-                std::thread::yield_now();
-            }
+            wait_complete(queue, status, is_complete, "a request left at close");
             assert_eq!(dst, src);
             assert!(CLOSED_PENDING.get() >= 2);
         }

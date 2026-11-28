@@ -228,6 +228,20 @@ impl Card for NoCard {
     fn free(&mut self, _: u64) {}
 }
 
+static GIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// mem's ask, once a second while the card is over Windows' budget: the flusher releases every
+/// wholly free card heap (it takes the wire lock; mem's thread does not wait for it). The bytes
+/// returned are those freed since the last ask (one ask late). Cold levels are not evicted.
+fn give(want: u64) -> u64 {
+    if want > 0 {
+        *crate::card::OVER_BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        GIVE.store(true, std::sync::atomic::Ordering::Release);
+    }
+    GIVEN.swap(0, std::sync::atomic::Ordering::AcqRel)
+}
+
 /// Submits an open copy batch about once a millisecond (the game's queues wait for its value).
 fn flusher() {
     let mut last_watch = std::time::Instant::now();
@@ -236,6 +250,10 @@ fn flusher() {
         let r = std::panic::catch_unwind(|| {
             if crate::card::HEAPS_LOW.swap(false, std::sync::atomic::Ordering::AcqRel) {
                 make_heaps_ahead();
+            }
+            if GIVE.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                let freed = live(&mut wire_lock!()).and_then(|l| l.card.as_mut()).map_or(0, |c| c.give_spares());
+                GIVEN.fetch_add(freed, std::sync::atomic::Ordering::AcqRel);
             }
             if crate::card::BATCH_OPEN.swap(false, std::sync::atomic::Ordering::AcqRel) {
                 flush_step();
@@ -320,6 +338,7 @@ fn make_heaps_ahead() {
 pub fn start() {
     START.call_once(|| {
         std::thread::Builder::new().name("stream flusher".into()).spawn(flusher).expect("the flusher thread");
+        mem::residency::on_over_budget("stream: wholly free card heaps", give);
         mem::on_pool(on_pool);
         gfx::on_console_size(console_size);
         gfx::on_processor_textures(texture_mapped, mapped_frame);
@@ -703,7 +722,21 @@ fn bink_decoded_now(planes: &[u64]) {
 }
 
 /// A DirectStorage completion wrote `len` bytes at `va`.
+/// The wire lock held by a test until the box is dropped.
+#[cfg(test)]
+pub(crate) fn hold_wire() -> Box<dyn std::any::Any> {
+    Box::new(wire_lock!())
+}
+
 pub fn arrived_at(va: u64, len: u64) {
+    // Outside both windows (every byte of gate5v's load) the pool has nothing to do: no wire
+    // lock, so a request's completion never waits for the lock's holder.
+    let Some(w) = mem::pool_windows() else { return };
+    let inside = |base: usize| va >= base as u64 && va < (base + w.window) as u64;
+    if !inside(w.cpu) && !inside(w.gpu) {
+        ARRIVED_OUTSIDE.add(len);
+        return;
+    }
     let mut g = wire_lock!();
     let Some(l) = live(&mut g) else { return };
     let base = if va >= l.cpu && va < l.cpu + l.window {
@@ -1017,8 +1050,10 @@ mod tests {
 
     /// Eight below-normal threads taking the lock for 200 us each, back to back (the stream
     /// workers); a normal thread's takes wait about one hold with the step-aside, and longer
-    /// without it.
+    /// without it. A wall-clock measurement of the step-aside, which is off (gate5u): run by
+    /// name on a quiet machine (`--ignored`); beside the suite its worst wait is the machine's.
     #[test]
+    #[ignore]
     fn a_normal_thread_takes_the_lock_ahead_of_the_workers() {
         // Not beside the other test of the wire lock's timing (both hold the one lock).
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
