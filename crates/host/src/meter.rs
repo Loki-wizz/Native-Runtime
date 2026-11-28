@@ -251,6 +251,14 @@ pub(crate) fn start() {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
             sec += 1;
+            // A run ended by hand: a file `quit-now` in the logs folder ends it as a stop does, with
+            // the counters, the call list and every crate's files written (a forced kill writes none).
+            let quit = crate::paths::logs_dir().join("quit-now");
+            if quit.exists() && std::fs::remove_file(&quit).is_ok() {
+                crate::log!("host: quit-now: the run ends by request at second {sec}");
+                crate::stop_counts();
+                crate::exit(0);
+            }
             let line = {
                 let mut g = meter();
                 let Some(m) = g.as_mut() else { return };
