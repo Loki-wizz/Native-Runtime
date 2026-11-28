@@ -2146,8 +2146,10 @@ fn format_bytes(f: u32) -> Option<u64> {
     })
 }
 /// A shader-resource view's facts (views.rs, agreed with lane D) from its description and its
-/// resource's (either may be missing: a default view, a null view).
-fn srv_facts(r: Option<D3D12_RESOURCE_DESC>, v: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> [u32; FACT_WORDS] {
+/// resource's (either may be missing: a default view, a null view). Public for the shader
+/// compares, which fill the binding tables as gfx does. The layout: views.rs `FACT_WORDS`; the
+/// tables (starts b0, remainders t0, facts t1, slot table t2, in REMAINDER_SPACE): roots.rs.
+pub fn srv_facts(r: Option<D3D12_RESOURCE_DESC>, v: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> [u32; FACT_WORDS] {
     let Some(r) = r else { return [0; FACT_WORDS] };
     let format = v.map_or(r.Format.0 as u32, |v| v.Format.0 as u32);
     let map = v.map_or(0x1688, |v| v.Shader4ComponentMapping);
@@ -2167,8 +2169,8 @@ fn srv_facts(r: Option<D3D12_RESOURCE_DESC>, v: Option<&D3D12_SHADER_RESOURCE_VI
     let (most, levels) = v.map_or((0, r.MipLevels as u32), |v| unsafe { std::ptr::read_unaligned(&v.Anonymous as *const _ as *const (u32, u32)) });
     [2, format, r.Width as u32, r.Height, r.DepthOrArraySize as u32, if levels == u32::MAX { r.MipLevels as u32 - most } else { levels }, most, map]
 }
-/// An unordered-access view's facts (views.rs).
-fn uav_facts(r: Option<D3D12_RESOURCE_DESC>, v: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) -> [u32; FACT_WORDS] {
+/// An unordered-access view's facts (views.rs); public like `srv_facts`.
+pub fn uav_facts(r: Option<D3D12_RESOURCE_DESC>, v: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) -> [u32; FACT_WORDS] {
     let Some(r) = r else { return [0; FACT_WORDS] };
     let format = v.map_or(r.Format.0 as u32, |v| v.Format.0 as u32);
     if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
