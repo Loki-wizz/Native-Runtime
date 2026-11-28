@@ -1249,6 +1249,17 @@ fn by_reason(unchecked: &[(String, String)]) -> std::collections::BTreeMap<Strin
     m
 }
 
+/// Fails when fewer than `floor` were checked, naming the commonest reasons the rest were not
+/// (a wrapper DXC refuses shows up here by its error, not only as a short count).
+fn floor(what: &str, checked: usize, floor: usize, unchecked: &[(String, String)]) {
+    if checked < floor {
+        let mut r: Vec<(String, usize)> = by_reason(unchecked).into_iter().collect();
+        r.sort_by(|a, b| b.1.cmp(&a.1));
+        let top: Vec<String> = r.iter().take(3).map(|(w, n)| format!("{n} x {w}")).collect();
+        panic!("checked {checked} {what}, fewer than the {floor} checked before; commonest reasons not checked: {top:#?}");
+    }
+}
+
 /// Disagreements already reported to the lifting lane, one per line, exactly as printed (kept
 /// outside the tree: they name programs). Each must still disagree, so an entry is removed the
 /// moment its fix lands. Returns the remaining disagreements.
@@ -1321,7 +1332,7 @@ fn lifted_pairs_agree_with_the_reference_executor() {
     let bad = without_known(bad, None);
     eprintln!("pairs check: {}", if bad.is_empty() && checked >= 460 { "PASS" } else { "FAIL" });
     assert!(bad.is_empty(), "{bad:#?}");
-    assert!(checked >= 460, "checked {checked} pairs, fewer than the 460 checked before");
+    floor("pairs", checked, 460, &unchecked);
 }
 
 /// Plan 7: every lifted program on WARP against the reference executor. A program the check
@@ -1444,8 +1455,8 @@ fn lifted_programs_agree_with_the_reference_executor() {
     eprintln!("program check: {}", if bad.is_empty() && checked >= 897 && checked_vs >= 450 { "PASS" } else { "FAIL" });
     assert!(bad.is_empty(), "{bad:#?}");
     // A floor, so "unchecked" can never quietly swallow the programs that were checked before.
-    assert!(checked >= 897, "checked {checked} pixel programs, fewer than the 897 checked before");
-    assert!(checked_vs >= 450, "checked {checked_vs} vertex programs, fewer than the 450 checked before");
+    floor("pixel programs", checked, 897, &unchecked);
+    floor("vertex programs", checked_vs, 450, &unchecked);
 }
 
 /// REF_CARD=1: run on the card instead of WARP (only the orchestrator runs this).
