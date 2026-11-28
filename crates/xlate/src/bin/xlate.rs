@@ -248,7 +248,9 @@ fn containers(rpf: &str, all: bool) -> Result<Vec<(String, String, Vec<u8>)>, St
     for path in files {
         let raw = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let file = if path == exe_path { "exe".to_string() } else { path.file_name().unwrap_or_default().to_string_lossy().into_owned() };
-        for (o, d) in shader::container::scan_raw(&raw) {
+        // (plain, and wrapped as in the pack: the exe's memory effects, X-700, hold their
+        // programs deflated: the clears and the text programs)
+        for (o, d) in shader::container::scan_raw(&raw).into_iter().chain(shader::container::scan(&raw, &wrap)) {
             if seen.insert(d[4..20].to_vec()) || all {
                 out.push((format!("{file}+{o:#x}"), String::new(), d));
             }
