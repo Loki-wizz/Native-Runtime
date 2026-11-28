@@ -724,6 +724,16 @@ fn workers() -> &'static Workers {
                             let mut q = w.jobs.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
                                 if let Some(j) = q.pop_front() {
+                                    // Marked running before the jobs lock goes, and cleared under
+                                    // the order lock once finished: a request is always queued,
+                                    // running or finished (the pending dump and the tests read it).
+                                    if let Some(slot) = RUNNING.get(k) {
+                                        let mark = match &j {
+                                            Job::Request { seq, order, .. } => (Arc::as_ptr(order) as usize, *seq),
+                                            Job::Task(_) => (0, 0),
+                                        };
+                                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((mark.0, mark.1, std::time::Instant::now()));
+                                    }
                                     break j;
                                 }
                                 q = w.ready.wait(q).unwrap_or_else(|e| e.into_inner());
@@ -732,9 +742,6 @@ fn workers() -> &'static Workers {
                         let (seq, req, order, log) = match job {
                             Job::Request { seq, req, order, log } => (seq, req, order, log),
                             Job::Task(f) => {
-                                if let Some(slot) = RUNNING.get(k) {
-                                    *slot.lock().unwrap() = Some((0, 0, std::time::Instant::now()));
-                                }
                                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
                                     PANICKED.hit();
                                 }
@@ -745,9 +752,6 @@ fn workers() -> &'static Workers {
                             }
                         };
                         let me = k;
-                        if let Some(slot) = RUNNING.get(me) {
-                            *slot.lock().unwrap() = Some((Arc::as_ptr(&order) as usize, seq, std::time::Instant::now()));
-                        }
                         let cancelled = order.lock().unwrap_or_else(|e| e.into_inner()).cancels.iter().any(|&(before, mask, value)| seq < before && req.tag & mask == value);
                         // A panic in a request fails it (named), never loses its sequence number.
                         let hr = if cancelled {
@@ -761,9 +765,6 @@ fn workers() -> &'static Workers {
                         };
                         if req.options & OPT_MEMORY == 0 && req.source != 0 {
                             release::<DsFile>(req.source as *mut c_void);
-                        }
-                        if let Some(slot) = RUNNING.get(me) {
-                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         }
                         if log != 0 {
                             // The bytes in place (or not): before any status is set.
@@ -779,6 +780,9 @@ fn workers() -> &'static Workers {
                         }
                         o.above.insert(seq);
                         o.open.remove(&seq);
+                        if let Some(slot) = RUNNING.get(me) {
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        }
                         FINISHED.hit();
                         settle(&mut o);
                     }
@@ -1184,6 +1188,81 @@ mod tests {
         }
     }
 
+    /// Waits for entry 0 of `status`, a status on `queue`. A slow or loaded machine only delays
+    /// it (the workers run below normal and share the pool with other tests' tasks), so there is
+    /// no time limit on the completion itself. It fails at once when the completion is lost:
+    /// every request before the status finished and the entry not set, or a request neither
+    /// finished, queued nor running; and when no request of any queue finished for 120 s.
+    unsafe fn wait_complete(queue: *mut c_void, status: *mut c_void, is_complete: extern "system" fn(*mut c_void, u32) -> u32, what: &str) {
+        let order = unsafe { obj::<Queue>(queue) }.inner.order.clone();
+        let mut progress = (FINISHED.get(), std::time::Instant::now());
+        let mut looked = std::time::Instant::now();
+        while is_complete(status, 0) == 0 {
+            std::thread::yield_now();
+            if looked.elapsed() < std::time::Duration::from_millis(200) {
+                continue;
+            }
+            looked = std::time::Instant::now();
+            if FINISHED.get() != progress.0 {
+                progress = (FINISHED.get(), std::time::Instant::now());
+            }
+            assert!(progress.1.elapsed().as_secs() < 120, "{what}: no request of any queue finished for 120 s (the workers are stuck)");
+            // Under the order lock (settle and every finish run under it); the locks are let go
+            // before a failure, so a failing test never poisons the shared job queue.
+            let lost = {
+                let o = order.lock().unwrap_or_else(|e| e.into_inner());
+                if is_complete(status, 0) != 0 {
+                    break;
+                }
+                match o.statuses.front() {
+                    None => Some("lost completion: no status waiting and the entry not set".to_string()),
+                    Some(s) if s.0 <= o.low => Some(format!("lost completion: every request before the status finished (low {}), the entry not set", o.low)),
+                    Some(_) => {
+                        let jobs = workers().jobs.lock().unwrap_or_else(|e| e.into_inner());
+                        o.open.keys().find(|&&seq| {
+                            let queued = jobs.iter().any(|j| matches!(j, Job::Request { seq: s, order: q, .. } if *s == seq && Arc::ptr_eq(q, &order)));
+                            let running = RUNNING.iter().any(|r| r.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|(q, s, _)| q == Arc::as_ptr(&order) as usize && s == seq));
+                            !queued && !running
+                        }).map(|seq| format!("request {seq} lost: not finished, not queued for a worker, not running"))
+                    }
+                }
+            };
+            if let Some(m) = lost {
+                panic!("{what}: {m}");
+            }
+        }
+    }
+
+    /// `wait_complete` names both kinds of loss: a request dropped before any worker got it, and
+    /// a status whose requests all finished but that never set its entry.
+    #[test]
+    fn a_lost_request_and_a_lost_completion_are_named() {
+        unsafe {
+            let fail = |f: &dyn Fn()| -> String {
+                let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err();
+                e.downcast_ref::<String>().cloned().unwrap_or_default()
+            };
+            let src = vec![3u8; 64];
+            let mut dst = vec![0u8; 64];
+            let (queue, status, enqueue, enqueue_status, _, is_complete, _) = game_queue();
+            enqueue(queue, &memory_request(&src, &mut dst));
+            enqueue_status(queue, status, 0);
+            // Dropped instead of submitted.
+            std::mem::take(&mut *obj::<Queue>(queue).inner.pending.lock().unwrap());
+            let m = fail(&|| wait_complete(queue, status, is_complete, "dropped"));
+            assert!(m.contains("request 0 lost"), "{m}");
+
+            let (queue, status, enqueue, enqueue_status, submit, is_complete, _) = game_queue();
+            enqueue(queue, &memory_request(&src, &mut dst));
+            enqueue_status(queue, status, 0);
+            // A status that will not set its entry when its request finishes.
+            obj::<Arc<StatusArray>>(status).inner.generation[0].fetch_add(1, Ordering::AcqRel);
+            submit(queue);
+            let m = fail(&|| wait_complete(queue, status, is_complete, "unset"));
+            assert!(m.contains("lost completion"), "{m}");
+        }
+    }
+
     fn memory_request(src: &[u8], dst: &mut [u8]) -> Request {
         Request {
             options: OPT_MEMORY,
@@ -1203,7 +1282,7 @@ mod tests {
     /// load-waits.md row 9, as the game runs it on two queues at once: for each id
     /// EnqueueRequest, then EnqueueStatus(array, entry 0), Submit, and IsComplete(0) polled.
     /// When it says complete every byte of the batch is in place (never early), and every batch
-    /// completes (never late: within the test's bound).
+    /// completes (never lost: `wait_complete`).
     #[test]
     fn the_games_batches_on_entry_0_complete_in_order_never_early() {
         let run = || unsafe {
@@ -1218,11 +1297,7 @@ mod tests {
                 enqueue_status(queue, status, 0);
                 assert_eq!(is_complete(status, 0), 0, "batch {batch}: complete before its Submit");
                 submit(queue);
-                let t = std::time::Instant::now();
-                while is_complete(status, 0) == 0 {
-                    assert!(t.elapsed().as_secs() < 10, "batch {batch}: never completed");
-                    std::thread::yield_now();
-                }
+                wait_complete(queue, status, is_complete, &format!("batch {batch}"));
                 for (i, (s, d)) in src.iter().zip(&dst).enumerate() {
                     assert!(s == d, "batch {batch}: request {i}'s bytes not in place when its status said complete");
                 }
@@ -1268,11 +1343,7 @@ mod tests {
             enqueue(queue, &zero);
             enqueue_status(queue, status, 0);
             close(queue);
-            let t = std::time::Instant::now();
-            while is_complete(status, 0) == 0 {
-                assert!(t.elapsed().as_secs() < 10, "a request left at close stayed pending");
-                std::thread::yield_now();
-            }
+            wait_complete(queue, status, is_complete, "a request left at close");
             assert_eq!(dst, src);
             assert!(CLOSED_PENDING.get() >= 2);
         }

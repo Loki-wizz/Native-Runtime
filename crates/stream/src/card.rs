@@ -215,6 +215,9 @@ pub struct D3dCard {
     small_heaps: Vec<Option<ID3D12Heap>>,
     /// Small textures placed (`VICTORY_SMALL_TEXTURES`; a test of reserved levels turns it off).
     small_ok: bool,
+    /// This card's own share of MAPPED_FRAMES, NOT_BINK and MAPPED_WRITES (the counters are the
+    /// process's; tests read these beside other tests' cards).
+    mapped_seen: [u64; 3],
     retire_small: VecDeque<(u64, gfx::CardMark, Run)>,
     /// The batch being recorded (its value already taken: `value`), submitted by `flush`.
     open: Option<Slot>,
@@ -602,7 +605,7 @@ impl D3dCard {
             let _ = fence.SetName(windows::core::w!("stream copy fence"));
         }
         let _ = COPY_FENCE.set(fence.clone());
-        Ok(D3dCard { open: None, batched: 0, open_since: None, device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), retire_small: VecDeque::new() })
+        Ok(D3dCard { open: None, batched: 0, open_since: None, device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], retire_small: VecDeque::new() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
@@ -1107,6 +1110,7 @@ impl D3dCard {
         match self.copy_levels(&res, &subs, j.up) {
             Ok(()) => {
                 MAPPED_FRAMES.hit();
+                self.mapped_seen[0] += 1;
                 note_fill(va, FILL_MAPPED, len);
                 true
             }
@@ -1711,7 +1715,10 @@ impl D3dCard {
                 match self.textures.get(&va).map(|t| t.source.is_none()) {
                     Some(true) => { STREAMED_WRITES.hit(); }
                     Some(false) => { REWRITES.add(subs.len() as u64); }
-                    None => { MAPPED_WRITES.add(subs.len() as u64); }
+                    None => {
+                        MAPPED_WRITES.add(subs.len() as u64);
+                        self.mapped_seen[2] += subs.len() as u64;
+                    }
                 }
                 let slice = len / arrays as usize;
                 Some((Job { range: 0, ticket: 0, len: len as u64, up, what: What::Whole { va, res, desc, pattern, levels, subs, slice } }, at, len))
@@ -1775,6 +1782,7 @@ impl D3dCard {
                 if !m.counted && !planes(m.cpu, m.len as u64) {
                     m.counted = true;
                     NOT_BINK.hit();
+                    self.mapped_seen[1] += 1;
                 }
                 continue;
             }
@@ -2296,20 +2304,20 @@ mod tests {
         finish(&mut card, jobs);
         wait_idle(&mut card);
         assert!(read_back(&mut card, &res, &pdesc, 3) == lin, "converted at its unmap, every level");
-        let (writes, not_bink) = (MAPPED_WRITES.get(), NOT_BINK.get());
+        let [_, not_bink, writes] = card.mapped_seen;
         fill(mapped, 50);
         assert!(card.mapped_frame(None, &|_, _| false).is_empty());
         assert!(card.mapped_frame(None, &|_, _| false).is_empty());
-        assert_eq!(MAPPED_WRITES.get(), writes, "nothing converted once a frame");
-        assert_eq!(NOT_BINK.get(), not_bink + 1, "no Bink plane: counted once");
+        assert_eq!(card.mapped_seen[2], writes, "nothing converted once a frame");
+        assert_eq!(card.mapped_seen[1], not_bink + 1, "no Bink plane: counted once");
         // A decode of its set: converted from its bytes, the lock's part apart from the fill.
         let lin = fill(mapped, 77);
-        let frames = MAPPED_FRAMES.get();
+        let frames = card.mapped_seen[0];
         assert!(card.begin_planes(&[va + 4096]).is_empty(), "another plane's address");
         let jobs = card.begin_planes(&[va + 16]);
         assert_eq!(jobs.len(), 1);
         finish(&mut card, jobs);
-        assert_eq!(MAPPED_FRAMES.get(), frames + 1);
+        assert_eq!(card.mapped_seen[0], frames + 1);
         wait_idle(&mut card);
         assert!(read_back(&mut card, &res, &pdesc, 3) == lin, "converted at the decode");
         drop(at_map);
