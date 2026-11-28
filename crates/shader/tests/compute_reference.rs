@@ -846,7 +846,11 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
     let mut w = Warp::new();
     let one = std::env::var("VICTORY_COMPUTE_KEY").ok();
     let only: Option<usize> = std::env::var("VICTORY_COMPUTE_LIMIT").ok().and_then(|v| v.parse().ok());
-    let (mut ran, mut agree, mut disagree, mut unchecked): (usize, Vec<String>, Vec<(String, String)>, BTreeMap<String, Vec<String>>) = Default::default();
+    // Rounding apart: the console's V_RCP/V_SQRT/V_EXP/V_LOG are 1-ulp approximations (guide
+    // 12.x) and filtered samples weigh with the unit's own fixed-point precision, so a program
+    // whose every mismatch is within ULPS is tallied on its own, not as agreeing.
+    const ULPS: u32 = 4;
+    let (mut ran, mut agree, mut near, mut disagree, mut unchecked): (usize, Vec<String>, Vec<(String, String)>, Vec<(String, String)>, BTreeMap<String, Vec<String>>) = Default::default();
     for key in keys.iter().filter(|k| one.as_ref().is_none_or(|o| o == *k)).take(only.unwrap_or(usize::MAX)) {
         let mut no = |r: String| unchecked.entry(r).or_default().push(key.clone());
         let Ok(b) = std::fs::read(shader::programs_dir().join(format!("{key}.prog"))) else { no("no extracted program".into()); continue };
@@ -907,24 +911,32 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
   WARP    {}", c.join(" "), w.join(" "));
             }
         }
-        let mut first = None;
-        'outer: for (addr, bytes) in &pc {
+        // The first mismatch, how many dwords mismatch, and the widest float distance in ulps
+        // (u32::MAX when a mismatch is not two same-signed floats).
+        let (mut first, mut count, mut widest) = (None, 0usize, 0u32);
+        for (addr, bytes) in &pc {
             for (k, c) in bytes.chunks(4).enumerate() {
                 let x = u32::from_le_bytes(c.try_into().unwrap());
                 let y = g.mem.dword(addr + 4 * k as u64).unwrap_or(0);
                 if !same(x, y) {
-                    first = Some(format!("UAV at {addr:#x} dword {k}: console {y:#010x}, WARP {x:#010x}"));
-                    break 'outer;
+                    first.get_or_insert_with(|| format!("UAV at {addr:#x} dword {k}: console {y:#010x}, WARP {x:#010x}"));
+                    count += 1;
+                    let finite = |v: u32| v >> 23 & 0xff != 0xff;
+                    widest = widest.max(if x >> 31 == y >> 31 && finite(x) && finite(y) { x.abs_diff(y) } else { u32::MAX });
                 }
             }
         }
         match first {
             None => agree.push(key.clone()),
-            Some(d) => disagree.push((key.clone(), d)),
+            Some(d) if widest <= ULPS => near.push((key.clone(), format!("{d} ({count} dwords, at most {widest} ulps)"))),
+            Some(d) => disagree.push((key.clone(), format!("{d} ({count} dwords{})", if widest == u32::MAX { String::new() } else { format!(", at most {widest} ulps") }))),
         }
     }
-    let compared = agree.len() + disagree.len();
-    eprintln!("compute compare: runs to its end {ran}, compared {compared}, agrees {}, disagrees {}", agree.len(), disagree.len());
+    let compared = agree.len() + near.len() + disagree.len();
+    eprintln!("compute compare: runs to its end {ran}, compared {compared}, agrees {}, within {ULPS} ulps {}, disagrees {}", agree.len(), near.len(), disagree.len());
+    for (k, d) in &near {
+        eprintln!("  within {ULPS} ulps {k}: {d}");
+    }
     for (k, d) in &disagree {
         eprintln!("  disagrees {k}: {d}");
     }
