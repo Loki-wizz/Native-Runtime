@@ -2503,7 +2503,12 @@ fn cached_program(dir: &std::path::Path, key: &str) -> Result<(xlate::emit::Host
         let n = |i: usize| f.get(i).and_then(|x| x.parse::<u32>().ok()).ok_or(format!("a bind line {l:?}"));
         let x = |i: usize| f.get(i).and_then(|x| x.parse::<f32>().ok()).ok_or(format!("a bind line {l:?}"));
         match f[0] {
-            "stage" if f.get(1) != Some(&"Ms") => return Err("not a mesh program".into()),
+            // (lane I2: compute programs too, dispatched as one group)
+            "stage" => match f.get(1).copied() {
+                Some("Ms") => hs.stage = HwStage::Ms,
+                Some("Cs") => hs.stage = HwStage::Cs,
+                _ => return Err("not a mesh or compute program".into()),
+            },
             "root_srv" => hs.root_srvs.push(n(1)? as u8),
             "root_uav" => hs.root_uavs.push(n(1)? as u8),
             "root_cbv" => hs.root_cbvs.push(n(1)? as u8),
@@ -2544,16 +2549,16 @@ fn cached_program(dir: &std::path::Path, key: &str) -> Result<(xlate::emit::Host
     Ok((hs, views))
 }
 
-/// The hostile cases, by name.
-const HOSTILE: [&str; 5] = ["random bytes", "the root limit at 0", "a root view of 16 bytes", "no table views", "every word all ones"];
+/// The hostile cases, by name (the last, every word zero, for compute programs only: lane I2).
+const HOSTILE: [&str; 6] = ["random bytes", "the root limit at 0", "a root view of 16 bytes", "no table views", "every word all ones", "every word zero"];
 
-/// A word source: xorshift from `seed`, or all ones.
-struct Words(u64, bool);
+/// A word source: xorshift from `seed`, or one word throughout.
+struct Words(u64, Option<u32>);
 
 impl Words {
     fn next(&mut self) -> u32 {
-        if self.1 {
-            return u32::MAX;
+        if let Some(w) = self.1 {
+            return w;
         }
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
@@ -2573,7 +2578,7 @@ impl Words {
 #[allow(clippy::too_many_arguments)]
 fn hostile_draw(w: &mut Warp, hs: &xlate::emit::HostShader, views: &[ViewLine], tex: [&str; 2], ps: &[u8], case: usize, groups: u32, seed: u64) -> Result<(), String> {
     use xlate::native::RootType;
-    let mut words = Words(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, case == 4);
+    let mut words = Words(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, [(4, u32::MAX), (5, 0)].iter().find(|c| c.0 == case).map(|c| c.1));
     // Tables in the order of their parameters; each at the heap byte the engine's contract gives.
     let mut tables: Vec<u8> = hs.user_data.iter().filter(|u| u.root == RootType::Table).map(|u| u.slot).collect();
     tables.sort_unstable();
@@ -2622,7 +2627,8 @@ fn hostile_draw(w: &mut Warp, hs: &xlate::emit::HostShader, views: &[ViewLine], 
     LIMIT_FORCE.store(if case == 1 { 0 } else { u32::MAX }, Relaxed);
     MESH_GROUPS.store(groups, Relaxed);
     REMAP_TABLE.store(true, Relaxed);
-    let r = engine_run_or_draw(w, hs, &user, &binds, None, tex, Some(ps));
+    // (a compute program: one group, no pixel program)
+    let r = engine_run_or_draw(w, hs, &user, &binds, None, tex, (hs.stage != xlate::native::HwStage::Cs).then_some(ps));
     REMAP_TABLE.store(false, Relaxed);
     MESH_GROUPS.store(1, Relaxed);
     LIMIT_FORCE.store(u32::MAX, Relaxed);
@@ -2648,6 +2654,8 @@ struct Job {
 #[derive(Default)]
 struct Tally {
     ran_at: Vec<usize>,
+    /// (lane I2) Each program run, with its slowest case's milliseconds.
+    ran_ms: Vec<(usize, u64)>,
     fails: Vec<(String, String, String)>,
     skipped: BTreeMap<String, usize>,
 }
@@ -2693,7 +2701,10 @@ fn hostile_job(job: &Job, budget: std::time::Duration) -> Tally {
                     open = Some(i);
                     continue;
                 }
-                "ran" => t.ran_at.push(i),
+                "ran" => {
+                    t.ran_at.push(i);
+                    t.ran_ms.push((i, note(3).parse().unwrap_or(0)));
+                }
                 "skip" => *t.skipped.entry(note(3)).or_default() += 1,
                 _ => t.fails.push((job.forms[i].1.clone(), note(3), note(4))),
             }
@@ -2770,15 +2781,26 @@ fn hostile_child() {
                 continue;
             }
         };
-        let mut end = format!("HOSTILE\tran\t{i}");
-        'cases: for (case, name) in HOSTILE.iter().enumerate() {
+        let mut slowest = std::time::Duration::ZERO;
+        // (lane I2) compute: every case is run; each slow one is named (case, milliseconds)
+        let mut slow: Vec<(&str, u128)> = vec![];
+        let mut end = String::new();
+        // (every word zero: compute programs only)
+        let cases = if hs.stage == xlate::native::HwStage::Cs { HOSTILE.len() } else { HOSTILE.len() - 1 };
+        'cases: for (case, name) in HOSTILE.iter().enumerate().take(cases) {
             if only.as_ref().is_some_and(|c| *c != case.to_string()) {
                 continue;
             }
             for seed in 0..seeds {
                 let t = std::time::Instant::now();
                 match hostile_draw(&mut w, &hs, &views, tex, &ps, case, groups, seed + 1) {
-                    Ok(()) => {}
+                    // (lane I2) A compute group past SLOW_GROUP did not come out of a loop in time:
+                    // the class this check is for (a loop left only at the translator's limit).
+                    Ok(()) if hs.stage == xlate::native::HwStage::Cs && t.elapsed() > SLOW_GROUP => {
+                        slow.push((name, t.elapsed().as_millis()));
+                        continue 'cases;
+                    }
+                    Ok(()) => slowest = slowest.max(t.elapsed()),
                     Err(e) if e.starts_with("LOST") => {
                         end = format!("HOSTILE\tfail\t{i}\t{name}\t{e} after {:?}", t.elapsed());
                         w = Warp::on(card);
@@ -2791,9 +2813,22 @@ fn hostile_child() {
                 }
             }
         }
+        if end.is_empty() && !slow.is_empty() {
+            let names: Vec<&str> = slow.iter().map(|s| s.0).collect();
+            let ms: Vec<String> = slow.iter().map(|s| s.1.to_string()).collect();
+            end = format!("HOSTILE\tfail\t{i}\t{}\tSLOW: one group took {} ms", names.join(", "), ms.join(", "));
+        }
+        if end.is_empty() {
+            end = format!("HOSTILE\tran\t{i}\t{}", slowest.as_millis());
+        }
         out(end);
     }
 }
+
+/// (lane I2) One compute group on WARP taking longer than this has stayed in a loop the title's
+/// data does not end: a normal group takes milliseconds; a loop run to the translator's limit
+/// of 2^20 steps takes seconds.
+const SLOW_GROUP: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The door's program: the mesh form gate5q/5r/5t/5v lost the card in (pipeline 407,
 /// MSR_VS_CascadeShadows_drawskinned, `VS:eece571b41f92a900d9b03e723d34619`), from the engine
@@ -2909,6 +2944,54 @@ fn card_mesh_programs_with_computed_root_offsets_survive_hostile_data() {
         return;
     }
     sample_hostile(true);
+}
+
+// ---- (lane I2) round 3: the compute passes the card did not come out of ----
+
+/// The three compute programs that took the time in lanes1's finished world submissions
+/// (pipelines 794, 777, 776: 311, 223 and 76 ms for 4, 2 and 1 dispatches).
+const SLOW_COMPUTE: [&str; 3] = ["77e8be7372d9290dc5d8d955217b43c9", "9001604c19935e3d70b1f20fb108734e", "d83d89bf6c050d538da65517276a6967"];
+
+/// R3's form for compute programs (lane I2): each program of `VICTORY_HOSTILE_KEYS` (a file of
+/// keys, one a line: the compute programs of a submission the card did not finish), else the
+/// three slow ones, from the engine cache as gfx loads it, one group under every hostile case
+/// (random bytes, the root limit at 0, a root view of 16 bytes, no table views, all ones, all
+/// zeros), `VICTORY_HOSTILE_SEEDS` seeds (default 2). On WARP.
+///
+/// Fails: a group that ends WARP's process or loses the device, or one that does not end within
+/// SLOW_GROUP when what it reads is what the title did NOT write (gfx's null views, zeros, a
+/// root view's limit at 0 or 16 bytes long): a loop the missing data does not end, the class a
+/// stalled submission is suspected of. Named only: a group slow on random or all-ones words
+/// alone, a loop whose trip count is the data's (the console's own code loops as long on those
+/// words; 776's N x N tile loops, N from its constant buffer, are one).
+#[test]
+fn compute_programs_survive_hostile_data_on_warp() {
+    let dir = hostile_cache().join("dxil");
+    let keys: Vec<String> = match std::env::var_os("VICTORY_HOSTILE_KEYS") {
+        Some(f) => std::fs::read_to_string(f).unwrap().lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect(),
+        None => SLOW_COMPUTE.iter().map(|k| k.to_string()).collect(),
+    };
+    let forms: Vec<(std::path::PathBuf, String)> = keys.iter().filter(|k| dir.join(format!("{k}.dxil")).is_file()).map(|k| (dir.clone(), k.clone())).collect();
+    if forms.is_empty() {
+        eprintln!("SKIPPED: none of the {} programs in {}", keys.len(), dir.display());
+        return;
+    }
+    let seeds = std::env::var("VICTORY_HOSTILE_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+    let t = hostile_job(&Job { card: false, seeds, groups: 1, pso: false, forms: forms.clone() }, std::time::Duration::from_secs(3600));
+    let mut by_time = t.ran_ms.clone();
+    by_time.sort_by_key(|x| std::cmp::Reverse(x.1));
+    eprintln!("compute programs under hostile data on WARP: {} of {} keys in the cache; ran {}, failed {}, not run {:?}", forms.len(), keys.len(), t.ran_at.len(), t.fails.len(), t.skipped);
+    for (i, ms) in by_time.iter().take(10) {
+        eprintln!("  slowest case {ms} ms: {}", forms[*i].1);
+    }
+    // (slow on random or all-ones words alone: the data's trip count, named)
+    let by_data = |case: &str, why: &str| why.starts_with("SLOW") && case.split(", ").all(|c| c == HOSTILE[0] || c == HOSTILE[4]);
+    for (k, case, why) in &t.fails {
+        eprintln!("  {} {k} ({case}): {why}", if by_data(case, why) { "trip count from the data:" } else { "FAILED" });
+    }
+    let failed: Vec<_> = t.fails.iter().filter(|(_, case, why)| !by_data(case, why)).collect();
+    assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
+    assert!(!t.ran_at.is_empty() || !t.fails.is_empty(), "none ran: {:?}", t.skipped);
 }
 
 /// Every mesh form the cache holds, as (folder, key): each `dxil\<key>` of stage Ms (the

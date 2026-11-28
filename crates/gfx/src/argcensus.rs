@@ -144,10 +144,12 @@ fn state_of(real: *mut c_void) -> State {
     }
 }
 
-/// Whether a sample is read by the processor (the card cannot copy from the buffer): a
-/// read-back heap's, or a custom heap's with write-back pages.
+/// Whether a sample is read by the processor (the card cannot copy from the buffer): a read-back
+/// heap's only (it stays a copy destination). A custom heap's, write-back pages too, is copied by
+/// the card right before the call: arguments the card writes earlier in the submission are read
+/// as the call reads them, not as the memory held them at submit (lane I2 round 3).
 fn by_processor(state: State) -> bool {
-    matches!(state, State::Readback) || matches!(state, State::Custom(c) if c == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK.0)
+    matches!(state, State::Readback)
 }
 
 /// Past what the PC takes: a group count over 65,535 a side or 2^22 in all, a vertex or index
@@ -187,20 +189,30 @@ unsafe fn census(list: *mut c_void, sites: [usize; 2], kind: Shape, real: *mut c
             true
         }
     };
-    if !take {
-        return;
-    }
     let words = match kind {
         Shape::Draw => 4,
         Shape::DrawIndexed => 5,
         _ => 3,
     };
     let by_processor = by_processor(key.state);
+    // Every call (pass times on): its arguments, copied by the card right before it into the
+    // record's slot of the run's progress buffer, so a stall names the call the card is in.
+    let last = !by_processor && crate::passes::times_on();
+    if !take && !last {
+        return;
+    }
     if !by_processor {
         // Read as a copy source too, from the state the list holds for it (states.rs).
         crate::states::read(list, real, D3D12_RESOURCE_STATE_COPY_SOURCE.0);
     }
     let taken = crate::passes::with_open(list, |rec| {
+        if last {
+            let (v, r) = unsafe { crate::pc::<crate::List>(list) };
+            rec.last_call(v, r, kind, sites[1], real, off, words as u64 * 4);
+        }
+        if !take {
+            return Some(());
+        }
         let at = if by_processor {
             At::Processor(unsafe { ID3D12Resource::from_raw_borrowed(&real) }?.clone(), off)
         } else {
@@ -213,7 +225,7 @@ unsafe fn census(list: *mut c_void, sites: [usize; 2], kind: Shape, real: *mut c
         rec.census.samples.push(Sample { key, words, at, late, at_submit: Default::default() });
         Some(())
     });
-    if taken.flatten().is_none() {
+    if taken.flatten().is_none() && take {
         UNREAD.hit();
     }
 }
@@ -227,7 +239,7 @@ fn read(r: &ID3D12Resource, off: u64, n: usize) -> Option<Vec<u32>> {
 }
 
 /// A game address as an offset in the exe (or the module it is in).
-fn place(a: usize) -> String {
+pub(crate) fn place(a: usize) -> String {
     let b = host::exe_base();
     if a == 0 {
         "?".into()
@@ -376,6 +388,9 @@ mod tests {
         let (crs, counter_cs) = compute(dev, "RWStructuredBuffer<uint> u : register(u0);\n[numthreads(1,1,1)] void main() { InterlockedAdd(u[0], 1); }");
         let counting = game_pipeline(&counter_cs, 7);
         let by_card = uav_buffer(dev, 256);
+        // A record the card writes and the game leaves a UAV (no barrier back): the call's reads
+        // move it, explicitly, to indirect argument and copy source (states.rs).
+        let left_uav = uav_buffer(dev, 256);
         let counter = uav_buffer(dev, 256);
         let buffer = |props: D3D12_HEAP_PROPERTIES, state: D3D12_RESOURCE_STATES| {
             let desc = D3D12_RESOURCE_DESC {
@@ -423,9 +438,11 @@ mod tests {
         let sig = wrap(Kind::CmdSig, sig_real) as *mut c_void;
         crate::indirect::signature_made(sig, &[[console, 0, 0, 0]], 12);
         let obj = |r: &ID3D12Resource| wrap(Kind::Resource, r.clone()) as *mut c_void;
-        let (o_card, o_copied, o_upload, o_cup, o_cback) = (obj(&by_card), obj(&copied), obj(&in_upload), obj(&in_custom_up), obj(&in_custom_back));
+        let (o_card, o_copied, o_upload, o_cup, o_cback, o_left) = (obj(&by_card), obj(&copied), obj(&in_upload), obj(&in_custom_up), obj(&in_custom_back), obj(&left_uav));
 
-        crate::passes::TEST.set(Some((false, true)));
+        // (Pass times on too: past a key's 8 samples every call is still copied, for the stall report,
+        // and none of those is logged or counted as read.)
+        crate::passes::TEST.set(Some((true, true)));
         let real: List = unsafe { dev.CreateCommandList(0, ty, &alloc, None) }.unwrap();
         let list = wrap(Kind::List, real.clone()) as *mut c_void;
         crate::passes::opened(list);
@@ -438,6 +455,11 @@ mod tests {
             real.SetComputeRootUnorderedAccessView(0, by_card.GetGPUVirtualAddress());
             real.Dispatch(1, 1, 1);
             t(&by_card, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+            // (Through the model as the game's slot-26 barrier goes: states.rs game_transition.)
+            let before = crate::states::game_transition(list, left_uav.as_raw(), D3D12_RESOURCE_STATE_COMMON.0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0).unwrap();
+            t(&left_uav, D3D12_RESOURCE_STATES(before), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            real.SetComputeRootUnorderedAccessView(0, left_uav.GetGPUVirtualAddress());
+            real.Dispatch(1, 1, 1);
             crate::states::write(list, copied.as_raw(), D3D12_RESOURCE_STATE_COPY_DEST.0);
             real.CopyBufferRegion(&copied, 0, &records, 0, 12);
             t(&counter, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -449,6 +471,7 @@ mod tests {
             wrapper(list, sig, o_upload, std::hint::black_box(9));
             wrapper(list, sig, o_cup, 1);
             wrapper(list, sig, o_cback, 1);
+            wrapper(list, sig, o_left, 1);
             t(&counter, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
             real.CopyBufferRegion(&back, 0, &counter, 0, 4);
             assert!(crate::list_close(list).is_ok());
@@ -458,9 +481,8 @@ mod tests {
         let stuck: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
         crate::passes::submitted(q.as_raw(), &stuck, 1, &[list]);
         let seen = crate::passes::stall("STALL test", Some(&stuck));
-        assert_eq!(seen.len(), 12, "every sample of the unfinished submission");
-        assert_eq!(seen.iter().filter(|w| **w == [4, 1, 1]).count(), 1, "the processor's sample: {seen:?}");
-        assert!(seen.iter().filter(|w| **w != [4, 1, 1]).all(|w| *w == [0, 0, 0]), "the card has run none: {seen:?}");
+        assert_eq!(seen.len(), 13, "every sample of the unfinished submission");
+        assert!(seen.iter().all(|w| *w == [0, 0, 0]), "the card has run none, custom heaps' copies too: {seen:?}");
         crate::submit(qo as usize, &[list as usize]);
         crate::passes::tests::wait(&q, &f, 2);
         crate::passes::collect(false);
@@ -470,7 +492,7 @@ mod tests {
         crate::passes::TEST.set(None);
 
         let groups = read(&back, 0, 1).unwrap()[0];
-        assert_eq!(groups, 2 + 3 + 9 * 2 + 2 + 4, "every dispatch ran on its arguments");
+        assert_eq!(groups, 2 + 3 + 9 * 2 + 2 + 4 + 2, "every dispatch ran on its arguments");
         let g = ROWS.lock().unwrap();
         let row = |st: State| {
             let mut it = g.as_ref().unwrap().iter().filter(|(k, _)| k.state == st && k.kind == kind && k.site != 0 && k.from != 0);
@@ -479,13 +501,14 @@ mod tests {
             (r.calls, r.early, r.read, r.max, r.huge)
         };
         let cpu = |t: D3D12_HEAP_TYPE| custom(t).CPUPageProperty.0;
-        // Two keys in the default heap (two callers of the wrapper): written by the card, copied in by the game.
+        // Three keys in the default heap (three callers of the wrapper): written by the card (one
+        // left a UAV), copied in by the game.
         let mut common: Vec<_> = g.as_ref().unwrap().iter().filter(|(k, _)| k.state == State::Common && k.kind == kind && k.site != 0 && k.from != 0).map(|(_, r)| (r.calls, r.early, r.read, r.max, r.huge)).collect();
         common.sort();
-        assert_eq!(common, [(1, 1, 1, [2, 1, 1, 0, 0], 0), (1, 1, 1, [3, 1, 1, 0, 0], 0)]);
+        assert_eq!(common, [(1, 1, 1, [2, 1, 1, 0, 0], 0), (1, 1, 1, [2, 1, 1, 0, 0], 0), (1, 1, 1, [3, 1, 1, 0, 0], 0)]);
         assert_eq!(row(State::Upload), (9, 8, 8, [1, 2, 1, 0, 0], 0), "nine calls, eight sampled");
         assert_eq!(row(State::Custom(cpu(D3D12_HEAP_TYPE_UPLOAD))), (1, 1, 1, [1, 1, 2, 0, 0], 0), "an upload-like custom heap, copied by the card");
-        assert_eq!(row(State::Custom(cpu(D3D12_HEAP_TYPE_READBACK))), (1, 1, 1, [4, 1, 1, 0, 0], 0), "a read-back-like custom heap, read by the processor");
+        assert_eq!(row(State::Custom(cpu(D3D12_HEAP_TYPE_READBACK))), (1, 1, 1, [4, 1, 1, 0, 0], 0), "a read-back-like custom heap, copied by the card");
     }
 
     #[test]
