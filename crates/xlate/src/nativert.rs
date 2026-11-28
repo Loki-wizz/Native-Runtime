@@ -157,11 +157,18 @@ pub fn instance_record(desc: &[u8; 64], index: u32) -> [u8; 128] {
     let blas = u64::from(word(14)) | u64::from(word(15)) << 32;
     put(&mut out, 60, (blas >> 8) as u32);
     let m: Vec<f64> = (0..12).map(|k| f64::from(f32::from_bits(word(k)))).collect();
-    for (k, v) in inverse_3x4(&m).iter().enumerate() {
+    for (k, v) in pack_world_to_object(&inverse_3x4(&m)).iter().enumerate() {
         put(&mut out, 64 + 4 * k, (*v as f32).to_bits());
     }
     put(&mut out, 112, index);
     out
+}
+
+/// A row-major 3x4 world-to-object transform in the console record's order (+64): the translation
+/// column, then the 3x3 by rows (the kit's `XdxrMatrix_PackInstanceWorldToObject`; the title's
+/// walks add the first three dwords after the multiply).
+pub fn pack_world_to_object(m: &[f64; 12]) -> [f64; 12] {
+    [m[3], m[7], m[11], m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]]
 }
 
 /// The inverse of a row-major 3x4 affine transform (zeros if singular).
@@ -217,21 +224,8 @@ pub fn blas_image_size(prims: &[u32]) -> u64 {
 /// when it fits.
 pub fn write_blas_image(out: &mut [u8], geoms: &[(u32, u32)]) {
     out.fill(0);
-    let prefix = prefix_at(geoms.len());
-    marked_box(out, 0, [NONE; 4], KIND_BLAS, prefix as u32);
-    let total: u32 = geoms.iter().map(|g| g.0).sum();
-    put(out, 0, 0);
-    put(out, 4, geoms.len() as u32);
-    put(out, 8, total);
-    put(out, 12, 0);
-    put(out, 16, MARKER[0]);
-    put(out, 20, MARKER[1]);
-    // The BLAS header word the VBuffer walkers test at +60 (bits 24-29 pick a 3x3 of their own
-    // above 0xffffff): 0, the instance's matrix (`marked_box` had a box's f32::MAX there).
-    put(out, BLAS_HEADER_WORD_AT, 0);
-    let mut slot = first_triangle_slot(geoms.len());
+    let mut slot = write_blas_root(out, geoms) as usize / SLOT;
     for (g, &(prims, flags)) in geoms.iter().enumerate() {
-        put(out, prefix + 4 * g, slot as u32);
         for p in 0..prims {
             let at = slot * SLOT;
             put(out, at + TRIANGLE_MARKER_AT as usize, MARKER[0]);
@@ -245,6 +239,30 @@ pub fn write_blas_image(out: &mut [u8], geoms: &[(u32, u32)]) {
             slot += 1;
         }
     }
+}
+
+/// Writes the part of a BLAS image before its triangle nodes (V_B, the header in it, the prefix
+/// table) into `out` (at least [`first_triangle_byte`] bytes, zeroed): what the host makes on the
+/// processor; the nodes are the host's vertex pass's. Returns the first node's byte.
+pub fn write_blas_root(out: &mut [u8], geoms: &[(u32, u32)]) -> u64 {
+    let prefix = prefix_at(geoms.len());
+    marked_box(out, 0, [NONE; 4], KIND_BLAS, prefix as u32);
+    let total: u32 = geoms.iter().map(|g| g.0).sum();
+    put(out, 0, 0);
+    put(out, 4, geoms.len() as u32);
+    put(out, 8, total);
+    put(out, 12, 0);
+    put(out, 16, MARKER[0]);
+    put(out, 20, MARKER[1]);
+    // The BLAS header word the VBuffer walkers test at +60 (bits 24-29 pick a 3x3 of their own
+    // above 0xffffff): 0, the instance's matrix (`marked_box` had a box's f32::MAX there).
+    put(out, BLAS_HEADER_WORD_AT, 0);
+    let mut slot = first_triangle_slot(geoms.len());
+    for (g, &(prims, _)) in geoms.iter().enumerate() {
+        put(out, prefix + 4 * g, slot as u32);
+        slot += prims as usize;
+    }
+    first_triangle_byte(geoms.len())
 }
 
 /// The node pointer of primitive `p` of the geometry whose prefix-table entry is `first`.
@@ -347,7 +365,9 @@ mod tests {
         assert_eq!(word(&r, 56), BLAS_POINTER);
         assert_eq!(word(&r, 60), 0x1234_5678);
         assert_eq!(word(&r, 112), 9);
-        let inv: Vec<f32> = (0..12).map(|k| f32::from_bits(word(&r, 64 + 4 * k))).collect();
+        // Unpacked from the console's order: translation column first, then the 3x3 by rows.
+        let w: Vec<f32> = (0..12).map(|k| f32::from_bits(word(&r, 64 + 4 * k))).collect();
+        let inv = [w[3], w[4], w[5], w[0], w[6], w[7], w[8], w[1], w[9], w[10], w[11], w[2]];
         // A point through the transform and back.
         let p = [1.0f32, 2.0, 3.0];
         let apply = |t: &[f32], p: [f32; 3]| -> [f32; 3] {

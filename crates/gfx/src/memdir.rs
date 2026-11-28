@@ -79,6 +79,44 @@ fn dir() -> Option<&'static Dir> {
     .as_ref()
 }
 
+/// (lane F) The game slots of rt's structure views, the 65,536 below the directory's: native ray
+/// tracing's registry (root SRV t249) names them and the slot remap gives each its host slot.
+const STRUCTURE_BASE: u32 = BASE - 65536;
+
+/// A ray-tracing structure view of card address `va` (rt's top-level structures, for the engine
+/// programs' ray queries): its game slot. Never released.
+// ponytail: one view per structure address for the run; rt asks again only when a structure
+// moves, so 65,536 is far past a run's count (named stop if not).
+pub fn structure_view(va: u64) -> Option<u32> {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let n = N.fetch_add(1, Relaxed);
+    if n >= 65536 {
+        host::stop!("gfx: more than 65,536 ray-tracing structure views");
+    }
+    let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: va } },
+    };
+    let host = crate::views::own_view(None, &d)?;
+    crate::engine::slot_mapped((STRUCTURE_BASE + n) as usize, host);
+    Some(STRUCTURE_BASE + n)
+}
+
+/// (lane F) rt's registry of structures by title address, the root SRV t249 of the engine
+/// programs that trace (0: none yet).
+static RT_TABLE: AtomicU64 = AtomicU64::new(0);
+
+/// rt's registry, its current version's card address.
+pub fn set_rt_table(va: u64) {
+    RT_TABLE.store(va, Relaxed);
+}
+
+pub(crate) fn rt_table() -> u64 {
+    RT_TABLE.load(Relaxed)
+}
+
 /// At a bind of a program reading title memory: (directory address, faults address, view
 /// count), the faults since the last frame turned into pages first.
 pub(crate) fn bind() -> Option<(u64, u64, u32)> {
