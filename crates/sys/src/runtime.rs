@@ -372,14 +372,14 @@ unsafe extern "system" fn connectivity_hint(_this: usize, hint: *mut u8) -> i32 
 static CHANGE_NOTICES: host::Counter = host::Counter::new("sys: change notices registered (never sent)");
 /// A change-notice registration (queue, context, callback, out token): kept, never called,
 /// since nothing it watches ever changes here.
-unsafe extern "system" fn register_change(_this: usize, _queue: usize, _ctx: usize, _cb: usize, token: *mut u64) -> i32 {
+pub(crate) unsafe extern "system" fn register_change(_this: usize, _queue: usize, _ctx: usize, _cb: usize, token: *mut u64) -> i32 {
     CHANGE_NOTICES.hit();
     if !token.is_null() {
         *token = CHANGE_NOTICES.get();
     }
     0
 }
-unsafe extern "system" fn unregister_change(_this: usize, _token: u64, _wait: bool) -> bool {
+pub(crate) unsafe extern "system" fn unregister_change(_this: usize, _token: u64, _wait: bool) -> bool {
     true
 }
 

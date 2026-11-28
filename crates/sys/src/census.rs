@@ -1,15 +1,19 @@
 //! The static census gate (TOP10 item 7, x1): every call the exe can make to a console DLL or a
 //! runtime interface has an answer of ours. Lane X's census carries the exe's code sites, so it
 //! stays out of the repo: VICTORY_CENSUS names it, else `scratch\port\exe\answers\
-//! static-calls.tsv` above this crate; with neither the test says so and passes.
+//! static-calls.tsv` above this crate; with neither the test says so and passes. With
+//! `-- --nocapture` the line `census: N of sys's rows answered` shows it ran.
 
 use std::path::{Path, PathBuf};
 
+/// The census text; None only when VICTORY_CENSUS is unset and none is found. A census named
+/// but unreadable fails: the gate never passes by not running.
 fn census() -> Option<String> {
-    let p = std::env::var_os("VICTORY_CENSUS").map(PathBuf::from).or_else(|| {
-        Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().map(|a| a.join(r"scratch\port\exe\answers\static-calls.tsv")).find(|p| p.is_file())
-    })?;
-    std::fs::read_to_string(p).ok()
+    let p = match std::env::var_os("VICTORY_CENSUS") {
+        Some(p) => PathBuf::from(p),
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().map(|a| a.join(r"scratch\port\exe\answers\static-calls.tsv")).find(|p| p.is_file())?,
+    };
+    Some(std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("census {}: {e}", p.display())))
 }
 
 /// Rows: interface or dll, slot or name, kit name, sites, old run, native run, status, ours, ...

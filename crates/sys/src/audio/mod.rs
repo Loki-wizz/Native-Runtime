@@ -125,12 +125,12 @@ unsafe extern "system" fn hal_third(_this: usize, kind: u32, mask: u32, _all: u3
     host::log!("sys: audio unit method 2 (kind {kind}, mask {mask:#x}, size {})", if size.is_null() { 0 } else { *size });
     0
 }
-unsafe extern "system" fn hal_release(_this: usize) -> i32 {
+pub(crate) unsafe extern "system" fn hal_release(_this: usize) -> i32 {
     0
 }
 // (this) only, the first call of the audio release path; the result is not read. The game then
 // signals its own event and waits for its own workers to count down: nothing of ours runs.
-unsafe extern "system" fn hal_stop(_this: usize) -> i32 {
+pub(crate) unsafe extern "system" fn hal_stop(_this: usize) -> i32 {
     0
 }
 /// The AcpHal object's written methods, by slot.
