@@ -22,7 +22,8 @@ use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 
 static ENGINE_PIPELINES: host::Counter = host::Counter::new("gfx: pipelines made from engine programs (VICTORY_SHADERS=engine)");
-static ENGINE_MISSING: host::Counter = host::Counter::new("gfx: pipelines skipped: a stage with no engine program");
+static ENGINE_MISSING: host::Counter = host::Counter::new("gfx: containers with no engine program in the cache (each once; its pipelines are skipped)");
+static BIND_REFUSED: host::Counter = host::Counter::new("gfx: engine programs whose binding (.bind) gfx refuses (named in the log)");
 static MESH_FORM: host::Counter = host::Counter::new("gfx: pipelines skipped: an engine program whose form is not its place's (vertex, mesh, pixel)");
 static OVERRIDES_USED: host::Counter = host::Counter::new("gfx: engine programs taken from the override folder");
 
@@ -172,9 +173,9 @@ pub(crate) struct Program {
 
 /// The engine program for a game container (None: not translated, or a `.bind` gfx cannot bind,
 /// logged once).
-pub(crate) fn program(container: &[u8]) -> Option<Program> {
-    let key = shader::overrides::digest(container)?;
-    static C: Mutex<Option<HashMap<String, Option<Program>>>> = Mutex::new(None);
+pub(crate) fn program(container: &[u8]) -> Result<Program, String> {
+    let key = shader::overrides::digest(container).ok_or("not a program container")?;
+    static C: Mutex<Option<HashMap<String, Result<Program, String>>>> = Mutex::new(None);
     if let Some(p) = C.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
         return p.clone();
     }
@@ -193,13 +194,17 @@ pub(crate) fn program(container: &[u8]) -> Option<Program> {
     };
     let p = match (dxil, bind) {
         (Some(dxil), Some(b)) => match parse(&String::from_utf8_lossy(&b)) {
-            Ok(bind) => Some(Program { dxil, bind: Arc::new(bind), key: key.clone() }),
+            Ok(bind) => Ok(Program { dxil, bind: Arc::new(bind), key: key.clone() }),
             Err(e) => {
                 host::log!("gfx: engine program {key}: {e}");
-                None
+                BIND_REFUSED.hit();
+                Err(format!("engine program {key}: its binding refused: {e}"))
             }
         },
-        _ => None,
+        _ => {
+            ENGINE_MISSING.hit();
+            Err(format!("no engine program for container {key}"))
+        }
     };
     C.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, p.clone());
     p
@@ -304,10 +309,7 @@ pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBIL
 pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'static str, &[u8])], keep: &mut Vec<Arc<[u8]>>) -> Result<(ID3D12RootSignature, Arc<Layout>), String> {
     let mut progs = Vec::new();
     for &(off, stage, c) in stages {
-        let Some(p) = program(c) else {
-            ENGINE_MISSING.hit();
-            return Err(format!("{stage}: no engine program"));
-        };
+        let p = program(c).map_err(|e| format!("{stage}: {e}"))?;
         // The program's form must be its place's: a vertex one at a vertex subobject (1), a mesh
         // one at a mesh subobject (the console's 0x18, the PC's 0x19), pixel at the pixel place.
         let number = u32::from_le_bytes(s[off..off + 4].try_into().unwrap());
@@ -351,10 +353,7 @@ static ENGINE_COMPUTE: host::Counter = host::Counter::new("gfx: compute pipeline
 
 /// A compute pipeline's engine program: its root signature, layout and DXIL.
 pub(crate) fn compute(dev: &ID3D12Device, cs: &[u8]) -> Result<(ID3D12RootSignature, Arc<Layout>, Arc<[u8]>), String> {
-    let Some(p) = program(cs) else {
-        ENGINE_MISSING.hit();
-        return Err("CS: no engine program".into());
-    };
+    let p = program(cs).map_err(|e| format!("CS: {e}"))?;
     if p.bind.stage != "Cs" {
         MESH_FORM.hit();
         return Err(format!("CS: an engine program in {} form", p.bind.stage));
