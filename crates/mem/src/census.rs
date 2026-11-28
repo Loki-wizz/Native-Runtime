@@ -89,8 +89,47 @@ enum Watch {
 static CLOSED: RwLock<BTreeMap<usize, (usize, u32, u32, Watch)>> = RwLock::new(BTreeMap::new());
 /// Named writer ranges: start -> (length, name).
 static RANGES: RwLock<BTreeMap<usize, (usize, &'static str)>> = RwLock::new(BTreeMap::new());
-/// Objects by the start of their watched part: (bytes the game sees before it, kind).
-static OBJECTS: RwLock<BTreeMap<usize, (usize, &'static str)>> = RwLock::new(BTreeMap::new());
+/// Objects by the start of their watched part: (bytes the game sees before it, kind, watched bytes).
+static OBJECTS: RwLock<BTreeMap<usize, (usize, &'static str, usize)>> = RwLock::new(BTreeMap::new());
+/// Each kind's objects, by the start of their watched part.
+static KINDS: Mutex<Option<HashMap<&'static str, Vec<usize>>>> = Mutex::new(None);
+/// Faults so far per (kind, page of the watched part); a pair at the budget is watched no more.
+static SPENT: Mutex<Option<HashMap<(&'static str, usize), u64>>> = Mutex::new(None);
+static EXHAUSTED: RwLock<Vec<(&'static str, usize)>> = RwLock::new(Vec::new());
+
+/// Faults per (object kind, page) before that page of every object of the kind is let go
+/// (`VICTORY_CENSUS_OBJECT_BUDGET`, default 300): a hot field (a list's cursor, read on every
+/// call) is measured and then costs nothing. Counts on such a page stop there: the report says so.
+fn budget() -> u64 {
+    #[cfg(test)]
+    if let n @ 1.. = TEST_BUDGET.load(std::sync::atomic::Ordering::Relaxed) {
+        return n;
+    }
+    static B: OnceLock<u64> = OnceLock::new();
+    *B.get_or_init(|| std::env::var("VICTORY_CENSUS_OBJECT_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(300))
+}
+#[cfg(test)]
+static TEST_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn exhausted(kind: &str, page: usize) -> bool {
+    EXHAUSTED.read().unwrap().iter().any(|&(k, p)| k == kind && p == page)
+}
+
+/// Page `page` of every object of `kind` is let go: opened and no longer closed.
+fn let_go(kind: &'static str, page: usize) {
+    EXHAUSTED.write().unwrap().push((kind, page));
+    let starts: Vec<usize> = KINDS.lock().unwrap().as_ref().and_then(|m| m.get(kind).cloned()).unwrap_or_default();
+    let objs = OBJECTS.read().unwrap();
+    let mut c = CLOSED.write().unwrap();
+    for s in starts {
+        if objs.get(&s).is_some_and(|o| page * SYS_PAGE < o.2) {
+            let at = s + page * SYS_PAGE;
+            protect(at, SYS_PAGE, PAGE_READWRITE.0);
+            forget(&mut c, at, SYS_PAGE);
+        }
+    }
+}
+static LET_GO: host::Counter = host::Counter::new("mem: census: object pages let go at their fault budget (counts there stop)");
 
 #[derive(Default)]
 struct Writes {
@@ -266,8 +305,15 @@ pub fn object(kind: &'static str, prefix: usize, shown: usize, len: usize) -> Op
     a.1 += pre + watched;
     drop(a);
     protect(at, watched, PAGE_NOACCESS.0)?;
-    OBJECTS.write().unwrap().insert(at, (shown, kind));
-    CLOSED.write().unwrap().insert(at, (watched, PAGE_READWRITE.0, PAGE_NOACCESS.0, Watch::Object));
+    OBJECTS.write().unwrap().insert(at, (shown, kind, watched));
+    KINDS.lock().unwrap().get_or_insert_with(HashMap::new).entry(kind).or_default().push(at);
+    let mut c = CLOSED.write().unwrap();
+    c.insert(at, (watched, PAGE_READWRITE.0, PAGE_NOACCESS.0, Watch::Object));
+    // Pages of this kind already at their budget stay open.
+    for pg in (0..watched / SYS_PAGE).filter(|&pg| exhausted(kind, pg)) {
+        protect(at + pg * SYS_PAGE, SYS_PAGE, PAGE_READWRITE.0);
+        forget(&mut c, at + pg * SYS_PAGE, SYS_PAGE);
+    }
     Some((at - prefix) as *mut u8)
 }
 
@@ -287,7 +333,10 @@ unsafe extern "system" fn handler(p: *mut EXCEPTION_POINTERS) -> i32 {
                     m.entry(key).or_default().bytes += changed;
                 }
             }
-            protect(o.page, SYS_PAGE, o.closed);
+            // Closed again unless it was let go meanwhile.
+            if CLOSED.read().unwrap().range(..=o.page).next_back().is_some_and(|(&s, &(l, ..))| o.page < s + l) {
+                protect(o.page, SYS_PAGE, o.closed);
+            }
         }
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
@@ -331,8 +380,19 @@ unsafe extern "system" fn handler(p: *mut EXCEPTION_POINTERS) -> i32 {
             rec = Some((at, n, before, key));
         }
         Watch::Object => {
-            let (obj, shown) = OBJECTS.read().unwrap().range(..=at).next_back().map(|(&s, &(sh, _))| (s, sh)).unwrap_or((page, 0));
+            let (obj, shown, kind) = OBJECTS.read().unwrap().range(..=at).next_back().map(|(&s, &(sh, k, _))| (s, sh, k)).unwrap_or((page, 0, "between objects"));
             *ACCESSES.lock().unwrap().get_or_insert_with(HashMap::new).entry((from, obj, at - obj + shown, write)).or_default() += 1;
+            let pg = (page - obj.min(page)) / SYS_PAGE;
+            let spent = {
+                let mut g = SPENT.lock().unwrap();
+                let n = g.get_or_insert_with(HashMap::new).entry((kind, pg)).or_default();
+                *n += 1;
+                *n
+            };
+            if spent == budget() {
+                LET_GO.hit();
+                let_go(kind, pg);
+            }
         }
     }
     OPEN.with(|o| o.borrow_mut().push(Open { page, closed, write: rec }));
@@ -362,12 +422,20 @@ fn write() {
         if let (Ok(a), Ok(o)) = (ACCESSES.try_lock(), OBJECTS.try_read()) {
             let mut rows: Vec<_> = a.as_ref().map(|m| m.iter().collect()).unwrap_or_default();
             rows.sort_by(|x, y| y.1.cmp(x.1));
-            let mut t = String::from("instruction\tkind\toffset\taccess\tcount\tsource\n");
+            // `counted`: "all", or "to budget" where the row's (kind, page) ran out its fault
+            // budget and later accesses there were not counted.
+            let gone = EXHAUSTED.try_read().map(|e| e.clone()).unwrap_or_default();
+            let mut t = String::from("instruction\tkind\toffset\taccess\tcount\tsource\tcounted\n");
             for (&(from, obj, off, w), n) in rows {
-                let kind = o.get(&obj).map_or("between objects", |x| x.1);
-                t += &format!("{}\t{kind}\t{off:#x}\t{}\t{n}\t{}\n", host::place(from), if w { "write" } else { "read" }, src(from));
+                let (kind, shown) = o.get(&obj).map_or(("between objects", 0), |x| (x.1, x.0));
+                let cut = gone.contains(&(kind, off.saturating_sub(shown) / SYS_PAGE));
+                t += &format!("{}\t{kind}\t{off:#x}\t{}\t{n}\t{}\t{}\n", host::place(from), if w { "write" } else { "read" }, src(from), if cut { "to budget" } else { "all" });
             }
             let _ = std::fs::write(dir.join(format!("{run}.objects.tsv")), t);
+            if !gone.is_empty() {
+                let objects: usize = gone.iter().map(|&(k, pg)| o.values().filter(|x| x.1 == k && pg * SYS_PAGE < x.2).count()).sum();
+                host::log!("mem: census: {} object pages ran out their budget of {} faults ({objects} object pages in all): their counts stop there (rows marked \"to budget\")", gone.len(), budget());
+            }
         }
     }
 }
@@ -392,8 +460,12 @@ mod tests {
 
     /// Two write sites into a watched range and two field reads of an object, read back from the
     /// two files (the run's own name, in the temp folder).
+    /// The tests share the run's files and the switches.
+    static LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn writers_and_object_fields_are_written_out() {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         TEST_ON.store(true, std::sync::atomic::Ordering::Relaxed);
         std::env::set_var("VICTORY_RUN", format!("census-test-{}", std::process::id()));
         std::env::set_var("VICTORY_LOGS", std::env::temp_dir());
@@ -425,5 +497,32 @@ mod tests {
         }
         let _ = std::fs::remove_file(dir.join(format!("{}.writers.tsv", host::run_name())));
         let _ = std::fs::remove_file(dir.join(format!("{}.objects.tsv", host::run_name())));
+    }
+
+    /// A hot page is let go at its budget: later accesses there are not counted (in this object
+    /// or a new one of the kind), and the file marks the counts that stopped.
+    #[test]
+    fn an_object_page_past_its_budget_is_let_go_and_said_so() {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        TEST_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        TEST_BUDGET.store(3, std::sync::atomic::Ordering::Relaxed);
+        std::env::set_var("VICTORY_RUN", format!("census-budget-{}", std::process::id()));
+        std::env::set_var("VICTORY_LOGS", std::env::temp_dir());
+        let o = object("budget test", 0, 0, 0x40).unwrap() as usize;
+        for _ in 0..3 {
+            field(o + 0x8); // the third spends the budget
+        }
+        field(o + 0x20);
+        field(o + 0x8);
+        let o2 = object("budget test", 0, 0, 0x40).unwrap() as usize;
+        field(o2 + 0x10);
+        write();
+        let p = host::paths::logs_dir().join(format!("{}.objects.tsv", host::run_name()));
+        let a = std::fs::read_to_string(&p).unwrap();
+        let rows: Vec<&str> = a.lines().filter(|l| l.contains("\tbudget test\t")).collect();
+        assert_eq!(rows.len(), 1, "only the counts before the budget: {a}");
+        assert!(rows[0].contains("\tbudget test\t0x8\tread\t3\t") && rows[0].ends_with("\tto budget"), "{a}");
+        TEST_BUDGET.store(0, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::remove_file(p);
     }
 }
