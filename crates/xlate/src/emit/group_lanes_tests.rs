@@ -63,6 +63,7 @@ fn expected(name: &str, gi: u32) -> Option<u32> {
         "bitor" => fold(all, |a, b| a | b, 0),
         "readlane_k" => v(5),
         "readlane_u" => v(M & 63),
+        "readlane_nu" => v(gi ^ 1),
         "readfirst" => v(0),
         "allequal" => 0,
         "quadx" => v(gi ^ 1),
@@ -89,7 +90,7 @@ fn the_group_form_runs_each_wave_intrinsic_as_one_wave_of_64_on_warp() {
     };
     let mut failed = Vec::new();
     let mut ran = 0;
-    for name in ["sum", "prefixsum", "maxf", "bitor", "readlane_k", "readlane_u", "readfirst", "allequal", "quadx", "countbits", "prefixcount", "anytrue", "lanecount", "sum_in_if", "prefix_in_if", "readfirst_in_if", "sumf"] {
+    for name in ["sum", "prefixsum", "maxf", "bitor", "readlane_k", "readlane_u", "readlane_nu", "readfirst", "allequal", "quadx", "countbits", "prefixcount", "anytrue", "lanecount", "sum_in_if", "prefix_in_if", "readfirst_in_if", "sumf"] {
         // (`prefixincf`, WavePrefixSum(f) + f, which the kit compiles to the inclusive scan: the
         // engine's whole-wave simulation does not follow that scan in any form and refuses it)
         let Ok(bytes) = std::fs::read(format!(r"{dir}\{name}.64.bin")) else {
@@ -103,6 +104,10 @@ fn the_group_form_runs_each_wave_intrinsic_as_one_wave_of_64_on_warp() {
                 continue;
             }
         };
+        // (`LANEH_DUMP`: a folder for each translation's DXIL, for `dxc -dumpbin`)
+        if let Ok(d) = std::env::var("LANEH_DUMP") {
+            let _ = std::fs::write(format!(r"{d}\{name}.dxil"), &shader.dxil);
+        }
         // user data: the table at heap index 0, the constants N and M
         let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
         for u in &shader.user_data {
