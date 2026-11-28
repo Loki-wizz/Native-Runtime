@@ -902,9 +902,9 @@ pub(super) fn image_store(c: &mut Ctx, i: &Inst, tex: &str, regs: &[u32], dmask:
 
 /// VOP3P packed 16-bit math (guide 12.10; fields Table 86: VDST 7:0, NEG_HI 10:8, OPSEL 13:11
 /// for the low halves of sources 0-2, CLMP 15, SRC0-2 at 40:32, 49:41, 58:50, NEG 63:61). The
-/// high halves' selects: source 0 bit 59, source 1 bit 60, source 2 bit 14. Table 86 prints
-/// 14, 60, 59; inferred from the corpus (request H-02 to lane X): none of the 964 two-source
-/// packed ops sets bit 14, while 59 and 60 vary. Sources must be registers (inline constants are refused: how they
+/// high halves' selects: source 0 bit 59, source 1 bit 60, source 2 bit 14 (exe: X-599; Table
+/// 86's description prints 14, 60, 59 while its field name OPSEL_HI2 at [14] agrees; none of the
+/// 964 two-source packed ops sets bit 14, while 59 and 60 vary). Sources must be registers (inline constants are refused: how they
 /// fill the two halves is not stated). f16 halves: add, mul and min/max are computed in f32 and
 /// rounded to nearest even (exact: f32 holds a 16-bit product or sum exactly before the one
 /// rounding); fma uses one rounding (amd_fma_f16). fp16 denormals are kept (float mode).
