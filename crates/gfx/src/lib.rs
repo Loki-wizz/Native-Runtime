@@ -2573,7 +2573,7 @@ fn pc_clear(c: *const D3D12_CLEAR_VALUE, d: &D3D12_RESOURCE_DESC1) -> Option<D3D
 /// 0x20000 seen, X-213, are dropped and logged once per pattern), its format and layout.
 fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
     // The PC format first: the caps below are the PC format's (the console's D16S8 is made as
-    // D24S8, which takes no unordered access).
+    // D32S8, which takes no unordered access).
     let d = &D3D12_RESOURCE_DESC1 { Format: pcrange::format(d.Format, "a resource"), ..*d };
     let mut flags = pcrange::resource_flags(d.Flags.0);
     let d = &D3D12_RESOURCE_DESC1 { Format: packed_form(d.Format, d.Dimension, flags), ..*d };
@@ -3544,6 +3544,8 @@ pub(crate) fn in_order(q: *mut c_void, hold: bool, f: impl FnOnce() + Send + 'st
     w.tx.lock().unwrap().send(job).unwrap();
 }
 
+/// Told by the queue workers each time a held submission reaches the real queue (list resets wait).
+static SUBMITTED: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::Condvar::new());
 static RESETS_WAITED: host::Counter = host::Counter::new("gfx: list resets that waited for their queued submission (ours)");
 static QUEUED_WORK: host::Counter = host::Counter::new("gfx: queue work kept in order on a queue worker (behind a held submit)");
 
@@ -3555,12 +3557,19 @@ fn wait_gate(at: usize, value: u64) {
     }
     MEMORY_WAITS_BLOCKED.hit();
     let start = std::time::Instant::now();
+    let mut tries = 0u32;
     while unsafe { &*p }.load(Acquire) < value {
         if start.elapsed() > std::time::Duration::from_secs(10) {
             host::log!("gfx: a gate at {at:#x} for {value} still reads {} after 10 s", unsafe { &*p }.load(Acquire));
             host::stop!("gfx: a submit's gate never opened in 10 s (written by the card, or never?)");
         }
-        std::thread::yield_now();
+        // A few tries, then the thread sleeps (the gate is plain memory: nothing signals it).
+        tries += 1;
+        if tries < 64 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(250));
+        }
     }
     // The console's card waits the same; not our time.
     host::meter::count("gfx: submits held for their gate", 1, false);
@@ -4188,6 +4197,8 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
         submit(q, &game);
         for &l in &game {
             pre(l as *mut c_void).queued.fetch_sub(1, AcqRel);
+            let _g = SUBMITTED.0.lock().unwrap();
+            SUBMITTED.1.notify_all();
         }
     });
 }
@@ -4568,10 +4579,21 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     // list may be reset only once executed). A wait of ours, metered.
     if pre(this).queued.load(Acquire) > 0 {
         let start = std::time::Instant::now();
+        let mut tries = 0u32;
         while pre(this).queued.load(Acquire) > 0 {
-            std::thread::yield_now();
+            tries += 1;
+            if tries < 64 {
+                std::thread::yield_now();
+                continue;
+            }
+            // Then blocked until a queue worker hands a submission on (a timeout covers a missed one).
+            let g = SUBMITTED.0.lock().unwrap();
+            if pre(this).queued.load(Acquire) > 0 {
+                let _ = SUBMITTED.1.wait_timeout(g, std::time::Duration::from_millis(1)).unwrap();
+            }
         }
         RESETS_WAITED.hit();
+        host::meter::count("gfx: list reset wait for its queued submission, microseconds", start.elapsed().as_micros() as u64, false);
         host::meter::wait_ours(start.elapsed().as_secs_f64() * 1000.0);
     }
     opened(this);
