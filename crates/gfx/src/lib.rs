@@ -4630,6 +4630,7 @@ unsafe extern "system" fn list_graphics_constant(this: *mut c_void, i: u32, valu
 /// GPU addresses, on the card in the list's order, from the source's home to the destination's
 /// (the texture readback helper copies into a processor buffer this way, then waits on its fence).
 /// Both must be buffers whose homes hold the whole copy: anything else is a named stop.
+static TEXTURE_SOURCE_COPIES: host::Counter = host::Counter::new("gfx: memory copies out of a texture's home into a buffer, NOT copied (list slot 62: the readback gets stale bytes)");
 static MEMORY_COPIES: host::Counter = host::Counter::new("gfx: memory-to-memory copies between game addresses (list slot 62)");
 unsafe extern "system" fn list_copy_memory(this: *mut c_void, dst: u64, src: u64, bytes: u64, flags: u32) {
     let _ours = crate::ours();
@@ -4640,6 +4641,17 @@ unsafe extern "system" fn list_copy_memory(this: *mut c_void, dst: u64, src: u64
         host::log!("gfx: list slot 62: copy of {bytes} bytes {src:#x} -> {dst:#x} (flags {flags:#x}): an address with no home");
         host::stop!("gfx: a memory copy between game addresses with no home");
     };
+    // A source that is a texture's home (the game reads a streamed texture's bytes back into a
+    // processor buffer, gate4r): the texture on the card is in the PC layout, so the bytes must
+    // come from the game's own pages.
+    // ponytail: not copied yet (the destination keeps what it held), counted; lane B gives mem
+    // the game's bytes at a streaming-window address, then this is an upload and a copy.
+    if d.gpu != 0 && d.contiguous >= bytes && s.gpu == 0 {
+        if TEXTURE_SOURCE_COPIES.hit() <= 4 {
+            host::log!("gfx: list slot 62: copy of {bytes} bytes {src:#x} -> {dst:#x} from a texture's home: not copied (counted)");
+        }
+        return;
+    }
     if d.gpu == 0 || s.gpu == 0 || d.contiguous < bytes || s.contiguous < bytes {
         host::log!("gfx: list slot 62: copy of {bytes} bytes {src:#x} -> {dst:#x}: homes (buffer, bytes left) dst ({}, {}) src ({}, {})", d.gpu != 0, d.contiguous, s.gpu != 0, s.contiguous);
         host::stop!("gfx: a memory copy whose source or destination is not one buffer for the whole copy");
