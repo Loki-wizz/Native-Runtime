@@ -869,6 +869,7 @@ pub(crate) fn run(tables: &[Exports]) -> ! {
     };
     EXE_BASE.store(exe_mod.img.base, Ordering::Release);
     crate::listen::arm_file(exe_mod.img.base, exe_mod.img.size);
+    crate::listen::arm_probes(exe_mod.img.base, exe_mod.img.size);
     if dry {
         log!("host: dry run: everything mapped and bound, no game code run");
         crate::stop_counts();

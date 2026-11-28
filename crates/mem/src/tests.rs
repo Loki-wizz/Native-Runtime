@@ -323,7 +323,9 @@ fn a_gpu_window_does_not_share_another_threads_window() {
     let mine = va(1 << 20, 0x20402000, 0x3, 0x801);
     assert_ne!(mine, theirs);
     let cpu = va(1 << 20, 0x20402000, 0x21, 0x4);
-    assert_eq!(va(1 << 20, 0x20402000, 0x3, 0x801), cpu, "its own thread's twin");
+    let gpu = va(1 << 20, 0x20402000, 0x3, 0x801);
+    // Two windows unless VICTORY_MEM_ONE_POOL_WINDOW=1.
+    assert_eq!(gpu == cpu, crate::streaming::one_window(), "its own thread's twin only with one window");
 }
 
 /// Runs `f` on a thread and fails the test if it has not finished in 10 s (a stall).

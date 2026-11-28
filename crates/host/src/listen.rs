@@ -449,6 +449,8 @@ struct Watch {
     addr: usize,
     orig: u8,
     fail: bool,
+    /// A probe (`host.probe.txt`): what to log at each hit, instead of a judgement.
+    probe: Option<Probe>,
     label: String,
     /// The judged call's return address (0: not known).
     ret: usize,
@@ -474,8 +476,159 @@ pub(crate) fn arm(addr: usize, fail: bool, label: &str, ret: usize) {
         crate::pe::wr(addr, 0xccu8);
     }
     let mut w = WATCHES.write().unwrap_or_else(|e| e.into_inner());
-    w.push(Watch { addr, orig, fail, label: label.to_string(), ret, hits: AtomicU64::new(0) });
+    w.push(Watch { addr, orig, fail, probe: None, label: label.to_string(), ret, hits: AtomicU64::new(0) });
     ARMED.store(true, Ordering::Release);
+}
+
+// ---- Probes (diag `VICTORY_PROBE=1`): `sites_dir()\host.probe.txt`, one site a line:
+//   name  rva  len  fnv1a64  probe  max  item...   # note
+// At each hit (the first `max` logged, the rest counted) a PROBE line with each item:
+//   a register (rax rcx rdx rbx rsp rbp rsi rdi r8..r15): its value;
+//   `[reg+0xoff]`: the 8 bytes there; `@reg+0xoff:0xlen` (or `@[reg+0xoff]:0xlen`): bytes as hex;
+//   `book:reg` (or `book:[reg+0xoff]`): what our layers know of that address (`set_describer`).
+// The site stays armed (one byte, stepped over like a watch).
+
+#[derive(Clone)]
+struct Probe {
+    max: u64,
+    items: Vec<String>,
+}
+
+static DESCRIBER: OnceLock<fn(usize) -> String> = OnceLock::new();
+static PROBE_HITS: crate::Counter = crate::Counter::new("host: probe hits (diag VICTORY_PROBE)");
+
+/// What a lower layer knows of an address, for `book:` probe items (mem: region, page, tile).
+pub fn set_describer(f: fn(usize) -> String) {
+    let _ = DESCRIBER.set(f);
+}
+
+const REGS: [&str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+
+/// A register of the CONTEXT at `ctx` (Rax at 0x78, then the CONTEXT's order).
+fn reg(ctx: usize, name: &str) -> Option<u64> {
+    let i = REGS.iter().position(|r| *r == name)?;
+    Some(crate::pe::rd::<u64>(ctx + 0x78 + 8 * i))
+}
+
+/// Whether `[a, a+len)` can be read (committed, readable, not a guard page).
+fn readable(a: usize, len: usize) -> bool {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Mbi {
+        base: usize,
+        alloc_base: usize,
+        alloc_protect: u32,
+        part: u16,
+        size: usize,
+        state: u32,
+        protect: u32,
+        kind: u32,
+    }
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn VirtualQuery(a: usize, m: *mut Mbi, len: usize) -> usize;
+    }
+    let mut at = a;
+    while at < a.saturating_add(len) {
+        let mut m = Mbi::default();
+        // Committed, not PAGE_NOACCESS (0x1) or a guard page (0x100).
+        if unsafe { VirtualQuery(at, &mut m, std::mem::size_of::<Mbi>()) } == 0 || m.state != 0x1000 || m.protect & 0x101 != 0 || m.protect == 0 {
+            return false;
+        }
+        at = m.base + m.size;
+    }
+    true
+}
+
+/// `reg`, `reg+0xoff` or `[reg+0xoff]` to an address.
+fn place(ctx: usize, s: &str) -> Option<usize> {
+    let (deref, s) = match s.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+        Some(x) => (true, x),
+        None => (false, s),
+    };
+    let (r, off) = match s.split_once('+') {
+        Some((r, o)) => (r, usize::from_str_radix(o.trim_start_matches("0x"), 16).ok()?),
+        None => (s, 0),
+    };
+    let a = (reg(ctx, r)? as usize).wrapping_add(off);
+    if !deref {
+        return Some(a);
+    }
+    readable(a, 8).then(|| crate::pe::rd::<u64>(a) as usize)
+}
+
+fn probe_item(ctx: usize, item: &str) -> String {
+    if let Some(v) = reg(ctx, item) {
+        return format!("{item}={v:#x}");
+    }
+    if let Some(p) = item.strip_prefix("book:") {
+        return match (place(ctx, p), DESCRIBER.get()) {
+            (Some(a), Some(f)) => format!("{item}=({a:#x}: {})", f(a)),
+            (a, _) => format!("{item}=({a:?}: no describer)"),
+        };
+    }
+    if let Some(p) = item.strip_prefix('@') {
+        let Some((at, len)) = p.rsplit_once(':') else { return format!("{item}=?") };
+        let len = usize::from_str_radix(len.trim_start_matches("0x"), 16).unwrap_or(0).min(0x400);
+        return match place(ctx, at) {
+            Some(a) if readable(a, len) => {
+                let b = unsafe { std::slice::from_raw_parts(a as *const u8, len) };
+                format!("{item}=({a:#x}) {}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
+            }
+            a => format!("{item}=({a:?}) unreadable"),
+        };
+    }
+    if item.starts_with('[') {
+        return match place(ctx, item) {
+            Some(v) => format!("{item}={v:#x}"),
+            None => format!("{item}=unreadable"),
+        };
+    }
+    format!("{item}=?")
+}
+
+/// Arm `host.probe.txt` (diag `VICTORY_PROBE=1`) against the exe at `exe_base` (a byte
+/// mismatch stops, as a patch's does).
+pub(crate) fn arm_probes(exe_base: usize, exe_size: usize) {
+    if !cfg!(debug_assertions) || std::env::var("VICTORY_PROBE").as_deref() != Ok("1") {
+        return;
+    }
+    let f = crate::paths::sites_dir().join("host.probe.txt");
+    let Ok(text) = std::fs::read_to_string(&f) else {
+        crate::log!("host: probes asked; {} absent", f.display());
+        return;
+    };
+    let mut n = 0;
+    for (i, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let w: Vec<&str> = line.split_whitespace().collect();
+        let hex = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+        let (Some(rva), Some(len), Some(hash), Some(&"probe"), Some(max)) =
+            (w.get(1).and_then(|s| hex(s)), w.get(2).and_then(|s| s.parse::<usize>().ok()), w.get(3).and_then(|s| hex(s)), w.get(4), w.get(5).and_then(|s| s.parse::<u64>().ok()))
+        else {
+            crate::stop_now(&format!("host: {} line {}: cannot read `{line}`", f.display(), i + 1));
+        };
+        let at = exe_base + rva as usize;
+        if rva as usize + len > exe_size {
+            crate::stop_now(&format!("host: probe site {} lies outside the exe", w[0]));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+        if crate::pe::fnv(bytes) != hash {
+            crate::stop_now(&format!("host: probe site {} does not match: found {:016x}", w[0], crate::pe::fnv(bytes)));
+        }
+        let orig = crate::pe::rd::<u8>(at);
+        let mut old = 0;
+        unsafe { crate::pe::VirtualProtect(at & !0xfff, 0x2000, 0x40, &mut old) }; // read-write-execute
+        crate::pe::wr(at, 0xccu8);
+        let probe = Probe { max, items: w[6..].iter().map(|s| s.to_string()).collect() };
+        WATCHES.write().unwrap_or_else(|e| e.into_inner()).push(Watch { addr: at, orig, fail: false, probe: Some(probe), label: w[0].to_string(), ret: 0, hits: AtomicU64::new(0) });
+        ARMED.store(true, Ordering::Release);
+        n += 1;
+    }
+    crate::log!("host: {n} probe sites armed ({})", f.display());
 }
 
 /// Arm the sites file against the exe at `exe_base` (a byte mismatch stops, as a patch's does).
@@ -546,11 +699,24 @@ pub(crate) unsafe fn on_exception(code: u32, at: usize, ctx: usize) -> Option<i3
             Some(CONTINUE)
         }
         0x8000_0003 => {
-            let (orig, fail, label, ret, hits) = {
+            let (orig, fail, label, ret, hits, probe) = {
                 let w = WATCHES.read().unwrap_or_else(|e| e.into_inner());
                 let x = w.iter().find(|x| x.addr == at)?;
-                (x.orig, x.fail, x.label.clone(), x.ret, if x.fail { x.hits.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 })
+                let n = if x.fail || x.probe.is_some() { x.hits.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
+                (x.orig, x.fail, x.label.clone(), x.ret, n, x.probe.clone())
             };
+            if let Some(p) = probe {
+                PROBE_HITS.hit();
+                if hits <= p.max {
+                    let items: Vec<String> = p.items.iter().map(|i| probe_item(ctx, i)).collect();
+                    crate::log!("PROBE {label} hit {hits} on thread {:?}: {}", std::thread::current().id(), items.join(" "));
+                }
+                crate::pe::wr(at, orig);
+                crate::pe::wr(ctx + RIP, at as u64);
+                crate::pe::wr(ctx + EFLAGS, crate::pe::rd::<u32>(ctx + EFLAGS) | 0x100); // one step
+                REARM.with(|r| r.set(at));
+                return Some(CONTINUE);
+            }
             judged(ret, !fail);
             if fail && hits > 1 {
                 REJECTS.hit(); // counted; the first hit's line and the summary name it

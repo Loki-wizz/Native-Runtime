@@ -160,12 +160,14 @@ pub(crate) fn translate(ev: &[MapEvent]) {
 // either window or both (exe: B-14). So mem keeps, per tile, which views have it mapped: the
 // first map shows the page; a second view's map of the same page only tells stream; the page goes
 // when the last view unmaps it. A second view mapping a different page is counted (B-14 says
-// never) and shown. `VICTORY_MEM_ONE_POOL_WINDOW=0` keeps two windows.
+// never) and shown. Two windows by default; `VICTORY_MEM_ONE_POOL_WINDOW=1` makes them one.
 
 /// One window for both views.
 pub(crate) fn one_window() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_MEM_ONE_POOL_WINDOW").as_deref() != Ok("0"))
+    // Off by default: b-toc1 showed the game map another page through one view while the other
+    // still held the tile, and its archive table read through the remapped page (the gate3a trap).
+    *ON.get_or_init(|| std::env::var("VICTORY_MEM_ONE_POOL_WINDOW").as_deref() == Ok("1"))
 }
 
 /// The GPU window's base when it shares the processor window: that window, if it waits for a
@@ -267,4 +269,11 @@ pub(crate) fn tell(told: Vec<Told>) {
             f(p);
         }
     }
+}
+
+/// The shared window's book for the tile holding `va`: (tile, views bits, page), if `va` is in it.
+pub(crate) fn shared_book(va: usize) -> Option<(u32, Option<(u8, u64)>)> {
+    let w = pool_windows().filter(|w| w.cpu == w.gpu && va >= w.cpu && va < w.cpu + w.window)?;
+    let tile = ((va - w.cpu) / PAGE) as u32;
+    Some((tile, SHARED.lock().unwrap().as_ref().and_then(|m| m.get(&tile).copied())))
 }
