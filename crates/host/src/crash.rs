@@ -215,7 +215,7 @@ fn code_name(c: u32) -> &'static str {
 }
 
 /// `module+offset`, by symbol for our own program.
-pub(crate) fn place(addr: usize) -> String {
+pub fn place(addr: usize) -> String {
     if let Some(s) = crate::bind::mapped_place(addr) {
         return s;
     }
