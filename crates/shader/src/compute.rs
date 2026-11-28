@@ -798,6 +798,10 @@ pub(super) fn heap_raw(c: &mut Ctx, h: u32) -> (String, String) {
 /// lane = gi mod the console wave size (as for exchanges). Exact whatever the value; no wave
 /// operation is needed.
 pub(super) fn data_mask(c: &mut Ctx, r: u32) -> Result<String, String> {
+    // Not data either (a mask lost at a join, or never written): the mask operation is refused.
+    if !c.written_s.contains(&r) {
+        return refuse(format!("a lane-mask operation on operand {r}"));
+    }
     let lo = c.src(r, None)?;
     if !(c.w64 || c.wave == 64) {
         return Ok(format!("((({lo} >> (gi & 31u)) & 1u) != 0u)"));
