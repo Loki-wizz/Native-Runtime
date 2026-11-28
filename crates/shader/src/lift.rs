@@ -3136,6 +3136,9 @@ fn tree_body(c: &mut Ctx, code: &[Inst], stage: u32, weights_ok: bool) -> Result
     if let Some(b) = bad {
         return refuse(b);
     }
+    if stage == NGG {
+        mesh::conds(code, &c.lane_scc, &mut conds);
+    }
     writeln!(c.pre, "    bool act_ = true;\n    bool scc_l = false;\n    uint jt = 0;").unwrap();
     if stage == PIXEL {
         writeln!(c.pre, "    bool exp_ = false;").unwrap();
@@ -3386,6 +3389,7 @@ fn mask_src(c: &mut Ctx, code: u32, lit: Option<u32>) -> Result<String, String> 
         128 => Ok("false".to_string()),
         193 => Ok("true".to_string()),
         255 if !c.w64 && lit == Some(u32::MAX) => Ok("true".to_string()),
+        r if c.ngg.is_some() && c.w64 && r < 105 => mesh::mask_data(c, r),
         // Lane H: other inline integers, bit by bit.
         129..=192 | 194..=208 => Ok(compute::const_mask(c, code).unwrap()),
         _ => refuse(format!("a lane-mask operation on operand {code}")),
@@ -3400,12 +3404,16 @@ fn is_mask_operand(c: &Ctx, code: u32) -> bool {
 /// wrexec forms, 12.2 SOP2 bit-wise ops, 12.4 SOPC; the structurer's per-thread model).
 fn mask_op(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     use crate::structure::ops;
+    c.gl.mask_scc = Some(c.cur);
     let name = i.name().unwrap();
     if compute::mask_count(c, i)? {
         return Ok(());
     }
     let w = ops::wide(i);
-    if w != c.w64 {
+    // Lane G: a 32-bit compare of a copied lane scc (one bit per thread) is not a mask op of
+    // the other width.
+    let scc_cmp = i.enc == Enc::Sopc && [ops::ssrc0(i), ops::ssrc1(i)].iter().any(|r| c.gl.scc_copies.contains(r));
+    if w != c.w64 && !scc_cmp {
         return refuse(format!("{name}: a lane-mask op of the other wave width"));
     }
     let (s0, s1) = (ops::ssrc0(i), ops::ssrc1(i));
@@ -3594,6 +3602,9 @@ fn tinst(c: &mut Ctx, code: &[Inst], k: usize, act: crate::structure::Act, stage
     let lane_copy = c.lane_scc.contains(&k) && i.enc == Enc::Sop1;
     if lane_copy {
         let d = ops::sdst(i).unwrap();
+        if stage == NGG {
+            return mesh::scc_copy(c, d);
+        }
         set_mask(c, d)?;
         writeln!(c.body, "    m{d} = scc_l;").unwrap();
         return Ok(());
