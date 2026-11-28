@@ -4556,6 +4556,7 @@ fn engine_apply(list: *mut c_void, compute: bool) {
     let mut st = if compute { &pre(list).ceng } else { &pre(list).eng }.lock().unwrap();
     st.quad_mask = !fade;
     st.fp16 = pre(p).fp16.load(Relaxed);
+    st.program = (pre(p).number.load(Relaxed) & ((1 << 30) - 1)) as u32;
     let a = engine::before_draw(&mut st, root, layout);
     drop(st);
     unsafe {

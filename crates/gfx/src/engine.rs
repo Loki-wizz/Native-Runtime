@@ -708,6 +708,8 @@ pub(crate) struct ListState {
     pub fp16: u32,
     /// Title memory at this bind (memdir.rs): directory, faults, view count.
     pub memory: Option<(u64, u64, u32)>,
+    /// The pipeline's number, the tag title-memory faults carry (k=2, under 2^30).
+    pub program: u32,
 }
 
 impl ListState {
@@ -796,7 +798,7 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
                 UserKind::MemoryBase => match u.in_param {
                     0 => crate::memdir::BASE,
                     1 => st.memory.map_or(0, |m| m.2),
-                    _ => 0,
+                    _ => st.program,
                 },
                 UserKind::ViewAddress { high } => {
                     let a = table().map_or(0, |h| crate::views::address(h as usize + u.in_param as usize * 4));
