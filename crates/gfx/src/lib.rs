@@ -2277,6 +2277,18 @@ unsafe extern "system" fn dev_custom_heap_properties(out: *mut D3D12_HEAP_PROPER
     out
 }
 
+/// The conversion of a texture read back from the card into the console layout (lane E's
+/// stream::layout::rows_to_console): (the game's description, subresource, the PC copy footprint's
+/// rows, row pitch, plane pitch, the whole texture's console bytes) -> converted.
+pub type TextureReadback = fn(&D3D12_RESOURCE_DESC1, u32, &[u8], usize, usize, &mut [u8]) -> bool;
+static TEXTURE_READBACK: OnceLock<TextureReadback> = OnceLock::new();
+/// `stream` registers it once (lane E); gfx's copies out of a texture's home call it.
+pub fn on_texture_readback(f: TextureReadback) {
+    if TEXTURE_READBACK.set(f).is_err() {
+        host::stop!("gfx: on_texture_readback registered twice (the first kept)", ());
+    }
+}
+
 /// `stream` registers the console's size for the textures it reads in the console layout: what
 /// the console's driver answers at slot 25, and so how the game packs them (lane E).
 static CONSOLE_SIZE: OnceLock<fn(&D3D12_RESOURCE_DESC1) -> Option<(u64, u64)>> = OnceLock::new();
