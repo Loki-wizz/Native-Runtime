@@ -181,7 +181,7 @@ fn presents_give_a_line_a_second_and_a_scorecard_at_exit() {
 fn stills_of_the_window_at_fixed_presents() {
     let dir = scratch("stills-logs");
     let logs = dir.display().to_string();
-    let (code, out, err) = probe("stills", TESTEE, &[("TESTEE_PRESENT", "1"), ("TESTEE_WINDOW", "1"), ("VICTORY_OVERLAY", "1"), ("VICTORY_STILLS", "10,30"), ("VICTORY_RUN", "s"), ("VICTORY_LOGS", logs.as_str())]);
+    let (code, out, err) = probe("stills", TESTEE, &[("TESTEE_PRESENT", "1"), ("TESTEE_WINDOW", "1"), ("VICTORY_OVERLAY", "1"), ("VICTORY_STILLS", "10,30"), ("VICTORY_STILLS_FROM", "window"), ("VICTORY_RUN", "s"), ("VICTORY_LOGS", logs.as_str())]);
     assert_eq!(code, 0, "{out}
 {err}");
     for n in ["00010", "00030"] {

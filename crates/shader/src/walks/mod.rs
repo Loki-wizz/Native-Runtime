@@ -487,11 +487,24 @@ mod tests {
                 println!("range {at}");
                 for i in code.iter().filter(|i| (h(a)..=h(b)).contains(&i.off)) {
                     // WALK_OPS_REGS=1: the destination and sources too (registers: v as 256+n).
-                    let regs = if std::env::var_os("WALK_OPS_REGS").is_some() { format!(" d {:?} s {:?}", dest(i), sources(i)) } else { String::new() };
+                    let regs = if std::env::var_os("WALK_OPS_REGS").is_some() {
+                        let (r, w) = crate::structure::regs::regs(i);
+                        format!(" w {w:?} r {r:?}")
+                    } else {
+                        String::new()
+                    };
                     match i.lit {
                         Some(l) => println!("{:x} {} lit {l:#x}{regs}", i.off, i.name().unwrap_or("?")),
                         None => println!("{:x} {}{regs}", i.off, i.name().unwrap_or("?")),
                     }
+                }
+            }
+        }
+        // WALK_SITES=<key>: each site as `sites` finds it.
+        if let Ok(ks) = std::env::var("WALK_SITES") {
+            for (k, code) in walk_programs().into_iter().filter(|(x, _)| ks.split(',').any(|k| k == x)) {
+                for s in sites(&code) {
+                    println!("site {k} {s:x?}");
                 }
             }
         }

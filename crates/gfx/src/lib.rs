@@ -1297,10 +1297,32 @@ unsafe extern "system" fn dev_create_heap(this: *mut c_void, desc: *const D3D12_
         return unsafe { make_placed(this, &d, base, out) };
     }
     let dev = unsafe { typed::<ID3D12Device>(this) };
+    // Lane D: the converted programs read their static samplers from a table at the top of the
+    // shader-visible sampler heap (shader::lift::STATIC_SAMPLER_TOP - k for the cache's entry k),
+    // so that heap is made with every slot a shader-visible sampler heap may have.
+    let game_n = d.NumDescriptors;
+    let statics = if d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && d.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE { static_samplers() } else { Vec::new() };
+    if !statics.is_empty() {
+        let all = shader::lift::STATIC_SAMPLER_TOP + 1;
+        if game_n as usize + statics.len() > all as usize {
+            host::log!("gfx: the game's sampler heap ({game_n} slots) and the {} static samplers do not fit in {all}", statics.len());
+            host::stop!("gfx: no room for the static samplers' table in the sampler heap");
+        }
+        d.NumDescriptors = all;
+    }
     let r = unsafe { dev.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&d) };
+    d.NumDescriptors = game_n;
     if let Ok(h) = &r {
         if d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && d.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE {
             let _ = SAMPLERS.compare_exchange(std::ptr::null_mut(), h.as_raw(), AcqRel, Acquire);
+        }
+        if !statics.is_empty() {
+            let (base, inc) = (unsafe { h.GetCPUDescriptorHandleForHeapStart() }.ptr, unsafe { dev.GetDescriptorHandleIncrementSize(d.Type) } as usize);
+            for (k, s) in statics.iter().enumerate() {
+                let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + (shader::lift::STATIC_SAMPLER_TOP as usize - k) * inc };
+                unsafe { dev.CreateSampler(s, at) };
+            }
+            host::log!("gfx: {} static samplers written at the top of the sampler heap", statics.len());
         }
         let real_start = unsafe { h.GetCPUDescriptorHandleForHeapStart() }.ptr;
         let real = unsafe { dev.GetDescriptorHandleIncrementSize(d.Type) } as usize;
@@ -1479,6 +1501,34 @@ impl Drop for CopyRemainder {
     fn drop(&mut self) {
         views::copy_remainder(self.0, self.1);
     }
+}
+
+/// The cache's static-sampler table (lane D's statics.tsv: filter, address u v w, compare,
+/// anisotropy, border, bits of mip bias, min lod, max lod; the root signature's D3D12 values).
+fn static_samplers() -> Vec<D3D12_SAMPLER_DESC> {
+    let t = std::fs::read_to_string(host::paths::cache_dir().join("shader").join("statics.tsv")).unwrap_or_default();
+    t.lines().filter_map(|l| {
+        let k: Vec<u32> = l.split('\t').filter_map(|x| x.parse().ok()).collect();
+        // The integer border colours (3, 4) need CreateSampler2's UINT border flag: named, not met.
+        if k.len() == 10 && k[6] >= 3 {
+            host::log!("gfx: a static sampler with an integer border colour ({}), given as a float one", k[6]);
+        }
+        (k.len() == 10).then(|| D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER(k[0] as i32),
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE(k[1] as i32),
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE(k[2] as i32),
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE(k[3] as i32),
+            MipLODBias: f32::from_bits(k[7]),
+            // Validated as root static samplers are: 1..16.
+            MaxAnisotropy: k[5].clamp(1, 16),
+            ComparisonFunc: D3D12_COMPARISON_FUNC(k[4].max(1) as i32),
+            // D3D12_STATIC_BORDER_COLOR: transparent black, opaque black, opaque white (and
+            // their integer forms).
+            BorderColor: match k[6] { 0 => [0.0; 4], 1 | 3 => [0.0, 0.0, 0.0, 1.0], _ => [1.0; 4] },
+            MinLOD: f32::from_bits(k[8]),
+            MaxLOD: f32::from_bits(k[9]),
+        })
+    }).collect()
 }
 
 /// The shader-visible sampler heap the game made (its tables bind real handles, X-235).
@@ -3792,8 +3842,15 @@ unsafe extern "system" fn list_graphics_constants(this: *mut c_void, i: u32, n: 
 }
 // exe: X-462
 /// List slot 70: OMSetDepthBounds(min, max) (ID3D12GraphicsCommandList1).
+static INVERTED_BOUNDS: host::Counter = host::Counter::new("gfx: depth bounds with min above max (the console passes no pixel; sent as the zero-width range at max)");
+// exe: X-649 (the console writes the pair raw; the PC needs 0 <= min <= max <= 1)
 unsafe extern "system" fn list_depth_bounds(this: *mut c_void, min: f32, max: f32) {
     let _ours = crate::ours();
+    let (mut min, max) = (min.clamp(0.0, 1.0), max.clamp(0.0, 1.0));
+    if min > max {
+        INVERTED_BOUNDS.hit();
+        min = max;
+    }
     match unsafe { typed::<List>(this) }.cast::<ID3D12GraphicsCommandList1>() {
         Ok(l) => unsafe { l.OMSetDepthBounds(min, max) },
         Err(_) => host::stop!("gfx: depth bounds on a list without ID3D12GraphicsCommandList1"),
@@ -3927,8 +3984,15 @@ unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void
         (v.CopyResource)(r, real_of(dst), real_of(src))
     }
 }
+/// The console's rect list (D3D_PRIMITIVE_TOPOLOGY_RECTLIST, an Xbox extension): three corners
+/// per rect, the hardware makes the fourth. The PC has no such topology; sent raw, the driver
+/// hangs the card at the first frame that sets it.
+const RECTLIST: i32 = 17;
+static RECTLISTS: host::Counter = host::Counter::new("gfx: rect lists drawn as triangle lists (one triangle of each rect; emulation pending)");
 unsafe extern "system" fn list_topology(this: *mut c_void, t: D3D_PRIMITIVE_TOPOLOGY) {
     let _ours = crate::ours();
+    // ponytail: half of each rect is drawn; the rect's fourth corner needs a 6-vertex VS form or a GS.
+    let t = if t.0 == RECTLIST { RECTLISTS.hit(); D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST } else { t };
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.IASetPrimitiveTopology)(r, t)

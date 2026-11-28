@@ -587,23 +587,27 @@ fn merge_op(ops: &mut Vec<Op>, o: Op) {
 /// stand in both arms must meet at one point: on the console it is one instruction for the whole
 /// wave. Refused by name otherwise.
 fn join(a: Segments, b: Segments, lane: bool) -> Result<Vec<(Vec<Node>, Vec<Node>, Option<Point>)>, String> {
-    fn keys(segs: &Segments) -> BTreeSet<(usize, u32)> {
-        let mut out = BTreeSet::new();
-        for (_, p) in segs {
+    // How many points of an arm publish each read or vote.
+    fn keys(p: &[Option<Point>]) -> std::collections::BTreeMap<(usize, u32), usize> {
+        let mut out = std::collections::BTreeMap::new();
+        for p in p {
             if let Some(Point::Sync(o)) = p {
                 for o in o {
-                    out.insert(match o {
+                    *out.entry(match o {
                         Op::Read { at, .. } => (*at, u32::MAX),
                         Op::Vote { at, reg } => (*at, *reg),
-                    });
+                    })
+                    .or_insert(0) += 1;
                 }
             }
         }
         out
     }
-    let both: BTreeSet<(usize, u32)> = if lane { keys(&a).intersection(&keys(&b)).copied().collect() } else { BTreeSet::new() };
+    let (ka, kb) = (keys(&a.iter().map(|x| x.1.clone()).collect::<Vec<_>>()), keys(&b.iter().map(|x| x.1.clone()).collect::<Vec<_>>()));
+    let both: Vec<((usize, u32), usize, usize)> = if lane { ka.iter().filter_map(|(k, &n)| kb.get(k).map(|&m| (*k, n, m))).collect() } else { Vec::new() };
     let out = join_arms(a, b, lane)?;
-    for k in &both {
+    // Each copy in one arm must meet one in the other: as many in each, at as many points.
+    for (k, n, m) in &both {
         let at = out
             .iter()
             .filter(|x| match &x.2 {
@@ -614,7 +618,7 @@ fn join(a: Segments, b: Segments, lane: bool) -> Result<Vec<(Vec<Node>, Vec<Node
                 _ => false,
             })
             .count();
-        if at > 1 {
+        if n != m || at > *n {
             return Err(format!("copies of one lane {} at different points of a lane test's arms", if k.1 == u32::MAX { "read" } else { "vote" }));
         }
     }
@@ -707,9 +711,11 @@ fn join_arms(a: Segments, b: Segments, lane: bool) -> Result<Vec<(Vec<Node>, Vec
                 break;
             }
             let starts = |x: &Queue| matches!(x.front(), Some((_, Some(Point::LoopStart { .. }))));
-            if lane && more_a && more_b && starts(&xa) && starts(&xb) {
-                // One console loop copied into a lane test's arms: one group loop, its bodies
-                // joined point by point, going on while either copy's threads run.
+            if more_a && more_b && starts(&xa) && starts(&xb) {
+                // One console loop copied into an if's arms: one group loop, its bodies joined
+                // point by point, going on while either copy's threads run (each thread runs its
+                // own arm's body). Needed under a lane test (one console wave on both sides),
+                // and kept under the others so copies further out still meet one loop.
                 let (pa, ra, ba) = region(&mut xa);
                 let (pb, rb, bb) = region(&mut xb);
                 let runs: Vec<usize> = ra.iter().chain(&rb).copied().collect();
@@ -724,9 +730,13 @@ fn join_arms(a: Segments, b: Segments, lane: bool) -> Result<Vec<(Vec<Node>, Vec
             // One arm at a loop, the other with a loop further on: the other goes on alone until
             // its own copy, which then pairs.
             let later_loop = |x: &Queue| x.iter().skip(1).any(|e| matches!(e.1, Some(Point::LoopStart { .. })));
-            if lane && more_a && more_b && starts(&xa) != starts(&xb) {
-                let (wait_a, x) = if starts(&xa) { (true, &xb) } else { (false, &xa) };
-                if later_loop(x) {
+            if more_a && more_b && starts(&xa) != starts(&xb) {
+                let (wait_a, x, y) = if starts(&xa) { (true, &xb, &xa) } else { (false, &xa, &xb) };
+                // Unless what the other arm publishes next comes after the loop arm's loop:
+                // then that loop runs alone first (below), and the copies meet after it.
+                let next = x.front().map(|e| reads(&e.1)).unwrap_or_default();
+                let behind = !next.is_empty() && y.iter().skip(1).any(|e| !reads(&e.1).is_disjoint(&next));
+                if later_loop(x) && !behind {
                     let (s, p) = if wait_a { xb.pop_front().unwrap() } else { xa.pop_front().unwrap() };
                     out.push(if wait_a { (Vec::new(), s, p) } else { (s, Vec::new(), p) });
                     continue;
@@ -1422,8 +1432,7 @@ mod tests {
     }
 
     /// A console loop the structurer copied into a lane test's arms is one group loop: one
-    /// start with both copies' flags, the read's copies at one sync. Under a uniform test the
-    /// copies run one after the other.
+    /// start with both copies' flags, the read's copies at one sync; under a uniform test too.
     #[test]
     fn a_loop_copied_into_lane_arms_is_one_group_loop() {
         use crate::structure::Cond;
@@ -1436,7 +1445,7 @@ mod tests {
         assert_eq!(s.iter().filter(|x| matches!(&x.1, Some(Point::Sync(_)))).count(), 1);
         let uni = vec![on(&[0]), Node::If { test: Test::Uniform(0), then: vec![l()], els: vec![l()] }, on(&[3])];
         let s = cut(&c, &uni).unwrap();
-        assert_eq!(s.iter().filter(|x| matches!(&x.1, Some(Point::LoopStart { .. }))).count(), 2);
+        assert_eq!(s.iter().filter(|x| matches!(&x.1, Some(Point::LoopStart { .. }))).count(), 1);
     }
 
     /// A group loop as the lifter emits it (the cut's points, its flags, a lane read and a

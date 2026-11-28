@@ -94,15 +94,18 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
         Ok(())
     };
     // s0..s3 are named by no layout record: a mapped zero page behind each pair.
-    mem.map(0x3000_0000, vec![0; SIZE]);
+    mem.map(0xe000_0000, vec![0; SIZE]);
     for r in 0..4.min(n_user) {
-        set(&mut user, r, if r % 2 == 0 { 0x3000_0000 } else { 0 })?;
+        set(&mut user, r, if r % 2 == 0 { 0xe000_0000 } else { 0 })?;
     }
     let mut binds = vec![];
     let Some(rs) = &env.rootsig else { return Ok((user, mem, binds)) };
     let base = shader::layout::table_base(p.stage).ok_or("no table base for the stage")? as usize;
     let lay = shader::layout::parse(&p.layout);
-    let at = |n: usize| 0x10_0000u64 * (n as u64 + 1);
+    // Address plan: each binding 16 MiB apart (a TEX x TEX 32_32_32_32 image is 16 MiB), below
+    // the tables (0xc000_0000), heaps (0xd000_0000, 0xd800_0000) and zero page (0xe000_0000).
+    let at = |n: usize| 0x100_0000u64 * (n as u64 + 1);
+    const _: () = assert!(16 * TEX * TEX <= 0x100_0000);
     let mut bufs = 0usize;
     // Root constants: small integers.
     for &(reg, idx) in &lay.constants {
@@ -118,7 +121,11 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
             let off: u32 = rs.params[..k].iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 }).sum();
             let n = bufs;
             bufs += 1;
-            mem.map(at(n), if matches!(x, Param::Uav { .. }) { vec![0; SIZE] } else { pattern(n, SIZE, ints) });
+            let uav = matches!(x, Param::Uav { .. });
+            let bytes = if uav { vec![0; SIZE] } else { pattern(n, SIZE, ints) };
+            // A root view's Bind: table u32::MAX, dword = its parameter index.
+            binds.push(Bind { typed: false, table: u32::MAX, dword: k as u32, addr: at(n), bytes: bytes.clone(), texture: false, uav });
+            mem.map(at(n), bytes);
             set(&mut user, base + off as usize, at(n) as u32)?;
             set(&mut user, base + off as usize + 1, (at(n) >> 32) as u32)?;
         }
@@ -131,6 +138,9 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
         let o = 4 * b.dword as usize;
         let n = bufs;
         bufs += 1;
+        if at(n) >= 0xc000_0000 {
+            return Err("more bindings than the check's address plan".into());
+        }
         let d: Vec<u32> = if b.dwords >= 8 {
             // A 2D image: T# base / 256, format 77 (32_32_32_32 float), TEX x TEX, dst_sel XYZW,
             // linear (as lane F's check).
@@ -163,14 +173,14 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
     }
     for (t, (&k, b)) in tables.iter().zip(bytes).enumerate() {
         let off: u32 = rs.params[..k].iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 }).sum();
-        let a = 0x1000_0000 + 0x1_0000 * t as u64;
+        let a = 0xc000_0000 + 0x1_0000 * t as u64;
         mem.map(a, b);
         set(&mut user, base + off as usize, a as u32)?;
     }
     // Heap pointers after the parameters: the view heap, then the sampler heap (as the
     // layout places them), over zeroed (unbound) descriptors.
     let mut r = base + rs.params.iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num as usize, _ => 2 }).sum::<usize>();
-    for (flag, a) in [(0x400, 0x2000_0000u64), (0x800, 0x2800_0000)] {
+    for (flag, a) in [(0x400, 0xd000_0000u64), (0x800, 0xd800_0000)] {
         if rs.flags & flag != 0 {
             mem.map(a, vec![0; 1 << 20]);
             set(&mut user, r, a as u32)?;
@@ -590,12 +600,11 @@ fn typed_views(l: &shader::lift::Lifted, env: &shader::lift::Env) -> Vec<(u32, u
 /// over the same bytes as the console's descriptor, root constants with the console's user
 /// register values, the root signature's static samplers. One group runs; returns each UAV's
 /// contents by its console address. Err: not checkable (named).
-fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store::Program, env: &shader::lift::Env, user: &[u32], binds: &[Bind]) -> Result<Vec<(u64, Vec<u8>)>, String> {
+/// `extra`: bytes of a zeroed UAV bound at u0 space899 (the mesh compare's outputs), read back
+/// as address u64::MAX.
+fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store::Program, env: &shader::lift::Env, user: &[u32], binds: &[Bind], extra: Option<u64>) -> Result<Vec<(u64, Vec<u8>)>, String> {
     if l.heap_by_index {
         return Err("a computed heap index (not bound yet)".into());
-    }
-    if l.registers.iter().any(|r| r.name == "lane_c_slot") {
-        return Err("descriptors from memory through lane_c_slot (not bound yet)".into());
     }
     let rs = env.rootsig.as_ref().ok_or("no root signature")?;
     let base = shader::layout::table_base(p.stage).ok_or("no table base")? as usize;
@@ -730,12 +739,35 @@ fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store:
     }
     // Root parameters: lane C's three tables, then the game's root constants.
     let first = |idx: usize| rs.params[..idx].iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 }).sum::<u32>() as usize;
-    let mut consts: Vec<(u32, Vec<u32>)> = vec![];
+    // The game's root parameters as the PC binds them: (type, register, space) and its value.
+    enum Root {
+        Consts(Vec<u32>),
+        View(u64),
+    }
+    let mut consts: Vec<(D3D12_ROOT_PARAMETER_TYPE, u32, u32, Root)> = vec![];
     for r in l.registers.iter().filter(|r| !r.name.starts_with("lane_c_")) {
         match r.kind {
+            // Root constants by parameter index: parameter k at b(k) space 901 (lift.rs
+            // ROOT_CONSTANT_SPACE, lanes C and H).
+            'b' if r.space == shader::lift::ROOT_CONSTANT_SPACE => {
+                let idx = r.reg as usize;
+                let Some(Param::Constants { num, .. }) = rs.params.get(idx) else { return Err(format!("{} (b{} space{}) is not root constants", r.name, r.reg, r.space)) };
+                consts.push((D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, r.reg, r.space, Root::Consts((0..*num as usize).map(|j| user.get(base + first(idx) + j).copied().unwrap_or(0)).collect())));
+            }
+            't' | 'u' => {
+                let k = rs.params.iter().position(|x| match x { Param::Srv { reg, space } => r.kind == 't' && *reg == r.reg && *space == r.space, Param::Uav { reg, space } => r.kind == 'u' && *reg == r.reg && *space == r.space, _ => false }).ok_or_else(|| format!("a game register {}{} space{} ({}) that is no root view (not bound yet)", r.kind, r.reg, r.space, r.name))?;
+                let b = binds.iter().find(|b| b.table == u32::MAX && b.dword == k as u32).ok_or("a root view without its console buffer")?;
+                let (res, ptr) = w.buffer(&b.bytes, b.bytes.len() as u64, b.uav);
+                if b.uav {
+                    uavs.push((b.addr, ptr, b.bytes.len()));
+                }
+                let va = unsafe { res.GetGPUVirtualAddress() };
+                keep.push(res);
+                consts.push((if b.uav { D3D12_ROOT_PARAMETER_TYPE_UAV } else { D3D12_ROOT_PARAMETER_TYPE_SRV }, r.reg, r.space, Root::View(va)));
+            }
             'b' => {
                 let (idx, num) = lay.constants.iter().find(|c| c.0 == r.reg).and_then(|&(_, idx)| match rs.params.get(idx as usize) { Some(Param::Constants { num, .. }) => Some((idx as usize, *num)), _ => None }).ok_or_else(|| format!("{} (b{}) is not root constants (not bound yet)", r.name, r.reg))?;
-                consts.push((r.reg, (0..num as usize).map(|j| user.get(base + first(idx) + j).copied().unwrap_or(0)).collect()));
+                consts.push((D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, r.reg, 0, Root::Consts((0..num as usize).map(|j| user.get(base + first(idx) + j).copied().unwrap_or(0)).collect())));
             }
             's' => {}
             k => return Err(format!("a game register {}{} ({}) (not bound yet)", k, r.reg, r.name)),
@@ -745,6 +777,10 @@ fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store:
     let (fct, _) = w.buffer(&facts, facts.len() as u64, false);
     let starts: Vec<u8> = (0..64u32).flat_map(|k| (256 * k).to_le_bytes()).collect();
     let (stb, _) = w.buffer(&starts, 256, false);
+    // lane_c_slot (t2 space900): every game slot "none" (u32::MAX), as the console side's view
+    // heap holds only zeroed (unbound) descriptors.
+    let (slt, _) = w.buffer(&vec![0xff; SLOTS as usize * 4], SLOTS as u64 * 4, false);
+    let ext = extra.map(|n| w.buffer(&[], n, true));
     // The root signature and pipeline live until the list has run.
     let _alive = unsafe {
         let mut params = vec![
@@ -752,8 +788,13 @@ fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store:
             D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV, Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 1, RegisterSpace: 900 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
             D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV, Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 900 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
         ];
-        for (reg, v) in &consts {
-            params.push(D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: *reg, RegisterSpace: 0, Num32BitValues: v.len() as u32 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL });
+        params.push(D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV, Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 2, RegisterSpace: 900 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL });
+        params.push(D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV, Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 899 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL });
+        for (ty, reg, space, v) in &consts {
+            params.push(match v {
+                Root::Consts(v) => D3D12_ROOT_PARAMETER { ParameterType: *ty, Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: *reg, RegisterSpace: *space, Num32BitValues: v.len() as u32 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+                Root::View(_) => D3D12_ROOT_PARAMETER { ParameterType: *ty, Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: *reg, RegisterSpace: *space } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+            });
         }
         let statics: Vec<D3D12_STATIC_SAMPLER_DESC> = rs
             .samplers
@@ -791,8 +832,15 @@ fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store:
         w.list.SetComputeRootShaderResourceView(0, rem.GetGPUVirtualAddress());
         w.list.SetComputeRootShaderResourceView(1, fct.GetGPUVirtualAddress());
         w.list.SetComputeRootConstantBufferView(2, stb.GetGPUVirtualAddress());
-        for (k, (_, v)) in consts.iter().enumerate() {
-            w.list.SetComputeRoot32BitConstants(3 + k as u32, v.len() as u32, v.as_ptr() as *const c_void, 0);
+        w.list.SetComputeRootShaderResourceView(3, slt.GetGPUVirtualAddress());
+        // u0 space899: the extra output, or the facts buffer as a stand-in no program declares.
+        w.list.SetComputeRootUnorderedAccessView(4, ext.as_ref().map_or(fct.GetGPUVirtualAddress(), |e| e.0.GetGPUVirtualAddress()));
+        for (k, (ty, _, _, v)) in consts.iter().enumerate() {
+            match v {
+                Root::Consts(v) => w.list.SetComputeRoot32BitConstants(5 + k as u32, v.len() as u32, v.as_ptr() as *const c_void, 0),
+                Root::View(va) if *ty == D3D12_ROOT_PARAMETER_TYPE_UAV => w.list.SetComputeRootUnorderedAccessView(5 + k as u32, *va),
+                Root::View(va) => w.list.SetComputeRootShaderResourceView(5 + k as u32, *va),
+            }
         }
         w.list.Dispatch(1, 1, 1);
         for (_, tx, rb, _) in &images {
@@ -815,7 +863,10 @@ fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store:
             rb.Unmap(0, None);
         }
     }
-    drop((rem, fct, stb, keep));
+    if let (Some((_, ptr)), Some(n)) = (&ext, extra) {
+        out.push((u64::MAX, unsafe { std::slice::from_raw_parts(*ptr, n as usize) }.to_vec()));
+    }
+    drop((rem, fct, stb, slt, ext, keep));
     Ok(out)
 }
 
@@ -840,7 +891,11 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
     let mut w = Warp::new();
     let one = std::env::var("VICTORY_COMPUTE_KEY").ok();
     let only: Option<usize> = std::env::var("VICTORY_COMPUTE_LIMIT").ok().and_then(|v| v.parse().ok());
-    let (mut ran, mut agree, mut disagree, mut unchecked): (usize, Vec<String>, Vec<(String, String)>, BTreeMap<String, Vec<String>>) = Default::default();
+    // Rounding apart: the console's V_RCP/V_SQRT/V_EXP/V_LOG are 1-ulp approximations (guide
+    // 12.x) and filtered samples weigh with the unit's own fixed-point precision, so a program
+    // whose every mismatch is within ULPS is tallied on its own, not as agreeing.
+    const ULPS: u32 = 4;
+    let (mut ran, mut agree, mut near, mut disagree, mut unchecked): (usize, Vec<String>, Vec<(String, String)>, Vec<(String, String)>, BTreeMap<String, Vec<String>>) = Default::default();
     for key in keys.iter().filter(|k| one.as_ref().is_none_or(|o| o == *k)).take(only.unwrap_or(usize::MAX)) {
         let mut no = |r: String| unchecked.entry(r).or_default().push(key.clone());
         let Ok(b) = std::fs::read(shader::programs_dir().join(format!("{key}.prog"))) else { no("no extracted program".into()); continue };
@@ -875,7 +930,7 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
             Ok(c) => c,
             Err(e) => { no(format!("dxc: {}", reason(e.lines().next().unwrap_or("")))); continue }
         };
-        let pc = match on_warp(&mut w, &cs, &l, &p, env, &user, &binds) {
+        let pc = match on_warp(&mut w, &cs, &l, &p, env, &user, &binds, None) {
             Ok(x) => x,
             Err(e) => { no(e); continue }
         };
@@ -887,6 +942,12 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
             for x in env.rootsig.iter().flat_map(|r| &r.samplers) {
                 eprintln!("{key}: static sampler s{} space{}: filter {:#x} address {:?} compare {} lod {}..{}", x.reg, x.space, x.filter, x.address, x.compare, x.min_lod, x.max_lod);
             }
+            for b in &binds {
+                eprintln!("{key}: bind table {} dword {} at {:#x} uav {} texture {} typed {}", b.table, b.dword, b.addr, b.uav, b.texture, b.typed);
+            }
+            for v in &l.views {
+                eprintln!("{key}: view {} {} table {} index {}", v.name, v.ty, v.table, v.index);
+            }
             for (addr, bytes) in &pc {
                 let w: Vec<String> = bytes.chunks(4).take(8).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
                 let c: Vec<String> = (0..8u64).map(|k| format!("{:08x}", g.mem.dword(addr + 4 * k).unwrap_or(0))).collect();
@@ -895,24 +956,32 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
   WARP    {}", c.join(" "), w.join(" "));
             }
         }
-        let mut first = None;
-        'outer: for (addr, bytes) in &pc {
+        // The first mismatch, how many dwords mismatch, and the widest float distance in ulps
+        // (u32::MAX when a mismatch is not two same-signed floats).
+        let (mut first, mut count, mut widest) = (None, 0usize, 0u32);
+        for (addr, bytes) in &pc {
             for (k, c) in bytes.chunks(4).enumerate() {
                 let x = u32::from_le_bytes(c.try_into().unwrap());
                 let y = g.mem.dword(addr + 4 * k as u64).unwrap_or(0);
                 if !same(x, y) {
-                    first = Some(format!("UAV at {addr:#x} dword {k}: console {y:#010x}, WARP {x:#010x}"));
-                    break 'outer;
+                    first.get_or_insert_with(|| format!("UAV at {addr:#x} dword {k}: console {y:#010x}, WARP {x:#010x}"));
+                    count += 1;
+                    let finite = |v: u32| v >> 23 & 0xff != 0xff;
+                    widest = widest.max(if x >> 31 == y >> 31 && finite(x) && finite(y) { x.abs_diff(y) } else { u32::MAX });
                 }
             }
         }
         match first {
             None => agree.push(key.clone()),
-            Some(d) => disagree.push((key.clone(), d)),
+            Some(d) if widest <= ULPS => near.push((key.clone(), format!("{d} ({count} dwords, at most {widest} ulps)"))),
+            Some(d) => disagree.push((key.clone(), format!("{d} ({count} dwords{})", if widest == u32::MAX { String::new() } else { format!(", at most {widest} ulps") }))),
         }
     }
-    let compared = agree.len() + disagree.len();
-    eprintln!("compute compare: runs to its end {ran}, compared {compared}, agrees {}, disagrees {}", agree.len(), disagree.len());
+    let compared = agree.len() + near.len() + disagree.len();
+    eprintln!("compute compare: runs to its end {ran}, compared {compared}, agrees {}, within {ULPS} ulps {}, disagrees {}", agree.len(), near.len(), disagree.len());
+    for (k, d) in &near {
+        eprintln!("  within {ULPS} ulps {k}: {d}");
+    }
     for (k, d) in &disagree {
         eprintln!("  disagrees {k}: {d}");
     }
