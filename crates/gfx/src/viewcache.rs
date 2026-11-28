@@ -124,7 +124,6 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
     });
 }
 
-/// An unordered-access view (None: the resource's default view).
 thread_local! {
     /// The view this thread is making (real resource, kind, description words): named when the
     /// debug layer refuses it.
@@ -205,6 +204,7 @@ pub(crate) fn target_fits(res: *mut c_void, view: i32, depth: bool) -> bool {
     ok
 }
 
+/// An unordered-access view (None: the resource's default view).
 pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let d = d.map(|d| D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: crate::pcrange::format(d.Format, "an unordered-access view"), ..*d });
     if let Some(v) = d.filter(|v| v.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
