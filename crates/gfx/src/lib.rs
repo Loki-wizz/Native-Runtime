@@ -4192,7 +4192,22 @@ unsafe extern "system" fn dev_create_state_object(_this: *mut c_void, desc: *con
     let _ours = crate::ours();
     STATE_OBJECTS.hit();
     let (ty, n) = if desc.is_null() { (-1, 0) } else { unsafe { ((*desc).Type.0, (*desc).NumSubobjects) } };
-    host::log!("gfx: a ray-tracing pipeline (state object type {ty}, {n} subobjects) answered failed: its libraries are not converted");
+    // What goes in: each library's container (hash, kind, bytes) and export names, the hit groups.
+    let mut parts = vec![];
+    if !desc.is_null() && n != 0 {
+        for so in unsafe { std::slice::from_raw_parts((*desc).pSubobjects, n as usize) } {
+            if so.Type == D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY && !so.pDesc.is_null() {
+                let l = unsafe { &*(so.pDesc as *const D3D12_DXIL_LIBRARY_DESC) };
+                let bytes = unsafe { std::slice::from_raw_parts(l.DXILLibrary.pShaderBytecode as *const u8, l.DXILLibrary.BytecodeLength) };
+                let hash = shader::container::hash(bytes).map(|h| h.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap_or_default();
+                let names: Vec<String> = if l.NumExports == 0 { vec![] } else { unsafe { std::slice::from_raw_parts(l.pExports, l.NumExports as usize) }.iter().map(|e| unsafe { e.Name.to_string() }.unwrap_or_default()).collect() };
+                parts.push(format!("library {hash} kind {:?} {} bytes exports {names:?}", shader::container::kind(bytes).map(|k| k.0), bytes.len()));
+            }
+        }
+        let groups = unsafe { std::slice::from_raw_parts((*desc).pSubobjects, n as usize) }.iter().filter(|s| s.Type == D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP).count();
+        parts.push(format!("{groups} hit groups"));
+    }
+    host::log!("gfx: a ray-tracing pipeline (state object type {ty}, {n} subobjects: {}) answered failed: its libraries are not converted", parts.join("; "));
     if !out.is_null() {
         unsafe { *out = std::ptr::null_mut() };
     }
