@@ -451,32 +451,48 @@ pub fn query_stubs(code: &[u8], wave64: bool, vgprs: u16, plans: &[QueryPlan]) -
 /// walk is planned closest-hit: a first-hit walk gets the nearest hit, which is one of its own.
 ///
 /// The program's other walks that are planned too are gone after the rewrite: reads inside
-/// their loops do not count, and a value one of them made reaches a read only if its query
-/// writes that register (else what entered it might be this walk's, so it counts as this
-/// walk's). Planned from every walk replaced, then again from the ones that passed, until the
-/// set and their outputs settle.
+/// their loops do not count, except of the registers their query reads (its inputs, read at its
+/// entry), and a value one of them made reaches a read only if its query writes that register
+/// whatever the outcome (hit, markers, masks; the distance, far and kind pass through on a
+/// miss), else what entered it might be this walk's, so it counts as this walk's. Planned from
+/// every walk replaced, then again from the ones that passed, until the set and their outputs
+/// settle.
 pub fn derive_plans(code: &[u8], wave64: bool, vgprs: u16, sites: &[rtsites::Site], program: &str) -> Vec<Result<QueryPlan, String>> {
-    let outputs = |q: &QueryPlan| -> Vec<Reg> {
-        let mut o: Vec<Reg> = [Some(q.extent), q.hit, q.far, q.kind].into_iter().flatten().chain(q.vzero.iter().copied()).map(|v| Reg::V(v as u8)).collect();
+    // (what the query always writes, what it reads)
+    let outputs = |q: &QueryPlan| -> (Vec<Reg>, Vec<Reg>) {
+        let mut o: Vec<Reg> = q.hit.into_iter().chain(q.vzero.iter().copied()).map(|v| Reg::V(v as u8)).collect();
         o.extend(q.zero.iter().map(|&z| Reg::S(z as u8)));
-        o
+        let mut i: Vec<Reg> = vec![Reg::S(q.va as u8), Reg::S(q.va as u8 + 1)];
+        i.extend(q.origin.iter().chain(&q.dir).copied().chain([q.extent]).chain(q.tmin).chain(q.far).chain(q.kind).map(|v| Reg::V(v as u8)));
+        (o, i)
     };
-    let mut replaced: Vec<Option<Vec<Reg>>> = sites.iter().map(|_| None).collect();
+    let mut replaced: Vec<Option<(Vec<Reg>, Vec<Reg>)>> = sites.iter().map(|_| None).collect();
+    // After the first pass (every walk whose loop is one taken as replaced), a walk refused once
+    // stays refused (its loop stays, so its reads count from then on): the set only shrinks, so
+    // this ends.
     let mut out = derive_pass(code, wave64, vgprs, sites, program, &replaced, true);
-    for _ in 0..8 {
-        let next: Vec<Option<Vec<Reg>>> = out.iter().map(|r| r.as_ref().ok().map(outputs)).collect();
-        if next == replaced {
-            return out;
+    let mut refused: Vec<Option<String>> = sites.iter().map(|_| None).collect();
+    let mut first = true;
+    loop {
+        for (j, r) in out.iter().enumerate().filter(|_| !first) {
+            if let (Err(w), None) = (r, &refused[j]) {
+                refused[j] = Some(w.clone());
+            }
+        }
+        let next: Vec<Option<(Vec<Reg>, Vec<Reg>)>> = out.iter().zip(&refused).map(|(r, x)| if x.is_some() { None } else { r.as_ref().ok().map(outputs) }).collect();
+        if next == replaced && !first {
+            return out.into_iter().zip(refused).map(|(r, x)| x.map_or(r, Err)).collect();
         }
         replaced = next;
+        first = false;
         out = derive_pass(code, wave64, vgprs, sites, program, &replaced, false);
     }
-    sites.iter().map(|_| Err("the program's walk plans do not settle".to_string())).collect()
 }
 
-/// One pass of [`derive_plans`]: `replaced[j]` the outputs of site j's query when it is taken as
-/// replaced; with `all`, every site is, writing every register.
-fn derive_pass(code: &[u8], wave64: bool, vgprs: u16, sites: &[rtsites::Site], program: &str, replaced: &[Option<Vec<Reg>>], all: bool) -> Vec<Result<QueryPlan, String>> {
+/// One pass of [`derive_plans`]: `replaced[j]` what site j's query always writes and what it
+/// reads, when it is taken as replaced; with `all`, every site is, writing every register and
+/// reading its ray's.
+fn derive_pass(code: &[u8], wave64: bool, vgprs: u16, sites: &[rtsites::Site], program: &str, replaced: &[Option<(Vec<Reg>, Vec<Reg>)>], all: bool) -> Vec<Result<QueryPlan, String>> {
     use crate::ir::effects_of;
     if wave64 {
         return sites.iter().map(|_| Err("wave64".to_string())).collect();
@@ -517,6 +533,15 @@ fn derive_pass(code: &[u8], wave64: bool, vgprs: u16, sites: &[rtsites::Site], p
         }
         src.unwrap_or(v)
     };
+    // Each site's way in: the blocks and places of the instruction before its loop.
+    let entries: Vec<Vec<(usize, usize)>> = sites
+        .iter()
+        .map(|o| {
+            let first = o.top_loop.unwrap_or(o.lane_loop).0;
+            let Some(k) = list.iter().position(|i| i.offset == first).filter(|&k| k > 0) else { return Vec::new() };
+            p.blocks.iter().enumerate().filter_map(|(b, blk)| blk.insts.iter().position(|x| x.machine.offset == list[k - 1].offset).map(|i| (b, i))).collect()
+        })
+        .collect();
     let bodies: Vec<Result<std::collections::HashSet<usize>, &'static str>> = sites.iter().map(|o| walk_body(&list, code.len(), o.top_loop.unwrap_or(o.lane_loop).0, o.exit)).collect();
     sites
         .iter()
@@ -527,9 +552,18 @@ fn derive_pass(code: &[u8], wave64: bool, vgprs: u16, sites: &[rtsites::Site], p
             let body = bodies[me].as_ref().map_err(|w| w.to_string())?;
             let inside = |b: usize| body.contains(&p.blocks[b].offset);
             let span = |j: usize, b: usize| bodies[j].as_ref().is_ok_and(|o| o.contains(&p.blocks[b].offset));
-            // Another walk taken as replaced whose loop holds block b: whether its query writes r.
-            let other = |b: usize, r: Reg| -> Option<bool> {
-                (0..sites.len()).filter(|&j| j != me && (all || replaced[j].is_some()) && span(j, b)).map(|j| all || replaced[j].as_ref().unwrap().contains(&r)).next()
+            // Another walk taken as replaced whose loop holds block b: whether its query always
+            // writes r, and whether it reads r.
+            let replacing = |b: usize| (0..sites.len()).find(|&j| j != me && (all && bodies[j].is_ok() || replaced[j].is_some()) && span(j, b));
+            // (whether its query writes r whatever the outcome; where it is entered)
+            let other = |b: usize, r: Reg| -> Option<(bool, Vec<(usize, usize)>)> { replacing(b).map(|j| (all || replaced[j].as_ref().unwrap().0.contains(&r), entries[j].clone())) };
+            let input = |j: usize, r: Reg| {
+                if all {
+                    let ray = &sites[j].ray;
+                    ray.origin.iter().chain(&ray.direction).chain([&ray.extent]).any(|&v| Reg::V(v) == r)
+                } else {
+                    replaced[j].as_ref().unwrap().1.contains(&r)
+                }
             };
             let mut written: Vec<Reg> = Vec::new();
             for blk in p.blocks.iter().enumerate().filter(|(b, _)| inside(*b)).map(|x| x.1) {
@@ -544,7 +578,7 @@ fn derive_pass(code: &[u8], wave64: bool, vgprs: u16, sites: &[rtsites::Site], p
             // The reads after the walk that can see the walk's value of r, by offset.
             let live_reads = |r: Reg| -> Vec<&crate::ir::Inst> {
                 let mut found: Vec<&crate::ir::Inst> = Vec::new();
-                for (b, blk) in p.blocks.iter().enumerate().filter(|(b, _)| !inside(*b) && other(*b, r).is_none()) {
+                for (b, blk) in p.blocks.iter().enumerate().filter(|(b, _)| !inside(*b) && replacing(*b).is_none()) {
                     for (i, inst) in blk.insts.iter().enumerate() {
                         let Some(&(_, v)) = inst.reads.iter().find(|x| x.0 == r) else { continue };
                         // A read of the instruction's own operands, not a partial write's old value.
@@ -604,7 +638,7 @@ fn derive_pass(code: &[u8], wave64: bool, vgprs: u16, sites: &[rtsites::Site], p
                 zero: Vec::new(),
                 vzero: Vec::new(),
             };
-            for r in written {
+            for &r in &written {
                 let reads = live_reads(r);
                 let Some(&reader) = reads.first() else { continue };
                 let rn = reader.name();
@@ -624,6 +658,28 @@ fn derive_pass(code: &[u8], wave64: bool, vgprs: u16, sites: &[rtsites::Site], p
                     _ => return Err(format!("{r:?} read by {rn} at {:#x} has no role", reader.machine.offset)),
                 }
             }
+            // Another replaced walk's query reads its inputs at its entry: one of this walk's
+            // registers there is fine only where this query leaves the console's own value (the
+            // distance, far, the kind).
+            let exact: Vec<Reg> = [Some(q.extent), q.far, q.kind].into_iter().flatten().map(|v| Reg::V(v as u8)).collect();
+            for j in (0..sites.len()).filter(|&j| j != me && (all && bodies[j].is_ok() || replaced[j].is_some())) {
+                let o = &sites[j];
+                let Some(k) = list.iter().position(|i| i.offset == o.top_loop.unwrap_or(o.lane_loop).0).filter(|&k| k > 0) else { continue };
+                let entry = list[k - 1].offset;
+                for &r in written.iter().filter(|&&r| input(j, r) && !exact.contains(&r)) {
+                    for (b, blk) in p.blocks.iter().enumerate() {
+                        let Some(i) = blk.insts.iter().position(|x| x.machine.offset == entry) else { continue };
+                        let Some(v) = value_at(&p, b, Some(i), r) else { continue };
+                        let mut cond = vec![(st.reach[b], true)];
+                        if let Some(g) = st.guards[b][i] {
+                            cond.push((g, true));
+                        }
+                        if walk_value(&p, &st, &defs, &inside, &other, &full, r, v, &mut cond, &mut Default::default()) {
+                            return Err(format!("{r:?} read as an input by the walk at {:#x}", o.top_loop.unwrap_or(o.lane_loop).0));
+                        }
+                    }
+                }
+            }
             // The structure's title address: the descriptor the walk's set-up loaded.
             let k = list.partition_point(|i| i.offset < start);
             let load = descriptor_load(&list, start).or_else(|| descriptor_load_x2(&list, k)).ok_or("no descriptor load before the walk")?;
@@ -640,6 +696,28 @@ fn derive_pass(code: &[u8], wave64: bool, vgprs: u16, sites: &[rtsites::Site], p
 }
 
 type Defs = std::collections::HashMap<crate::ir::Value, (usize, Option<usize>)>;
+
+/// The value `r` holds after instruction `i` of block `b` (`None`: at the block's start): the
+/// last write before, else the block's phi, else what its (first) predecessor ends with.
+fn value_at(p: &crate::ir::Program, b: usize, i: Option<usize>, r: Reg) -> Option<crate::ir::Value> {
+    let (mut b, mut i) = (b, i);
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let blk = &p.blocks[b];
+        let upto = i.map_or(0, |i| i + 1);
+        if let Some(v) = blk.insts[..upto].iter().rev().find_map(|x| x.writes.iter().find(|w| w.0 == r).map(|w| w.1)) {
+            return Some(v);
+        }
+        if let Some(ph) = blk.phis.iter().find(|ph| ph.reg == r) {
+            return Some(ph.value);
+        }
+        if !seen.insert(b) {
+            return None;
+        }
+        b = *blk.preds.first()?;
+        i = p.blocks[b].insts.len().checked_sub(1);
+    }
+}
 
 /// (lane F) The instructions of the walk at `first..exit`: what its way in (the fall into
 /// `first`, or the `s_branch` before it into a rotated loop) reaches without leaving the range.
@@ -718,7 +796,7 @@ fn waterfall_writes(list: &[Instruction], wave64: bool, vgprs: u16) -> std::coll
         for i in &list[c + 1..j] {
             let Some((_, wr)) = crate::ir::effects_of(i, wave64, vgprs) else {
                 // A scalar load (an SGPR offset form the effects table may not know) writes no exec.
-                if i.name().is_some_and(|n| n.starts_with("s_load_") || n.starts_with("s_buffer_load_")) {
+                if i.name().is_some_and(|n| n.starts_with("s_load_") || n.starts_with("s_buffer_load_") || n.starts_with("s_waitcnt") || n == "s_nop" || n == "s_inst_prefetch") {
                     continue;
                 }
                 break;
@@ -808,9 +886,10 @@ fn budget_split(inst: &crate::ir::Inst, v: u8, wave64: bool, settle: &dyn Fn(cra
 
 /// Whether some lane meeting `cond` holds in `v` a value made in the loop (`inside`): through
 /// phis, and through partial writes to the lanes outside their guards. A value made in another
-/// replaced walk (`other`) counts as this walk's unless that walk's query writes the register.
+/// replaced walk (`other`) counts as this walk's unless that walk's query always writes the register;
+/// else it is what entered that walk, followed from its way in.
 #[allow(clippy::too_many_arguments)]
-fn walk_value(p: &crate::ir::Program, st: &crate::structure::Structured, defs: &Defs, inside: &dyn Fn(usize) -> bool, other: &dyn Fn(usize, Reg) -> Option<bool>, full: &std::collections::HashSet<usize>, reg: Reg, v: crate::ir::Value, cond: &mut Vec<(crate::structure::Bool, bool)>, seen: &mut std::collections::HashSet<crate::ir::Value>) -> bool {
+fn walk_value(p: &crate::ir::Program, st: &crate::structure::Structured, defs: &Defs, inside: &dyn Fn(usize) -> bool, other: &dyn Fn(usize, Reg) -> Option<(bool, Vec<(usize, usize)>)>, full: &std::collections::HashSet<usize>, reg: Reg, v: crate::ir::Value, cond: &mut Vec<(crate::structure::Bool, bool)>, seen: &mut std::collections::HashSet<crate::ir::Value>) -> bool {
     // A value met again on this path (a loop's phi through its own body) adds no new way in.
     if !seen.insert(v) {
         return false;
@@ -822,8 +901,25 @@ fn walk_value(p: &crate::ir::Program, st: &crate::structure::Structured, defs: &
     if inside(b) {
         return st.bools.meet(cond);
     }
-    if let Some(writes) = other(b, reg) {
-        return !writes && st.bools.meet(cond);
+    if let Some((writes, ways_in)) = other(b, reg) {
+        // Gone after the rewrite: its query writes the register, or it holds what came in.
+        if writes {
+            return false;
+        }
+        if ways_in.is_empty() {
+            return st.bools.meet(cond);
+        }
+        return ways_in.into_iter().any(|(eb, ei)| {
+            let Some(at) = value_at(p, eb, Some(ei), reg) else { return st.bools.meet(cond) };
+            let n = cond.len();
+            cond.push((st.reach[eb], true));
+            if let Some(g) = st.guards[eb][ei] {
+                cond.push((g, true));
+            }
+            let live = walk_value(p, st, defs, inside, other, full, reg, at, cond, seen);
+            cond.truncate(n);
+            live
+        });
     }
     match i {
         None => {
