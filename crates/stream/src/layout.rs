@@ -162,7 +162,7 @@ impl Pattern {
 
     /// What block coordinate `v` on an axis XORs into the element index (`masks`: that axis's).
     #[inline]
-    fn high(masks: &[u32], v: usize) -> u32 {
+    pub(crate) fn high(masks: &[u32], v: usize) -> u32 {
         let mut a = 0;
         for (k, &m) in masks.iter().enumerate() {
             if v >> k & 1 != 0 {
@@ -190,7 +190,7 @@ impl Pattern {
         Pattern::back(&self.plain, offset / self.bpe)
     }
 
-    fn back(m: &[(u32, u32, u32)], e: usize) -> (usize, usize, usize) {
+    pub(crate) fn back(m: &[(u32, u32, u32)], e: usize) -> (usize, usize, usize) {
         let (x, y, z) = m.iter().enumerate().filter(|(i, _)| e >> i & 1 != 0).fold((0, 0, 0), |a, (_, b)| (a.0 ^ b.0, a.1 ^ b.1, a.2 ^ b.2));
         (x as usize, y as usize, z as usize)
     }
@@ -854,6 +854,71 @@ impl Shape {
         Some(Shape { pattern, levels, slice, mips, arrays: arrays.max(1) as u32, bc, rows: (mode, bpe, dim) })
     }
 
+    /// Byte offset of level `i` from the texture's base as the console's XG gives it
+    /// (GetMipLevelOffsetBytes): a level's start; in a 2D mip tail, its slot in the tail block
+    /// (a volume's tail levels: the block's start).
+    pub fn mip_offset(&self, i: u32) -> usize {
+        let l = &self.levels[i as usize];
+        if l.tail.is_none() || self.rows.2 == 4 {
+            return l.start;
+        }
+        let first = self.levels.iter().position(|l| l.tail.is_some()).unwrap_or(0);
+        let room = self.pattern.block_bytes().trailing_zeros() as usize - 4;
+        l.start + TAIL_SLOT[room - 1 - (i as usize - first)]
+    }
+
+    /// The element whose bytes start at byte `off` of the texture (GetTexelCoordinate): its level,
+    /// x, y and depth or slice. None for a byte that starts no element.
+    pub fn coordinate(&self, off: usize) -> Option<(u32, usize, usize, usize)> {
+        let p = self.pattern;
+        let (slice, rel) = if self.rows.2 == 4 { (0, off) } else { (off / self.slice, off % self.slice) };
+        if slice >= self.arrays as usize || off % p.bpe != 0 {
+            return None;
+        }
+        for (i, l) in self.levels.iter().enumerate() {
+            if rel < l.start || rel >= l.start + l.len {
+                continue;
+            }
+            let lv = Level { slice, ..l.clone() };
+            let deep = if self.rows.2 == 4 { l.d } else { 1 };
+            let at = |x: usize, y: usize, z: usize| slice * self.slice + l.start + lv.offset(p, x, y, z);
+            // Outside a tail: the block's place and the element in it, read back from the map.
+            if l.tail.is_none() {
+                let (planes, mut within) = if l.zplane > 0 { ((rel - l.start) / l.zplane, (rel - l.start) % l.zplane) } else { (0, rel - l.start) };
+                let (bb, wp) = (p.block_bytes(), l.w.max(l.pitch));
+                let (nbx, nby) = (wp.div_ceil(p.bw), l.h.div_ceil(p.bh));
+                let block = within / bb;
+                within %= bb;
+                let (bz, by, bx) = (block / (nbx * nby), block % (nbx * nby) / nbx, block % nbx);
+                let bz = if l.zplane > 0 { planes } else { bz };
+                let sx = if self.rows.2 == 4 { 0 } else { Pattern::high(&p.hz, slice) };
+                let e = (within / p.bpe) as u32 ^ Pattern::high(&p.hx, bx) ^ Pattern::high(&p.hy, by) ^ Pattern::high(&p.hz, bz) ^ sx;
+                let (x0, y0, z0) = Pattern::back(&p.inv, e as usize);
+                let (x, y, z) = (bx * p.bw + x0, by * p.bh + y0, bz * p.bd + z0);
+                if x < l.w && y < l.h.max(1) && z < deep && at(x, y, z) == off {
+                    return Some((i as u32, x, y, if self.rows.2 == 4 { z } else { slice }));
+                }
+                continue;
+            }
+            // In a tail (a few thousand elements at most): looked for.
+            for z in 0..deep {
+                for y in 0..l.h.max(1) {
+                    for x in 0..l.w {
+                        if at(x, y, z) == off {
+                            return Some((i as u32, x, y, if self.rows.2 == 4 { z } else { slice }));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The block's size in elements (GetSwizzlePatternInfo).
+    pub fn block(&self) -> (usize, usize, usize) {
+        (self.pattern.bw, self.pattern.bh, self.pattern.bd)
+    }
+
     /// The bytes of a row of level `i` in the console layout: outside the tail, the level's
     /// width in whole blocks; in the tail, its width to the next power of two, at least a
     /// 256-byte block's width (for the layout's row-pitch field; inferred for odd sizes).
@@ -877,6 +942,49 @@ impl Shape {
 pub fn console_size(dim: i32, width: u64, height: u32, arrays: u16, mips: u16, format: u32, layout: u32, samples: u32) -> Option<(u64, u64)> {
     let s = Shape::of(dim, width, height, arrays, mips, format, layout, samples)?;
     Some(((s.slice * s.arrays as usize) as u64, s.pattern.block_bytes() as u64))
+}
+
+/// A texture's console layout from the game's description (its layout word: 0x100 | the
+/// swizzle mode; 0 reads as 4KB_S, as at a streamed texture's description) and subresource
+/// `sub`'s level as a copy that knows its slice. None for what is not read.
+fn subresource(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1, sub: u32) -> Option<(Shape, Level, usize)> {
+    let layout = if d.Layout.0 == 0 { 0x105 } else { d.Layout.0 as u32 };
+    let s = Shape::of(d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0 as u32, layout, d.SampleDesc.Count.max(1))?;
+    let (slice, level) = ((sub / s.mips) as usize, (sub % s.mips) as usize);
+    if slice >= s.arrays as usize {
+        return None;
+    }
+    let l = Level { slice, ..s.levels[level].clone() };
+    let at = slice * s.slice + l.start;
+    Some((s, l, at))
+}
+
+/// Read-backs (a texture the card wrote, copied back into the game's memory, where the game
+/// reads console bytes): subresource `sub` of the texture the game described as `d`, as
+/// linear rows (`pitch` bytes a row of elements, `plane` bytes a plane of a volume: the PC's
+/// copy footprint), written into `console`, the whole texture's bytes in the console layout.
+/// False when its layout is not read or the buffers are too small. Proven both ways against
+/// the kit's XG (CopyIntoSubresource, CopyFromSubresource) in `xg::tests`.
+pub fn rows_to_console(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1, sub: u32, rows: &[u8], pitch: usize, plane: usize, console: &mut [u8]) -> bool {
+    let Some((s, l, at)) = subresource(d, sub) else { return false };
+    let need = (l.d - 1) * plane + (l.h.max(1) - 1) * pitch + l.w * s.pattern.bpe;
+    if rows.len() < need || console.len() < at + l.len {
+        return false;
+    }
+    tile_level(s.pattern, &l, rows, pitch, plane, &mut console[at..at + l.len]);
+    true
+}
+
+/// The other way: subresource `sub` read out of the texture's console bytes `console` as
+/// linear rows into `rows` at those pitches.
+pub fn console_to_rows(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1, sub: u32, console: &[u8], rows: &mut [u8], pitch: usize, plane: usize) -> bool {
+    let Some((s, l, at)) = subresource(d, sub) else { return false };
+    let need = (l.d - 1) * plane + (l.h.max(1) - 1) * pitch + l.w * s.pattern.bpe;
+    if rows.len() < need || console.len() < at + l.len {
+        return false;
+    }
+    detile_level(s.pattern, &l, &console[at..at + l.len], rows, pitch, plane);
+    true
 }
 
 /// Bytes per element of a DXGI format and whether its elements are 4x4 blocks; None for

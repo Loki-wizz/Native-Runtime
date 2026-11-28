@@ -12,6 +12,7 @@ use crate::layout::{self, Level, Shape};
 type Hr = i32;
 const S_OK: Hr = 0;
 const E_INVALIDARG: Hr = 0x8007_0057u32 as i32;
+const E_NOTIMPL: Hr = 0x8000_4001u32 as i32;
 
 static SUGGESTED: host::Counter = host::Counter::new("xg: swizzle modes suggested (4KB_S: the game's streamed textures are all 4KB_S, inferred)");
 static COMPUTERS: host::Counter = host::Counter::new("xg: texture computers made");
@@ -75,17 +76,17 @@ const SLOTS: [*const c_void; 16] = [
     add_ref as *const c_void,
     release as *const c_void,
     get_layout as *const c_void,
-    slot_stop!("xg: texture computer slot +0x18"),
-    slot_stop!("xg: texture computer slot +0x20"),
-    slot_stop!("xg: texture computer slot +0x28"),
+    size_bytes as *const c_void,
+    base_alignment as *const c_void,
+    mip_offset as *const c_void,
     element_offset as *const c_void,
-    slot_stop!("xg: texture computer slot +0x38"),
+    coordinate as *const c_void,
     copy_into as *const c_void,
     copy_level as *const c_void,
     tiling as *const c_void,
-    slot_stop!("xg: texture computer slot +0x58"),
-    slot_stop!("xg: texture computer slot +0x60"),
-    slot_stop!("xg: texture computer slot +0x68"),
+    view_descriptor as *const c_void,
+    is_tiled as *const c_void,
+    pattern_info as *const c_void,
     slot_stop!("xg: texture computer slot +0x70"),
     slot_stop!("xg: texture computer slot +0x78"),
 ];
@@ -132,6 +133,80 @@ extern "system" fn release(p: *mut c_void) -> u32 {
         drop(unsafe { Box::from_raw(p.cast::<Computer>()) });
     }
     left
+}
+
+/// +0x18 (kit xg_xs.h GetResourceSizeBytes): the texture's bytes in the console layout.
+extern "system" fn size_bytes(p: *mut c_void) -> u64 {
+    let s = &unsafe { this(p) }.shape;
+    (s.slice * s.arrays as usize) as u64
+}
+
+/// +0x20 (GetResourceBaseAlignmentBytes): a block's bytes (linear's 256-byte line).
+extern "system" fn base_alignment(p: *mut c_void) -> u64 {
+    unsafe { this(p) }.shape.pattern.block_bytes() as u64
+}
+
+/// +0x28 (GetMipLevelOffsetBytes(plane, level)): the level's offset as the kit gives it
+/// (`Shape::mip_offset`); 0 for a plane or level the texture does not have.
+extern "system" fn mip_offset(p: *mut c_void, plane: u32, mip: u32) -> u64 {
+    let s = &unsafe { this(p) }.shape;
+    if plane != 0 || mip >= s.mips {
+        return 0;
+    }
+    s.mip_offset(mip) as u64
+}
+
+/// +0x38 (GetTexelCoordinate(offset, plane, level, x, y, z or slice, sample out)): the element
+/// whose bytes start at `offset`; E_INVALIDARG for one inside the texture that starts none, or
+/// outside it.
+extern "system" fn coordinate(p: *mut c_void, off: u64, plane: *mut u32, mip: *mut u32, x: *mut u64, y: *mut u32, z: *mut u32, sample: *mut u32) -> Hr {
+    let s = &unsafe { this(p) }.shape;
+    let Some((m, cx, cy, cz)) = usize::try_from(off).ok().and_then(|o| s.coordinate(o)) else { return E_INVALIDARG };
+    // SAFETY: each out pointer is the caller's or null.
+    unsafe {
+        for (out, v) in [(plane, 0u32), (mip, m), (y, cy as u32), (z, cz as u32), (sample, 0)] {
+            if !out.is_null() {
+                *out = v;
+            }
+        }
+        if !x.is_null() {
+            *x = cx as u64;
+        }
+    }
+    S_OK
+}
+
+static VIEW_DESCRIPTORS: host::Counter = host::Counter::new("xg: texture view descriptors asked of a computer (+0x58: not made here, E_NOTIMPL)");
+
+/// +0x58 (GetTextureViewDescriptor(plane, 8 dwords out)): the console's view descriptor of the
+/// texture. ponytail: not made (no run has asked; the game's own views come through gfx's
+/// descriptors): zeros and E_NOTIMPL, counted and the first logged; make it from the kit's
+/// answers if one shows.
+extern "system" fn view_descriptor(p: *mut c_void, plane: u32, out: *mut [u32; 8]) -> Hr {
+    let c = unsafe { this(p) };
+    if VIEW_DESCRIPTORS.hit() == 1 {
+        host::log!("xg: a view descriptor of plane {plane} asked of a computer (format {}, {} levels x {} slices): not made", c.format, c.shape.mips, c.shape.arrays);
+    }
+    if !out.is_null() {
+        unsafe { *out = [0; 8] };
+    }
+    E_NOTIMPL
+}
+
+/// +0x60 (IsTiledResource): false; a description reaches the computer without XG's tiled flag.
+extern "system" fn is_tiled(_p: *mut c_void) -> bool {
+    false
+}
+
+/// +0x68 (GetSwizzlePatternInfo(plane, out)): the block's size in elements; the equation index
+/// is the kit's internal number, not ours (0xffffffff).
+extern "system" fn pattern_info(p: *mut c_void, plane: u32, out: *mut [u32; 4]) -> Hr {
+    if plane != 0 || out.is_null() {
+        return E_INVALIDARG;
+    }
+    let (bw, bh, bd) = unsafe { this(p) }.shape.block();
+    unsafe { *out = [u32::MAX, bw as u32, bh as u32, bd as u32] };
+    S_OK
 }
 
 /// +0x30 (kit xg_xs.h GetTexelElementOffsetBytes): (plane, level, x, y, z or slice, sample,
@@ -504,6 +579,91 @@ mod tests {
         }
     }
 
+    /// Read-backs, both ways against the kit: for every mode the kit makes, 1D/2D/3D, element
+    /// sizes and BC, arrays and mip chains, each subresource's random linear rows written by
+    /// the kit's CopyIntoSubresource (+0x40) and by `layout::rows_to_console` give the same
+    /// console bytes, and the kit's CopyFromSubresource (+0x48) and `layout::console_to_rows`
+    /// read the same rows back out. Skipped without the kit.
+    #[test]
+    fn read_backs_agree_with_the_kits_copies() {
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        let path = std::env::var("VICTORY_KIT_XG").unwrap_or_else(|_| r"C:\Claude\tools\gdkx\2026.10\gxdk\Microsoft GDK\261000\GXDK\bin\Scarlett\xg_xs.dll".into());
+        if !std::path::Path::new(&path).is_file() {
+            eprintln!("SKIPPED: no kit xg_xs.dll at {path}");
+            return;
+        }
+        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let lib = unsafe { LoadLibraryW(windows::core::PCWSTR(wide.as_ptr())) }.unwrap();
+        type Create = unsafe extern "C" fn(*const u32, *mut *mut c_void) -> i32;
+        type Size = unsafe extern "C" fn(*mut c_void) -> u64;
+        type Rel = unsafe extern "C" fn(*mut c_void) -> u32;
+        type Offset = unsafe extern "C" fn(*mut c_void, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
+        type Into = unsafe extern "C" fn(*mut c_void, *mut u8, u32, u32, *const u8, u32, u32) -> i32;
+        type From = unsafe extern "C" fn(*mut c_void, *mut u8, u32, u32, u32, *const u8, u32, u32) -> i32;
+        let get = |n: windows::core::PCSTR| -> Create { unsafe { std::mem::transmute(GetProcAddress(lib, n).unwrap()) } };
+        let makers = [get(windows::core::s!("XGCreateTexture1DComputer")), get(windows::core::s!("XGCreateTexture2DComputer")), get(windows::core::s!("XGCreateTexture3DComputer"))];
+        let shapes: &[(i32, u32, u32, u32, u16)] = &[(2, 300, 1, 2, 4), (3, 100, 37, 1, 4), (3, 200, 120, 2, 5), (3, 64, 64, 6, 7), (4, 40, 24, 9, 4), (4, 32, 32, 36, 1)];
+        let (mut checked, mut bad) = (0, vec![]);
+        for mode in 0u32..32 {
+            for fmt in [61u32, 49, 28, 10, 2, 71, 98] {
+                for &(dim, w, h, d, mips) in shapes {
+                    let (bpe, bc) = layout::element(fmt).unwrap();
+                    if bc && dim == 2 {
+                        continue;
+                    }
+                    let kit_desc: Vec<u32> = match dim {
+                        2 => vec![w, mips as u32, d, fmt, 0, 8, 0, 0, mode, 0],
+                        3 => vec![w, h, mips as u32, d, fmt, 1, 0, 0, 8, 0, 0, mode, 0],
+                        _ => vec![w, h, d, mips as u32, fmt, 0, 8, 0, 0, mode, 0],
+                    };
+                    let mut kit = std::ptr::null_mut();
+                    if unsafe { makers[(dim - 2) as usize](kit_desc.as_ptr(), &mut kit) } < 0 {
+                        continue;
+                    }
+                    if unsafe { (slot::<Offset>(kit, 0x30))(kit, 0, 0, 0, 0, 0, 0, std::ptr::null_mut()) } == u64::MAX {
+                        unsafe { (slot::<Rel>(kit, 0x08))(kit) };
+                        continue;
+                    }
+                    let desc = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION(dim), Width: w as u64, Height: h, DepthOrArraySize: d as u16, MipLevels: mips, Format: DXGI_FORMAT(fmt as i32), SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x100 | mode as i32), ..Default::default() };
+                    let Some(shape) = Shape::of(dim, w as u64, h, d as u16, mips, fmt, 0x100 | mode, 1) else {
+                        unsafe { (slot::<Rel>(kit, 0x08))(kit) };
+                        continue;
+                    };
+                    let size = unsafe { (slot::<Size>(kit, 0x18))(kit) } as usize;
+                    let (mut theirs, mut ours) = (vec![0u8; size], vec![0u8; size]);
+                    let subs = shape.mips * shape.arrays;
+                    for sub in 0..subs {
+                        let l = &shape.levels[(sub % shape.mips) as usize];
+                        let (pitch, plane) = (l.w * bpe + 16, (l.w * bpe + 16) * l.h.max(1));
+                        let rows: Vec<u8> = (0..plane * l.d).map(|i| ((i * 31 + sub as usize * 7) ^ (i >> 8)) as u8).collect();
+                        let hr = unsafe { (slot::<Into>(kit, 0x40))(kit, theirs.as_mut_ptr(), 0, sub, rows.as_ptr(), pitch as u32, plane as u32) };
+                        assert!(hr >= 0, "kit copy into mode {mode} fmt {fmt} {w}x{h}x{d} sub {sub}: {hr:#x}");
+                        assert!(layout::rows_to_console(&desc, sub, &rows, pitch, plane, &mut ours));
+                        let (mut back_k, mut back_o) = (vec![0u8; rows.len()], vec![0u8; rows.len()]);
+                        unsafe { (slot::<From>(kit, 0x48))(kit, back_k.as_mut_ptr(), 0, sub, 0, theirs.as_ptr(), pitch as u32, plane as u32) };
+                        assert!(layout::console_to_rows(&desc, sub, &theirs, &mut back_o, pitch, plane));
+                        // Only the rows' elements: the pitch's padding is no texel.
+                        let same = (0..l.d).all(|z| (0..l.h.max(1)).all(|y| {
+                            let a = z * plane + y * pitch;
+                            back_k[a..a + l.w * bpe] == back_o[a..a + l.w * bpe]
+                        }));
+                        if !same {
+                            bad.push(format!("mode {mode} fmt {fmt} {w}x{h}x{d} levels {mips} sub {sub}: rows read back differ"));
+                        }
+                    }
+                    if theirs != ours {
+                        let at = theirs.iter().zip(&ours).position(|(a, b)| a != b).unwrap();
+                        bad.push(format!("mode {mode} fmt {fmt} {w}x{h}x{d} levels {mips}: console bytes differ first at {at:#x}"));
+                    }
+                    checked += 1;
+                    unsafe { (slot::<Rel>(kit, 0x08))(kit) };
+                }
+            }
+        }
+        eprintln!("read-backs: {checked} textures compared both ways");
+        assert!(checked > 300 && bad.is_empty(), "{checked} compared; {bad:#?}");
+    }
+
     /// A debug probe of the kit (VICTORY_KIT_BITS=dim,w,h,d,fmt,mode): each coordinate bit's
     /// own offset at level 0 (x = 2^i, y = 2^j, z = 2^k), and whether offsets of two bits
     /// together are the XOR of their own (in the block) or their sum.
@@ -637,6 +797,45 @@ mod tests {
                                             break 'levels;
                                         }
                                     }
+                                }
+                            }
+                        }
+                        // The computer's other answers: each level's offset, the block, a few texels
+                        // read back to their coordinates.
+                        type Mip = unsafe extern "C" fn(*mut c_void, u32, u32) -> u64;
+                        type Info = unsafe extern "C" fn(*mut c_void, u32, *mut [u32; 4]) -> i32;
+                        type Coord = unsafe extern "C" fn(*mut c_void, u64, *mut u32, *mut u32, *mut u64, *mut u32, *mut u32, *mut u32) -> i32;
+                        if first.is_none() {
+                            for m in 0..shape.mips {
+                                let (k, o) = (unsafe { (slot::<Mip>(kit, 0x28))(kit, 0, m) }, shape.mip_offset(m) as u64);
+                                if k != o {
+                                    first = Some(format!("{w}x{h}x{d} levels {mips} format {fmt}: level {m}'s offset kit {k:#x}, ours {o:#x}"));
+                                    break;
+                                }
+                            }
+                        }
+                        let mut info = [0u32; 4];
+                        if first.is_none() && unsafe { (slot::<Info>(kit, 0x68))(kit, 0, &mut info) } >= 0 && shape.pattern.bpe > 0 {
+                            let (bw, bh, bd) = shape.block();
+                            // (Linear: the kit's block is one 256-byte line, ours the same.)
+                            if (info[1] as usize, info[2].max(1) as usize, info[3].max(1) as usize) != (bw, bh, bd) {
+                                first = Some(format!("{w}x{h}x{d} format {fmt}: block kit {}x{}x{}, ours {bw}x{bh}x{bd}", info[1], info[2], info[3]));
+                            }
+                        }
+                        if first.is_none() {
+                            let l = &shape.levels[shape.levels.len() - 1];
+                            let probes = [(0usize, 0usize, 0usize, 0u32), (shape.levels[0].w - 1, shape.levels[0].h.max(1) - 1, 0, 0), (l.w - 1, 0, 0, shape.mips - 1)];
+                            for (x, y, z, m) in probes {
+                                let at = unsafe { ko(kit, 0, m, x as u64, y as u32, z as u32, 0, std::ptr::null_mut()) };
+                                let (mut km, mut kx, mut ky, mut kz) = (0u32, 0u64, 0u32, 0u32);
+                                let hr = unsafe { (slot::<Coord>(kit, 0x38))(kit, at, std::ptr::null_mut(), &mut km, &mut kx, &mut ky, &mut kz, std::ptr::null_mut()) };
+                                let ours = shape.coordinate(at as usize);
+                                // (The kit's own answer must read back to the offset: for linear
+                                // chains it does not, its coordinate taking level 0 as first.)
+                                let kit_back = unsafe { ko(kit, 0, km, kx, ky, kz, 0, std::ptr::null_mut()) };
+                                if hr >= 0 && kit_back == at && ours != Some((km, kx as usize, ky as usize, kz as usize)) {
+                                    first = Some(format!("{w}x{h}x{d} levels {mips} format {fmt}: coordinate of {at:#x}: kit level {km} ({kx}, {ky}, {kz}), ours {ours:?}"));
+                                    break;
                                 }
                             }
                         }
