@@ -64,21 +64,30 @@ struct ThreadEntry {
 /// thread's stack to the log (the place each one waits), then the counters. The run goes on; a
 /// stall that ends and comes back reports again. A run that waits names what it waits on.
 unsafe extern "system" fn stall_watch(_: *mut c_void) -> u32 {
-    let (mut last, mut still) = (0u64, 0u32);
+    let (mut last, mut still, mut secs) = (0u64, 0u32, 0u32);
+    // VICTORY_STACKS_AT=<s>,<s>: the same report at those seconds of the run, stalled or not (where
+    // every thread of a game that presents but does not go on is waiting).
+    let at: Vec<u32> = std::env::var("VICTORY_STACKS_AT").ok().map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
     loop {
         Sleep(1000);
+        secs += 1;
         let p = crate::meter::presents();
-        if p != last {
+        let moved = p != last;
+        if moved {
             (last, still) = (p, 0);
-            continue;
+        } else {
+            still += 1;
         }
-        still += 1;
         // After a present: 30 s without the next. Before the first: 150 s (the start-up and the
         // driver's one-time waits take about two minutes).
-        if still != if p == 0 { 150 } else { 30 } {
+        let stalled = !moved && still == if p == 0 { 150 } else { 30 };
+        if stalled {
+            log!("STALL no present for {still} s after present {p}: every thread's stack follows");
+        } else if at.contains(&secs) {
+            log!("STACKS at second {secs} (VICTORY_STACKS_AT), present {p}: every thread's stack follows");
+        } else {
             continue;
         }
-        log!("STALL no present for {still} s after present {p}: every thread's stack follows");
         let (snap, me) = (CreateToolhelp32Snapshot(4, 0), GetCurrentThreadId());
         if snap == 0 || snap == -1 {
             log!("STALL the thread list could not be taken (the system is short of memory?)");
@@ -95,7 +104,7 @@ unsafe extern "system" fn stall_watch(_: *mut c_void) -> u32 {
                 let h = OpenThread(0x1a, 0, e.tid); // suspend/resume, get context, query
                 let mut ctx = Context([0; 1232]);
                 wr(ctx.0.as_mut_ptr() as usize + 0x30, 0x10_000bu32); // CONTEXT_FULL
-                let mut frames = [0usize; 16];
+                let mut frames = [0usize; 28];
                 let mut k = 0;
                 let ok = h != 0 && SuspendThread(h) != u32::MAX && {
                     let ok = GetThreadContext(h, &mut ctx) != 0;
@@ -393,7 +402,7 @@ mod tests {
         let h = unsafe { OpenThread(0x1a, 0, tid) };
         let mut ctx = Context([0; 1232]);
         wr(ctx.0.as_mut_ptr() as usize + 0x30, 0x10_000bu32);
-        let mut frames = [0usize; 16];
+        let mut frames = [0usize; 28];
         let k = unsafe {
             SuspendThread(h);
             GetThreadContext(h, &mut ctx);

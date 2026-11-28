@@ -785,7 +785,8 @@ impl Shader {
             return g;
         }
         let arr = self.m.array(self.lds_dwords, self.t.i32);
-        let g = self.m.global("lds", arr, 3);
+        // (lane G) a geometry program's LDS is the thread's own (`crate::legacy_gs`)
+        let g = if self.geometry.is_some() { self.m.private_global("lds", arr) } else { self.m.global("lds", arr, 3) };
         self.lds = Some(g);
         g
     }

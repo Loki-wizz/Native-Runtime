@@ -992,13 +992,24 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .find(|p| {
             matches!(
                 p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::Gs
             )
         })
         .ok_or(ShaderError::Unsupported {
             offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
+            what: "a container without a vertex, pixel, compute, mesh or geometry program",
         })?;
+    // (lane G) legacy geometry: translated under its setup (`crate::legacy_gs`), the global
+    // table's one load made its constant
+    if native.stage == HwStage::Gs {
+        match crate::legacy_gs::setup() {
+            None => {
+                let g = crate::legacy_gs::Setup::of(&c, &native.code)?;
+                return crate::legacy_gs::with_setup(g, || translate_plain(container));
+            }
+            Some(g) => native.code = g.rewrite(&native.code)?,
+        }
+    }
     let hash = crate::name_hash(container);
     let listed = if NATIVE_OFF_HERE.get() >= 2 { Some(false) } else { native_listed(&hash) };
     let _native_here = NativeHere(NATIVE_HERE.replace(listed));
@@ -1082,7 +1093,25 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let st = st?;
     let r = with_program_hash(&hash, || emit(&c, &native, &p, &st, &io, &res));
     LOOP_CAPPED.set(was_capped);
-    r
+    // A host whose waves are at most 32 lanes refuses `WaveSize(64)` at pipeline creation
+    // (NVIDIA: error 622): a program every form left at 64 lanes is a miss by name instead
+    // (CS_AlphTransmissionPrefilterMip and six more: groups of 128 to 1024 with LDS shared over
+    // 32 lanes and cross-half lane code; `VICTORY_WAVE_WHY=1` says why).
+    match r {
+        Ok(h) if lower::host_max_wave() == 32 && wave_size_of(&h.dxil) == Some(64) => Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "a wave64 program with no 32-lane form (the host's waves are 32 lanes)",
+        }),
+        r => r,
+    }
+}
+
+/// The wave size a translated container requires (its PSV0 minimum, where it names one).
+fn wave_size_of(dxil: &[u8]) -> Option<u32> {
+    let c = Container::parse(dxil).ok()?;
+    let psv = c.part(FourCC::PSV0)?.data;
+    let min = u32::from_le_bytes(psv.get(4 + 16..4 + 20)?.try_into().ok()?);
+    (min != 0).then_some(min)
 }
 
 thread_local! {
@@ -1693,6 +1722,24 @@ pub fn emit(
                 }
             }
         }
+        // Lane H: and two console lanes per host lane, whatever `VICTORY_WAVE_TWO_PER_LANE` says
+        // (exact), on the program and its forms without skips: the only other outcome here is
+        // a wave size of 64, which a 32-lane card refuses (error 622: the pass does not run).
+        // Groups of several console waves reach this point (the forms above take one wave).
+        // (the program itself only where no level tried it already)
+        {
+            let deep = ir::without_skips(p, true);
+            let tries = [(level == 0).then_some(p), forms[1].1.as_ref().map(|f| &f.0), deep.as_ref()];
+            for (k, q) in tries.into_iter().enumerate() {
+                let Some(q) = q else { continue };
+                let again = two_per_lane_try(c, native, q);
+                report(["two lanes per host lane (last resort)", "two lanes per host lane (last resort), without skips", "two lanes per host lane (last resort), without skips, scalars followed"][k], &again);
+                if done(&again) {
+                    return again.map(|(shader, _)| shader);
+                }
+                lower::take_needs();
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
@@ -1833,6 +1880,9 @@ fn widen(
         // a hard cap on its widening, refused by name, so a program it cannot take costs a
         // bounded amount of work.
         if lower::group_lanes_on() && (wide.len() + more.len() > GROUP_WIDE_CAP || p.blocks.len() > GROUP_BLOCK_CAP) {
+            if why {
+                eprintln!("WAVE64-GROUP over its cap: {} + {} branches wave-wide, {} blocks", wide.len(), more.len(), p.blocks.len());
+            }
             return Err(ShaderError::Unsupported { offset: 0, what: "the group form: more branches wave-wide than its cap" });
         }
         if why && lower::group_lanes_on() {

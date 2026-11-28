@@ -433,3 +433,89 @@ fn every_mesh_program_makes_a_valid_compute_twin() {
     }
     eprintln!("compute twins: {ok} valid; not: {why:#?}");
 }
+
+/// A legacy geometry program (hand-made, as the console's are laid out: X-677) that reads each
+/// input vertex's position and TEXCOORD0 from the ESGS region at its v0/v1 offset and writes
+/// them to GSVS vertex e, emitting three times; `skew` reads TEXCOORD one dword off.
+fn passing_gs(skew: u32) -> HostShader {
+    let ds_read2 = |dst: u32, addr: u32, o0: u32, o1: u32| [0xD8DC_0000 | o1 << 8 | o0, dst << 24 | addr];
+    let ds_write2 = |addr: u32, d0: u32, d1: u32, o0: u32, o1: u32| [0xD838_0000 | o1 << 8 | o0, d1 << 16 | d0 << 8 | addr];
+    let mut w = vec![
+        0xF400_0000, 0xFA00_00B8, // s_load_dword s0, s[0:1], 0xb8 (global-table dword 46)
+        0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+        0x8F00_8800,              // s_lshl_b32 s0, s0, 8
+        0x8100_0200,              // s_add_i32 s0, s0, s2: GSVS base
+        0xD765_0002, 0x0001_00C1, // v_mbcnt_lo_u32_b32 v2, -1, 0
+        0xD766_0002, 0x0002_04C1, // v_mbcnt_hi_u32_b32 v2, -1, v2
+        0x1606_04FF, 96,          // v_mul_u32_u24 v3, 96, v2: 3 vertices x 2 rows x 16 bytes a lane
+        0x4A18_0600,              // v_add_nc_u32 v12, s0, v3
+        0x3408_0082,              // v_lshlrev_b32 v4, 2, v0
+        0x3608_08FF, 0x3_FFFC,    // v_and_b32 v4, 0x3fffc, v4: vertex 0
+        0x2C0A_0090,              // v_lshrrev_b32 v5, 16, v0
+        0x340A_0A82,              // v_lshlrev_b32 v5, 2, v5: vertex 1
+        0x340C_0282,              // v_lshlrev_b32 v6, 2, v1
+        0x360C_0CFF, 0x3_FFFC,    // v_and_b32 v6, 0x3fffc, v6: vertex 2
+    ];
+    for (k, a) in [4u32, 5, 6].into_iter().enumerate() {
+        let k = k as u32;
+        w.extend(ds_read2(8, a, 0, 1));
+        w.extend(ds_read2(10, a, 2, 3));
+        w.extend(ds_read2(14, a, 4 + skew, 5 + skew));
+        w.extend(ds_read2(16, a, 6 + skew, 7 + skew));
+        w.push(0xBF8C_C07F);
+        w.extend(ds_write2(12, 8, 9, 8 * k, 8 * k + 1));
+        w.extend(ds_write2(12, 10, 11, 8 * k + 2, 8 * k + 3));
+        w.extend(ds_write2(12, 14, 15, 8 * k + 4, 8 * k + 5));
+        w.extend(ds_write2(12, 16, 17, 8 * k + 6, 8 * k + 7));
+        w.push(0xBF8C_C07F);
+        w.push(0xBF90_0022); // s_sendmsg emit, stream 0
+    }
+    w.extend([0xBF90_0012, 0xBF90_0003, 0xBF81_0000]); // cut, done, s_endpgm
+    let native = NativeProgram {
+        stage: HwStage::Gs,
+        wave64: true,
+        vgprs: 18,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::None,
+        code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let pos = SigElement { interp: 4, ..element("SV_Position", 3, 0xF) };
+    let coord = SigElement { interp: 2, row: Some(1), ..element("TEXCOORD", 0, 0xF) };
+    let isg1 = container::signature(&[element("SV_Position", 3, 0xF), SigElement { row: Some(1), ..element("TEXCOORD", 0, 0xF) }], true);
+    let osg1 = container::signature(&[pos, coord], false);
+    let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+    let c = Container::parse(&bytes).unwrap();
+    let g = crate::legacy_gs::Setup::of(&c, &native.code).unwrap();
+    assert_eq!((g.es_stride, g.esgs_units, g.out_rows, g.max_vertices), (8, 1, 2, 3));
+    let mut native = native;
+    native.code = g.rewrite(&native.code).unwrap();
+    crate::legacy_gs::with_setup(g, || lower(&native, &c)).unwrap()
+}
+
+/// The legacy geometry form passes its triangle through as the console's GS does: drawn
+/// vertex -> geometry -> pixel on WARP, every texel is the one drawn without it; reading
+/// TEXCOORD one dword off changes them (the check can fail).
+#[test]
+fn a_legacy_geometry_program_passes_its_triangle_through_on_warp() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (vs, ps) = super::rect::tests::pass_through();
+    let host = Host::new(true).unwrap();
+    let root = host.root_signature(&vs, &ps).unwrap();
+    let vertex = |(x, y): (f32, f32)| [x, y, 0.5, 1.0, x * 0.5, y * 0.25, 0.75, 1.0];
+    let vertices = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0)].map(vertex).concat();
+    let draw = |gs: Option<&[u8]>| {
+        let pso = host.pipeline_with_gs(&root, &vs.dxil, gs, &ps.dxil).unwrap();
+        let d = Draw { roots: Vec::new(), textures: &[], samplers: &[], vertices: &vertices, stride: 32, size: (8, 8), mesh_groups: 0 };
+        host.draw(&root, &pso, &d).unwrap()
+    };
+    let plain = draw(None);
+    let lit = plain.iter().filter(|t| t[3] != 0.0).count();
+    assert!(lit > 20, "{lit} texels drawn");
+    let gs = passing_gs(0);
+    if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+        v.validate(&mut gs.dxil.clone()).unwrap();
+    }
+    assert_eq!(draw(Some(&gs.dxil)), plain);
+    assert_ne!(draw(Some(&passing_gs(1).dxil)), plain);
+}
