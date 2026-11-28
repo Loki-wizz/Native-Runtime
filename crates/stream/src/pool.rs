@@ -327,9 +327,9 @@ impl Pool {
     /// Every 4 KiB block of the span is in the GPU view and has its bytes.
     pub fn complete(&self, gpu: u64, len: u64) -> bool {
         let (lo, hi) = (gpu - self.gpu_base, gpu - self.gpu_base + len);
+        // A span past the window's tiles is not complete (never sent).
         (lo / BLOCK..hi.div_ceil(BLOCK)).all(|b| {
-            let t = self.tiles[(b * BLOCK / TILE) as usize];
-            t.gpu && t.arrived >> (b % (TILE / BLOCK)) & 1 != 0
+            self.tiles.get((b * BLOCK / TILE) as usize).is_some_and(|t| t.gpu && t.arrived >> (b % (TILE / BLOCK)) & 1 != 0)
         })
     }
 
