@@ -34,6 +34,8 @@ use tree::*;
 mod stage;
 use stage::*;
 mod prelude;
+// Lane F: walk regions as ray queries.
+mod rt;
 /// Lane G: descriptor forms built in scalar registers (G13).
 mod views;
 use prelude::*;

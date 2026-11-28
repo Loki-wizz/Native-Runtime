@@ -349,6 +349,7 @@ fn walk_queries(g: &mut Gpu, want: &[Option<(f32, u32, u32)>], vbs: &[u64]) {
         geometry: Some(V + 10),
         primitive: Some(V + 9),
         bary: Some([V + 11, V + 12]),
+    far: None,
     };
     let run = |g: &mut Gpu, r: &Region| Query::new(g, &rays(), &walk_shader(r)).run(g, T);
     agree(&run(g, &region(Mask::Known(0xd5), Hit::Closest)), want, vbs);
@@ -689,3 +690,107 @@ fn build_refit_compact_rehydrate_and_query_agree_with_the_processor() {
     drop(game);
 }
 
+
+// ---- the far-keeping walk (the far-keeping tracers' candidate rule) as a ray query ----
+
+const FA: u64 = DEST + 0x60_0000;
+const FB: u64 = DEST + 0x70_0000;
+const FT: u64 = DEST + 0x80_0000;
+const FT2: u64 = DEST + 0x90_0000;
+
+/// The emitted region with a far register: per ray (hit, committed t, far) as f32 bits, far
+/// starting at 10000.0 as the tracers' set-up starts it.
+fn far_shader(region: &shader::walks::Region) -> String {
+    format!(
+        r#"
+RaytracingAccelerationStructure WALK_TLAS : register(t0);
+ByteAddressBuffer rays : register(t1);
+RWByteAddressBuffer outp : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {{
+    uint i = id.x;
+    uint3 o = rays.Load3(i * 32);
+    uint3 d = rays.Load3(i * 32 + 16);
+    uint v0 = o.x, v1 = o.y, v2 = o.z, v3 = d.x, v4 = d.y, v5 = d.z, v6 = asuint(10000.0f), v13 = asuint(10000.0f);
+    uint v7 = 7;
+{}
+    outp.Store4(i * 32, uint4(v7, v6, v13, 0));
+}}
+"#,
+        shader::walks::emit(region, None)
+    )
+}
+
+impl Query {
+    /// Per ray, the first four words the shader stored.
+    fn raw(&self, g: &mut Gpu, tlas_key: u64) -> Vec<[u32; 4]> {
+        unsafe {
+            g.list.SetComputeRootSignature(&self.root);
+            g.list.SetPipelineState(&self.pso);
+            g.list.SetComputeRootShaderResourceView(0, rt::structure(tlas_key).unwrap());
+            g.list.SetComputeRootShaderResourceView(1, self.rays);
+            g.list.SetComputeRootUnorderedAccessView(2, self.out.0);
+            g.list.Dispatch(1, 1, 1);
+            g.submit();
+            std::slice::from_raw_parts(self.out.1 as *const [u32; 8], 64).iter().map(|r| [r[0], r[1], r[2], r[3]]).collect()
+        }
+    }
+}
+
+/// One opaque quad at z 5; then a non-opaque quad at z 2 in front of it, once in each winding.
+/// Facing the ray, the near quad is never committed and its distance is the far value; facing
+/// away, it is committed. The two windings must give the two outcomes, one each.
+#[test]
+fn the_far_rule_runs_as_a_ray_query() {
+    use shader::walks::{Hit, Mask, Region};
+    const V: u32 = 256;
+    let _l = LOCK.lock().unwrap();
+    let mut g = Gpu::new();
+    let game = Game::new(&g);
+    let region = Region { mask: Mask::Known(0xff), hit: Hit::Closest, origin: [V, V + 1, V + 2], dir: [V + 3, V + 4, V + 5], tmin: None, tmax: V + 6, flags: None, hit_out: Some(V + 7), instance: None, geometry: None, primitive: None, bary: None, far: Some(V + 13) };
+    let q = Query::new(&mut g, &rays(), &far_shader(&region));
+    let wall = quad(0.);
+    let (gw, _) = geometry(&mut g, &wall);
+    let gw = [gw];
+    let near_ccw = quad(0.);
+    let near_cw = Mesh { v: near_ccw.v.clone(), i: Some(vec![0, 2, 1, 0, 3, 2]) };
+    let mut scene = |g: &mut Gpu, near: Option<&Mesh>, blas: u64, tlas: u64| {
+        let mut inst = vec![instance_desc(FA, [0., 0., 5.], 0)];
+        let mut b = vec![batched(FA, 0, blas_inputs(&gw, 0), &[])];
+        let gn;
+        if let Some(m) = near {
+            let (mut d, _) = geometry(g, m);
+            d.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
+            gn = [d];
+            b.push(batched(blas, 0, blas_inputs(&gn, 0), &[]));
+            inst.push(instance_desc(blas, [0., 0., 2.], 1));
+        }
+        let (ig, _) = g.game_buffer(&bytes(&inst), 0);
+        b.push(batched(tlas, 0, tlas_inputs(ig, inst.len() as u32), &[]));
+        game.build(g, &b);
+        g.submit();
+        q.raw(g, tlas)
+    };
+    let on = |k: usize| rays()[k].0[0].abs() < 1. && rays()[k].0[1].abs() < 1.;
+    let f = |x: u32| f32::from_bits(x);
+    let alone = scene(&mut g, None, 0, FT);
+    let both: Vec<Vec<[u32; 4]>> = [&near_ccw, &near_cw].iter().zip([(FB, FT2), (FB + 0x8_0000, FT2 + 0x8_0000)]).map(|(m, (b, t))| scene(&mut g, Some(m), b, t)).collect();
+    let mut kept = [0usize; 2];
+    let mut n = 0;
+    for k in (0..64).filter(|&k| on(k)) {
+        n += 1;
+        assert!(alone[k][0] == 1 && (f(alone[k][1]) - 5.).abs() < 1e-4 && f(alone[k][2]) == 10000., "ray {k} alone: {:?}", alone[k]);
+        for (w, r) in both.iter().enumerate() {
+            let r = r[k];
+            assert_eq!(r[0], 1, "ray {k} winding {w}: a hit");
+            if (f(r[1]) - 5.).abs() < 1e-4 && (f(r[2]) - 2.).abs() < 1e-4 {
+                kept[w] += 1; // the near quad faced the ray: far 2, wall committed
+            } else {
+                assert!((f(r[1]) - 2.).abs() < 1e-4 && f(r[2]) == 10000., "ray {k} winding {w}: {r:?}");
+            }
+        }
+    }
+    assert!(n >= 4, "rays on the quads: {n}");
+    assert!((kept[0] == n && kept[1] == 0) || (kept[0] == 0 && kept[1] == n), "one winding faces the ray on every ray, the other on none: {kept:?} of {n}");
+    eprintln!("far rule ok on {n} rays: facing kept as far {kept:?}, facing away committed");
+}
