@@ -2007,12 +2007,44 @@ fn world(timing: bool) {
     compute_binds(0);
     set(52, 1100);
     call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, ab, 0, cb, 0);
+    // The same from a buffer gfx does not track the state of (gate5v's ERROR 538: the write-only
+    // pool's opened buffer, a window of a home, resting in the common state), copied into and
+    // executed from in the same list.
+    // Made in the common state (slot 27), its tracked state then dropped: what mem's pool buffer is to gfx.
+    let pool = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf(65536, uav), D3D12_RESOURCE_STATE_COMMON);
+    pre(pool).legacy.store(0, Relaxed);
+    assert!(legacy_state(pool).is_none());
+    let back = COPY_DEST_BACK.get();
+    call!(list, 15, fn(P, u64, P, u64, u64), pool, 0x100, args, 48, 12);
+    set(56, 1200);
+    call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, pool, 0x100, std::ptr::null_mut(), 0);
+    assert!(COPY_DEST_BACK.get() > back, "back to the common state after the copy into it");
     call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)].as_ptr());
     call!(list, 86, fn(P, P, u32), rb_out, out, 0);
     submit(4);
     wait(4);
     assert_eq!(indirect::ARGUMENT_STATES.get(), moved + 2, "the argument and the count buffer");
-    assert_eq!(read(rb_out, 64)[52..56], [1100, 1101, 1102, 1103], "dispatched from the copied records");
+    assert_eq!(read(rb_out, 64)[52..60], [1100, 1101, 1102, 1103, 1200, 1201, 1202, 1203], "dispatched from the copied records");
+
+    // ERROR 1334's class: a texture's creation layout is its recorded layout until its first
+    // barrier, on every creation path (slot 27 by its legacy state, 127 by layout; slot 133's in
+    // a placeholder area, which these tests have none of).
+    let color = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Flags: D3D12_RESOURCE_FLAG_NONE, ..depth_desc };
+    let made_rt = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..color }, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    assert_eq!(texture_layout(made_rt), Some(D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32));
+    let made_srv = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &color, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    assert_eq!(texture_layout(made_srv), Some(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32));
+    let uav_tex = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R32_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+    };
+    let ua = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0;
+    let mut made3: P = std::ptr::null_mut();
+    let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    assert!(call!(dev, 127, fn(*const D3D12_HEAP_PROPERTIES, D3D12_HEAP_FLAGS, *const D3D12_RESOURCE_DESC1, i32, *const c_void, P, u32, *const c_void, *const GUID, *mut P) -> HRESULT,
+        &props, D3D12_HEAP_FLAG_NONE, &uav_tex, ua, std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null(), &NO_IID, &mut made3).is_ok());
+    assert_eq!(texture_layout(made3), Some(ua as u32));
+
 
     // Device slots 18 and 19: buffer views past their buffer's end, gate5g's shapes (the console
     // reads 0 there; the PC refused them, error 31): one wholly past (null), one partly (cut).
@@ -2290,7 +2322,12 @@ fn world(timing: bool) {
     for (k, b) in kinds.iter().zip(&before) {
         assert!(k.get() > *b, "named: {}", k.name);
     }
-    // Cached: the same pipeline with the same bindings is not checked again.
+    // Cached: a pipeline's shape of bindings is checked its first four draws, then no more (the
+    // table moved, as the ring moves it each draw).
+    for _ in 0..3 {
+        engine::before_draw(&mut st, &rs, &l);
+    }
+    st.table(2, (ring + 32 * 120) as u64);
     let again: Vec<u64> = kinds.iter().map(|k| k.get()).collect();
     engine::before_draw(&mut st, &rs, &l);
     assert_eq!(kinds.iter().map(|k| k.get()).collect::<Vec<_>>(), again);
