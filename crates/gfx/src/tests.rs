@@ -675,6 +675,24 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     }
 }
 
+/// The unversioned serializer gives a blob the device-free deserializer reads as 1.0, and the
+/// device id export holds the id.
+#[test]
+fn the_unversioned_serializer_and_the_device_id() {
+    let find = |n: &str| exports().iter().find(|e| e.name == n).unwrap().addr;
+    let ser: unsafe extern "system" fn(*const D3D12_ROOT_SIGNATURE_DESC, D3D_ROOT_SIGNATURE_VERSION, *mut Option<ID3DBlob>, *mut Option<ID3DBlob>) -> HRESULT = unsafe { transmute(find("D3D12SerializeRootSignature")) };
+    let d = D3D12_ROOT_SIGNATURE_DESC { Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, ..Default::default() };
+    let mut blob: Option<ID3DBlob> = None;
+    assert!(unsafe { ser(&d, D3D_ROOT_SIGNATURE_VERSION_1_0, &mut blob, std::ptr::null_mut()) }.is_ok());
+    let blob = blob.unwrap();
+    let mut de: Option<ID3D12RootSignatureDeserializer> = None;
+    unsafe { D3D12CreateRootSignatureDeserializer(blob.GetBufferPointer(), blob.GetBufferSize(), &ID3D12RootSignatureDeserializer::IID, &mut de as *mut _ as *mut *mut c_void) }.unwrap();
+    let back = unsafe { &*de.unwrap().GetRootSignatureDesc() };
+    assert!(back.Flags.contains(d.Flags), "the game's flags kept (gfx adds its own)");
+    assert!(unsafe { ser(std::ptr::null(), D3D_ROOT_SIGNATURE_VERSION_1_0, &mut None, std::ptr::null_mut()) }.is_err());
+    assert_eq!(unsafe { *(find("IID_ID3D12Device") as *const GUID) }, ID3D12Device::IID);
+}
+
 #[test]
 fn every_unwritten_slot_is_a_distinct_named_stop() {
     let t = unsafe { std::slice::from_raw_parts(table(Kind::List), SLOTS) };
@@ -1069,4 +1087,19 @@ fn d3d_errors_are_a_ledger_and_the_run_goes_on() {
     assert!(rows("Device removal").is_empty(), "the bad calls removed the device");
     // Addresses, numbers and quoted names vary between instances of one message.
     assert_eq!(d3d_ledger::normalise("Resource 0x1F84DCD000 slice 12 named 'game list 4'"), d3d_ledger::normalise("Resource 0x2a slice 7 named 'x'"));
+}
+
+#[test]
+fn engine_buffer_views_keep_the_titles_form_on_their_line() {
+    // structured, stride 24: on its line, and past what the buffer holds
+    assert_eq!(title_first(48, 1000, 24, 10, false), Some(2));
+    assert_eq!(title_first(40, 1000, 24, 10, false), None);
+    assert_eq!(title_first(48, 200, 24, 10, false), None);
+    // raw: 16-byte line, first element in 4-byte units
+    assert_eq!(title_first(32, u64::MAX, 4, 8, true), Some(8));
+    assert_eq!(title_first(36, u64::MAX, 4, 8, true), None);
+    // the console's views carry a format and a stride: typed where they agree, else structured
+    assert_eq!(title_buffer_form(DXGI_FORMAT_R8G8B8A8_UNORM, 4), (DXGI_FORMAT_R8G8B8A8_UNORM, 0));
+    assert_eq!(title_buffer_form(DXGI_FORMAT_R8G8B8A8_UNORM, 16), (DXGI_FORMAT_UNKNOWN, 16));
+    assert_eq!(title_buffer_form(DXGI_FORMAT_UNKNOWN, 24), (DXGI_FORMAT_UNKNOWN, 24));
 }

@@ -1203,6 +1203,14 @@ impl Host {
         d: &Dispatch,
     ) -> Result<Vec<Vec<u32>>, String> {
         let dev = &self.device;
+        // xlate: tests run in parallel and every WARP host is the process's one WARP device, so a
+        // dispatch's work and readback run one at a time there (an intermittent extra page mark
+        // in intersect_tests' root-UAV test, about 1 run in 4, with the tests in parallel).
+        #[cfg(test)]
+        let _one = {
+            static WARP_ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            WARP_ONE.lock().unwrap_or_else(|e| e.into_inner())
+        };
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
         // stay alive until the fence says the GPU is done.
         unsafe {
