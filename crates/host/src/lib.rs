@@ -29,6 +29,7 @@ pub use overlay::place_game_window;
 mod pe;
 pub mod stills;
 mod timer;
+pub mod waits;
 
 /// One console-only import answered by a crate of ours.
 pub struct Export {
