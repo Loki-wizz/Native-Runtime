@@ -657,9 +657,12 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
     };
     let (dim, dmask, unrm, r128) = (i.f(5, 3), i.f(11, 8), i.f(12, 12) == 1, i.f(15, 15) == 1);
     let a16 = i.f(62, 62) == 1;
+    // 2D array (DIM 5): image_load only, address x, y, slice (table 42); the T#'s DEPTH is the
+    // last array slice (table 45). inferred: slices are stored one after another, as 3D's.
     let three = dim == 2;
-    if !(dim == 1 || three && !r128 && !gather) || i.f(16, 16) == 1 || i.f(17, 17) == 1 || a16 && (!load || three || i.f(2, 1) > 0) || i.f(63, 63) == 1 {
-        return refuse(format!("dimension {dim} (2D, or 3D with a 256-bit T#), or TFE, LWE, A16 (but a 2D image_load's) or D16"));
+    let array = dim == 5;
+    if !(dim == 1 || (three || array && load) && !r128 && !gather) || i.f(16, 16) == 1 || i.f(17, 17) == 1 || a16 && (!load || three || i.f(2, 1) > 0) || i.f(63, 63) == 1 {
+        return refuse(format!("dimension {dim} (2D, or 3D or a 2D-array load with a 256-bit T#), or TFE, LWE, A16 (but a 2D image_load's) or D16"));
     }
     if gather && dmask.count_ones() != 1 {
         return refuse(format!("a gather with DMASK {dmask:#x}"));
@@ -684,7 +687,10 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
     let height = (tq2 >> 14 & 0xffff) + 1;
     let dst_sel = [0, 3, 6, 9].map(|k| (tq2 >> (32 + k) & 7) as u32);
     let (base_level, last_level, sw_mode) = (tq2 >> 44 & 0xf, tq2 >> 48 & 0xf, tq2 >> 52 & 0x1f);
-    let depth = if three { (t(4) & 0x1fff) + 1 } else { 1 };
+    let depth = if three || array { (t(4) & 0x1fff) + 1 } else { 1 };
+    if array && t(4) >> 16 & 0x1fff != 0 {
+        return refuse("a 2D array view with a base array slice other than 0");
+    }
     if sw_mode != 0 || base_level != 0 {
         return refuse(format!("surface SW mode {sw_mode} or base level {base_level} (only linear, level 0)"));
     }
@@ -743,7 +749,7 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
         };
         let (x, y, z) = if load {
             let (x, y) = if a16 { let v = w.v[addr[0]][lane]; (v & 0xffff, v >> 16) } else { (w.v[addr[0]][lane], w.v[addr[1]][lane]) };
-            let z = if three { w.v[addr[2]][lane] } else { 0 };
+            let z = if three || array { w.v[addr[2]][lane] } else { 0 };
             // inferred: the guide gives no value for an address past the surface; it reads 0 in
             // every component, D3D's rule for an out-of-bounds Load (the HLSL side's).
             if x as u64 >= width || y as u64 >= height || z as u64 >= depth {

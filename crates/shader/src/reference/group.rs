@@ -605,8 +605,10 @@ fn image_store(w: &mut Wave, i: &Inst, name: &str, mem: &mut Memory) -> Result<(
         return refuse("not executed yet");
     }
     let (dmask, dim, r128, a16, d16) = (i.f(11, 8), i.f(5, 3), i.f(15, 15) == 1, i.f(62, 62) == 1, i.f(63, 63) == 1);
-    if dim > 2 || dim == 2 && r128 || i.f(2, 1) > 0 {
-        return refuse(format!("an image store of dimension {dim} (1D, 2D, or 3D with a 256-bit T#), or an NSA address"));
+    // DIM 5, a 2D array: x, y, slice, the slices stored as 3D's (inferred, as `super::mimg`).
+    let layered = dim == 2 || dim == 5;
+    if !(dim <= 2 || dim == 5) || layered && r128 || i.f(2, 1) > 0 {
+        return refuse(format!("an image store of dimension {dim} (1D, 2D, or 3D or a 2D array with a 256-bit T#), or an NSA address"));
     }
     let (vaddr, vdata, srsrc) = (i.f(39, 32) as usize, i.f(47, 40) as usize, i.f(52, 48) * 4);
     let t = |k: u32| w.s[(srsrc + k) as usize] as u64;
@@ -615,7 +617,10 @@ fn image_store(w: &mut Wave, i: &Inst, name: &str, mem: &mut Memory) -> Result<(
     let fcode = (q0 >> 52 & 0x1ff) as u32;
     let width = (q0 >> 62 | (q1 & 0x3fff) << 2) + 1;
     let height = if dim == 0 { 1 } else { (q1 >> 14 & 0xffff) + 1 };
-    let depth = if dim == 2 { (t(4) & 0x1fff) + 1 } else { 1 };
+    let depth = if layered { (t(4) & 0x1fff) + 1 } else { 1 };
+    if dim == 5 && t(4) >> 16 & 0x1fff != 0 {
+        return refuse("a 2D array view with a base array slice other than 0");
+    }
     let (base_level, sw_mode) = (q1 >> 44 & 0xf, q1 >> 52 & 0x1f);
     if sw_mode != 0 || base_level != 0 {
         return refuse(format!("an image store to SW mode {sw_mode} or base level {base_level} (only linear, level 0)"));
@@ -628,7 +633,7 @@ fn image_store(w: &mut Wave, i: &Inst, name: &str, mem: &mut Memory) -> Result<(
     let exec = w.exec();
     for lane in (0..w.lanes as usize).filter(|l| exec >> l & 1 == 1) {
         let addr = |k: usize| if a16 { w.v[vaddr + k / 2][lane] >> (k % 2 * 16) & 0xffff } else { w.v[vaddr + k][lane] } as u64;
-        let (x, y, z) = (addr(0), if dim >= 1 { addr(1) } else { 0 }, if dim == 2 { addr(2) } else { 0 });
+        let (x, y, z) = (addr(0), if dim >= 1 { addr(1) } else { 0 }, if layered { addr(2) } else { 0 });
         if x >= width || y >= height || z >= depth {
             continue;
         }

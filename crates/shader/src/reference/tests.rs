@@ -613,3 +613,22 @@ fn gather4_returns_one_component_of_the_footprints_four_texels_in_gather_order()
     let got: Vec<u32> = (10..14).map(|v| d.wave.v[v][0]).collect();
     assert_eq!(got, [55, 56, 52, 51], "(x0, y1), (x1, y1), (x1, y0), (x0, y0), green");
 }
+
+#[test]
+fn a_2d_array_load_reads_its_slice() {
+    let mut p = vec![];
+    p.extend(mimg256("image_load", 1, 5, 10, 0)); // v10 = texel (v0, v1) of slice v2
+    p.push(sopp("s_endpgm", 0));
+    let mut w = Wave::new(32);
+    // 2 x 1 texels, 3 slices (DEPTH = last slice 2), format 20 (32_UINT); type 13 (2D array).
+    w.s[8..16].copy_from_slice(&tsharp(0x8000, 20, 2, 1, 3, 13));
+    let mut mem = Memory::default();
+    mem.map(0x8000, (0..6u32).flat_map(|t| (100 + t).to_le_bytes()).collect());
+    (w.v[0][0], w.v[1][0], w.v[2][0], w.v[0][1], w.v[1][1], w.v[2][1]) = (1, 0, 2, 0, 0, 3);
+    w.set_mask(EXEC, 3);
+    let mut words = p.clone();
+    words.push(isa::S_CODE_END);
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let d = run(&code, w, &mem, 100).unwrap();
+    assert_eq!((d.wave.v[10][0], d.wave.v[10][1]), (105, 0), "slice 2, texel 1; slice 3 is past the array");
+}
