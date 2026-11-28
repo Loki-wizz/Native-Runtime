@@ -1353,12 +1353,11 @@ unsafe extern "system" fn create_file_w(p: *const u16, access: u32, share: u32, 
     }
     let h = CreateFileW(arg(p, &pc), access, share, sa, disp, flags, tmpl);
     file_log(&format!("CreateFileW(access {access:#x}, disposition {disp})"), &pc, h != -1);
-    if crate::archlog::on() {
-        let err = GetLastError();
-        let path = String::from_utf16_lossy(&pc[..pc.len().saturating_sub(1)]);
-        crate::archlog::open(&format!("file (CreateFileW flags {flags:#x})"), &path, h as usize, h != -1, err);
-        SetLastError(err);
-    }
+    let err = GetLastError();
+    let path = String::from_utf16_lossy(&pc[..pc.len().saturating_sub(1)]);
+    crate::archlog::first_open("CreateFileW", &path, h != -1, err);
+    crate::archlog::open(&format!("file (CreateFileW flags {flags:#x})"), &path, h as usize, h != -1, err);
+    SetLastError(err);
     h
 }
 

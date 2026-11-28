@@ -249,12 +249,14 @@ extern "system" fn open_file(_this: *mut c_void, path: *const u16, riid: *const 
             unsafe { *out = make(file_vt(), DsFile { file, path: p.to_string_lossy().into_owned(), id: u64::from(NEXT_ID.fetch_add(1, Ordering::Relaxed)), bvh }) };
             // Lane A's archive record (VICTORY_ARCHIVE_LOG=1; .rpf paths only): the file object
             // the game passes as a request's source is the handle.
+            host::archlog::first_open("DirectStorage OpenFile", &p.to_string_lossy(), true, 0);
             host::archlog::open("dstorage", &p.to_string_lossy(), unsafe { *out } as usize, true, 0);
             S_OK
         }
         Err(e) => {
             host::log!("stream: DirectStorage OpenFile {}: {e}", p.display());
             let hr = e.raw_os_error().map_or(E_FAIL, |c| (0x8007_0000u32 | (c as u32 & 0xffff)) as i32);
+            host::archlog::first_open("DirectStorage OpenFile", &p.to_string_lossy(), false, hr as u32);
             host::archlog::open("dstorage", &p.to_string_lossy(), 0, false, hr as u32);
             hr
         }

@@ -38,6 +38,23 @@ pub fn name(handle: usize) -> Option<String> {
     handles().lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned()
 }
 
+/// Every distinct file the game opens, once, in every run (no switch): `file opened: <s since
+/// launch> s, present <n>, via <how>: <path>` (or `file open failed ... error <e>`), the list a
+/// reference run's "dstorage: file opened" lines are compared with. A set lookup per open.
+pub fn first_open(via: &str, path: &str, ok: bool, err: u32) {
+    static SEEN: Mutex<Option<std::collections::HashSet<(String, bool)>>> = Mutex::new(None);
+    let key = (path.to_ascii_lowercase(), ok);
+    if !SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key) {
+        return;
+    }
+    let (t, n) = (crate::meter::since_launch(), crate::meter::presents());
+    if ok {
+        crate::log!("file opened: {t:.1} s, present {n}, via {via}: {path}");
+    } else {
+        crate::log!("file open failed: {t:.1} s, present {n}, via {via}: {path}: error {err:#x}");
+    }
+}
+
 /// An open of `path` answered with `handle` (0 or -1: failed, `err` the error).
 pub fn open(via: &str, path: &str, handle: usize, ok: bool, err: u32) {
     if !on() || !is_archive(path) {
