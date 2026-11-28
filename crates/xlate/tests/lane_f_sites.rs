@@ -193,3 +193,56 @@ fn print_binding() {
     let h = xlate::emit::translate(&bytes).unwrap();
     println!("user data {:?}\nroot srvs {:?} uavs {:?} cbvs {:?}\nindexed {:?}", h.user_data, h.root_srvs, h.root_uavs, h.root_cbvs, h.root_indexed_views);
 }
+
+/// Lane F: XLATE_NRT_DIR=<folder of containers>, with VICTORY_NATIVE_RT=1 in the environment:
+/// every program with traversal sites translates and validates, and every node test in it is
+/// one over title memory (so its marker nodes are answered by the ray query); counts at the end.
+#[test]
+fn native_rt_programs_translate_and_validate() {
+    let Ok(dir) = std::env::var("XLATE_NRT_DIR") else { return };
+    assert_eq!(std::env::var("VICTORY_NATIVE_RT").as_deref(), Ok("1"), "VICTORY_NATIVE_RT=1 in the environment");
+    let mut v = xlate::emit::validator::Validator::load(xlate::emit::validator::Validator::default_path().as_deref()).unwrap();
+    let (mut programs, mut sites_all, mut ok_programs, mut ok_sites, mut tests_memory, mut tests_other) = (0, 0, 0, 0, 0, 0);
+    let mut bad = Vec::new();
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let path = e.unwrap().path();
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(c) = xlate::Container::parse(&bytes) else { continue };
+        let Some(dxil) = c.part(xlate::FourCC::DXIL).or(c.part(xlate::FourCC::ACCC)) else { continue };
+        let Ok(natives) = xlate::native_programs(dxil.data) else { continue };
+        let Some(native) = natives.into_iter().find(|p| matches!(p.stage, xlate::HwStage::Cs)) else { continue };
+        let Ok(sites) = xlate::rtsites::find(&native.code, native.wave64) else { continue };
+        if sites.is_empty() {
+            continue;
+        }
+        programs += 1;
+        sites_all += sites.len();
+        let name = path.file_stem().unwrap().to_string_lossy().to_string();
+        // Each node test's form, from the resource tracking the lowering uses.
+        let p = xlate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = xlate::structure::structure(&p).unwrap();
+        match xlate::resource::track(&p, &native.layout, native.stage, Some(&st)) {
+            Ok(res) => {
+                for (_, n) in &res.bvh {
+                    if matches!(n, xlate::resource::BvhNodes::Memory { .. }) { tests_memory += 1 } else { tests_other += 1 }
+                }
+            }
+            Err(e) => bad.push(format!("{name}: tracking: {e:?}")),
+        }
+        match xlate::emit::translate(&bytes) {
+            Ok(mut h) => match v.validate(&mut h.dxil) {
+                Ok(_) => {
+                    ok_programs += 1;
+                    ok_sites += sites.len();
+                }
+                Err(e) => bad.push(format!("{name}: validation: {e:?}")),
+            },
+            Err(e) => bad.push(format!("{name}: {e:?}")),
+        }
+    }
+    println!("{programs} programs, {sites_all} sites; translated and validated {ok_programs} programs, {ok_sites} sites");
+    println!("node tests over title memory {tests_memory}, other {tests_other}");
+    for b in &bad {
+        println!("  {b}");
+    }
+}
