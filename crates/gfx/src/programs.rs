@@ -517,6 +517,9 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
         });
         return match made {
             Ok((p, root, layout)) => {
+                if let Some(h) = shader::container::hash(cs) {
+                    crate::cbwatch::made(p.as_raw() as usize, &hex(&h), &layout);
+                }
                 LAST_ENGINE.set(Some((root, layout)));
                 Ok(p)
             }

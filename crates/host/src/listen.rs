@@ -486,7 +486,10 @@ pub(crate) fn arm(addr: usize, fail: bool, label: &str, ret: usize) {
 //   a register (rax rcx rdx rbx rsp rbp rsi rdi r8..r15): its value;
 //   `[reg+0xoff]`: the 8 bytes there; `@reg+0xoff:0xlen` (or `@[reg+0xoff]:0xlen`): bytes as hex;
 //   `book:reg` (or `book:[reg+0xoff]`): what our layers know of that address (`set_describer`).
-// The site stays armed (one byte, stepped over like a watch).
+//   `exe` in place of a register: the exe's base (`@exe+0xrva:0x1`, a byte of the image).
+// The site stays armed (one byte, stepped over like a watch). A site that is already an int3 of
+// the game's own (a trap it asks for) is not armed: its items are read from the trap's context
+// when the game stops there (a trap probe, `trap_probe`).
 
 #[derive(Clone)]
 struct Probe {
@@ -495,6 +498,19 @@ struct Probe {
 }
 
 static DESCRIBER: OnceLock<fn(usize) -> String> = OnceLock::new();
+/// The exe's base for `exe+` probe items.
+static PROBE_EXE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Trap probes: (address of the game's int3, label, items).
+static TRAP_PROBES: std::sync::RwLock<Vec<(usize, String, Vec<String>)>> = std::sync::RwLock::new(Vec::new());
+
+/// At a crash at `at` (the crash reporter, CONTEXT at `ctx`): the trap probes there, logged.
+pub(crate) fn trap_probe(at: usize, ctx: usize) {
+    let Ok(t) = TRAP_PROBES.try_read() else { return };
+    for (addr, label, items) in t.iter().filter(|p| p.0 == at) {
+        let parts: Vec<String> = items.iter().map(|i| probe_item(ctx, i)).collect();
+        crate::log!("PROBE {label} at the game's trap {}: {}", crate::crash::place(*addr), parts.join(" "));
+    }
+}
 static PROBE_HITS: crate::Counter = crate::Counter::new("host: probe hits (diag VICTORY_PROBE)");
 
 /// What a lower layer knows of an address, for `book:` probe items (mem: region, page, tile).
@@ -550,7 +566,8 @@ fn place(ctx: usize, s: &str) -> Option<usize> {
         Some((r, o)) => (r, usize::from_str_radix(o.trim_start_matches("0x"), 16).ok()?),
         None => (s, 0),
     };
-    let a = (reg(ctx, r)? as usize).wrapping_add(off);
+    let base = if r == "exe" { PROBE_EXE.load(Ordering::Relaxed) } else { reg(ctx, r)? as usize };
+    let a = base.wrapping_add(off);
     if !deref {
         return Some(a);
     }
@@ -569,7 +586,7 @@ fn probe_item(ctx: usize, item: &str) -> String {
     }
     if let Some(p) = item.strip_prefix('@') {
         let Some((at, len)) = p.rsplit_once(':') else { return format!("{item}=?") };
-        let len = usize::from_str_radix(len.trim_start_matches("0x"), 16).unwrap_or(0).min(0x400);
+        let len = usize::from_str_radix(len.trim_start_matches("0x"), 16).unwrap_or(0).min(0x1000);
         return match place(ctx, at) {
             Some(a) if readable(a, len) => {
                 let b = unsafe { std::slice::from_raw_parts(a as *const u8, len) };
@@ -593,6 +610,7 @@ pub(crate) fn arm_probes(exe_base: usize, exe_size: usize) {
     if !cfg!(debug_assertions) || std::env::var("VICTORY_PROBE").as_deref() != Ok("1") {
         return;
     }
+    PROBE_EXE.store(exe_base, Ordering::Relaxed);
     let f = crate::paths::sites_dir().join("host.probe.txt");
     let Ok(text) = std::fs::read_to_string(&f) else {
         crate::log!("host: probes asked; {} absent", f.display());
@@ -620,6 +638,12 @@ pub(crate) fn arm_probes(exe_base: usize, exe_size: usize) {
             crate::stop_now(&format!("host: probe site {} does not match: found {:016x}", w[0], crate::pe::fnv(bytes)));
         }
         let orig = crate::pe::rd::<u8>(at);
+        if orig == 0xcc {
+            // The game's own trap: read at the crash, never armed (stepping over it would trap).
+            TRAP_PROBES.write().unwrap_or_else(|e| e.into_inner()).push((at, w[0].to_string(), w[6..].iter().map(|s| s.to_string()).collect()));
+            n += 1;
+            continue;
+        }
         let mut old = 0;
         unsafe { crate::pe::VirtualProtect(at & !0xfff, 0x2000, 0x40, &mut old) }; // read-write-execute
         crate::pe::wr(at, 0xccu8);

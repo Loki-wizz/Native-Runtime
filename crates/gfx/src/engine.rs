@@ -708,6 +708,8 @@ pub(crate) struct ListState {
     pub fp16: u32,
     /// Title memory at this bind (memdir.rs): directory, faults, view count.
     pub memory: Option<(u64, u64, u32)>,
+    /// The pipeline's number, the tag title-memory faults carry (k=2, under 2^30).
+    pub program: u32,
 }
 
 impl ListState {
@@ -716,6 +718,10 @@ impl ListState {
     }
     pub(crate) fn table(&mut self, param: u32, h: u64) {
         self.tables.insert(param, h);
+    }
+    /// The game handle of the table the title bound at root parameter `param`.
+    pub(crate) fn table_of(&self, param: u32) -> Option<u64> {
+        self.tables.get(&param).copied()
     }
     pub(crate) fn constants(&mut self, param: u32, n: u32, src: *const u32, off: u32) {
         let v = self.consts.entry(param).or_default();
@@ -792,7 +798,7 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
                 UserKind::MemoryBase => match u.in_param {
                     0 => crate::memdir::BASE,
                     1 => st.memory.map_or(0, |m| m.2),
-                    _ => 0,
+                    _ => st.program,
                 },
                 UserKind::ViewAddress { high } => {
                     let a = table().map_or(0, |h| crate::views::address(h as usize + u.in_param as usize * 4));

@@ -26,6 +26,7 @@ static STARTED: Once = Once::new();
 static LOWERED: host::Counter = host::Counter::new("mem: loader budget word lowered below the game's value");
 static RESTORED: host::Counter = host::Counter::new("mem: loader budget word restored to the game's value");
 static CHANGED_BY_GAME: host::Counter = host::Counter::new("mem: loader budget word changed by the game after start (mem stops writing it)");
+static FLOORED: host::Counter = host::Counter::new("mem: loader budget word held at the loader's running total (no further load fits: VICTORY_LOADER_WORD=follow only)");
 static BUDGET_EVENTS: host::Counter = host::Counter::new("mem: card budget changes from Windows");
 
 /// `stream` reports the streaming pool's system pages held and the bytes of its graphics pages
@@ -49,6 +50,14 @@ pub(crate) fn site(name: &str) -> Option<usize> {
 pub(crate) fn word_for(start: u64, held: u64, system: u64, budget: u64, usage: u64, graphics_on_card: u64) -> u64 {
     let other = usage.saturating_sub(graphics_on_card);
     start.min((system + budget.saturating_sub(other)).max(held))
+}
+
+/// The console keeps the game's word (6,236 MiB): over the card's budget, Windows pages. Following
+/// the budget (`VICTORY_LOADER_WORD=follow`) starved the loader when card memory outside mem's
+/// homes filled the budget (gate4s/t: the word at the loader's total, the load watchdog, X-695).
+fn follow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LOADER_WORD").as_deref() == Ok("follow"))
 }
 
 fn committed(va: usize) -> bool {
@@ -100,7 +109,10 @@ impl Word {
                 return true; // the game has not written it yet
             }
             (self.start, self.last) = (now, now);
-            host::log!("mem: loader budget word: the game's value {} MiB", now >> 20);
+            host::log!("mem: loader budget word: the game's value {} MiB ({})", now >> 20, if follow() { "following the card's budget" } else { "kept, as the console does" });
+        }
+        if !follow() {
+            return true;
         }
         if now != self.last {
             CHANGED_BY_GAME.hit();
@@ -111,6 +123,9 @@ impl Word {
         let (system, graphics) = (SYSTEM.load(Ordering::Relaxed), GRAPHICS_ON_CARD.load(Ordering::Relaxed));
         let held = unsafe { &*(total as *const AtomicU64) }.load(Ordering::Relaxed);
         let want = word_for(self.start, held, system, info.Budget, info.CurrentUsage, graphics);
+        if want == held && want < self.start {
+            FLOORED.hit();
+        }
         if want != self.last {
             word.store(want, Ordering::Relaxed);
             if want < self.start { LOWERED.hit() } else { RESTORED.hit() };
@@ -178,11 +193,29 @@ fn gauges(f: &crate::Figures, streamed_on_card: u64, info: &DXGI_QUERY_VIDEO_MEM
         ("mem: 4 processor-only PC MB", mb(f.pc[3] as u64)),
         ("mem: pages shown nowhere MB", mb(f.pages_nowhere as u64)),
         ("mem: card in none of mem's homes MB", mb(info.CurrentUsage.saturating_sub(streamed_on_card + card2 as u64))),
+        // What is in use beyond mem's homes and every owner's figure: the driver's own (the
+        // pipelines it holds, the runtime's), and anything made with no owner named.
+        ("mem: card in no owner's figure MB", mb(info.CurrentUsage.saturating_sub(card2 as u64 + crate::ledger::total()))),
     ];
+    for (owner, bytes, _) in crate::ledger::owners() {
+        g.push((owner_gauge(owner), mb(bytes.max(0) as u64)));
+    }
     if let Some((w, _, total)) = word {
         g.push(("mem: loader word MB", mb(w)));
         g.push(("mem: loader total MB", mb(total)));
     }
+    g
+}
+
+/// The gauge name of an owner's card bytes (made once per owner).
+fn owner_gauge(owner: &'static str) -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<(&'static str, &'static str)>> = std::sync::Mutex::new(Vec::new());
+    let mut n = NAMES.lock().unwrap();
+    if let Some(&(_, g)) = n.iter().find(|x| x.0 == owner) {
+        return g;
+    }
+    let g: &'static str = Box::leak(format!("mem: card held by {owner} MB").into_boxed_str());
+    n.push((owner, g));
     g
 }
 
@@ -197,8 +230,10 @@ pub(crate) fn line(f: &crate::Figures, streamed_on_card: u64, system: u64, info:
         Some((w, game, total)) => format!("loader word {} MB (game's {}, loader's total {})", mb(w), mb(game), mb(total)),
         None => "loader word not kept".into(),
     };
+    let owners: String = crate::ledger::owners().iter().filter(|o| o.1 > 0).map(|(o, b, n)| format!(", {o} {} MB in {n}", mb(*b as u64))).collect();
+    let unowned = mb(info.CurrentUsage.saturating_sub(kind2_card + crate::ledger::total()));
     format!(
-        "mem line: 1 static assets PC {} MB, card copies {} MB (stream's system pages {} MB) | 2 per-frame PC {} MB, card {} MB (pool {} MB{}, pieces {} MB, ring {} MB) | 3 card results PC {} MB | 4 processor-only PC {} MB | pages shown nowhere {} MB | card {} of {} MB budget, {} MB of it in none of mem's homes (gfx's targets and resources, ray tracing, the driver) | {word}",
+        "mem line: 1 static assets PC {} MB, card copies {} MB (stream's system pages {} MB) | 2 per-frame PC {} MB, card {} MB (pool {} MB{}, pieces {} MB, ring {} MB) | 3 card results PC {} MB | 4 processor-only PC {} MB | pages shown nowhere {} MB | card {} of {} MB budget, {} MB of it in none of mem's homes (by owner{owners}; in no owner's figure {unowned} MB: the driver's pipelines and its own) | {word}",
         mb(f.pc[0] as u64), mb(streamed_on_card), mb(system),
         mb(f.pc[1] as u64), mb(kind2_card), mb(f.pool.0 as u64), if f.pool.1 || f.pool.0 == 0 { "" } else { " upload heaps in PC memory" }, mb(f.pieces as u64), mb(f.ring as u64),
         mb(f.pc[2] as u64), mb(f.pc[3] as u64), mb(f.pages_nowhere as u64),

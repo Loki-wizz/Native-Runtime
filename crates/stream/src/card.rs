@@ -94,7 +94,13 @@ impl DescFields for D3D12_RESOURCE_DESC {
 }
 
 fn proof(s: &layout::Shape) -> crate::ledger::Proof {
-    if s.proven() { crate::ledger::Proof::Kit } else { crate::ledger::Proof::SourceWord }
+    if s.proven() {
+        crate::ledger::Proof::Kit
+    } else if s.proven_as_2d() {
+        crate::ledger::Proof::KitAs2D
+    } else {
+        crate::ledger::Proof::SourceWord
+    }
 }
 
 static XG_FIRST: host::Counter = host::Counter::new("xg: addresses XG copied into before any card texture of ours was there");
@@ -130,6 +136,7 @@ static MAPPED: host::Counter = host::Counter::new("stream: textures the processo
 static MAPPED_FRAMES: host::Counter = host::Counter::new("stream: Bink planes converted at a decode (the set just decoded, X-581)");
 static NOT_BINK: host::Counter = host::Counter::new("stream: mapped textures that are no Bink plane (converted at their unmap only: a write after the unmap does not reach the card)");
 static MAPPED_GONE: host::Counter = host::Counter::new("stream: mapped textures no longer converted (their address's home is no longer theirs: released)");
+static GFX_ROWS: host::Counter = host::Counter::new("stream: XG row copies into a texture gfx made itself, put straight onto its resource");
 static STREAMED_WRITES: host::Counter = host::Counter::new("stream: streamed textures the processor wrote, converted again from the pool's bytes at the unmap (the files' levels and the game's writes)");
 static MAPPED_WRITES: host::Counter = host::Counter::new("stream: levels of gfx-made textures converted after a processor map wrote them (X-393)");
 static TILES_FREED: host::Counter = host::Counter::new("stream: 64 KiB card tiles taken back from unmapped texture levels");
@@ -484,7 +491,9 @@ fn buffer(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, len: u64, state: D3D12_R
     };
     let mut r: Option<ID3D12Resource> = None;
     unsafe { device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r)? };
-    Ok(r.unwrap())
+    let r = r.unwrap();
+    mem::ledger::resource("stream: buffers", &r);
+    Ok(r)
 }
 
 static COPY_FENCE: std::sync::OnceLock<ID3D12Fence> = std::sync::OnceLock::new();
@@ -646,7 +655,10 @@ impl D3dCard {
         // view across homes" stop, X-416).
         // ponytail: an eighth of 8 GiB (1 GiB); a game buffer larger than that across a boundary
         // still stops; widen the overlap if one shows.
-        let mut part = (size.min(1u64 << (bits - 1)).min(8 << 30) / tile).max(1) * tile;
+        // 4 GiB, not 8: the card's limit is the view's first BYTE in 32 bits, whatever the element
+        // (gate4x: a structured view, stride 16, first element 293,625,856 = byte 4.7 GiB of an
+        // 8 GiB part: error 31, 279 times, then the device was removed).
+        let mut part = (size.min(1u64 << (bits - 1)).min(4 << 30) / tile).max(1) * tile;
         let spans = |part: u64| -> Vec<(u64, u64)> {
             if size <= part {
                 return vec![(0, size)];
@@ -924,6 +936,49 @@ impl D3dCard {
         }
     }
 
+    /// The XG computer copied linear rows into subresource `sub` of a texture gfx made itself at
+    /// `va` (its resource `res`; no texture of stream's there): the rows go straight onto it, no
+    /// console layout on the way (gate4u: a 128x72 R32 texture of 7 levels filled by XG copies
+    /// that reached nothing on the card). False when its format or subresource is not read.
+    ///
+    /// # Safety
+    /// `src` holds every row of that level at those pitches, for the length of the call.
+    pub unsafe fn rows_into_gfx(&mut self, va: u64, res: &ID3D12Resource, sub: u32, src: *const u8, pitch: usize, plane: usize) -> bool {
+        let desc = unsafe { res.GetDesc() };
+        let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { desc.DepthOrArraySize.max(1) as u32 };
+        let Some((bpe, bc)) = layout::element(desc.Format.0 as u32) else { return false };
+        if sub >= desc.MipLevels as u32 * slices {
+            return false;
+        }
+        let (fps, rows, total) = self.footprints(&desc, &[sub]);
+        let fw = if bc { (fps[0].Footprint.Width as usize).div_ceil(4) } else { fps[0].Footprint.Width as usize };
+        let up = match self.upload_buffer(total, fps, rows) {
+            Ok(up) => up,
+            Err(e) => {
+                FAILED.hit();
+                host::log!("stream: an upload for gfx's texture {va:#x} refused: {e}");
+                return false;
+            }
+        };
+        let mut job = Job { range: 0, ticket: 0, len: total, up, what: What::Rows { va, sub, res: res.clone(), bytes: fw * bpe } };
+        // SAFETY: the caller vouches for `src`.
+        unsafe { job.fill_rows(src, pitch, plane) };
+        match self.copy_levels(res, &[sub], job.up) {
+            Ok(()) => {
+                GFX_ROWS.hit();
+                crate::ledger::made(va, crate::ledger::Route::ProcessorWritten, desc_tuple(&desc), 0, crate::ledger::Proof::None);
+                crate::ledger::note(va, "gfx's own texture, filled by XG row copies");
+                note_fill(va, FILL_ROWS, total);
+                true
+            }
+            Err(e) => {
+                FAILED.hit();
+                host::log!("stream: rows of gfx's texture {va:#x} refused: {e}");
+                false
+            }
+        }
+    }
+
     /// The pool's lock held again: filled rows copied in, unless the texture was replaced.
     pub fn finish_rows(&mut self, j: Job) {
         let What::Rows { va, sub, res, .. } = j.what else { unreachable!("finish_rows on a job that is not rows") };
@@ -1106,7 +1161,9 @@ impl D3dCard {
         let dev: ID3D12Device10 = self.device.cast()?;
         let mut r: Option<ID3D12Resource> = None;
         unsafe { dev.CreateCommittedResource3(&props, D3D12_HEAP_FLAG_NONE, &d1, D3D12_BARRIER_LAYOUT_COMMON, None, None, (!cast.is_empty()).then_some(&cast[..]), &mut r)? };
-        Ok(r.unwrap())
+        let r = r.unwrap();
+        mem::ledger::resource("stream: textures", &r);
+        Ok(r)
     }
 
     /// A reserved card texture (memory per level), castable as `committed`.
@@ -1177,7 +1234,9 @@ impl D3dCard {
         };
         let mut h: Option<ID3D12Heap> = None;
         unsafe { self.device.CreateHeap(&d, &mut h)? };
-        Ok(h.unwrap())
+        let h = h.unwrap();
+        mem::ledger::heap("stream: tile heaps", &h);
+        Ok(h)
     }
 
     /// Gives a reserved texture's subresource card memory if it has none (the packed levels

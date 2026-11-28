@@ -854,6 +854,18 @@ fn read_descriptions(lists: &[PathBuf], seen: &mut HashSet<u128>) -> Vec<Descrip
     out
 }
 
+/// The card's own memory in use by this process (DXGI's local segment).
+fn card_in_use(dev: &ID3D12Device) -> u64 {
+    (|| unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let a: IDXGIAdapter3 = f.EnumAdapterByLuid(dev.GetAdapterLuid()).ok()?;
+        let mut i = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut i).ok()?;
+        Some(i.CurrentUsage)
+    })()
+    .unwrap_or(0)
+}
+
 /// The program stages' places in the game's stream (programs.rs STAGES: {type, pointer, length}).
 fn stage_place(name: &str) -> Option<usize> {
     Some(match name {
@@ -902,6 +914,11 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
     let next = AtomicUsize::new(0);
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
     let mut marks = Mutex::new(Vec::new());
+    // VICTORY_PREBUILD_HOLD=1: every pipeline built is held to the end and the card memory in use
+    // is read before and after (what the driver keeps on the card per pipeline the game holds).
+    let hold = std::env::var("VICTORY_PREBUILD_HOLD").as_deref() == Ok("1");
+    let held_now: Mutex<Vec<ID3D12PipelineState>> = Mutex::new(Vec::new());
+    let card_before = card_in_use(dev);
     let t1 = std::time::Instant::now();
     std::thread::scope(|sc| {
         for _ in 0..workers {
@@ -913,8 +930,8 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
                     no_container.fetch_add(1, Relaxed);
                     continue;
                 };
-                let ok = if progs.len() == 1 && progs[0].0 == "CS" {
-                    crate::errors_expected(|| crate::programs::make_compute(dev, &progs[0].1, None, d.root_key)).is_ok()
+                let made = if progs.len() == 1 && progs[0].0 == "CS" {
+                    crate::errors_expected(|| crate::programs::make_compute(dev, &progs[0].1, None, d.root_key)).ok()
                 } else {
                     let mut s = d.stream.clone();
                     if s.len() < LAYOUT_COUNT + 4 || progs.iter().any(|(n, _)| stage_place(n).is_none()) {
@@ -938,8 +955,12 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
                     if !d.layout.is_empty() {
                         s[LAYOUT_PTR..LAYOUT_PTR + 8].copy_from_slice(&(elements.as_ptr() as u64).to_le_bytes());
                     }
-                    crate::errors_expected(|| crate::programs::make(dev, &s, std::ptr::null_mut(), d.root_key)).is_ok()
+                    crate::errors_expected(|| crate::programs::make(dev, &s, std::ptr::null_mut(), d.root_key)).ok()
                 };
+                let ok = made.is_some();
+                if let (Some(p), true) = (made, hold) {
+                    held_now.lock().unwrap().push(p);
+                }
                 if ok {
                     let n = built.fetch_add(1, Relaxed) + 1;
                     if n % 1000 == 0 {
@@ -952,6 +973,13 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
         }
     });
     let build_s = t1.elapsed().as_secs_f64();
+    if hold {
+        let n = held_now.lock().unwrap().len();
+        let after = card_in_use(dev);
+        host::log!("gfx: prebuild: card memory in use {} MB before, {} MB holding {n} pipelines ({:.1} MB per thousand)", card_before >> 20, after >> 20, (after.saturating_sub(card_before) >> 20) as f64 * 1000.0 / n.max(1) as f64);
+        held_now.lock().unwrap().clear();
+        host::log!("gfx: prebuild: card memory in use {} MB with them let go", card_in_use(dev) >> 20);
+    }
     host::log!("gfx: prebuild: built in {build_s:.1} s; writing the library");
     let made_keys: String = PREBUILD_MADE.lock().unwrap().iter().map(|k| hex(*k) + "\n").collect();
     let _ = std::fs::write(dir().join("prebuild-made.txt"), made_keys);
