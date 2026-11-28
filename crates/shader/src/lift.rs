@@ -163,6 +163,27 @@ enum Sym {
 /// The register space root constants are declared in, at b{root parameter index} (gfx roots.rs
 /// moves the game's constants parameters there).
 pub const ROOT_CONSTANT_SPACE: u32 = 901;
+
+/// Static samplers: entry k of the cache-wide table (statics.tsv) sits at the shader-visible
+/// sampler heap's slot STATIC_SAMPLER_TOP - k (gfx makes that heap 2048 slots, the most a
+/// shader-visible sampler heap may have; the game asks for 128).
+pub const STATIC_SAMPLER_TOP: u32 = 2047;
+static STATIC_TABLE: std::sync::OnceLock<Vec<[u32; 10]>> = std::sync::OnceLock::new();
+
+/// A static sampler's state without its register: filter, address u v w, compare, anisotropy,
+/// border, and the bits of mip bias, min lod and max lod.
+pub fn sampler_key(s: &crate::rootsig::Sampler) -> [u32; 10] {
+    [s.filter, s.address[0], s.address[1], s.address[2], s.compare, s.anisotropy, s.border, s.mip_bias.to_bits(), s.min_lod.to_bits(), s.max_lod.to_bits()]
+}
+
+/// Set once, before lifting: the static samplers are then read from the sampler heap's table.
+/// Without it (unit tests) they stay `register(s, space)` declarations.
+pub fn set_static_samplers(t: Vec<[u32; 10]>) {
+    let _ = STATIC_TABLE.set(t);
+}
+pub fn static_samplers() -> Option<&'static Vec<[u32; 10]>> {
+    STATIC_TABLE.get()
+}
 pub const DXC_ARGS: &[&str] = &["-Gis", "-denorm", "ftz", "-HV", "2021", "-O3"];
 /// The reference check's arguments on WARP: the same program, with the exact fused multiply-add
 /// (WARP does not fuse FMad; the card does, see the prelude's fmaf).
