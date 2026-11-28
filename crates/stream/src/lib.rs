@@ -9,6 +9,7 @@ pub mod ledger;
 pub mod pool;
 mod runs;
 pub mod wire;
+mod watchdog;
 mod xg;
 
 use std::ffi::c_void;

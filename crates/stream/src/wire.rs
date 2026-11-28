@@ -147,6 +147,8 @@ pub fn start() {
         host::on_write(crate::ledger::write);
         // Every DirectStorage request not finished, by queue (the game's load watchdog, X-695).
         host::on_write(crate::dstorage::write_pending);
+        // At the game's load watchdog trap: its stalled entries walked to their records (X-697).
+        host::on_trap(crate::watchdog::at_trap);
     });
 }
 

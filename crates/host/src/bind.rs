@@ -891,6 +891,11 @@ pub(crate) fn run(tables: &[Exports]) -> ! {
 
 static EXE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Where the game's exe is mapped (0 before it is).
+pub fn exe_base() -> usize {
+    EXE_BASE.load(Ordering::Acquire)
+}
+
 unsafe extern "system" fn entry_thread(arg: *mut c_void) -> u32 {
     let exe = &*(arg as *const Module);
     LIVE.store(true, Ordering::Release);

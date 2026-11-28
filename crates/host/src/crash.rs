@@ -134,6 +134,14 @@ unsafe extern "system" fn stall_watch(_: *mut c_void) -> u32 {
 /// Called by the stall reporter after the stacks (a crate's own state at the stall: gfx's queues).
 pub static STALL_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
+/// Higher crates' readers of a crash: (the faulting address, the CONTEXT's address). Run by the
+/// reporter while the faulting thread waits (the game's memory as it was); quick, lock-free.
+static TRAP_HOOKS: std::sync::RwLock<Vec<fn(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+
+pub fn on_trap(f: fn(usize, usize)) {
+    TRAP_HOOKS.write().unwrap_or_else(|e| e.into_inner()).push(f);
+}
+
 static REQUEST: AtomicUsize = AtomicUsize::new(0);
 static CLAIMED: AtomicBool = AtomicBool::new(false);
 static WHO: AtomicU32 = AtomicU32::new(0);
@@ -312,6 +320,11 @@ unsafe extern "system" fn reporter(_: *mut c_void) -> u32 {
     }
     let c = ctx.0.as_ptr() as usize;
     crate::listen::trap_probe(at, c);
+    if let Ok(hooks) = TRAP_HOOKS.try_read() {
+        for f in hooks.iter() {
+            f(at, c);
+        }
+    }
     log!("  rcx {:#x} rdx {:#x} r8 {:#x} r9 {:#x} rax {:#x} rsp {:#x}", rd::<u64>(c + 0x80), rd::<u64>(c + 0x88), rd::<u64>(c + 0xb8), rd::<u64>(c + 0xc0), rd::<u64>(c + 0x78), rd::<u64>(c + RSP));
     for (i, f) in walk(&mut ctx, 24).into_iter().enumerate() {
         log!("  {i:>2} {}", place(f));

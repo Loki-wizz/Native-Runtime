@@ -371,6 +371,8 @@ extern "system" fn enqueue_request(this: *mut c_void, req: *const Request) {
         }
         let f = &unsafe { obj::<DsFile>(r.source as *mut c_void) }.inner;
         note_request(f.id, r.offset, u64::from(r.source_size));
+        // The file is held until the request finishes (the game may release it meanwhile).
+        add_ref::<DsFile>(r.source as *mut c_void);
         if f.bvh {
             BVH_REQUESTS.hit();
             BVH_BYTES.add(u64::from(r.source_size));
@@ -554,6 +556,7 @@ pub fn write_pending() {
 static ARRIVALS: host::Counter = host::Counter::new("stream: requests arrived");
 static ARRIVED_BYTES: host::Counter = host::Counter::new("stream: bytes arrived");
 static FAILED: host::Counter = host::Counter::new("stream: requests failed");
+static PANICKED: host::Counter = host::Counter::new("stream: requests whose work panicked (failed, the queue goes on)");
 
 fn workers() -> &'static Workers {
     WORKERS.get_or_init(|| {
@@ -571,12 +574,12 @@ fn workers() -> &'static Workers {
                     let mut buf = Vec::new();
                     loop {
                         let job = {
-                            let mut q = w.jobs.lock().unwrap();
+                            let mut q = w.jobs.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
                                 if let Some(j) = q.pop_front() {
                                     break j;
                                 }
-                                q = w.ready.wait(q).unwrap();
+                                q = w.ready.wait(q).unwrap_or_else(|e| e.into_inner());
                             }
                         };
                         let (seq, req, order, log) = match job {
@@ -585,9 +588,11 @@ fn workers() -> &'static Workers {
                                 if let Some(slot) = RUNNING.get(k) {
                                     *slot.lock().unwrap() = Some((0, 0, std::time::Instant::now()));
                                 }
-                                f();
+                                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+                                    PANICKED.hit();
+                                }
                                 if let Some(slot) = RUNNING.get(k) {
-                                    *slot.lock().unwrap() = None;
+                                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 }
                                 continue;
                             }
@@ -596,16 +601,23 @@ fn workers() -> &'static Workers {
                         if let Some(slot) = RUNNING.get(me) {
                             *slot.lock().unwrap() = Some((Arc::as_ptr(&order) as usize, seq, std::time::Instant::now()));
                         }
-                        let hr = run(&req, &mut buf);
+                        // A panic in a request fails it (named), never loses its sequence number.
+                        let hr = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&req, &mut buf))).unwrap_or_else(|_| {
+                            PANICKED.hit();
+                            E_FAIL
+                        });
+                        if req.options & OPT_MEMORY == 0 && req.source != 0 {
+                            release::<DsFile>(req.source as *mut c_void);
+                        }
                         if let Some(slot) = RUNNING.get(me) {
-                            *slot.lock().unwrap() = None;
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         }
                         if log != 0 {
                             // The bytes in place (or not): before any status is set.
                             let head = (hr == S_OK && req.options & OPT_PAGES == 0 && req.dest_size > 0).then(|| unsafe { std::slice::from_raw_parts(req.dest as *const u8, (req.dest_size as usize).min(16)) });
                             host::archlog::done(log, if hr == S_OK { u64::from(req.dest_size) } else { 0 }, &format!("request finished (hr {hr:#x})"), head);
                         }
-                        let mut o = order.lock().unwrap();
+                        let mut o = order.lock().unwrap_or_else(|e| e.into_inner());
                         if hr != S_OK {
                             FAILED.hit();
                             if o.failed == S_OK {
@@ -631,6 +643,10 @@ fn run(r: &Request, buf: &mut Vec<u8>) -> Hr {
         // SAFETY: the game's own memory, `source_size` bytes at `source`.
         unsafe { std::slice::from_raw_parts(r.source as *const u8, src_len) }
     } else {
+        if r.source == 0 {
+            host::log!("stream: a DirectStorage request with no source file");
+            return E_INVALIDARG;
+        }
         let f = &unsafe { obj::<DsFile>(r.source as *mut c_void) }.inner;
         buf.resize(src_len, 0);
         if let Err(e) = read_at(&f.file, buf, r.offset) {
@@ -659,6 +675,10 @@ fn run(r: &Request, buf: &mut Vec<u8>) -> Hr {
 /// table's values); X-344, X-345 (the destination is a page-table entry; the u16 at +0x10 is the
 /// address's offset in its 64 KiB tile).
 fn to_pages(r: &Request, src: &[u8], n: usize) -> Hr {
+    if n == 0 {
+        ARRIVALS.hit();
+        return S_OK;
+    }
     let off = (r.dest_page_offset & 0xffff) as usize;
     let count = (off + n).div_ceil(mem::PAGE);
     // SAFETY: the game's page list for this request, one u64 per page the bytes touch.
