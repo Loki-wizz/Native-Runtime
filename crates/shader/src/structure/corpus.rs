@@ -312,3 +312,46 @@ fn opaque_regions() {
         println!("{key} w64 {w64}: plain {plain:?}; with {} regions {with:?}", rs.len());
     }
 }
+
+/// Which instructions read a lane mask as data (G2c), by stage, name and source (exec, vcc or
+/// another mask): one graph build per program (STRUCTURE_KEYS for a set).
+#[test]
+#[ignore]
+fn mask_data_census() {
+    use crate::census::{facts, Wave};
+    let ps = programs(false);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let out = std::sync::Mutex::new(std::collections::BTreeMap::<(u32, String, &str), (usize, String)>::new());
+    std::thread::scope(|sc| {
+        for _ in 0..8 {
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn_scoped(sc, || loop {
+                    let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((key, p, code)) = ps.get(n) else { break };
+                    let w64 = facts(code).wave != Wave::W32;
+                    let Ok(Ok(g)) = std::panic::catch_unwind(|| super::thread::build(code, w64)) else { continue };
+                    let mut seen = std::collections::BTreeSet::new();
+                    for &(k, r) in &g.mask_data {
+                        let src = match r {
+                            126 | 127 => "exec",
+                            106 | 107 => "vcc",
+                            _ => "mask",
+                        };
+                        let name = code[k].name().unwrap_or("?").to_string();
+                        if seen.insert((name.clone(), src)) {
+                            let mut o = out.lock().unwrap();
+                            let e = o.entry((p.stage, name, src)).or_insert((0, key.clone()));
+                            e.0 += 1;
+                        }
+                    }
+                })
+                .unwrap();
+        }
+    });
+    let mut v: Vec<_> = out.into_inner().unwrap().into_iter().collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1 .0));
+    for ((st, name, src), (n, ex)) in v.iter().take(40) {
+        println!("{n:5} stage {st} {name} of {src} ({ex})");
+    }
+}
