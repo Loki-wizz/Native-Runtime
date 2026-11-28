@@ -165,6 +165,7 @@ pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes:
     if n > 1 {
         host::stop!("gfx: a present of two planes: the compose pass is not written");
     }
+    let k = host::frames::present_called();
     let p = unsafe { &*(planes as *const Plane) };
     let surface = unsafe { *p.resources };
     let res = unsafe { typed::<ID3D12Resource>(surface) };
@@ -184,19 +185,19 @@ pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes:
         let (q, s) = (queue as usize, surface as usize);
         DEFERRED_PRESENTS.hit();
         crate::in_order(queue, false, move || {
-            let hr = present_now(q as *mut c_void, s as *mut c_void, rect);
+            let hr = present_now(q as *mut c_void, s as *mut c_void, rect, k);
             if hr.is_err() {
                 host::log!("gfx: a present on the queue worker failed {hr:?}");
             }
         });
         return S_OK;
     }
-    present_now(queue, surface, rect)
+    present_now(queue, surface, rect, k)
 }
 
 static DEFERRED_PRESENTS: host::Counter = host::Counter::new("gfx: presents kept in order behind a held submit (on the queue worker)");
 
-fn present_now(queue: *mut c_void, surface: *mut c_void, rect: RECT) -> HRESULT {
+fn present_now(queue: *mut c_void, surface: *mut c_void, rect: RECT, k: u64) -> HRESULT {
     let res = unsafe { typed::<ID3D12Resource>(surface) };
     let desc = unsafe { res.GetDesc() };
     let mut guard = PRESENTER.lock().unwrap();
@@ -214,11 +215,12 @@ fn present_now(queue: *mut c_void, surface: *mut c_void, rect: RECT) -> HRESULT 
         host::stop!("gfx: a present on a second queue: the swap chain is on the first");
     }
     let layout = crate::texture_layout(surface).unwrap_or(0);
-    unsafe { show(pr, res, rect, layout) }.unwrap_or_else(|e| e.code())
+    unsafe { show(pr, res, rect, layout, k) }.unwrap_or_else(|e| e.code())
 }
 
-unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32) -> windows::core::Result<HRESULT> {
+unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32, k: u64) -> windows::core::Result<HRESULT> {
     unsafe {
+        crate::frames::watch(k);
         let slot = (pr.next % BUFFERS as u64) as usize;
         let (alloc, list, done_at) = &pr.ring[slot];
         if pr.fence.GetCompletedValue() < *done_at {
@@ -275,6 +277,7 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
             pr.shown = shown;
         }
         let hr = pr.swap.Present(1, DXGI_PRESENT(0));
+        crate::frames::shown(k, &pr.swap);
         host::meter::present();
         crate::programs::frame_done();
         crate::viewcache::frame_done();
