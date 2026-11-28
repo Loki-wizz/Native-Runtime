@@ -615,6 +615,15 @@ fn pool_in_pc_takes_unordered_access_and_waits_for_nothing() {
     assert!(resources::piece_ranges().is_empty(), "the graphics heap stays PC memory");
     let g = home((gh + 0x100) as u64).expect("the graphics heap opened for the card");
     assert!(g.is_buffer());
+    // A card-written buffer in the pool stays a window of its opened buffer, so a view past the
+    // buffer's own length (the game's: gate5g, 4 elements at byte 80 of an 80-byte buffer) still
+    // lies in memory the card can view; a card-written texture gets a card heap of its own.
+    let uav = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    assert!(matches!(resources::buffer_made((base + 0x20000) as u64, 80, uav), resources::ResourceHome::PcMemory), "a buffer: a window of the pool");
+    let w = home((base + 0x20000 + 80) as u64).expect("past the buffer's end: still the pool's opened buffer");
+    assert!(w.is_buffer() && w.contiguous >= 8);
+    assert!(matches!(resources::resource_made((base + 0x40000) as u64, 0x10000, uav), resources::ResourceHome::Card), "a texture: a card heap");
+    resources::resource_released((base + 0x40000) as u64);
     let h = home((base + 0x1000) as u64).expect("the pool's PC memory opened for the card");
     assert!(h.is_buffer() && h.offset >= 0x1000);
     unsafe {
