@@ -5,11 +5,13 @@
 //! Classes:
 //! - pass-through: the primitive word comes from launch registers by bit operations only, and
 //!   the counts from launch registers: every primitive the stage was given, as given;
-//! - cull in place: the primitive word passes through a compare or a select, or picks up a
-//!   high-bit constant (inferred: bit 31 marks a null primitive), but the counts are the
-//!   launched ones: culled primitives are exported as nulls;
-//! - cull and compact: the counts (or the primitive word) are computed across the group, through
-//!   group-shared memory or lane reads: fewer vertices and primitives come out than went in;
+//! - cull and compact (the name kept for the files that key on it): the counts come through lane
+//!   reads or group-shared memory, i.e. from per-lane meshlet records (lane G: in all 1,450 the
+//!   first lane's record, not a ballot); everything else is "every primitive".
+//!
+//! An earlier class, "cull in place", rested on a bit-31 constant found near the primitive word;
+//! lane G showed that hit false in all 1,537 (the word is three clamped 9-bit indices and bit 31
+//! is never set), so the feature is gone and those programs are "every primitive".
 //! - amplify: more than one primitive export per thread, or one inside a loop;
 //! - other: anything else, listed with what it does.
 
@@ -20,8 +22,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 const M0: u32 = 124;
 const PRIM: u32 = 20;
 const ALLOC_REQ: u32 = 9;
-/// Steps back from the export within which a bit-31 constant marks the word itself.
-const NEAR: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 enum Reg {
@@ -125,8 +125,6 @@ pub struct Slice {
     pub smem: Option<usize>,
     /// Per-lane compares and selects (v_cmp*, v_cndmask).
     pub compare: Option<usize>,
-    /// A constant with bit 31 set (inferred: a null-primitive mark when near the export).
-    pub high_bit: Option<usize>,
     /// Lane reads, lane counts and lane exchanges.
     pub lanes: Option<usize>,
     pub steps: usize,
@@ -140,7 +138,7 @@ fn first(a: &mut Option<usize>, d: usize) {
 
 fn merge(a: &mut Slice, b: Slice) {
     a.inputs.extend(b.inputs);
-    for (x, y) in [(&mut a.lds, b.lds), (&mut a.vmem, b.vmem), (&mut a.smem, b.smem), (&mut a.compare, b.compare), (&mut a.high_bit, b.high_bit), (&mut a.lanes, b.lanes)] {
+    for (x, y) in [(&mut a.lds, b.lds), (&mut a.vmem, b.vmem), (&mut a.smem, b.smem), (&mut a.compare, b.compare), (&mut a.lanes, b.lanes)] {
         if let Some(d) = y {
             first(x, d);
         }
@@ -187,16 +185,6 @@ fn reaching(code: &[Inst], g: &Cfg, at: usize, r: Reg) -> BTreeSet<Option<usize>
     out
 }
 
-fn high_bit_constant(i: &Inst) -> bool {
-    let n = i.name().unwrap_or("");
-    let lit = i.lit.is_some_and(|l| l & 0x8000_0000 != 0 && l != 0xffff_ffff && l & 0xffff != 0xffff);
-    // v_bfrev_b32 of 1, or a shift left by 31 (inline constant 31 = code 159).
-    let srcs = [i.f(8, 0), i.f(40, 32), i.f(49, 41)];
-    let bfrev1 = n == "v_bfrev_b32" && i.f(8, 0) == 129;
-    let shl31 = (n.starts_with("v_lshlrev_b32") || n.starts_with("v_lshl_or_b32")) && srcs.contains(&159);
-    lit || bfrev1 || shl31
-}
-
 fn slice(code: &[Inst], g: &Cfg, at: usize, r: Reg) -> Slice {
     let mut s = Slice::default();
     let mut done: BTreeSet<(usize, Reg)> = BTreeSet::new();
@@ -229,9 +217,6 @@ fn slice(code: &[Inst], g: &Cfg, at: usize, r: Reg) -> Slice {
             }
             if n.starts_with("v_readlane") || n.starts_with("v_readfirstlane") || n.starts_with("v_mbcnt") || n.starts_with("v_permlane") || matches!(i.ext, crate::isa::Ext::Dpp16 | crate::isa::Ext::Dpp8) {
                 first(&mut s.lanes, d);
-            }
-            if high_bit_constant(i) {
-                first(&mut s.high_bit, d);
             }
             // Through a memory load only its value counts here, not its address.
             if !matches!(i.enc, Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Smem) {
@@ -277,15 +262,12 @@ pub fn facts(code: &[Inst]) -> Facts {
         merge(&mut counts, slice(code, &g, k, Reg::S(M0)));
     }
     let prim_in_loop = prims.iter().any(|&k| in_loop(code, code[k].off));
-    let near = |x: Option<usize>| x.is_some_and(|d| d <= NEAR);
     let class = if prims.len() > 1 || prim_in_loop {
         "amplify"
     } else if prims.is_empty() || allocs.is_empty() {
         "other"
     } else if counts.lds.is_some() || counts.lanes.is_some() {
         "cull and compact"
-    } else if near(prim.high_bit) {
-        "cull in place"
     } else {
         "every primitive"
     };
@@ -309,7 +291,7 @@ pub fn report(progs: &[(String, Vec<Inst>)]) -> (String, String) {
     let mut count_inputs: BTreeMap<String, usize> = BTreeMap::new();
     let flags = |s: &Slice| {
         let mut f = Vec::new();
-        for (on, n) in [(s.lds, "lds"), (s.vmem, "vmem"), (s.smem, "smem"), (s.compare, "compare"), (s.high_bit, "high-bit"), (s.lanes, "lanes")] {
+        for (on, n) in [(s.lds, "lds"), (s.vmem, "vmem"), (s.smem, "smem"), (s.compare, "compare"), (s.lanes, "lanes")] {
             if let Some(d) = on {
                 f.push(format!("{n}@{}", d.min(9)));
             }
@@ -326,15 +308,14 @@ pub fn report(progs: &[(String, Vec<Inst>)]) -> (String, String) {
         *count_inputs.entry(ci.clone()).or_default() += 1;
         let topo = if f.prim.vmem.is_some() { "fetched by the program" } else if f.prim.lds.is_some() { "group-shared memory" } else { "launch registers" };
         let cnt = if f.counts.lds.is_some() || f.counts.lanes.is_some() { "group votes" } else if f.counts.smem.is_some() { "constants" } else { "launch registers" };
-        let null = if f.prim.high_bit.is_some_and(|d| d <= NEAR) { "bit-31 constant at the word" } else { "none" };
-        *flag_counts.entry((f.class.to_string(), format!("{topo} | {null}"), cnt.to_string())).or_default() += 1;
+        *flag_counts.entry((f.class.to_string(), topo.to_string(), cnt.to_string())).or_default() += 1;
         rows += &format!("{key}\t{}\t{}\t{}\t{}\t{}\t{}\t{pi}\t{}\t{ci}\t{}\n", f.class, f.prim_exports, f.pos_exports, f.param_exports, f.alloc_reqs, f.prim_in_loop, flags(&f.prim), flags(&f.counts));
     }
     let mut md = format!("# NGG census (lane B; `shader::ngg::census`)\n\n{} programs of slot 2. Classes as `ngg/census.rs` defines them (traced back from the primitive export and from M0 at GS alloc req).\n\n| class | programs | samples |\n|---|---|---|\n", progs.len());
     for (c, ks) in &by {
         md += &format!("| {c} | {} | {} |\n", ks.len(), ks.iter().take(3).cloned().collect::<Vec<_>>().join(", "));
     }
-    md += "\n## Where the vertex indices and the counts come from\n\n| class | vertex indices from \\| null mark | counts from | programs |\n|---|---|---|---|\n";
+    md += "\n## Where the vertex indices and the counts come from\n\n| class | vertex indices from | counts from | programs |\n|---|---|---|---|\n";
     for ((c, p, n), k) in &flag_counts {
         md += &format!("| {c} | {} | {n} | {k} |\n", p.replace('|', "\\|"));
     }
