@@ -37,6 +37,10 @@ pub struct Pattern {
     yterm: Vec<u32>,
     zterm: Vec<u32>,
     bits: Vec<Bit>,
+    /// Elements of a row whose bytes follow one another from an x that is a multiple of it:
+    /// 2^k for the pattern's lowest k element bits X0..X(k-1) (16 bytes for 4KB_S at one byte
+    /// an element; a whole 256-byte line for linear).
+    run: usize,
 }
 
 impl Pattern {
@@ -60,7 +64,8 @@ impl Pattern {
                 })
                 .collect()
         };
-        Some(Pattern { bpe, bw, bh, bd, xterm: spread(bw, Bit::X), yterm: spread(bh, Bit::Y), zterm: spread(bd, Bit::Z), bits: bits.to_vec() })
+        let run = 1 << bits.iter().enumerate().take_while(|&(i, &b)| b == Bit::X(i as u8)).count();
+        Some(Pattern { bpe, bw, bh, bd, xterm: spread(bw, Bit::X), yterm: spread(bh, Bit::Y), zterm: spread(bd, Bit::Z), bits: bits.to_vec(), run })
     }
 
     /// The element (x, y) of the block that byte `offset` of the block falls in: the pattern
@@ -118,32 +123,73 @@ impl Pattern {
 /// A level from console layout (`src`, `level_bytes` long) to row-major `dst` with `pitch`
 /// bytes a row of elements.
 pub fn detile(p: &Pattern, src: &[u8], w: usize, h: usize, dst: &mut [u8], pitch: usize) {
-    convert(p, w, h, pitch, dst, |x, y| p.offset(w, x, y), |row, x, off| row[x * p.bpe..][..p.bpe].copy_from_slice(&src[off..off + p.bpe]));
+    assert!(w > 0 && h > 0 && pitch >= w * p.bpe && dst.len() >= (h - 1) * pitch + w * p.bpe);
+    spans2d(p, w, w, h, |x, y, off, n| dst[y * pitch + x * p.bpe..][..n].copy_from_slice(&src[off..off + n]));
 }
 
 /// A level from row-major `src` (`pitch` bytes a row) to console layout `dst`.
 pub fn tile(p: &Pattern, src: &[u8], w: usize, h: usize, pitch: usize, dst: &mut [u8]) {
     assert!(dst.len() >= p.level_bytes(w, h) && src.len() >= (h - 1) * pitch + w * p.bpe);
-    // Writes land all over the level, so this one runs on the calling thread.
+    spans2d(p, w, w, h, |x, y, off, n| dst[off..off + n].copy_from_slice(&src[y * pitch + x * p.bpe..][..n]));
+}
+
+/// `spans` for a 2D level from block 0 (no tail, one plane), `wp` elements a row in the layout
+/// (`w`, or a linear chain's wider pitch): the offsets walked block by block and run by run
+/// from the pattern's terms, no division per span; a linear row (runs as wide as its blocks,
+/// blocks one row high) is one span.
+fn spans2d(p: &Pattern, wp: usize, w: usize, h: usize, mut put: impl FnMut(usize, usize, usize, usize)) {
+    let (bb, nbx, r) = (p.block_bytes(), wp.div_ceil(p.bw), p.run.min(p.bw));
+    if p.bh == 1 && p.bd == 1 && r == p.bw {
+        for y in 0..h {
+            put(0, y, y * nbx * bb, w * p.bpe);
+        }
+        return;
+    }
     for y in 0..h {
-        let row = &src[y * pitch..];
-        for x in 0..w {
-            let off = p.offset(w, x, y);
-            dst[off..off + p.bpe].copy_from_slice(&row[x * p.bpe..][..p.bpe]);
+        let row = (y / p.bh) * nbx * bb + p.yterm[y % p.bh] as usize * p.bpe;
+        let mut x = 0;
+        while x < w {
+            let n = r.min(w - x);
+            let off = row + (x / p.bw) * bb + p.xterm[x % p.bw] as usize * p.bpe;
+            put(x, y, off, n * p.bpe);
+            x += n;
         }
     }
 }
 
-/// Runs `put(row, x, at(x, y))` for every element, row by row, on the calling thread: levels
-/// are spread over stream's workers, never one level over many threads.
-fn convert(p: &Pattern, w: usize, h: usize, pitch: usize, dst: &mut [u8], at: impl Fn(usize, usize) -> usize + Sync, put: impl Fn(&mut [u8], usize, usize) + Sync) {
-    assert!(w > 0 && h > 0 && pitch >= w * p.bpe && dst.len() >= (h - 1) * pitch + w * p.bpe);
-    for (y, row) in dst.chunks_mut(pitch).take(h).enumerate() {
-        for x in 0..w {
-            put(row, x, at(x, y));
+/// Every row of a level of `w` x `h` x `d` elements as spans of bytes that follow one another in
+/// the console layout: `put(x, y, z, offset, bytes)` for the elements from x on, offsets from
+/// `at(x, y, z)`. An aligned run of the pattern (`Pattern::run`, counted from the block's x:
+/// `ox`, a mip tail's corner) is one span; runs whose bytes adjoin are joined (a linear row is
+/// one span). So a plane is copied by spans, not element by element (gate4w: Bink's planes,
+/// a per-element offset on the game's video thread).
+fn spans(p: &Pattern, w: usize, h: usize, d: usize, ox: usize, at: impl Fn(usize, usize, usize) -> usize, mut put: impl FnMut(usize, usize, usize, usize, usize)) {
+    let r = p.run;
+    for z in 0..d {
+        for y in 0..h {
+            let mut x = 0;
+            let mut off = at(0, y, z);
+            while x < w {
+                let mut n = (r - (x + ox) % r).min(w - x);
+                let mut next = None;
+                while x + n < w {
+                    let o = at(x + n, y, z);
+                    if o != off + n * p.bpe {
+                        next = Some(o);
+                        break;
+                    }
+                    n += (r - (x + n + ox) % r).min(w - x - n);
+                }
+                put(x, y, z, off, n * p.bpe);
+                x += n;
+                if let Some(o) = next {
+                    off = o;
+                }
+            }
         }
     }
 }
+
 
 /// addrlib's RB+ (GFX10.3) rows for the thin S and D swizzles of a 4 KiB block, from address
 /// bit 0, per log2 bytes per element ("0" = a byte bit). A 256-byte block is the first eight
@@ -426,30 +472,31 @@ fn linear_chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> (Vec<Le
 /// a plane.
 pub fn detile_level(p: &Pattern, l: &Level, src: &[u8], dst: &mut [u8], pitch: usize, slice_pitch: usize) {
     assert!(src.len() >= l.len);
-    let put = |row: &mut [u8], x: usize, off: usize| row[x * p.bpe..][..p.bpe].copy_from_slice(&src[off..off + p.bpe]);
-    match l.tail {
-        None if l.d == 1 && l.zplane == 0 => detile(p, src, l.w, l.h, dst, pitch),
-        _ => {
-            for z in 0..l.d {
-                convert(p, l.w, l.h, pitch, &mut dst[z * slice_pitch..], |x, y| l.offset(p, x, y, z), put);
-            }
-        }
+    if l.w == 0 || l.h == 0 {
+        return;
     }
+    assert!(pitch >= l.w * p.bpe && dst.len() >= (l.d - 1) * slice_pitch + (l.h - 1) * pitch + l.w * p.bpe);
+    if l.tail.is_none() && l.d == 1 && l.zplane == 0 {
+        spans2d(p, l.w.max(l.pitch), l.w, l.h, |x, y, off, n| dst[y * pitch + x * p.bpe..][..n].copy_from_slice(&src[off..off + n]));
+        return;
+    }
+    let ox = l.tail.map_or(0, |t| t.0);
+    spans(p, l.w, l.h, l.d, ox, |x, y, z| l.offset(p, x, y, z), |x, y, z, off, n| dst[z * slice_pitch + y * pitch + x * p.bpe..][..n].copy_from_slice(&src[off..off + n]));
 }
 
 /// A level from row-major `src` (`pitch` bytes a row of elements, `slice_pitch` a plane of a
 /// volume) into its own span `dst` of a console texture (`Level::start..+len`).
 pub fn tile_level(p: &Pattern, l: &Level, src: &[u8], pitch: usize, slice_pitch: usize, dst: &mut [u8]) {
     assert!(dst.len() >= l.len && (l.h == 0 || src.len() >= (l.d - 1) * slice_pitch + (l.h - 1) * pitch + l.w * p.bpe));
-    for z in 0..l.d {
-        for y in 0..l.h {
-            let row = &src[z * slice_pitch + y * pitch..];
-            for x in 0..l.w {
-                let off = l.offset(p, x, y, z);
-                dst[off..off + p.bpe].copy_from_slice(&row[x * p.bpe..][..p.bpe]);
-            }
-        }
+    if l.w == 0 || l.h == 0 {
+        return;
     }
+    if l.tail.is_none() && l.d == 1 && l.zplane == 0 {
+        spans2d(p, l.w.max(l.pitch), l.w, l.h, |x, y, off, n| dst[off..off + n].copy_from_slice(&src[y * pitch + x * p.bpe..][..n]));
+        return;
+    }
+    let ox = l.tail.map_or(0, |t| t.0);
+    spans(p, l.w, l.h, l.d, ox, |x, y, z| l.offset(p, x, y, z), |x, y, z, off, n| dst[off..off + n].copy_from_slice(&src[z * slice_pitch + y * pitch + x * p.bpe..][..n]));
 }
 
 /// The (swizzle mode, element bytes, dimension) whose layout agrees with the owner's console
@@ -601,6 +648,84 @@ pub fn element(format: u32) -> Option<(usize, bool)> {
 mod tests {
     use super::*;
     use Bit::{X, Y};
+
+    /// Spans agree with the per-element offset everywhere: every element of every level
+    /// (mip tails, volumes, linear chains with odd sizes) detiled and tiled by `detile_level`
+    /// and `tile_level` lands where `Level::offset` says.
+    #[test]
+    fn spans_agree_with_the_element_offset() {
+        let mut checked = 0;
+        for &(dim, w, h, d, mips) in &[(3, 300u64, 37u32, 1u16, 9u16), (3, 64, 64, 6, 7), (3, 1, 1, 1, 1), (3, 129, 3, 1, 4), (4, 40, 24, 9, 5), (4, 16, 16, 16, 1)] {
+            for layout in [0x100, 0x105, 0x106, 0x109, 0x10a] {
+                for fmt in [61, 49, 28, 10, 2, 71, 98] {
+                    let Some(s) = Shape::of(dim, w, h, d, mips, fmt, layout, 1) else { continue };
+                    let src: Vec<u8> = (0..s.slice * s.arrays as usize).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
+                    let bpe = s.pattern.bpe;
+                    for l in &s.levels {
+                        if l.w == 0 || l.h == 0 {
+                            continue;
+                        }
+                        let (pitch, slice) = (l.w * bpe + 3 * bpe, (l.w * bpe + 3 * bpe) * l.h);
+                        let mut dst = vec![0u8; slice * l.d];
+                        detile_level(s.pattern, l, &src[l.start..], &mut dst, pitch, slice);
+                        let mut back = vec![0u8; l.len];
+                        tile_level(s.pattern, l, &dst, pitch, slice, &mut back);
+                        for z in 0..l.d {
+                            for y in 0..l.h {
+                                for x in 0..l.w {
+                                    let off = l.offset(s.pattern, x, y, z);
+                                    let at = z * slice + y * pitch + x * bpe;
+                                    assert_eq!(&dst[at..at + bpe], &src[l.start + off..][..bpe], "detile dim {dim} {w}x{h}x{d} layout {layout:#x} fmt {fmt} level {}x{}x{} ({x}, {y}, {z})", l.w, l.h, l.d);
+                                    assert_eq!(&back[off..off + bpe], &src[l.start + off..][..bpe], "tile dim {dim} {w}x{h}x{d} layout {layout:#x} fmt {fmt} ({x}, {y}, {z})");
+                                    checked += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 100_000, "{checked} elements");
+    }
+
+    /// A Bink video frame's planes (gate4w: one 3840x2160 R8 plane and two 1920x1080 R8 planes,
+    /// linear, X-581) detiled as `fill_levels` does, timed: the median of 9 frames, in ms.
+    /// Also the same planes in 4KB_S, the streamed textures' mode. Run in release:
+    /// `cargo test -p stream --release --lib -- --ignored bink_frame_detile_time --nocapture`.
+    #[test]
+    #[ignore]
+    fn bink_frame_detile_time() {
+        for layout in [0x100, 0x105] {
+            let planes: Vec<(Shape, Vec<u8>, Vec<u8>)> = [(3840u64, 2160u32), (1920, 1080), (1920, 1080)]
+                .iter()
+                .map(|&(w, h)| {
+                    let s = Shape::of(3, w, h, 1, 1, 61, layout, 1).unwrap();
+                    let src: Vec<u8> = (0..s.slice).map(|i| (i * 7) as u8).collect();
+                    let dst = vec![0u8; w as usize * h as usize];
+                    (s, src, dst)
+                })
+                .collect();
+            let mut planes = planes;
+            let mut times = Vec::new();
+            for _ in 0..9 {
+                let t = std::time::Instant::now();
+                for (s, src, dst) in planes.iter_mut() {
+                    let l = &s.levels[0];
+                    detile_level(s.pattern, l, &src[l.start..], dst, l.w, l.w * l.h);
+                }
+                times.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            times.sort_by(f64::total_cmp);
+            println!("TIMING layout {layout:#x}: a video frame's three planes detiled in {:.2} ms (median of 9; min {:.2}, max {:.2})", times[4], times[0], times[8]);
+            // Every element where the per-element offset says.
+            for (s, src, dst) in &planes {
+                let l = &s.levels[0];
+                for (y, x) in [(0, 0), (1, 17), (l.h - 1, l.w - 1), (333, 1001)] {
+                    assert_eq!(dst[y * l.w + x], src[l.start + l.offset(s.pattern, x, y, 0)], "{layout:#x} ({x}, {y})");
+                }
+            }
+        }
+    }
 
     /// D3D12's documented 64 KiB standard swizzle for 32-bit elements (the D3D12_TEXTURE_LAYOUT
     /// page): byte offset = pdep(x * 4, 0b1010_1010_1000_1111) + pdep(y, 0b0101_0101_0111_0000).
