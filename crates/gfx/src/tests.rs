@@ -2055,6 +2055,18 @@ fn world(timing: bool) {
     wait(5);
     assert_eq!(PARKED_COMMON.get(), parked + 4, "each no-access side in the common layout");
 
+    // Slot 85 with X-710's shape: the console's D16S8 (118, made a PC 32-bit depth with stencil)
+    // copied to a staging footprint in R16_TYPELESS for its depth plane: not copied, counted.
+    let d16_desc = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT(118), Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..depth_desc };
+    let d16 = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &d16_desc, D3D12_RESOURCE_STATE_COMMON);
+    let foot = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R16_TYPELESS, Width: 64, Height: 64, Depth: 1, RowPitch: 256 } };
+    let unlike = DEPTH_PLANE_UNLIKE.get();
+    open();
+    call!(list, 85, fn(*const Loc, u32, u32, u32, *const Loc, *const D3D12_BOX, u32), &Loc(rb, 1, 0, foot), 0, 0, 0, &Loc(d16, 0, 0, D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default()), std::ptr::null(), 0);
+    submit(6);
+    wait(6);
+    assert_eq!(DEPTH_PLANE_UNLIKE.get(), unlike + 1);
+
     if timing {
         // Each family N times through gfx's table, then the same call on the PC objects.
         const N: usize = 4000;
@@ -2126,8 +2138,8 @@ fn world(timing: bool) {
         }
         let ours = t.elapsed().as_secs_f64() * 1e6 / 256.0;
         let (qv, ql) = unsafe { pc::<ID3D12CommandQueue>(queue) };
-        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 6).is_ok());
-        wait(6);
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 7).is_ok());
+        wait(7);
         let t = std::time::Instant::now();
         // The same work straight: the list between two timing lists, then a fence signal.
         let f2: ID3D12Fence = unsafe { dev12.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
@@ -2138,8 +2150,8 @@ fn world(timing: bool) {
         }
         let raw = t.elapsed().as_secs_f64() * 1e6 / 256.0;
         rows.push(("execute (queue 35)", ours, raw));
-        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 7).is_ok());
-        wait(7);
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 8).is_ok());
+        wait(8);
         println!("call costs on WARP, debug layer {}: microseconds a call (ours through the table, the same call straight, ours less straight)", if debug_layer_on() { "on" } else { "off" });
         for (name, ours, raw) in rows {
             println!("  {ours:>9.2} {raw:>9.2} {:>9.2}  {name}", ours - raw);

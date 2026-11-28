@@ -2636,8 +2636,21 @@ fn copy_unlike(d: &D3D12_TEXTURE_COPY_LOCATION, s: &D3D12_TEXTURE_COPY_LOCATION)
             unsafe { ID3D12Resource::from_raw_borrowed(&r) }.map(|r| unsafe { r.GetDesc() }.Format)
         }
     };
+    let foot = |l: &D3D12_TEXTURE_COPY_LOCATION| l.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    // The console's D16S8 made a PC 32-bit depth with stencil (118 -> 20): the game's footprint of
+    // its depth plane is R16 (X-710), two bytes a texel against the PC plane's four.
+    for (t, f) in [(d, s), (s, d)] {
+        if !foot(t) && foot(f) && format(t).is_some_and(planar) && format(f).and_then(|x| format_bytes(x.0 as u32)) == Some(2) {
+            if DEPTH_PLANE_UNLIKE.hit() <= 8 {
+                host::log!("gfx: a footprint copy in format {} of a depth plane in format {} (the console's 16-bit depth, made 32-bit): not copied; from {}", format(f).unwrap().0, format(t).unwrap().0, host::callers(4));
+            }
+            return true;
+        }
+    }
     formats_unlike(format(d), format(s))
 }
+
+static DEPTH_PLANE_UNLIKE: host::Counter = host::Counter::new("gfx: footprint copies of a 16-bit depth plane the PC holds in 32 bits (not copied: a conversion pass if the picture needs one)");
 
 fn formats_unlike(a: Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT>, b: Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT>) -> bool {
     let (Some(a), Some(b)) = (a, b) else { return false };
