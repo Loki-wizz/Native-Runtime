@@ -632,9 +632,16 @@ thread_local! {
     });
 }
 
+static LONGER_SOURCE: host::Counter = host::Counter::new("stream: uncompressed requests whose source is longer than the destination (the destination's length copied)");
+
 fn decode_inner(options: u64, bc: u8, src: &[u8], dst: &mut [u8]) -> Hr {
+    // exe: X-343, X-597. The request builder sets bits 5-7 for chunk kinds 9 and 11-13 (zlib
+    // chunks of BC1, BC3, BC4, BC5 with a transform the platform's queue runs; the exe never
+    // names it). No chunk of the game's 57 texture files (about 1.03 million) is of those
+    // kinds (scratch\port\stream-lane-e.md), so this stays a loud stop.
     if options >> 5 & 7 != 0 {
-        host::stop!("stream: a request asks for a transform in option bits 5-7");
+        host::log!("stream: a request with transform {} (option bits 5-7), options {options:#x}", options >> 5 & 7);
+        host::stop!("stream: a request asks for a transform in option bits 5-7 (no chunk of the game's texture files does)");
     }
     let r = match (options & OPT_ZLIB != 0, bc) {
         (true, 0) => match inflate::zlib(src, dst) {
@@ -642,9 +649,14 @@ fn decode_inner(options: u64, bc: u8, src: &[u8], dst: &mut [u8]) -> Hr {
             Ok(_) => Err("zlib: shorter than the destination".to_string()),
             Err(e) => Err(e.to_string()),
         },
+        // DirectStorage's own rule for an uncompressed request: the sizes match. A shorter
+        // source fails (never a silent partial success); a longer one is counted.
+        (false, 0) if src.len() < dst.len() => Err(format!("uncompressed: {} source bytes for a destination of {}", src.len(), dst.len())),
         (false, 0) => {
-            let n = src.len().min(dst.len());
-            dst[..n].copy_from_slice(&src[..n]);
+            if src.len() > dst.len() {
+                LONGER_SOURCE.hit();
+            }
+            dst.copy_from_slice(&src[..dst.len()]);
             Ok(())
         }
         (false, bc) => match bcpack::Tables::get() {
@@ -696,6 +708,22 @@ mod tests {
         assert!(note_request(1 << 40, 0x1000, 77));
         assert_eq!(REPEATS.get(), before + 1);
         assert!(host::counters().iter().any(|(n, c)| n.starts_with("stream: repeated requests") && *c >= 1));
+    }
+
+    /// An uncompressed request: matching sizes copy; a shorter source fails; a longer one copies
+    /// the destination's length, counted.
+    #[test]
+    fn uncompressed_sizes_must_cover_the_destination() {
+        let src: Vec<u8> = (0..100u8).collect();
+        let mut dst = vec![0u8; 100];
+        assert_eq!(decode(0, &src, &mut dst), S_OK);
+        assert_eq!(dst, src);
+        let mut big = vec![7u8; 101];
+        assert_ne!(decode(0, &src, &mut big), S_OK, "a shorter source fails");
+        let longer = LONGER_SOURCE.get();
+        let mut small = vec![0u8; 50];
+        assert_eq!(decode(0, &src, &mut small), S_OK);
+        assert_eq!((&small[..], LONGER_SOURCE.get()), (&src[..50], longer + 1));
     }
 
     /// Calls a method-table slot of one of our objects as the game would.

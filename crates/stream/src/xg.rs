@@ -16,8 +16,8 @@ static SUGGESTED: host::Counter = host::Counter::new("xg: swizzle modes suggeste
 static COMPUTERS: host::Counter = host::Counter::new("xg: texture computers made");
 static NOT_READ: host::Counter = host::Counter::new("xg: texture computers refused (a description layout does not read)");
 static LAYOUTS: host::Counter = host::Counter::new("xg: layouts filled (slot +0x10)");
-static COPIES: host::Counter = host::Counter::new("xg: levels copied into the console layout (slots +0x40, +0x48)");
-static SEPARATE: host::Counter = host::Counter::new("xg: levels copied into a buffer of their own (+0x48; where the game puts it next is not followed)");
+static COPIES: host::Counter = host::Counter::new("xg: levels copied into the console layout (slot +0x40)");
+static READS: host::Counter = host::Counter::new("xg: levels read back out of the console layout into rows (slot +0x48, X-598)");
 static TILINGS: host::Counter = host::Counter::new("xg: tilings answered (slot +0x50)");
 
 /// The description XG takes: the 0x34 bytes of D3D12_RESOURCE_DESC (X-390).
@@ -172,16 +172,34 @@ extern "system" fn copy_into(p: *mut c_void, base: *mut u8, plane: u32, sub: u32
     S_OK
 }
 
-/// +0x48 (X-391): (the level's own buffer, plane 0, subresource, 0, linear source, row pitch,
-/// slice pitch): the level written at the buffer's start (the buffer is the level's size).
-extern "system" fn copy_level(p: *mut c_void, dst: *mut u8, plane: u32, sub: u32, _zero: usize, src: *const u8, row_pitch: u32, slice_pitch: u32) -> Hr {
+/// +0x48 (X-391, X-598): (linear destination, plane 0, subresource, box (0: the whole level),
+/// the texture's console bytes, row pitch, slice pitch): the level read out of its place in the
+/// texture as rows at those pitches. The game reads them on the processor (FUN_140979e30 copies
+/// them on into its own buffer). The source is the texture's base, as +0x40's destination is
+/// (inferred from +0x40 and XG's pair of copies).
+extern "system" fn copy_level(p: *mut c_void, dst: *mut u8, plane: u32, sub: u32, region: usize, src: *const u8, row_pitch: u32, slice_pitch: u32) -> Hr {
     let c = unsafe { this(p) };
-    let Some((level, _)) = place(&c.shape, sub).filter(|_| plane == 0) else {
-        host::log!("xg: level copy of plane {plane} subresource {sub} into a texture of {} levels x {} slices", c.shape.mips, c.shape.arrays);
-        host::stop!("xg: a level copy of a plane or subresource the texture does not have");
+    let Some((level, off)) = place(&c.shape, sub).filter(|_| plane == 0) else {
+        host::log!("xg: read of plane {plane} subresource {sub} from a texture of {} levels x {} slices", c.shape.mips, c.shape.arrays);
+        host::stop!("xg: a read of a plane or subresource the texture does not have");
     };
-    write(&c.shape, level, dst, src, row_pitch as usize, slice_pitch as usize);
-    SEPARATE.hit();
+    if region != 0 {
+        host::log!("xg: read of subresource {sub} with a box at {region:#x}");
+        host::stop!("xg: a read of part of a level (a box; only whole levels are read)");
+    }
+    let s = &c.shape;
+    let l = &s.levels[level];
+    let (pitch, plane) = (row_pitch as usize, slice_pitch as usize);
+    // SAFETY: the game's texture bytes hold the level at its place; its buffer holds every row
+    // at the pitches it passes.
+    let (from, to) = unsafe {
+        (
+            std::slice::from_raw_parts(src.add(off), l.len),
+            std::slice::from_raw_parts_mut(dst, (l.d - 1) * plane + (l.h.max(1) - 1) * pitch + l.w * s.pattern.bpe),
+        )
+    };
+    layout::detile_level(s.pattern, l, from, to, pitch, plane);
+    READS.hit();
     S_OK
 }
 
@@ -253,7 +271,7 @@ mod tests {
 
     /// As the game uses it: the layout's level offsets and sizes are the chain stream reads
     /// streamed bytes with; a level copied in with +0x40 at its offset reads back through
-    /// `layout` as the same linear rows; +0x48 writes the same bytes into a level-sized buffer.
+    /// `layout` as the same linear rows; +0x48 reads a level back out as those rows.
     #[test]
     fn the_computer_agrees_with_the_streamed_layout() {
         let mut mode = 0u32;
@@ -303,14 +321,18 @@ mod tests {
             layout::detile_level(p, l, &tex[l.start..l.start + l.len], &mut back, l.w * 8, 0);
             assert!(back == lin[i], "level {i} round trip");
         }
-        // +0x48: level 1 into its own buffer.
-        let l1 = &levels[1];
-        let mut own = vec![0u8; l1.len];
-        unsafe {
-            let copy: extern "system" fn(*mut c_void, *mut u8, u32, u32, usize, *const u8, u32, u32) -> Hr = slot(c, 0x48);
-            assert_eq!(copy(c, own.as_mut_ptr(), 0, 1, 0, lin[1].as_ptr(), (l1.w * 8) as u32, 0), S_OK);
+        // +0x48: each level read back out of the texture as rows, at a wider pitch than its own.
+        for (i, l) in levels.iter().enumerate() {
+            let pitch = l.w * 8 + 16;
+            let mut rows = vec![0xeeu8; (l.h - 1) * pitch + l.w * 8];
+            unsafe {
+                let read: extern "system" fn(*mut c_void, *mut u8, u32, u32, usize, *const u8, u32, u32) -> Hr = slot(c, 0x48);
+                assert_eq!(read(c, rows.as_mut_ptr(), 0, i as u32, 0, tex.as_ptr(), pitch as u32, 0), S_OK);
+            }
+            for y in 0..l.h {
+                assert!(rows[y * pitch..][..l.w * 8] == lin[i][y * l.w * 8..][..l.w * 8], "level {i} row {y} read back");
+            }
         }
-        assert!(own == tex[l1.start..l1.start + l1.len]);
         unsafe {
             let rel: extern "system" fn(*mut c_void) -> u32 = slot(c, 0x08);
             rel(c);
