@@ -241,6 +241,20 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
         let from = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(src), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
         let bx = D3D12_BOX { left: rect.left as u32, top: rect.top as u32, front: 0, right: rect.right as u32, bottom: rect.bottom as u32, back: 1 };
         list.CopyTextureRegion(&dst, 0, 0, 0, &from, Some(&bx));
+        // Diag `VICTORY_PRESENT_TINT=1`: at the first still's present the window buffer is
+        // cleared to magenta instead (a still from the window must then hold it).
+        let copy_off = cfg!(debug_assertions) && std::env::var("VICTORY_PRESENT_COPY").as_deref() == Ok("0");
+        let runs = !crate::lists_left_out() && !copy_off;
+        let n = host::meter::presents() + 1;
+        if cfg!(debug_assertions) && std::env::var("VICTORY_PRESENT_TINT").as_deref() == Ok("1") && host::stills::frames().first() == Some(&n) {
+            tint(pr, list, &back)?;
+        }
+        if host::stills::wanted(n) && runs {
+            match read_back(pr, list, src, rect) {
+                Ok(rb) => host::stills::give(n, Box::new(move || rb.take())),
+                Err(e) => host::log!("gfx: no read-back for the still at present {n}: {e}"),
+            }
+        }
         if enhanced {
             src_barrier(list, src, D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT(layout as i32))?;
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
@@ -251,8 +265,7 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
         let q = typed::<ID3D12CommandQueue>(pr.queue);
         // Diag `VICTORY_PRESENT_COPY=0`: the copy into the swap chain is left out (the present itself
         // still goes): a card hang bisected between the present and the game's lists.
-        let copy_off = cfg!(debug_assertions) && std::env::var("VICTORY_PRESENT_COPY").as_deref() == Ok("0");
-        if !crate::lists_left_out() && !copy_off {
+        if runs {
             q.ExecuteCommandLists(&[Some(list.cast()?)]);
         }
         // The system scales the shown part of the buffer to the window.
@@ -274,6 +287,186 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
         }
         Ok(hr)
     }
+}
+
+fn device(pr: &Presenter) -> windows::core::Result<ID3D12Device> {
+    let mut dev: Option<ID3D12Device> = None;
+    unsafe { typed::<ID3D12CommandQueue>(pr.queue).GetDevice(&mut dev)? };
+    Ok(dev.unwrap())
+}
+
+static TINTS: host::Counter = host::Counter::new("gfx: diag presents cleared to magenta (VICTORY_PRESENT_TINT)");
+
+/// The back buffer (in the copy-destination state) cleared to magenta, back in that state.
+unsafe fn tint(pr: &Presenter, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource) -> windows::core::Result<()> {
+    unsafe {
+        let dev = device(pr)?;
+        let heap: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })?;
+        let h = heap.GetCPUDescriptorHandleForHeapStart();
+        dev.CreateRenderTargetView(back, None, h);
+        list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+        list.ClearRenderTargetView(h, &[1.0, 0.0, 1.0, 1.0], None);
+        list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        // The clear reads the descriptor as it is recorded; the heap goes with this one present.
+        TINTS.hit();
+        host::log!("gfx: diag tint: present {} cleared to magenta", host::meter::presents() + 1);
+    }
+    Ok(())
+}
+
+/// A still's read-back: the presented surface copied whole into a read-back buffer by this
+/// present's list, done when the presenter's fence passes `value`.
+struct ReadBack {
+    fence: ID3D12Fence,
+    value: u64,
+    buf: ID3D12Resource,
+    pitch: usize,
+    rect: RECT,
+    format: DXGI_FORMAT,
+}
+unsafe impl Send for ReadBack {}
+
+/// Recorded while the surface is a copy source (after the copy into the window buffer).
+unsafe fn read_back(pr: &Presenter, list: &ID3D12GraphicsCommandList, src: &ID3D12Resource, rect: RECT) -> windows::core::Result<ReadBack> {
+    unsafe {
+        let dev = device(pr)?;
+        let desc = src.GetDesc();
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0u64;
+        dev.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut fp), None, None, Some(&mut total));
+        let bd = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: total,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buf: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buf)?;
+        let buf = buf.unwrap();
+        let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&buf), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp } };
+        let from = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(src), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+        list.CopyTextureRegion(&dst, 0, 0, 0, &from, None);
+        Ok(ReadBack { fence: pr.fence.clone(), value: pr.next + 1, buf, pitch: fp.Footprint.RowPitch as usize, rect, format: desc.Format })
+    }
+}
+
+impl ReadBack {
+    /// On the stills thread: waits (up to 10 s) for the card, then the shown rect as BGRA.
+    fn take(self) -> host::stills::Image {
+        unsafe {
+            let ev = CreateEventW(None, false, false, None).map_err(|e| e.to_string())?;
+            let set = self.fence.SetEventOnCompletion(self.value, ev);
+            let waited = set.is_ok() && WaitForSingleObject(ev, 10_000) == WAIT_OBJECT_0;
+            let _ = CloseHandle(ev);
+            if !waited {
+                return Err(format!("the card did not finish the present's list in 10 s ({set:?})"));
+            }
+            let mut p = std::ptr::null_mut();
+            self.buf.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+            let len = self.pitch * self.rect.bottom as usize;
+            let img = to_bgra(std::slice::from_raw_parts(p as *const u8, len), self.pitch, self.rect, self.format);
+            self.buf.Unmap(0, None);
+            img
+        }
+    }
+}
+
+/// The rect of a row-major surface as top-down BGRA (alpha 255); a float surface (linear) is
+/// encoded with the sRGB curve, as the display shows it.
+fn to_bgra(bytes: &[u8], pitch: usize, r: RECT, format: DXGI_FORMAT) -> host::stills::Image {
+    let Some(f) = swap_format(format) else { return Err(format!("a still of surface format {}", format.0)) };
+    let size = if f == DXGI_FORMAT_R16G16B16A16_FLOAT { 8 } else { 4 };
+    let (w, h) = ((r.right - r.left) as usize, (r.bottom - r.top) as usize);
+    let unit = |c: f32| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let mut out = Vec::with_capacity(w * h * 4);
+    for y in r.top as usize..r.bottom as usize {
+        for x in r.left as usize..r.right as usize {
+            let p = &bytes[y * pitch + x * size..][..size];
+            let [b, g, rd] = match f {
+                DXGI_FORMAT_R8G8B8A8_UNORM => [p[2], p[1], p[0]],
+                DXGI_FORMAT_B8G8R8A8_UNORM => [p[0], p[1], p[2]],
+                DXGI_FORMAT_R10G10B10A2_UNORM => {
+                    let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                    [(v >> 22 & 0xff) as u8, (v >> 12 & 0xff) as u8, (v >> 2 & 0xff) as u8]
+                }
+                _ => {
+                    let c = |i: usize| unit(srgb(half(u16::from_le_bytes([p[i], p[i + 1]]))));
+                    [c(4), c(2), c(0)]
+                }
+            };
+            out.extend([b, g, rd, 255]);
+        }
+    }
+    Ok((w as i32, h as i32, out))
+}
+
+/// Tests: `surface` (common state) cleared to `colour` and read back as a still is, through
+/// the presenter's queue and fence.
+#[cfg(test)]
+pub(crate) fn clear_and_read_back(surface: &ID3D12Resource, rect: RECT, colour: [f32; 4]) -> host::stills::Image {
+    let mut g = PRESENTER.lock().unwrap();
+    let pr = g.as_mut().unwrap();
+    let rb = unsafe {
+        let dev = device(pr).unwrap();
+        let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+        let heap: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() }).unwrap();
+        let h = heap.GetCPUDescriptorHandleForHeapStart();
+        dev.CreateRenderTargetView(surface, None, h);
+        list.ResourceBarrier(&[transition(surface, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+        list.ClearRenderTargetView(h, &colour, None);
+        list.ResourceBarrier(&[transition(surface, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        let rb = read_back(pr, &list, surface, rect).unwrap();
+        list.ResourceBarrier(&[transition(surface, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+        list.Close().unwrap();
+        let q = typed::<ID3D12CommandQueue>(pr.queue);
+        q.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        pr.next += 1;
+        q.Signal(&pr.fence, pr.next).unwrap();
+        (rb, alloc, list)
+    };
+    drop(g);
+    // The allocator and list live until the card is past them.
+    let (rb, _alloc, _list) = rb;
+    rb.take()
+}
+
+fn half(h: u16) -> f32 {
+    let s = if h >> 15 != 0 { -1.0 } else { 1.0 };
+    let (e, m) = ((h >> 10 & 0x1f) as i32, (h & 0x3ff) as f32);
+    match e {
+        0 => s * m * 2f32.powi(-24),
+        31 => 0.0,
+        _ => s * (1.0 + m / 1024.0) * 2f32.powi(e - 15),
+    }
+}
+
+fn srgb(c: f32) -> f32 {
+    if c <= 0.0031308 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+}
+
+#[cfg(test)]
+#[test]
+fn to_bgra_reads_each_surface_format() {
+    // A 2x2 surface, 16-byte rows; the still is its bottom-right pixel.
+    let r = RECT { left: 1, top: 1, right: 2, bottom: 2 };
+    let one = |px: &[u8], f| {
+        let mut b = vec![0u8; 32];
+        b[16 + px.len()..16 + 2 * px.len()].copy_from_slice(px);
+        to_bgra(&b, 16, r, f).unwrap().2
+    };
+    assert_eq!(one(&[10, 20, 30, 0], DXGI_FORMAT_R8G8B8A8_UNORM), [30, 20, 10, 255]);
+    assert_eq!(one(&[10, 20, 30, 0], DXGI_FORMAT_B8G8R8A8_UNORM_SRGB), [10, 20, 30, 255]);
+    // r 1023, g 0, b 512 (10 bits each, red lowest).
+    assert_eq!(one(&(1023u32 | 512 << 20).to_le_bytes(), DXGI_FORMAT_R10G10B10A2_UNORM), [128, 0, 255, 255]);
+    // r 1.0, g 0.0, b 0.5 as halves: 0.5 is 188 after the sRGB curve.
+    let f: Vec<u8> = [0x3c00u16, 0, 0x3800, 0x3c00].iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert_eq!(one(&f, DXGI_FORMAT_R16G16B16A16_FLOAT), [188, 0, 255, 255]);
+    assert!(to_bgra(&[0; 32], 16, r, DXGI_FORMAT_R32_FLOAT).is_err());
 }
 
 // exe: C-01#12
