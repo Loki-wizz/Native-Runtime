@@ -761,6 +761,27 @@ pub(super) fn heap_format_load(c: &mut Ctx, i: &Inst, h: u32) -> Result<(), Stri
     Ok(())
 }
 
+/// lift's desc_part names the raw-view rewrite steps of view-heap descriptor h as binding
+/// HEAP_PART + h (never a layout binding).
+pub(super) const HEAP_PART: usize = 1 << 30;
+
+/// A raw buffer view from the view heap at lane C's host slot hd{h} (lane C makes every buffer
+/// and constant-buffer view raw, with its remainder per host slot): (HLSL buffer, text added to
+/// each byte address). Read-only (an SRV; a store through it is refused by buffer_write).
+/// ponytail: a game slot never written (u32::MAX) reads host slot 0 instead of zeros; the
+/// console reads whatever that slot held, which is undefined too.
+pub(super) fn heap_raw(c: &mut Ctx, h: u32) -> (String, String) {
+    let mark = "// lane H: views by host slot".to_string();
+    if !c.decls.contains(&mark) {
+        c.decls.push(mark);
+    }
+    let b = format!("hb{h}");
+    if !c.body.contains(&format!("ByteAddressBuffer {b} =")) {
+        writeln!(c.body, "    ByteAddressBuffer {b} = ResourceDescriptorHeap[hd{h} == 0xffffffffu ? 0u : hd{h}]; uint {b}_rem = hd{h} == 0xffffffffu ? 0u : lane_c_rem.Load(hd{h} * 4u);").unwrap();
+    }
+    (b.clone(), format!(" + {b}_rem"))
+}
+
 /// An inline integer constant (guide 6.2: 1..64, -1..-16, sign extended to 64 bits) as a lane
 /// mask: this thread's bit of it.
 pub(super) fn const_mask(c: &Ctx, code: u32) -> Option<String> {

@@ -195,7 +195,9 @@ fn konst_of(c: &Ctx, code: u32, lit: Option<u32>) -> Option<u32> {
 
 /// One step of the raw-view rewrite of a buffer descriptor (Sym::DescPart), or None.
 fn desc_part(c: &Ctx, name: &str, s0: u32, s1: u32, lit: Option<u32>) -> Option<Sym> {
-    let g = |r: u32| if r <= 105 { c.sym.get(&r).copied() } else { None };
+    // Lane H: a view-heap descriptor's words take the same steps, under a binding number past any
+    // real binding (compute::HEAP_PART + h); only its word 0 is read as a view (heap_raw).
+    let g = |r: u32| if r <= 105 { c.sym.get(&r).copied().map(|x| if let Sym::HeapDesc(h, k, false) = x { Sym::Desc(compute::HEAP_PART + h as usize, k) } else { x }) } else { None };
     let k = |r: u32| if r <= 105 && c.sym.contains_key(&r) { None } else { konst_of(c, r, lit) };
     let either = |f: &dyn Fn(Option<Sym>, Option<u32>) -> Option<Sym>| f(g(s0), k(s1)).or_else(|| f(g(s1), k(s0)));
     match name {
@@ -388,7 +390,9 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         };
         let m = if mask == 106 && c.vcc {
             "vcc_l".to_string()
-        } else if c.tree && c.masks.contains(&mask) {
+        } else if c.masks.contains(&mask) {
+            // Lane H: in the straight walk too (exec is the whole group there, so a mask register is
+            // this thread's bit as in tree mode).
             format!("m{mask}")
         } else {
             return refuse(format!("v_cndmask_b32 with mask s{mask} (only VCC from a compare is lifted)"));
@@ -1121,6 +1125,8 @@ fn raw_view(c: &mut Ctx, r: u32, name: &str) -> Result<(String, String), String>
             }
             Ok((buf, String::new()))
         }
+        // Lane H: a buffer descriptor from the view heap (bindless).
+        (Some(Sym::HeapDesc(h, 0, false)), _) => Ok(compute::heap_raw(c, h)),
         (x, _) => refuse(format!("{name} through s{r} ({x:?}), not a known buffer descriptor")),
     }
 }
@@ -3013,7 +3019,7 @@ fn tinst(c: &mut Ctx, code: &[Inst], k: usize, act: crate::structure::Act, stage
     if touches {
         return mask_op(c, i).map_err(|e| if e.starts_with("a lane-mask operation") { format!("{e} in {name}") } else { e });
     }
-    step(c, i, stage, weights_ok)
+    step(c, i, stage, weights_ok).map_err(|e| if e.starts_with("lane mask") { format!("{e} in {name}") } else { e })
 }
 
 #[cfg(test)]
