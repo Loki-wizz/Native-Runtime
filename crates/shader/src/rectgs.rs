@@ -16,10 +16,13 @@ fn out_fields(vs_hlsl: &str) -> Option<Vec<&str>> {
     Some(body.lines().map(str::trim).filter(|l| !l.is_empty()).collect())
 }
 
-/// FNV-1a 64 of the fields' text: the generated program's key.
+/// The generator's rule, part of every key (a new rule makes new programs, never reuses old ones).
+const RULE: &str = "corner opposite the longest screen edge";
+
+/// FNV-1a 64 of the rule and the fields' text: the generated program's key.
 fn key(fields: &[&str]) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in fields.join("\n").bytes() {
+    for b in RULE.bytes().chain(fields.join("\n").bytes()) {
         h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
     }
     format!("{h:016x}")
