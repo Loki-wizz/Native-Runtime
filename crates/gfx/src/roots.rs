@@ -1,5 +1,6 @@
 //! Root signatures (agreed with lane D). Every constant buffer is a raw buffer view (views.rs), so
 //! the game's descriptions change before they are serialized:
+//! - a 32-bit-constants parameter at index k becomes b(k) in ROOT_CONST_SPACE (by index, not register);
 //! - a CBV range or root CBV becomes an SRV one at the same register, in its space + CONSTANT_SPACE
 //!   (with real constant buffers, `crate::real_constants`, they stay CBVs at the game's register);
 //! - after the game's parameters come, first, one root constant per view table (every table but
@@ -21,6 +22,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 /// Where constant buffers' registers move: CBV b(n) space(s) is SRV t(n) space(s + this).
 pub const CONSTANT_SPACE: u32 = 1000;
+/// Where the game's root constants move (agreed with lanes H and D): the 32-bit-constants parameter
+/// at index k of a game root signature is b(k) in this space. The console's programs bind root
+/// constants by parameter, and the register a program's own container names differs per program
+/// (gate2b: 18 compute pipelines refused), so converted programs read them by index.
+pub const ROOT_CONST_SPACE: u32 = 901;
 
 /// What a list needs of a root signature we extended.
 #[derive(Default, Debug, PartialEq)]
@@ -104,7 +110,7 @@ fn ours(space: u32) {
 /// second vector, which must outlive the serialization.
 fn extend(list: Vec<Param>) -> (Vec<D3D12_ROOT_PARAMETER1>, Vec<Vec<D3D12_DESCRIPTOR_RANGE1>>) {
     let (mut out, mut keep, mut k) = (Vec::new(), Vec::new(), 0u32);
-    for (mut p, mut rs) in list {
+    for (index, (mut p, mut rs)) in list.into_iter().enumerate() {
         unsafe {
             match p.ParameterType {
                 D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
@@ -119,7 +125,11 @@ fn extend(list: Vec<Param>) -> (Vec<D3D12_ROOT_PARAMETER1>, Vec<Vec<D3D12_DESCRI
                     p.Anonymous.DescriptorTable = D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: rs.len() as u32, pDescriptorRanges: rs.as_ptr() };
                     keep.push(rs);
                 }
-                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => ours(p.Anonymous.Constants.RegisterSpace),
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                    ours(p.Anonymous.Constants.RegisterSpace);
+                    p.Anonymous.Constants.ShaderRegister = index as u32;
+                    p.Anonymous.Constants.RegisterSpace = ROOT_CONST_SPACE;
+                }
                 t => {
                     ours(p.Anonymous.Descriptor.RegisterSpace);
                     if t == D3D12_ROOT_PARAMETER_TYPE_CBV && !crate::real_constants() {
@@ -209,6 +219,52 @@ pub(crate) unsafe fn serialize(d: &D3D12_VERSIONED_ROOT_SIGNATURE_DESC, blob: *m
     r
 }
 
+/// A serialized signature in words, for `<run>.roots.tsv` (diag): its parameters, then its static
+/// samplers (register/space, visibility, filter, address modes, compare, anisotropy, lod range, bias,
+/// border colour), `;`-separated.
+pub(crate) fn describe(blob: &[u8]) -> (String, String) {
+    let vis = |v: D3D12_SHADER_VISIBILITY| ["all", "vs", "hs", "ds", "gs", "ps", "as", "ms"].get(v.0 as usize).copied().unwrap_or("?");
+    let kind = |t: D3D12_DESCRIPTOR_RANGE_TYPE| ["t", "u", "b", "s"].get(t.0 as usize).copied().unwrap_or("?");
+    let (mut ps, mut ss) = (String::new(), String::new());
+    unsafe {
+        let mut des = std::ptr::null_mut();
+        if D3D12CreateVersionedRootSignatureDeserializer(blob.as_ptr() as *const _, blob.len(), &ID3D12VersionedRootSignatureDeserializer::IID, &mut des).is_err() {
+            return ("unreadable".into(), String::new());
+        }
+        let des = ID3D12VersionedRootSignatureDeserializer::from_raw(des);
+        let Ok(v) = des.GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1) else { return ("unreadable".into(), String::new()) };
+        let r = (*v).Anonymous.Desc_1_1;
+        for (i, p) in params(r.pParameters, r.NumParameters).iter().enumerate() {
+            let v = vis(p.ShaderVisibility);
+            ps += &match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    let t = p.Anonymous.DescriptorTable;
+                    let rs: Vec<String> = params(t.pDescriptorRanges, t.NumDescriptorRanges).iter().map(|r| {
+                        let n = if r.NumDescriptors == u32::MAX { "unbounded".to_string() } else { r.NumDescriptors.to_string() };
+                        format!("{}{}/{}+{n}", kind(r.RangeType), r.BaseShaderRegister, r.RegisterSpace)
+                    }).collect();
+                    format!("p{i} table {v} [{}]", rs.join(","))
+                }
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                    let c = p.Anonymous.Constants;
+                    format!("p{i} constants {v} b{}/{} x{}", c.ShaderRegister, c.RegisterSpace, c.Num32BitValues)
+                }
+                t => {
+                    let d = p.Anonymous.Descriptor;
+                    let k = match t { D3D12_ROOT_PARAMETER_TYPE_CBV => "cbv b", D3D12_ROOT_PARAMETER_TYPE_SRV => "srv t", _ => "uav u" };
+                    format!("p{i} {k}{}/{} {v}", d.ShaderRegister, d.RegisterSpace)
+                }
+            };
+            ps += "; ";
+        }
+        for s in params(r.pStaticSamplers, r.NumStaticSamplers) {
+            ss += &format!("s{}/{} {} filter {:#x} address {}/{}/{} compare {} aniso {} lod {}..{} bias {} border {}; ", s.ShaderRegister, s.RegisterSpace, vis(s.ShaderVisibility),
+                s.Filter.0, s.AddressU.0, s.AddressV.0, s.AddressW.0, s.ComparisonFunc.0, s.MaxAnisotropy, s.MinLOD, s.MaxLOD, s.MipLODBias, s.BorderColor.0);
+        }
+    }
+    (ps, ss)
+}
+
 /// Read back from a serialized signature what the lists need (empty for one we did not extend).
 pub(crate) fn info(blob: &[u8]) -> RootInfo {
     let mut info = RootInfo::default();
@@ -243,4 +299,37 @@ pub(crate) fn info(blob: &[u8]) -> RootInfo {
         }
     }
     info
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `describe` reads back a signature's root constants and static samplers (for roots.tsv).
+    #[test]
+    fn describe_names_constants_and_static_samplers() {
+        let p = [D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 502, RegisterSpace: 0, Num32BitValues: 2 } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        }];
+        let s = [D3D12_STATIC_SAMPLER_DESC { ShaderRegister: 3, RegisterSpace: 1, ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL, MaxLOD: 1000.0, AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP, AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP, AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP, ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER, ..Default::default() }];
+        let d = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: 1, pParameters: p.as_ptr(), NumStaticSamplers: 1, pStaticSamplers: s.as_ptr(), Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE } },
+        };
+        let mut blob = None;
+        unsafe { D3D12SerializeVersionedRootSignature(&d, &mut blob, None) }.unwrap();
+        let b = blob.unwrap();
+        let bytes = unsafe { std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()) };
+        let (ps, ss) = describe(bytes);
+        assert_eq!(ps, "p0 constants all b502/0 x2; ");
+        // Through gfx's extension, the same constants (parameter 0) become b0 in ROOT_CONST_SPACE.
+        let mut ext = None;
+        unsafe { serialize(&d, &mut ext, std::ptr::null_mut()) }.unwrap();
+        let e = ext.unwrap();
+        let (ps, _) = describe(unsafe { std::slice::from_raw_parts(e.GetBufferPointer() as *const u8, e.GetBufferSize()) });
+        assert!(ps.starts_with("p0 constants all b0/901 x2; "), "{ps}");
+        assert_eq!(ss, "s3/1 ps filter 0x0 address 1/1/1 compare 1 aniso 0 lod 0..1000 bias 0 border 0; ");
+    }
 }

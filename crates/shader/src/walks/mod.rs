@@ -208,6 +208,28 @@ pub fn opaque_ranges(code: &[Inst]) -> Vec<(u32, u32)> {
         .collect()
 }
 
+/// Scalar registers a region writes that later code reads before writing them again (in program
+/// order): the region's scalar or mask outputs, which lane A's opaque regions must be told of
+/// (masks) or which must be dead. A first reading: control flow after the region is not
+/// followed, so lane A's check is the proof.
+pub fn region_scalar_outputs(code: &[Inst], (first, last): (u32, u32)) -> Vec<Reg> {
+    let written: BTreeSet<Reg> = code.iter().filter(|i| (first..=last).contains(&i.off)).filter_map(dest).filter(|&r| r < V).collect();
+    written
+        .into_iter()
+        .filter(|&r| {
+            for i in code.iter().filter(|i| i.off > last) {
+                if sources(i).contains(&r) || (r == 106 && cndmask(i).is_some()) {
+                    return true;
+                }
+                if dest(i) == Some(r) {
+                    return false;
+                }
+            }
+            false
+        })
+        .collect()
+}
+
 pub fn walk_ops_outside(code: &[Inst], spans: &[(u32, u32)]) -> Vec<u32> {
     code.iter()
         .filter(|i| is_bvh(i) || i.enc == Enc::Ds && matches!(i.op, 13 | 14 | 45) /* DS write, write2, read-exchange after the decoder fix (X-536) */)
@@ -437,7 +459,7 @@ mod tests {
                 eprintln!("walk region {k} loop {:#x}..={:#x} set-up {setup:x?} stack-only {alone}", span.0, span.1);
                 let at = code.iter().position(|i| i.off == span.1).unwrap_or(0);
                 if let Some(r) = opaque_ranges(&code).into_iter().find(|r| r.0 == span.0) {
-                    eprintln!("  opaque range {:#x}-{:#x}", r.0, r.1);
+                    eprintln!("  opaque range {:#x}-{:#x} scalar outputs {:?}", r.0, r.1, region_scalar_outputs(&code, r));
                 }
                 let around: Vec<String> = code[at.saturating_sub(2)..(at + 5).min(code.len())].iter().map(|i| format!("{:x} {} d{} s{}", i.off, i.name().unwrap_or("?"), i.f(22, 16), i.f(7, 0))).collect();
                 eprintln!("  at its end: {around:?}");
