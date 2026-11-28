@@ -123,6 +123,11 @@ fn game_image() -> (usize, usize) {
     }
 }
 
+/// game, ours or other, for an instruction address.
+pub(crate) fn source_name(from: usize) -> &'static str {
+    SOURCES[source(from)]
+}
+
 fn source(from: usize) -> usize {
     let (ob, os) = crate::residue::our_image();
     let (gb, gs) = game_image();
