@@ -495,6 +495,13 @@ mod tests {
                 }
             }
         }
+        // WALK_SITES=<key>: each site as `sites` finds it.
+        if let Ok(k) = std::env::var("WALK_SITES") {
+            let (_, code) = walk_programs().into_iter().find(|(x, _)| *x == k).unwrap();
+            for s in sites(&code) {
+                println!("site {s:x?}");
+            }
+        }
         // WALK_AT=<key>@<offset>: the instruction there, its sources and each source's writers.
         if let Ok(at) = std::env::var("WALK_AT") {
             let (k, off) = at.split_once('@').unwrap();

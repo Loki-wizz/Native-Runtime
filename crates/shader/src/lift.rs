@@ -34,6 +34,8 @@ use tree::*;
 mod stage;
 use stage::*;
 mod prelude;
+// Lane F: walk regions as ray queries.
+mod rt;
 use prelude::*;
 
 pub const PIXEL: u32 = 0;

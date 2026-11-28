@@ -428,7 +428,7 @@ fn a_walk_region_is_answered_by_the_scene() {
     let scene = scene::Scene {
         instances: vec![scene::Instance { transform: [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 5.], id: 3, mask: 0x01, flags: 0, geometries: vec![vec![[[-1., -1., 0.], [-1., 2., 0.], [2., -1., 0.]]]] }],
     };
-    let region = Region { mask: Mask::Known(0xff), hit: Hit::Closest, origin: [V, V + 1, V + 2], dir: [V + 3, V + 4, V + 5], tmin: None, tmax: V + 6, flags: None, hit_out: Some(V + 7), instance: Some(V + 8), geometry: None, primitive: None, bary: None };
+    let region = Region { mask: Mask::Known(0xff), hit: Hit::Closest, origin: [V, V + 1, V + 2], dir: [V + 3, V + 4, V + 5], tmin: None, tmax: V + 6, flags: None, hit_out: Some(V + 7), instance: Some(V + 8), geometry: None, primitive: None, bary: None, far: None };
     let mut w = Wave::new(32);
     let b = |x: f32| x.to_bits();
     for l in 0..2 {
