@@ -55,7 +55,7 @@ impl Thread {
         }
         if let Some((tl, reg)) = sim::trace_at() {
             if tl == l {
-                eprintln!("T {:x} {} {}", i.off, if reg == SCC { self.scc_bit } else { bit(&self.r, reg, l) } as u8, self.act() as u8);
+                eprintln!("T {:x} {:x} {}", i.off, if reg < 128 { self.r.v[reg as usize] as u64 } else { self.r.scc as u64 }, self.act() as u8);
             }
         }
         debug_assert_eq!(active, self.act());
@@ -94,7 +94,13 @@ impl Thread {
             return;
         }
         if quad_helpers(i) {
-            // Per thread whole-quad mode changes nothing (helpers are the hardware's).
+            // Per thread whole-quad mode changes nothing (helpers are the hardware's); from
+            // another mask (`s_wqm exec, s12`) the thread is on where that mask has its bit.
+            let s = ssrc0(i);
+            if s != EXEC && s < 128 {
+                let b = bit(&self.r, s, l);
+                set_bit(&mut self.r, EXEC, l, b);
+            }
             self.scc_bit = self.act();
             return;
         }
@@ -122,7 +128,15 @@ impl Thread {
                     self.r.v[r] = 0;
                 }
             }
-            set_bit(&mut self.r, d as u32, l, self.scc_bit);
+            if self.w64 && !dst_wide(i) {
+                // One 32-bit register in wave64: the bit in that register (lane mod 32).
+                if d < 128 {
+                    self.r.v[d] = (self.scc_bit as u32) << (l % 32);
+                    self.r.known[d] = true;
+                }
+            } else {
+                set_bit(&mut self.r, d as u32, l, self.scc_bit);
+            }
         }
         if done.scc_from_mask {
             let n = name(i);
@@ -132,7 +146,7 @@ impl Thread {
             let (s0, s1) = (ssrc0(i), ssrc1(i));
             let m = if s1 == 128 { Some(s0) } else if s0 == 128 { Some(s1) } else { None };
             if let Some(m) = m.filter(|&m| m < 128) {
-                let b = bit(&self.r, m, l);
+                let b = if self.w64 && !name(i).ends_with("64") { self.r.v[m as usize] >> (l % 32) & 1 == 1 } else { bit(&self.r, m, l) };
                 self.scc_bit = if name(i).contains("_lg_") { b } else { !b };
             }
         }
@@ -219,6 +233,12 @@ pub fn compare(code: &[Inst], lanes: u32, seeds: u32, mut per_lane: impl FnMut(u
     Ok(compared)
 }
 
+/// STRUCTURE_VOTE=k: print each vote taken after instruction k (debug).
+fn vote_watch() -> Option<usize> {
+    static P: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var("STRUCTURE_VOTE").ok()?.parse().ok())
+}
+
 /// How a lane leaves a list of nodes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Out {
@@ -259,6 +279,9 @@ impl Simt<'_> {
                         let srcs: Vec<usize> = self.mask_data.range((k, 0)..=(k, u32::MAX)).map(|x| x.1 as usize).collect();
                         if !srcs.is_empty() {
                             let i = &self.code[k];
+                            // The whole mask (a register pair in wave64), from its first register.
+                            let w64 = self.t.first().is_some_and(|t| t.w64);
+                            let srcs: Vec<usize> = srcs.iter().map(|&c| if w64 { c & !1 } else { c }).collect();
                             let ms: Vec<u64> = srcs.iter().map(|&c| live.iter().filter(|&&l| self.t[l].lane(c as u32)).fold(0u64, |m, &l| m | 1 << self.t[l].l)).collect();
                             let d = sdst(i).map(|d| d as usize);
                             let dw = dst_wide(i);
@@ -302,6 +325,9 @@ impl Simt<'_> {
                         }
                         for &(_, reg) in self.wave_votes.range((k, 0)..=(k, u32::MAX)) {
                             let any = live.iter().any(|&l| self.t[l].lane(reg));
+                            if vote_watch() == Some(k) {
+                                eprintln!("VOTE {k} reg {reg}: live {live:?} bits {:?}", live.iter().map(|&l| self.t[l].lane(reg) as u8).collect::<Vec<_>>());
+                            }
                             for &l in &live {
                                 self.t[l].votes.insert(reg, any);
                             }
@@ -432,8 +458,14 @@ fn show_paths(code: &[Inst], l: u32, at: usize) {
 
 /// Structure a program and check it on synthetic lanes: Ok(seeds compared) or why not.
 pub fn check(code: &[Inst], w64: bool, seeds: u32) -> Result<(super::Structured, u32), String> {
+    check_with(code, w64, seeds, std::collections::HashSet::new())
+}
+
+/// The same, with the thread's activity decided at run time at the instructions in `merge`
+/// from the start (lane G: NGG barriers, so every thread meets each at one place in the tree).
+pub fn check_with(code: &[Inst], w64: bool, seeds: u32, merge: std::collections::HashSet<usize>) -> Result<(super::Structured, u32), String> {
     let lanes = if w64 { 64 } else { 32 };
-    let st = structured(code, w64)?;
+    let st = structured_with(code, w64, merge)?;
     let mut cache: Option<(u64, Vec<(Trace, Ending)>)> = None;
     let n = compare(code, lanes, seeds, |l, seed, cap| {
         if cache.as_ref().is_none_or(|c| c.0 != seed) {
@@ -446,9 +478,12 @@ pub fn check(code: &[Inst], w64: bool, seeds: u32) -> Result<(super::Structured,
 
 /// The structured form alone (no check).
 pub fn structured(code: &[Inst], w64: bool) -> Result<super::Structured, String> {
+    structured_with(code, w64, std::collections::HashSet::new())
+}
+
+pub fn structured_with(code: &[Inst], w64: bool, mut merge: std::collections::HashSet<usize>) -> Result<super::Structured, String> {
     // Where keeping active and inactive threads apart makes a cycle with two entries, decide
     // activity at run time there instead (predicated), until the graph is reducible.
-    let mut merge = std::collections::HashSet::new();
     let mut rounds = 0;
     let st = loop {
         rounds += 1;
@@ -457,7 +492,7 @@ pub fn structured(code: &[Inst], w64: bool) -> Result<super::Structured, String>
         // at the same place: run such an instruction once for both (predicated).
         let mut acts: HashMap<usize, Vec<Act>> = HashMap::new();
         for node in &g.nodes {
-            for &(k, a) in &node.insts {
+            for (&k, &a) in node.states.iter().zip(&node.state_acts) {
                 let v = acts.entry(k).or_default();
                 if !v.contains(&a) {
                     v.push(a);

@@ -10,7 +10,7 @@ use crate::{log, paths, Exports};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// Console-only DLLs: never loaded from Windows even where this PC has a DLL of that name
@@ -74,6 +74,26 @@ struct Host {
 }
 
 static HOST: Mutex<Option<Host>> = Mutex::new(None);
+
+/// Exports of the game's own DLLs that a crate of ours wraps: (DLL, name, our function, where
+/// the real address goes).
+static WRAPS: Mutex<Vec<(String, String, usize, &'static AtomicUsize)>> = Mutex::new(Vec::new());
+
+pub(crate) fn wrap_game_export(dll: &str, name: &str, wrapper: usize, real: &'static AtomicUsize) {
+    WRAPS.lock().unwrap_or_else(|e| e.into_inner()).push((norm(dll), name.to_string(), wrapper, real));
+}
+
+/// The wrapper an import of game DLL `dll`'s `name` binds to, its real address `a` (forwards
+/// followed) kept for it; None when nothing wraps it or the export is missing.
+fn wrapped(dll: &str, name: &str, a: usize) -> Option<usize> {
+    if a == 0 {
+        return None;
+    }
+    let w = WRAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let &(_, _, wrapper, real) = w.iter().find(|(d, n, ..)| d == dll && n == name)?;
+    real.store(a, Ordering::Release);
+    Some(wrapper)
+}
 
 fn host() -> std::sync::MutexGuard<'static, Option<Host>> {
     HOST.lock().unwrap_or_else(|e| e.into_inner())
@@ -218,7 +238,7 @@ impl Host {
             return (a(), Kind::Host);
         }
         if let Some(path) = Self::is_game_dll(dll) {
-            return match self.map_dll(dll, &path) {
+            let (a, kind) = match self.map_dll(dll, &path) {
                 Ok(m) => match m.img.export(name) {
                     Some(Ok(a)) => (a, Kind::Game),
                     Some(Err(fwd)) => match fwd.split_once('.') {
@@ -228,6 +248,10 @@ impl Host {
                     None => (0, Kind::WindowsMissing),
                 },
                 Err(e) => crate::stop_now(&format!("host: map {dll}: {e}")),
+            };
+            return match wrapped(dll, name, a) {
+                Some(w) => (w, Kind::Host),
+                None => (a, kind),
             };
         }
         let h = self.windows(dll);
@@ -1064,6 +1088,7 @@ unsafe extern "system" fn get_proc_address(m: usize, name: *const u8) -> usize {
             },
             None => 0,
         };
+        let a = wrapped(&md.name, &name_s, a).unwrap_or(a);
         (md.name.clone(), a)
     } else if let Some((dll, _)) = h.pseudo.iter().find(|(_, &v)| v == m).map(|(d, v)| (d.clone(), *v)) {
         let a = h.resolve(&dll, &name_s).0;
@@ -1101,7 +1126,7 @@ unsafe extern "system" fn get_proc_address(m: usize, name: *const u8) -> usize {
 static FILES: AtomicBool = AtomicBool::new(false);
 static G_PATHS: crate::Counter = crate::Counter::new("host: G: paths translated to the game folder");
 static G_WRITES: crate::Counter = crate::Counter::new("host: writes to G: refused (read-only, as on the console)");
-static OTHER_DRIVES: crate::Counter = crate::Counter::new("host: paths on another console drive, passed as given");
+static T_PATHS: crate::Counter = crate::Counter::new("host: T: paths translated to the temporary folder");
 const FILE_OVERRIDES: &[(&str, fn() -> usize)] = &[
     ("CreateFileW", || create_file_w as *const () as usize),
     ("GetFileAttributesW", || get_file_attributes_w as *const () as usize),
@@ -1129,7 +1154,21 @@ extern "system" {
     fn MoveFileExW(a: *const u16, b: *const u16, f: u32) -> i32;
 }
 
-/// A path as this PC names it: G:\x becomes <game folder>\x. Returns (path, on G:).
+/// Whether `s` lies in a PC folder of ours (we hand those out: storage, the game folder).
+fn ours(s: &str) -> bool {
+    static ROOTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let roots = ROOTS.get_or_init(|| {
+        [paths::game_dir(), paths::storage_dir(), paths::cache_dir(), paths::logs_dir(), std::env::temp_dir().join("victory-t")]
+            .iter()
+            .map(|p| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase())
+            .collect()
+    });
+    let s = s.to_ascii_lowercase().replace('/', "\\");
+    roots.iter().any(|r| s.strip_prefix(r.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\')))
+}
+
+/// A path as this PC names it: G:\x becomes <game folder>\x, T:\x a temporary folder; a PC
+/// path of ours passes; any other drive stops. Returns (path, on G:).
 fn pc_path(p: *const u16) -> (Vec<u16>, bool) {
     if p.is_null() {
         return (vec![0], false);
@@ -1145,8 +1184,22 @@ fn pc_path(p: *const u16) -> (Vec<u16>, bool) {
         pc.push_str(&s[2..]);
         return (pc.encode_utf16().chain([0]).collect(), true);
     }
-    if drive && !b[0].eq_ignore_ascii_case(&b'C') && OTHER_DRIVES.hit() <= 8 {
-        log!("host: a path on console drive {}: {s}", &s[..2]);
+    if drive && b[0].eq_ignore_ascii_case(&b'T') {
+        // The console's temporary drive: a folder of ours.
+        let t = std::env::temp_dir().join("victory-t");
+        if T_PATHS.hit() == 1 {
+            let _ = std::fs::create_dir_all(&t);
+            log!("host: T: (the console's temporary drive) is {}", t.display());
+        }
+        let mut pc = t.into_os_string().to_string_lossy().into_owned();
+        pc.push_str(&s[2..]);
+        return (pc.encode_utf16().chain([0]).collect(), false);
+    }
+    if drive && !ours(&s) {
+        // Any other drive is one the console names and we have not mapped, or a PC path we
+        // never handed out: passing it on could read or write a real drive of the owner's.
+        log!("host: a path on an unmapped drive: {s}");
+        crate::stop!("host: a file path on a drive not mapped to a PC folder (named just above)");
     }
     (s.encode_utf16().chain([0]).collect(), false)
 }
@@ -1315,7 +1368,52 @@ unsafe extern "system" fn reg_close_key(key: usize) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn console_drives_map_to_pc_folders_and_our_paths_pass() {
+        let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let text = |v: Vec<u16>| String::from_utf16_lossy(&v[..v.len() - 1]);
+        let (g, on_g) = super::pc_path(w(r"G:\data\a.pak").as_ptr());
+        assert!(on_g && text(g).ends_with(r"\data\a.pak"));
+        let (t, on_g) = super::pc_path(w(r"T:\x.tmp").as_ptr());
+        assert!(!on_g && text(t) == std::env::temp_dir().join("victory-t").to_string_lossy() + r"\x.tmp");
+        let ours = super::paths::storage_dir().join("local").join("f.bin");
+        assert!(super::ours(&ours.to_string_lossy().to_uppercase().replace('\\', "/")));
+        assert!(!super::ours(r"E:\owners\files"));
+        let near = super::paths::storage_dir().to_string_lossy().into_owned() + "-other\\f";
+        assert!(!super::ours(&near), "a sibling folder with the same prefix is not ours");
+    }
+
     use super::*;
+
+    /// A wrapped export of a game DLL: the import binds to the wrapper and the real address is
+    /// kept; other exports of that DLL and other DLLs are untouched. With the game's folder, a
+    /// real one: Bink2Scarlett.dll's BinkDoFrameAsyncWait through the binder itself.
+    #[test]
+    fn a_wrapped_game_export_binds_to_the_wrapper() {
+        static REAL: AtomicUsize = AtomicUsize::new(0);
+        wrap_game_export("Test-Wrap.DLL", "F", 0x1234, &REAL);
+        assert_eq!(wrapped("test-wrap.dll", "F", 0x5678), Some(0x1234));
+        assert_eq!(REAL.load(Ordering::Acquire), 0x5678);
+        assert_eq!(wrapped("test-wrap.dll", "G", 0x9), None, "another export of the DLL");
+        assert_eq!(wrapped("other.dll", "F", 0x9), None, "another DLL");
+        assert_eq!(wrapped("test-wrap.dll", "F", 0), None, "a missing export is not wrapped");
+        let dll = "bink2scarlett.dll";
+        if Host::is_game_dll(dll).is_none() {
+            eprintln!("SKIPPED the binder half: no {dll} in the game folder");
+            return;
+        }
+        static BINK: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn wrapper() {}
+        wrap_game_export(dll, "BinkDoFrameAsyncWait", wrapper as *const () as usize, &BINK);
+        let mut h = Host { census: false, ours: HashMap::new(), mods: Vec::new(), pending: Vec::new(), tail: None, windows: HashMap::new(), pseudo: HashMap::new(), made: HashMap::new() };
+        let (a, kind) = h.resolve(dll, "BinkDoFrameAsyncWait");
+        assert!(a == wrapper as *const () as usize && kind == Kind::Host, "the import lands on the wrapper");
+        let real = BINK.load(Ordering::Acquire);
+        let m = h.mods.iter().find(|m| m.name == dll).unwrap();
+        assert_eq!(Some(Ok(real)), m.img.export("BinkDoFrameAsyncWait"), "the real address is the DLL's export");
+        let (other, kind) = h.resolve(dll, "BinkNextFrame");
+        assert!(kind == Kind::Game && other != 0, "another Bink export is the DLL's own, not a console stub");
+    }
 
     #[test]
     fn names_are_normalised() {

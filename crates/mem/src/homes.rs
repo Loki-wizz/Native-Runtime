@@ -3,16 +3,21 @@
 //! A game GPU address is the processor address of the same bytes. Each region's home is found at
 //! the first lookup and kept:
 //! - homes registered by a higher crate (`set_home`: e.g. `stream`'s card copy at arrival, or a
-//!   `gfx` resource made over the placeholder area) come first;
-//! - the write-only pool: its GPU upload heaps;
+//!   `gfx` resource made over the placeholder area) come first, the innermost first;
+//! - then enclosing homes (`set_outer_home`): the write-only pool's GPU upload heaps, or one
+//!   buffer over a whole window, which the homes inside it do not erase and are not erased by;
 //! - the slow form, every bind counted (`home_for`): a commit's PC memory opened as a heap
 //!   (`OpenExistingHeapFromAddress`), or a placeholder page's section opened as a heap
 //!   (`OpenExistingHeapFromFileMapping`), each with one buffer over it (a section's home runs
 //!   only as far as the view, `contiguous`). By kind: the coherent pools are read-back memory
 //!   (the card writes, the processor reads); anything else here is a gap, named by its count.
 
+//!
+//! A lookup takes one read lock and does arithmetic: each home's card address is worked out once,
+//! when it is set (no driver call per bind).
+
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -31,20 +36,52 @@ pub struct GpuHome {
     pub contiguous: u64,
 }
 
+#[derive(Clone)]
 struct Res(ID3D12Resource);
 unsafe impl Send for Res {}
+unsafe impl Sync for Res {}
+
+/// A registered home: `len` bytes from its address live in `res` from `offset`; `gpu` is the
+/// card address of `res` (0 for a texture), read once when the home is set.
+#[derive(Clone)]
+struct Entry {
+    len: usize,
+    res: Res,
+    offset: u64,
+    gpu: u64,
+    /// An enclosing home's "are this address's bytes there yet" (stream's tiles), asked at
+    /// every lookup that lands in it.
+    filled: Option<fn(u64) -> bool>,
+}
+
+impl Entry {
+    fn new(len: usize, r: &ID3D12Resource, offset: u64) -> Entry {
+        // A texture has no GPU address (asking makes the debug layer warn).
+        let buffer = unsafe { r.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+        Entry { len, res: Res(r.clone()), offset, gpu: if buffer { unsafe { r.GetGPUVirtualAddress() } } else { 0 }, filled: None }
+    }
+
+    fn at(&self, base: usize, va: usize) -> GpuHome {
+        let offset = self.offset + (va - base) as u64;
+        GpuHome { resource: self.res.0.clone(), offset, gpu: if self.gpu != 0 { self.gpu + offset } else { 0 }, contiguous: (base + self.len - va) as u64 }
+    }
+}
+
+/// Registered by higher crates (`set_home`): va -> home. They do not overlap one another.
+static INNER: RwLock<BTreeMap<usize, Entry>> = RwLock::new(BTreeMap::new());
+/// Enclosing homes (`set_outer_home`), few: (va, home).
+static OUTER: RwLock<Vec<(usize, Entry)>> = RwLock::new(Vec::new());
 
 #[derive(Default)]
-struct Homes {
-    /// Registered by higher crates: va -> (len, buffer, offset in it).
-    set: BTreeMap<usize, (usize, Res, u64)>,
+struct Opened {
     /// Commits opened as heaps for the card (slow form), by region base.
     regions: HashMap<usize, Res>,
     /// Sections opened as heaps, by section id.
     sections: HashMap<usize, Res>,
 }
 
-static HOMES: Mutex<Option<Homes>> = Mutex::new(None);
+static OPENED_HEAPS: Mutex<Option<Opened>> = Mutex::new(None);
+static UNFILLED: host::Counter = host::Counter::new("mem: binds into the streaming window over tiles with no bytes yet (they read zeros)");
 static NO_HOME: host::Counter = host::Counter::new("mem: GPU addresses with no home");
 static NO_DEVICE: host::Counter = host::Counter::new("mem: GPU homes asked before the device");
 static OPENED: host::Counter = host::Counter::new("mem: PC memory opened as a Direct3D 12 heap for the card (slow form)");
@@ -83,26 +120,53 @@ pub fn slow_line() -> String {
 }
 static OPEN_FAILED: host::Counter = host::Counter::new("mem: PC memory refused as a Direct3D 12 heap");
 
-/// Register `[va, va+len)` as living in `resource` from `offset`. Replaces anything registered there.
+/// Register `[va, va+len)` as living in `resource` from `offset`. Replaces the homes registered
+/// with `set_home` that overlap it; enclosing homes (`set_outer_home`) stay.
 pub fn set_home(va: usize, len: usize, resource: &ID3D12Resource, offset: u64) {
-    let mut g = HOMES.lock().unwrap();
-    let h = g.get_or_insert_with(Default::default);
-    h.set.retain(|&b, (l, ..)| b + *l <= va || b >= va + len);
-    h.set.insert(va, (len, Res(resource.clone()), offset));
+    let e = Entry::new(len, resource, offset);
+    let mut g = INNER.write().unwrap();
+    let gone: Vec<usize> = g.range(..va + len).rev().take_while(|(&b, x)| b + x.len > va || b >= va).filter(|(&b, x)| b + x.len > va).map(|(&b, _)| b).collect();
+    for b in gone {
+        g.remove(&b);
+    }
+    g.insert(va, e);
 }
 
-/// Forget registered homes starting inside `[va, va+len)` (an unmap, a release).
+/// Register an enclosing home: `[va, va+len)` lives in `resource` from `offset` wherever no home
+/// of `set_home` covers the address (one buffer over a whole window, the pool's heaps). Replaces
+/// enclosing homes it overlaps; homes inside it stay and win.
+pub fn set_outer_home(va: usize, len: usize, resource: &ID3D12Resource, offset: u64) {
+    set_outer(va, Entry::new(len, resource, offset));
+}
+
+/// `set_outer_home`, with `filled(address)` saying whether that address's bytes are there
+/// yet: every lookup into it that finds them missing is counted (it reads zeros).
+pub fn set_outer_home_filled(va: usize, len: usize, resource: &ID3D12Resource, offset: u64, filled: fn(u64) -> bool) {
+    set_outer(va, Entry { filled: Some(filled), ..Entry::new(len, resource, offset) });
+}
+
+fn set_outer(va: usize, e: Entry) {
+    let len = e.len;
+    let mut g = OUTER.write().unwrap();
+    g.retain(|(b, x)| b + x.len <= va || *b >= va + len);
+    g.push((va, e));
+}
+
+/// Forget the homes of `set_home` starting inside `[va, va+len)` (an unmap, a release).
+/// Enclosing homes stay: a resource released at a window's first page must not take the
+/// window's home with it (`clear_outer_home` removes one).
 pub fn clear_home(va: usize, len: usize) {
-    if let Some(h) = HOMES.lock().unwrap().as_mut() {
-        h.set.retain(|&b, _| b < va || b >= va + len);
-    }
+    INNER.write().unwrap().retain(|&b, _| b < va || b >= va + len);
+}
+
+/// Forget the enclosing home that starts at `va`.
+pub fn clear_outer_home(va: usize) {
+    OUTER.write().unwrap().retain(|(b, _)| *b != va);
 }
 
 /// Forget the registered home that starts exactly at `va`.
 pub(crate) fn clear_home_at(va: usize) {
-    if let Some(h) = HOMES.lock().unwrap().as_mut() {
-        h.set.remove(&va);
-    }
+    INNER.write().unwrap().remove(&va);
 }
 
 /// The home of game GPU address `game`, or `None` (counted).
@@ -127,26 +191,21 @@ pub fn gpu_address(game: u64) -> Option<u64> {
 }
 
 fn at(r: &ID3D12Resource, offset: u64, contiguous: u64) -> GpuHome {
-    // A texture registered as a home has no GPU address (asking makes the debug layer warn).
-    let buffer = unsafe { r.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
-    let gpu = if buffer { (unsafe { r.GetGPUVirtualAddress() }) + offset } else { 0 };
-    GpuHome { resource: r.clone(), offset, gpu, contiguous }
+    let e = Entry::new(0, r, 0);
+    GpuHome { resource: e.res.0, offset, gpu: if e.gpu != 0 { e.gpu + offset } else { 0 }, contiguous }
 }
 
 fn find(va: usize, access: Access) -> Option<GpuHome> {
-    {
-        let g = HOMES.lock().unwrap();
-        if let Some((&b, (len, r, off))) = g.as_ref().and_then(|h| h.set.range(..=va).next_back()) {
-            if va < b + len {
-                return Some(at(&r.0, off + (va - b) as u64, (b + len - va) as u64));
-            }
+    if let Some((&b, e)) = INNER.read().unwrap().range(..=va).next_back() {
+        if va < b + e.len {
+            return Some(e.at(b, va));
         }
     }
-    for (b, _, r) in crate::write_only_heaps() {
-        let len = unsafe { r.GetDesc().Width } as usize;
-        if va >= b && va < b + len {
-            return Some(at(&r, (va - b) as u64, (b + len - va) as u64));
+    if let Some((b, e)) = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va < b + e.len) {
+        if e.filled.is_some_and(|f| !f(va as u64)) {
+            UNFILLED.hit();
         }
+        return Some(e.at(*b, va));
     }
     let region = crate::region_at(va)?;
     let Some(dev) = crate::card::device() else {
@@ -174,11 +233,8 @@ fn find(va: usize, access: Access) -> Option<GpuHome> {
 /// Homes made over `[va, va+len)`: registered ones overlapping it, and sections opened for the
 /// card that show there. A move onto the card checks this is 0 (they would go stale).
 pub(crate) fn homes_over(va: usize, len: usize) -> usize {
-    let (set, opened): (usize, Vec<usize>) = {
-        let g = HOMES.lock().unwrap();
-        let Some(h) = g.as_ref() else { return 0 };
-        (h.set.iter().filter(|(&b, (l, ..))| b < va + len && b + l > va).count(), h.sections.keys().copied().collect())
-    };
+    let set = INNER.read().unwrap().iter().filter(|(&b, e)| b < va + len && b + e.len > va).count() + OUTER.read().unwrap().iter().filter(|(b, e)| *b < va + len && b + e.len > va).count();
+    let opened: Vec<usize> = OPENED_HEAPS.lock().unwrap().as_ref().map(|h| h.sections.keys().copied().collect()).unwrap_or_default();
     let s = crate::state();
     let secs = s.pages.views_in(va, va + len).iter().filter(|(v, _)| s.pages.view_at(*v).is_some_and(|(sec, ..)| opened.contains(&sec))).count();
     set + secs
@@ -186,13 +242,13 @@ pub(crate) fn homes_over(va: usize, len: usize) -> usize {
 
 /// The buffer over an opened heap, opening it at the first ask.
 fn opened(
-    map: fn(&mut Homes) -> &mut HashMap<usize, Res>,
+    map: fn(&mut Opened) -> &mut HashMap<usize, Res>,
     key: usize,
     open: impl FnOnce() -> windows::core::Result<ID3D12Heap>,
     size: u64,
     dev: &ID3D12Device3,
 ) -> Option<ID3D12Resource> {
-    let mut g = HOMES.lock().unwrap();
+    let mut g = OPENED_HEAPS.lock().unwrap();
     let h = g.get_or_insert_with(Default::default);
     if let Some(r) = map(h).get(&key) {
         return Some(r.0.clone());
@@ -229,4 +285,61 @@ fn buffer_over(dev: &ID3D12Device3, heap: &ID3D12Heap, size: u64) -> windows::co
     let mut r: Option<ID3D12Resource> = None;
     unsafe { dev.cast::<ID3D12Device>()?.CreatePlacedResource(heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)? };
     Ok(r.unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn buffer(dev: &ID3D12Device, len: u64) -> ID3D12Resource {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: len,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+        r.unwrap()
+    }
+
+    /// An enclosing home and a home inside it: the inner one wins where it lies and erases
+    /// nothing; the card address is the resource's plus the offset; clearing the inner one leaves
+    /// the outer one answering.
+    #[test]
+    fn homes_nest_and_resolve_by_arithmetic() {
+        let _serial = crate::serial();
+        let dev = crate::card::probe::device(true);
+        let (outer, inner) = (buffer(&dev, 1 << 20), buffer(&dev, 1 << 16));
+        let a = 0x7ff0_0000_0000usize; // an address no other test uses
+        set_outer_home(a, 1 << 20, &outer, 0);
+        set_home(a + 0x1000, 1 << 16, &inner, 0x10);
+        let at = |va: usize| home(va as u64).map(|h| (h.resource == inner, h.offset, h.gpu, h.contiguous));
+        let (og, ig) = unsafe { (outer.GetGPUVirtualAddress(), inner.GetGPUVirtualAddress()) };
+        assert_eq!(at(a + 0x1008), Some((true, 0x18, ig + 0x18, (1 << 16) - 8)));
+        assert_eq!(at(a + 0x20000), Some((false, 0x20000, og + 0x20000, (1 << 20) - 0x20000)));
+        // A second inner home overlapping the first replaces it; the outer one stays.
+        set_home(a + 0x8000, 1 << 16, &inner, 0);
+        assert_eq!(at(a + 0x1008).map(|x| x.0), Some(false), "the first inner home went; the outer one answers");
+        clear_home(a + 0x8000, 1);
+        assert_eq!(at(a + 0x8000).map(|x| x.0), Some(false));
+        clear_home(a, 1);
+        assert_eq!(at(a + 0x8000).map(|x| x.0), Some(false), "clearing at the window's first page leaves its home");
+        // A window that says which bytes are there: lookups over missing ones are counted.
+        fn filled(addr: u64) -> bool {
+            addr < 0x7ff0_0000_0000 + 0x10000
+        }
+        set_outer_home_filled(a, 1 << 20, &outer, 0, filled);
+        let before = UNFILLED.get();
+        at(a + 0x100);
+        assert_eq!(UNFILLED.get(), before, "filled bytes are not counted");
+        at(a + 0x20000);
+        assert_eq!(UNFILLED.get(), before + 1);
+        clear_outer_home(a);
+        assert!(OUTER.read().unwrap().iter().all(|(b, _)| *b != a));
+    }
 }

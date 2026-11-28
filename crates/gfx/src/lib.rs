@@ -614,10 +614,15 @@ pub fn on_gpu_use(lo: u64, hi: u64, f: fn(GpuUse)) {
 }
 
 /// Every queue waits for `fence` to reach `value` at its next execute, before the game's lists
-/// (stream's uploads on its own queue). Nothing on the processor waits.
+/// (stream's texture uploads on its own queue). Nothing on the processor waits. A fence's
+/// values only grow, so each queue keeps one wait per fence, at the largest value asked.
 pub fn wait_before_next_submits(fence: &ID3D12Fence, value: u64) {
     for &q in QUEUES.lock().unwrap().iter() {
-        pre(q as *mut c_void).waits.lock().unwrap().push((fence.clone(), value));
+        let mut w = pre(q as *mut c_void).waits.lock().unwrap();
+        match w.iter_mut().find(|(f, _)| f == fence) {
+            Some((_, v)) => *v = (*v).max(value),
+            None => w.push((fence.clone(), value)),
+        }
     }
 }
 
@@ -900,6 +905,18 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     }
     n
 }
+/// Our name on a card object, so a device-removal report says which list or queue it was (the
+/// game's own SetName, when it calls it, replaces it).
+pub(crate) fn name_object(o: &ID3D12Object, name: &str) {
+    let w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let _ = unsafe { o.SetName(PCWSTR(w.as_ptr())) };
+}
+
+/// The first `n` calls of a kind, logged (diagnosis of the card's first frames).
+fn first(count: &std::sync::atomic::AtomicU32, n: u32) -> bool {
+    count.fetch_add(1, Relaxed) < n
+}
+
 unsafe extern "system" fn set_name(this: *mut c_void, name: PCWSTR) -> HRESULT {
     unsafe {
         let (v, r) = pc::<ID3D12Object>(this);
@@ -966,7 +983,11 @@ unsafe fn make_queue(this: *mut c_void, mut d: D3D12_COMMAND_QUEUE_DESC, out: *m
                 return e.code();
             }
         }
-        QUEUES.lock().unwrap().push(q as usize);
+        let mut qs = QUEUES.lock().unwrap();
+        qs.push(q as usize);
+        if let Ok(o) = unsafe { typed::<ID3D12CommandQueue>(q) }.cast::<ID3D12Object>() {
+            name_object(&o, &format!("queue {} type {}", qs.len() - 1, d.Type.0));
+        }
     }
     if hr.is_ok() && d.Type == D3D12_COMMAND_LIST_TYPE_DIRECT {
         let _ = DIRECT_QUEUE.compare_exchange(std::ptr::null_mut(), unsafe { *out } as *mut Obj, AcqRel, Acquire);
@@ -1024,6 +1045,10 @@ unsafe extern "system" fn dev_create_list_console(this: *mut c_void, desc: *cons
         let r: windows::core::Result<ID3D12GraphicsCommandList> = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE(w[0] as i32), a, p);
         let hr = give(Kind::List, r, out, "a command list");
         if hr.is_ok() {
+            static LISTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if let Ok(o) = typed::<ID3D12GraphicsCommandList>(*out).cast::<ID3D12Object>() {
+                name_object(&o, &format!("game list {} type {}", LISTS.fetch_add(1, Relaxed), w[0]));
+            }
             opened(*out);
             set_heaps(*out);
         }
@@ -1258,7 +1283,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     }
     // exe: X-416. Constants in the graphics heap stay at the game's offsets in its one home (lane
     // B): shaders address that buffer by view offset, so no ring place of their own.
-    let Some(home) = mem::home(addr) else {
+    let Some(home) = mem::home_for(addr, mem::Access::Read) else {
         host::log!("gfx: constant buffer at {addr:#x} ({bytes} bytes) has no home");
         host::stop!("gfx: a constant buffer at an address with no home");
     };
@@ -1302,6 +1327,11 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
             set_view_remainder(game, rem);
             return viewcache::srv(dev, real, Some(&raw_srv(first, n)), h);
         }
+        if let (Some(d), Some(t)) = (desc.as_ref(), (kind_of(res) == Some(Kind::Resource)).then(|| typed::<ID3D12Resource>(res))) {
+            if !view_fits(t, d.ViewDimension.0, false, pre(res).at.load(Relaxed)) {
+                return viewcache::srv(dev, std::ptr::null_mut(), Some(&D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format(d.Format), ..*d }), h);
+            }
+        }
         viewcache::srv(dev, real_of(res), desc.as_ref(), h)
     }
 }
@@ -1331,6 +1361,11 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
             let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
             set_view_remainder(game, rem);
             return viewcache::uav(dev, real, std::ptr::null_mut(), Some(&raw_uav(first, n)), h);
+        }
+        if let (Some(d), Some(t)) = (desc.as_ref(), (kind_of(res) == Some(Kind::Resource)).then(|| typed::<ID3D12Resource>(res))) {
+            if !view_fits(t, d.ViewDimension.0, true, pre(res).at.load(Relaxed)) {
+                return viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(d.Format), ..*d }), h);
+            }
         }
         viewcache::uav(dev, real_of(res), real_of(counter), desc.as_ref(), h)
     }
@@ -1904,13 +1939,13 @@ static NULL_TEXTURE_VIEWS: host::Counter = host::Counter::new("gfx: texture view
 
 /// The home of a view at a game address, given the description of what lies there (lane E is
 /// told first for the streaming window).
-fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64) -> AtHome {
+fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64, access: mem::Access) -> AtHome {
     if VIEWS_AT_LOGGED.fetch_add(1, Relaxed) < 16 {
         host::log!("gfx: view at {addr:#x}: resource dim {} {}x{}x{} format {} flags {:#x}", r.Dimension.0, r.Width, r.Height, r.DepthOrArraySize, r.Format.0, r.Flags.0);
     }
     if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         tell_gpu_use(GpuUse::Buffer { va: addr, len: r.Width });
-        return match mem::home(addr) {
+        return match mem::home_for(addr, access) {
             Some(h) => AtHome::Buffer(h),
             None => {
                 host::log!("gfx: a view at {addr:#x} ({} bytes) has no home", r.Width);
@@ -1930,11 +1965,11 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64) -> AtHome {
     // Outside the streaming window too (a texture the processor writes, console tiled): stream
     // makes the card texture and its home (agreed with lane E).
     if let Some(&(lo, hi, f)) = GPU_USE.get() {
-        if !(lo..hi).contains(&addr) && !in_texture(&mem::home(addr)) {
+        if !(lo..hi).contains(&addr) && !in_texture(&mem::home_for(addr, access)) {
             f(GpuUse::Texture { va: addr, desc: desc1 });
         }
     }
-    match mem::home(addr) {
+    match mem::home_for(addr, access) {
         Some(h) if h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == r.Dimension => AtHome::Texture(h.resource),
         h => {
             host::log!("gfx: a texture view at {addr:#x} (dim {} {}x{}x{} levels {} format {} layout {:#x}): home (offset, dim, contiguous) {:?}", r.Dimension.0, r.Width, r.Height, r.DepthOrArraySize, r.MipLevels, r.Format.0, r.Layout.0, h.map(|h| (h.offset, unsafe { h.resource.GetDesc() }.Dimension.0, h.contiguous)));
@@ -1990,7 +2025,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
     let (r, v) = unsafe { (*res, *view) };
     views::set_facts(game, srv_facts(Some(r), Some(&v)));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
-    match home_at(&r, addr) {
+    match home_at(&r, addr, mem::Access::Read) {
         AtHome::Buffer(home) => {
             let b = unsafe { v.Anonymous.Buffer };
             let elem = srv_elem(&v);
@@ -2020,7 +2055,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
     r.Flags.0 &= 0x5ff; // the console's 0x20000 (X-213) has no PC meaning
     views::set_facts(game, uav_facts(Some(r), Some(&v)));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
-    match home_at(&r, addr) {
+    match home_at(&r, addr, mem::Access::Write) {
         AtHome::Buffer(home) => {
             let b = unsafe { v.Anonymous.Buffer };
             if b.CounterOffsetInBytes != 0 {
@@ -2347,8 +2382,10 @@ unsafe extern "system" fn list_slot71(_this: *mut c_void, _at: usize, _value: u3
 
 // exe: X-439, X-440
 /// List slot 72: (list, address, 0, 0, u32 mode 1), an end-of-pipe timestamp written to a query
-/// object's slot (query kind 2): a TIMESTAMP query resolved to a read-back page of the list's,
-/// and its 8 bytes copied to the address once the submission has completed.
+/// object's slot (query kind 2): a TIMESTAMP query into a page of the list's, the page resolved
+/// once at the list's close (`list_close`, the form Microsoft's samples use: one resolve per
+/// range at the end, none between the game's commands), and each 8 bytes copied to the address
+/// once the submission has completed. Pages are made once and reused (`STAMP_POOL`).
 unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, _x: usize, _y: usize, _mode: u32) -> HRESULT {
     let _ours = crate::ours();
     LIST_TIMESTAMPS.hit();
@@ -2356,27 +2393,46 @@ unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, _x: us
     if unsafe { (v.base__.GetType)(r) } == D3D12_COMMAND_LIST_TYPE_COPY {
         host::stop!("gfx: a timestamp to an address on a copy list (copy-queue timestamps not checked)");
     }
-    let mut pages = pre(this).stamp_pages.lock().unwrap();
-    if pages.last().is_none_or(|(_, s)| s.outs.len() as u32 == STAMPS_PER_PAGE) {
-        match StampPage::new() {
-            Some(s) => pages.push((0, s)),
-            None => host::stop!("gfx: a timestamp page could not be made"),
-        }
-    }
-    let s = &mut pages.last_mut().unwrap().1;
-    let i = s.outs.len() as u32;
-    s.outs.push(at);
-    // `VICTORY_SLOT72=0`: record nothing on the list (for isolating a card hang; the value delivered is then 0).
+    // `VICTORY_SLOT72=0`: record nothing on the list (for isolating a card hang; the game's
+    // address keeps what it held).
     static OFF: OnceLock<bool> = OnceLock::new();
     if *OFF.get_or_init(|| std::env::var("VICTORY_SLOT72").as_deref() == Ok("0")) {
         return S_OK;
     }
-    unsafe {
-        (v.EndQuery)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, i);
-        (v.ResolveQueryData)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, i, 1, s.back.as_raw(), i as u64 * 8);
+    let mut pages = pre(this).stamp_pages.lock().unwrap();
+    if pages.last().is_none_or(|(_, s)| s.outs.len() as u32 == STAMPS_PER_PAGE) {
+        match StampPage::get() {
+            Some(s) => pages.push((0, s)),
+            None => host::stop!("gfx: a timestamp page could not be made"),
+        }
     }
+    let page = pages.len() - 1;
+    let s = &mut pages.last_mut().unwrap().1;
+    let i = s.outs.len() as u32;
+    s.outs.push(at);
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if first(&N, 32) {
+        host::log!("gfx: list slot 72: timestamp {i} of page {page} on list {this:p} to {at:#x}");
+    }
+    unsafe { (v.EndQuery)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, i) };
     S_OK
 }
+
+/// At a list's close: each of its timestamp pages resolved in one call, after every command of
+/// the game's.
+fn resolve_stamps(this: *mut c_void) {
+    let pages = pre(this).stamp_pages.lock().unwrap();
+    if pages.is_empty() {
+        return;
+    }
+    let (v, r) = unsafe { pc::<List>(this) };
+    for (_, s) in pages.iter() {
+        unsafe { (v.ResolveQueryData)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, 0, s.outs.len() as u32, s.back.as_raw(), 0) };
+    }
+}
+
+/// Timestamp pages not in use: made once, back here after their submission is delivered.
+static STAMP_POOL: Mutex<Vec<StampPage>> = Mutex::new(Vec::new());
 
 const STAMPS_PER_PAGE: u32 = 64;
 
@@ -2389,6 +2445,20 @@ struct StampPage {
 }
 
 impl StampPage {
+    /// A page from the pool, or a new one.
+    fn get() -> Option<StampPage> {
+        if let Some(s) = STAMP_POOL.lock().unwrap().pop() {
+            return Some(s);
+        }
+        StampPage::new()
+    }
+
+    /// Back to the pool, empty.
+    fn put(mut self) {
+        self.outs.clear();
+        STAMP_POOL.lock().unwrap().push(self);
+    }
+
     fn new() -> Option<StampPage> {
         let dev = device()?;
         let mut heap: Option<ID3D12QueryHeap> = None;
@@ -2416,10 +2486,10 @@ fn deliver_stamps(q: &Pre) {
         return;
     }
     let done = unsafe { fence.GetCompletedValue() };
-    pages.retain(|(value, s)| {
-        if *value > done {
-            return true;
-        }
+    let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut *pages).into_iter().partition(|(value, _)| *value <= done);
+    *pages = waiting;
+    drop(pages);
+    for (_, s) in ready {
         let mut p = std::ptr::null_mut();
         let n = s.outs.len();
         if unsafe { s.back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: n * 8 }), Some(&mut p)) }.is_ok() {
@@ -2429,8 +2499,8 @@ fn deliver_stamps(q: &Pre) {
             unsafe { s.back.Unmap(0, Some(&D3D12_RANGE::default())) };
             STAMPS_DELIVERED.add(n as u64);
         }
-        false
-    });
+        s.put();
+    }
 }
 
 #[allow(dead_code)]
@@ -2656,6 +2726,10 @@ unsafe extern "system" fn dev_create_query_heap(this: *mut c_void, desc: *const 
     note(Kind::QueryHeap, riid);
     let mut d = unsafe { *desc };
     d.NodeMask = 0;
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if first(&N, 16) {
+        host::log!("gfx: query heap of type {} with {} queries", d.Type.0, d.Count);
+    }
     let mut q: Option<ID3D12QueryHeap> = None;
     let r = unsafe { typed::<ID3D12Device>(this).CreateQueryHeap(&d, &mut q) }.map(|()| q.unwrap());
     unsafe { give(Kind::QueryHeap, r, out, "a query heap") }
@@ -3048,6 +3122,7 @@ unsafe extern "system" fn list_type(this: *mut c_void) -> D3D12_COMMAND_LIST_TYP
 unsafe extern "system" fn list_close(this: *mut c_void) -> HRESULT {
     let _ours = crate::ours();
     cursor_unmoved(this);
+    resolve_stamps(this);
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.Close)(r)
@@ -3077,7 +3152,10 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
         d.vbs = Default::default();
     }
     p.memory_waits.lock().unwrap().clear();
-    p.stamp_pages.lock().unwrap().clear();
+    // Pages of a recording that was not submitted: not on the card, back to the pool.
+    for (_, s) in std::mem::take(&mut *p.stamp_pages.lock().unwrap()) {
+        s.put();
+    }
     let hr = unsafe {
         let (v, r) = pc::<List>(this);
         (v.Reset)(r, real_of(alloc), real_of(pipeline))
@@ -3126,7 +3204,7 @@ fn card_address(addr: u64) -> u64 {
     if addr == 0 {
         return 0;
     }
-    match mem::home(addr) {
+    match mem::home_for(addr, mem::Access::Read) {
         Some(h) => h.gpu,
         None => {
             host::log!("gfx: a buffer bound at {addr:#x} has no home");
@@ -3227,6 +3305,10 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
 /// List slot 29: EndQuery(query heap, type, index), Direct3D 12's shape at the console's place.
 unsafe extern "system" fn list_end_query(this: *mut c_void, heap: *mut c_void, ty: D3D12_QUERY_TYPE, i: u32) {
     let _ours = crate::ours();
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if first(&N, 32) {
+        host::log!("gfx: list slot 29: end query {i} of type {} in heap {heap:p} on list {this:p}", ty.0);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.EndQuery)(r, real_of(heap), ty, i)
@@ -3238,6 +3320,15 @@ unsafe extern "system" fn list_end_query(this: *mut c_void, heap: *mut c_void, t
 unsafe extern "system" fn list_resolve_query(this: *mut c_void, heap: *mut c_void, ty: D3D12_QUERY_TYPE, start: u32, n: u32, dst: *mut c_void, off: u64) {
     let _ours = crate::ours();
     let (d, doff, left) = part_at(dst, off);
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if first(&N, 32) {
+        let dd = unsafe { ID3D12Resource::from_raw_borrowed(&d) }.map(|r| {
+            let mut hp = D3D12_HEAP_PROPERTIES::default();
+            let _ = unsafe { r.GetHeapProperties(Some(&mut hp), None) };
+            (unsafe { r.GetDesc() }.Width, hp.Type.0, hp.CPUPageProperty.0, hp.MemoryPoolPreference.0)
+        });
+        host::log!("gfx: list slot 30: resolve queries {start}..+{n} of type {} in heap {heap:p} on list {this:p} to {dst:p}+{off:#x} (real +{doff:#x}; width, heap type, page, pool {dd:?})", ty.0);
+    }
     if left < n as u64 * 8 {
         host::stop!("gfx: query data resolved across a split buffer's parts");
     }
@@ -3678,11 +3769,11 @@ unsafe extern "system" fn list_graphics_table(this: *mut c_void, root: u32, h: u
 }
 
 /// A root constant buffer's address: its home's card address (the parameter is a raw root SRV).
-fn root_view_address(addr: u64) -> u64 {
+fn root_view_address(addr: u64, access: mem::Access) -> u64 {
     if addr == 0 {
         return 0;
     }
-    let Some(home) = mem::home(addr) else {
+    let Some(home) = mem::home_for(addr, access) else {
         host::log!("gfx: root constant buffer at {addr:#x} has no home");
         host::stop!("gfx: a root constant buffer at an address with no home");
     };
@@ -3698,28 +3789,28 @@ unsafe extern "system" fn list_compute_root_srv(this: *mut c_void, root: u32, ad
     let _ours = crate::ours();
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetComputeRootShaderResourceView)(r, root, root_view_address(addr))
+        (v.SetComputeRootShaderResourceView)(r, root, root_view_address(addr, mem::Access::Read))
     }
 }
 unsafe extern "system" fn list_graphics_root_srv(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetGraphicsRootShaderResourceView)(r, root, root_view_address(addr))
+        (v.SetGraphicsRootShaderResourceView)(r, root, root_view_address(addr, mem::Access::Read))
     }
 }
 unsafe extern "system" fn list_compute_root_uav(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetComputeRootUnorderedAccessView)(r, root, root_view_address(addr))
+        (v.SetComputeRootUnorderedAccessView)(r, root, root_view_address(addr, mem::Access::Write))
     }
 }
 unsafe extern "system" fn list_graphics_root_uav(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetGraphicsRootUnorderedAccessView)(r, root, root_view_address(addr))
+        (v.SetGraphicsRootUnorderedAccessView)(r, root, root_view_address(addr, mem::Access::Write))
     }
 }
 /// Slots 41/42, SetCompute/GraphicsRootConstantBufferView(root, address): raw root SRVs (roots.rs).
@@ -3727,14 +3818,14 @@ unsafe extern "system" fn list_compute_root_cbv(this: *mut c_void, root: u32, ad
     let _ours = crate::ours();
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetComputeRootShaderResourceView)(r, root, root_view_address(addr))
+        (v.SetComputeRootShaderResourceView)(r, root, root_view_address(addr, mem::Access::Read))
     }
 }
 unsafe extern "system" fn list_graphics_root_cbv(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetGraphicsRootShaderResourceView)(r, root, root_view_address(addr))
+        (v.SetGraphicsRootShaderResourceView)(r, root, root_view_address(addr, mem::Access::Read))
     }
 }
 
