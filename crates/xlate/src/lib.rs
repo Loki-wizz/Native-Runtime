@@ -23,6 +23,8 @@ pub mod emit;
 pub mod gfx10;
 pub mod io;
 pub mod ir;
+// (lane G) mesh programs over D3D12's 32 KiB, made per pixel program.
+pub mod meshfit;
 pub mod native;
 // Native ray tracing (`VICTORY_NATIVE_RT`), ported from our own night base
 // (batch-night): the images the host writes at a structure's Dest, the

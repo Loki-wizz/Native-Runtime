@@ -3,6 +3,7 @@
 //! agree. exe: X-101 (the two imports), X-389..X-396 (their shapes, as lane X read them).
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -18,6 +19,8 @@ static NOT_READ: host::Counter = host::Counter::new("xg: texture computers refus
 static LAYOUTS: host::Counter = host::Counter::new("xg: layouts filled (slot +0x10)");
 static COPIES: host::Counter = host::Counter::new("xg: levels copied into the console layout (slot +0x40)");
 static READS: host::Counter = host::Counter::new("xg: levels read back out of the console layout into rows (slot +0x48, X-598)");
+static OFFSETS: host::Counter = host::Counter::new("xg: texel element offsets answered (slot +0x30)");
+static OUTSIDE: host::Counter = host::Counter::new("xg: texel element offsets asked outside the texture (answered 0; the first logged)");
 static TILINGS: host::Counter = host::Counter::new("xg: tilings answered (slot +0x50)");
 
 /// The description XG takes: the 0x34 bytes of D3D12_RESOURCE_DESC (X-390).
@@ -47,6 +50,7 @@ pub extern "system" fn suggest_swizzle_mode(d: *const c_void, _flags: u32, out: 
 #[repr(C)]
 struct Computer {
     vtbl: *const [*const c_void; 16],
+    refs: AtomicU32,
     shape: Shape,
     format: u32,
 }
@@ -65,15 +69,16 @@ unsafe impl Sync for VTable {}
 unsafe impl Send for VTable {}
 
 // exe: X-391, X-392: +0x08 Release, +0x10 the layout, +0x40 and +0x48 copies into the layout,
-// +0x50 the tiling.
+// +0x50 the tiling. Kit xg_xs.h (XGTextureAddressComputer): +0x00 AddRef, +0x30
+// GetTexelElementOffsetBytes.
 const SLOTS: [*const c_void; 16] = [
-    slot_stop!("xg: texture computer slot +0x00"),
+    add_ref as *const c_void,
     release as *const c_void,
     get_layout as *const c_void,
     slot_stop!("xg: texture computer slot +0x18"),
     slot_stop!("xg: texture computer slot +0x20"),
     slot_stop!("xg: texture computer slot +0x28"),
-    slot_stop!("xg: texture computer slot +0x30"),
+    element_offset as *const c_void,
     slot_stop!("xg: texture computer slot +0x38"),
     copy_into as *const c_void,
     copy_level as *const c_void,
@@ -107,7 +112,7 @@ pub extern "system" fn create_texture_computer(d: *const c_void, out: *mut *mut 
         host::stop!("xg: a texture computer for a description whose layout is not read");
     };
     COMPUTERS.hit();
-    let c = Box::new(Computer { vtbl: &vtbl().0, shape, format: d.Format.0 as u32 });
+    let c = Box::new(Computer { vtbl: &vtbl().0, refs: AtomicU32::new(1), shape, format: d.Format.0 as u32 });
     unsafe { *out = Box::into_raw(c).cast() };
     S_OK
 }
@@ -116,9 +121,51 @@ unsafe fn this<'a>(p: *mut c_void) -> &'a Computer {
     unsafe { &*p.cast::<Computer>() }
 }
 
+extern "system" fn add_ref(p: *mut c_void) -> u32 {
+    unsafe { this(p) }.refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 extern "system" fn release(p: *mut c_void) -> u32 {
-    drop(unsafe { Box::from_raw(p.cast::<Computer>()) });
-    0
+    let left = unsafe { this(p) }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+    if left == 0 {
+        // SAFETY: made by `Box::into_raw` in create_texture_computer; the last reference is gone.
+        drop(unsafe { Box::from_raw(p.cast::<Computer>()) });
+    }
+    left
+}
+
+/// +0x30 (kit xg_xs.h GetTexelElementOffsetBytes): (plane, level, x, y, z or slice, sample,
+/// bit position out): the byte offset of element (x, y) of the level from the texture's base, in
+/// the console layout; z is the depth of a volume, the slice of an array. Elements are blocks
+/// for BC formats. The bit position is 0 (every format here is whole bytes an element). Outside
+/// the texture: 0, as the old layer answered.
+extern "system" fn element_offset(p: *mut c_void, plane: u32, mip: u32, x: u64, y: u32, z: u32, sample: u32, bit: *mut u32) -> u64 {
+    let s = &unsafe { this(p) }.shape;
+    if !bit.is_null() {
+        unsafe { bit.write(0) };
+    }
+    let (x, y, z) = (x as usize, y as usize, z as usize);
+    let at = s.levels.get(mip as usize).filter(|l| plane == 0 && sample == 0 && x < l.w && y < l.h.max(1) && z < if l.d > 1 { l.d } else { s.arrays as usize }).map(|l| {
+        let p = s.pattern;
+        let (slice, inner) = match l.tail {
+            None if l.d > 1 => (0, p.offset3(l.w, l.h, x, y, z)),
+            None => (z, p.offset(l.w, x, y)),
+            Some((ox, oy)) => (z, p.offset(p.bw, ox + x, oy + y)),
+        };
+        (slice * s.slice + l.start + inner) as u64
+    });
+    match at {
+        Some(at) => {
+            OFFSETS.hit();
+            at
+        }
+        None => {
+            if OUTSIDE.hit() == 1 {
+                host::log!("xg: offset of element ({x}, {y}, {z}) sample {sample} plane {plane} level {mip} of a texture of {} levels x {} slices: outside", s.mips, s.arrays);
+            }
+            0
+        }
+    }
 }
 
 /// The layout struct's places (X-378, X-393): planes from +0x18, 0x6c8 apart; a plane is a
@@ -350,6 +397,47 @@ mod tests {
             let rel: extern "system" fn(*mut c_void) -> u32 = slot(c, 0x08);
             rel(c);
         }
+    }
+
+    /// +0x00 and +0x30: a second reference keeps the computer past one release; element offsets
+    /// are where +0x40 put each element (the level's start, its slice, the pattern), 0 outside.
+    #[test]
+    fn references_and_element_offsets() {
+        let d = D3D12_RESOURCE_DESC { DepthOrArraySize: 3, ..bc1(256, 256, 9, 0x105) };
+        let mut c = std::ptr::null_mut();
+        assert_eq!(create_texture_computer((&d as *const D3D12_RESOURCE_DESC).cast(), &mut c), S_OK);
+        let s = shape(&d).unwrap();
+        type Offset = extern "system" fn(*mut c_void, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
+        let (add, rel, off): (extern "system" fn(*mut c_void) -> u32, extern "system" fn(*mut c_void) -> u32, Offset) = unsafe { (slot(c, 0x00), slot(c, 0x08), slot(c, 0x30)) };
+        assert_eq!(add(c), 2);
+        assert_eq!(rel(c), 1);
+        // Mark every element of every level and slice with its own index, written through +0x40,
+        // and find each again at the offset +0x30 gives.
+        let mut tex = vec![0u8; s.slice * 3];
+        let copy: extern "system" fn(*mut c_void, *mut u8, u32, u32, *const u8, u32, u32) -> Hr = unsafe { slot(c, 0x40) };
+        for z in 0..3u32 {
+            for (i, l) in s.levels.iter().enumerate() {
+                let lin: Vec<u8> = (0..l.w * l.h).flat_map(|e| ((e as u64) << 16 | (z as u64) << 8 | i as u64).to_le_bytes()).collect();
+                assert_eq!(copy(c, tex.as_mut_ptr(), 0, z * s.mips + i as u32, lin.as_ptr(), (l.w * 8) as u32, 0), S_OK);
+            }
+        }
+        let mut bit = 7;
+        for z in 0..3u32 {
+            for (i, l) in s.levels.iter().enumerate() {
+                for (x, y) in [(0, 0), (l.w - 1, 0), (0, l.h - 1), (l.w - 1, l.h - 1), (l.w / 2, l.h / 3)] {
+                    let at = off(c, 0, i as u32, x as u64, y as u32, z, 0, &mut bit) as usize;
+                    let want = ((y * l.w + x) as u64) << 16 | (z as u64) << 8 | i as u64;
+                    assert_eq!(u64::from_le_bytes(tex[at..at + 8].try_into().unwrap()), want, "level {i} slice {z} element ({x}, {y})");
+                    assert_eq!(bit, 0);
+                }
+            }
+        }
+        let l0 = &s.levels[0];
+        assert_eq!(off(c, 0, 0, l0.w as u64, 0, 0, 0, std::ptr::null_mut()), 0, "past the level's width");
+        assert_eq!(off(c, 0, 0, 0, 0, 3, 0, std::ptr::null_mut()), 0, "past the last slice");
+        assert_eq!(off(c, 0, 9, 0, 0, 0, 0, std::ptr::null_mut()), 0, "past the last level");
+        assert_eq!(off(c, 1, 0, 0, 0, 0, 0, std::ptr::null_mut()), 0, "a plane it does not have");
+        assert_eq!(rel(c), 0);
     }
 
     /// +0x50 on a 64 KiB texture (the game's tiled textures are 0x10a, X-348): one entry per

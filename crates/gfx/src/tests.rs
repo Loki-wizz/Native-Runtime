@@ -482,6 +482,14 @@ fn the_game_start_runs_through_our_tables_on_warp() {
 
     let mut stamp = Box::new(0u64);
     let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+    // Slots 148 and 62: list-owned upload memory, copied on the card into a read-back buffer.
+    let rdesc = D3D12_RESOURCE_DESC { Width: 256, ..buf };
+    let readback = committed(dev, D3D12_HEAP_TYPE_READBACK, &rdesc, D3D12_RESOURCE_STATE_COPY_DEST);
+    // The game's read-back buffer is its own memory, a home of mem's: here a game address whose
+    // home is the buffer.
+    let readback_va = 0x5100_0000_0000u64;
+    mem::set_home(readback_va as usize, 256, &real_resource(readback).unwrap(), 0);
+    let mut uploaded = 0usize;
     for frame in 1..=2u64 {
         assert!(call!(alloc, 8, fn() -> HRESULT,).is_ok());
         assert!(call!(list, 10, fn(P, P) -> HRESULT, alloc, std::ptr::null_mut()).is_ok());
@@ -503,7 +511,21 @@ fn the_game_start_runs_through_our_tables_on_warp() {
             call!(list, 12, fn(u32, u32, u32, u32), 3, 1, 0, 0);
             assert_eq!((programs::SKIPPED_DRAWS.get(), programs::missing_rows()), (1, vec![("VS", 1, 1)]));
         }
+        if frame == 2 {
+            assert!(mem::home(uploaded as u64).is_none(), "a list's uploads are forgotten at its reset");
+        }
         if frame == 1 {
+            let up = call!(list, 148, fn(u32, u32) -> *mut u8, 64, 256);
+            assert!(!up.is_null() && up as usize % 256 == 0);
+            assert!(call!(list, 148, fn(u32, u32) -> *mut u8, 8, 48).is_null(), "an alignment that is not a power of two");
+            unsafe { std::slice::from_raw_parts_mut(up, 64).fill(0x5a) };
+            assert!(mem::home(up as u64).is_some_and(|h| h.gpu != 0), "the upload's address is a home on the card");
+            call!(list, 62, fn(u64, u64, u64, u32), readback_va + 16, up as u64, 64, 0);
+            uploaded = up as usize;
+            // The other slots the old layer's run called and ours stopped on: answered by ours now.
+            for (k, f) in [(80, list_dispatch_x as usize), (129, list_dispatch_mesh as usize), (28, list_begin_query as usize), (37, list_compute_constant as usize), (38, list_graphics_constant as usize)] {
+                assert_eq!(unsafe { slot(list, k) }, f, "list slot {k}");
+            }
             call!(list, 33, fn(P), root);
             restore_compute(list);
             // A copy across the split resource's two parts, between barriers that become one per part.
@@ -584,6 +606,14 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         assert!(call!(fence, 9, fn(u64, HANDLE) -> HRESULT, frame, event).is_ok());
         unsafe { WaitForSingleObject(event, INFINITE) };
         assert_eq!(call!(fence, 8, fn() -> u64,), frame);
+        if frame == 1 {
+            let r = real_resource(readback).unwrap();
+            let mut p = std::ptr::null_mut();
+            unsafe { r.Map(0, None, Some(&mut p)) }.unwrap();
+            let got = unsafe { std::slice::from_raw_parts(p as *const u8, 96) }.to_vec();
+            unsafe { r.Unmap(0, None) };
+            assert!(got[16..80].iter().all(|&b| b == 0x5a), "slot 62 copied the upload into the read-back buffer");
+        }
     }
     // Frame 1's timestamp reached its address at frame 2's submit (after frame 1 completed).
     assert_ne!(unsafe { std::ptr::read_volatile(&*stamp) }, 0, "the slot-72 timestamp was not copied to its address");
@@ -643,6 +673,24 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     } else {
         host::log!("gfx test: no debug layer on this machine: the error count was not checked");
     }
+}
+
+/// The unversioned serializer gives a blob the device-free deserializer reads as 1.0, and the
+/// device id export holds the id.
+#[test]
+fn the_unversioned_serializer_and_the_device_id() {
+    let find = |n: &str| exports().iter().find(|e| e.name == n).unwrap().addr;
+    let ser: unsafe extern "system" fn(*const D3D12_ROOT_SIGNATURE_DESC, D3D_ROOT_SIGNATURE_VERSION, *mut Option<ID3DBlob>, *mut Option<ID3DBlob>) -> HRESULT = unsafe { transmute(find("D3D12SerializeRootSignature")) };
+    let d = D3D12_ROOT_SIGNATURE_DESC { Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, ..Default::default() };
+    let mut blob: Option<ID3DBlob> = None;
+    assert!(unsafe { ser(&d, D3D_ROOT_SIGNATURE_VERSION_1_0, &mut blob, std::ptr::null_mut()) }.is_ok());
+    let blob = blob.unwrap();
+    let mut de: Option<ID3D12RootSignatureDeserializer> = None;
+    unsafe { D3D12CreateRootSignatureDeserializer(blob.GetBufferPointer(), blob.GetBufferSize(), &ID3D12RootSignatureDeserializer::IID, &mut de as *mut _ as *mut *mut c_void) }.unwrap();
+    let back = unsafe { &*de.unwrap().GetRootSignatureDesc() };
+    assert!(back.Flags.contains(d.Flags), "the game's flags kept (gfx adds its own)");
+    assert!(unsafe { ser(std::ptr::null(), D3D_ROOT_SIGNATURE_VERSION_1_0, &mut None, std::ptr::null_mut()) }.is_err());
+    assert_eq!(unsafe { *(find("IID_ID3D12Device") as *const GUID) }, ID3D12Device::IID);
 }
 
 #[test]
@@ -1039,4 +1087,19 @@ fn d3d_errors_are_a_ledger_and_the_run_goes_on() {
     assert!(rows("Device removal").is_empty(), "the bad calls removed the device");
     // Addresses, numbers and quoted names vary between instances of one message.
     assert_eq!(d3d_ledger::normalise("Resource 0x1F84DCD000 slice 12 named 'game list 4'"), d3d_ledger::normalise("Resource 0x2a slice 7 named 'x'"));
+}
+
+#[test]
+fn engine_buffer_views_keep_the_titles_form_on_their_line() {
+    // structured, stride 24: on its line, and past what the buffer holds
+    assert_eq!(title_first(48, 1000, 24, 10, false), Some(2));
+    assert_eq!(title_first(40, 1000, 24, 10, false), None);
+    assert_eq!(title_first(48, 200, 24, 10, false), None);
+    // raw: 16-byte line, first element in 4-byte units
+    assert_eq!(title_first(32, u64::MAX, 4, 8, true), Some(8));
+    assert_eq!(title_first(36, u64::MAX, 4, 8, true), None);
+    // the console's views carry a format and a stride: typed where they agree, else structured
+    assert_eq!(title_buffer_form(DXGI_FORMAT_R8G8B8A8_UNORM, 4), (DXGI_FORMAT_R8G8B8A8_UNORM, 0));
+    assert_eq!(title_buffer_form(DXGI_FORMAT_R8G8B8A8_UNORM, 16), (DXGI_FORMAT_UNKNOWN, 16));
+    assert_eq!(title_buffer_form(DXGI_FORMAT_UNKNOWN, 24), (DXGI_FORMAT_UNKNOWN, 24));
 }

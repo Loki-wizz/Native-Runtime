@@ -651,6 +651,8 @@ static EXPORTS: [host::Export; 15] = [
 /// the binder in `host`.
 pub fn exports() -> host::Exports {
     host::set_describer(describe);
+    // The game's own VirtualFree comes here first (host's override), then goes to Windows.
+    let _ = host::FREE_HOOK.set(freed);
     &EXPORTS
 }
 
