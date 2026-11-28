@@ -3816,16 +3816,19 @@ unsafe extern "system" fn list_shading_rate_image(this: *mut c_void, image: *mut
         Err(_) => host::stop!("gfx: a shading-rate image on a list without ID3D12GraphicsCommandList5"),
     }
 }
-static SLOT75: host::Counter = host::Counter::new("gfx: list slot 75 (a pixel-program flag bit, meaning open: X-528), not done");
+static SLOT75: host::Counter = host::Counter::new("gfx: list slot 75 (force Z order) with 0, the default: nothing to do");
 static CLEAR_BRACKETS: host::Counter = host::Counter::new("gfx: clear-batch brackets (list slot 101), nothing to do on the PC");
 static QUAD_MASKS: host::Counter = host::Counter::new("gfx: per-quad sample masks set (list slot 142, a screen-door fade): passed to the pixel programs at b3 space900");
 
-// exe: X-528 (open)
-/// List slot 75: (u8 flag), bit 46 of the pixel program object's flags, sent when it changes.
-// ponytail: not done; its meaning is open with lane X.
+// exe: X-528
+/// List slot 75: the console's SetPixelShaderDepthForceZOrderX(BOOL), from bit 46 of the pixel
+/// program object's flags. 0 (the default order) needs nothing; 1 forces the late-Z order, which
+/// Direct3D 12 does not offer per draw: a named stop until seen.
 unsafe extern "system" fn list_slot75(_this: *mut c_void, flag: u32) {
-    if SLOT75.hit() <= 2 {
-        host::log!("gfx: list slot 75 flag {flag:#x} (not done, X-528 open)");
+    SLOT75.hit();
+    if flag & 0xff != 0 {
+        host::log!("gfx: list slot 75 (force Z order) with {flag:#x}");
+        host::stop!("gfx: a pixel program forcing its Z order (list slot 75 = 1)");
     }
 }
 // exe: X-529
