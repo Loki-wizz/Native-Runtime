@@ -639,6 +639,9 @@ pub fn compute_waves(rsrc2: u32, wave_lanes: u32, numthreads: [u32; 3], group: [
     (0..waves)
         .map(|k| {
             let mut w = Wave::new(wave_lanes);
+            // inferred: M0 at launch does not limit LDS (the programs use LDS without setting
+            // it; 3.6.1's MIN(lds_size, m0) then is the allocation alone).
+            w.s[M0 as usize] = u32::MAX;
             for (r, &v) in user.iter().enumerate() {
                 w.s[r] = v;
             }
