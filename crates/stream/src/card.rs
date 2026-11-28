@@ -421,7 +421,7 @@ fn fill_levels<'a>(up: &Upload, desc: &D3D12_RESOURCE_DESC, pattern: &Pattern, l
         let pitch = fp.Footprint.RowPitch as usize;
         // The PC's element counts of this level (its footprint) bound the console's.
         let fw = if bc { (fp.Footprint.Width as usize).div_ceil(4) } else { fp.Footprint.Width as usize };
-        let lvl = Level { w: l.w.min(fw), h: l.h.min(rows), ..l.clone() };
+        let lvl = Level { w: l.w.min(fw), h: l.h.min(rows), slice: (sub / mips) as usize, ..l.clone() };
         layout::detile_level(pattern, &lvl, &span(sub)[..l.len], &mut all[fp.Offset as usize - base..], pitch, pitch * rows);
     }
 }

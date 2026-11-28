@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use crate::layout::{self, Shape};
+use crate::layout::{self, Level, Shape};
 
 type Hr = i32;
 const S_OK: Hr = 0;
@@ -148,7 +148,7 @@ extern "system" fn element_offset(p: *mut c_void, plane: u32, mip: u32, x: u64, 
     let at = s.levels.get(mip as usize).filter(|l| plane == 0 && sample == 0 && x < l.w && y < l.h.max(1) && z < if l.d > 1 { l.d } else { s.arrays as usize }).map(|l| {
         // A volume's z is in the level (its planes); an array's the slice.
         let (slice, z) = if l.d > 1 || l.zplane > 0 { (0, z) } else { (z, 0) };
-        (slice * s.slice + l.start + l.offset(s.pattern, x, y, z)) as u64
+        (slice * s.slice + l.start + Level { slice, ..l.clone() }.offset(s.pattern, x, y, z)) as u64
     });
     match at {
         Some(at) => {
@@ -195,13 +195,19 @@ extern "system" fn get_layout(p: *mut c_void, out: *mut u8) -> Hr {
 /// A subresource's level, slice and the level span's offset from the texture's base.
 fn place(s: &Shape, sub: u32) -> Option<(usize, usize)> {
     let (slice, level) = (sub / s.mips, sub % s.mips);
-    (slice < s.arrays).then(|| (level as usize, slice as usize * s.slice + s.levels[level as usize].start))
+    (slice < s.arrays).then(|| (sub as usize, slice as usize * s.slice + s.levels[level as usize].start))
+}
+
+/// Subresource `sub`'s level, as a copy that knows its slice (`Level::slice`).
+fn level_of(s: &Shape, sub: usize) -> Level {
+    let (slice, level) = (sub / s.mips as usize, sub % s.mips as usize);
+    Level { slice, ..s.levels[level].clone() }
 }
 
 /// Writes linear `src` (`pitch` bytes a row of elements, `plane` bytes a plane of a volume)
 /// as level `level` at `dst`, the start of that level's span.
-fn write(s: &Shape, level: usize, dst: *mut u8, src: *const u8, pitch: usize, plane: usize) {
-    let l = &s.levels[level];
+fn write(s: &Shape, sub: usize, dst: *mut u8, src: *const u8, pitch: usize, plane: usize) {
+    let l = &level_of(s, sub);
     let src = unsafe { std::slice::from_raw_parts(src, (l.d - 1) * plane + (l.h.max(1) - 1) * pitch + l.w * s.pattern.bpe) };
     let dst = unsafe { std::slice::from_raw_parts_mut(dst, l.len) };
     layout::tile_level(s.pattern, l, src, pitch, plane, dst);
@@ -244,7 +250,7 @@ extern "system" fn copy_level(p: *mut c_void, dst: *mut u8, plane: u32, sub: u32
         host::stop!("xg: a read of one sample of a multisampled texture (not read yet)");
     }
     let s = &c.shape;
-    let l = &s.levels[level];
+    let l = &level_of(s, level);
     let (pitch, plane) = (row_pitch as usize, slice_pitch as usize);
     // SAFETY: the game's texture bytes hold the level at its place; its buffer holds every row
     // at the pitches it passes.
@@ -289,7 +295,7 @@ extern "system" fn tiling(p: *mut c_void, total: *mut u32, packed: *mut D3D12_PA
             for j in 0..want {
                 let sub = first + j;
                 let (level, off) = place(s, sub).unwrap();
-                let l = &s.levels[level];
+                let l = &level_of(s, level);
                 *out.add(j as usize) = if l.tail.is_some() {
                     D3D12_SUBRESOURCE_TILING { WidthInTiles: 0, HeightInTiles: 0, DepthInTiles: 0, StartTileIndexInOverallResource: u32::MAX }
                 } else {
@@ -363,6 +369,192 @@ mod tests {
         }
     }
 
+    /// Debug: the kit's swizzle equation of a mode (VICTORY_KIT_LEARN=dim,mode): for each element
+    /// size, the block's size from its GetSwizzlePatternInfo (+0x68) and, for each byte bit of the
+    /// block above the element's own, the coordinate bits XORed into it (from GetTexelElementOffset
+    /// of each coordinate bit alone, on a texture of 32 blocks a side), printed as addrlib rows.
+    #[test]
+    fn kit_learn() {
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        let Ok(spec) = std::env::var("VICTORY_KIT_LEARN") else { return };
+        let v: Vec<u32> = spec.split(',').map(|x| x.parse().unwrap()).collect();
+        let (dim, mode) = (v[0], v[1]);
+        let path = r"C:\Claude\tools\gdkx\2026.10\gxdk\Microsoft GDK\261000\GXDK\bin\Scarlett\xg_xs.dll";
+        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let lib = unsafe { LoadLibraryW(windows::core::PCWSTR(wide.as_ptr())) }.unwrap();
+        type Create = unsafe extern "C" fn(*const u32, *mut *mut c_void) -> i32;
+        let name = match dim {
+            2 => windows::core::s!("XGCreateTexture1DComputer"),
+            3 => windows::core::s!("XGCreateTexture2DComputer"),
+            _ => windows::core::s!("XGCreateTexture3DComputer"),
+        };
+        let f: Create = unsafe { std::mem::transmute(GetProcAddress(lib, name).unwrap()) };
+        type Info = unsafe extern "C" fn(*mut c_void, u32, *mut [u32; 4]) -> i32;
+        type Offset = unsafe extern "C" fn(*mut c_void, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
+        type Rel = unsafe extern "C" fn(*mut c_void) -> u32;
+        let make = |w: u32, h: u32, d: u32, fmt: u32| -> Option<*mut c_void> {
+            let desc: Vec<u32> = match dim {
+                2 => vec![w, 1, 1, fmt, 0, 8, 0, 0, mode, 0],
+                3 => vec![w, h, 1, d, fmt, 1, 0, 0, 8, 0, 0, mode, 0],
+                _ => vec![w, h, d, 1, fmt, 0, 8, 0, 0, mode, 0],
+            };
+            let mut kit = std::ptr::null_mut();
+            (unsafe { f(desc.as_ptr(), &mut kit) } >= 0).then_some(kit)
+        };
+        for fmt in [61u32, 49, 28, 10, 2] {
+            let bpe = layout::element(fmt).unwrap().0;
+            let Some(k) = make(64, 64, 8, fmt) else {
+                eprintln!("LEARN mode {mode} dim {dim} bpe {bpe}: refused");
+                continue;
+            };
+            let mut info = [0u32; 4];
+            let hr = unsafe { (slot::<Info>(k, 0x68))(k, 0, &mut info) };
+            unsafe { (slot::<Rel>(k, 0x08))(k) };
+            let (bw, bh, bd) = (info[1].max(1), info[2].max(1), info[3].max(1));
+            let bb = (bw * bh * bd) as u64 * bpe as u64;
+            let (w, h, d) = (bw * 64, if dim == 2 { 1 } else { bh * 64 }, if dim == 4 { bd * 64 } else if dim == 3 { 64 } else { 1 });
+            let Some(k) = make(w, h, d, fmt) else { continue };
+            let o = |x: u64, y: u32, z: u32| unsafe { (slot::<Offset>(k, 0x30))(k, 0, 0, x, y, z, 0, std::ptr::null_mut()) };
+            // rows[i]: coordinate bits whose own offset has block byte bit i set.
+            let mut rows: Vec<Vec<String>> = vec![vec![]; bb.trailing_zeros() as usize];
+            let mut high = vec![];
+            for (axis, n) in [('X', w), ('Y', h), ('Z', d)] {
+                for b in 0..32 {
+                    if (1u64 << b) >= n as u64 {
+                        break;
+                    }
+                    let off = match axis {
+                        'X' => o(1 << b, 0, 0),
+                        'Y' => o(0, 1 << b, 0),
+                        _ => o(0, 0, 1 << b),
+                    };
+                    for i in 0..rows.len() {
+                        if off >> i & 1 != 0 {
+                            rows[i].push(format!("{axis}{b}"));
+                        }
+                    }
+                    if off >= bb {
+                        high.push(format!("{axis}{b}->{:#x}", off & !(bb - 1)));
+                    }
+                }
+            }
+            // Linear over the block's bits: a few coordinate pairs checked as XOR.
+            let mut bad = 0;
+            for (x, y, z) in [(3u64, 5u32, 0u32), (bw as u64 * 3 + 7, 9, 0), (bw as u64 - 1, bh - 1, 0), (bw as u64 * 5 + 1, bh * 7 + 2, if dim == 4 { bd * 3 + 1 } else { 0 })] {
+                if x >= w as u64 || y >= h || z >= d {
+                    continue;
+                }
+                let whole = o(x, y, z);
+                let mut acc = 0u64;
+                for b in 0..32 { if x >> b & 1 != 0 { acc ^= o(1 << b, 0, 0) & (bb - 1) } }
+                for b in 0..32 { if y >> b & 1 != 0 { acc ^= o(0, 1 << b, 0) & (bb - 1) } }
+                for b in 0..32 { if z >> b & 1 != 0 { acc ^= o(0, 0, 1 << b) & (bb - 1) } }
+                if whole & (bb - 1) != acc {
+                    bad += 1;
+                }
+            }
+            let row: Vec<String> = rows.iter().map(|r| if r.is_empty() { "0".into() } else { r.join("^") }).collect();
+            eprintln!("LEARN mode {mode} dim {dim} bpe {bpe}: info hr {hr:#x} index {} block {bw}x{bh}x{bd} ({bb:#x} bytes); xor checks failed {bad}", info[0]);
+            eprintln!("  ROW \"{}\"", row.join(" "));
+            eprintln!("  BLOCKS {}", high.join(" "));
+            unsafe { (slot::<Rel>(k, 0x08))(k) };
+        }
+    }
+
+    /// Debug (VICTORY_KIT_VAR=mode): for each element size, which single coordinate bit the
+    /// kit's tail levels at slots 0x40000, 0x20000 and 0x10000 of a 512 KiB block start at (their
+    /// (0, 0) offset matched against our equation for the mode's block).
+    #[test]
+    fn kit_var_tail() {
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        let Ok(spec) = std::env::var("VICTORY_KIT_VAR") else { return };
+        let mode: u32 = spec.parse().unwrap();
+        let path = r"C:\Claude\tools\gdkx\2026.10\gxdk\Microsoft GDK\261000\GXDK\bin\Scarlett\xg_xs.dll";
+        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let lib = unsafe { LoadLibraryW(windows::core::PCWSTR(wide.as_ptr())) }.unwrap();
+        type Create = unsafe extern "C" fn(*const u32, *mut *mut c_void) -> i32;
+        type Offset = unsafe extern "C" fn(*mut c_void, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
+        type Mip = unsafe extern "C" fn(*mut c_void, u32, u32) -> u64;
+        let f: Create = unsafe { std::mem::transmute(GetProcAddress(lib, windows::core::s!("XGCreateTexture2DComputer")).unwrap()) };
+        for fmt in [61u32, 49, 28, 10, 2] {
+            let bpe = layout::element(fmt).unwrap().0;
+            let Some(p) = layout::console(mode, bpe) else { continue };
+            let (w, h) = (p.bw as u32 / 2, p.bh as u32 / 2);
+            let mips = (w.max(h).ilog2() + 1) as u32;
+            let desc = vec![w, h, mips, 1, fmt, 1, 0, 0, 8, 0, 0, mode, 0];
+            let mut kit = std::ptr::null_mut();
+            if unsafe { f(desc.as_ptr(), &mut kit) } < 0 { continue }
+            let (off, mip): (Offset, Mip) = unsafe { (slot(kit, 0x30), slot(kit, 0x28)) };
+            let bb = p.block_bytes();
+            let mut line = format!("VAR mode {mode} bpe {bpe} block {}x{}:", p.bw, p.bh);
+            for m in 0..mips.min(4) {
+                let slotb = unsafe { mip(kit, 0, m) };
+                let got = unsafe { off(kit, 0, m, 0, 0, 0, 0, std::ptr::null_mut()) } as usize;
+                let mut hit = String::from("?");
+                for (axis, n) in [('X', p.bw * 4), ('Y', p.bh * 4)] {
+                    for b in 0..24 {
+                        if (1usize << b) >= n { break }
+                        let (x, y) = if axis == 'X' { (1usize << b, 0) } else { (0, 1usize << b) };
+                        if p.offset(p.bw, x, y) % bb == got % bb { hit = format!("{axis}{b}"); }
+                    }
+                }
+                line += &format!(" level {m} slot {slotb:#x} at {got:#x} = {hit};");
+            }
+            eprintln!("{line}");
+        }
+    }
+
+    /// A debug probe of the kit (VICTORY_KIT_BITS=dim,w,h,d,fmt,mode): each coordinate bit's
+    /// own offset at level 0 (x = 2^i, y = 2^j, z = 2^k), and whether offsets of two bits
+    /// together are the XOR of their own (in the block) or their sum.
+    #[test]
+    fn kit_bits() {
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        let Ok(spec) = std::env::var("VICTORY_KIT_BITS") else { return };
+        let v: Vec<u32> = spec.split(',').map(|x| x.parse().unwrap()).collect();
+        let path = r"C:\Claude\tools\gdkx\2026.10\gxdk\Microsoft GDK\261000\GXDK\bin\Scarlett\xg_xs.dll";
+        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let lib = unsafe { LoadLibraryW(windows::core::PCWSTR(wide.as_ptr())) }.unwrap();
+        type Create = unsafe extern "C" fn(*const u32, *mut *mut c_void) -> i32;
+        let name = match v[0] {
+            2 => windows::core::s!("XGCreateTexture1DComputer"),
+            3 => windows::core::s!("XGCreateTexture2DComputer"),
+            _ => windows::core::s!("XGCreateTexture3DComputer"),
+        };
+        let f: Create = unsafe { std::mem::transmute(GetProcAddress(lib, name).unwrap()) };
+        let (w, h, d, fmt, mode) = (v[1], v[2], v[3], v[4], v[5]);
+        let desc: Vec<u32> = match v[0] {
+            2 => vec![w, 1, d, fmt, 0, 8, 0, 0, mode, 0],
+            3 => vec![w, h, 1, d, fmt, 1, 0, 0, 8, 0, 0, mode, 0],
+            _ => vec![w, h, d, 1, fmt, 0, 8, 0, 0, mode, 0],
+        };
+        let mut kit = std::ptr::null_mut();
+        assert!(unsafe { f(desc.as_ptr(), &mut kit) } >= 0, "the kit refuses it");
+        type Size = unsafe extern "C" fn(*mut c_void) -> u64;
+        type Offset = unsafe extern "C" fn(*mut c_void, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
+        let (size, off): (Size, Offset) = unsafe { (slot(kit, 0x18), slot(kit, 0x30)) };
+        let (z_is_slice, zs) = if v[0] == 4 { (false, d) } else { (true, d) };
+        let o = |x: u64, y: u32, z: u32| unsafe { if z_is_slice { off(kit, 0, 0, x, y, 0, z, std::ptr::null_mut()) } else { off(kit, 0, 0, x, y, z, 0, std::ptr::null_mut()) } };
+        eprintln!("size {:#x}", unsafe { size(kit) });
+        let mut line = String::new();
+        for i in 0..32 { if (1u64 << i) < w as u64 { line += &format!(" x{i}={:#x}", o(1 << i, 0, 0)); } }
+        eprintln!("X:{line}");
+        line.clear();
+        for i in 0..32 { if (1u32 << i) < h { line += &format!(" y{i}={:#x}", o(0, 1 << i, 0)); } }
+        eprintln!("Y:{line}");
+        line.clear();
+        for i in 0..32 { if (1u32 << i) < zs { line += &format!(" z{i}={:#x}", o(0, 0, 1 << i)); } }
+        eprintln!("Z:{line}");
+        // Linearity: every pair of x and y bits together.
+        let (mut xor, mut sum, mut neither) = (0, 0, vec![]);
+        for i in 0..16 { for j in 0..16 {
+            if (1u64 << i) >= w as u64 || (1u32 << j) >= h { continue }
+            let (a, b, c) = (o(1 << i, 0, 0), o(0, 1 << j, 0), o(1 << i, 1 << j, 0));
+            if c == a ^ b { xor += 1 } else if c == a + b { sum += 1 } else { neither.push((i, j, a, b, c)) }
+        }}
+        eprintln!("pairs: xor {xor}, sum {sum}, neither {}: {:x?}", neither.len(), &neither[..neither.len().min(6)]);
+    }
+
     /// The owner's console kit's PC-side XG (`xg_xs.dll`, GXDK bin\Scarlett; VICTORY_KIT_XG
     /// names another copy) as the oracle: for every swizzle mode, element size and dimension our
     /// layout reads, several shapes (odd sizes, mip chains, arrays), every texel element offset
@@ -415,7 +607,9 @@ mod tests {
                         let hr = unsafe { makers[(dim - 2) as usize](kit_desc.as_ptr(), &mut kit) };
                         // A description the kit refuses (1D in a swizzled mode, linear BC) is no
                         // console texture: nothing to compare.
-                        if hr < 0 {
+                        // Nor one it makes but cannot place (64KB_D_X volumes of 8 and 16 bytes:
+                        // every offset all ones).
+                        if hr < 0 || unsafe { (slot::<Offset>(kit, 0x30))(kit, 0, 0, 0, 0, 0, 0, std::ptr::null_mut()) } == u64::MAX {
                             continue;
                         }
                         let e = table.entry((mode, bpe, dim)).or_default();
@@ -436,7 +630,7 @@ mod tests {
                                     for x in 0..l.w {
                                         // Ours as our computer answers (element_offset's rule).
                                         let (slice, zz) = if l.d > 1 || l.zplane > 0 { (0, z) } else { (z, 0) };
-                                        let ours = (slice * shape.slice + l.start + l.offset(shape.pattern, x, y, zz)) as u64;
+                                        let ours = (slice * shape.slice + l.start + layout::Level { slice, ..l.clone() }.offset(shape.pattern, x, y, zz)) as u64;
                                         let theirs = unsafe { ko(kit, 0, mip as u32, x as u64, y as u32, z as u32, 0, std::ptr::null_mut()) };
                                         if ours != theirs {
                                             first = Some(format!("{w}x{h}x{d} levels {mips} format {fmt} level {mip} ({x}, {y}, {z}): kit {theirs:#x}, ours {ours:#x}"));
