@@ -443,6 +443,24 @@ mod tests {
                 eprintln!("  at its end: {around:?}");
             }
         }
+        // WALK_AT=<key>@<offset>: the instruction there, its sources and each source's writers.
+        if let Ok(at) = std::env::var("WALK_AT") {
+            let (k, off) = at.split_once('@').unwrap();
+            let off = u32::from_str_radix(off.trim_start_matches("0x"), 16).unwrap();
+            let (_, code) = walk_programs().into_iter().find(|(x, _)| x == k).unwrap();
+            let pred = lds::predecessors(&lds::successors(&code));
+            let i = code.iter().position(|i| i.off == off).unwrap();
+            eprintln!("at {off:#x}: {} sources {:?}", code[i].name().unwrap_or("?"), sources(&code[i]));
+            // Scalar sources: their writers before it in program order (the last few).
+            for r in sources(&code[i]).into_iter().filter(|&r| r < 106) {
+                let w: Vec<(u32, &str)> = code[..i].iter().filter(|j| dest(j) == Some(r)).map(|j| (j.off, j.name().unwrap_or("?"))).collect();
+                eprintln!("  s{r} written before, in order: {:x?}", &w[w.len().saturating_sub(6)..]);
+            }
+            for r in sources(&code[i]).into_iter().chain([106, 107]) {
+                let (w, start) = lds::producers(&code, &pred, i, r);
+                eprintln!("  r{r}: written at {:x?} (reaches the start: {start})", w.iter().map(|&j| (code[j].off, code[j].name().unwrap_or("?"))).collect::<Vec<_>>());
+            }
+        }
         rows.sort();
         for r in rows.iter().rev() {
             eprintln!("walk program {} stage {} instructions {} sites {} closest {} first {} other {} mask unknown {}", r.1, r.2, r.0, r.3, r.4, r.5, r.6, r.7);
