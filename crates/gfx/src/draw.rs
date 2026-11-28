@@ -72,7 +72,7 @@ fn view_for(res: &ID3D12Resource, off: u64) -> Option<(u32, u64)> {
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: w * WINDOW / 4, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
     };
-    let i = crate::views::own_view(res, &d)?;
+    let i = crate::views::own_view(Some(res), &d)?;
     OWN_VIEWS.hit();
     // ponytail: a view (and its buffer) is kept for the run; homes are long-lived buffers.
     m.insert((res.as_raw() as usize, w), (i, res.clone()));

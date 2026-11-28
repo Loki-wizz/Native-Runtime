@@ -225,8 +225,8 @@ impl Views {
 }
 
 /// A view of gfx's own in a persistent host slot (lane D's heap-indexed programs read it): its
-/// host slot.
-pub(crate) fn own_view(res: &ID3D12Resource, d: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Option<u32> {
+/// host slot. No resource for a ray-tracing structure's view (its address is in `d`).
+pub(crate) fn own_view(res: Option<&ID3D12Resource>, d: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Option<u32> {
     let v = get()?;
     let dev = crate::device()?;
     let n = v.next.fetch_add(1, Relaxed);
