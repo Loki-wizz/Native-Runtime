@@ -457,6 +457,16 @@ pub(crate) fn debug_first() {
                     if let Some(d) = debug {
                         host::log!("gfx: device step: enable debug layer ...");
                         d.EnableDebugLayer();
+                        // VICTORY_D3D_GBV=1: Direct3D's GPU-based validation. It instruments every
+                        // shader and names, with the draw, a descriptor that is uninitialised, of the
+                        // wrong kind, past the heap, or a resource in the wrong state: the faults that
+                        // otherwise only show as a hung card (gate5o to gate5v). Slow; diagnosis only.
+                        if std::env::var("VICTORY_D3D_GBV").as_deref() == Ok("1") {
+                            if let Ok(d1) = d.cast::<ID3D12Debug1>() {
+                                d1.SetEnableGPUBasedValidation(true);
+                                host::log!("gfx: device step: GPU-based validation on (VICTORY_D3D_GBV=1)");
+                            }
+                        }
                         host::log!("gfx: device step: enable debug layer done");
                         DEBUG_LAYER.store(true, Relaxed);
                     }
