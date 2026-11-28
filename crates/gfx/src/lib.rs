@@ -1376,7 +1376,15 @@ fn first(count: &std::sync::atomic::AtomicU32, n: u32) -> bool {
     count.fetch_add(1, Relaxed) < n
 }
 
+static NAMES_UNMADE: host::Counter = host::Counter::new("gfx: names given to pipelines not made yet (not kept)");
+
 unsafe extern "system" fn set_name(this: *mut c_void, name: PCWSTR) -> HRESULT {
+    // ponytail: a pipeline still waiting for its bind (later.rs) has no real object to name; keep
+    // the name in Pre and set it at pipeline_made if device-removal reports need it.
+    if real_of(this).is_null() {
+        NAMES_UNMADE.hit();
+        return S_OK;
+    }
     unsafe {
         let (v, r) = pc::<ID3D12Object>(this);
         (v.SetName)(r, name)
