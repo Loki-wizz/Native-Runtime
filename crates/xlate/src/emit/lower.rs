@@ -401,6 +401,9 @@ struct Lower<'a> {
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
+    /// [`super::shader::quad_mask`]: the pixel's bits of the draw's screen-door mask, made in
+    /// the entry block ([`Lower::quad_mask_prologue`]).
+    quad_cov: Option<V>,
     // ported from Belobug/VIctory-Belobug-AMD a023216a (GPL-3.0-or-later)
     /// The same counter for console lanes in a 2-D or 3-D group of more than one host wave
     /// (`VICTORY_CONSOLE_THREAD_TICKETS`).
@@ -2444,6 +2447,7 @@ impl<'a> Lower<'a> {
             clane: None,
             pair: None,
             halves,
+            quad_cov: None,
             tickets,
             partial_active: None,
             wave_base: None,
@@ -3378,6 +3382,9 @@ impl<'a> Lower<'a> {
         if self.tpl.is_some() {
             self.in_half(1, |l| l.inputs())?;
         }
+        if self.s.pixel && self.s.mesh.is_none() && super::shader::quad_mask() {
+            self.quad_mask_prologue().map_err(|w| unsupported(0, w))?;
+        }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
@@ -3595,6 +3602,63 @@ impl<'a> Lower<'a> {
             }
         }
         packer
+    }
+
+    /// [`super::shader::quad_mask`]: the pixel's 16 bits of the draw's screen-door mask (the
+    /// pair [`super::shader::USER_QUAD_MASK`], bit 16 * ((y & 1) * 2 + (x & 1)) on for its
+    /// pixel (x, y)), written as `SV_Coverage` in the entry block; a coverage export of the
+    /// program's own is masked by them too (`export`). The console's rasterizer drops the
+    /// samples the mask leaves out; the host's does where the pixel program says so.
+    fn quad_mask_prologue(&mut self) -> Result<(), Why> {
+        let mut at = [None; 2];
+        for (c, slot) in at.iter_mut().enumerate() {
+            *slot = match self.input(Input::Position(c as u8)) {
+                Val::I32(v) => Some(v),
+                _ => return Err("the quad mask in a pixel program without SV_Position"),
+            };
+        }
+        let [Some(x), Some(y)] = at else { unreachable!() };
+        let lo = self.host_word(RootType::Other(super::shader::USER_QUAD_MASK), 0, 0);
+        let hi = self.host_word(RootType::Other(super::shader::USER_QUAD_MASK + 1), 0, 0);
+        let e = self.s.entry;
+        let (f32t, i32t) = (self.s.t.f32, self.s.t.i32);
+        let m = &mut self.s.m;
+        let (one, zero, four, low16) = (m.i32(1), m.i32(0), m.i32(4), m.i32(0xFFFF));
+        let mut odd = [zero; 2];
+        for (k, v) in [x, y].into_iter().enumerate() {
+            let f = m.cast(e, Cast::Bitcast, v, f32t);
+            let u = m.cast(e, Cast::FpToUi, f, i32t);
+            odd[k] = m.bin(e, Bin::And, u, one);
+        }
+        let shift = m.bin(e, Bin::Shl, odd[0], four);
+        let lower_row = m.cmp(e, pred::EQ, odd[1], zero);
+        let word = m.select(e, lower_row, lo, hi);
+        let w = m.bin(e, Bin::LShr, word, shift);
+        let cov = m.bin(e, Bin::And, w, low16);
+        let id = match self.s.outputs.iter().position(|o| o.kind == 14) {
+            Some(id) => id,
+            None => {
+                self.s.outputs.push(SigElement {
+                    name: "SV_Coverage".into(),
+                    index: 0,
+                    kind: 14,
+                    comp: 5,
+                    interp: 0,
+                    row: None,
+                    col: 0,
+                    cols: 1,
+                    usage: 0,
+                    half: false,
+                });
+                self.s.outputs.len() - 1
+            }
+        };
+        self.s.outputs[id].usage |= 1;
+        let args = [self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(0), cov];
+        let void = self.s.t.void;
+        self.s.op(e, "storeOutput.i32", Attr::NoUnwind, void, 5, &args);
+        self.quad_cov = Some(cov);
+        Ok(())
     }
 
     fn input(&mut self, input: Input) -> Val {
@@ -14423,6 +14487,12 @@ impl<'a> Lower<'a> {
                     (".f32", f)
                 }
                 _ => (".i32", x),
+            };
+            // (`quad_mask`: the program's own coverage, less what the draw's mask leaves out)
+            let coverage = !mesh && elements(self, primitive)[id].kind == 14;
+            let x = match self.quad_cov {
+                Some(q) if coverage => self.s.m.bin(self.cur, Bin::And, x, q),
+                _ => x,
             };
             let mut args = vec![
                 self.s.m.i32(id as u32),
