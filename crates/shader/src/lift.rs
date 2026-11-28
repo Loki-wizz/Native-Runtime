@@ -646,6 +646,8 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             0..=105 | 256..=511 => (c.src(s1, None)?, c.src(s1 + 1, None)?),
             128..=192 => (format!("{}u", s1 - 128), "0u".to_string()),
             193..=208 => (format!("{}u", (-((s1 - 192) as i32)) as u32), "0xffffffffu".to_string()),
+            // Lane H: a literal below 2^31 (zero and sign extension agree, guide 6.2.1, as s_mov_b64).
+            255 if i.lit.is_some_and(|l| l < 0x8000_0000) => (format!("0x{:08x}u", i.lit.unwrap()), "0u".to_string()),
             _ => return refuse(format!("{name} with 64-bit source {s1}")),
         };
         let op = if name == "v_lshrrev_b64" { ">>" } else { "<<" };
