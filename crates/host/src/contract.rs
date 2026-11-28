@@ -1,6 +1,7 @@
 //! Contract checks at the calls (CONTRACTS.md): what the game passes and what we answer,
 //! compared with what the exe was read to expect. `host::contract!("name", ok, "found ...")`
-//! runs in diagnostic builds only (debug assertions), on the first [`FIRST`] calls at each check
+//! runs in diagnostic builds (debug assertions) or with `VICTORY_CONTRACTS=1` (the switch every
+//! lane's checks share), on the first [`FIRST`] calls at each check
 //! site, never after (no frame cost); a mismatch logs one line `contract: name: ...` with the
 //! game's code that called, is counted by name, and never stops the run. The latest mismatches
 //! are kept for the unit tests that break a contract on purpose.
@@ -10,6 +11,12 @@ use std::sync::Mutex;
 
 /// Calls checked at each site.
 pub const FIRST: u32 = 16;
+
+/// Whether checks run: diagnostic builds, or `VICTORY_CONTRACTS=1` (read once).
+pub fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(debug_assertions) || std::env::var("VICTORY_CONTRACTS").as_deref() == Ok("1"))
+}
 
 static COUNTS: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
 static LAST: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
@@ -51,12 +58,13 @@ pub fn counts() -> BTreeMap<&'static str, u64> {
 }
 
 /// `contract!("name", ok, "found {}", x)`: true when the contract is broken (logged once per
-/// call checked). In release builds, and past the first calls at the site, nothing is evaluated.
+/// call checked). Off (release without VICTORY_CONTRACTS=1), and past the first calls at the
+/// site, nothing is evaluated.
 #[macro_export]
 macro_rules! contract {
     ($name:literal, $ok:expr, $($found:tt)+) => {{
         static CHECKED: ::std::sync::atomic::AtomicU32 = ::std::sync::atomic::AtomicU32::new(0);
-        if cfg!(debug_assertions) && CHECKED.fetch_add(1, ::std::sync::atomic::Ordering::Relaxed) < $crate::contract::FIRST && !($ok) {
+        if $crate::contract::on() && CHECKED.fetch_add(1, ::std::sync::atomic::Ordering::Relaxed) < $crate::contract::FIRST && !($ok) {
             $crate::contract::mismatch($name, format!($($found)+));
             true
         } else {
