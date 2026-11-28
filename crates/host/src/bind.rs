@@ -1126,7 +1126,7 @@ unsafe extern "system" fn get_proc_address(m: usize, name: *const u8) -> usize {
 static FILES: AtomicBool = AtomicBool::new(false);
 static G_PATHS: crate::Counter = crate::Counter::new("host: G: paths translated to the game folder");
 static G_WRITES: crate::Counter = crate::Counter::new("host: writes to G: refused (read-only, as on the console)");
-static OTHER_DRIVES: crate::Counter = crate::Counter::new("host: paths on another console drive, passed as given");
+static T_PATHS: crate::Counter = crate::Counter::new("host: T: paths translated to the temporary folder");
 const FILE_OVERRIDES: &[(&str, fn() -> usize)] = &[
     ("CreateFileW", || create_file_w as *const () as usize),
     ("GetFileAttributesW", || get_file_attributes_w as *const () as usize),
@@ -1154,7 +1154,21 @@ extern "system" {
     fn MoveFileExW(a: *const u16, b: *const u16, f: u32) -> i32;
 }
 
-/// A path as this PC names it: G:\x becomes <game folder>\x. Returns (path, on G:).
+/// Whether `s` lies in a PC folder of ours (we hand those out: storage, the game folder).
+fn ours(s: &str) -> bool {
+    static ROOTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let roots = ROOTS.get_or_init(|| {
+        [paths::game_dir(), paths::storage_dir(), paths::cache_dir(), paths::logs_dir(), std::env::temp_dir().join("victory-t")]
+            .iter()
+            .map(|p| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase())
+            .collect()
+    });
+    let s = s.to_ascii_lowercase().replace('/', "\\");
+    roots.iter().any(|r| s.strip_prefix(r.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\')))
+}
+
+/// A path as this PC names it: G:\x becomes <game folder>\x, T:\x a temporary folder; a PC
+/// path of ours passes; any other drive stops. Returns (path, on G:).
 fn pc_path(p: *const u16) -> (Vec<u16>, bool) {
     if p.is_null() {
         return (vec![0], false);
@@ -1170,8 +1184,22 @@ fn pc_path(p: *const u16) -> (Vec<u16>, bool) {
         pc.push_str(&s[2..]);
         return (pc.encode_utf16().chain([0]).collect(), true);
     }
-    if drive && !b[0].eq_ignore_ascii_case(&b'C') && OTHER_DRIVES.hit() <= 8 {
-        log!("host: a path on console drive {}: {s}", &s[..2]);
+    if drive && b[0].eq_ignore_ascii_case(&b'T') {
+        // The console's temporary drive: a folder of ours.
+        let t = std::env::temp_dir().join("victory-t");
+        if T_PATHS.hit() == 1 {
+            let _ = std::fs::create_dir_all(&t);
+            log!("host: T: (the console's temporary drive) is {}", t.display());
+        }
+        let mut pc = t.into_os_string().to_string_lossy().into_owned();
+        pc.push_str(&s[2..]);
+        return (pc.encode_utf16().chain([0]).collect(), false);
+    }
+    if drive && !ours(&s) {
+        // Any other drive is one the console names and we have not mapped, or a PC path we
+        // never handed out: passing it on could read or write a real drive of the owner's.
+        log!("host: a path on an unmapped drive: {s}");
+        crate::stop!("host: a file path on a drive not mapped to a PC folder (named just above)");
     }
     (s.encode_utf16().chain([0]).collect(), false)
 }
@@ -1340,6 +1368,21 @@ unsafe extern "system" fn reg_close_key(key: usize) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn console_drives_map_to_pc_folders_and_our_paths_pass() {
+        let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let text = |v: Vec<u16>| String::from_utf16_lossy(&v[..v.len() - 1]);
+        let (g, on_g) = super::pc_path(w(r"G:\data\a.pak").as_ptr());
+        assert!(on_g && text(g).ends_with(r"\data\a.pak"));
+        let (t, on_g) = super::pc_path(w(r"T:\x.tmp").as_ptr());
+        assert!(!on_g && text(t) == std::env::temp_dir().join("victory-t").to_string_lossy() + r"\x.tmp");
+        let ours = super::paths::storage_dir().join("local").join("f.bin");
+        assert!(super::ours(&ours.to_string_lossy().to_uppercase().replace('\\', "/")));
+        assert!(!super::ours(r"E:\owners\files"));
+        let near = super::paths::storage_dir().to_string_lossy().into_owned() + "-other\\f";
+        assert!(!super::ours(&near), "a sibling folder with the same prefix is not ours");
+    }
+
     use super::*;
 
     /// A wrapped export of a game DLL: the import binds to the wrapper and the real address is
