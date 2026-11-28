@@ -645,6 +645,19 @@ pub(crate) struct Shader {
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
+    /// Lane H: wave operations emulated over the group in LDS (`group_lanes`), at this scratch
+    /// dword; `group_all` whether every thread of the group runs the block being lowered;
+    /// `group_bad` why the form cannot be used.
+    pub group_lanes: Option<u32>,
+    pub group_all: bool,
+    pub group_bad: Option<&'static str>,
+    /// The IR block being lowered, and those whose wave operations lacked threads.
+    pub group_ir: usize,
+    pub group_need: Vec<usize>,
+    /// Wave operations emulated so far (capped: `group_lanes::OP_CAP`).
+    pub group_ops: u32,
+    /// The next emulated wave prefix is inclusive (the console's scan without its last shift).
+    pub group_inclusive: bool,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -710,6 +723,13 @@ impl Shader {
             threads: None,
             wave_size: None,
             lds_dwords: 0,
+            group_lanes: None,
+            group_all: false,
+            group_bad: None,
+            group_ir: 0,
+            group_need: Vec::new(),
+            group_ops: 0,
+            group_inclusive: false,
             lds: None,
             main,
             entry,
@@ -738,6 +758,12 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        // Lane H: the host's wave and quad operations, emulated over the group.
+        if let Some(slot) = self.group_lanes
+            && matches!(opcode, 110..=123 | 135)
+        {
+            return self.group_wave(block, name, ret, opcode, args, slot);
+        }
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
         let fty = self.m.func_ty(ret, params);

@@ -1528,6 +1528,7 @@ fn stores_through_a_root_uav_mark_their_pages_on_warp() {
     // (64 bytes left in the page, 128 stored: both pages; widened by 16, no third)
     assert_eq!((bit(page), bit(page + 1)), (1, 1), "the two pages marked");
     let all: u32 = marks[..marks.len() - 1].iter().map(|w| w.count_ones()).sum();
-    assert_eq!(all, 2, "only those");
+    let set: Vec<usize> = (0..(marks.len() - 1) * 32).filter(|&p| bit(p) == 1).collect();
+    assert_eq!(all, 2, "only those (marked pages {set:x?}, want {page:x} and {:x})", page + 1);
     assert_eq!(marks[marks.len() - 1] & 1, 0, "trusted");
 }

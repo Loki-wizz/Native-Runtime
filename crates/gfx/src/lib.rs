@@ -24,6 +24,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW, GWL_STYLE, WS_CAPTION};
 
 mod draw;
+mod frames;
 mod viewcache;
 mod indirect;
 mod pipelib;
@@ -53,6 +54,9 @@ static EXPORTS: &[host::Export] = &[
     host::Export { dll: "d3d12_xs.dll", name: "D3D12XboxCreateDevice", addr: create_device as *const c_void },
     host::Export { dll: "d3d12_xs.dll", name: "D3D12ConfigureVirtualMemoryX", addr: configure_virtual_memory as *const c_void },
     host::Export { dll: "d3d12_xs.dll", name: "D3D12SerializeVersionedRootSignature", addr: serialize_root_signature as *const c_void },
+    host::Export { dll: "d3d12_xs.dll", name: "D3D12SerializeRootSignature", addr: serialize_root_signature_1_0 as *const c_void },
+    // A data import: the game reads the id at this address (kit d3d12_xs.h: the PC's id).
+    host::Export { dll: "d3d12_xs.dll", name: "IID_ID3D12Device", addr: &DEVICE_IID as *const GUID as *const c_void },
     // The shipped upscaler DLL imports it from the console runtime (lane X, ANSWERS shipped DLL).
     host::Export { dll: "d3d12_xs.dll", name: "D3D12CreateRootSignatureDeserializer", addr: create_root_signature_deserializer as *const c_void },
     // exe: X-241. The six inlined descriptor copies (sites in gfx.patches.txt).
@@ -552,6 +556,22 @@ unsafe extern "system" fn configure_virtual_memory(desc: *const u32) -> HRESULT 
 // exe: C-01#20
 /// The PC's own serializer (PLAN section 7): the game builds standard descriptions, which gfx
 /// changes for constant buffers as raw views first (roots.rs).
+static DEVICE_IID: GUID = ID3D12Device::IID;
+
+/// D3D12SerializeRootSignature(1.0 description, version, blob, errors): the 1.0 description
+/// through the versioned path, so gfx's parameters are added the same way. Any version but 1.0
+/// with a 1.0 description is logged and serialized as 1.0, as the PC call does.
+unsafe extern "system" fn serialize_root_signature_1_0(desc: *const D3D12_ROOT_SIGNATURE_DESC, version: D3D_ROOT_SIGNATURE_VERSION, blob: *mut Option<ID3DBlob>, err: *mut Option<ID3DBlob>) -> HRESULT {
+    if desc.is_null() || blob.is_null() {
+        return E_INVALIDARG;
+    }
+    if version != D3D_ROOT_SIGNATURE_VERSION_1_0 {
+        host::log!("gfx: a 1.0 root signature asked as version {:#x}: serialized as 1.0", version.0);
+    }
+    let v = D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_0, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_0: unsafe { *desc } } };
+    unsafe { serialize_root_signature(&v, blob, err) }
+}
+
 unsafe extern "system" fn serialize_root_signature(desc: *const D3D12_VERSIONED_ROOT_SIGNATURE_DESC, blob: *mut Option<ID3DBlob>, err: *mut Option<ID3DBlob>) -> HRESULT {
     match unsafe { roots::serialize(&*desc, blob, err) } {
         Ok(()) => S_OK,
@@ -2784,6 +2804,7 @@ static LIST_SLOT139: host::Counter = host::Counter::new("gfx: command-list slot 
 /// failure int3s in the game.
 unsafe extern "system" fn list_slot139(this: *mut c_void, alloc: *mut c_void, pipeline: *mut c_void, flags: usize) -> HRESULT {
     let _ours = crate::ours();
+    host::frames::issuing();
     LIST_SLOT139.hit();
     if flags != 0 {
         host::log!("gfx: list slot 139 flags {flags:#x}");
@@ -3487,6 +3508,7 @@ unsafe extern "system" fn dev_create_command_signature(this: *mut c_void, desc: 
 // exe: X-122
 unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const *mut c_void, _token: u64, _flags: u32) {
     let _ours = crate::ours();
+    host::frames::submitted();
     let game: Vec<usize> = unsafe { std::slice::from_raw_parts(lists, n as usize) }.iter().map(|&l| l as usize).collect();
     let gates: Vec<(usize, u64)> = game.iter().flat_map(|&l| std::mem::take(&mut *pre(l as *mut c_void).memory_waits.lock().unwrap())).collect();
     let q = this as usize;
@@ -3562,6 +3584,7 @@ fn submit(this: usize, game: &[usize]) {
             host::log!("gfx: signal of a queue's own fence failed {hr:?}");
         }
         q.signalled.store(value, Release);
+        frames::submitted(fence, value);
         let mut open = OPEN_LISTS.lock().unwrap();
         let mut waiting = q.waiting.lock().unwrap();
         for &l in game {
@@ -3688,6 +3711,7 @@ unsafe extern "system" fn queue_timestamp_frequency(this: *mut c_void, out: *mut
 
 unsafe extern "system" fn allocator_reset(this: *mut c_void) -> HRESULT {
     let _ours = crate::ours();
+    host::frames::issuing();
     unsafe {
         let (v, r) = pc::<ID3D12CommandAllocator>(this);
         (v.Reset)(r)
@@ -3857,6 +3881,7 @@ unsafe extern "system" fn list_close(this: *mut c_void) -> HRESULT {
 }
 unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipeline: *mut c_void) -> HRESULT {
     let _ours = crate::ours();
+    host::frames::issuing();
     // A submission of this list still on a queue worker must reach the real queue first (a real
     // list may be reset only once executed). A wait of ours, metered.
     if pre(this).queued.load(Acquire) > 0 {

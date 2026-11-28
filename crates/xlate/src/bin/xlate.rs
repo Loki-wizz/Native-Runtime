@@ -37,6 +37,15 @@ fn hex(b: &[u8]) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // `xlate list <container.dxbc>`: the container's console code in the engine's own decoder (SP3
+    // text, per hardware stage), for comparing with the store program's (`shader-tool dis`).
+    if args.get(1).map(String::as_str) == Some("list") && args.len() == 3 {
+        if let Err(e) = list(&args[2]) {
+            eprintln!("xlate: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let r = match args.get(1).map(String::as_str) {
         Some("build") if args.len() >= 5 && args[3] == "--out" => {
             let num = |flag: &str, default: u32| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|t| t.parse().ok()).unwrap_or(default);
@@ -53,6 +62,15 @@ fn main() {
             }
             build(&args[2], &args[4], num("--threads", 16) as usize)
         }
+        // (lane G) `xlate meshfit <native shader cache> --out <cache folder>`: the mesh programs
+        // `build` left in misses.tsv for their outputs' size, made per pixel program
+        // (`xlate::meshfit`): meshpairs\<mesh>.<pixel>.{ms,ps}.{dxil,bind}, meshpairs.tsv.
+        Some("meshfit") if args.len() >= 5 && args[3] == "--out" => {
+            xlate::emit::set_host_max_wave(32);
+            // SAFETY: set before any thread starts; the translator reads it once.
+            unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
+            meshfit_cmd(&args[2], &args[4]).map(|_| 0)
+        }
         _ => Err("usage: xlate build <shaders.rpf> --out <cache folder> [--threads N] [--max-wave N] [--view-limit N] [--raw-views N] [--no-slot-remap]".into()),
     };
     match r {
@@ -67,6 +85,28 @@ fn main() {
         }
         Ok(_) => {}
     }
+}
+
+fn list(path: &str) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    // A store program (native cache programs\<key>.prog): its code in the same decoder, wave32.
+    if path.ends_with(".prog") {
+        let p = shader::store::Program::from_bytes(&bytes)?;
+        println!("store program, stage slot {} ({} bytes), listed as wave32", p.stage, p.code.len());
+        for i in xlate::gfx10::decode(&p.code).map_err(|e| e.to_string())? {
+            println!("  {:6x}  {}", i.offset, i.text(false));
+        }
+        return Ok(());
+    }
+    let c = xlate::Container::parse(&bytes).map_err(|e| e.to_string())?;
+    let part = c.part(xlate::FourCC::DXIL).or(c.part(xlate::FourCC::ACCC)).ok_or("no DXIL part")?;
+    for p in xlate::native_programs(part.data).map_err(|e| e.to_string())? {
+        println!("stage {:?} wave64 {} vgprs {} ({} bytes)", p.stage, p.wave64, p.vgprs, p.code.len());
+        for i in xlate::gfx10::decode(&p.code).map_err(|e| e.to_string())? {
+            println!("  {:6x}  {}", i.offset, i.text(p.wave64));
+        }
+    }
+    Ok(())
 }
 
 /// Every distinct container: (where it came from, its name where the archive gives one, its bytes).
@@ -225,6 +265,17 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     let mut misses = format!("key{t}stage{t}name{t}reason\n");
     let mut missed = 0;
     let mut by_kind: std::collections::BTreeMap<String, [usize; 2]> = Default::default();
+    // (lane G) mesh programs over D3D12's 32 KiB, made per pixel program (meshpairs.tsv): out of
+    // the misses only when every pair the game's store gives them is made
+    let over: std::collections::BTreeMap<String, (String, Vec<u8>)> = rows
+        .iter()
+        .filter(|(_, kind, _, res)| kind == "ms" && res.as_ref().is_err_and(|w| w.contains("greater than 32768")))
+        .map(|(k, _, key, _)| (key.clone(), (list[*k].1.clone(), list[*k].2.clone())))
+        .collect();
+    let (covered, pair_report) = match mesh_pairs(&host::paths::cache_dir().join("shader"), &out, &over) {
+        Ok(r) => r,
+        Err(e) => (Default::default(), format!("mesh pairs not made: {e}\n")),
+    };
     let mut reasons: std::collections::BTreeMap<String, (usize, String)> = Default::default();
     for (k, kind, key, res) in &rows {
         let (src, name, c) = &list[*k];
@@ -235,6 +286,10 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
             Ok(()) => {
                 e[1] += 1;
                 "ok".to_string()
+            }
+            Err(_) if covered.contains_key(key) => {
+                e[1] += 1;
+                if covered[key] == 0 { "packed".to_string() } else { format!("pairs {}", covered[key]) }
             }
             Err(why) => {
                 let r = reasons.entry(format!("{kind}: {why}")).or_insert((0, format!("{key} {name} {src}")));
@@ -254,6 +309,7 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
         report += &format!("  {k}: {ok} of {n}\n");
     }
     report += &format!("rect geometry programs: {made} of {} vertex programs\n", rects.len());
+    report += &pair_report;
     report += "not converted:\n";
     for (why, (n, eg)) in &reasons {
         report += &format!("  {n:6}  {why}  (e.g. {eg})\n");
@@ -262,4 +318,137 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     print!("{report}");
     print!("misses ({missed}):\n{}", misses.lines().skip(1).map(|l| format!("  {l}\n")).collect::<String>());
     Ok(missed)
+}
+
+/// (lane G) `xlate meshfit`: the pair step alone, on a cache `build` made.
+fn meshfit_cmd(cache: &str, out: &str) -> Result<(), String> {
+    let out = std::path::PathBuf::from(out);
+    let t = char::from(9);
+    let misses = std::fs::read_to_string(out.join("misses.tsv")).map_err(|e| e.to_string())?;
+    let over: std::collections::BTreeMap<String, String> = misses
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(t).collect();
+            (f.get(1) == Some(&"ms") && f.get(3).is_some_and(|w| w.contains("greater than 32768"))).then(|| (f[0].to_string(), f[2].to_string()))
+        })
+        .collect();
+    let cache = std::path::Path::new(cache);
+    let mut found = cache_containers(cache, &over.keys().collect())?;
+    let over: std::collections::BTreeMap<String, (String, Vec<u8>)> =
+        over.into_iter().filter_map(|(k, n)| found.remove(&k).map(|c| (k, (n, c)))).collect();
+    std::fs::create_dir_all(out.join("dxil")).map_err(|e| e.to_string())?;
+    let (covered, report) = mesh_pairs(cache, &out, &over)?;
+    print!("{report}");
+    println!("covered: {} of {}", covered.len(), over.len());
+    Ok(())
+}
+
+/// (lane G) The native cache's containers (`containers.tsv`, layout hash in column 5) whose
+/// keys are in `keys`.
+fn cache_containers(cache: &std::path::Path, keys: &std::collections::BTreeSet<&String>) -> Result<std::collections::HashMap<String, Vec<u8>>, String> {
+    let t = char::from(9);
+    let mut out = std::collections::HashMap::new();
+    let list = std::fs::read_to_string(cache.join("containers.tsv")).map_err(|e| e.to_string())?;
+    for l in list.lines().skip(1) {
+        let Some(h) = l.split(t).nth(4) else { continue };
+        if let Ok(c) = std::fs::read(cache.join("containers").join(format!("{h}.dxbc"))) {
+            let k = xlate::meshfit::key(&c);
+            if keys.contains(&k) {
+                out.insert(k, c);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// (lane G) The mesh programs `over` (key, name) made per pixel program (`xlate::meshfit`), from
+/// the native shader cache's store (`cache`): `out\meshpairs\<mesh>.<pixel>.{ms,ps}.{dxil,bind}`
+/// and `out\meshpairs.tsv` (mesh, pixel, form, bytes, fitted bytes; a `ps` file only where the
+/// pixel program is cut too). Returns the mesh programs all of whose pairs are made (with their
+/// pair count) and the report's lines.
+fn mesh_pairs(
+    cache: &std::path::Path,
+    out: &std::path::Path,
+    over: &std::collections::BTreeMap<String, (String, Vec<u8>)>,
+) -> Result<(std::collections::BTreeMap<String, usize>, String), String> {
+    use xlate::meshfit::{fit, pairs};
+    let t = char::from(9);
+    let sites = Sites::load(&host::paths::sites_dir().join("shader.pack.txt"))?;
+    let (all, by_key) = pairs(cache, sites.get("store_magic")? as u32)?;
+    let dir = out.join("meshpairs");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut v = xlate::emit::validator::Validator::load(xlate::emit::validator::Validator::default_path().as_deref())?;
+    let mut tsv = format!("mesh{t}pixel{t}form{t}bytes{t}fitted\n");
+    let mut table = String::new();
+    let mut forms: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut covered = std::collections::BTreeMap::new();
+    for (mk, (name, ms)) in over {
+        let ps: Vec<&String> = all.iter().filter(|(m, _)| m == mk).map(|(_, p)| p).collect();
+        let mut row: std::collections::BTreeMap<String, usize> = Default::default();
+        let mut made = 0;
+        for pk in &ps {
+            let r = fit(ms, &by_key[*pk]).and_then(|mut f| {
+                if f.form == xlate::meshfit::Form::Pack {
+                    return Err(format!("needs the packed form ({} bytes cut)", f.fitted));
+                }
+                for (h, s) in [(&mut f.ms, "ms"), (&mut f.ps, "ps")] {
+                    if let Some(h) = h {
+                        v.validate(&mut h.dxil).map_err(|e| format!("{s} validator: {}", e.lines().next().unwrap_or("")))?;
+                        std::fs::write(dir.join(format!("{mk}.{pk}.{s}.dxil")), &h.dxil).map_err(|e| e.to_string())?;
+                        std::fs::write(dir.join(format!("{mk}.{pk}.{s}.bind")), bind(h, &h.dxil)).map_err(|e| e.to_string())?;
+                    }
+                }
+                Ok(f)
+            });
+            let form = match &r {
+                Ok(f) => {
+                    made += 1;
+                    tsv += &format!("{mk}{t}{pk}{t}{:?}{t}{}{t}{}\n", f.form, f.bytes, f.fitted);
+                    format!("{:?}", f.form)
+                }
+                Err(e) => {
+                    tsv += &format!("{mk}{t}{pk}{t}error{t}{}{t}-\n", e.replace([t, '\n'], " "));
+                    "error".to_string()
+                }
+            };
+            *row.entry(form.clone()).or_default() += 1;
+            *forms.entry(form).or_default() += 1;
+        }
+        if ps.is_empty() {
+            // no graphics record pairs it: the packed form alone, as its own conversion
+            let r = xlate::meshfit::packed(ms).and_then(|(b, mut h)| {
+                if b > xlate::meshfit::LIMIT {
+                    return Err(format!("packed: {b} bytes"));
+                }
+                v.validate(&mut h.dxil).map_err(|e| format!("packed validator: {}", e.lines().next().unwrap_or("")))?;
+                std::fs::write(out.join("dxil").join(format!("{mk}.dxil")), &h.dxil).map_err(|e| e.to_string())?;
+                std::fs::write(out.join("dxil").join(format!("{mk}.bind")), bind(&h, &h.dxil)).map_err(|e| e.to_string())?;
+                Ok(b)
+            });
+            let form = match &r {
+                Ok(b) => {
+                    tsv += &format!("{mk}{t}-{t}Packed{t}-{t}{b}\n");
+                    covered.insert(mk.clone(), 0);
+                    "Packed (no pair)".to_string()
+                }
+                Err(e) => {
+                    tsv += &format!("{mk}{t}-{t}error{t}{}{t}-\n", e.replace([t, '\n'], " "));
+                    "no pair, not packed".to_string()
+                }
+            };
+            *row.entry(form.clone()).or_default() += 1;
+            *forms.entry(form).or_default() += 1;
+        } else if made == ps.len() {
+            covered.insert(mk.clone(), made);
+        }
+        table += &format!("  {mk} {name}: {} pairs {row:?}\n", ps.len());
+    }
+    std::fs::write(out.join("meshpairs.tsv"), &tsv).map_err(|e| e.to_string())?;
+    let report = format!(
+        "mesh programs over 32 KiB: {}, made for every pixel program the store pairs them with: {}; pairs by form {forms:?}\n{table}",
+        over.len(),
+        covered.len()
+    );
+    Ok((covered, report))
 }

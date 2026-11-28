@@ -174,6 +174,20 @@ fn presents_give_a_line_a_second_and_a_scorecard_at_exit() {
     assert!(err.contains("host: timer resolution: asked 1 ms (accepted), granted 1.0") || err.contains("granted 0.9"), "1 ms timer: {err}");
     assert!(err.lines().any(|l| l.starts_with("sec 1: ") && l.contains("game sleeps ")), "the test exe's sleeps are counted (diag): {err}");
     assert!(dir.join("m.score.md").is_file());
+    // Call to screen: issuing takes the test exe's 25 ms pace and the display at most a refresh,
+    // so the median is within one refresh of the pace (plus the pace's own jitter).
+    let c2s = &json[json.find("\"call_to_screen_ms\": {").unwrap_or_else(|| panic!("no call to screen: {json}\n{err}"))..];
+    let c2s = &c2s[..c2s.find('}').unwrap()];
+    let field = |name: &str| -> f64 {
+        let at = c2s.find(&format!("\"{name}\": ")).unwrap_or_else(|| panic!("{name}: {c2s}")) + name.len() + 4;
+        c2s[at..].split(',').next().unwrap().trim().parse().unwrap_or_else(|_| panic!("{name}: {c2s}"))
+    };
+    let (median, refresh, issuing, display) = (field("median"), field("refresh_ms"), field("issuing_median"), field("display_median"));
+    assert!(refresh > 0.0, "the compositor's refresh: {c2s}");
+    assert!((median - 25.0).abs() <= refresh + 3.0, "call to screen {median} ms against the 25 ms pace, refresh {refresh}: {c2s}");
+    assert!(display >= 0.0 && display <= refresh + 0.5 && issuing > 15.0, "{c2s}");
+    let tsv = std::fs::read_to_string(dir.join("m.frames.tsv")).unwrap_or_else(|e| panic!("{e}\n{err}"));
+    assert!(tsv.lines().count() > 50 && tsv.contains("desktop compositor"), "{tsv}");
 }
 
 /// Stills: the process's window at the presents asked for, as BMPs in `<run>-stills`.

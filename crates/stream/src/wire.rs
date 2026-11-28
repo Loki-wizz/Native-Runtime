@@ -139,6 +139,10 @@ pub fn start() {
         mem::on_pool(on_pool);
         gfx::on_console_size(console_size);
         gfx::on_processor_textures(texture_mapped, mapped_frame);
+        // gfx's stall and removal reports name the copy queue's state; its bound-views log names
+        // what stream filled behind each view (lane C).
+        gfx::add_report(crate::card::copy_queue_report);
+        gfx::set_fill_reporter(crate::card::fill_report);
     });
 }
 
@@ -358,13 +362,23 @@ static XG_UNMATCHED: host::Counter = host::Counter::new("xg: copies into an addr
 /// # Safety
 /// `src` holds every row of that level at those pitches, for the length of the call.
 pub unsafe fn xg_rows(base: u64, sub: u32, src: *const u8, pitch: usize, plane: usize) -> bool {
-    let job = {
+    // Textures are keyed by their GPU address: an address in the pool's processor window is the
+    // same bytes at the GPU window's offset (two windows, mem 091c61b).
+    let (base, job) = {
         let mut g = wire_lock!();
-        live(&mut g).and_then(|l| l.card.as_mut()).and_then(|c| c.begin_rows(base, sub))
+        let Some(l) = live(&mut g) else { return false };
+        let base = if l.cpu != l.gpu && (l.cpu..l.cpu + l.window).contains(&base) { base - l.cpu + l.gpu } else { base };
+        (base, l.card.as_mut().and_then(|c| c.begin_rows(base, sub)))
     };
     let Some(mut job) = job else {
         XG_UNMATCHED.hit();
         crate::card::note_fill(base, crate::card::XG_NO_TEXTURE, 0);
+        // The first misses with mem's book of the address (lane B): a home of gfx's, the pool, or
+        // nothing yet.
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            host::log!("xg: a copy into {base:#x} subresource {sub} found no texture of stream's: {}", mem::describe(base as usize));
+        }
         return false;
     };
     // SAFETY: the caller vouches for `src`.
