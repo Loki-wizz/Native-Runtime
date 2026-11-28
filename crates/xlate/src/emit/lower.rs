@@ -3315,13 +3315,6 @@ impl<'a> Lower<'a> {
 
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
-        // A host whose waves are at most 32 lanes refuses `WaveSize(64)` at pipeline creation
-        // (NVIDIA: E_INVALIDARG): named here instead, a miss with its reason, not a program
-        // the card turns down (CS_AlphTransmissionPrefilterMip, a group of 256 whose lanes
-        // cross halves; `VICTORY_WAVE_WHY=1` prints why a program keeps 64 lanes).
-        if self.s.wave_size == Some(64) && host_max_wave() == 32 {
-            return Err(unsupported(0, "a wave64 program with no 32-lane form (the host's waves are 32 lanes)"));
-        }
         if counted {
             // Before anything else, so that wave counts, reads of the first
             // lane and stores know only the lanes that run.

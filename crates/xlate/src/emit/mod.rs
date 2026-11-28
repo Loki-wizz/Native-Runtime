@@ -1082,7 +1082,25 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let st = st?;
     let r = with_program_hash(&hash, || emit(&c, &native, &p, &st, &io, &res));
     LOOP_CAPPED.set(was_capped);
-    r
+    // A host whose waves are at most 32 lanes refuses `WaveSize(64)` at pipeline creation
+    // (NVIDIA: error 622): a program every form left at 64 lanes is a miss by name instead
+    // (CS_AlphTransmissionPrefilterMip and six more: groups of 128 to 1024 with LDS shared over
+    // 32 lanes and cross-half lane code; `VICTORY_WAVE_WHY=1` says why).
+    match r {
+        Ok(h) if lower::host_max_wave() == 32 && wave_size_of(&h.dxil) == Some(64) => Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "a wave64 program with no 32-lane form (the host's waves are 32 lanes)",
+        }),
+        r => r,
+    }
+}
+
+/// The wave size a translated container requires (its PSV0 minimum, where it names one).
+fn wave_size_of(dxil: &[u8]) -> Option<u32> {
+    let c = Container::parse(dxil).ok()?;
+    let psv = c.part(FourCC::PSV0)?.data;
+    let min = u32::from_le_bytes(psv.get(4 + 16..4 + 20)?.try_into().ok()?);
+    (min != 0).then_some(min)
 }
 
 thread_local! {
