@@ -383,6 +383,8 @@ fn buffer_write(w: &mut Wave, i: &Inst, name: &str, mem: &mut Memory) -> Result<
     // A store's dwords, a sub-dword store's bytes, or an atomic's operation.
     enum Form<'a> {
         Dwords(usize),
+        // D16 into a 32-bit format: two 16-bit elements per VGPR, LSBs first (8.1.4).
+        D16(usize, super::Kind),
         Bytes(usize),
         Atomic(&'a str),
     }
@@ -397,10 +399,13 @@ fn buffer_write(w: &mut Wave, i: &Inst, name: &str, mem: &mut Memory) -> Result<
             let comps = name.rsplit('_').next().unwrap().len();
             let fcode = if i.enc == Enc::Mtbuf { i.f(25, 19) } else { v.format };
             let (bits, _, kind) = format(fcode).ok_or_else(|| format!("data format {fcode} not executed yet"))?;
-            if bits != 32 || name.contains("_d16_") || !matches!(kind, super::Kind::Uint | super::Kind::Sint | super::Kind::Float) {
+            if bits != 32 || !matches!(kind, super::Kind::Uint | super::Kind::Sint | super::Kind::Float) {
                 return refuse(format!("a store in data format {fcode} (only 32-bit integer and float formats are executed)"));
             }
-            Form::Dwords(comps)
+            if name.contains("_d16_hi_") {
+                return refuse("a D16_HI store-format");
+            }
+            if name.contains("_d16_") { Form::D16(comps, kind) } else { Form::Dwords(comps) }
         }
         _ => {
             let op = name.strip_prefix("buffer_atomic_").ok_or("not executed yet")?;
@@ -435,6 +440,20 @@ fn buffer_write(w: &mut Wave, i: &Inst, name: &str, mem: &mut Memory) -> Result<
                 for k in 0..n {
                     if in_range(4 * k as u64, 4) {
                         mem_write(mem, (addr + 4 * k as u64) & !3, 4, w.v[vdata + k][lane])?;
+                    }
+                }
+            }
+            Form::D16(n, kind) => {
+                for k in 0..n {
+                    // Widening to 32 bits is exact: a half to its float, an integer extended.
+                    let h = w.v[vdata + k / 2][lane] >> (k % 2 * 16) & 0xffff;
+                    let x = match kind {
+                        super::Kind::Float => super::f16_to_f32(h),
+                        super::Kind::Sint => h as u16 as i16 as i32 as u32,
+                        _ => h,
+                    };
+                    if in_range(4 * k as u64, 4) {
+                        mem_write(mem, (addr + 4 * k as u64) & !3, 4, x)?;
                     }
                 }
             }
