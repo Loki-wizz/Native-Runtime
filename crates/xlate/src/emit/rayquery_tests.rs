@@ -927,13 +927,13 @@ fn query_walk(scene: &Scene) -> Option<Vec<[u32; 3]>> {
 #[test]
 fn a_walk_query_keeps_facing_non_opaque_hits_as_far_on_warp() {
     // One instance of one BLAS: an opaque triangle at z 5 (the wall), and, in the second and
-    // third scenes, a non-opaque one at z 2 in front of it, wound one way, then the other.
+    // third scenes, a non-opaque one at z 3.5 in front of it, wound one way, then the other.
     let tri = |z: f32, ccw: bool| {
         let (a, b, c) = ([-1.0, -1.0, z], [0.0, 1.0, z], [1.0, -1.0, z]);
         if ccw { vec![a, c, b] } else { vec![a, b, c] }
     };
     let scene = |near: Option<bool>| Scene {
-        geometries: std::iter::once((1, tri(5.0, false))).chain(near.map(|ccw| (0, tri(2.0, ccw)))).collect(),
+        geometries: std::iter::once((1, tri(5.0, false))).chain(near.map(|ccw| (0, tri(3.5, ccw)))).collect(),
         instances: vec![(translation(0.0, 0.0, 0.0), 0)],
         masks: Vec::new(),
     };
@@ -960,7 +960,7 @@ fn a_walk_query_keeps_facing_non_opaque_hits_as_far_on_warp() {
             continue;
         }
         n += 1;
-        let (wall_t, near_t) = (5.0 - rays[t].origin[2], 2.0 - rays[t].origin[2]);
+        let (wall_t, near_t) = (5.0 - rays[t].origin[2], 3.5 - rays[t].origin[2]);
         for (w, r) in both.iter().enumerate() {
             let r = r[t];
             assert_eq!(r[1], 1, "thread {t} winding {w}: a hit");
