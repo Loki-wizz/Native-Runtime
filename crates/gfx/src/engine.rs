@@ -98,6 +98,9 @@ pub(crate) enum UserKind {
     /// The list's screen-door mask (slot 142; the engine's quad mask, 0x10c low dword, 0x10d
     /// high), read by the fade form of a pixel program.
     QuadMask { high: bool },
+    /// Title memory by address (0x100; memdir.rs): `in_param` 0 the view heap index of view 0,
+    /// 1 the views valid for this bind, 2 a program tag.
+    MemoryBase,
     /// The colour targets the console exports as FP16_ABGR, bit n for target n (the engine's
     /// 0x10e, lane D's X-680 round-toward-zero).
     Fp16Targets,
@@ -113,6 +116,8 @@ pub(crate) struct Bind {
     pub root_cbv: Vec<u8>,
     pub root_srv: Vec<u8>,
     pub root_uav: Vec<u8>,
+    /// Title memory by address (lane H's `memory` line): directory root SRV, faults root UAV.
+    pub memory: Option<(u8, u8)>,
 }
 
 /// The slot table's root SRV register (the old translator's SLOT_STRIDES).
@@ -143,10 +148,7 @@ pub(crate) fn parse(text: &str) -> Result<Bind, String> {
                     Some("Other(268)") => UserKind::QuadMask { high: false },
                     Some("Other(269)") => UserKind::QuadMask { high: true },
                     Some("Other(270)") => UserKind::Fp16Targets,
-                    // ponytail: 0x100, the host's copies of title memory by address (the ray
-                    // tracing structure builder's programs: a directory at t254 and copies in the
-                    // heap): not made; those pipelines are refused by name.
-                    Some("Other(256)") => return Err("user data: the host's copies of title memory by address (not made yet)".into()),
+                    Some("Other(256)") => UserKind::MemoryBase,
                     other => return Err(format!("user data of kind {other:?}")),
                 };
                 b.user.push(User { dword: n(1)?, param: n(2)? as u8, kind, in_param: n(4)? });
@@ -168,6 +170,13 @@ pub(crate) fn parse(text: &str) -> Result<Bind, String> {
             "root_cbv" => b.root_cbv.push(n(1)? as u8),
             "root_srv" => b.root_srv.push(n(1)? as u8),
             "root_uav" => b.root_uav.push(n(1)? as u8),
+            // memory <directory slot> <pages> <page bytes> <read-only bit> <faults slot> <faults dwords>
+            "memory" => {
+                if (n(2)?, n(3)?) != (1 << 21, 1 << 16) || n(6)? > 16384 {
+                    return Err(format!("a title-memory directory gfx does not make: {line:?}"));
+                }
+                b.memory = Some((n(1)? as u8, n(5)? as u8));
+            }
             other => return Err(format!("a .bind item gfx does not bind yet: {other} ({line:?})")),
         }
     }
@@ -409,6 +418,8 @@ pub(crate) struct Layout {
     pub slots: Option<u32>,
     /// The title's root views: (title root parameter, kind 0 CBV 1 SRV 2 UAV, our root parameter).
     pub views: Vec<(u8, u8, u32)>,
+    /// Title memory by address: our root parameters of the directory and the faults buffer.
+    pub memory: Option<(u32, u32)>,
 }
 
 /// The engine root signature for a pipeline's stages (visibility, bind), made once per distinct
@@ -442,10 +453,16 @@ pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBIL
             }
         }
     }
+    let memory = stages.iter().find_map(|(_, b)| b.memory);
+    let (mut dir_p, mut faults_p) = (None, None);
     for (i, kind) in views {
         let ty = [D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV][kind as usize];
         if kind == 1 && i == SLOT_TABLE {
             layout.slots = Some(params.len() as u32);
+        } else if memory.is_some_and(|m| kind == 1 && i == m.0) {
+            dir_p = Some(params.len() as u32);
+        } else if memory.is_some_and(|m| kind == 2 && i == m.1) {
+            faults_p = Some(params.len() as u32);
         } else {
             layout.views.push((i, kind, params.len() as u32));
         }
@@ -455,6 +472,10 @@ pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBIL
             Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: i as u32, RegisterSpace: 1, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE } },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         });
+    }
+    layout.memory = dir_p.zip(faults_p);
+    if memory.is_some() && layout.memory.is_none() {
+        return Err("a title-memory program without its directory and faults views".into());
     }
     if dwords > 64 {
         // ponytail: user data past the 64-dword root goes to a root constant buffer of a per-draw
@@ -656,7 +677,9 @@ mod tests {
         assert!(b.user[0].kind == super::UserKind::Table && b.user[0].dword == 8 && b.user[0].param == 0);
         let u = super::parse("user\t5\t0\tOther(263)\t0\nuser\t6\t1\tOther(258)\t8\n").unwrap();
         assert_eq!((u.user[0].kind, u.user[1].kind, u.user[1].in_param), (super::UserKind::GroupBase, super::UserKind::ViewAddress { high: true }, 8));
-        assert!(super::parse("user\t5\t0\tOther(256)\t0\n").is_err(), "memory by address is refused by name");
+        let m = super::parse("user\t5\t0\tOther(256)\t1\nmemory\t254\t2097152\t65536\t2147483648\t253\t13194\n").unwrap();
+        assert_eq!((m.user[0].kind, m.user[0].in_param, m.memory), (super::UserKind::MemoryBase, 1, Some((254, 253))));
+        assert!(super::parse("memory\t254\t1024\t65536\t2147483648\t253\t13194\n").is_err(), "a directory of another shape is named");
         let q = super::parse("user\t9\t0\tOther(268)\t0\nuser\t10\t0\tOther(269)\t0\n").unwrap();
         assert_eq!((q.user[0].kind, q.user[1].kind), (super::UserKind::QuadMask { high: false }, super::UserKind::QuadMask { high: true }));
         assert_eq!(b.samplers[0].1.MaxLOD, 12.0);
@@ -683,6 +706,8 @@ pub(crate) struct ListState {
     pub quad_mask: u64,
     /// The drawing pipeline's FP16-exported targets (UserKind::Fp16Targets).
     pub fp16: u32,
+    /// Title memory at this bind (memdir.rs): directory, faults, view count.
+    pub memory: Option<(u64, u64, u32)>,
 }
 
 impl ListState {
@@ -714,6 +739,7 @@ impl ListState {
     }
 }
 
+static MEMORY_UNMADE: host::Counter = host::Counter::new("gfx: title-memory binds with no directory (it could not be made: the program reads zeros)");
 static VIEWS_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a root view the title had not bound (left unset: the program reads nothing there)");
 static TABLES_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a user-data table the title had not bound (0 given)");
 static SAMPLER_TABLES: host::Counter = host::Counter::new("gfx: engine user-data sampler tables");
@@ -737,9 +763,15 @@ pub(crate) struct Apply {
     pub user: Vec<(u32, Vec<u32>)>,
     pub slots: Option<(u32, u64)>,
     pub views: Vec<(u32, u8, u64)>,
+    /// Title memory: (directory parameter, its address, faults parameter, its address).
+    pub memory: Option<(u32, u64, u32, u64)>,
 }
 
 pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout: &Layout) -> Apply {
+    st.memory = layout.memory.and_then(|_| crate::memdir::bind());
+    if layout.memory.is_some() && st.memory.is_none() {
+        MEMORY_UNMADE.hit();
+    }
     let new_root = (st.root != root.as_raw() as usize).then(|| {
         st.root = root.as_raw() as usize;
         root.clone()
@@ -757,6 +789,11 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
                 UserKind::GroupBase => st.group_base,
                 UserKind::QuadMask { high } => if high { (st.quad_mask >> 32) as u32 } else { st.quad_mask as u32 },
                 UserKind::Fp16Targets => st.fp16,
+                UserKind::MemoryBase => match u.in_param {
+                    0 => crate::memdir::BASE,
+                    1 => st.memory.map_or(0, |m| m.2),
+                    _ => 0,
+                },
                 UserKind::ViewAddress { high } => {
                     let a = table().map_or(0, |h| crate::views::address(h as usize + u.in_param as usize * 4));
                     if high { (a >> 32) as u32 } else { a as u32 }
@@ -775,7 +812,8 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
             None
         }
     }).collect();
-    Apply { root: new_root, user, slots: layout.slots.and_then(|i| slot_table().map(|t| (i, t.2))), views }
+    let memory = layout.memory.zip(st.memory).map(|((dp, fp), (dv, fv, _))| (dp, dv, fp, fv));
+    Apply { root: new_root, user, slots: layout.slots.and_then(|i| slot_table().map(|t| (i, t.2))), views, memory }
 }
 
 // --- The slot table (the old translator's SLOT_STRIDES at t255 in space 1) ------------------------
