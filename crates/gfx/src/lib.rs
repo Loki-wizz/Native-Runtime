@@ -3527,13 +3527,67 @@ fn store_records() -> &'static std::collections::HashMap<u64, Vec<(String, Strin
 
 /// A compute record's container, read once and kept (the game's 2,689 records, a few MB).
 fn record_container(record: u64) -> Option<Arc<Vec<u8>>> {
-    static C: Mutex<Option<std::collections::HashMap<u64, Option<Arc<Vec<u8>>>>>> = Mutex::new(None);
-    if let Some(c) = C.lock().unwrap().as_ref().and_then(|m| m.get(&record).cloned()) {
+    compute_records().get(&record).and_then(|h| layout_container(h))
+}
+
+/// The container a layout hash names in the shader cache, read once and kept.
+fn layout_container(h: &str) -> Option<Arc<Vec<u8>>> {
+    static C: Mutex<Option<std::collections::HashMap<String, Option<Arc<Vec<u8>>>>>> = Mutex::new(None);
+    if let Some(c) = C.lock().unwrap().as_ref().and_then(|m| m.get(h).cloned()) {
         return c;
     }
-    let c = compute_records().get(&record).and_then(|h| std::fs::read(host::paths::cache_dir().join("shader").join("containers").join(format!("{h}.dxbc"))).ok()).map(Arc::new);
-    C.lock().unwrap().get_or_insert_with(Default::default).insert(record, c.clone());
+    let c = std::fs::read(host::paths::cache_dir().join("shader").join("containers").join(format!("{h}.dxbc"))).ok().map(Arc::new);
+    C.lock().unwrap().get_or_insert_with(Default::default).insert(h.to_string(), c.clone());
     c
+}
+
+/// FNV-1a 64 of a program's machine code: how slot 67's code is found among the store's.
+fn code_hash(code: &[u8]) -> u64 {
+    code.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &c| (h ^ c as u64).wrapping_mul(0x100_0000_01b3))
+}
+
+/// The store's compute programs by their machine code (index.tsv's stage-7 rows: the program file
+/// `programs/<key>.prog` holds the code, the row its layout hash) -> layout hash.
+fn compute_codes() -> &'static std::collections::HashMap<u64, String> {
+    static R: OnceLock<std::collections::HashMap<u64, String>> = OnceLock::new();
+    R.get_or_init(|| {
+        let text = std::fs::read_to_string(host::paths::cache_dir().join("shader").join("index.tsv")).unwrap_or_default();
+        let mut m = std::collections::HashMap::new();
+        for l in text.lines().skip(1) {
+            let f: Vec<&str> = l.split('\t').collect();
+            if f.len() > 6 && f[2] == "7" && f[6] != "-" {
+                let prog = std::fs::read(shader::programs_dir().join(format!("{}.prog", f[0]))).ok().and_then(|b| shader::store::Program::from_bytes(&b).ok());
+                if let Some(p) = prog {
+                    m.insert(code_hash(&p.code), f[6].to_string());
+                }
+            }
+        }
+        m
+    })
+}
+
+static CACHED_BY_CODE: host::Counter = host::Counter::new("gfx: slot 67 answered from the program whose code the description names (+0x28, +0x30)");
+static CACHED_RECORD_OTHER: host::Counter = host::Counter::new("gfx: slot 67 descriptions whose record id (+0x58) names another program than their code (the code's program used)");
+
+// exe: X-411, X-413
+/// The container slot 67's description names by its code: +0x28 the code's address, +0x30 its
+/// bytes (the console's driver builds the pipeline from that code). In lanes1 the code's size was
+/// the store program's one row before the record id's in 6 of 6 logged descriptions: the record id
+/// at +0x58 names the next record, so the program is found by the code itself.
+fn desc_container(desc: *const u8) -> Option<Arc<Vec<u8>>> {
+    desc_layout(desc, compute_codes()).and_then(|h| layout_container(&h))
+}
+
+/// The layout hash of the program whose code slot 67's description names, among `codes`.
+pub(crate) fn desc_layout(desc: *const u8, codes: &std::collections::HashMap<u64, String>) -> Option<String> {
+    let (va, len) = unsafe { (std::ptr::read_unaligned(desc.add(0x28) as *const u64) as usize, std::ptr::read_unaligned(desc.add(0x30) as *const u64) as usize) };
+    // ponytail: a VirtualQuery a call (2,689 in lanes1, at load and on job threads); mem's homes
+    // if it shows in ours ms.
+    if len == 0 || len > 1 << 24 || !readable(va, len) {
+        return None;
+    }
+    let code = unsafe { std::slice::from_raw_parts(va as *const u8, len) };
+    codes.get(&code_hash(code)).cloned()
 }
 
 // exe: X-411, X-412, X-413, X-414, X-415
@@ -3548,7 +3602,21 @@ unsafe extern "system" fn dev_cached_compute(this: *mut c_void, desc: *const u8,
     cached_request_log(67, desc);
     // The game's own description, built just before the call (X-411): no VirtualQuery here, which
     // walks the pages of the game's heap to size its region (milliseconds a call).
-    let cs = (!desc.is_null()).then(|| record_container(unsafe { std::ptr::read_unaligned(desc.add(0x58) as *const u64) })).flatten();
+    let by_record = (!desc.is_null()).then(|| record_container(unsafe { std::ptr::read_unaligned(desc.add(0x58) as *const u64) })).flatten();
+    let by_code = (!desc.is_null()).then(|| desc_container(desc)).flatten();
+    let cs = match (by_code, by_record) {
+        (Some(c), r) => {
+            CACHED_BY_CODE.hit();
+            if r.is_some_and(|r| !Arc::ptr_eq(&r, &c)) {
+                CACHED_RECORD_OTHER.hit();
+            }
+            Some(c)
+        }
+        (None, r) => {
+            host::go_on("gfx: slot 67 descriptions whose code matches no store program (the record id's program used)");
+            r
+        }
+    };
     if let Some(cs) = cs {
         CACHED_COMPUTE_MADE.hit();
         let mut d: D3D12_COMPUTE_PIPELINE_STATE_DESC = unsafe { std::mem::zeroed() };

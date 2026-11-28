@@ -34,9 +34,12 @@ impl Pending {
 static KEPT: Mutex<Option<HashMap<usize, Pending>>> = Mutex::new(None);
 /// Entries kept now: the draws' walk skips the lock while it is 0.
 static LIVE: AtomicUsize = AtomicUsize::new(0);
-/// A bit per game slot (modulo its size) set where a view was ever kept: the draws' walk takes
-/// the lock only there (never cleared: a bit set for nothing costs one lookup).
-const MARKS: usize = 1 << 20;
+/// A bit per game slot (modulo its size) set where a view was ever kept: the draws' walk, the
+/// view makers and the copies take the lock only there. Never cleared, and 4M bits over the
+/// view table's 1.25M slots and the CPU-only heaps' handles: a bit set for nothing costs one
+/// locked lookup.
+// ponytail: bits never cleared; a count per bit if the lock shows in ours ms.
+const MARKS: usize = 1 << 22;
 static MARK: [AtomicU64; MARKS / 64] = [const { AtomicU64::new(0) }; MARKS / 64];
 fn mark(game: usize) -> (&'static AtomicU64, u64) {
     let k = (game / 32) % MARKS;
@@ -63,14 +66,19 @@ pub(crate) fn keep(game: usize, res: D3D12_RESOURCE_DESC, view: [u64; 6], uav: b
 
 /// A fresh write at `game` (a view made there): what was kept there is gone.
 pub(crate) fn forget(game: usize) {
-    if LIVE.load(Relaxed) != 0 {
+    let (w, b) = mark(game);
+    if LIVE.load(Relaxed) != 0 && w.load(Relaxed) & b != 0 {
         with(|m| m.remove(&game));
     }
 }
 
 /// A descriptor copy `src` -> `dst`: the kept view goes with it, or `dst`'s is gone.
 pub(crate) fn carry(dst: usize, src: usize) {
-    if LIVE.load(Relaxed) != 0 {
+    let marked = |g: usize| {
+        let (w, b) = mark(g);
+        w.load(Relaxed) & b != 0
+    };
+    if LIVE.load(Relaxed) != 0 && (marked(src) || marked(dst)) {
         with(|m| match m.get(&src).copied() {
             Some(p) => {
                 let (w, b) = mark(dst);

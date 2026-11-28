@@ -2475,6 +2475,27 @@ fn world(timing: bool) {
     // at this present.
     let p = host::meter::presents();
     assert_eq!(views::table_laps(t9, 2), format!("entries with a view of their own (entry@present written): [0@{p} 1@{p}], present now {p}"));
+    // Slot 71 at entry 7001 with no texture at its address: a null view, kept; once a texture's
+    // home is there, the draw's walk (fill_holes) makes it again over it.
+    let uav_va = 0x5200_0000_0000usize;
+    let t2 = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 4, Height: 4, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+    };
+    let uav_at = UavAt(D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: t2.Format, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+    }, uav_va as u64);
+    let (kept9, remade9) = (pending::MADE_NULL.get(), pending::REMADE.get());
+    call!(dev, 71, fn(*const D3D12_RESOURCE_DESC, *const UavAt, usize), &t2, &uav_at, t9 + 7001 * 32);
+    assert_eq!(pending::MADE_NULL.get(), kept9 + 1, "no texture there: a null UAV, kept");
+    let tex9 = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &t2, D3D12_RESOURCE_STATE_COMMON);
+    mem::set_home(uav_va, 0x10000, &real_resource(tex9).unwrap(), 0);
+    engine::before_draw(&mut st9, &rs9, &l9);
+    assert_eq!(pending::REMADE.get(), remade9 + 1, "the draw's walk made it again over the texture now there");
+    engine::before_draw(&mut st9, &rs9, &l9);
+    assert_eq!(pending::REMADE.get(), remade9 + 1, "once");
+    mem::clear_home(uav_va, 0x10000);
     engine::before_draw(&mut st9, &rs9, &l9);
     assert_eq!(views::NULLS_FILLED.get(), filled + 4, "filled once");
 
@@ -3197,4 +3218,23 @@ fn waits_and_writes_keep_the_consoles_order_on_warp() {
     if debug_layer_on() {
         assert_eq!(debug_errors(), errors_before, "no debug-layer errors");
     }
+}
+
+// exe: X-411, X-413
+/// Slot 67's description names its program by the code at +0x28 (+0x30 bytes), not by the record
+/// id at +0x58, which in lanes1 named the next record (6 of 6 logged): the code's program is found.
+#[test]
+fn slot_67_finds_the_program_by_its_code() {
+    let (a, b) = (vec![0xbfu8, 0xa0, 3, 0, 1, 2, 3, 4], vec![0xbfu8, 0xa0, 3, 0, 9, 9]);
+    let codes: std::collections::HashMap<u64, String> = [(code_hash(&a), "a".to_string()), (code_hash(&b), "b".to_string())].into();
+    let mut desc = [0u64; 12];
+    desc[5] = a.as_ptr() as u64;
+    desc[6] = a.len() as u64;
+    desc[11] = 0x1234; // a record id naming another program: not read
+    assert_eq!(desc_layout(desc.as_ptr() as *const u8, &codes).as_deref(), Some("a"));
+    desc[5] = b.as_ptr() as u64;
+    desc[6] = b.len() as u64;
+    assert_eq!(desc_layout(desc.as_ptr() as *const u8, &codes).as_deref(), Some("b"));
+    desc[6] = 3;
+    assert_eq!(desc_layout(desc.as_ptr() as *const u8, &codes), None, "a code that matches no program");
 }
