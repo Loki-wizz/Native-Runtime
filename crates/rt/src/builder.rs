@@ -29,6 +29,10 @@ static IMAGE_NODES: host::Counter = host::Counter::new("rt: image vertex passes 
 static IMAGE_NO_HOME: host::Counter = host::Counter::new("rt: images not written: the destination has no card buffer with unordered access holding all of it (the structure reads empty)");
 static IMAGE_NO_ROOM: host::Counter = host::Counter::new("rt: rehydrate images not written: larger than the stored blob leaves at the destination (the structure reads empty)");
 static IMAGE_COPIES: host::Counter = host::Counter::new("rt: images copied with a compaction or clone");
+static NO_VIEW: host::Counter = host::Counter::new("rt: top levels left out of the registry: gfx made no view of our structure (its rays find nothing)");
+static IMAGE_STRIDE: host::Counter = host::Counter::new("rt: image geometry with a vertex stride of 0x8000 or more (the console's flag bits?), read as given");
+static IMAGE_INDEX_FORMAT: host::Counter = host::Counter::new("rt: image geometry with an index format other than 16- or 32-bit, read as 32-bit");
+static HEADERS: host::Counter = host::Counter::new("rt: top-level image headers made (one per distinct instance count, kept on the card)");
 static REGISTRY: host::Counter = host::Counter::new("rt: native ray-tracing registry versions (top levels by game address)");
 
 static BUILDS: host::Counter = host::Counter::new("rt: builds");
@@ -152,13 +156,22 @@ struct Structure {
 struct ImagePlan {
     /// The image's card address (the destination's home).
     dest: u64,
-    /// Bytes made on the processor, written from the image's start (a new shape only).
-    fixed: Option<Vec<u8>>,
+    /// What is written from the image's start on a new shape: a bottom level's root and prefix
+    /// table, made on the processor once; a top level's header and tree, made once per instance
+    /// count and kept on the card ([`Builder::headers`]).
+    fixed: Option<Fixed>,
     /// A bottom level's vertex passes, one per geometry with primitives.
     verts: Vec<Vert>,
     /// A top level's instance records' card address (the patch pass writes them).
     records: Option<u64>,
     bytes: u64,
+}
+
+enum Fixed {
+    /// Processor-made bytes; with a top level's count, kept on the card for that count after.
+    Bytes(Vec<u8>, Option<u32>),
+    /// A card buffer's address and bytes (a top level's header for a count made before).
+    Card(u64, u64),
 }
 
 /// One geometry's vertex pass: image.hlsl's constants, and its vertex, index and transform
@@ -252,6 +265,10 @@ pub struct Builder {
     registered: BTreeMap<u64, (u32, u32)>,
     registry: Option<ID3D12Resource>,
     registry_changed: bool,
+    /// Top-level image headers and trees on the card, by instance count: a count seen before
+    /// costs a card copy, never the processor.
+    // ponytail: one buffer per distinct count for the run; an LRU if a counter shows many counts.
+    headers: std::collections::HashMap<u32, ID3D12Resource>,
     /// A structure no ray hits, for instances naming one we never built: (structure, its
     /// vertices and scratch), built on the first list that needs it.
     empty: Option<(ID3D12Resource, [ID3D12Resource; 2])>,
@@ -533,6 +550,7 @@ impl Builder {
                 registry: None,
                 // An empty registry first, so a program that traces always has one bound.
                 registry_changed: images(),
+                headers: Default::default(),
                 empty: None,
             };
             b.flush_registry();
@@ -569,7 +587,10 @@ impl Builder {
             Some((va, slot)) if va == s.va => slot,
             _ => match gfx::structure_view(s.va) {
                 Some(slot) => slot,
-                None => return,
+                None => {
+                    NO_VIEW.hit();
+                    return;
+                }
             },
         };
         s.view = Some((s.va, slot));
@@ -826,7 +847,9 @@ impl Builder {
         let refuse = |b: &mut Self, c: &'static host::Counter| {
             c.hit();
             b.unregister(key);
-            b.map.get_mut(&key).unwrap().image = None;
+            if b.map.get_mut(&key).unwrap().image.take().is_some() && !tlas {
+                b.keys_changed();
+            }
             None
         };
         if room.is_some_and(|r| r < bytes) {
@@ -841,19 +864,28 @@ impl Builder {
             shape.hash(&mut h);
             h.finish() & !(1 << 63)
         };
+        if !tlas && self.map[&key].image.is_none() {
+            self.keys_changed();
+        }
         let s = self.map.get_mut(&key).unwrap();
-        let fixed = (s.image != Some((sig, bytes))).then(|| {
+        let new = s.image != Some((sig, bytes));
+        let fixed = new.then(|| {
             IMAGES.hit();
             if tlas {
-                let mut v = vec![0u8; img::instance_offset(n, 0) as usize];
+                let len = img::instance_offset(n, 0);
+                if let Some(h) = self.headers.get(&n) {
+                    return Fixed::Card(h.GetGPUVirtualAddress(), len);
+                }
+                let mut v = vec![0u8; len as usize];
                 img::write_tlas_header(&mut v, n);
-                v
+                Fixed::Bytes(v, Some(n))
             } else {
                 let mut v = vec![0u8; img::first_triangle_byte(shape.len()) as usize];
                 img::write_blas_root(&mut v, &shape);
-                v
+                Fixed::Bytes(v, None)
             }
         });
+        let s = self.map.get_mut(&key).unwrap();
         s.image = Some((sig, bytes));
         let mut verts = Vec::new();
         if !tlas {
@@ -869,6 +901,12 @@ impl Builder {
                 let (mut vb, mut ib, mut tr) = (dest, dest, dest);
                 if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES && d.Anonymous.Triangles.VertexBuffer.StartAddress != 0 {
                     let t = &d.Anonymous.Triangles;
+                    if t.VertexBuffer.StrideInBytes >= 0x8000 {
+                        IMAGE_STRIDE.hit();
+                    }
+                    if ![DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT].contains(&t.IndexFormat) {
+                        IMAGE_INDEX_FORMAT.hit();
+                    }
                     k[1] = t.VertexBuffer.StrideInBytes as u32;
                     k[2] = t.VertexFormat.0 as u32;
                     k[4] = (t.VertexBuffer.StartAddress & 3) as u32;
@@ -990,7 +1028,6 @@ impl Builder {
             transition(list, &dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
             self.retired.push(st.buf);
         }
-        TABLE_VERSIONS.hit();
         dst
     }
 
@@ -999,6 +1036,7 @@ impl Builder {
         if std::mem::take(&mut self.rows_changed) {
             let rows = std::mem::take(&mut self.rows);
             let g = self.upload(list, bytes(&rows));
+            TABLE_VERSIONS.hit();
             self.rows = rows;
             self.retired.push(std::mem::replace(&mut self.geo, g));
         }
@@ -1028,8 +1066,12 @@ impl Builder {
         if let Some((_, va, n)) = self.keys_last {
             return (va, n);
         }
-        let rows: Vec<[u64; 4]> = self.map.iter().filter(|(_, s)| !s.tlas).map(|(k, s)| [*k, s.va, s.geom.0 as u64, 0]).collect();
+        // With images, a bottom level without one is not listed: its instances get the empty
+        // structure and mask 0 (counted), not candidates in a structure the game's walk would
+        // test whatever bytes lie at the destination for.
+        let rows: Vec<[u64; 4]> = self.map.iter().filter(|(_, s)| !s.tlas && (!images() || s.image.is_some())).map(|(k, s)| [*k, s.va, s.geom.0 as u64, 0]).collect();
         let b = self.upload(list, bytes(&rows));
+        TABLE_VERSIONS.hit();
         let at = (b.GetGPUVirtualAddress(), rows.len() as u32);
         if let Some((old, ..)) = self.keys_last.replace((b, at.0, at.1)) {
             self.retired.push(old);
@@ -1149,11 +1191,26 @@ impl Builder {
         uav_barrier(list);
         list.SetComputeRootSignature(&self.root);
         for im in images {
-            if let Some(f) = &im.fixed {
-                let st = mapped(&self.dev, &heap(D3D12_HEAP_TYPE_UPLOAD), f.len() as u64, false, D3D12_RESOURCE_STATE_GENERIC_READ);
-                std::ptr::copy_nonoverlapping(f.as_ptr(), st.ptr, f.len());
-                self.pass(list, 0, [f.len() as u32 / 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [st.buf.GetGPUVirtualAddress(); 3], im.dest, f.len() as u64 / 16);
-                self.retired.push(st.buf);
+            let src = match &im.fixed {
+                None => None,
+                Some(Fixed::Card(va, len)) => Some((*va, *len)),
+                Some(Fixed::Bytes(f, None)) => {
+                    let st = mapped(&self.dev, &heap(D3D12_HEAP_TYPE_UPLOAD), f.len() as u64, false, D3D12_RESOURCE_STATE_GENERIC_READ);
+                    std::ptr::copy_nonoverlapping(f.as_ptr(), st.ptr, f.len());
+                    let va = st.buf.GetGPUVirtualAddress();
+                    self.retired.push(st.buf);
+                    Some((va, f.len() as u64))
+                }
+                Some(Fixed::Bytes(f, Some(n))) => {
+                    let b = self.upload(list, f);
+                    let va = b.GetGPUVirtualAddress();
+                    self.headers.insert(*n, b);
+                    HEADERS.hit();
+                    Some((va, f.len() as u64))
+                }
+            };
+            if let Some((va, len)) = src {
+                self.pass(list, 0, [(len / 16) as u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [va; 3], im.dest, len / 16);
             }
             for v in &im.verts {
                 IMAGE_NODES.hit();
@@ -1224,10 +1281,15 @@ impl Builder {
         let (Some(from), Some(to)) = (crate::dest_home(src, bytes), crate::dest_home(dest, bytes)) else {
             IMAGE_NO_HOME.hit();
             self.unregister(dest);
+            if self.map.get_mut(&dest).unwrap().image.take().is_some() {
+                self.keys_changed();
+            }
             return false;
         };
         IMAGE_COPIES.hit();
-        self.map.get_mut(&dest).unwrap().image = Some((sig, bytes));
+        if self.map.get_mut(&dest).unwrap().image.replace((sig, bytes)).is_none() && !tlas {
+            self.keys_changed();
+        }
         if tlas {
             self.register(dest, sig as u32);
         }
@@ -1242,11 +1304,12 @@ impl Builder {
     /// Structures arriving from disk, rebuilt from the geometry in the descriptions the game
     /// passes beside each stored blob. `blobs` (or each description's source, when it is null)
     /// is the stored blob's processor address, checked for presence: a request without one is refused.
-    pub unsafe fn rehydrate(&mut self, list: &ID3D12GraphicsCommandList4, descs: &[D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC], blobs: *const u64, home: Home) -> HRESULT {
+    /// Also returns whether the list's compute state changed (the image passes ran).
+    pub unsafe fn rehydrate(&mut self, list: &ID3D12GraphicsCommandList4, descs: &[D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC], blobs: *const u64, home: Home) -> (HRESULT, bool) {
         for (i, d) in descs.iter().enumerate() {
             let blob = if blobs.is_null() { d.SourceAccelerationStructureData } else { *blobs.add(i) };
             if blob == 0 || d.DestAccelerationStructureData == 0 {
-                return E_INVALIDARG;
+                return (E_INVALIDARG, false);
             }
         }
         let mut batch = Vec::new();
@@ -1282,8 +1345,8 @@ impl Builder {
         }
         // The game sized each destination from the stored console blob, which we do not know:
         // only the alignment is sure, so a rebuild evicts nothing beside it.
-        self.build_spans(list, &batch, home, Some(ALIGN), Some(&rooms));
-        HRESULT(0)
+        let changed = self.build_spans(list, &batch, home, Some(ALIGN), Some(&rooms));
+        (HRESULT(0), changed)
     }
 }
 

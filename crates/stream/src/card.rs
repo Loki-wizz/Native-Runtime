@@ -133,6 +133,7 @@ static OVERLAPPED: host::Counter = host::Counter::new("stream: processor-written
 static FOREIGN: host::Counter = host::Counter::new("stream: processor-written textures registered over another card texture's home");
 static REWRITES: host::Counter = host::Counter::new("stream: levels of processor-written textures converted again (XG copies, processor maps)");
 static MAPPED: host::Counter = host::Counter::new("stream: textures the processor maps, converted at each unmap (X-484) and, for Bink's planes, at each decode (X-480, X-582)");
+static OWN_PLANES: host::Counter = host::Counter::new("stream: Bink planes that are textures of stream's own (converted from the plane's bytes, outside the lock)");
 static MAPPED_FRAMES: host::Counter = host::Counter::new("stream: Bink planes converted at a decode (the set just decoded, X-581)");
 static NOT_BINK: host::Counter = host::Counter::new("stream: mapped textures that are no Bink plane (converted at their unmap only: a write after the unmap does not reach the card)");
 static MAPPED_GONE: host::Counter = host::Counter::new("stream: mapped textures no longer converted (their address's home is no longer theirs: released)");
@@ -691,7 +692,9 @@ impl D3dCard {
             let made: windows::core::Result<Vec<ID3D12Resource>> = spans(part)
                 .into_iter()
                 .map(|(_, len)| {
-                    let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: len, Height: 1, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_UNKNOWN, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+                    let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: len, Height: 1, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_UNKNOWN, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() };
+                    // Unordered access: the game makes shader-written buffer views inside the window
+                    // (gate5b: error 340 on one at present 3151, then the device was removed).
                     let mut r: Option<ID3D12Resource> = None;
                     unsafe { self.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)? };
                     Ok(r.unwrap())
@@ -884,8 +887,8 @@ impl D3dCard {
                 continue;
             }
             if self.textures.contains_key(&va) {
-                host::stub!("stream: a Bink plane that is a texture of stream's own (converted under the lock)");
-                self.processor_wrote(va, cpu, &res, &d);
+                OWN_PLANES.hit();
+                jobs.extend(self.begin_wrote(va, cpu, &res, &d));
                 continue;
             }
             let pdesc = unsafe { res.GetDesc() };
@@ -905,21 +908,23 @@ impl D3dCard {
     }
 
     /// The pool's lock held again: a filled plane copied in, unless gfx released it meanwhile.
-    pub fn finish_whole(&mut self, j: Job) {
+    pub fn finish_whole(&mut self, j: Job) -> bool {
         let What::Whole { va, res, subs, .. } = j.what else { unreachable!("finish_whole on a job that is not a whole texture") };
-        if !self.mapped.get(&va).is_some_and(|m| m.res == res) {
+        if !self.mapped.get(&va).is_some_and(|m| m.res == res) && !self.textures.get(&va).is_some_and(|t| t.res == res) {
             STALE_JOBS.hit();
-            return;
+            return false;
         }
         let len = j.len;
         match self.copy_levels(&res, &subs, j.up) {
             Ok(()) => {
                 MAPPED_FRAMES.hit();
                 note_fill(va, FILL_MAPPED, len);
+                true
             }
             Err(e) => {
                 FAILED.hit();
-                host::log!("stream: Bink plane {va:#x} refused: {e}");
+                host::log!("stream: texture {va:#x} written by the processor refused: {e}");
+                false
             }
         }
     }
@@ -1409,87 +1414,73 @@ impl D3dCard {
     }
 
     /// The processor wrote a mapped texture at game address `va`, its console bytes at processor
-    /// address `cpu` (X-480): every subresource is converted again. A texture of stream's own
-    /// converts from its source; one gfx made (`res`, the game's description `d`) from the bytes
-    /// at `cpu`. False when not converted.
-    fn processor_wrote(&mut self, va: u64, cpu: u64, res: &ID3D12Resource, d: &D3D12_RESOURCE_DESC) -> bool {
-        if let Some(t) = self.textures.get(&va) {
-            if t.source.is_none() {
-                // A streamed texture the game writes on the processor as well: the pool's bytes
-                // at `cpu` are the console's (the files' levels and the game's writes), so every
-                // subresource is converted again from them (a reserved one given its tiles).
-                let (len, mips, reserved) = (t.len, t.desc.MipLevels as u32, t.reserved);
-                let arrays = if t.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { t.desc.DepthOrArraySize.max(1) as u32 };
-                let starts: Vec<usize> = (0..mips * arrays).map(|s| (s / mips) as usize * (len / arrays as u64) as usize + t.levels[(s % mips) as usize].start).collect();
-                if !readable(cpu, len) {
-                    host::log!("stream: the processor wrote a streamed texture at {va:#x}: its {len} bytes are not all readable at {cpu:#x}");
-                    host::stub!("stream: a processor write into a streamed texture whose bytes are not all readable (not converted)");
-                    crate::ledger::note(va, "the processor wrote it; its bytes are not all readable (not converted)");
-                    return false;
-                }
-                let subs: Vec<u32> = (0..mips * arrays).collect();
-                let r = (|| -> windows::core::Result<()> {
-                    if reserved {
-                        for &sub in &subs {
-                            self.give_memory(va, sub)?;
-                        }
-                    }
-                    // SAFETY: checked readable just now; the game's own bytes.
-                    let whole = unsafe { std::slice::from_raw_parts(cpu as *const u8, len as usize) };
-                    self.upload_levels(va, &subs, &|sub| &whole[starts[sub as usize]..])
-                })();
-                if let Err(e) = r {
-                    FAILED.hit();
-                    host::log!("stream: streamed texture {va:#x} written by the processor refused: {e}");
-                    return false;
-                }
-                STREAMED_WRITES.hit();
-                note_fill(va, FILL_MAPPED, len);
-                return true;
+    /// address `cpu` (X-480): every subresource is to be converted again. The pool's lock held,
+    /// an upload of them is made (a reserved texture given its tiles); the caller fills it from
+    /// the bytes at the returned address and length without the lock, and `finish_whole` copies
+    /// it in. A streamed texture of stream's own converts from the pool's bytes at `cpu` (the
+    /// files' levels and the game's writes), a processor-written one from its source, one gfx
+    /// made (`res`, the game's description `d`) from the bytes at `cpu`. None when not converted.
+    pub fn begin_wrote(&mut self, va: u64, cpu: u64, res: &ID3D12Resource, d: &D3D12_RESOURCE_DESC) -> Option<(Job, u64, usize)> {
+        let (res, desc, pattern, levels, len, at, reserved) = match self.textures.get(&va) {
+            Some(t) => (t.res.clone(), t.desc, t.pattern, t.levels.clone(), t.len as usize, t.source.unwrap_or(cpu), t.reserved && t.source.is_none()),
+            None => {
+                let pdesc = unsafe { res.GetDesc() };
+                let layout = if d.Layout.0 == 0 {
+                    UNKNOWN_AS_4KB_S.hit();
+                    0x105
+                } else {
+                    d.Layout.0 as u32
+                };
+                let Some(shape) = layout::Shape::of(d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize.max(1), pdesc.MipLevels, d.Format.0 as u32, layout, d.SampleDesc.Count) else {
+                    host::log!("stream: mapped texture at {va:#x} not read: dim {} {}x{}x{} levels {} format {} layout {:#x}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0);
+                    host::stub!("stream: a mapped texture whose layout or format is not read (not converted)");
+                    return None;
+                };
+                (res.clone(), pdesc, shape.pattern, shape.levels, shape.slice * shape.arrays as usize, cpu, false)
             }
-            let arrays = if t.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { t.desc.DepthOrArraySize.max(1) as u32 };
-            let all: Vec<u32> = (0..arrays * t.levels.len() as u32).collect();
-            return self.rewrite(va, &all);
-        }
-        let pdesc = unsafe { res.GetDesc() };
-        let layout = if d.Layout.0 == 0 {
-            UNKNOWN_AS_4KB_S.hit();
-            0x105
-        } else {
-            d.Layout.0 as u32
         };
-        let Some(shape) = layout::Shape::of(d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize.max(1), pdesc.MipLevels, d.Format.0 as u32, layout, d.SampleDesc.Count) else {
-            host::log!("stream: mapped texture at {va:#x} not read: dim {} {}x{}x{} levels {} format {} layout {:#x}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0);
-            host::stub!("stream: a mapped texture whose layout or format is not read (not converted)");
-            return false;
-        };
-        let len = shape.slice * shape.arrays as usize;
-        if !readable(cpu, len as u64) {
-            host::log!("stream: mapped texture at {va:#x}: its {len} bytes are not all readable at {cpu:#x}");
-            host::stub!("stream: a mapped texture whose bytes are not all readable (not converted)");
-            return false;
+        if !readable(at, len as u64) {
+            host::log!("stream: the processor wrote the texture at {va:#x}: its {len} bytes are not all readable at {at:#x}");
+            host::stub!("stream: a processor-written texture whose bytes are not all readable (not converted)");
+            crate::ledger::note(va, "the processor wrote it; its bytes are not all readable (not converted)");
+            return None;
         }
-        let subs: Vec<u32> = (0..shape.mips * shape.arrays).collect();
-        // SAFETY: checked readable just now; the game's own bytes at its own address.
-        let whole = unsafe { std::slice::from_raw_parts(cpu as *const u8, len) };
-        let (mips, slice) = (shape.mips, shape.slice);
-        let r = self.convert_into(res, &pdesc, shape.pattern, &shape.levels, &subs, &|sub| &whole[(sub / mips) as usize * slice + shape.levels[(sub % mips) as usize].start..]);
-        if let Err(e) = r {
-            FAILED.hit();
-            host::log!("stream: mapped texture {va:#x} refused: {e}");
-            return false;
+        let arrays = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { desc.DepthOrArraySize.max(1) as u32 };
+        let subs: Vec<u32> = (0..desc.MipLevels as u32 * arrays).collect();
+        let r = (|| -> windows::core::Result<Upload> {
+            if reserved {
+                for &sub in &subs {
+                    self.give_memory(va, sub)?;
+                }
+            }
+            let (fps, rows, total) = self.footprints(&desc, &subs);
+            self.upload_buffer(total, fps, rows)
+        })();
+        match r {
+            Ok(up) => {
+                match self.textures.get(&va).map(|t| t.source.is_none()) {
+                    Some(true) => { STREAMED_WRITES.hit(); }
+                    Some(false) => { REWRITES.add(subs.len() as u64); }
+                    None => { MAPPED_WRITES.add(subs.len() as u64); }
+                }
+                let slice = len / arrays as usize;
+                Some((Job { range: 0, ticket: 0, len: len as u64, up, what: What::Whole { va, res, desc, pattern, levels, subs, slice } }, at, len))
+            }
+            Err(e) => {
+                FAILED.hit();
+                host::log!("stream: the texture at {va:#x} the processor wrote refused: {e}");
+                None
+            }
         }
-        MAPPED_WRITES.add(subs.len() as u64);
-        note_fill(va, FILL_MAPPED, len as u64);
-        true
     }
+
 
     /// The processor maps the texture at game address `va` (gfx's `res`, the game's description
     /// `d`), its console bytes at processor address `cpu`: converted at each unmap and, for a
     /// Bink plane, at each decode of its set (`mapped_frame`, `begin_planes`; X-480, X-581).
-    pub fn texture_mapped(&mut self, va: u64, cpu: u64, res: &ID3D12Resource, d: &D3D12_RESOURCE_DESC) {
+    pub fn texture_mapped(&mut self, va: u64, cpu: u64, res: &ID3D12Resource, d: &D3D12_RESOURCE_DESC) -> Option<(Job, u64, usize)> {
         if self.mapped.get(&va).is_some_and(|m| m.res == *res) {
-            return;
+            return None;
         }
         let layout = if d.Layout.0 == 0 { 0x105 } else { d.Layout.0 as u32 };
         let mips = unsafe { res.GetDesc() }.MipLevels;
@@ -1497,7 +1488,7 @@ impl D3dCard {
             host::log!("stream: mapped texture at {va:#x} not read: dim {} {}x{}x{} format {} layout {:#x}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Layout.0);
             crate::ledger::made(va, crate::ledger::Route::ProcessorMapped, desc_tuple(d), 0, crate::ledger::Proof::NotRead);
             host::stub!("stream: a mapped texture whose layout or format is not read (not converted)");
-            return;
+            return None;
         };
         MAPPED.hit();
         crate::ledger::made(va, crate::ledger::Route::ProcessorMapped, desc_tuple(d), (shape.slice * shape.arrays as usize) as u64, proof(&shape));
@@ -1505,10 +1496,13 @@ impl D3dCard {
         // What the game wrote before its first map (XG copies, gate4y: a 128x72 R32 texture
         // filled by seven copies, then mapped, never converted) is converted now; later writes at
         // each unmap or Bink decode. A streamed texture is not: its levels come from the files.
-        let streamed = self.textures.get(&va).is_some_and(|t| t.source.is_none());
-        if !streamed && self.processor_wrote(va, cpu, res, d) {
-            CONVERTED_AT_MAP.hit();
+        // The job is filled and finished by the caller (`begin_wrote`).
+        if self.textures.get(&va).is_some_and(|t| t.source.is_none()) {
+            return None;
         }
+        let j = self.begin_wrote(va, cpu, res, d)?;
+        CONVERTED_AT_MAP.hit();
+        Some(j)
     }
 
     /// At an unmap of the texture at `only`: its bytes, written while it was held, are converted
@@ -1517,7 +1511,8 @@ impl D3dCard {
     /// plane in those processor bytes) is counted once. A texture is known by its own resource, wherever gfx
     /// placed it. Nothing is compared or converted once a frame: Bink's planes convert at its
     /// decode (`begin_planes`).
-    pub fn mapped_frame(&mut self, only: Option<u64>, planes: &dyn Fn(u64, u64) -> bool) {
+    pub fn mapped_frame(&mut self, only: Option<u64>, planes: &dyn Fn(u64, u64) -> bool) -> Vec<(Job, u64, usize)> {
+        let mut jobs = Vec::new();
         let vas: Vec<u64> = self.mapped.keys().copied().filter(|&va| only.is_none_or(|o| o == va)).collect();
         for va in vas {
             let m = self.mapped.get_mut(&va).unwrap();
@@ -1540,8 +1535,9 @@ impl D3dCard {
                 continue;
             }
             let (res, desc, cpu) = (m.res.clone(), m.desc, m.cpu);
-            self.processor_wrote(va, cpu, &res, &desc);
+            jobs.extend(self.begin_wrote(va, cpu, &res, &desc));
         }
+        jobs
     }
 
     /// Converts subresources of a processor-written texture from its source.
@@ -2010,16 +2006,26 @@ mod tests {
             }).collect()
         };
         // gfx holds the game's object (here `res` itself); placed anywhere, not only as a home.
-        card.texture_mapped(va, va, &res, &d);
+        // Converted at its first map too (what the game wrote before it).
+        let at_map = card.texture_mapped(va, va, &res, &d);
+        assert!(at_map.is_some(), "converted at its first map");
         assert_eq!(card.mapped.len(), 1);
         let lin = fill(mapped, 1);
-        card.mapped_frame(Some(va), &|_, _| false);
+        let finish = |card: &mut D3dCard, jobs: Vec<(Job, u64, usize)>| {
+            for (mut j, cpu, len) in jobs {
+                j.fill(unsafe { std::slice::from_raw_parts(cpu as *const u8, len) });
+                assert!(card.finish_whole(j));
+            }
+        };
+        let jobs = card.mapped_frame(Some(va), &|_, _| false);
+        assert_eq!(jobs.len(), 1, "an unmap begins one conversion");
+        finish(&mut card, jobs);
         wait_idle(&card);
         assert!(read_back(&mut card, &res, &pdesc, 3) == lin, "converted at its unmap, every level");
         let (writes, not_bink) = (MAPPED_WRITES.get(), NOT_BINK.get());
         fill(mapped, 50);
-        card.mapped_frame(None, &|_, _| false);
-        card.mapped_frame(None, &|_, _| false);
+        assert!(card.mapped_frame(None, &|_, _| false).is_empty());
+        assert!(card.mapped_frame(None, &|_, _| false).is_empty());
         assert_eq!(MAPPED_WRITES.get(), writes, "nothing converted once a frame");
         assert_eq!(NOT_BINK.get(), not_bink + 1, "no Bink plane: counted once");
         // A decode of its set: converted from its bytes, the lock's part apart from the fill.
@@ -2028,15 +2034,13 @@ mod tests {
         assert!(card.begin_planes(&[va + 4096]).is_empty(), "another plane's address");
         let jobs = card.begin_planes(&[va + 16]);
         assert_eq!(jobs.len(), 1);
-        for (mut j, cpu, len) in jobs {
-            j.fill(unsafe { std::slice::from_raw_parts(cpu as *const u8, len) });
-            card.finish_whole(j);
-        }
+        finish(&mut card, jobs);
         assert_eq!(MAPPED_FRAMES.get(), frames + 1);
         wait_idle(&card);
         assert!(read_back(&mut card, &res, &pdesc, 3) == lin, "converted at the decode");
+        drop(at_map);
         drop(res);
-        card.mapped_frame(None, &|_, _| true);
+        assert!(card.mapped_frame(None, &|_, _| true).is_empty());
         assert!(card.mapped.is_empty(), "released by gfx: dropped");
     }
 

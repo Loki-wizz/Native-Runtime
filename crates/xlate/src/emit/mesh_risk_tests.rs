@@ -161,7 +161,14 @@ enum Handoff {
     /// Nothing: LDS as the group found it. WARP gives zeros; a card need not (groupshared
     /// memory is not cleared), so this draws whatever was left there.
     Nothing,
+    /// The corners, written only after a long chain of dependent integer multiplies the compiler
+    /// cannot drop (its result picks the corner at the end): wave 1 reads before the write lands
+    /// unless the barrier makes it wait.
+    Delayed,
 }
+
+/// Dependent multiplies in [`Handoff::Delayed`]'s chain.
+const DELAY: usize = 4000;
 
 fn handoff(what: Handoff) -> HostShader {
     let write = what != Handoff::Nothing;
@@ -177,6 +184,17 @@ fn handoff(what: Handoff) -> HostShader {
     w.extend(corner_code());
     if what == Handoff::Zeros {
         w.extend([0x7E06_0280, 0x7E08_0280]); // v_mov_b32 v3, 0; v_mov_b32 v4, 0
+    }
+    if what == Handoff::Delayed {
+        w.push(0x7E14_0301); // v_mov_b32 v10, v1
+        for _ in 0..DELAY {
+            w.extend([0xD569_000A, 0x0001_FF0A, 0x9E37_79B1]); // v_mul_lo_u32 v10, v10, 0x9e3779b1
+        }
+        w.extend([
+            0x7E18_02FF, 100.0f32.to_bits(), // v_mov_b32 v12, 100.0
+            0x7D84_14FF, 0x1234_5678,        // v_cmp_eq_u32 vcc, 0x12345678, v10
+            0x0206_1903,                     // v_cndmask_b32 v3, v3, v12, vcc (never: the corner stays)
+        ]);
     }
     w.extend([
         if write { 0xD838_0100 } else { 0xBF80_0000 }, // ds_write2_b32 v2, v3, v4 offset1:1 (or s_nop)
@@ -905,4 +923,92 @@ fn mesh_readfirstlane_sources() {
             frontier = next;
         }
     }
+}
+
+/// `VICTORY_MESH_COST_BY=1`: DXIL instructions the engine makes (before dead ones are dropped)
+/// per console instruction name, over every distinct mesh program of the native cache (by
+/// digest), on 8 threads; `VICTORY_MESH_SET=<file of 32-hex digests>` limits it to those.
+#[test]
+fn mesh_dxil_by_console_instruction() {
+    if std::env::var_os("VICTORY_MESH_COST_BY").is_none() {
+        return;
+    }
+    let set: Option<std::collections::HashSet<String>> = std::env::var("VICTORY_MESH_SET")
+        .ok()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .map(|s| s.split_whitespace().filter(|w| w.len() == 32).map(String::from).collect());
+    let dir = ::host::paths::cache_dir().join("shader");
+    let mut seen = std::collections::HashSet::new();
+    let mut files = vec![];
+    for l in std::fs::read_to_string(dir.join("containers.tsv")).unwrap().lines().skip(1) {
+        let f: Vec<&str> = l.split('\t').collect();
+        if !f[2].starts_with("ms") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(dir.join("containers").join(format!("{}.dxbc", f[4]))) else { continue };
+        let k = crate::meshfit::key(&bytes);
+        if set.as_ref().is_some_and(|s| !s.contains(&k)) || !seen.insert(k) {
+            continue;
+        }
+        files.push(bytes);
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let total: std::sync::Mutex<std::collections::BTreeMap<String, (usize, usize)>> = Default::default();
+    let ok = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                super::lower::COST.with_borrow_mut(|c| *c = Some(Default::default()));
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(b) = files.get(k) else { break };
+                    if crate::emit::translate(b).is_ok() {
+                        ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                let mine = super::lower::COST.with_borrow_mut(|c| c.take()).unwrap_or_default();
+                let mut t = total.lock().unwrap();
+                for (k, (n, m)) in mine {
+                    let e = t.entry(k).or_default();
+                    e.0 += n;
+                    e.1 += m;
+                }
+            });
+        }
+    });
+    let t = total.into_inner().unwrap();
+    let (n_all, m_all): (usize, usize) = t.values().fold((0, 0), |a, x| (a.0 + x.0, a.1 + x.1));
+    eprintln!("programs {} (translated {}); console instructions {n_all}; DXIL made {m_all} ({:.2} per console instruction)", files.len(), ok.into_inner(), m_all as f64 / n_all.max(1) as f64);
+    let mut v: Vec<_> = t.into_iter().collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1.1));
+    for (k, (n, m)) in v.iter().take(45) {
+        eprintln!("{m:9} {:5.1}%  {n:8} x {:6.2}  {k}", 100.0 * *m as f64 / m_all.max(1) as f64, *m as f64 / (*n).max(1) as f64);
+    }
+}
+
+/// The delayed hand-off on WARP: the triangle is the plain one (WARP cannot show the wait; the
+/// card test below is the one that can fail).
+#[test]
+fn a_delayed_lds_hand_off_draws_the_plain_triangle_on_warp() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let want = expected();
+    let got = lit_on_warp(&handoff(Handoff::Delayed));
+    eprintln!("delayed LDS hand-off (VICTORY_GROUP_SYNC {}): {got:?} texels, the console's {want}", super::group_sync());
+    assert_eq!(got, Ok(want));
+}
+
+/// CARD (`VICTORY_CARD=1`, for the orchestrator to schedule): the delayed hand-off on the card.
+/// With `VICTORY_GROUP_SYNC` 2 (the default) wave 1 waits at the barrier and draws the plain
+/// triangle; with 0 (no group wait) it reads before wave 0's write lands and must not. Run it at
+/// 2, 1 and 0: 2 passing and 0 failing shows the barriers in the wave-index arms hold.
+#[test]
+fn card_a_delayed_lds_hand_off_waits_at_the_barrier() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let want = match lit_on(&corners(0), false) {
+        Err(e) if e.starts_with("skipped") => return eprintln!("{e}"),
+        r => r.expect("the plain triangle draws on the card"),
+    };
+    let got = lit_on(&handoff(Handoff::Delayed), false);
+    eprintln!("CARD: delayed LDS hand-off (VICTORY_GROUP_SYNC {}): {got:?} texels, the console's {want}", super::group_sync());
+    assert_eq!(got, Ok(want));
 }

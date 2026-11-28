@@ -425,6 +425,11 @@ impl Module {
         }
     }
 
+    /// (lane G) Instructions made so far (before dead ones are dropped): the cost tally's.
+    pub(crate) fn inst_count(&self) -> usize {
+        self.insts.len()
+    }
+
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op });

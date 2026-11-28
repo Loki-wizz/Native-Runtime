@@ -498,6 +498,11 @@ fn a_covering_home_holds_the_whole_range_past_an_inner_one() {
     assert_eq!((whole.resource.as_raw(), whole.offset, whole.contiguous), (big.as_raw(), 0, 1 << 20));
     let part = home_covering(at as u64 + 0x100, 0x100, Access::Read).expect("the inner home");
     assert_eq!((part.resource.as_raw(), part.offset), (small.as_raw(), 0x100));
+    // The draw path's lookup answers what `home` does, inner and enclosing alike.
+    for a in [at + 0x100, at + 65536 + 0x40] {
+        let h = home(a as u64).unwrap();
+        assert_eq!(gpu_at(a as u64, Access::Read), Some((h.gpu, h.contiguous)));
+    }
     assert!(home_covering(at as u64, 2 << 20, Access::Read).is_none(), "no home holds more than the range");
     clear_home(at, 65536);
     // A texture's home is no buffer's: a small buffer in the rest of its range is the memory
@@ -555,4 +560,79 @@ fn card_memory_is_counted_by_owner_until_released() {
     assert_eq!(of(), (4 << 20, 1), "the buffer left the figure with its destruction");
     drop((p, h));
     assert_eq!(of(), (0, 0));
+}
+
+/// VICTORY_MEM_POOL_IN_PC=1 on the software renderer, debug layer on (its own process: the pool is
+/// one per process; `cargo test -p mem pool_in_pc -- --ignored`): with the device there first, the
+/// pool is answered at once in PC memory (no fence, no driver wait), takes the game's
+/// unordered-access view with no debug-layer error (gate5a's error 340 on an upload heap), and
+/// the card copies the game's bytes out of it.
+#[test]
+#[ignore]
+fn pool_in_pc_takes_unordered_access_and_waits_for_nothing() {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+    card::set_in_pc();
+    let dev: ID3D12Device = unsafe {
+        let mut dbg: Option<ID3D12Debug> = None;
+        D3D12GetDebugInterface(&mut dbg).unwrap();
+        dbg.unwrap().EnableDebugLayer();
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    let q: ID3D12InfoQueue = dev.cast().unwrap();
+    attach_device(&dev);
+    let size = 64 << 20;
+    let t = std::time::Instant::now();
+    let base = va(size, 0x20003000, 0x283, 0x2404);
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    assert_ne!(base, 0);
+    assert!(ms < 1000.0, "the pool waited {ms:.0} ms");
+    assert_eq!(region_at(base).map(|r| r.home), Some(Home::WriteOnlyPool));
+    assert!(card::write_only_heaps().is_empty(), "no card heap");
+    unsafe { *((base + 0x1000) as *mut u64) = 0x5eed_1234 };
+    let h = home((base + 0x1000) as u64).expect("the pool's PC memory opened for the card");
+    assert!(h.is_buffer() && h.offset >= 0x1000);
+    unsafe {
+        let views: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default() }).unwrap();
+        let v = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_UAV_DIMENSION_BUFFER, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: h.offset / 4, NumElements: 115200, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() } } };
+        dev.CreateUnorderedAccessView(&h.resource, None, Some(&v), views.GetCPUDescriptorHandleForHeapStart());
+        let errors: Vec<String> = (0..q.GetNumStoredMessages()).filter_map(|i| {
+            let mut n = 0;
+            q.GetMessage(i, None, &mut n).ok()?;
+            let mut b = vec![0u8; n];
+            let m = b.as_mut_ptr() as *mut D3D12_MESSAGE;
+            q.GetMessage(i, Some(m), &mut n).ok()?;
+            ((*m).Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0).then(|| String::from_utf8_lossy(std::slice::from_raw_parts((*m).pDescription, (*m).DescriptionByteLength)).into_owned())
+        }).collect();
+        assert!(errors.is_empty(), "debug layer: {errors:?}");
+        assert!(dev.GetDeviceRemovedReason().is_ok());
+        // The card reads the game's bytes there.
+        let cq: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let al: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let l: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &al, None).unwrap();
+        let rd = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 64, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+        let mut rb: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).unwrap();
+        let rb = rb.unwrap();
+        l.CopyBufferRegion(&rb, 0, &h.resource, h.offset, 8);
+        l.Close().unwrap();
+        cq.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+        let f: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        cq.Signal(&f, 1).unwrap();
+        let e = CreateEventW(None, false, false, None).unwrap();
+        f.SetEventOnCompletion(1, e).unwrap();
+        WaitForSingleObject(e, INFINITE);
+        let mut out = std::ptr::null_mut();
+        rb.Map(0, None, Some(&mut out)).unwrap();
+        assert_eq!(*(out as *const u64), 0x5eed_1234);
+    }
+    println!("pool of {} MiB answered in {ms:.0} ms in PC memory; the card read it and took the view", size >> 20);
 }
