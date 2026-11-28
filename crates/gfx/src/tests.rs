@@ -2060,12 +2060,14 @@ fn world(timing: bool) {
     let d16_desc = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT(118), Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..depth_desc };
     let d16 = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &d16_desc, D3D12_RESOURCE_STATE_COMMON);
     let foot = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R16_TYPELESS, Width: 64, Height: 64, Depth: 1, RowPitch: 256 } };
-    let unlike = DEPTH_PLANE_UNLIKE.get();
+    let (unlike, selfs) = (DEPTH_PLANE_UNLIKE.get(), textures::SELF_COPIES.get());
     open();
     call!(list, 85, fn(*const Loc, u32, u32, u32, *const Loc, *const D3D12_BOX, u32), &Loc(rb, 1, 0, foot), 0, 0, 0, &Loc(d16, 0, 0, D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default()), std::ptr::null(), 0);
+    // Slot 86 as X-710 has it: a depth texture copied onto itself, flag 0x10 (left out).
+    call!(list, 86, fn(P, P, u32), depth, depth, 0x10);
     submit(6);
     wait(6);
-    assert_eq!(DEPTH_PLANE_UNLIKE.get(), unlike + 1);
+    assert_eq!((DEPTH_PLANE_UNLIKE.get(), textures::SELF_COPIES.get()), (unlike + 1, selfs + 1));
 
     if timing {
         // Each family N times through gfx's table, then the same call on the PC objects.
