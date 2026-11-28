@@ -1,3 +1,7 @@
+//! Off by default (`VICTORY_MEM_RING=1`) and to be deleted: with the graphics heap on the card
+//! (`resources::graphics_heap_mapped`) nothing is copied per submission. It goes once a card
+//! run passes without it (audit C-2, with lane C).
+//!
 //! The per-submission ring for the graphics heap (PLAN section 5). The game hands out chunks of
 //! the heap's tables-and-constants part from its own allocator (no interface call: a patch at
 //! its refill function calls `chunk_handed`). Each chunk gets its place in processor-writable
@@ -8,8 +12,8 @@
 //! and a new block is made when none is free (counted). Agreed with lane C.
 //!
 //! The ring carries only chunks (exe: X-304). The descriptor-slot parts the processor writes
-//! directly (free list, raw views, table fills) are not fed through it: they stay coherent PC
-//! memory, read in place through `mem::home`, so every such write is seen without a copy.
+//! directly (free list, raw views, table fills) are not fed through it: they are read where the
+//! game writes them, through `mem::home`, so every such write is seen without a copy.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -196,6 +200,7 @@ mod tests {
     /// reused only after its fence passes, growth while it has not.
     #[test]
     fn chunks_reach_the_card_at_the_flush_and_blocks_wait_for_their_fence() {
+    let _serial = crate::serial();
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Dxgi::*;
         let dev: ID3D12Device = unsafe {

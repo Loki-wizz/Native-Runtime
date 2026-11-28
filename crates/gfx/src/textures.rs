@@ -52,12 +52,163 @@ pub fn castable_formats(format: DXGI_FORMAT, depth: bool) -> Vec<DXGI_FORMAT> {
         .unwrap_or_default()
 }
 
+use std::ffi::c_void;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::OnceLock;
+
+use windows::core::HRESULT;
+use windows::Win32::Foundation::S_OK;
+use windows::Win32::Graphics::Direct3D12::*;
+
+use super::{device, part_at, pc, pre, real_of, typed, List};
+
+static COPIES: host::Counter = host::Counter::new("gfx: texture copies (list slot 85, CopyTextureRegion + 1)");
+static WHOLE: host::Counter = host::Counter::new("gfx: whole-resource copies (list slot 86, CopyResource + 1)");
+static FOOTPRINTS: host::Counter = host::Counter::new("gfx: texture copies with a buffer footprint in game memory (offset moved onto its part)");
+static UNALIGNED: host::Counter = host::Counter::new("gfx: texture copies whose footprint is off Direct3D 12's 512/256 lines (unrestricted pitch)");
+
+/// The card copies a footprint at any offset and pitch (D3D12 options 13); the console's
+/// footprints come from XG's layout and keep no PC alignment.
+fn unrestricted_pitch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let Some(dev) = device() else { return false };
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS13::default();
+        let ok = unsafe { dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, &mut o as *mut _ as _, std::mem::size_of_val(&o) as u32) }.is_ok() && o.UnrestrictedBufferTextureCopyPitchSupported.as_bool();
+        host::log!("gfx: unrestricted buffer-texture copy pitch: {ok}");
+        ok
+    })
+}
+
+/// A copy location with the real resource: a texture's own, or for a footprint in a game buffer
+/// the part its bytes are in, the footprint's offset moved onto that part.
+unsafe fn real_location(l: *const D3D12_TEXTURE_COPY_LOCATION) -> D3D12_TEXTURE_COPY_LOCATION {
+    let mut c = unsafe { std::ptr::read(l) };
+    let game = unsafe { *(&c.pResource as *const _ as *const *mut c_void) };
+    if c.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT {
+        FOOTPRINTS.hit();
+        let f = unsafe { &mut c.Anonymous.PlacedFootprint };
+        let (real, off, left) = part_at(game, f.Offset);
+        let bytes = f.Footprint.RowPitch as u64 * f.Footprint.Height as u64 * f.Footprint.Depth as u64;
+        if left < bytes {
+            host::log!("gfx: a footprint of {bytes} bytes at {:#x} with {left} left in its part", f.Offset);
+            host::stop!("gfx: a texture copy footprint across a split buffer's parts");
+        }
+        f.Offset = off;
+        if (off % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64 != 0 || f.Footprint.RowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT != 0) && {
+            UNALIGNED.hit();
+            !unrestricted_pitch()
+        } {
+            host::log!("gfx: footprint at {off:#x}, pitch {}", f.Footprint.RowPitch);
+            host::stop!("gfx: a texture copy footprint off the 512/256 lines on a card without unrestricted pitch");
+        }
+        unsafe { *(&mut c.pResource as *mut _ as *mut *mut c_void) = real };
+    } else {
+        unsafe { *(&mut c.pResource as *mut _ as *mut *mut c_void) = real_of(game) };
+    }
+    c
+}
+
+// exe: X-463
+/// List slot 85: (dst LOCATION*, x, y, z, src LOCATION*, BOX* or NULL, u32 0), CopyTextureRegion
+/// with one trailing word.
+pub(crate) unsafe extern "system" fn list_copy_texture_region_85(this: *mut c_void, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX, _zero: u32) {
+    COPIES.hit();
+    unsafe {
+        let (d, s) = (real_location(dst), real_location(src));
+        let (v, r) = pc::<List>(this);
+        (v.CopyTextureRegion)(r, &d, x, y, z, &s, bx);
+        // The locations hold the real resources without a reference of their own.
+        std::mem::forget(d);
+        std::mem::forget(s);
+    }
+}
+
+// exe: X-463
+/// List slot 86: (dst, src, u32 0), CopyResource with one trailing word.
+pub(crate) unsafe extern "system" fn list_copy_resource_86(this: *mut c_void, dst: *mut c_void, src: *mut c_void, _zero: u32) {
+    WHOLE.hit();
+    if pre(dst).parts.get().is_some() || pre(src).parts.get().is_some() {
+        host::stop!("gfx: a whole-resource copy of a resource in parts");
+    }
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.CopyResource)(r, real_of(dst), real_of(src))
+    }
+}
+
+static TEXTURE_MAPS: host::Counter = host::Counter::new("gfx: textures the processor maps (X-393, X-478), answered with their game address");
+static TEXTURE_UNMAPS: host::Counter = host::Counter::new("gfx: texture unmaps (stream converts what changed: held maps, X-483)");
+
+/// Stream's side of textures the processor writes: (game address, the real resource, the game's
+/// description) at a map; and at an unmap (that texture) and once a frame (None: all of them),
+/// to convert what changed.
+type Mapped = fn(u64, &ID3D12Resource, &D3D12_RESOURCE_DESC);
+static PROCESSOR_TEXTURES: OnceLock<(Mapped, fn(Option<u64>))> = OnceLock::new();
+
+/// Stream registers how textures the processor maps are kept on the card.
+pub fn on_processor_textures(mapped: Mapped, frame: fn(Option<u64>)) {
+    if PROCESSOR_TEXTURES.set((mapped, frame)).is_err() {
+        host::stop!("gfx: on_processor_textures registered twice");
+    }
+}
+
+/// Once a frame (after a present): stream converts the mapped textures whose bytes changed.
+pub(crate) fn frame() {
+    if let Some((_, f)) = PROCESSOR_TEXTURES.get() {
+        f(None);
+    }
+}
+
+// exe: X-393, X-478, X-480
+/// Resource slot 8 on a texture: the game maps subresource 0 with a byte range, adds the
+/// range's offset itself and moves the pointer into its processor window, so the answer is the
+/// texture's game address, byte 0 (its console bytes stay in game memory). The map is only an
+/// address query: Bink keeps the pointer and writes every frame after the unmap, so stream is
+/// told of the texture here and converts what changed once a frame. A texture the GPU writes
+/// would need its card bytes back in the console layout first.
+pub(crate) unsafe fn map(this: *mut c_void, sub: u32, range: *const D3D12_RANGE, out: *mut *mut c_void) -> HRESULT {
+    TEXTURE_MAPS.hit();
+    let p = pre(this);
+    let at = p.at.load(Relaxed);
+    let Some(d) = p.game_desc.get().map(|g| g.0).filter(|_| at != 0) else {
+        host::log!("gfx: the processor maps a texture (subresource {sub}) made with no game address");
+        host::stop!("gfx: the processor maps a texture with no game address (no console bytes to point at)");
+    };
+    if sub != 0 {
+        host::log!("gfx: the processor maps subresource {sub} of the texture at {at:#x}");
+        host::stop!("gfx: the processor maps a texture's subresource other than 0 (X-478 maps 0 with a byte range)");
+    }
+    if d.Flags.0 & 7 != 0 {
+        host::log!("gfx: the processor maps the texture at {at:#x}, range {:?}, flags {:#x}", (!range.is_null()).then(|| unsafe { ((*range).Begin, (*range).End) }), d.Flags.0);
+        host::stop!("gfx: the processor maps a texture the GPU writes (its bytes are on the card: a copy back into the console layout is needed)");
+    }
+    let Some((mapped, _)) = PROCESSOR_TEXTURES.get() else {
+        host::stop!("gfx: the processor maps a texture and no conversion is registered (stream's on_processor_textures)");
+    };
+    mapped(at, unsafe { typed::<ID3D12Resource>(this) }, &d);
+    if !out.is_null() {
+        unsafe { *out = at as *mut c_void };
+    }
+    S_OK
+}
+
+// exe: X-479, X-480, X-483
+/// Resource slot 9 on a texture: the game's written range is always NULL. A held map (written
+/// while held) ends here, so stream converts what changed; an address-only map (Bink) writes
+/// after it, which the once-a-frame conversion takes.
+pub(crate) unsafe fn unmap(this: *mut c_void, _sub: u32, _range: *const D3D12_RANGE) {
+    TEXTURE_UNMAPS.hit();
+    if let Some((_, f)) = PROCESSOR_TEXTURES.get() {
+        f(Some(pre(this).at.load(Relaxed)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
-    use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::Win32::Graphics::Dxgi::*;
 
@@ -111,5 +262,109 @@ mod tests {
         assert!(!castable_formats(DXGI_FORMAT_D32_FLOAT, false).contains(&DXGI_FORMAT_R8G8B8A8_UNORM));
         assert!(!castable_formats(DXGI_FORMAT_R32_FLOAT, true).contains(&DXGI_FORMAT_R8G8B8A8_UNORM), "a depth target of R32 keeps to the D32 family");
         assert!(castable_formats(DXGI_FORMAT_D32_FLOAT_S8X24_UINT, true).is_empty() && castable_formats(DXGI_FORMAT_D24_UNORM_S8_UINT, true).is_empty(), "stencil formats: no list");
+    }
+
+    static MAPS: std::sync::Mutex<Vec<(u64, i32)>> = std::sync::Mutex::new(Vec::new());
+
+    /// Slots 8 and 9 on a texture made at a game address: Map answers the address, byte 0
+    /// (X-478's shape: subresource 0 with a byte range), and tells stream of the texture with the
+    /// game's description; Unmap asks stream to convert that texture's changes.
+    #[test]
+    fn a_texture_map_answers_its_address_and_tells_stream() {
+        on_processor_textures(|at, _res, d| MAPS.lock().unwrap().push((at, d.Layout.0)), |at| MAPS.lock().unwrap().push((at.unwrap_or(0), -1)));
+        let dev = warp();
+        let desc = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+        let mut res: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource3(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, None, None, &mut res) }.unwrap();
+        let o = super::super::wrap(super::super::Kind::Resource, res.unwrap()) as *mut c_void;
+        let at = 0x1f90710000u64;
+        pre(o).at.store(at, Relaxed);
+        let _ = pre(o).game_desc.set(super::super::GameDesc::of1(&D3D12_RESOURCE_DESC1 { Layout: D3D12_TEXTURE_LAYOUT(0x100), Flags: D3D12_RESOURCE_FLAGS(0x300000), ..desc }));
+        let mut out = std::ptr::null_mut();
+        assert_eq!(unsafe { map(o, 0, &D3D12_RANGE { Begin: 1024, End: 2048 }, &mut out) }, S_OK);
+        assert_eq!(out as u64, at, "byte 0: the game adds the offset");
+        unsafe { unmap(o, 0, std::ptr::null()) };
+        assert_eq!(*MAPS.lock().unwrap(), [(at, 0x100), (at, -1)], "mapped, then converted at the unmap");
+    }
+}
+
+#[cfg(test)]
+mod copies {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::*;
+
+    fn buffer(dev: &ID3D12Device, heap: D3D12_HEAP_TYPE, len: u64, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+        let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: len, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r) }.unwrap();
+        r.unwrap()
+    }
+
+    fn loc_sub(r: &ID3D12Resource, sub: u32) -> D3D12_TEXTURE_COPY_LOCATION {
+        D3D12_TEXTURE_COPY_LOCATION { pResource: unsafe { std::mem::transmute_copy(r) }, Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub } }
+    }
+
+    fn loc_fp(r: &ID3D12Resource, offset: u64, w: u32, h: u32, pitch: u32) -> D3D12_TEXTURE_COPY_LOCATION {
+        let fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: offset, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: w, Height: h, Depth: 1, RowPitch: pitch } };
+        D3D12_TEXTURE_COPY_LOCATION { pResource: unsafe { std::mem::transmute_copy(r) }, Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp } }
+    }
+
+    /// What slot 85 relies on: the card copies between a texture and a buffer footprint at an
+    /// offset and pitch off Direct3D 12's 512/256 lines (the console's XG footprints), both ways,
+    /// read back.
+    #[test]
+    fn unaligned_footprints_copy_both_ways_on_warp() {
+        let dev = unsafe {
+            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+            let mut d: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+            d.unwrap()
+        };
+        let (w, h, pitch, off) = (20u32, 7u32, 84u32, 100u64);
+        let src = buffer(&dev, D3D12_HEAP_TYPE_UPLOAD, 4096, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let back = buffer(&dev, D3D12_HEAP_TYPE_READBACK, 4096, D3D12_RESOURCE_STATE_COPY_DEST);
+        let lin: Vec<u8> = (0..4096u32).map(|i| (i * 7 % 251) as u8).collect();
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            src.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::copy_nonoverlapping(lin.as_ptr(), p.cast::<u8>(), 4096);
+            src.Unmap(0, None);
+        }
+        let td = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: w as u64, Height: h, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+        let mut tex: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, None, &mut tex) }.unwrap();
+        let tex = tex.unwrap();
+        let q: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }) }.unwrap();
+        let a: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let l: ID3D12GraphicsCommandList = unsafe { dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None) }.unwrap();
+        unsafe {
+            // buffer (offset 100, pitch 84) -> texture -> buffer (offset 3000 + 4, pitch 92)
+            l.CopyTextureRegion(&loc_sub(&tex, 0), 0, 0, 0, &loc_fp(&src, off, w, h, pitch), None);
+            let b = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, Anonymous: D3D12_RESOURCE_BARRIER_0 { Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER { pResource: std::mem::transmute_copy(&tex), Subresource: 0, StateBefore: D3D12_RESOURCE_STATE_COPY_DEST, StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE }) }, ..Default::default() };
+            l.ResourceBarrier(&[b]);
+            l.CopyTextureRegion(&loc_fp(&back, 3004, w, h, 92), 0, 0, 0, &loc_sub(&tex, 0), None);
+            l.Close().unwrap();
+            q.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+            let f: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            q.Signal(&f, 1).unwrap();
+            let t = std::time::Instant::now();
+            while f.GetCompletedValue() < 1 {
+                assert!(t.elapsed().as_secs() < 20);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(dev.GetDeviceRemovedReason().is_ok());
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).unwrap();
+            let out = std::slice::from_raw_parts(p.cast::<u8>(), 4096);
+            for y in 0..h as usize {
+                let row = (w * 4) as usize;
+                assert_eq!(out[3004 + y * 92..][..row], lin[off as usize + y * pitch as usize..][..row], "row {y}");
+            }
+            back.Unmap(0, None);
+        }
     }
 }

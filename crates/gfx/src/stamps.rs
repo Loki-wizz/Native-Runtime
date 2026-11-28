@@ -35,7 +35,8 @@ impl Stamps {
     /// Timestamps for a queue (None for a copy queue, which may not have them).
     pub(crate) fn make(dev: &ID3D12Device, q: &ID3D12CommandQueue) -> Result<Option<Stamps>> {
         let ty = unsafe { q.GetDesc() }.Type;
-        if ty != D3D12_COMMAND_LIST_TYPE_DIRECT && ty != D3D12_COMMAND_LIST_TYPE_COMPUTE {
+        // `VICTORY_STAMPS=0`: no card-time bracket (for isolating a failure).
+        if (ty != D3D12_COMMAND_LIST_TYPE_DIRECT && ty != D3D12_COMMAND_LIST_TYPE_COMPUTE) || std::env::var("VICTORY_STAMPS").as_deref() == Ok("0") {
             return Ok(None);
         }
         let mut heap: Option<ID3D12QueryHeap> = None;

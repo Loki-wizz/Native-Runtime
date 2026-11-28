@@ -135,9 +135,7 @@ struct Plane {
 // exe: X-124
 /// Queue slot 32: (plane count, planes, parameters).
 pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes: *const u8, _params: *const c_void) -> HRESULT {
-    // ponytail: behind a held submit the present waits here (ours, metered); keeping it on the
-    // queue's worker needs the planes copied out of the game's call.
-    crate::drain_queue(queue);
+    let _ours = crate::ours();
     if n == 0 {
         EMPTY_PRESENTS.hit();
         return S_OK;
@@ -158,6 +156,27 @@ pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes:
         host::log!("gfx: first present: {n} plane, {} resource, rect {},{} {}x{}, surface {}x{} format {}, color space {}",
             p.resource_count, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, desc.Width, desc.Height, desc.Format.0, p.color_space);
     }
+    // Behind a held submit (a gate, list slot 74) the present follows it on the queue's worker,
+    // with what it needs copied out of the game's call; the game's call returns at once.
+    if crate::queued_work(queue) {
+        let (q, s) = (queue as usize, surface as usize);
+        DEFERRED_PRESENTS.hit();
+        crate::in_order(queue, false, move || {
+            let hr = present_now(q as *mut c_void, s as *mut c_void, rect);
+            if hr.is_err() {
+                host::log!("gfx: a present on the queue worker failed {hr:?}");
+            }
+        });
+        return S_OK;
+    }
+    present_now(queue, surface, rect)
+}
+
+static DEFERRED_PRESENTS: host::Counter = host::Counter::new("gfx: presents kept in order behind a held submit (on the queue worker)");
+
+fn present_now(queue: *mut c_void, surface: *mut c_void, rect: RECT) -> HRESULT {
+    let res = unsafe { typed::<ID3D12Resource>(surface) };
+    let desc = unsafe { res.GetDesc() };
     let mut guard = PRESENTER.lock().unwrap();
     if guard.is_none() {
         match make_presenter(queue, &desc) {
@@ -205,6 +224,8 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT) -> windows:
         let hr = pr.swap.Present(1, DXGI_PRESENT(0));
         host::meter::present();
         crate::programs::frame_done();
+        crate::viewcache::frame_done();
+        crate::textures::frame();
         pr.next += 1;
         q.Signal(&pr.fence, pr.next)?;
         pr.ring[slot].2 = pr.next;
@@ -219,6 +240,7 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT) -> windows:
 /// Device slot 78: (output, interval length in microseconds, intervals per frame, flags).
 /// Recorded and logged; the frame rate is the game's own (PLAN section 6).
 pub(crate) unsafe extern "system" fn set_frame_interval(_dev: *mut c_void, _output: *mut c_void, length_us: u32, period: u32, flags: u32) -> HRESULT {
+    let _ours = crate::ours();
     host::log!("gfx: frame interval {length_us} us, period {period}, flags {flags:#x}");
     S_OK
 }
@@ -226,6 +248,7 @@ pub(crate) unsafe extern "system" fn set_frame_interval(_dev: *mut c_void, _outp
 // exe: X-119, C-01#12
 /// Device slot 79: (event type, offset in microseconds, output, flags). Logged.
 pub(crate) unsafe extern "system" fn schedule_frame_event(_dev: *mut c_void, ty: u32, offset_us: u32, _output: *mut c_void, flags: u32) -> HRESULT {
+    let _ours = crate::ours();
     host::log!("gfx: frame event {ty} scheduled at {offset_us} us, flags {flags:#x}");
     S_OK
 }
@@ -235,6 +258,7 @@ pub(crate) unsafe extern "system" fn schedule_frame_event(_dev: *mut c_void, ty:
 /// zero timeout only for the next frame's token, and waits with a timeout before it presents:
 /// that wait is the swap chain's frame-latency wait.
 pub(crate) unsafe extern "system" fn wait_frame_event(_dev: *mut c_void, _ty: u32, timeout_ms: u32, _output: *mut c_void, _flags: u32, token: *mut u64) -> HRESULT {
+    let _ours = crate::ours();
     if timeout_ms != 0 {
         let h = WAITABLE.load(Acquire);
         if h == 0 {
@@ -255,6 +279,7 @@ pub(crate) unsafe extern "system" fn wait_frame_event(_dev: *mut c_void, _ty: u3
 // exe: C-01#13
 /// Device slot 81: (token, kinds, count in/out, records). No statistics yet: count 0, counted.
 pub(crate) unsafe extern "system" fn frame_statistics(_dev: *mut c_void, _token: u64, _kinds: u32, count: *mut u32, _out: *mut c_void) -> HRESULT {
+    let _ours = crate::ours();
     FRAME_STATS.hit();
     if !count.is_null() {
         unsafe { *count = 0 };

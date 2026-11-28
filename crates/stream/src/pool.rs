@@ -228,6 +228,11 @@ impl Pool {
         self.try_send(id, cpu_view, card);
     }
 
+    /// The pool pages under each tile of a span, in order; None if a tile has none.
+    pub fn pages_of(&self, gpu: u64, len: u64) -> Option<Vec<u32>> {
+        self.tiles_of(gpu, len).map(|t| Some(self.tiles[t as usize].page).filter(|&p| p != NONE)).collect()
+    }
+
     /// Every 4 KiB block of the span is in the GPU view and has its bytes.
     pub fn complete(&self, gpu: u64, len: u64) -> bool {
         let (lo, hi) = (gpu - self.gpu_base, gpu - self.gpu_base + len);
@@ -252,7 +257,7 @@ impl Pool {
         self.ranges.get_mut(&id).unwrap().sent = true;
         self.sends += 1;
         self.sent_bytes += len;
-        // The card copy is made from the processor's bytes before `send` returns.
+        // The card reads its copy from here on (made from these bytes by a stream worker).
         for t in self.tiles_of(gpu, len) {
             let tile = self.tiles[t as usize];
             let all_sent = self.by_tile.get(&t).into_iter().flatten().all(|r| self.ranges.get(r).is_some_and(|r| r.sent));

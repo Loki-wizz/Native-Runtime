@@ -5,6 +5,9 @@
 //! handles, so its 256 voice ids come back. exe: X-260..X-266 (lane X, request A-06); the
 //! result for each command is inferred there. The AcpHal object's other slots stay loud stops.
 
+mod dsp;
+mod opus;
+
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 
@@ -119,8 +122,13 @@ pub(crate) unsafe extern "system" fn apu_connect(a: *mut usize, base: *mut usize
 pub(crate) unsafe extern "system" fn apu_disconnect(_h: usize) -> i32 {
     0
 }
-/// Results waiting for the game: (type, voice id).
-static RESULTS: Mutex<VecDeque<(u32, u32)>> = Mutex::new(VecDeque::new());
+/// Results waiting for the game: (type, voice id, bytes written: lane E's decode, 0 silent).
+static RESULTS: Mutex<VecDeque<(u32, u32, u32)>> = Mutex::new(VecDeque::new());
+
+/// A result for the game (lane E's decode posts its own, in command order).
+fn post(kind: u32, id: u32, bytes: u32) {
+    RESULTS.lock().unwrap_or_else(|e| e.into_inner()).push_back((kind, id, bytes));
+}
 
 // XApuEnqueueCommand(handle, command, 0) -> HRESULT, never checked (X-263). The command's first
 // words are its type and voice id: 1 start, 3 submit, 5 stop. Nothing is played; each is
@@ -131,28 +139,45 @@ pub(crate) unsafe extern "system" fn apu_enqueue(_h: usize, cmd: *const u32, _x:
         return 0x8007_0057u32 as i32;
     }
     let (kind, id) = (*cmd, *cmd.add(1));
+    // Sound on (VICTORY_SOUND=1): lane E's decode runs start, submit and stop.
+    if opus::on() && opus::enqueue(cmd as *const u8) {
+        return 0;
+    }
+    silent(kind, id);
+    0
+}
+
+/// The answers without decode (sound off): each command gets the results the game handles.
+fn silent(kind: u32, id: u32) {
     if COMMANDS.hit() <= 3 {
         host::log!("sys: audio command type {kind} voice {id} (silent)");
     }
     let mut r = RESULTS.lock().unwrap_or_else(|e| e.into_inner());
     match kind {
-        1 | 3 => r.push_back((kind, id)),
-        5 => r.extend([(5, id), (2, id)]),
-        _ => host::stub!("sys: an audio command of a type not read yet (taken, no result)"),
+        1 | 3 => r.push_back((kind, id, 0)),
+        5 => r.extend([(5, id, 0), (2, id, 0)]),
+        _ => {
+            host::log!("sys: audio command of type {kind} (voice {id})");
+            host::stop!("sys: an audio command of a type not read (X-263 names 1, 3 and 5)");
+        }
     }
-    0
 }
 // XApuGetResultCount(handle, 0) -> how many results wait.
 pub(crate) unsafe extern "system" fn apu_result_count(_h: usize, _x: usize) -> u32 {
     RESULTS.lock().unwrap_or_else(|e| e.into_inner()).len() as u32
 }
-// XApuDequeueResult(handle, 0x20-byte record {type, id, ...}) -> HRESULT.
+/// The result record the game hands XApuDequeueResult: 0x40 bytes, a submit's bytes written at
+/// +0x34 (exe: X-495).
+const RESULT_BYTES: usize = 0x40;
+
+// XApuDequeueResult(handle, record {type, id, ..., +0x34 bytes written}) -> HRESULT.
 pub(crate) unsafe extern "system" fn apu_dequeue(_h: usize, rec: *mut u32) -> i32 {
-    let Some((kind, id)) = RESULTS.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
+    let Some((kind, id, bytes)) = RESULTS.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
         return 0x8000_4005u32 as i32;
     };
     if !rec.is_null() {
-        std::ptr::write_bytes(rec as *mut u8, 0, 0x20);
+        std::ptr::write_bytes(rec as *mut u8, 0, RESULT_BYTES);
+        *rec.add(0x34 / 4) = bytes;
         *rec = kind;
         *rec.add(1) = id;
     }
@@ -182,13 +207,30 @@ pub(crate) unsafe extern "system" fn map_apu(a: u32) -> usize {
 }
 
 // chad.dll, the DSP: connect (.., out handle), activate (0 is success), the rest succeed.
-pub(crate) unsafe extern "system" fn dsp_connect(_a: usize, _b: u32, _c: u32, _limit: u32, _d: u32, out: *mut usize) -> i32 {
+pub(crate) unsafe extern "system" fn dsp_connect(a: usize, b: u32, c: u32, limit: u32, d: u32, out: *mut usize) -> i32 {
     DSP.hit();
     if !out.is_null() {
         *out = token();
     }
     host::log!("sys: audio DSP connected (silent)");
+    if opus::on() {
+        // Lane E: what the connection is given (E-06: the sinks' buffer tables are thought to
+        // come from it, X-510), for the XAudio2 sink.
+        host::log!("sys: sound: DSP connect ({a:#x}, {b:#x}, {c}, {limit:#x}, {d}) -> {:#x}", if out.is_null() { 0 } else { *out });
+    }
     0
+}
+
+// XDspActivate(connection, desc, out status, out handle) (X-517) and XDspSubmitCommand(handle,
+// command, out ticket) (X-518): silent, they succeed and do nothing; with sound on, lane E's
+// round trip answers them (B = A, the ticket completes) so the game's effect streams flow.
+pub(crate) unsafe extern "system" fn dsp_activate(conn: usize, desc: *const u8, status: *mut usize, handle: *mut usize) -> i32 {
+    DSP.hit();
+    if opus::on() { dsp::activate(conn, desc, status, handle) } else { 0 }
+}
+pub(crate) unsafe extern "system" fn dsp_submit(h: usize, cmd: *const u8, ticket: *mut u32) -> i32 {
+    DSP.hit();
+    if opus::on() { dsp::submit(h, cmd, ticket) } else { 0 }
 }
 pub(crate) unsafe extern "system" fn dsp_ok(_a: usize, _b: usize, _c: usize, _d: usize) -> i32 {
     DSP.hit();
@@ -212,15 +254,16 @@ mod tests {
     #[test]
     fn every_voice_command_gets_the_results_the_game_handles() {
         unsafe {
-            for cmd in [[1u32, 7], [3, 7], [5, 7]] {
-                apu_enqueue(0, cmd.as_ptr(), 0);
+            // The silent answers directly: with VICTORY_SOUND=1 the enqueue hands them to the decode.
+            for (kind, id) in [(1u32, 7), (3, 7), (5, 7)] {
+                silent(kind, id);
             }
             assert_eq!(apu_result_count(0, 0), 4);
-            let mut rec = [0xffu32; 8];
+            let mut rec = [0xffu32; RESULT_BYTES / 4];
             let mut got = Vec::new();
             while apu_dequeue(0, rec.as_mut_ptr()) == 0 {
                 got.push((rec[0], rec[1]));
-                assert_eq!(rec[2..], [0; 6], "the rest of the record is zero");
+                assert_eq!(rec[2..], [0; RESULT_BYTES / 4 - 2], "the rest of the record is zero");
             }
             assert_eq!(got, [(1, 7), (3, 7), (5, 7), (2, 7)], "the stop frees the id last");
         }
