@@ -192,6 +192,8 @@ extern "system" fn set_staging_size(this: *mut c_void, bytes: u32) -> Hr {
 
 pub struct DsFile {
     file: File,
+    /// The file's name (the pending-request dump).
+    path: String,
     /// The identity a repeated request is told by.
     id: u64,
     /// A pack of stored ray-tracing structures (`*_bvh*`): counted apart for gate 3, since
@@ -244,7 +246,7 @@ extern "system" fn open_file(_this: *mut c_void, path: *const u16, riid: *const 
     static NEXT_ID: AtomicU32 = AtomicU32::new(1);
     match File::open(&p) {
         Ok(file) => {
-            unsafe { *out = make(file_vt(), DsFile { file, id: u64::from(NEXT_ID.fetch_add(1, Ordering::Relaxed)), bvh }) };
+            unsafe { *out = make(file_vt(), DsFile { file, path: p.to_string_lossy().into_owned(), id: u64::from(NEXT_ID.fetch_add(1, Ordering::Relaxed)), bvh }) };
             // Lane A's archive record (VICTORY_ARCHIVE_LOG=1; .rpf paths only): the file object
             // the game passes as a request's source is the handle.
             host::archlog::open("dstorage", &p.to_string_lossy(), unsafe { *out } as usize, true, 0);
@@ -319,11 +321,13 @@ struct Order {
     failed: Hr,
     /// Archive reads on record (host::archlog), by sequence: told when their status is set.
     logged: BTreeMap<u64, u64>,
+    /// Every request not finished: its description, when enqueued, when submitted.
+    open: BTreeMap<u64, (Request, std::time::Instant, Option<std::time::Instant>)>,
 }
 
 pub struct Queue {
-    /// (sequence, request, its archive record number or 0).
-    pending: Mutex<Vec<(u64, Request, u64)>>,
+    /// (sequence, request, its archive record number or 0). Locked before `order` (enqueue).
+    pending: Arc<Mutex<Vec<(u64, Request, u64)>>>,
     order: Arc<Mutex<Order>>,
 }
 
@@ -350,8 +354,10 @@ extern "system" fn create_queue(_this: *mut c_void, _desc: *const c_void, riid: 
     if !riid.is_null() && unsafe { *riid } != IID_QUEUE {
         return E_NOINTERFACE;
     }
-    let order = Order { next: 0, low: 0, above: BTreeSet::new(), statuses: VecDeque::new(), failed: S_OK, logged: BTreeMap::new() };
-    unsafe { *out = make(queue_vt(), Queue { pending: Mutex::new(Vec::new()), order: Arc::new(Mutex::new(order)) }) };
+    let order = Order { next: 0, low: 0, above: BTreeSet::new(), statuses: VecDeque::new(), failed: S_OK, logged: BTreeMap::new(), open: BTreeMap::new() };
+    let q = Queue { pending: Arc::new(Mutex::new(Vec::new())), order: Arc::new(Mutex::new(order)) };
+    QUEUES.lock().unwrap().push((Arc::downgrade(&q.order), Arc::downgrade(&q.pending)));
+    unsafe { *out = make(queue_vt(), q) };
     S_OK
 }
 
@@ -370,16 +376,22 @@ extern "system" fn enqueue_request(this: *mut c_void, req: *const Request) {
             BVH_BYTES.add(u64::from(r.source_size));
         }
     }
+    // The sequence is taken and the request made pending under the pending lock: a Submit on
+    // another thread between the two would leave the request for a later Submit while a status
+    // enqueued after it already waits on it (the game then waits on that status for good).
+    let mut pending = q.pending.lock().unwrap();
     let seq = {
         let mut o = q.order.lock().unwrap();
         o.next += 1;
+        let s = o.next - 1;
         if log != 0 {
-            let s = o.next - 1;
             o.logged.insert(s, log);
         }
-        o.next - 1
+        o.open.insert(s, (r, std::time::Instant::now(), None));
+        s
     };
-    q.pending.lock().unwrap().push((seq, r, log));
+    pending.push((seq, r, log));
+    ENQUEUED.hit();
 }
 
 extern "system" fn enqueue_status(this: *mut c_void, array: *mut c_void, index: u32) {
@@ -391,12 +403,22 @@ extern "system" fn enqueue_status(this: *mut c_void, array: *mut c_void, index: 
     let mut o = q.order.lock().unwrap();
     let at = o.next;
     o.statuses.push_back((at, a, index));
+    STATUSES.hit();
     settle(&mut o);
 }
 
 extern "system" fn submit(this: *mut c_void) {
     let q = &unsafe { obj::<Queue>(this) }.inner;
     let batch = std::mem::take(&mut *q.pending.lock().unwrap());
+    {
+        let now = std::time::Instant::now();
+        let mut o = q.order.lock().unwrap();
+        for (seq, ..) in &batch {
+            if let Some(x) = o.open.get_mut(seq) {
+                x.2 = Some(now);
+            }
+        }
+    }
     let w = workers();
     let mut jobs = w.jobs.lock().unwrap();
     for (seq, r, log) in batch {
@@ -423,6 +445,7 @@ fn settle(o: &mut Order) {
         let (at, a, i) = o.statuses.pop_front().unwrap();
         a.hr[i as usize].store(o.failed, Ordering::Release);
         a.done[i as usize].store(true, Ordering::Release);
+        STATUSES_SET.hit();
         // The archive reads this status covers: the game can see them from now on.
         let covered: Vec<u64> = o.logged.range(..at).map(|(&s, _)| s).collect();
         for s in covered {
@@ -457,6 +480,77 @@ struct Workers {
 }
 
 static WORKERS: OnceLock<&'static Workers> = OnceLock::new();
+/// Each worker's job now: (its queue's order, sequence, since); queue 0 a stream task.
+static RUNNING: [Mutex<Option<(usize, u64, std::time::Instant)>>; 64] = [const { Mutex::new(None) }; 64];
+/// Every queue made, for the pending-request dump.
+static QUEUES: Mutex<Vec<(std::sync::Weak<Mutex<Order>>, std::sync::Weak<Mutex<Vec<(u64, Request, u64)>>>)>> = Mutex::new(Vec::new());
+static ENQUEUED: host::Counter = host::Counter::new("stream: DirectStorage requests enqueued");
+static FINISHED: host::Counter = host::Counter::new("stream: DirectStorage requests finished (arrived or failed)");
+static STATUSES: host::Counter = host::Counter::new("stream: DirectStorage statuses enqueued");
+static STATUSES_SET: host::Counter = host::Counter::new("stream: DirectStorage statuses set complete");
+
+/// With the run's files (host::on_write: exit, stop, crash, stall): every DirectStorage request
+/// not finished, by queue (file, offset, length, destination kind, compression, age, what it
+/// waits on), and each worker's job. Tries the locks only (a stopped thread may hold one).
+pub fn write_pending() {
+    let now = std::time::Instant::now();
+    let jobs = WORKERS.get().and_then(|w| w.jobs.try_lock().ok().map(|j| (j.len(), j.iter().filter(|x| matches!(x, Job::Request { .. })).count())));
+    host::log!("PENDING stream: requests enqueued {}, finished {}; statuses enqueued {}, set {}; worker queue {}", ENQUEUED.get(), FINISHED.get(), STATUSES.get(), STATUSES_SET.get(), jobs.map_or("locked".to_string(), |(n, r)| format!("{n} jobs ({r} requests)")));
+    for (k, slot) in RUNNING.iter().enumerate() {
+        if let Some((q, seq, since)) = slot.try_lock().ok().and_then(|g| *g) {
+            let what = if q == 0 { "a stream task".to_string() } else { format!("request {seq} of queue {q:#x}") };
+            host::log!("PENDING stream: worker {k} on {what} for {:.1} s", (now - since).as_secs_f64());
+        }
+    }
+    let Ok(qs) = QUEUES.try_lock() else {
+        return host::log!("PENDING stream: the queue list is locked");
+    };
+    for (order, pending) in qs.iter() {
+        let Some(order) = order.upgrade() else { continue };
+        let unsubmitted = pending.upgrade().and_then(|p| p.try_lock().ok().map(|p| p.len()));
+        let Ok(o) = order.try_lock() else {
+            host::log!("PENDING stream: queue {:#x} locked", Arc::as_ptr(&order) as usize);
+            continue;
+        };
+        if o.open.is_empty() && o.statuses.is_empty() {
+            continue;
+        }
+        let first_status = o.statuses.front().map_or("none".to_string(), |s| format!("at {}", s.0));
+        host::log!(
+            "PENDING stream: queue {:#x}: next {}, low {}, finished above low {}, statuses waiting {} (first {first_status}), not finished {}, enqueued but not submitted {}",
+            Arc::as_ptr(&order) as usize,
+            o.next,
+            o.low,
+            o.above.len(),
+            o.statuses.len(),
+            o.open.len(),
+            unsubmitted.map_or("locked".to_string(), |n| n.to_string())
+        );
+        for (seq, (r, enq, sub)) in o.open.iter().take(64) {
+            let source = if r.options & OPT_MEMORY != 0 {
+                format!("memory {:#x}", r.source)
+            } else if r.source != 0 {
+                let f = &unsafe { obj::<DsFile>(r.source as *mut c_void) }.inner;
+                format!("{} at {:#x}", f.path, r.offset)
+            } else {
+                "no source".to_string()
+            };
+            let dest = if r.options & OPT_PAGES != 0 { format!("page list {:#x} +{:#x}", r.dest, r.dest_page_offset & 0xffff) } else { format!("address {:#x}", r.dest) };
+            let codec = if r.options & OPT_ZLIB != 0 { "zlib".to_string() } else if r.options >> 1 & 15 != 0 { format!("BCPack BC{}", r.options >> 1 & 15) } else { "plain".to_string() };
+            let state = match sub {
+                None => "enqueued, not submitted".to_string(),
+                Some(t) => {
+                    let on = RUNNING.iter().position(|s| s.try_lock().ok().is_some_and(|g| g.is_some_and(|(q, x, _)| q == Arc::as_ptr(&order) as usize && x == *seq)));
+                    match on {
+                        Some(k) => format!("running on worker {k} (submitted {:.1} s ago)", (now - *t).as_secs_f64()),
+                        None => format!("submitted {:.1} s ago, waiting for a worker", (now - *t).as_secs_f64()),
+                    }
+                }
+            };
+            host::log!("PENDING stream:   request {seq}: {source}, {} -> {} bytes, {dest}, {codec}, options {:#x}, age {:.1} s, {state}", r.source_size, r.dest_size, r.options, (now - *enq).as_secs_f64());
+        }
+    }
+}
 static ARRIVALS: host::Counter = host::Counter::new("stream: requests arrived");
 static ARRIVED_BYTES: host::Counter = host::Counter::new("stream: bytes arrived");
 static FAILED: host::Counter = host::Counter::new("stream: requests failed");
@@ -488,11 +582,24 @@ fn workers() -> &'static Workers {
                         let (seq, req, order, log) = match job {
                             Job::Request { seq, req, order, log } => (seq, req, order, log),
                             Job::Task(f) => {
+                                if let Some(slot) = RUNNING.get(k) {
+                                    *slot.lock().unwrap() = Some((0, 0, std::time::Instant::now()));
+                                }
                                 f();
+                                if let Some(slot) = RUNNING.get(k) {
+                                    *slot.lock().unwrap() = None;
+                                }
                                 continue;
                             }
                         };
+                        let me = k;
+                        if let Some(slot) = RUNNING.get(me) {
+                            *slot.lock().unwrap() = Some((Arc::as_ptr(&order) as usize, seq, std::time::Instant::now()));
+                        }
                         let hr = run(&req, &mut buf);
+                        if let Some(slot) = RUNNING.get(me) {
+                            *slot.lock().unwrap() = None;
+                        }
                         if log != 0 {
                             // The bytes in place (or not): before any status is set.
                             let head = (hr == S_OK && req.options & OPT_PAGES == 0 && req.dest_size > 0).then(|| unsafe { std::slice::from_raw_parts(req.dest as *const u8, (req.dest_size as usize).min(16)) });
@@ -506,6 +613,8 @@ fn workers() -> &'static Workers {
                             }
                         }
                         o.above.insert(seq);
+                        o.open.remove(&seq);
+                        FINISHED.hit();
                         settle(&mut o);
                     }
                 })
@@ -854,6 +963,19 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             assert_eq!(hr(status, 0), E_FAIL);
+            // Nothing of this queue is left open; the dump finds it settled.
+            let q = &obj::<Queue>(queue).inner;
+            assert!(q.order.lock().unwrap().open.is_empty() && q.pending.lock().unwrap().is_empty());
+            assert!(ENQUEUED.get() >= 4 && FINISHED.get() >= 4 && STATUSES_SET.get() >= 2);
+            enqueue(queue, &req(0, plain.as_mut_ptr(), 10, file as u64, 0, 10));
+            assert_eq!(q.order.lock().unwrap().open.len(), 1, "enqueued, not submitted: open");
+            write_pending();
+            enqueue_status(queue, status, 0);
+            submit(queue);
+            while is_complete(status, 0) == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(q.order.lock().unwrap().open.is_empty());
 
             for o in [queue, status, file, factory] {
                 let rel: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(slot(o, 0x10));
