@@ -94,15 +94,18 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
         Ok(())
     };
     // s0..s3 are named by no layout record: a mapped zero page behind each pair.
-    mem.map(0x3000_0000, vec![0; SIZE]);
+    mem.map(0xe000_0000, vec![0; SIZE]);
     for r in 0..4.min(n_user) {
-        set(&mut user, r, if r % 2 == 0 { 0x3000_0000 } else { 0 })?;
+        set(&mut user, r, if r % 2 == 0 { 0xe000_0000 } else { 0 })?;
     }
     let mut binds = vec![];
     let Some(rs) = &env.rootsig else { return Ok((user, mem, binds)) };
     let base = shader::layout::table_base(p.stage).ok_or("no table base for the stage")? as usize;
     let lay = shader::layout::parse(&p.layout);
-    let at = |n: usize| 0x10_0000u64 * (n as u64 + 1);
+    // Address plan: each binding 16 MiB apart (a TEX x TEX 32_32_32_32 image is 16 MiB), below
+    // the tables (0xc000_0000), heaps (0xd000_0000, 0xd800_0000) and zero page (0xe000_0000).
+    let at = |n: usize| 0x100_0000u64 * (n as u64 + 1);
+    const _: () = assert!(16 * TEX * TEX <= 0x100_0000);
     let mut bufs = 0usize;
     // Root constants: small integers.
     for &(reg, idx) in &lay.constants {
@@ -131,6 +134,9 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
         let o = 4 * b.dword as usize;
         let n = bufs;
         bufs += 1;
+        if at(n) >= 0xc000_0000 {
+            return Err("more bindings than the check's address plan".into());
+        }
         let d: Vec<u32> = if b.dwords >= 8 {
             // A 2D image: T# base / 256, format 77 (32_32_32_32 float), TEX x TEX, dst_sel XYZW,
             // linear (as lane F's check).
@@ -163,14 +169,14 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
     }
     for (t, (&k, b)) in tables.iter().zip(bytes).enumerate() {
         let off: u32 = rs.params[..k].iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 }).sum();
-        let a = 0x1000_0000 + 0x1_0000 * t as u64;
+        let a = 0xc000_0000 + 0x1_0000 * t as u64;
         mem.map(a, b);
         set(&mut user, base + off as usize, a as u32)?;
     }
     // Heap pointers after the parameters: the view heap, then the sampler heap (as the
     // layout places them), over zeroed (unbound) descriptors.
     let mut r = base + rs.params.iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num as usize, _ => 2 }).sum::<usize>();
-    for (flag, a) in [(0x400, 0x2000_0000u64), (0x800, 0x2800_0000)] {
+    for (flag, a) in [(0x400, 0xd000_0000u64), (0x800, 0xd800_0000)] {
         if rs.flags & flag != 0 {
             mem.map(a, vec![0; 1 << 20]);
             set(&mut user, r, a as u32)?;
@@ -886,6 +892,12 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
         if one.is_some() {
             for x in env.rootsig.iter().flat_map(|r| &r.samplers) {
                 eprintln!("{key}: static sampler s{} space{}: filter {:#x} address {:?} compare {} lod {}..{}", x.reg, x.space, x.filter, x.address, x.compare, x.min_lod, x.max_lod);
+            }
+            for b in &binds {
+                eprintln!("{key}: bind table {} dword {} at {:#x} uav {} texture {} typed {}", b.table, b.dword, b.addr, b.uav, b.texture, b.typed);
+            }
+            for v in &l.views {
+                eprintln!("{key}: view {} {} table {} index {}", v.name, v.ty, v.table, v.index);
             }
             for (addr, bytes) in &pc {
                 let w: Vec<String> = bytes.chunks(4).take(8).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
