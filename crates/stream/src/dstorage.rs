@@ -5,7 +5,7 @@
 //! The objects are COM-shaped: a method table pointer first. Slots the game is not known to
 //! call stop by name.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::fs::File;
 use std::os::windows::ffi::OsStringExt;
@@ -245,11 +245,16 @@ extern "system" fn open_file(_this: *mut c_void, path: *const u16, riid: *const 
     match File::open(&p) {
         Ok(file) => {
             unsafe { *out = make(file_vt(), DsFile { file, id: u64::from(NEXT_ID.fetch_add(1, Ordering::Relaxed)), bvh }) };
+            // Lane A's archive record (VICTORY_ARCHIVE_LOG=1; .rpf paths only): the file object
+            // the game passes as a request's source is the handle.
+            host::archlog::open("dstorage", &p.to_string_lossy(), unsafe { *out } as usize, true, 0);
             S_OK
         }
         Err(e) => {
             host::log!("stream: DirectStorage OpenFile {}: {e}", p.display());
-            e.raw_os_error().map_or(E_FAIL, |c| (0x8007_0000u32 | (c as u32 & 0xffff)) as i32)
+            let hr = e.raw_os_error().map_or(E_FAIL, |c| (0x8007_0000u32 | (c as u32 & 0xffff)) as i32);
+            host::archlog::open("dstorage", &p.to_string_lossy(), 0, false, hr as u32);
+            hr
         }
     }
 }
@@ -312,10 +317,13 @@ struct Order {
     statuses: VecDeque<(u64, Arc<StatusArray>, u32)>,
     /// The first failure since the last status, reported by the next one.
     failed: Hr,
+    /// Archive reads on record (host::archlog), by sequence: told when their status is set.
+    logged: BTreeMap<u64, u64>,
 }
 
 pub struct Queue {
-    pending: Mutex<Vec<(u64, Request)>>,
+    /// (sequence, request, its archive record number or 0).
+    pending: Mutex<Vec<(u64, Request, u64)>>,
     order: Arc<Mutex<Order>>,
 }
 
@@ -342,7 +350,7 @@ extern "system" fn create_queue(_this: *mut c_void, _desc: *const c_void, riid: 
     if !riid.is_null() && unsafe { *riid } != IID_QUEUE {
         return E_NOINTERFACE;
     }
-    let order = Order { next: 0, low: 0, above: BTreeSet::new(), statuses: VecDeque::new(), failed: S_OK };
+    let order = Order { next: 0, low: 0, above: BTreeSet::new(), statuses: VecDeque::new(), failed: S_OK, logged: BTreeMap::new() };
     unsafe { *out = make(queue_vt(), Queue { pending: Mutex::new(Vec::new()), order: Arc::new(Mutex::new(order)) }) };
     S_OK
 }
@@ -350,7 +358,11 @@ extern "system" fn create_queue(_this: *mut c_void, _desc: *const c_void, riid: 
 extern "system" fn enqueue_request(this: *mut c_void, req: *const Request) {
     let q = &unsafe { obj::<Queue>(this) }.inner;
     let r = unsafe { *req };
+    let mut log = 0;
     if r.options & OPT_MEMORY == 0 && r.source != 0 {
+        if host::archlog::name(r.source as usize).is_some() {
+            log = host::archlog::read("dstorage", r.source as usize, Some(r.offset), u64::from(r.source_size), r.dest as usize, unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
+        }
         let f = &unsafe { obj::<DsFile>(r.source as *mut c_void) }.inner;
         note_request(f.id, r.offset, u64::from(r.source_size));
         if f.bvh {
@@ -361,9 +373,13 @@ extern "system" fn enqueue_request(this: *mut c_void, req: *const Request) {
     let seq = {
         let mut o = q.order.lock().unwrap();
         o.next += 1;
+        if log != 0 {
+            let s = o.next - 1;
+            o.logged.insert(s, log);
+        }
         o.next - 1
     };
-    q.pending.lock().unwrap().push((seq, r));
+    q.pending.lock().unwrap().push((seq, r, log));
 }
 
 extern "system" fn enqueue_status(this: *mut c_void, array: *mut c_void, index: u32) {
@@ -383,8 +399,8 @@ extern "system" fn submit(this: *mut c_void) {
     let batch = std::mem::take(&mut *q.pending.lock().unwrap());
     let w = workers();
     let mut jobs = w.jobs.lock().unwrap();
-    for (seq, r) in batch {
-        jobs.push_back(Job::Request { seq, req: r, order: q.order.clone() });
+    for (seq, r, log) in batch {
+        jobs.push_back(Job::Request { seq, req: r, order: q.order.clone(), log });
     }
     drop(jobs);
     w.ready.notify_all();
@@ -404,9 +420,15 @@ fn settle(o: &mut Order) {
         o.low += 1;
     }
     while o.statuses.front().is_some_and(|s| s.0 <= o.low) {
-        let (_, a, i) = o.statuses.pop_front().unwrap();
+        let (at, a, i) = o.statuses.pop_front().unwrap();
         a.hr[i as usize].store(o.failed, Ordering::Release);
         a.done[i as usize].store(true, Ordering::Release);
+        // The archive reads this status covers: the game can see them from now on.
+        let covered: Vec<u64> = o.logged.range(..at).map(|(&s, _)| s).collect();
+        for s in covered {
+            let n = o.logged.remove(&s).unwrap();
+            host::archlog::settled(n, &format!("status array slot {i} set (hr {:#x})", o.failed));
+        }
         o.failed = S_OK;
     }
 }
@@ -415,7 +437,8 @@ fn settle(o: &mut Order) {
 // threads in priority (the game pins its engine threads; streaming fills what they leave).
 
 enum Job {
-    Request { seq: u64, req: Request, order: Arc<Mutex<Order>> },
+    /// `log`: the request's archive record number (host::archlog), 0 for none.
+    Request { seq: u64, req: Request, order: Arc<Mutex<Order>>, log: u64 },
     /// Other stream work kept off the game's threads (a texture's levels converted when its
     /// description came after its bytes).
     Task(Box<dyn FnOnce() + Send>),
@@ -462,14 +485,19 @@ fn workers() -> &'static Workers {
                                 q = w.ready.wait(q).unwrap();
                             }
                         };
-                        let (seq, req, order) = match job {
-                            Job::Request { seq, req, order } => (seq, req, order),
+                        let (seq, req, order, log) = match job {
+                            Job::Request { seq, req, order, log } => (seq, req, order, log),
                             Job::Task(f) => {
                                 f();
                                 continue;
                             }
                         };
                         let hr = run(&req, &mut buf);
+                        if log != 0 {
+                            // The bytes in place (or not): before any status is set.
+                            let head = (hr == S_OK && req.options & OPT_PAGES == 0 && req.dest_size > 0).then(|| unsafe { std::slice::from_raw_parts(req.dest as *const u8, (req.dest_size as usize).min(16)) });
+                            host::archlog::done(log, if hr == S_OK { u64::from(req.dest_size) } else { 0 }, &format!("request finished (hr {hr:#x})"), head);
+                        }
                         let mut o = order.lock().unwrap();
                         if hr != S_OK {
                             FAILED.hit();

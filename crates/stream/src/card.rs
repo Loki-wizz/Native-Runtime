@@ -25,6 +25,49 @@ static FREED: host::Counter = host::Counter::new("stream: card copies freed");
 static FAILED: host::Counter = host::Counter::new("stream: card copies refused by Direct3D 12");
 static TEX_MADE: host::Counter = host::Counter::new("stream: streamed textures made on the card (reserved: memory per level)");
 static TEX_WHOLE: host::Counter = host::Counter::new("stream: streamed textures made whole (arrays, or reserved refused: memory for every level at once)");
+/// What reached the card for each texture address, by route: gfx's question at a black frame
+/// ("was the texture behind this bound view ever filled, by which route, how many bytes").
+/// Per address: (times, bytes) for each of `ROUTES`. A leaf lock: nothing is called under it.
+static FILLS: std::sync::Mutex<std::collections::BTreeMap<u64, [(u32, u64); 6]>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+const ROUTES: [&str; 6] = [
+    "made from the game's description in the pool",
+    "made as a processor-written texture",
+    "levels converted from the pool",
+    "XG rows copied",
+    "processor maps converted",
+    "XG copies found no texture of ours (their console bytes converted only if the texture is described after them)",
+];
+pub(crate) const MADE_POOL: usize = 0;
+pub(crate) const MADE_WRITTEN: usize = 1;
+const FILL_LEVELS: usize = 2;
+const FILL_ROWS: usize = 3;
+const FILL_MAPPED: usize = 4;
+pub(crate) const XG_NO_TEXTURE: usize = 5;
+
+pub(crate) fn note_fill(va: u64, route: usize, bytes: u64) {
+    let mut f = FILLS.lock().unwrap();
+    let e = &mut f.entry(va).or_default()[route];
+    e.0 += 1;
+    e.1 += bytes;
+}
+
+/// One line on the texture at game address `va` (a bound view's resource): what stream made
+/// there and what it filled, by route; for an address stream never saw, the nearest one below.
+pub fn fill_report(va: u64) -> String {
+    let f = FILLS.lock().unwrap();
+    let say = |at: u64, r: &[(u32, u64); 6]| {
+        let parts: Vec<String> = r.iter().zip(ROUTES).filter(|(x, _)| x.0 > 0).map(|(x, name)| format!("{name} {} times, {} bytes", x.0, x.1)).collect();
+        format!("stream: texture {at:#x}: {}", parts.join("; "))
+    };
+    match f.get(&va) {
+        Some(r) => say(va, r),
+        None => match f.range(..va).next_back() {
+            Some((&at, r)) => format!("stream: texture {va:#x}: never made or filled by stream (nearest below: {})", say(at, r)),
+            None => format!("stream: texture {va:#x}: never made or filled by stream"),
+        },
+    }
+}
+
 static LEVELS_SENT: host::Counter = host::Counter::new("stream: texture levels converted from the console layout and copied to the card");
 static TILES_MAPPED: host::Counter = host::Counter::new("stream: 64 KiB card tiles given to arrived texture levels");
 static QUEUED: host::Counter = host::Counter::new("stream: sends converted and copied on a stream worker, outside the pool's lock");
@@ -746,9 +789,11 @@ impl D3dCard {
             STALE_JOBS.hit();
             return;
         }
+        let len = j.len;
         match self.copy_levels(&res, &subs, j.up) {
             Ok(()) => {
                 MAPPED_FRAMES.hit();
+                note_fill(va, FILL_MAPPED, len);
             }
             Err(e) => {
                 FAILED.hit();
@@ -788,9 +833,11 @@ impl D3dCard {
             STALE_JOBS.hit();
             return;
         }
+        let len = j.len;
         match self.copy_levels(&res, &[sub], j.up) {
             Ok(()) => {
                 REWRITES.hit();
+                note_fill(va, FILL_ROWS, len);
             }
             Err(e) => {
                 FAILED.hit();
@@ -822,7 +869,9 @@ impl D3dCard {
                 self.give_memory(va, sub)?;
             }
         }
+        let len = up.len as u64;
         self.copy_levels(res, subs, up)?;
+        note_fill(va, FILL_LEVELS, len);
         let r = self.tex_ranges.get_mut(&range).unwrap();
         if !r.held {
             r.held = true;
@@ -927,6 +976,7 @@ impl D3dCard {
             }
         }
         let ids = ranges.iter().map(|r| r.2).collect();
+        note_fill(va, MADE_POOL, len);
         self.textures.insert(va, Tex { res, desc, game, len, pattern, levels, reserved, tiling, packed, heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: None, ranges: ids });
         ranges
     }
@@ -1137,6 +1187,7 @@ impl D3dCard {
             }
         };
         WRITTEN_MADE.hit();
+        note_fill(va, MADE_WRITTEN, len);
         self.textures.insert(va, Tex { res: res.clone(), desc, game: (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1)), len, pattern: shape.pattern, levels: shape.levels, reserved: false, tiling: Vec::new(), packed: D3D12_PACKED_MIP_INFO::default(), heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: Some(va), ranges: Vec::new() });
         let all: Vec<u32> = (0..shape.mips * shape.arrays).collect();
         if !self.convert_source(va, &all) {
@@ -1992,3 +2043,25 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod fill_tests {
+    use super::*;
+
+    /// fill_report names each route with its times and bytes, and for an address stream never
+    /// saw, the nearest one below.
+    #[test]
+    fn fill_report_names_routes_and_the_nearest_address_below() {
+        let va = 0x7777_0000_0000u64;
+        note_fill(va, MADE_POOL, 4096);
+        note_fill(va, FILL_LEVELS, 1000);
+        note_fill(va, FILL_LEVELS, 24);
+        note_fill(va, XG_NO_TEXTURE, 0);
+        let r = fill_report(va);
+        assert!(r.contains("made from the game's description in the pool 1 times, 4096 bytes"), "{r}");
+        assert!(r.contains("levels converted from the pool 2 times, 1024 bytes"), "{r}");
+        assert!(r.contains("XG copies found no texture of ours"), "{r}");
+        assert!(!r.contains("XG rows copied"), "{r}");
+        assert!(fill_report(va + 0x100).contains("never made or filled by stream (nearest below: stream: texture 0x777700000000"));
+    }
+}
