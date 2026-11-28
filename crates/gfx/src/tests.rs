@@ -596,8 +596,11 @@ fn every_unwritten_slot_is_a_distinct_named_stop() {
     let mut seen: Vec<usize> = t.to_vec();
     seen.sort();
     seen.dedup();
-    // Two list slots share one answer (131 and 132).
-    assert_eq!(seen.len(), SLOTS - 1);
+    // Shared answers: 131 and 132 by name; 41/43 and 42/44 (root constant buffers bound as raw
+    // root shader-resource views, roots.rs) have identical bodies the linker may fold.
+    let shared: Vec<(usize, usize)> = (0..SLOTS).flat_map(|i| (i + 1..SLOTS).map(move |j| (i, j))).filter(|&(i, j)| t[i] == t[j]).collect();
+    assert!(shared.iter().all(|p| [(41, 43), (42, 44), (131, 132)].contains(p)), "list slots sharing a function: {shared:?}");
+    assert!(shared.contains(&(131, 132)));
     let d = unsafe { std::slice::from_raw_parts(table(Kind::Device), SLOTS) };
     assert_ne!(d[200], t[200]);
 }

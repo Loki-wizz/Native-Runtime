@@ -3,12 +3,19 @@
 //! Dispatch; thread pool; serialized thread pool; immediate). Callbacks are
 //! `fn(context, canceled)`. The game reaches it through the runtime interface
 //! 073b7dcb-1fcf-4030-94be-e3c9eb623428 (exe: slots read from the forwarders, A-05 inferred).
+//!
+//! PC form: thread-pool and serialized ports run on the Windows thread pool
+//! (`TrySubmitThreadpoolCallback`); a delayed callback on any port but a manual one waits on a
+//! thread-pool timer, then is submitted as if new (an immediate port runs it on the timer's
+//! thread at its due time). A manual port keeps its items, delayed ones too, until Dispatch.
 
 use super::c_void;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::FILETIME;
+use windows::Win32::System::Threading::{CloseThreadpoolTimer, CreateThreadpoolTimer, SetThreadpoolTimer, TrySubmitThreadpoolCallback, PTP_CALLBACK_INSTANCE, PTP_TIMER};
 
 type Callback = unsafe extern "system" fn(*mut c_void, bool);
 type Terminated = unsafe extern "system" fn(*mut c_void);
@@ -24,7 +31,7 @@ struct Port {
     mode: u32,
     items: Mutex<VecDeque<Item>>,
     ready: Condvar,
-    /// A serialized port's one worker is running.
+    /// A serialized port's drain is on the thread pool.
     worker: AtomicBool,
 }
 
@@ -34,7 +41,6 @@ pub(crate) struct Queue {
     terminated: AtomicBool,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 const MANUAL: u32 = 0;
 const THREAD_POOL: u32 = 1;
 const SERIALIZED: u32 = 2;
@@ -56,34 +62,85 @@ unsafe fn run(it: Item, canceled: bool) {
     (it.cb)(it.ctx as *mut c_void, canceled);
 }
 
+type Job = Box<dyn FnOnce() + Send>;
+
+unsafe extern "system" fn job(_: PTP_CALLBACK_INSTANCE, ctx: *mut c_void) {
+    Box::from_raw(ctx as *mut Job)()
+}
+
+unsafe extern "system" fn timer_job(_: PTP_CALLBACK_INSTANCE, ctx: *mut c_void, t: PTP_TIMER) {
+    CloseThreadpoolTimer(t);
+    Box::from_raw(ctx as *mut Job)()
+}
+
+/// Run `f` on the Windows thread pool.
+fn pool(f: impl FnOnce() + Send + 'static) {
+    let ctx = Box::into_raw(Box::new(Box::new(f) as Job)) as *mut c_void;
+    if unsafe { TrySubmitThreadpoolCallback(Some(job), Some(ctx), None) }.is_err() {
+        host::stop!("sys: the Windows thread pool refused a task queue callback");
+    }
+}
+
+/// Run `f` on the Windows thread pool at `due`.
+fn pool_at(due: Instant, f: impl FnOnce() + Send + 'static) {
+    let ctx = Box::into_raw(Box::new(Box::new(f) as Job)) as *mut c_void;
+    let Ok(t) = (unsafe { CreateThreadpoolTimer(Some(timer_job), Some(ctx), None) }) else {
+        host::stop!("sys: the Windows thread pool refused a timer for a delayed callback");
+    };
+    // Relative due time: negative, in 100 ns units.
+    let rel = -((due.saturating_duration_since(Instant::now()).as_nanos() / 100) as i64).max(1);
+    let ft = FILETIME { dwLowDateTime: rel as u32, dwHighDateTime: (rel >> 32) as u32 };
+    unsafe { SetThreadpoolTimer(t, Some(&ft), 0, None) };
+}
+
 /// Hand a callback to its port as the port's mode says.
 fn submit(q: &'static Queue, p: u32, it: Item) -> i32 {
     let Some(pt) = port(q, p) else { return E_INVALIDARG };
     if q.terminated.load(Ordering::Acquire) {
         return E_ABORT;
     }
-    match pt.mode {
-        IMMEDIATE if it.due.is_none() => unsafe { run(it, false) },
-        THREAD_POOL => {
-            // ponytail: a thread per callback; a pool if the counts show many.
-            std::thread::spawn(move || {
-                if let Some(d) = it.due {
-                    std::thread::sleep(d.saturating_duration_since(Instant::now()));
-                }
-                unsafe { run(it, q.terminated.load(Ordering::Acquire)) }
-            });
-        }
-        _ => {
+    match (pt.mode, it.due) {
+        (MANUAL, _) => {
             pt.items.lock().unwrap().push_back(it);
             pt.ready.notify_all();
-            if pt.mode == SERIALIZED && !pt.worker.swap(true, Ordering::AcqRel) {
-                std::thread::spawn(move || while !q.terminated.load(Ordering::Acquire) {
-                    dispatch_one(q, p, u32::MAX);
-                });
+        }
+        (_, Some(due)) => pool_at(due, move || {
+            let it = Item { due: None, ..it };
+            if submit(q, p, it) != S_OK {
+                // Terminated while it waited: told it was canceled, as a pending one is.
+                unsafe { run(it, true) }
+            }
+        }),
+        (IMMEDIATE, None) => unsafe { run(it, false) },
+        (THREAD_POOL, None) => pool(move || unsafe { run(it, false) }),
+        (mode, None) => {
+            debug_assert_eq!(mode, SERIALIZED);
+            // Serialized: one drain at a time on the pool, in submission order.
+            pt.items.lock().unwrap().push_back(it);
+            if !pt.worker.swap(true, Ordering::AcqRel) {
+                pool(move || drain(q, p));
             }
         }
     }
     S_OK
+}
+
+/// A serialized port's drain: run its callbacks in order until none is left.
+fn drain(q: &Queue, p: u32) {
+    let Some(pt) = port(q, p) else { return };
+    loop {
+        let next = pt.items.lock().unwrap().pop_front();
+        match next {
+            Some(it) => unsafe { run(it, false) },
+            None => {
+                pt.worker.store(false, Ordering::Release);
+                // One submitted after the pop and before the store found the worker busy.
+                if pt.items.lock().unwrap().is_empty() || pt.worker.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// Run one due callback from a port, waiting up to `timeout_ms` for one. True if one ran.
@@ -167,7 +224,7 @@ pub(crate) unsafe extern "system" fn terminate(_this: usize, q: usize, wait: boo
     if wait {
         done();
     } else {
-        std::thread::spawn(done);
+        pool(done);
     }
     S_OK
 }
@@ -225,6 +282,49 @@ mod tests {
             assert_eq!(RAN.load(Ordering::SeqCst), 115, "the pending one canceled");
             assert!(!dispatch(0, q, 0, 0));
             close(0, q);
+        }
+    }
+
+    static ORDER: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    unsafe extern "system" fn note(ctx: *mut c_void, canceled: bool) {
+        ORDER.lock().unwrap().push(if canceled { 1000 + ctx as usize } else { ctx as usize });
+    }
+
+    fn wait_for(n: usize) -> Vec<usize> {
+        let end = Instant::now() + Duration::from_secs(5);
+        while ORDER.lock().unwrap().len() < n && Instant::now() < end {
+            std::thread::yield_now();
+        }
+        ORDER.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn pool_ports_run_on_the_thread_pool_and_delays_run_on_every_port() {
+        let mut q = 0;
+        unsafe {
+            // Serialized work port: in order. Immediate completion port: delayed ones run too.
+            assert_eq!(create(0, SERIALIZED, IMMEDIATE, &mut q), S_OK);
+            for i in 1..=50 {
+                submit_callback(0, q, 0, i as *mut c_void, note);
+            }
+            assert_eq!(wait_for(50), (1..=50).collect::<Vec<_>>(), "a serialized port keeps order");
+            ORDER.lock().unwrap().clear();
+            submit_delayed(0, q, 1, 30, 7 as *mut c_void, note);
+            submit_delayed(0, q, 0, 10, 8 as *mut c_void, note);
+            assert_eq!(wait_for(2), vec![8, 7], "delayed callbacks run at their due time on both ports");
+            ORDER.lock().unwrap().clear();
+            let mut t = 0;
+            assert_eq!(create(0, THREAD_POOL, THREAD_POOL, &mut t), S_OK);
+            for i in 1..=20 {
+                submit_callback(0, t, i % 2, i as *mut c_void, note);
+            }
+            let mut v = wait_for(20);
+            v.sort();
+            assert_eq!(v, (1..=20).collect::<Vec<_>>());
+            ORDER.lock().unwrap().clear();
+            submit_delayed(0, t, 0, 200, 3 as *mut c_void, note);
+            assert_eq!(terminate(0, t, true, std::ptr::null_mut(), None), S_OK);
+            assert_eq!(wait_for(1), vec![1003], "a delayed one waiting at terminate is told it was canceled");
         }
     }
 }
