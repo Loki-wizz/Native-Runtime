@@ -1724,9 +1724,9 @@ fn set_heaps(list: *mut c_void) {
 /// three parts ride one train; then the default, with `=0` the raw-view form.
 pub(crate) fn real_constants() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    // Engine runs read a table's constant buffers through real constant-buffer views (xlate,
-    // VICTORY_PORT_CBV off).
-    *ON.get_or_init(|| std::env::var("VICTORY_REAL_CONSTANTS").as_deref() == Ok("1") || engine::on())
+    // Engine runs read a table's constant buffers through real constant-buffer views, but for a
+    // port-5 cache (engine.rs port_cbv): raw views of the title's bytes, on 16-byte lines.
+    *ON.get_or_init(|| std::env::var("VICTORY_REAL_CONSTANTS").as_deref() == Ok("1") || engine::on() && !engine::port_cbv())
 }
 
 /// The shader-visible sampler heap's GPU start and increment (engine user data for sampler
@@ -1861,6 +1861,7 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
     still_home(res, "a shader-resource view");
     let game = h.ptr;
     views::set_remainder(h.ptr, 0);
+    views::set_address(game, 0);
     let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
     views::set_facts(h.ptr, srv_facts(rd, unsafe { desc.as_ref() }));
     views::set_owner(h.ptr, res as usize);
@@ -1874,6 +1875,7 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
             }
             let b = (*desc).Anonymous.Buffer;
             let elem = srv_elem(&*desc);
+            views::set_address(game, pre(res).at.load(Relaxed) + b.FirstElement * elem);
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             // Engine runs: the title's own view (typed, structured or raw) where its start lies on
             // its element's line in the real buffer.
@@ -1902,6 +1904,7 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
     still_home(res, "an unordered-access view");
     let game = h.ptr;
     views::set_remainder(h.ptr, 0);
+    views::set_address(game, 0);
     let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
     views::set_facts(h.ptr, uav_facts(rd, unsafe { desc.as_ref() }));
     views::set_owner(h.ptr, res as usize);
@@ -1921,6 +1924,7 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
             }
             let b = (*desc).Anonymous.Buffer;
             let elem = uav_elem(&*desc);
+            views::set_address(game, pre(res).at.load(Relaxed) + b.FirstElement * elem);
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             if engine::on() {
                 if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0) {
@@ -2648,6 +2652,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
     VIEWS_AT.hit();
     let game = h.ptr;
     views::set_remainder(h.ptr, 0);
+    views::set_address(game, 0);
     let _shown = Shown(h.ptr);
     let h = dest(h);
     let dev = unsafe { typed::<ID3D12Device>(this) };
@@ -2659,7 +2664,17 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
         AtHome::Buffer(home) => {
             let b = unsafe { v.Anonymous.Buffer };
             let elem = srv_elem(&v);
-            let (first, n, rem) = raw_span(home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem), b.NumElements as u64 * elem);
+            let (off, left) = (home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem));
+            views::set_address(game, addr + b.FirstElement * elem);
+            if engine::on() {
+                if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0) {
+                    let (f, stride) = title_buffer_form(pc_format(v.Format), b.StructureByteStride);
+                    let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: f, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, StructureByteStride: stride, ..b } }, ..v };
+                    return viewcache::srv(dev, home.resource.as_raw(), Some(&d), h);
+                }
+                ENGINE_RAW_VIEWS.hit();
+            }
+            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
             set_view_remainder(game, rem);
             viewcache::srv(dev, home.resource.as_raw(), Some(&raw_srv(first, n)), h)
         }
@@ -2678,6 +2693,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
     UAVS_AT.hit();
     let game = h.ptr;
     views::set_remainder(h.ptr, 0);
+    views::set_address(game, 0);
     let _shown = Shown(h.ptr);
     let h = dest(h);
     let dev = unsafe { typed::<ID3D12Device>(this) };
@@ -2693,7 +2709,17 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
                 host::stop!("gfx: an unordered view at a GPU address with a counter");
             }
             let elem = uav_elem(&v);
-            let (first, n, rem) = raw_span(home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem), b.NumElements as u64 * elem);
+            let (off, left) = (home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem));
+            views::set_address(game, addr + b.FirstElement * elem);
+            if engine::on() {
+                if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0) {
+                    let (f, stride) = title_buffer_form(pc_format(v.Format), b.StructureByteStride);
+                    let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: f, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, StructureByteStride: stride, ..b } }, ..v };
+                    return viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&d), h);
+                }
+                ENGINE_RAW_VIEWS.hit();
+            }
+            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
             set_view_remainder(game, rem);
             viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&raw_uav(first, n)), h)
         }
@@ -3204,6 +3230,7 @@ fn pc_format(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> windows:
 }
 
 /// A buffer view's element bytes (raw 4, structured its stride, typed its format's).
+static TWIN_TYPED: host::Counter = host::Counter::new("gfx: port-5 buffer views in typed or structured form (their raw twin is the same view)");
 static ENGINE_RAW_VIEWS: host::Counter = host::Counter::new("gfx: engine-run buffer views made raw (their start off their element's line in the real buffer: the program reads them wrong)");
 
 /// The first element of the title's buffer view at byte `off` of a real buffer with `left` bytes
@@ -3223,6 +3250,12 @@ fn title_buffer_form(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, str
 static BOTH_FORM: host::Counter = host::Counter::new("gfx: engine-run buffer views with both a format and a stride (typed where the stride is the format's size, else structured)");
 
 fn title_first(off: u64, left: u64, elem: u64, n: u32, raw: bool) -> Option<u64> {
+    if !raw && !cfg!(test) && engine::port_cbv() {
+        // ponytail: port 5 maps a slot's raw twin to its own view; a typed or structured buffer
+        // view read as raw bytes through its twin needs a raw view of its own (a host slot per
+        // such game slot): counted until a run shows how many.
+        TWIN_TYPED.hit();
+    }
     let line = if raw { 16 } else { elem.max(1) };
     (off % line == 0 && n as u64 * elem <= left).then(|| off / elem.max(1))
 }
@@ -4016,6 +4049,7 @@ fn draw_constants(list: *mut c_void, s2: u32, v0_bias: u32) {
     }
 }
 
+static DISPATCH_PARTS: host::Counter = host::Counter::new("gfx: engine dispatch parts past the first (dispatches of more than 65,535 groups in x)");
 static ENGINE_NO_LAYOUT: host::Counter = host::Counter::new("gfx: engine-run draws with a pipeline not made from engine programs (its root arguments not set)");
 static ENGINE_ROOT_CBVS_OFF256: host::Counter = host::Counter::new("gfx: engine root constant buffers off the 256-byte line (not set)");
 
@@ -4169,8 +4203,24 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
         return;
     }
     label(this, true);
+    // Engine runs: the console dispatches any number of groups in x, the PC at most 65,535: a
+    // larger dispatch runs in parts, each told its first group (UserKind::GroupBase).
     if engine::on() {
-        engine_apply(this, true);
+        let mut base = 0;
+        loop {
+            let n = (x - base).min(65535);
+            pre(this).ceng.lock().unwrap().group_base = base;
+            engine_apply(this, true);
+            unsafe {
+                let (v, r) = pc::<List>(this);
+                (v.Dispatch)(r, n, y, z)
+            }
+            base += n;
+            if base >= x {
+                return;
+            }
+            DISPATCH_PARTS.hit();
+        }
     }
     unsafe {
         let (v, r) = pc::<List>(this);
