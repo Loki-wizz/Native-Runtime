@@ -259,6 +259,10 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let sod = D3D12_STATE_OBJECT_DESC { Type: D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, NumSubobjects: 1, pSubobjects: subs.as_ptr() };
     assert_eq!(call!(dev, 101, fn(*const D3D12_STATE_OBJECT_DESC, *const GUID, *mut P) -> HRESULT, &sod, &NO_IID, &mut so), E_FAIL);
     assert!(so.is_null());
+    // Device slot 55 (a pipeline variant) gives no pipeline, so the game makes it whole.
+    let mut var: P = 1 as P;
+    assert_eq!(call!(dev, 55, fn(P, u32, *const c_void, *const GUID, *mut P) -> HRESULT, std::ptr::null_mut(), 0, std::ptr::null(), &NO_IID, &mut var), E_FAIL);
+    assert!(var.is_null());
     // A depth-stencil surface the game also writes (format 19 with both flags): the UAV flag is
     // dropped at creation, and a view for writing on it is counted, named and made null.
     let ds = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G8X24_TYPELESS,

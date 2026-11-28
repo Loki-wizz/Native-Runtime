@@ -824,6 +824,7 @@ fn build(k: usize) -> Box<[usize]> {
             (49, dev_config_knob as *const () as usize),
             (119, dev_removed_dump as *const () as usize),
             (101, dev_create_state_object as *const () as usize),
+            (55, dev_pipeline_variant as *const () as usize),
         ],
         Kind::Queue => &[
             (16, queue_signal as *const () as usize),
@@ -4208,6 +4209,24 @@ unsafe extern "system" fn dev_create_state_object(_this: *mut c_void, desc: *con
         parts.push(format!("{groups} hit groups"));
     }
     host::log!("gfx: a ray-tracing pipeline (state object type {ty}, {n} subobjects: {}) answered failed: its libraries are not converted", parts.join("; "));
+    if !out.is_null() {
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    E_FAIL
+}
+
+static VARIANTS: host::Counter = host::Counter::new("gfx: pipeline variants by override records (device slot 55: answered with none; the game makes each one whole through slot 86)");
+
+/// Device slot 55: (device, base pipeline, record count, records, riid, out), the game's cache
+/// of a pipeline made again with other depth-stencil, rasterizer or blend state (records of
+/// 0x14c bytes). Answered with no pipeline: lane X read that the game then makes the variant in
+/// full through slot 86, which gfx answers, so the picture is the same and only the creation
+/// count differs.
+// ponytail: no variant from records; build it from the base pipeline's description and the
+// records if pipeline creation time shows in the frame.
+unsafe extern "system" fn dev_pipeline_variant(_this: *mut c_void, _base: *mut c_void, _count: u32, _records: *const c_void, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let _ours = crate::ours();
+    VARIANTS.hit();
     if !out.is_null() {
         unsafe { *out = std::ptr::null_mut() };
     }
