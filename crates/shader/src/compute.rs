@@ -1083,7 +1083,11 @@ pub(super) fn image_store(c: &mut Ctx, i: &Inst, tex: &str, a: &[String], dmask:
     for ch in 0..4 {
         if dmask >> ch & 1 == 1 {
             // D16: two elements per VGPR, the low half first.
-            let r = c.src(256 + i.f(47, 40) + if d16 { k / 2 } else { k }, None)?;
+            // The low element reads only the low half (a register with only it written is fine).
+            c.low_ok = d16 && k % 2 == 0;
+            let r = c.src(256 + i.f(47, 40) + if d16 { k / 2 } else { k }, None);
+            c.low_ok = false;
+            let r = r?;
             comp.push(if d16 { format!("(({r} >> {}u) & 0xffffu)", 16 * (k % 2)) } else { r });
             k += 1;
         } else {

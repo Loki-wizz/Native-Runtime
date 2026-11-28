@@ -428,6 +428,9 @@ pub(super) fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], 
                     }
                 };
                 let s0 = snap(c);
+                // Lane G: what is written is part of the state each arm starts from (a register
+                // the then arm makes a descriptor is still the entry's data in the else arm).
+                let w0 = c.written_s.clone();
                 c.depth += 1;
                 // A wave test proven never to skip is `if (true)`: every thread takes it together.
                 let lane = !matches!(test, Test::Uniform(_)) && !(c.never_skip && matches!(test, Test::Wave(_)));
@@ -435,19 +438,33 @@ pub(super) fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], 
                 let hk = compute::enter_if(c, test);
                 writeln!(c.body, "    if ({e}) {{").unwrap();
                 let u0 = c.uni.clone();
-                let w0 = c.written_s.clone();
+                if stage == NGG {
+                    mesh::arm(c, test, true);
+                }
                 let r1 = tnodes(c, code, then, frames, stage, weights_ok, conds)?;
+                if stage == NGG {
+                    mesh::arm_done(c, test, true);
+                }
                 let s1 = snap(c);
                 restore(c, &s0);
-                // Lane H: a register the then part made a mask or a descriptor holds its number
-                // again on the else path (restore brings back neither written_s).
-                c.written_s.extend(w0.iter().copied());
+                let w1 = std::mem::replace(&mut c.written_s, w0);
+                if stage == NGG {
+                    mesh::arm(c, test, false);
+                }
                 let u1 = std::mem::replace(&mut c.uni, u0);
                 writeln!(c.body, "    }} else {{").unwrap();
                 compute::else_part(c);
                 let r2 = tnodes(c, code, els, frames, stage, weights_ok, conds)?;
+                if stage == NGG {
+                    mesh::arm_done(c, test, false);
+                }
                 c.uni = c.uni.intersection(&u1).copied().collect();
                 let s2 = snap(c);
+                match (r1, r2) {
+                    (true, true) => c.written_s.extend(w1),
+                    (true, false) => c.written_s = w1,
+                    _ => {}
+                }
                 writeln!(c.body, "    }}").unwrap();
                 c.depth -= 1;
                 c.lane_depth -= lane as u32;

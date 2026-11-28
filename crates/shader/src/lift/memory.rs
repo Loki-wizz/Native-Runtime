@@ -345,7 +345,11 @@ pub(super) fn mtbuf(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let (comps, float): (u32, bool) = match dfmt {
         1 | 5 => (1, dfmt == 1),
         14 => (2, true),
+        24 => (2, true),
+        27 => (2, false),
+        50 => (4, true),
         56 => (4, true),
+        60 => (4, false),
         71 => (4, true),
         20 | 22 => (1, dfmt == 22),
         29 => (2, true),
@@ -357,6 +361,15 @@ pub(super) fn mtbuf(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let comp = |k: u32| -> String {
         match dfmt {
             1 | 14 | 56 => format!("asuint((float)((w0_ >> {}u) & 0xffu) / 255.0f)", 8 * k),
+            // 16_16_SNORM: x the low half, y the high; -32768 and -32767 both read -1 (as D3D).
+            24 => format!("asuint(max((float)(asint(w0_ << {}u) >> 16) / 32767.0f, -1.0f))", 16 - 16 * k),
+            27 => format!("((w0_ >> {}u) & 0xffffu)", 16 * k),
+            60 => format!("((w0_ >> {}u) & 0xffu)", 8 * k),
+            // 2_10_10_10_UNORM: the names list components from the most significant (36 and 43
+            // are the two orders of the 10/11-bit floats), so x is bits 9:0 and w bits 31:30
+            // (inferred; R10G10B10A2).
+            50 if k < 3 => format!("asuint((float)((w0_ >> {}u) & 0x3ffu) / 1023.0f)", 10 * k),
+            50 => "asuint((float)(w0_ >> 30u) / 3.0f)".to_string(),
             5 => "(w0_ & 0xffu)".to_string(),
             71 => format!("asuint(f16tof32(w{}_ >> {}u))", k / 2, 16 * (k % 2)),
             29 => format!("asuint(f16tof32(w0_ >> {}u))", 16 * k),
@@ -364,12 +377,35 @@ pub(super) fn mtbuf(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             _ => format!("w{k}_"),
         }
     };
+    // Dwords the element needs: 1 for formats up to 4 bytes, else one per 32-bit component
+    // (16_16_16_16 is two).
+    let words = match dfmt {
+        71 | 64 => 2,
+        74 => 3,
+        77 => 4,
+        _ => 1,
+    };
+    // Lane G: through a buffer view from a user table or the view heap.
+    if let Some(open) = views::tbuffer(c, i, srsrc, words)? {
+        c.body.push_str(&open);
+        let one = if float { "0x3f800000u" } else { "1u" };
+        for k in 0..n {
+            let d = c.vdst(vdata + k);
+            let v = if k < comps { comp(k) } else if k == 3 { one.to_string() } else { "0u".to_string() };
+            writeln!(c.body, "      {d} = in_ ? {v} : 0u;").unwrap();
+        }
+        writeln!(c.body, "    }}").unwrap();
+        return Ok(());
+    }
     let Some(Sym::VbDesc(slot, 0)) = c.sym.get(&srsrc).copied() else {
         return refuse(format!("{name} through s{srsrc}, not a vertex-buffer slot"));
     };
     c.vslots.insert(slot);
     if !idxen {
         return refuse(format!("{name} from a vertex buffer without an index"));
+    }
+    if !offen && soff == 0x7d && !c.fetches.contains(&(slot, off12, dfmt)) {
+        c.fetches.push((slot, off12, dfmt));
     }
     let idx = c.src(256 + vaddr, None)?;
     let mut off = format!("{off12}u");
@@ -379,14 +415,6 @@ pub(super) fn mtbuf(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     if soff != 0x7d {
         off = format!("{off} + {}", c.src(soff, None)?);
     }
-    // Dwords the element needs: 1 for formats up to 4 bytes, else one per 32-bit component
-    // (16_16_16_16 is two).
-    let words = match dfmt {
-        71 | 64 => 2,
-        74 => 3,
-        77 => 4,
-        _ => 1,
-    };
     let mut loads = String::new();
     for k in 0..words {
         write!(loads, " w{k}_ = vb_bytes(b_, a_ + {}u);", 4 * k).unwrap();

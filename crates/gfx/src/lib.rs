@@ -26,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW,
 mod draw;
 mod viewcache;
 mod indirect;
+mod pipelib;
 mod present;
 mod programs;
 mod roots;

@@ -22,6 +22,8 @@ fn main() {
         Some("ps-attrs") if args.len() == 3 => ps_attrs(&args[2]),
         Some("sgpr-inputs") => sgpr_inputs(),
         Some("structure") if args.len() >= 3 => structure(&args[2..]),
+        Some("fssm-dump") if args.len() >= 3 => fssm_dump(&args[2..]),
+        Some("fssm-check") => fssm_check(),
         _ => Err("usage: shader-tool extract | census <out.md> | dis <key> | lift <out.md> | ps-inputs <out.md>".into()),
     };
     if let Err(e) = r {
@@ -734,7 +736,7 @@ fn lift(out: &str) -> Result<(), String> {
                             // anisotropy, border, mip bias, min lod, max lod) and per root constant
                             // (b, register = root parameter index, space, dwords, the register its own root signature names). gfx reads it beside the DXIL.
                             let bind = dir.join("dxil").join(format!("{key}.bind"));
-                            if l.statics.is_empty() && l.root_constants.is_empty() {
+                            if l.statics.is_empty() && l.root_constants.is_empty() && l.fetches.is_empty() {
                                 let _ = std::fs::remove_file(&bind);
                             } else {
                                 let mut t = String::new();
@@ -744,6 +746,11 @@ fn lift(out: &str) -> Result<(), String> {
                                 for (r, n, i) in &l.root_constants {
                                     t.push_str(&format!("b\t{i}\t{}\t{n}\t{r}\n", shader::lift::ROOT_CONSTANT_SPACE));
                                 }
+                                // Per vertex fetch at a fixed place: f, input slot, byte offset, data format.
+                                for (s, o, f) in &l.fetches {
+                                    t.push_str(&["f".to_string(), s.to_string(), o.to_string(), f.to_string()].join(&char::from(9).to_string()));
+                                    t.push('\n');
+                                }
                                 std::fs::write(&bind, t).map_err(|e| e.to_string())?;
                             }
                         }
@@ -751,6 +758,12 @@ fn lift(out: &str) -> Result<(), String> {
                     });
                     if trace {
                         eprintln!("end {key} {} {}", t0.elapsed().as_millis(), match &r { Ok(_) => "ok".to_string(), Err(e) => e.chars().take(60).collect() });
+                    }
+                    // A refused program keeps no DXIL from an earlier conversion (another form).
+                    if (only.is_none() || std::env::var_os("LIFT_WRITE").is_some()) && r.is_err() {
+                        for ext in ["dxil", "bind"] {
+                            let _ = std::fs::remove_file(dir.join("dxil").join(format!("{key}.{ext}")));
+                        }
                     }
                     results.lock().unwrap().push((k, r));
                 }
@@ -886,4 +899,118 @@ fn rows(key: &str, stage: u32, r: &Result<bool, String>) -> String {
         None => (e, String::new()),
     };
     e.split(shader::lift::ALSO).map(|x| format!("{key}\t{stage}\t{x}\t{tree}\n")).collect()
+}
+
+/// The FSSM record of each key's container (stage by the program's slot): wave size, root rows,
+/// used rows, register counts, the pixel enable word and inputs.
+fn fssm_dump(keys: &[String]) -> Result<(), String> {
+    let cache = host::paths::cache_dir().join("shader");
+    let index = std::fs::read_to_string(cache.join("index.tsv")).map_err(|e| e.to_string())?;
+    for k in keys {
+        let Some(f) = index.lines().map(|l| l.split(char::from(9)).collect::<Vec<_>>()).find(|f| f[0] == k.as_str()) else {
+            println!("{k}: not in index");
+            continue;
+        };
+        let which = match f[2] { "0" => 5, "1" => 4, "2" => 8, "7" => 11, _ => 99 };
+        let Ok(d) = std::fs::read(cache.join("containers").join(format!("{}.dxbc", f[6]))) else {
+            println!("{k}: no container");
+            continue;
+        };
+        let Some(m) = shader::container::fssm(&d) else {
+            println!("{k}: no FSSM");
+            continue;
+        };
+        match shader::fssm::stage(&m, which) {
+            None => println!("{k}: no record for slot {which}"),
+            Some(s) => {
+                println!("{k} stage {} wave32 {} vgprs {} sgprs {} ena {:?}", f[2], s.wave32, s.vgprs, s.sgprs, s.ps_ena.map(|x| format!("{x:#x}")));
+                if let Ok(tag) = Sites::load(&host::paths::sites_dir().join("shader.pack.txt")).and_then(|x| x.get("priv_tag")) {
+                    let env = shader::lift::Env::from_container(&d, tag as u16);
+                    println!("  psv {:?} pos_read {:?}", env.psv_inputs.iter().flatten().map(|x| (x.kind, x.interpolation)).collect::<Vec<_>>(), env.pos_read);
+                    if let Some(rs) = env.rootsig {
+                        for (n, x) in rs.params.iter().enumerate() {
+                            println!("  param {n} {x:?}");
+                        }
+                    }
+                }
+                if let Ok(b) = std::fs::read(shader::programs_dir().join(format!("{k}.prog"))) {
+                    if let Ok(pr) = store::Program::from_bytes(&b) {
+                        println!("  layout constants {:?}", shader::layout::parse(&pr.layout).constants);
+                    }
+                }
+                for r in &s.roots {
+                    println!("  root {r:?}");
+                }
+                for u in &s.used {
+                    println!("  used {u:?}");
+                }
+                for i in &s.ps_inputs {
+                    println!("  ps in {i:?}");
+                }
+                for i in &s.vs_inputs {
+                    println!("  vs in {i:?}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The program blob's root rows against the root signature: for each row kind, whether its first
+/// user register is the one the parameter sizes give (base + the sizes of the parameters before
+/// it: a table one, root constants one per dword, a root descriptor two; then the heap bases).
+fn fssm_check() -> Result<(), String> {
+    use shader::rootsig::Param;
+    let cache = host::paths::cache_dir().join("shader");
+    let tag = Sites::load(&host::paths::sites_dir().join("shader.pack.txt"))?.get("priv_tag")? as u16;
+    let index = std::fs::read_to_string(cache.join("index.tsv")).map_err(|e| e.to_string())?;
+    let mut tally: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut odd = Vec::new();
+    for l in index.lines().skip(1) {
+        let f: Vec<&str> = l.split(char::from(9)).collect();
+        let (which, st) = match f[2] { "0" => (5, 0), "1" => (4, 1), "2" => (8, 2), "7" => (11, 7), _ => continue };
+        let Ok(d) = std::fs::read(cache.join("containers").join(format!("{}.dxbc", f[6]))) else { continue };
+        let Some(s) = shader::container::fssm(&d).and_then(|m| shader::fssm::stage(&m, which)) else {
+            *tally.entry(format!("s{st} no record")).or_default() += 1;
+            continue;
+        };
+        if which == 5 {
+            let env = shader::lift::Env::from_container(&d, tag);
+            let kinds: std::collections::BTreeSet<u32> = env.psv_inputs.iter().flatten().map(|x| x.kind as u32).collect();
+            let code = std::fs::read(shader::programs_dir().join(format!("{}.prog", f[0]))).ok().and_then(|b| store::Program::from_bytes(&b).ok()).and_then(|p| shader::isa::decode(&p.code).ok());
+            let interp = code.as_ref().map(|c| c.iter().any(|i| i.name().is_some_and(|n| n.starts_with("v_interp"))));
+            let top = code.as_ref().and_then(|c| shader::psin::inputs_read(c).into_iter().max());
+            *tally.entry(format!("ena {:?} pos_read {:?} kinds {kinds:?} interp {interp:?} highest input v{top:?}", s.ps_ena.map(|x| format!("{x:#x}")), env.pos_read)).or_default() += 1;
+        }
+        let Some(rs) = shader::lift::Env::from_container(&d, tag).rootsig else { continue };
+        let base = shader::layout::table_base(st).unwrap();
+        let size = |x: &Param| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 };
+        let first = |idx: usize| rs.params[..idx.min(rs.params.len())].iter().map(size).sum::<u32>();
+        let heaps = (rs.flags & 0x400 != 0) as u32 + (rs.flags & 0x800 != 0) as u32;
+        for r in &s.roots {
+            let want = match r.kind {
+                5 => Some(base + first(rs.params.len()) + heaps),
+                4 => None,
+                _ => Some(base + first(r.slot as usize)),
+            };
+            let kind_ok = match (r.kind, rs.params.get(r.slot as usize)) {
+                (0, Some(Param::Constants { reg, num })) => *reg == r.base_register && *num == r.count,
+                (0, _) => false,
+                _ => true,
+            };
+            let ok = want.map_or(true, |w| w == r.first) && kind_ok;
+            let delta = want.map(|w| r.first as i64 - w as i64);
+            *tally.entry(if ok { format!("s{st} kind {} agrees", r.kind) } else { format!("s{st} kind {} differs by {delta:?} (heaps {heaps}, slot {}, count {})", r.kind, r.slot, r.count) }).or_default() += 1;
+            if !ok && odd.len() < 40 {
+                odd.push(format!("{} s{st} {r:?} want {want:?} params {}", f[0], rs.params.len()));
+            }
+        }
+    }
+    for (k, n) in &tally {
+        println!("{k}	{n}");
+    }
+    for o in &odd {
+        println!("{o}");
+    }
+    Ok(())
 }
