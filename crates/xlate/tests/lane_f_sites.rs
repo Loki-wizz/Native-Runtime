@@ -123,7 +123,7 @@ fn plan_fixed_rule_sites() {
                     if std::env::var_os("XLATE_PLAN_WHY").is_some() {
                         println!("  {hash} {:#x}: {w}  # {}", s.lane_loop.0, path.file_stem().unwrap().to_string_lossy());
                     }
-                    let kind = if w.contains(" read by ") { "a register read after the walk with no role".to_string() } else { w };
+                    let kind = if w.contains(" read by ") { "a register read after the walk with no role".to_string() } else { w.split(" (").next().unwrap().to_string() };
                     *why.entry(kind).or_default() += 1
                 }
             }
@@ -140,6 +140,7 @@ fn plan_fixed_rule_sites() {
             if let Some(h) = p.hit { l += &format!(" hit=v{h}"); }
             if let Some(f) = p.far { l += &format!(" far=v{f}"); }
             if !p.zero.is_empty() { l += &format!(" zero={}", reg('s', &p.zero)); }
+            if let Some(d) = p.kind { l += &format!(" kind=v{d}"); }
             if !p.vzero.is_empty() { l += &format!(" vzero={}", reg('v', &p.vzero)); }
             lines += &format!("{l}  # {name}\n");
         }
@@ -170,4 +171,16 @@ fn plan_fixed_rule_sites() {
     for b in &bad {
         println!("  {b}");
     }
+}
+
+/// Lane F: XLATE_DUMP=<container path>: its compute program's listing, written to `<path>.txt`.
+#[test]
+fn dump_listing() {
+    let Ok(path) = std::env::var("XLATE_DUMP") else { return };
+    let bytes = std::fs::read(&path).unwrap();
+    let c = xlate::Container::parse(&bytes).unwrap();
+    let dxil = c.part(xlate::FourCC::DXIL).or(c.part(xlate::FourCC::ACCC)).unwrap();
+    let native = xlate::native_programs(dxil.data).unwrap().into_iter().find(|p| matches!(p.stage, xlate::HwStage::Cs)).unwrap();
+    let text: String = xlate::gfx10::decode(&native.code).unwrap().iter().map(|i| format!("{:8x}  {}\n", i.offset, i.text(native.wave64))).collect();
+    std::fs::write(format!("{path}.txt"), text).unwrap();
 }

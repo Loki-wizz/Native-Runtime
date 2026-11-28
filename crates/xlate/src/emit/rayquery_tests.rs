@@ -855,7 +855,7 @@ fn the_title_s_instance_mask_leaves_out_the_instances_it_would_not_enter_on_the_
 fn query_pseudo(data: u32, addr: &[u32]) -> Vec<u32> {
     let (op, extra) = (0xF3u32, addr.len() - 1);
     let nsa = extra.div_ceil(4) as u32;
-    let mut w = vec![0xF000_0000 | (op & 0x7F) << 18 | (op >> 7) | nsa << 1 | 0x7 << 8 | 1 << 15, addr[0] | data << 8];
+    let mut w = vec![0xF000_0000 | (op & 0x7F) << 18 | (op >> 7) | nsa << 1 | 0xF << 8 | 1 << 15, addr[0] | data << 8];
     for chunk in addr[1..].chunks(4) {
         w.push(chunk.iter().enumerate().map(|(k, &a)| a << (8 * k)).sum());
     }
@@ -863,8 +863,8 @@ fn query_pseudo(data: u32, addr: &[u32]) -> Vec<u32> {
 }
 
 /// Records as [`program`] loads them; then [the structure's address (v43-v44), origin (v4-v6),
-/// direction (v7-v9), tmin 0 (v40), extent (v3), mask 0xFF << 24 (v41), far in 10000 (v42)]
-/// and the three results stored at the thread's record.
+/// direction (v7-v9), tmin 0 (v40), extent (v3), mask 0xFF << 24 (v41), far in 10000 (v42),
+/// kind in 0 (v40)] and the four results stored at the thread's record.
 fn program_query() -> Vec<u32> {
     let mut w = program()[..13].to_vec();
     w.extend(s_mov_lit(24, TLAS_AT as u32));
@@ -876,14 +876,14 @@ fn program_query() -> Vec<u32> {
     w.push(10000f32.to_bits());
     w.push(v_mov(43, 24));
     w.push(v_mov(44, 25));
-    w.extend(query_pseudo(45, &[43, 44, 4, 5, 6, 7, 8, 9, 40, 3, 41, 42]));
+    w.extend(query_pseudo(45, &[43, 44, 4, 5, 6, 7, 8, 9, 40, 3, 41, 42, 40]));
     w.extend(store4(45, 0));
     w.push(0xBF81_0000); // s_endpgm
     w
 }
 
-/// Per thread (t, hit, far) for `scene`, rays as [`rays`] aims them.
-fn query_walk(scene: &Scene) -> Option<Vec<[u32; 3]>> {
+/// Per thread (t, hit, far, kind) for `scene`, rays as [`rays`] aims them.
+fn query_walk(scene: &Scene) -> Option<Vec<[u32; 4]>> {
     let (_, rays) = rays(scene);
     let mut records = vec![0u32; (THREADS * 16) as usize];
     for (t, r) in rays.iter().enumerate() {
@@ -921,7 +921,7 @@ fn query_walk(scene: &Scene) -> Option<Vec<[u32; 3]>> {
             },
         )
         .expect("dispatch");
-    Some((0..THREADS as usize).map(|t| [out[0][16 * t], out[0][16 * t + 1], out[0][16 * t + 2]]).collect())
+    Some((0..THREADS as usize).map(|t| [out[0][16 * t], out[0][16 * t + 1], out[0][16 * t + 2], out[0][16 * t + 3]]).collect())
 }
 
 #[test]
@@ -944,15 +944,16 @@ fn a_walk_query_keeps_facing_non_opaque_hits_as_far_on_warp() {
         return;
     };
     let f = f32::from_bits;
-    // The wall alone: hit at 3 past each aimed ray's origin (z -3 .. 5 is 8), far unchanged.
+    // The wall alone: hit at 3 past each aimed ray's origin (z -3 .. 5 is 8), far unchanged;
+    // wound clockwise as the ray sees it, D3D's front: kind 0xFE (0, the kind in, on a miss).
     for (t, aim) in aims.iter().enumerate() {
         let r = alone[t];
         match aim {
-            Some(_) => assert!(r[1] == 1 && (f(r[0]) - (5.0 - rays[t].origin[2])).abs() < 1e-4 && f(r[2]) == 10000.0, "thread {t} alone: {r:x?}"),
-            None => assert!(r[1] == 0 && f(r[0]) == 100.0 && f(r[2]) == 10000.0, "thread {t} misses: {r:x?}"),
+            Some(_) => assert!(r[1] == 1 && (f(r[0]) - (5.0 - rays[t].origin[2])).abs() < 1e-4 && f(r[2]) == 10000.0 && r[3] == 0xFE, "thread {t} alone: {r:x?}"),
+            None => assert!(r[1] == 0 && f(r[0]) == 100.0 && f(r[2]) == 10000.0 && r[3] == 0, "thread {t} misses: {r:x?}"),
         }
     }
-    let both: Vec<Vec<[u32; 3]>> = [false, true].iter().map(|&ccw| query_walk(&scene(Some(ccw))).unwrap()).collect();
+    let both: Vec<Vec<[u32; 4]>> = [false, true].iter().map(|&ccw| query_walk(&scene(Some(ccw))).unwrap()).collect();
     let mut kept = [0usize; 2];
     let mut n = 0;
     for (t, aim) in aims.iter().enumerate() {
@@ -966,8 +967,9 @@ fn a_walk_query_keeps_facing_non_opaque_hits_as_far_on_warp() {
             assert_eq!(r[1], 1, "thread {t} winding {w}: a hit");
             if (f(r[0]) - wall_t).abs() < 1e-4 && (f(r[2]) - near_t).abs() < 1e-4 {
                 kept[w] += 1; // the near triangle faced the ray: far, the wall committed
+                assert_eq!(r[3], 0xFE, "thread {t} winding {w}: the wall's kind");
             } else {
-                assert!((f(r[0]) - near_t).abs() < 1e-4 && f(r[2]) == 10000.0, "thread {t} winding {w}: {r:x?}");
+                assert!((f(r[0]) - near_t).abs() < 1e-4 && f(r[2]) == 10000.0 && r[3] == 0xFF, "thread {t} winding {w}: {r:x?}");
             }
         }
     }
