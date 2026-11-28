@@ -20,18 +20,43 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// The console's descriptor record (X-241): game slots are this far apart.
 pub(crate) const RECORD: usize = 32;
 /// The host heap's slots: what the card allows a shader-visible view heap (OPTIONS19), at most
-/// 2^21 (the engine slot table's reach); 1,000,000 (the tier's guaranteed floor) where the card
-/// does not say. The game's ring alone takes most of 1,000,000, so at that size the game's
-/// other slots share what is left with gfx's own views (gate5i ran out).
+/// The host heap's slots: what the card allows a shader-visible view heap (OPTIONS19), at most
+/// 2^21 (the engine slot table's reach); where the card does not say, the largest the driver
+/// makes, tried from 2^21 down to 1,000,000 (the tier's guaranteed floor). The game's ring alone
+/// takes most of 1,000,000, so at that size the game's other slots share what is left with gfx's
+/// own views (gate5i ran out). Sized once, on the device the first caller has (the remainder
+/// table at device creation, before gfx's device is registered).
 pub(crate) fn host_slots() -> u32 {
+    host_slots_on(None)
+}
+
+pub(crate) fn host_slots_on(dev: Option<&ID3D12Device>) -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| {
+        let held = crate::device();
+        let Some(dev) = dev.or(held.as_ref()) else {
+            host::log!("gfx: the host view heap sized with no device (1,000,000)");
+            return 1_000_000;
+        };
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
-        let max = crate::device()
-            .filter(|d| unsafe { d.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &mut o as *mut _ as *mut _, std::mem::size_of_val(&o) as u32) }.is_ok())
-            .map_or(0, |_| o.MaxViewDescriptorHeapSize);
-        let n = max.clamp(1_000_000, 1 << 21);
-        host::log!("gfx: the card allows a view heap of {max} slots (0: not said); host heap of {n}");
+        let said = unsafe { dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &mut o as *mut _ as *mut _, std::mem::size_of_val(&o) as u32) }.is_ok();
+        let max = if said { o.MaxViewDescriptorHeapSize } else { 0 };
+        let n = if max != 0 {
+            max.clamp(1_000_000, 1 << 21)
+        } else {
+            [1u32 << 21, 1_310_720, 1 << 20, 1_000_000]
+                .into_iter()
+                .find(|&n| {
+                    let d = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: n, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
+                    let made = n == 1_000_000 || unsafe { dev.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&d) }.is_ok();
+                    if !made {
+                        host::log!("gfx: a view heap of {n} slots refused by the driver");
+                    }
+                    made
+                })
+                .unwrap()
+        };
+        host::log!("gfx: the card allows a view heap of {max} slots (OPTIONS19 {}; 0: not said); host heap of {n}", if said { "answered" } else { "not supported" });
         n
     })
 }
@@ -71,6 +96,7 @@ pub(crate) fn get() -> Option<&'static Views> {
 
 /// Make the host heap for the game's view table at `base` with `slots` game slots.
 pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::core::Result<&'static Views> {
+    host_slots_on(Some(dev));
     let d = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: host_slots(), Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
     let host: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&d) }?;
     mem::ledger::descriptors("gfx: the view table's heap", &host);
@@ -355,6 +381,7 @@ static REMAINDERS: OnceLock<Remainders> = OnceLock::new();
 
 /// Make the remainder table (one u32 per host slot, in processor-written card memory).
 pub(crate) fn make_remainders(dev: &ID3D12Device) -> windows::core::Result<()> {
+    host_slots_on(Some(dev));
     let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: host_slots() as u64 * 4, Height: 1, DepthOrArraySize: 1, MipLevels: 1,

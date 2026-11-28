@@ -319,10 +319,10 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     unsafe { views::copy_record(table + 7 * 32, ring - table, table, 0) };
     call!(dev, 24, fn(u32, usize, usize, u32), 2, ring + 32, table + 7 * 32, 0);
     call!(dev, 17, fn(*const (u64, u32), usize), std::ptr::null(), table + 9 * 32);
-    assert_eq!(host_slot_of((ring - table) / 32), Some(1_000_000 - 262_144));
+    assert_eq!(host_slot_of((ring - table) / 32), Some(views::host_slots() - 262_144));
     // The slot table (t2 space 900): ring slots and written persistent slots give their host slot,
     // a slot never written gives u32::MAX.
-    assert_eq!(views::slot_table_entry((ring - table) / 32), 1_000_000 - 262_144);
+    assert_eq!(views::slot_table_entry((ring - table) / 32), views::host_slots() - 262_144);
     assert_eq!(views::slot_table_entry(7), host_slot_of(7).unwrap());
     assert_eq!(views::slot_table_entry(100), u32::MAX);
     // A root signature with one two-view table, bound from the ring.
@@ -1143,9 +1143,13 @@ fn engine_buffer_views_keep_the_titles_form_on_their_line() {
     assert_eq!(title_first(48, 1000, 24, 10, false), Some(2));
     assert_eq!(title_first(40, 1000, 24, 10, false), None);
     assert_eq!(title_first(48, 200, 24, 10, false), None);
-    // raw: 16-byte line, first element in 4-byte units
+    // raw: the exact start (engine programs add no remainder), first element in 4-byte units
     assert_eq!(title_first(32, u64::MAX, 4, 8, true), Some(8));
-    assert_eq!(title_first(36, u64::MAX, 4, 8, true), None);
+    assert_eq!(title_first(36, u64::MAX, 4, 8, true), Some(9));
+    assert_eq!(title_first(38, u64::MAX, 4, 8, true), None);
+    // the raw form: from the 16-byte line with the remainder, or (engine runs) the exact start
+    assert_eq!(raw_span_on(40, u64::MAX, 16, 16), (8, 6, 8));
+    assert_eq!(raw_span_on(40, u64::MAX, 16, 4), (10, 4, 0));
     // the console's views carry a format and a stride: typed where they agree, else structured
     assert_eq!(title_buffer_form(DXGI_FORMAT_R8G8B8A8_UNORM, 4), (DXGI_FORMAT_R8G8B8A8_UNORM, 0));
     assert_eq!(title_buffer_form(DXGI_FORMAT_R8G8B8A8_UNORM, 16), (DXGI_FORMAT_UNKNOWN, 16));
@@ -2020,6 +2024,51 @@ fn world(timing: bool) {
     call!(dev, 19, fn(P, P, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, usize), small, std::ptr::null_mut(), &wide, ring + 32 * 103);
     assert_eq!(viewcache::PAST_END.get(), past + 3);
 
+    // Slot 146 with the logs' texture shapes (skipiis1, gate5j): a target parked in PRESENT (31)
+    // with no access and sync NONE after, taken up again in the same submission (sync NONE, no
+    // access before), cleared on both sides. The PC refuses NONE there when the target is used
+    // again (1417), and a sync with no access in the common layout (1331).
+    let rt_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default()
+    };
+    let rt = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &rt_desc, D3D12_RESOURCE_STATE_COMMON);
+    let mut rtv_heap: P = std::ptr::null_mut();
+    assert!(call!(dev, 14, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[2u32, 4, 0, 0], &NO_IID, &mut rtv_heap).is_ok());
+    let rtv = call!(rtv_heap, 9, fn() -> usize,);
+    call!(dev, 20, fn(P, *const c_void, usize), rt, std::ptr::null(), rtv);
+    let tex = |sync: [u32; 2], access: [u32; 2], layout: [u32; 2]| {
+        let w = |p: [u32; 2]| p[0] as u64 | (p[1] as u64) << 32;
+        [w(sync), w(access), w(layout), rt as u64, u32::MAX as u64, 0, 0, 0]
+    };
+    let textures = |e: [u64; 8]| call!(list, 146, fn(u32, *const [u64; 2]), 1, &[1u64 | 1 << 32, e.as_ptr() as u64]);
+    let clear = || call!(list, 52, fn(usize, *const [f32; 4], u32, *const c_void), rtv, &[0.0f32; 4], 0, std::ptr::null());
+    let parked = PARKED_COMMON.get();
+    open();
+    textures(tex([0, 0x40], [0x8000_0000, 8], [0, 2])); // common -> target (its first use)
+    clear();
+    textures(tex([0x40, 0], [8, 0x8000_0000], [2, 31])); // the frame-end park
+    textures(tex([0, 0x40], [0x8000_0000, 8], [31, 2])); // taken up again
+    clear();
+    textures(tex([0x40, 0], [8, 0x8000_0000], [2, 31]));
+    submit(5);
+    wait(5);
+    assert_eq!(PARKED_COMMON.get(), parked + 4, "each no-access side in the common layout");
+
+    // Slot 85 with X-710's shape: the console's D16S8 (118, made a PC 32-bit depth with stencil)
+    // copied to a staging footprint in R16_TYPELESS for its depth plane: not copied, counted.
+    let d16_desc = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT(118), Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..depth_desc };
+    let d16 = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &d16_desc, D3D12_RESOURCE_STATE_COMMON);
+    let foot = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R16_TYPELESS, Width: 64, Height: 64, Depth: 1, RowPitch: 256 } };
+    let (unlike, selfs) = (DEPTH_PLANE_UNLIKE.get(), textures::SELF_COPIES.get());
+    open();
+    call!(list, 85, fn(*const Loc, u32, u32, u32, *const Loc, *const D3D12_BOX, u32), &Loc(rb, 1, 0, foot), 0, 0, 0, &Loc(d16, 0, 0, D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default()), std::ptr::null(), 0);
+    // Slot 86 as X-710 has it: a depth texture copied onto itself, flag 0x10 (left out).
+    call!(list, 86, fn(P, P, u32), depth, depth, 0x10);
+    submit(6);
+    wait(6);
+    assert_eq!((DEPTH_PLANE_UNLIKE.get(), textures::SELF_COPIES.get()), (unlike + 1, selfs + 1));
+
     if timing {
         // Each family N times through gfx's table, then the same call on the PC objects.
         const N: usize = 4000;
@@ -2091,8 +2140,8 @@ fn world(timing: bool) {
         }
         let ours = t.elapsed().as_secs_f64() * 1e6 / 256.0;
         let (qv, ql) = unsafe { pc::<ID3D12CommandQueue>(queue) };
-        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 5).is_ok());
-        wait(5);
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 7).is_ok());
+        wait(7);
         let t = std::time::Instant::now();
         // The same work straight: the list between two timing lists, then a fence signal.
         let f2: ID3D12Fence = unsafe { dev12.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
@@ -2103,13 +2152,35 @@ fn world(timing: bool) {
         }
         let raw = t.elapsed().as_secs_f64() * 1e6 / 256.0;
         rows.push(("execute (queue 35)", ours, raw));
-        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 6).is_ok());
-        wait(6);
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 8).is_ok());
+        wait(8);
         println!("call costs on WARP, debug layer {}: microseconds a call (ours through the table, the same call straight, ours less straight)", if debug_layer_on() { "on" } else { "off" });
         for (name, ours, raw) in rows {
             println!("  {ours:>9.2} {raw:>9.2} {:>9.2}  {name}", ours - raw);
         }
     }
+
+    // Release (slot 2) on a fresh queue, command signature, heap and fence (lane X's census:
+    // untested), each to no references; the device's slot 0 (QueryInterface) and slot 2 on the
+    // reference it adds.
+    let mut q2: P = std::ptr::null_mut();
+    assert!(call!(dev, 8, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[0u32, 0, 0, 1], &NO_IID, &mut q2).is_ok());
+    let mut sig2: P = std::ptr::null_mut();
+    assert!(call!(dev, 41, fn(*const Sig, P, *const GUID, *mut P) -> HRESULT, &Sig(12, 1, &[2u32, 0, 0, 0], 0), std::ptr::null_mut(), &NO_IID, &mut sig2).is_ok());
+    let mut heap2: P = std::ptr::null_mut();
+    assert!(call!(dev, 14, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[0u32, 16, 0, 0], &NO_IID, &mut heap2).is_ok());
+    let mut fence2: P = std::ptr::null_mut();
+    assert!(call!(dev, 36, fn(u64, u32, *const GUID, *mut P) -> HRESULT, 0, 0, &NO_IID, &mut fence2).is_ok());
+    // The queue first: the others' calls after it walk the queue list (a freed queue there was
+    // read after its release).
+    for (o, what) in [(q2, "queue"), (sig2, "signature"), (heap2, "heap"), (fence2, "fence")] {
+        assert_eq!(call!(o, 2, fn() -> u32,), 0, "the {what} released: no references left");
+    }
+    assert!(!QUEUES.lock().unwrap().contains(&(q2 as usize)), "a released queue leaves the queue list");
+    let mut again: P = std::ptr::null_mut();
+    assert!(call!(dev, 0, fn(*const GUID, *mut P) -> HRESULT, &ID3D12Device::IID, &mut again).is_ok());
+    assert!(!again.is_null());
+    assert!(call!(again, 2, fn() -> u32,) > 0, "the device keeps its other references");
 
     // a3: the frame's work reaches the totals at a present (other tests add too: at least ours).
     tallies_to_meter();

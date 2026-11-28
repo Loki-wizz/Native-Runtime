@@ -1332,6 +1332,11 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         }
     }
     if n == 0 {
+        // A queue leaves the queue list first: drain and the waits walk it (a freed queue there
+        // was read after its release: lane X's census found Release untested).
+        if unsafe { (*o).kind } == Kind::Queue {
+            QUEUES.lock().unwrap().retain(|&q| q != this as usize);
+        }
         unsafe {
             // The real object (and a split resource's parts) outlive every list recorded so far:
             // the game's release says it is done with it, not that the card is.
@@ -1950,8 +1955,8 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
         off_256("a constant-buffer view", addr, home.gpu, &CBVS_OFF256);
         return viewcache::cbv(&dev, std::ptr::null_mut(), 0, 0, h);
     }
-    let rem = (home.offset % 16) as u32;
-    if rem % 4 != 0 {
+    let rem = (home.offset % raw_line()) as u32;
+    if home.offset % 4 != 0 {
         host::log!("gfx: constant buffer at {addr:#x}, home offset {:#x}", home.offset);
         host::stop!("gfx: a constant buffer off the 4-byte line (a null view)", return viewcache::srv(&dev, std::ptr::null_mut(), Some(&raw(0, 0)), h));
     }
@@ -2636,8 +2641,21 @@ fn copy_unlike(d: &D3D12_TEXTURE_COPY_LOCATION, s: &D3D12_TEXTURE_COPY_LOCATION)
             unsafe { ID3D12Resource::from_raw_borrowed(&r) }.map(|r| unsafe { r.GetDesc() }.Format)
         }
     };
+    let foot = |l: &D3D12_TEXTURE_COPY_LOCATION| l.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    // The console's D16S8 made a PC 32-bit depth with stencil (118 -> 20): the game's footprint of
+    // its depth plane is R16 (X-710), two bytes a texel against the PC plane's four.
+    for (t, f) in [(d, s), (s, d)] {
+        if !foot(t) && foot(f) && format(t).is_some_and(planar) && format(f).and_then(|x| format_bytes(x.0 as u32)) == Some(2) {
+            if DEPTH_PLANE_UNLIKE.hit() <= 8 {
+                host::log!("gfx: a footprint copy in format {} of a depth plane in format {} (the console's 16-bit depth, made 32-bit): not copied; from {}", format(f).unwrap().0, format(t).unwrap().0, host::callers(4));
+            }
+            return true;
+        }
+    }
     formats_unlike(format(d), format(s))
 }
+
+static DEPTH_PLANE_UNLIKE: host::Counter = host::Counter::new("gfx: footprint copies of a 16-bit depth plane the PC holds in 32 bits (not copied: a conversion pass if the picture needs one)");
 
 fn formats_unlike(a: Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT>, b: Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT>) -> bool {
     let (Some(a), Some(b)) = (a, b) else { return false };
@@ -4077,7 +4095,7 @@ fn title_first(off: u64, left: u64, elem: u64, n: u32, raw: bool) -> Option<u64>
         // such game slot): counted until a run shows how many.
         TWIN_TYPED.hit();
     }
-    let line = if raw { 16 } else { elem.max(1) };
+    let line = if raw { 4 } else { elem.max(1) };
     (off % line == 0 && n as u64 * elem <= left).then(|| off / elem.max(1))
 }
 
@@ -4093,12 +4111,23 @@ fn uav_elem(v: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> u64 {
 /// The raw view over `bytes` from byte `off` of a real buffer with `left` bytes from there: its
 /// first 4-byte element, element count and remainder. A view past `left` is a named stop.
 fn raw_span(off: u64, left: u64, bytes: u64) -> (u64, u32, u32) {
+    raw_span_on(off, left, bytes, raw_line())
+}
+
+/// The line raw views start on: 16 bytes, with the remainder table the converted programs add to
+/// every read; 4 (the exact start) in engine runs, whose programs add none (lane G).
+fn raw_line() -> u64 {
+    if engine::on() { 4 } else { 16 }
+}
+
+fn raw_span_on(off: u64, left: u64, bytes: u64, line: u64) -> (u64, u32, u32) {
     // X-506..508 watch: views over the whole graphics heap (X-416), counted; the first logged.
     if bytes >= 1 << 28 && HEAP_WIDE_VIEWS.hit() <= 2 {
         host::log!("gfx: a heap-wide buffer view: {} MiB at byte {off:#x} of its home", bytes >> 20);
     }
-    let rem = off % 16;
-    if rem % 4 != 0 {
+    // Off the 4-byte line: made from the line below (the 4-byte part of the offset dropped).
+    let rem = off % line - off % 4;
+    if off % 4 != 0 {
         host::log!("gfx: a buffer view at byte {off:#x} of its buffer");
         host::stop!("gfx: a buffer view off the 4-byte line (no raw view reaches it; made from the line below)", ());
     }
@@ -6028,7 +6057,9 @@ static FLAGLESS_LAYOUTS: host::Counter = host::Counter::new("gfx: barriers into 
 static TWIN_BARRIER_LINES: AtomicU32 = AtomicU32::new(0);
 static DEPTH_WRITTEN: host::Counter = host::Counter::new("gfx: depth textures the console lets shaders write: unordered or target layouts taken as depth-write (the shader writes do not reach them yet)");
 static SYNC_NONE: host::Counter = host::Counter::new("gfx: enhanced barrier sides with sync NONE sent with SYNC_ALL (the PC bars other accesses in the same submission)");
-static ENHANCED_BARRIERS: host::Counter = host::Counter::new("gfx: enhanced barriers (list slot 146)");
+pub(crate) static PARKED_COMMON: host::Counter = host::Counter::new("gfx: texture barrier sides with no access in the common layout given the common access (the console's PRESENT park, legal on the PC)");
+static NO_ACCESS_KEPT: host::Counter = host::Counter::new("gfx: texture barrier sides with no access and sync NONE kept (a layout other than common: reused in one submission, error 1417)");
+static ENHANCED_BARRIERS: host::Counter =host::Counter::new("gfx: enhanced barriers (list slot 146)");
 
 /// Diag: once per resource and direction, a barrier with layout 31 on either side, as the game
 /// gave it and as sent to the card.
@@ -6166,15 +6197,27 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
             // later access to the resource in the same ExecuteCommandLists, and SyncBefore NONE
             // any earlier one (error 1417, gate5i and gate5j: the submission dropped, the game's
             // fence never reached, its removal trap). SYNC_ALL there, the accesses as given.
-            // A side whose access is NO_ACCESS keeps NONE: the PC requires NONE there (error 1331,
-            // the merged build's boot: the bad barrier put the list in error, its Reset failed
-            // and the game trapped). Such a resource used again in the same submission is still
-            // error 1417: lane C's to give a real access and sync.
+            // A texture side with NO_ACCESS must keep NONE unless its layout is UNDEFINED (error
+            // 1331, the merged build's boot: the list in error, its Reset failed, the game
+            // trapped). The game's such sides are its frame-end park in PRESENT (31, the common
+            // layout here) and the take-up from it, often in one submission (the logs' shapes):
+            // there the common access, which the common layout allows, and SYNC_ALL. Any other
+            // texture side with no access keeps NONE (counted: a 1417 if reused in the
+            // submission). A buffer has no layout: SYNC_ALL with its access as given.
             for side in [0, 32] {
-                if (e[0] >> side) as u32 == 0 && (e[1] >> side) as u32 != D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32 {
-                    e[0] |= (D3D12_BARRIER_SYNC_ALL.0 as u32 as u64) << side;
-                    SYNC_NONE.hit();
+                if (e[0] >> side) as u32 != 0 {
+                    continue;
                 }
+                if ty == 1 && (e[1] >> side) as u32 == D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32 {
+                    if (e[2] >> side) as u32 != D3D12_BARRIER_LAYOUT_COMMON.0 as u32 {
+                        NO_ACCESS_KEPT.hit();
+                        continue;
+                    }
+                    e[1] = e[1] & !(0xffff_ffffu64 << side) | (D3D12_BARRIER_ACCESS_COMMON.0 as u32 as u64) << side;
+                    PARKED_COMMON.hit();
+                }
+                e[0] |= (D3D12_BARRIER_SYNC_ALL.0 as u32 as u64) << side;
+                SYNC_NONE.hit();
             }
             v.extend_from_slice(&e);
         }

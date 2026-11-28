@@ -133,10 +133,22 @@ pub(crate) unsafe extern "system" fn list_copy_texture_region_85(this: *mut c_vo
 }
 
 // exe: X-463
-/// List slot 86: (dst, src, u32 0), CopyResource with one trailing word.
-pub(crate) unsafe extern "system" fn list_copy_resource_86(this: *mut c_void, dst: *mut c_void, src: *mut c_void, _zero: u32) {
+/// List slot 86: (dst, src, u32 flags), CopyResource with the console's flags word.
+pub(crate) unsafe extern "system" fn list_copy_resource_86(this: *mut c_void, dst: *mut c_void, src: *mut c_void, flags: u32) {
     let _ours = crate::ours_at(116, "list_copy_resource_86");
     WHOLE.hit();
+    // exe: X-710. The console's in-place copy (flag 0x10: rebuild a depth texture's compression
+    // after a full-screen pass) has no PC form, and the PC refuses a copy onto itself: nothing
+    // to do (the PC keeps its own depth compression). Counted; the first logged with the
+    // texture's recorded layout and whether it has a twin (lane H: did the twin's sync back
+    // come first).
+    if dst == src {
+        SELF_COPIES.hit();
+        if SELF_COPIES.get() <= 8 {
+            host::log!("gfx: a copy of {dst:p} onto itself, flags {flags:#x} (left out): recorded layout {:?}, twin {}", crate::texture_layout(dst), crate::twin::of(real_of(dst) as usize).is_some());
+        }
+        return;
+    }
     if pre(dst).parts.get().is_some() || pre(src).parts.get().is_some() {
         host::stop!("gfx: a whole-resource copy of a resource in parts (left out)", return);
     }
@@ -149,7 +161,8 @@ pub(crate) unsafe extern "system" fn list_copy_resource_86(this: *mut c_void, ds
     }
 }
 
-static TEXTURE_MAPS: host::Counter = host::Counter::new("gfx: textures the processor maps (X-393, X-478), answered with their game address");
+pub(crate) static SELF_COPIES: host::Counter = host::Counter::new("gfx: whole-resource copies of a resource onto itself (the console's depth compression rebuild: left out, the PC refuses them)");
+static TEXTURE_MAPS: host::Counter =host::Counter::new("gfx: textures the processor maps (X-393, X-478), answered with their game address");
 static CARD_WRITTEN_MAPS: host::Counter = host::Counter::new("gfx: processor maps of textures the card writes (read back by stream)");
 static TEXTURE_UNMAPS: host::Counter = host::Counter::new("gfx: texture unmaps (stream converts what changed: held maps, X-483)");
 
