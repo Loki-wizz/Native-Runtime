@@ -383,6 +383,8 @@ struct Pre {
     stamps: Mutex<Option<stamps::Stamps>>,
     /// Heaps: the game address of a placed view heap (0: an ordinary heap).
     placed: AtomicUsize,
+    /// Ordinary heaps: the memory of the game's processor handles (X-548; 0: none).
+    shadow: AtomicUsize,
     /// Resources made at a game address (slot 133): that address, told to `mem` at release.
     at: AtomicU64,
     /// Textures `stream` made for a streamed address (slot 133): only stream writes them, and they
@@ -1019,10 +1021,23 @@ unsafe extern "system" fn dev_create_heap(this: *mut c_void, desc: *const D3D12_
         if d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && d.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE {
             let _ = SAMPLERS.compare_exchange(std::ptr::null_mut(), h.as_raw(), AcqRel, Acquire);
         }
-        let start = unsafe { h.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        let real_start = unsafe { h.GetCPUDescriptorHandleForHeapStart() }.ptr;
         let real = unsafe { dev.GetDescriptorHandleIncrementSize(d.Type) } as usize;
         let step = game_step(d.Type, real);
-        HEAPS.lock().unwrap().push(Range { start, end: start + step * d.NumDescriptors as usize, step, real });
+        // exe: X-548, X-549. The game threads its own free list through the heap's processor
+        // memory (a u32 in each free slot), so its handles are memory of its own: gfx gives it
+        // that memory and turns its handles into the driver's (opaque) ones at each use.
+        let bytes = step * d.NumDescriptors as usize;
+        let start = unsafe { windows::Win32::System::Memory::VirtualAlloc(None, bytes, windows::Win32::System::Memory::MEM_RESERVE | windows::Win32::System::Memory::MEM_COMMIT, windows::Win32::System::Memory::PAGE_READWRITE) } as usize;
+        if start == 0 {
+            host::stop!("gfx: no memory for a descriptor heap's game handles");
+        }
+        HEAPS.lock().unwrap().push(Range { start, end: start + bytes, step, real, real_start });
+        let hr = unsafe { give(Kind::Heap, r.clone(), out, "a descriptor heap") };
+        if hr.is_ok() {
+            pre(unsafe { *out }).shadow.store(start, Relaxed);
+        }
+        return hr;
     }
     unsafe { give(Kind::Heap, r, out, "a descriptor heap") }
 }
@@ -1103,7 +1118,10 @@ unsafe extern "system" fn dev_create_root_signature(this: *mut c_void, node: u32
 /// A descriptor heap the game made through us (slot 14): its real start, the end of its game
 /// handles, the game's step and the real one.
 struct Range {
+    /// The game's handles: memory of its own (X-548) from `start` to `end`.
     start: usize,
+    /// The driver's first handle.
+    real_start: usize,
     end: usize,
     step: usize,
     real: usize,
@@ -1112,7 +1130,7 @@ static HEAPS: Mutex<Vec<Range>> = Mutex::new(Vec::new());
 
 /// The real handle behind a game handle in one of our ordinary heaps.
 pub(crate) fn in_heaps(h: usize) -> Option<usize> {
-    HEAPS.lock().unwrap().iter().find(|r| (r.start..r.end).contains(&h)).map(|r| r.start + (h - r.start) / r.step * r.real)
+    HEAPS.lock().unwrap().iter().find(|r| (r.start..r.end).contains(&h)).map(|r| r.real_start + (h - r.start) / r.step * r.real)
 }
 
 // exe: C-01#8
@@ -2898,7 +2916,10 @@ unsafe extern "system" fn heap_cpu_start(this: *mut c_void) -> usize {
     if placed != 0 {
         return placed;
     }
-    unsafe { typed::<ID3D12DescriptorHeap>(this).GetCPUDescriptorHandleForHeapStart().ptr }
+    match pre(this).shadow.load(Relaxed) {
+        0 => unsafe { typed::<ID3D12DescriptorHeap>(this).GetCPUDescriptorHandleForHeapStart().ptr },
+        s => s,
+    }
 }
 unsafe extern "system" fn heap_gpu_start(this: *mut c_void) -> u64 {
     let _ours = crate::ours();
