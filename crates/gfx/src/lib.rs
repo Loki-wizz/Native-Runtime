@@ -28,6 +28,7 @@ mod viewcache;
 mod indirect;
 mod pipelib;
 mod present;
+mod engine;
 mod pcrange;
 mod programs;
 mod roots;
@@ -659,6 +660,9 @@ struct Pre {
     streamed: AtomicBool,
     /// Lists: the screen-door fade mask set by slot 142, inverted (0: all ones, no fade).
     fade: AtomicU64,
+    /// Pipelines made from engine programs: their root signature and where the title's root
+    /// arguments go in it (engine.rs).
+    engine: OnceLock<(ID3D12RootSignature, Arc<engine::Layout>)>,
     /// Lists (diag): the game handle of each graphics root table bound (roots 0..8).
     tables: [AtomicU64; 8],
     /// Pipelines (diag): draws whose bound views were logged (the first three).
@@ -2641,6 +2645,9 @@ unsafe extern "system" fn dev_create_pipeline(this: *mut c_void, desc: *const [u
         }
     };
     pre(o as *mut c_void).number.store(programs::last_number(), Relaxed);
+    if let Some(e) = programs::take_engine() {
+        let _ = pre(o as *mut c_void).engine.set(e);
+    }
     unsafe { *out = o as *mut c_void };
     S_OK
 }

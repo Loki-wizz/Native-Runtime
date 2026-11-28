@@ -1,0 +1,316 @@
+//! The xlate engine's programs (Decision 9): every game container translated offline into
+//! `<engine cache>\shader\dxil\<digest>.dxil` with a `.bind` that says what the program expects
+//! the host to bind (the old translator's contract, top of crates/xlate/src/emit/mod.rs, in lane
+//! D's text form). This file is the gfx side: which programs, and the root signature each
+//! pipeline of them gets.
+//!
+//! - **Choice, per run:** `VICTORY_SHADERS=engine` makes every pipeline from engine programs;
+//!   `lifter` (the default) keeps lane D's lifter cache. Not per pipeline: the two read views in
+//!   different forms from the same game slots (the lifter raw views with a remainder, the engine
+//!   real constant-buffer views and the title's buffer views), so one run serves one form. A
+//!   pipeline with a stage the engine lacks is skipped and counted.
+//! - **Lookup:** the container's digest; lane A's override folder first, then the engine cache.
+//! - **Root signature, per pipeline,** from its stages' `.bind`: user data as 32-bit root
+//!   constants at b0 in space 0 (one parameter per stage, that stage's visibility), the slot
+//!   table at t255 in space 1, the title's root views at b/t/u<i> in space 1 (i the title's root
+//!   parameter index), immediate samplers as static samplers s<n> in space 0 (the stage's
+//!   visibility), and both heaps indexed directly.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D12::*;
+
+static ENGINE_PIPELINES: host::Counter = host::Counter::new("gfx: pipelines made from engine programs (VICTORY_SHADERS=engine)");
+static ENGINE_MISSING: host::Counter = host::Counter::new("gfx: pipelines skipped: a stage with no engine program");
+static OVERRIDES_USED: host::Counter = host::Counter::new("gfx: engine programs taken from the override folder");
+
+/// `VICTORY_SHADERS=engine`.
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_SHADERS").as_deref() {
+        Ok("engine") => true,
+        Ok("auto") => {
+            host::log!("gfx: VICTORY_SHADERS=auto runs as engine: the choice is per run (engine.rs says why)");
+            true
+        }
+        _ => false,
+    })
+}
+
+/// The engine cache's shader folder: `VICTORY_ENGINE_CACHE`, or `native-cache-x` beside the
+/// lifter's cache. Its index must say `engine=container` and `slot_remap=1` (gfx binds the slot
+/// table the remap reads) in its first line.
+pub(crate) fn dir() -> std::path::PathBuf {
+    static D: OnceLock<std::path::PathBuf> = OnceLock::new();
+    D.get_or_init(|| {
+        let d = std::env::var_os("VICTORY_ENGINE_CACHE").map(std::path::PathBuf::from).unwrap_or_else(|| host::paths::cache_dir().with_file_name("native-cache-x")).join("shader");
+        let first = std::fs::read_to_string(d.join("index.tsv")).ok().and_then(|t| t.lines().next().map(str::to_string)).unwrap_or_default();
+        let has = |w: &str| first.split('\t').any(|x| x == w);
+        if !cfg!(test) && !(has("engine=container") && has("slot_remap=1")) {
+            host::log!("gfx: the engine cache's index ({}) first line is {first:?}", d.display());
+            host::stop!("gfx: the engine cache is not an engine=container, slot_remap=1 cache");
+        }
+        d
+    })
+    .clone()
+}
+
+/// One user-data dword: its place, and the root parameter (and dword in it) that fills it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct User {
+    pub dword: u32,
+    pub param: u8,
+    /// A descriptor table (its value is its first descriptor's byte offset in its heap in the
+    /// console's sizes: index x 32 for views, x 16 for samplers) or 32-bit constants.
+    pub table: bool,
+    pub in_param: u32,
+}
+
+/// A program's `.bind`.
+#[derive(Default, Debug)]
+pub(crate) struct Bind {
+    pub stage: String,
+    pub user_dwords: u32,
+    pub user: Vec<User>,
+    pub samplers: Vec<(u32, D3D12_STATIC_SAMPLER_DESC)>,
+    pub root_cbv: Vec<u8>,
+    pub root_srv: Vec<u8>,
+    pub root_uav: Vec<u8>,
+}
+
+/// The slot table's root SRV register (the old translator's SLOT_STRIDES).
+pub(crate) const SLOT_TABLE: u8 = 255;
+
+pub(crate) fn parse(text: &str) -> Result<Bind, String> {
+    let mut b = Bind::default();
+    for line in text.lines() {
+        let w: Vec<&str> = line.split('\t').collect();
+        let n = |i: usize| w.get(i).and_then(|x| x.parse::<u32>().ok()).ok_or_else(|| format!("bad line {line:?}"));
+        let f = |i: usize| w.get(i).and_then(|x| x.parse::<f32>().ok()).ok_or_else(|| format!("bad line {line:?}"));
+        match w[0] {
+            "xlate" | "table_uav_write" | "threads" | "" => {}
+            "stage" => b.stage = w.get(1).copied().unwrap_or_default().to_string(),
+            "spaces" => {
+                if w[1..] != ["0", "1", "0"] {
+                    return Err(format!("register spaces {:?} (gfx binds user data and samplers in space 0, root views in space 1)", &w[1..]));
+                }
+            }
+            "user_dwords" => b.user_dwords = n(1)?,
+            "user" => {
+                let table = match w.get(3).copied() {
+                    Some("Table") => true,
+                    Some("Constants") => false,
+                    other => return Err(format!("user data of kind {other:?}")),
+                };
+                b.user.push(User { dword: n(1)?, param: n(2)? as u8, table, in_param: n(4)? });
+            }
+            "sampler" => b.samplers.push((n(1)?, D3D12_STATIC_SAMPLER_DESC {
+                Filter: D3D12_FILTER(n(2)? as i32),
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE(n(3)? as i32),
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE(n(4)? as i32),
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE(n(5)? as i32),
+                MipLODBias: f(6)?,
+                MaxAnisotropy: n(7)?.clamp(1, 16),
+                ComparisonFunc: crate::pcrange::comparison(n(8)?.max(1)),
+                BorderColor: D3D12_STATIC_BORDER_COLOR(n(9)?.min(2) as i32),
+                MinLOD: f(10)?,
+                MaxLOD: f(11)?,
+                ShaderRegister: n(1)?,
+                ..Default::default()
+            })),
+            "root_cbv" => b.root_cbv.push(n(1)? as u8),
+            "root_srv" => b.root_srv.push(n(1)? as u8),
+            "root_uav" => b.root_uav.push(n(1)? as u8),
+            other => return Err(format!("a .bind item gfx does not bind yet: {other} ({line:?})")),
+        }
+    }
+    Ok(b)
+}
+
+/// An engine program: its DXIL and what it binds.
+#[derive(Clone)]
+pub(crate) struct Program {
+    pub dxil: Arc<[u8]>,
+    pub bind: Arc<Bind>,
+    pub key: String,
+}
+
+/// The engine program for a game container (None: not translated, or a `.bind` gfx cannot bind,
+/// logged once).
+pub(crate) fn program(container: &[u8]) -> Option<Program> {
+    let key = shader::overrides::digest(container)?;
+    static C: Mutex<Option<HashMap<String, Option<Program>>>> = Mutex::new(None);
+    if let Some(p) = C.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
+        return p.clone();
+    }
+    let profile = match shader::container::kind(container).map(|k| k.0) {
+        Some(k) => format!("{k}_6_6"),
+        None => String::new(),
+    };
+    let dir = dir().join("dxil");
+    let cached_bind = || std::fs::read(dir.join(format!("{key}.bind"))).ok();
+    let (dxil, bind): (Option<Arc<[u8]>>, Option<Vec<u8>>) = match shader::overrides::find(&key, &profile) {
+        Some(o) => {
+            OVERRIDES_USED.hit();
+            (Some(o.dxil), o.bind.map(|b| b.to_vec()).or_else(cached_bind))
+        }
+        None => (std::fs::read(dir.join(format!("{key}.dxil"))).ok().map(Into::into), cached_bind()),
+    };
+    let p = match (dxil, bind) {
+        (Some(dxil), Some(b)) => match parse(&String::from_utf8_lossy(&b)) {
+            Ok(bind) => Some(Program { dxil, bind: Arc::new(bind), key: key.clone() }),
+            Err(e) => {
+                host::log!("gfx: engine program {key}: {e}");
+                None
+            }
+        },
+        _ => None,
+    };
+    C.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, p.clone());
+    p
+}
+
+/// Where a pipeline's root arguments go in its engine root signature.
+#[derive(Default, Debug)]
+pub(crate) struct Layout {
+    /// Per stage with user data: (root parameter, the stage's user dwords, its count).
+    pub user: Vec<(u32, Vec<User>, u32)>,
+    /// The slot table's root parameter.
+    pub slots: Option<u32>,
+    /// The title's root views: (title root parameter, kind 0 CBV 1 SRV 2 UAV, our root parameter).
+    pub views: Vec<(u8, u8, u32)>,
+}
+
+/// The engine root signature for a pipeline's stages (visibility, bind), made once per distinct
+/// set of needs.
+pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBILITY, &Bind)]) -> Result<(ID3D12RootSignature, Arc<Layout>), String> {
+    let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+    let mut statics: Vec<D3D12_STATIC_SAMPLER_DESC> = Vec::new();
+    let mut layout = Layout::default();
+    let mut dwords = 0;
+    for &(vis, b) in stages {
+        if b.user_dwords > 0 {
+            layout.user.push((params.len() as u32, b.user.clone(), b.user_dwords));
+            dwords += b.user_dwords;
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: b.user_dwords } },
+                ShaderVisibility: vis,
+            });
+        }
+        for &(_, s) in &b.samplers {
+            statics.push(D3D12_STATIC_SAMPLER_DESC { ShaderVisibility: vis, ..s });
+        }
+    }
+    let mut views: Vec<(u8, u8)> = Vec::new();
+    for &(_, b) in stages {
+        for (kind, list) in [(0u8, &b.root_cbv), (1, &b.root_srv), (2, &b.root_uav)] {
+            for &i in list.iter() {
+                if !views.contains(&(i, kind)) {
+                    views.push((i, kind));
+                }
+            }
+        }
+    }
+    for (i, kind) in views {
+        let ty = [D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV][kind as usize];
+        if kind == 1 && i == SLOT_TABLE {
+            layout.slots = Some(params.len() as u32);
+        } else {
+            layout.views.push((i, kind, params.len() as u32));
+        }
+        dwords += 2;
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: ty,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: i as u32, RegisterSpace: 1, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+    }
+    if dwords > 64 {
+        // ponytail: user data past the 64-dword root goes to a root constant buffer of a per-draw
+        // page; not needed by the boot pipelines.
+        return Err(format!("{dwords} root dwords (Direct3D 12 allows 64)"));
+    }
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: statics.len() as u32,
+                pStaticSamplers: statics.as_ptr(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAGS(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT.0 | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED.0 | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED.0),
+            },
+        },
+    };
+    let (mut blob, mut err) = (None, None);
+    if let Err(e) = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut err)) } {
+        let why = err.map(|e| unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(e.GetBufferPointer() as *const u8, e.GetBufferSize())).into_owned() }).unwrap_or_default();
+        return Err(format!("the engine root signature: {e} {why}"));
+    }
+    let blob = blob.ok_or("no root signature blob")?;
+    let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) };
+    static MADE: Mutex<Option<HashMap<Vec<u8>, (ID3D12RootSignature, Arc<Layout>)>>> = Mutex::new(None);
+    let mut g = MADE.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    if let Some((r, l)) = m.get(bytes) {
+        return Ok((r.clone(), l.clone()));
+    }
+    let r: ID3D12RootSignature = unsafe { dev.CreateRootSignature(0, bytes) }.map_err(|e| format!("the engine root signature: {e}"))?;
+    crate::pipelib::root_made(r.as_raw() as usize, bytes);
+    let l = Arc::new(layout);
+    m.insert(bytes.to_vec(), (r.clone(), l.clone()));
+    Ok((r, l))
+}
+
+/// A pipeline from engine programs: the stream with each stage's engine DXIL and the engine root
+/// signature in place (X-160 offsets), the rect geometry program for a rect pipeline. Err names
+/// why there is none (counted).
+pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'static str, &[u8])], keep: &mut Vec<Arc<[u8]>>) -> Result<(ID3D12RootSignature, Arc<Layout>), String> {
+    let mut progs = Vec::new();
+    for &(off, stage, c) in stages {
+        let Some(p) = program(c) else {
+            ENGINE_MISSING.hit();
+            return Err(format!("{stage}: no engine program"));
+        };
+        progs.push((off, stage, p));
+    }
+    let vis = |st: &str| match st {
+        "VS" => D3D12_SHADER_VISIBILITY_VERTEX,
+        "PS" => D3D12_SHADER_VISIBILITY_PIXEL,
+        "DS" => D3D12_SHADER_VISIBILITY_DOMAIN,
+        "HS" => D3D12_SHADER_VISIBILITY_HULL,
+        _ => D3D12_SHADER_VISIBILITY_GEOMETRY,
+    };
+    let binds: Vec<(D3D12_SHADER_VISIBILITY, &Bind)> = progs.iter().map(|(_, st, p)| (vis(st), &*p.bind)).collect();
+    let (root, layout) = root_signature(dev, &binds)?;
+    for (off, _, p) in &progs {
+        s[off + 8..off + 16].copy_from_slice(&(p.dxil.as_ptr() as u64).to_le_bytes());
+        s[off + 16..off + 24].copy_from_slice(&(p.dxil.len() as u64).to_le_bytes());
+        keep.push(p.dxil.clone());
+    }
+    s[8..16].copy_from_slice(&(root.as_raw() as u64).to_le_bytes());
+    ENGINE_PIPELINES.hit();
+    Ok((root, layout))
+}
+
+/// The engine cache's rect geometry program for a vertex program (its rectgs.tsv by digest).
+pub(crate) fn rect_gs(vs: &[u8]) -> Option<Arc<[u8]>> {
+    static M: OnceLock<HashMap<String, String>> = OnceLock::new();
+    let m = M.get_or_init(|| std::fs::read_to_string(dir().join("rectgs.tsv")).unwrap_or_default().lines().filter_map(|l| l.split_once('\t')).map(|(v, g)| (v.to_string(), g.to_string())).collect());
+    let g = m.get(&shader::overrides::digest(vs)?)?;
+    std::fs::read(dir().join("rectgs").join(format!("{g}.dxil"))).ok().map(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_bind_parses() {
+        let b = super::parse("xlate\t2\tabc\nstage\tPs\nspaces\t0\t1\t0\nuser_dwords\t12\nuser\t8\t0\tTable\t0\nsampler\t0\t85\t1\t1\t1\t0\t4\t1\t0\t0\t12\nroot_srv\t255\ntable_uav_write\t0\t8\n").unwrap();
+        assert_eq!((b.stage.as_str(), b.user_dwords, b.user.len(), b.samplers.len(), b.root_srv.as_slice()), ("Ps", 12, 1, 1, &[255u8][..]));
+        assert!(b.user[0].table && b.user[0].dword == 8 && b.user[0].param == 0);
+        assert_eq!(b.samplers[0].1.MaxLOD, 12.0);
+        assert!(super::parse("root_view\t0\t1\t2\t3\t4\n").is_err(), "an item gfx cannot bind is named");
+    }
+}
