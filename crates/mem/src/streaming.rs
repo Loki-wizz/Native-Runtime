@@ -111,7 +111,7 @@ pub fn pool_page_number(index: u32) -> Option<u64> {
 
 /// mem's map events to pool events.
 pub(crate) fn translate(ev: &[MapEvent]) {
-    let l = LISTENERS.read().unwrap();
+    let l: Vec<fn(&PoolEvent)> = LISTENERS.read().unwrap().clone(); // called with no lock of mem's held
     if l.is_empty() {
         return;
     }
@@ -240,7 +240,7 @@ pub(crate) fn serving<R>(view: PoolView, f: impl FnOnce() -> R) -> R {
 
 /// Tell stream what a shared-window call changed only in its books (no mem lock held).
 pub(crate) fn tell(told: Vec<Told>) {
-    let l = LISTENERS.read().unwrap();
+    let l: Vec<fn(&PoolEvent)> = LISTENERS.read().unwrap().clone(); // called with no lock of mem's held
     for (view, tile, page) in told {
         let p = match page {
             Some(pg) => match pool_page(pg) {

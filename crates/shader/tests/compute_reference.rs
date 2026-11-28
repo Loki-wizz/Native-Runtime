@@ -75,6 +75,8 @@ fn blob(p: &shader::store::Program) -> Option<(u32, u32)> {
 /// when `uav`).
 #[derive(Clone)]
 struct Bind {
+    /// A buffer the program reads typed (`amd_fmt`): one 32-bit float per element.
+    typed: bool,
     table: u32,
     dword: u32,
     addr: u64,
@@ -84,7 +86,7 @@ struct Bind {
 }
 
 /// The console side's user registers, memory, and its table bindings (for the PC side).
-fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, ints: bool) -> Result<(Vec<u32>, Memory, Vec<Bind>), String> {
+fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, ints: bool, typed: &[(u32, u32)]) -> Result<(Vec<u32>, Memory, Vec<Bind>), String> {
     let mut mem = Memory::default();
     let mut user = vec![0u32; n_user];
     let set = |user: &mut Vec<u32>, r: usize, v: u32| -> Result<(), String> {
@@ -133,7 +135,7 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
             // A 2D image: T# base / 256, format 77 (32_32_32_32 float), TEX x TEX, dst_sel XYZW,
             // linear (as lane F's check).
             let px = pattern(n, 16 * (TEX * TEX) as usize, false);
-            binds.push(Bind { table: b.table, dword: b.dword, addr: at(n), bytes: px.clone(), texture: true, uav: false });
+            binds.push(Bind { typed: false, table: b.table, dword: b.dword, addr: at(n), bytes: px.clone(), texture: true, uav: false });
             mem.map(at(n), px);
             let (b8, m) = (at(n) >> 8, TEX - 1);
             let q0 = b8 | 77 << 52 | (m & 3) << 62;
@@ -141,9 +143,17 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
             vec![q0 as u32, (q0 >> 32) as u32, q1 as u32, (q1 >> 32) as u32, 0, 0, 0, 0]
         } else {
             let x = if b.kind == 0x303 { vec![0; SIZE] } else { pattern(n, SIZE, ints) };
-            binds.push(Bind { table: b.table, dword: b.dword, addr: at(n), bytes: x.clone(), texture: false, uav: b.kind == 0x303 });
+            let typed = typed.contains(&(b.table, b.dword));
+            binds.push(Bind { typed, table: b.table, dword: b.dword, addr: at(n), bytes: x.clone(), texture: false, uav: b.kind == 0x303 });
             mem.map(at(n), x);
-            vec![at(n) as u32, (at(n) >> 32) as u32 & 0xffff, SIZE as u32, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 3 << 28]
+            if typed {
+                // Read typed (as lane F's check): stride 4, SIZE / 4 records, format 32_FLOAT,
+                // OOB_SELECT 1 (index against num_records); the PC view is raw with R32_FLOAT facts, as
+                // gfx makes every buffer view (lib.rs, "buffer views made raw").
+                vec![at(n) as u32, (at(n) >> 32) as u32 & 0xffff | 4 << 16, SIZE as u32 / 4, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 1 << 28]
+            } else {
+                vec![at(n) as u32, (at(n) >> 32) as u32 & 0xffff, SIZE as u32, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 3 << 28]
+            }
         };
         for (k, x) in d.iter().enumerate() {
             if o + 4 * k + 4 <= t.len() {
@@ -279,7 +289,7 @@ fn run_set(stage: &str) {
         for ints in [false, true] {
             // A mesh program's user data: the registers up to its last table or heap pointer.
             let n_user = if mesh { 48 } else { (rsrc2 >> 1 & 31) as usize };
-            let (user, mem, _) = match inputs(&p, env, n_user, ints) {
+            let (user, mem, _) = match inputs(&p, env, n_user, ints, &[]) {
                 Ok(x) => x,
                 Err(e) => { last = Err(format!("inputs: {e}")); break }
             };
@@ -464,17 +474,6 @@ fn buffer_desc(size: u64, uav: bool) -> D3D12_RESOURCE_DESC {
     }
 }
 
-/// The facts gfx writes for a view (gfx `srv_facts` / `uav_facts`, views.rs FACT_WORDS: word 0
-/// kind, a buffer's element bytes, count, size, DXGI format, mapping, flags; a texture's format,
-/// width, height, depth or array size, mip levels, most detailed mip, mapping).
-/// ponytail: copied from gfx's layout until gfx exposes its builders (asked of lane C).
-fn raw_facts(bytes: u32, uav: bool) -> [u32; 8] {
-    [if uav { 0x101 } else { 1 }, 4, bytes / 4, bytes, DXGI_FORMAT_R32_TYPELESS.0 as u32, 0x1688, 1, 0]
-}
-fn texture_facts(w: u32, h: u32, depth: u32) -> [u32; 8] {
-    [2, DXGI_FORMAT_R32G32B32A32_FLOAT.0 as u32, w, h, depth, 1, 0, 0x1688]
-}
-
 impl Warp {
     fn new() -> Warp {
         unsafe {
@@ -577,6 +576,15 @@ impl Warp {
     }
 }
 
+/// The (layout table, dword) of each table view the lifted program reads or writes typed
+/// (`amd_fmt(<view>,`, `amd_fmt_st(<view>,`).
+fn typed_views(l: &shader::lift::Lifted, env: &shader::lift::Env) -> Vec<(u32, u32)> {
+    let Some(rs) = env.rootsig.as_ref() else { return vec![] };
+    let tables: Vec<&Vec<(shader::rootsig::Range, u32)>> = rs.params.iter().filter_map(|x| if let Param::Table { ranges, .. } = x { Some(ranges) } else { None }).collect();
+    let view_tables: Vec<usize> = (0..tables.len()).filter(|&t| !tables[t].iter().all(|r| r.0 == shader::rootsig::Range::Sampler)).collect();
+    l.views.iter().filter(|v| (l.hlsl.contains(&format!("amd_fmt({},", v.name)) || l.hlsl.contains(&format!("amd_fmt_st({},", v.name)))).filter_map(|v| Some((*view_tables.get(v.table)? as u32, 8 * v.index))).collect()
+}
+
 /// What the lifted program reads and writes, bound on WARP from the console side's inputs:
 /// lane C's tables (remainders 0, starts 256 x k, facts per slot), each table view at its slot
 /// over the same bytes as the console's descriptor, root constants with the console's user
@@ -635,18 +643,28 @@ fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store:
                 }
                 let (r, ptr) = w.buffer(&b.bytes, b.bytes.len() as u64, uav);
                 let n = b.bytes.len() as u32 / 4;
-                unsafe {
+                let f = unsafe {
                     if uav {
                         let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_UAV_DIMENSION_BUFFER, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: n, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW } } };
                         w.dev.CreateUnorderedAccessView(&r, None, Some(&d), w.slot(s));
                         uavs.push((b.addr, ptr, b.bytes.len()));
+                        let mut t = d;
+                        if b.typed {
+                            (t.Format, t.Anonymous.Buffer.Flags) = (DXGI_FORMAT_R32_FLOAT, D3D12_BUFFER_UAV_FLAG_NONE);
+                        }
+                        gfx::uav_facts(Some(r.GetDesc()), Some(&t))
                     } else {
                         let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } } };
                         w.dev.CreateShaderResourceView(&r, Some(&d), w.slot(s));
+                        let mut t = d;
+                        if b.typed {
+                            (t.Format, t.Anonymous.Buffer.Flags) = (DXGI_FORMAT_R32_FLOAT, D3D12_BUFFER_SRV_FLAG_NONE);
+                        }
+                        gfx::srv_facts(Some(r.GetDesc()), Some(&t))
                     }
-                }
+                };
                 keep.push(r);
-                raw_facts(b.bytes.len() as u32, uav)
+                f
             }
             "Texture2D" | "Texture3D" | "Texture2DArray" | "RWTexture2D" | "RWTexture3D" | "RWTexture2DArray" if b.texture => {
                 let rw = base_ty.starts_with("RW");
@@ -663,7 +681,7 @@ fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store:
                     Flags: if rw { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
                     ..Default::default()
                 };
-                unsafe {
+                let f = unsafe {
                     let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
                     let mut tx: Option<ID3D12Resource> = None;
                     w.dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tx).map_err(|e| format!("texture: {e}"))?;
@@ -687,6 +705,9 @@ fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store:
                         let mut rb: Option<ID3D12Resource> = None;
                         w.dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &buffer_desc(b.bytes.len() as u64, false), D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).map_err(|e| format!("readback: {e}"))?;
                         images.push((b.addr, tx.clone(), rb.unwrap(), b.bytes.len()));
+                        keep.push(tx);
+                        keep.push(src);
+                        gfx::uav_facts(Some(desc), Some(&vd))
                     } else {
                         let vd = if three {
                             D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() } } }
@@ -696,15 +717,11 @@ fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store:
                             D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } } }
                         };
                         w.dev.CreateShaderResourceView(&tx, Some(&vd), w.slot(s));
+                        keep.push(tx);
+                        keep.push(src);
+                        gfx::srv_facts(Some(desc), Some(&vd))
                     }
-                    keep.push(tx);
-                    keep.push(src);
-                }
-                let mut f = texture_facts(TEX as u32, TEX as u32, 1);
-                if rw {
-                    // uav_facts: kind 0x102, one mip level, slice 0.
-                    (f[0], f[5], f[6]) = (0x102, 1, 0);
-                }
+                };
                 f
             }
             t => return Err(format!("view type {t} over a {} descriptor (not bound yet)", if b.texture { "image" } else { "buffer" })),
@@ -832,10 +849,12 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
         let Some(nt) = env.numthreads else { no("no thread-group size".into()); continue };
         let Ok(code) = shader::isa::decode(&p.code) else { no("decode".into()); continue };
         let lds = (rsrc2 >> 15 & 0x1ff) as usize * 512;
+        let lifted = shader::lift::lift_with(key, &p, env);
+        let typed = lifted.as_ref().map(|l| typed_views(l, env)).unwrap_or_default();
         // The console side, as the run check does (float buffers, then integer ones).
         let mut got = None;
         for ints in [false, true] {
-            let Ok((user, mem, binds)) = inputs(&p, env, (rsrc2 >> 1 & 31) as usize, ints) else { break };
+            let Ok((user, mem, binds)) = inputs(&p, env, (rsrc2 >> 1 & 31) as usize, ints, &typed) else { break };
             let Ok(waves) = group::compute_waves(rsrc2, lanes, nt, [0; 3], &user) else { break };
             match group::run_group(&code, waves, lds, mem, 2_000_000) {
                 Ok(g) => {
@@ -848,7 +867,7 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
         }
         let Some((g, user, binds)) = got else { no("the group runner stops".into()); continue };
         ran += 1;
-        let l = match shader::lift::lift_with(key, &p, env) {
+        let l = match lifted {
             Ok(l) => l,
             Err(e) => { no(format!("lift: {}", reason(&e))); continue }
         };
@@ -863,6 +882,18 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
         if pc.is_empty() {
             no("writes no UAV buffer".into());
             continue;
+        }
+        if one.is_some() {
+            for x in env.rootsig.iter().flat_map(|r| &r.samplers) {
+                eprintln!("{key}: static sampler s{} space{}: filter {:#x} address {:?} compare {} lod {}..{}", x.reg, x.space, x.filter, x.address, x.compare, x.min_lod, x.max_lod);
+            }
+            for (addr, bytes) in &pc {
+                let w: Vec<String> = bytes.chunks(4).take(8).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
+                let c: Vec<String> = (0..8u64).map(|k| format!("{:08x}", g.mem.dword(addr + 4 * k).unwrap_or(0))).collect();
+                eprintln!("{key}: UAV {addr:#x}
+  console {}
+  WARP    {}", c.join(" "), w.join(" "));
+            }
         }
         let mut first = None;
         'outer: for (addr, bytes) in &pc {
@@ -882,7 +913,7 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
     }
     let compared = agree.len() + disagree.len();
     eprintln!("compute compare: runs to its end {ran}, compared {compared}, agrees {}, disagrees {}", agree.len(), disagree.len());
-    for (k, d) in disagree.iter().take(30) {
+    for (k, d) in &disagree {
         eprintln!("  disagrees {k}: {d}");
     }
     let mut v: Vec<_> = unchecked.iter().collect();

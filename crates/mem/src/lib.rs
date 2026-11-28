@@ -10,6 +10,16 @@
 //! - the write-only pool sits in the window [4 GiB, 2^37) and moves onto two processor-writable
 //!   card heaps at the same address once `gfx` hands down the device (`card`).
 //! Anything outside the table stops loudly.
+//!
+//! **Lock order (mem and its callers).** mem's locks are leaves: mem never calls out while
+//! holding one, so any caller (stream with its wire lock, gfx with its own) may call any mem
+//! function. Map listeners (`on_map`) and pool listeners (`on_pool`) are called from a copy of
+//! their list, with no mem lock held, after the state lock is released. A home's resource that
+//! is dropped (`set_home`, `clear_home`, `set_outer_home`, `clear_outer_home`) is dropped after
+//! the homes lock is released, so gfx's deferred release can take gfx's locks. The tests
+//! `a_listener_that_locks_does_not_stall_a_thread_holding_its_lock` and
+//! `a_released_home_does_not_stall_a_lookup_from_the_release_hooks_lock_holder` stall on any
+//! change that breaks this.
 
 mod budget;
 mod card;
@@ -221,13 +231,13 @@ fn fire(ev: Vec<MapEvent>) {
     if ev.is_empty() {
         return;
     }
-    let l = LISTENERS.read().unwrap_or_else(|e| e.into_inner());
+    // Listeners run with no lock of mem's held (a copy of the list): they take their own.
+    let l: Vec<fn(&MapEvent)> = LISTENERS.read().unwrap_or_else(|e| e.into_inner()).clone();
     for e in &ev {
         for f in l.iter() {
             f(e);
         }
     }
-    drop(l);
     streaming::translate(&ev);
     resources::count(&ev);
     watch::mapped(&ev);

@@ -373,10 +373,29 @@ fn buffer(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, len: u64, state: D3D12_R
     Ok(r.unwrap())
 }
 
+static COPY_FENCE: std::sync::OnceLock<ID3D12Fence> = std::sync::OnceLock::new();
+static COPY_SIGNALLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COPY_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// stream's copy queue for a hang or removal report, taking no lock: its fence's completed
+/// value, the last value signalled, and the lists made ("stream copy 0".. by name).
+pub fn copy_queue_report() -> String {
+    let Some(f) = COPY_FENCE.get() else { return "stream copy queue: not made".into() };
+    let done = unsafe { f.GetCompletedValue() };
+    let last = COPY_SIGNALLED.load(std::sync::atomic::Ordering::Acquire);
+    format!("stream copy queue: fence {done} of {last} signalled{}, {} lists", if done < last { " (work in flight)" } else { "" }, COPY_LISTS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 impl D3dCard {
     pub fn new(device: ID3D12Device, wait: fn(&ID3D12Fence, u64)) -> windows::core::Result<D3dCard> {
-        let queue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })? };
-        let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
+        let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })? };
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
+        // Named, so a device removal record shows them (lane C).
+        unsafe {
+            let _ = queue.SetName(windows::core::w!("stream copy queue"));
+            let _ = fence.SetName(windows::core::w!("stream copy fence"));
+        }
+        let _ = COPY_FENCE.set(fence.clone());
         Ok(D3dCard { device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new() })
     }
 
@@ -395,6 +414,10 @@ impl D3dCard {
         }
         let alloc: ID3D12CommandAllocator = unsafe { self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)? };
         let list: ID3D12GraphicsCommandList = unsafe { self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &alloc, None)? };
+        let n = COPY_LISTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        unsafe {
+            let _ = list.SetName(&windows::core::HSTRING::from(format!("stream copy {n}")));
+        }
         Ok(Slot { alloc, list, held: Vec::new(), value: 0 })
     }
 
@@ -407,6 +430,7 @@ impl D3dCard {
             self.queue.ExecuteCommandLists(&[Some(s.list.cast::<ID3D12CommandList>()?)]);
             self.value += 1;
             self.queue.Signal(&self.fence, self.value)?;
+            COPY_SIGNALLED.store(self.value, std::sync::atomic::Ordering::Release);
         }
         if wait {
             (self.wait)(&self.fence, self.value);
