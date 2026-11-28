@@ -648,12 +648,16 @@ fn image_store(w: &mut Wave, i: &Inst, name: &str, mem: &mut Memory) -> Result<(
         }
         let texel = base + ((z * height + y) * width + x) * (comps * bits / 8) as u64;
         let mut r = 0usize;
+        // Guide 8.2.1 table 41, DMASK: "Writes: defines which components are written with data
+        // from VGPRs (missing components get 0)."
         for c in 0..4u32 {
-            if dmask >> c & 1 == 0 {
-                continue;
-            }
-            let x = if d16 { w.v[vdata + r / 2][lane] >> (r % 2 * 16) & 0xffff } else { w.v[vdata + r][lane] };
-            r += 1;
+            let x = if dmask >> c & 1 == 0 {
+                0
+            } else {
+                let x = if d16 { w.v[vdata + r / 2][lane] >> (r % 2 * 16) & 0xffff } else { w.v[vdata + r][lane] };
+                r += 1;
+                x
+            };
             if c >= comps {
                 continue;
             }
