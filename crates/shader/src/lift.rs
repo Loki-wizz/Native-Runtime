@@ -3206,7 +3206,10 @@ fn tree_body(c: &mut Ctx, code: &[Inst], stage: u32, weights_ok: bool) -> Result
         }
         _ => {}
     });
-    if !st.mask_data.is_empty() && stage != NGG {
+    // A lane mask read as data is the console wave's mask (check.rs substitutes it). Compute:
+    // lane H's ballot over the threads present (compute::mask_count; the rest refused at the
+    // instruction). Graphics: the card's grouping is not the console's, so refused by name.
+    if !st.mask_data.is_empty() && stage != NGG && stage != COMPUTE {
         return refuse("a lane mask read as data (a ballot, not lifted yet)");
     }
     if stage == NGG {
