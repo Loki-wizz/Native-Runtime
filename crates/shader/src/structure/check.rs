@@ -266,7 +266,13 @@ struct Simt<'a> {
     t: Vec<Thread>,
     steps: usize,
     cap: usize,
+    /// Every wave test answered "some thread has its bit" (the PC never skips; see `NEVER_SKIP`).
+    never_skip: bool,
 }
+
+/// `run_tree_in`'s group for the never-skip check: no PC wave is asked anything, every wave
+/// test takes its "some thread has its bit" side.
+pub const NEVER_SKIP: u32 = 0;
 
 impl Simt<'_> {
     /// Run `nodes` for the lanes in `set`; each lane's way out.
@@ -347,6 +353,7 @@ impl Simt<'_> {
                 Node::If { test, then, els } => {
                     let any = match test {
                         // The vote taken where the register was made; at the entry, the threads here.
+                        Test::Wave(_) if self.never_skip => true,
                         Test::Wave(c) => live.iter().any(|&l| self.t[l].votes.get(&c.reg).copied().unwrap_or_else(|| self.t[l].lane(c.reg))),
                         _ => false,
                     };
@@ -422,7 +429,8 @@ pub fn run_tree(tree: &[super::tree::Node], g: &super::Structured, code: &[Inst]
 /// The tree run as PC waves of `group` threads each (a 64-lane program as two 32-thread waves):
 /// the threads of one PC wave vote and ballot among themselves only.
 pub fn run_tree_in(tree: &[super::tree::Node], g: &super::Structured, code: &[Inst], lanes: u32, group: u32, seed: u64, cap: usize) -> Vec<(Trace, Ending)> {
-    let mut s = Simt { code, lane_scc: &g.lane_scc, wave_scc: &g.wave_scc, wave_any_at: &g.wave_any_at, wave_votes: &g.wave_votes, mask_data: &g.mask_data, seed, t: (0..lanes).map(|l| Thread::new(l, seed, lanes == 64)).collect(), steps: 0, cap };
+    let mut s = Simt { code, lane_scc: &g.lane_scc, wave_scc: &g.wave_scc, wave_any_at: &g.wave_any_at, wave_votes: &g.wave_votes, mask_data: &g.mask_data, seed, t: (0..lanes).map(|l| Thread::new(l, seed, lanes == 64)).collect(), steps: 0, cap, never_skip: group == NEVER_SKIP };
+    let group = if group == NEVER_SKIP { lanes } else { group };
     let mut end = vec![Ending::Capped; lanes as usize];
     for first in (0..lanes).step_by(group.max(1) as usize) {
         let wave: Vec<usize> = (first..(first + group).min(lanes)).map(|l| l as usize).collect();

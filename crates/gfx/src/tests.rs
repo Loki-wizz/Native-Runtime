@@ -259,9 +259,18 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert!(call!(queue, 24, fn() -> HRESULT,).is_ok());
     // Device slot 101 (a ray-tracing pipeline) fails cleanly with no object.
     let mut so: P = 1 as P;
-    let sod = D3D12_STATE_OBJECT_DESC { Type: D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, ..Default::default() };
+    let bytes = [0u8; 64];
+    let name: Vec<u16> = "RayGen".encode_utf16().chain([0]).collect();
+    let export = D3D12_EXPORT_DESC { Name: windows::core::PCWSTR(name.as_ptr()), ..Default::default() };
+    let lib = D3D12_DXIL_LIBRARY_DESC { DXILLibrary: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr() as _, BytecodeLength: 64 }, NumExports: 1, pExports: &export as *const _ as *mut _ };
+    let subs = [D3D12_STATE_SUBOBJECT { Type: D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, pDesc: &lib as *const _ as _ }];
+    let sod = D3D12_STATE_OBJECT_DESC { Type: D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, NumSubobjects: 1, pSubobjects: subs.as_ptr() };
     assert_eq!(call!(dev, 101, fn(*const D3D12_STATE_OBJECT_DESC, *const GUID, *mut P) -> HRESULT, &sod, &NO_IID, &mut so), E_FAIL);
     assert!(so.is_null());
+    // Device slot 55 (a pipeline variant) gives no pipeline, so the game makes it whole.
+    let mut var: P = 1 as P;
+    assert_eq!(call!(dev, 55, fn(P, u32, *const c_void, *const GUID, *mut P) -> HRESULT, std::ptr::null_mut(), 0, std::ptr::null(), &NO_IID, &mut var), E_FAIL);
+    assert!(var.is_null());
     // A depth-stencil surface the game also writes (format 19 with both flags): the UAV flag is
     // dropped at creation, and a view for writing on it is counted, named and made null.
     let ds = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G8X24_TYPELESS,
@@ -321,7 +330,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob2 = blob2.unwrap();
     let mut root_table: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob2.GetBufferPointer(), blob2.GetBufferSize(), &NO_IID, &mut root_table).is_ok());
-    assert_eq!(pre(root_table).root.get(), Some(&roots::RootInfo { draw: Some(2), remainder: Some(3), facts: Some(4), slots: Some(5), starts: Some(1), table: vec![Some(0), None, None, None, None, None] }), "the remainder table follows the game's one parameter");
+    assert_eq!(pre(root_table).root.get(), Some(&roots::RootInfo { draw: Some(2), fade: Some(3), remainder: Some(4), facts: Some(5), slots: Some(6), starts: Some(1), table: vec![Some(0), None, None, None, None, None, None] }), "the remainder table follows the game's one parameter");
     // A constant buffer 4 bytes off the 16-byte line: a raw view, its remainder in the table, carried by a copy.
     let fake = 0x5000_0000_0000usize;
     let cbuf = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -399,9 +408,9 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob3 = blob3.unwrap();
     let mut root_cbvs: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob3.GetBufferPointer(), blob3.GetBufferSize(), &NO_IID, &mut root_cbvs).is_ok());
-    assert_eq!(pre(root_cbvs).root.get(), Some(&roots::RootInfo { draw: Some(3), remainder: Some(4), facts: Some(5), slots: Some(6), starts: Some(2), table: vec![Some(0), None, None, None, None, None, None] }));
+    assert_eq!(pre(root_cbvs).root.get(), Some(&roots::RootInfo { draw: Some(3), fade: Some(4), remainder: Some(5), facts: Some(6), slots: Some(7), starts: Some(2), table: vec![Some(0), None, None, None, None, None, None, None] }));
     let b3 = unsafe { std::slice::from_raw_parts(blob3.GetBufferPointer() as *const u8, blob3.GetBufferSize()) };
-    assert_eq!(roots::info(b3), roots::RootInfo { draw: Some(3), remainder: Some(4), facts: Some(5), slots: Some(6), starts: Some(2), table: vec![Some(0), None, None, None, None, None, None] });
+    assert_eq!(roots::info(b3), roots::RootInfo { draw: Some(3), fade: Some(4), remainder: Some(5), facts: Some(6), slots: Some(7), starts: Some(2), table: vec![Some(0), None, None, None, None, None, None, None] });
 
     // A game buffer over two of mem's parts (the graphics heap's device resource): two real
     // buffers behind one game object, resolved by offset.

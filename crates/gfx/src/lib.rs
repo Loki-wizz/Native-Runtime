@@ -474,6 +474,8 @@ struct Pre {
     /// Textures `stream` made for a streamed address (slot 133): only stream writes them, and they
     /// stay in the common layout, so the game's barriers on them are dropped (agreed with lane E).
     streamed: AtomicBool,
+    /// Lists: the screen-door fade mask set by slot 142, inverted (0: all ones, no fade).
+    fade: AtomicU64,
     /// Textures: the layout gfx last moved the whole resource to (slot 146), plus one; 0 unknown.
     /// Read by the present; checked against barriers out of layout 31.
     layout: AtomicU32,
@@ -827,6 +829,7 @@ fn build(k: usize) -> Box<[usize]> {
             (49, dev_config_knob as *const () as usize),
             (119, dev_removed_dump as *const () as usize),
             (101, dev_create_state_object as *const () as usize),
+            (55, dev_pipeline_variant as *const () as usize),
         ],
         Kind::Queue => &[
             (16, queue_signal as *const () as usize),
@@ -3436,6 +3439,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
         d.vbs = Default::default();
     }
     p.memory_waits.lock().unwrap().clear();
+    p.fade.store(0, Relaxed);
     // Pages of a recording that was not submitted: not on the card, back to the pool.
     for (_, s) in std::mem::take(&mut *p.stamp_pages.lock().unwrap()) {
         s.put();
@@ -3697,7 +3701,7 @@ unsafe extern "system" fn list_shading_rate_image(this: *mut c_void, image: *mut
 }
 static SLOT75: host::Counter = host::Counter::new("gfx: list slot 75 (a pixel-program flag bit, meaning open: X-528), not done");
 static CLEAR_BRACKETS: host::Counter = host::Counter::new("gfx: clear-batch brackets (list slot 101), nothing to do on the PC");
-static QUAD_MASKS: host::Counter = host::Counter::new("gfx: per-quad sample masks set (list slot 142, a screen-door fade): not done, draws stay opaque");
+static QUAD_MASKS: host::Counter = host::Counter::new("gfx: per-quad sample masks set (list slot 142, a screen-door fade): passed to the pixel programs at b3 space900");
 
 // exe: X-528 (open)
 /// List slot 75: (u8 flag), bit 46 of the pixel program object's flags, sent when it changes.
@@ -3714,14 +3718,22 @@ unsafe extern "system" fn list_clear_bracket(_this: *mut c_void, _kind: u32, _on
     CLEAR_BRACKETS.hit();
 }
 // exe: X-530
-/// List slot 142: (u64 mask), samples kept per 2x2 pixel quad (the AMD sample-mask layout, 16
-/// bits a pixel), all ones = none: the game's screen-door fade. Direct3D 12 has no per-pixel
-/// mask, so the draws stay opaque, a named gap counted when a mask other than all ones is set.
-// ponytail: the faithful form is a discard in the converted pixel program from (x&1, y&1)'s bits.
-unsafe extern "system" fn list_quad_sample_mask(_this: *mut c_void, mask: u64) {
+/// List slot 142: (u64 mask), samples kept per 2x2 pixel quad (the AMD sample-mask layout:
+/// pixel (x&1, y&1) takes bits 16*((y&1)*2 + (x&1)) and up, sample s its bit s), all ones = none:
+/// the game's screen-door fade. Direct3D 12 has no per-quad mask: it goes to the converted pixel
+/// programs as two root constants (b3 in REMAINDER_SPACE, roots.rs), which write it into
+/// SV_Coverage (lane D); kept per list and set again at each graphics root-signature bind.
+unsafe extern "system" fn list_quad_sample_mask(this: *mut c_void, mask: u64) {
+    let _ours = crate::ours();
     if mask != u64::MAX {
         QUAD_MASKS.hit();
-        host::meter::count("gfx: screen-door fades drawn opaque (list slot 142)", 1, true);
+    }
+    pre(this).fade.store(!mask, Relaxed);
+    if let Some(i) = root_info(pre(this).graphics_root.load(Relaxed)).and_then(|r| r.fade) {
+        unsafe {
+            let (v, r) = pc::<List>(this);
+            (v.SetGraphicsRoot32BitConstants)(r, i, 2, &mask as *const u64 as *const c_void, 0)
+        }
     }
 }
 
@@ -4100,6 +4112,10 @@ unsafe extern "system" fn list_graphics_root_signature(this: *mut c_void, s: *mu
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetGraphicsRootSignature)(r, real_of(s));
+        if let Some(i) = root_info(s).and_then(|i| i.fade) {
+            let m = !pre(this).fade.load(Relaxed);
+            (v.SetGraphicsRoot32BitConstants)(r, i, 2, &m as *const u64 as *const c_void, 0);
+        }
         if let (Some(i), Some(va)) = (root_info(s).and_then(|i| i.remainder), views::remainders_va()) {
             (v.SetGraphicsRootShaderResourceView)(r, i, va);
         }
@@ -4336,7 +4352,40 @@ unsafe extern "system" fn dev_create_state_object(_this: *mut c_void, desc: *con
     let _ours = crate::ours();
     STATE_OBJECTS.hit();
     let (ty, n) = if desc.is_null() { (-1, 0) } else { unsafe { ((*desc).Type.0, (*desc).NumSubobjects) } };
-    host::log!("gfx: a ray-tracing pipeline (state object type {ty}, {n} subobjects) answered failed: its libraries are not converted");
+    // What goes in: each library's container (hash, kind, bytes) and export names, the hit groups.
+    let mut parts = vec![];
+    if !desc.is_null() && n != 0 {
+        for so in unsafe { std::slice::from_raw_parts((*desc).pSubobjects, n as usize) } {
+            if so.Type == D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY && !so.pDesc.is_null() {
+                let l = unsafe { &*(so.pDesc as *const D3D12_DXIL_LIBRARY_DESC) };
+                let bytes = unsafe { std::slice::from_raw_parts(l.DXILLibrary.pShaderBytecode as *const u8, l.DXILLibrary.BytecodeLength) };
+                let hash = shader::container::hash(bytes).map(|h| h.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap_or_default();
+                let names: Vec<String> = if l.NumExports == 0 { vec![] } else { unsafe { std::slice::from_raw_parts(l.pExports, l.NumExports as usize) }.iter().map(|e| unsafe { e.Name.to_string() }.unwrap_or_default()).collect() };
+                parts.push(format!("library {hash} kind {:?} {} bytes exports {names:?}", shader::container::kind(bytes).map(|k| k.0), bytes.len()));
+            }
+        }
+        let groups = unsafe { std::slice::from_raw_parts((*desc).pSubobjects, n as usize) }.iter().filter(|s| s.Type == D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP).count();
+        parts.push(format!("{groups} hit groups"));
+    }
+    host::log!("gfx: a ray-tracing pipeline (state object type {ty}, {n} subobjects: {}) answered failed: its libraries are not converted", parts.join("; "));
+    if !out.is_null() {
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    E_FAIL
+}
+
+static VARIANTS: host::Counter = host::Counter::new("gfx: pipeline variants by override records (device slot 55: answered with none; the game makes each one whole through slot 86)");
+
+/// Device slot 55: (device, base pipeline, record count, records, riid, out), the game's cache
+/// of a pipeline made again with other depth-stencil, rasterizer or blend state (records of
+/// 0x14c bytes). Answered with no pipeline: lane X read that the game then makes the variant in
+/// full through slot 86, which gfx answers, so the picture is the same and only the creation
+/// count differs.
+// ponytail: no variant from records; build it from the base pipeline's description and the
+// records if pipeline creation time shows in the frame.
+unsafe extern "system" fn dev_pipeline_variant(_this: *mut c_void, _base: *mut c_void, _count: u32, _records: *const c_void, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let _ours = crate::ours();
+    VARIANTS.hit();
     if !out.is_null() {
         unsafe { *out = std::ptr::null_mut() };
     }
