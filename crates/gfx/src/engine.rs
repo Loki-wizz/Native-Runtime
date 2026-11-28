@@ -1454,10 +1454,13 @@ static HOLES: host::Counter = host::Counter::new("gfx: engine draws whose progra
 fn fill_holes(st: &ListState, layout: &Layout) {
     let Some(dev) = crate::device() else { return };
     let mut filled = false;
+    let now = host::meter::presents();
     for b in &layout.binds {
         let mut fill = |param: u8, i: u32, uav: bool, dim: u32| {
             let Some(h) = get(&st.tables, param as u32) else { return };
             let game = h as usize + i as usize * crate::views::RECORD;
+            // A texture view made null before its texture was there, made again once it is.
+            crate::remake_pending(game, now);
             if crate::views::holds_own(game) == Some(false) {
                 crate::views::fill_null(&dev, game, uav, dim);
                 filled = true;

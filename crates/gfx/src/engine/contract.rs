@@ -212,7 +212,8 @@ fn entries(c: &Ctx, st: &ListState, b: &Bind) {
     for e in &b.expects {
         let Entry::Table(i) = e.entry else { continue };
         let Some(h) = get(&st.tables, e.param as u32) else { continue }; // counted at its user word
-        entry(c, h as usize + i as usize * crate::views::RECORD, &format!("table {} entry {i}", e.param), Some(e));
+        let n = b.tables.iter().find(|t| t.0 == e.param).map_or(i + 1, |t| t.1);
+        entry(c, (h as usize, n), i, &format!("table {} entry {i}", e.param), Some(e));
     }
     for &(param, n) in &b.tables {
         let Some(h) = get(&st.tables, param as u32) else { continue };
@@ -221,13 +222,15 @@ fn entries(c: &Ctx, st: &ListState, b: &Bind) {
             if b.expects.iter().any(|e| e.param == param && e.entry == Entry::Table(i)) {
                 continue;
             }
-            entry(c, h as usize + i as usize * crate::views::RECORD, &format!("table {param} entry {i}"), None);
+            entry(c, (h as usize, n), i, &format!("table {param} entry {i}"), None);
         }
     }
 }
 
-/// One table entry at game handle `game` against what the program reads there.
-fn entry(c: &Ctx, game: usize, at: &str, e: Option<&super::Expect>) {
+/// Entry `i` of the table at game handle `table.0` (`table.1` entries the program reads) against
+/// what the program reads there.
+fn entry(c: &Ctx, table: (usize, u32), i: u32, at: &str, e: Option<&super::Expect>) {
+    let game = table.0 + i as usize * crate::views::RECORD;
     match crate::views::written(game) {
         None => return c.fail(&ENTRY_OUTSIDE, at, "a slot of the view table", &format!("{game:#x}")),
         Some(false) => {
@@ -236,7 +239,10 @@ fn entry(c: &Ctx, game: usize, at: &str, e: Option<&super::Expect>) {
             // an older lap's. Only while lines are still logged (64 a kind): the address check is a
             // VirtualQuery, milliseconds in the game's large heaps.
             let words: Option<[u32; 8]> = (ENTRY_UNWRITTEN.get() < 64 && crate::readable(game, 32)).then(|| unsafe { std::ptr::read_unaligned(game as *const [u32; 8]) });
-            return c.fail(&ENTRY_UNWRITTEN, at, "a view (real or null)", &format!("nothing made at {game:#x}, the game's words there {words:x?}"));
+            // The table's written extent and laps (logged lines only): a short run written this
+            // present is a table the game laid out shorter than the program reads.
+            let laps = words.map(|_| crate::views::table_laps(table.0, table.1)).unwrap_or_default();
+            return c.fail(&ENTRY_UNWRITTEN, at, "a view (real or null)", &format!("nothing made at {game:#x}, the game's words there {words:x?}; {laps}"));
         }
         Some(true) => {}
     }
@@ -303,7 +309,10 @@ fn layout_ok(c: &Ctx, game: usize, at: &str, uav: bool) {
     if owner == 0 || owner & crate::OWNER_AT != 0 {
         return;
     }
-    let Some(l) = crate::texture_layout(owner as *mut _) else { return };
+    // The layout at the draw's place: the list's own last barrier on it, else the submitted one
+    // (layouts.rs; a list not yet submitted after others recorded later: inexact there).
+    let here = crate::layouts::at(c.list as *mut _, crate::real_of(owner as *mut _)).filter(|&l| l != u32::MAX);
+    let Some(l) = here.or_else(|| crate::texture_layout(owner as *mut _)) else { return };
     let l = D3D12_BARRIER_LAYOUT(l as i32);
     let ok = if uav {
         [D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS].contains(&l)

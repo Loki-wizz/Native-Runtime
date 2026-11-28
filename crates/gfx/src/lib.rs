@@ -29,6 +29,7 @@ mod frames;
 mod viewcache;
 mod indirect;
 mod pipelib;
+mod pending;
 mod places;
 mod present;
 mod card;
@@ -42,6 +43,7 @@ mod roots;
 mod sched;
 mod stamps;
 mod states;
+mod layouts;
 mod passes;
 mod argcensus;
 mod textures;
@@ -2631,6 +2633,7 @@ unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const 
     // A texture made in a legacy state is in that state's layout until the first barrier.
     if pd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
         pre(o as *mut c_void).layout.store((layout_of_state(state.0).0 as u32).wrapping_add(1), Relaxed);
+        layouts::made(real_of(o as *mut c_void), layout_of_state(state.0).0 as u32);
     }
     give_hooked(o, &res, hooked);
     unsafe { *out = o as *mut c_void };
@@ -2929,6 +2932,7 @@ unsafe extern "system" fn dev_create_committed3(this: *mut c_void, props: *const
     // A texture's creation layout is its layout until the first barrier (as slot 133's).
     if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
         pre(o as *mut c_void).layout.store((layout.0 as u32).wrapping_add(1), Relaxed);
+        layouts::made(real_of(o as *mut c_void), layout.0 as u32);
     }
     give_hooked(o, &res, hooked);
     unsafe { *out = o as *mut c_void };
@@ -3247,7 +3251,13 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
     views::set_facts(game, srv_facts(Some(r), Some(&v)));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
     views::set_owner(game, OWNER_AT | addr as usize, v.ViewDimension.0 as u32);
-    match home_at(&r, addr, mem::Access::Read) {
+    let at = home_at(&r, addr, mem::Access::Read);
+    // A texture not there yet: the null view made below is kept, to be made again once one is
+    // (pending.rs). Address 0 is no texture on the console either.
+    if matches!(at, AtHome::NoTexture) && addr != 0 && r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        pending::keep(game, r, unsafe { std::ptr::read_unaligned(view as *const [u64; 6]) }, false);
+    }
+    match at {
         AtHome::Buffer(home) => {
             let b = unsafe { v.Anonymous.Buffer };
             let elem = srv_elem(&v);
@@ -3291,7 +3301,11 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
     views::set_facts(game, uav_facts(Some(r), Some(&v)));
     views::set_owner(game, OWNER_AT | unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) } as usize, v.ViewDimension.0 as u32);
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
-    match home_at(&r, addr, mem::Access::Write) {
+    let at = home_at(&r, addr, mem::Access::Write);
+    if matches!(at, AtHome::NoTexture) && addr != 0 && r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        pending::keep(game, r, unsafe { std::ptr::read_unaligned(view as *const [u64; 6]) }, true);
+    }
+    match at {
         AtHome::Buffer(home) => {
             let b = unsafe { v.Anonymous.Buffer };
             if b.CounterOffsetInBytes != 0 {
@@ -3319,6 +3333,30 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
         },
         _ => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null_uav(&v)), h),
     }
+}
+
+// exe: X-334, X-335
+/// A texture view kept at game handle `game` (pending.rs), made again at its slot once a texture's
+/// home starts at its address; checked once a present (`now`). Called where every draw's table
+/// entries pass (engine.rs `fill_holes`).
+pub(crate) fn remake_pending(game: usize, now: u64) -> bool {
+    let Some(p) = pending::due(game, now) else { return false };
+    let access = if p.uav { mem::Access::Write } else { mem::Access::Read };
+    let there = mem::home_for(p.addr(), access).is_some_and(|h| h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == p.res.Dimension);
+    let dev = DEVICE.load(Acquire);
+    if !there || dev.is_null() {
+        return false;
+    }
+    let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: game };
+    unsafe {
+        if p.uav {
+            dev_uav_at(dev as *mut c_void, &p.res, p.view.as_ptr() as *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h);
+        } else {
+            dev_view_at(dev as *mut c_void, &p.res, p.view.as_ptr() as *const D3D12_SHADER_RESOURCE_VIEW_DESC, h);
+        }
+    }
+    pending::REMADE.hit();
+    true
 }
 
 // exe: X-160, X-294
@@ -4560,6 +4598,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     // unordered layout and its submission was refused (ERROR 1334, gate5v, at the world's door).
     if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && !by_stream {
         pre(o as *mut c_void).layout.store((layout.0 as u32).wrapping_add(1), Relaxed);
+        layouts::made(real_of(o as *mut c_void), layout.0 as u32);
     }
 
     pre(o as *mut c_void).own_home.store(own_home, Relaxed);
@@ -5116,6 +5155,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     }
     let hr = unsafe {
         let (v, r) = pc::<List>(this);
+        layouts::begin(real_of(this));
         (v.Reset)(r, real_of(alloc), real_of(pipeline))
     };
     if hr.is_ok() {
@@ -6379,10 +6419,14 @@ fn layout31() -> u32 {
     })
 }
 
-/// The layout gfx last moved texture `o` to (None: not known).
+/// The layout texture `o` is in after the lists submitted so far, its subresource 0 (`layouts`),
+/// else the one it was made in (None: not known, or undefined).
 pub(crate) fn texture_layout(o: *mut c_void) -> Option<u32> {
     if o.is_null() || kind_of(o) != Some(Kind::Resource) {
         return None;
+    }
+    if let Some(l) = layouts::submitted(real_of(o)) {
+        return (l != u32::MAX).then_some(l);
     }
     match pre(o).layout.load(Relaxed) {
         0 => None,
@@ -6395,7 +6439,11 @@ static TWIN_BARRIER_LINES: AtomicU32 = AtomicU32::new(0);
 static DEPTH_WRITTEN: host::Counter = host::Counter::new("gfx: depth textures the console lets shaders write: unordered or target layouts taken as depth-write (the shader writes do not reach them yet)");
 static SYNC_NONE: host::Counter = host::Counter::new("gfx: enhanced barrier sides with sync NONE sent with SYNC_ALL (the PC bars other accesses in the same submission)");
 pub(crate) static PARKED_COMMON: host::Counter = host::Counter::new("gfx: texture barrier sides with no access in the common layout given the common access (the console's PRESENT park, legal on the PC)");
-static NO_ACCESS_KEPT: host::Counter = host::Counter::new("gfx: texture barrier sides with no access and sync NONE kept (undefined, or a layout with no access of its own: reused in one submission, error 1417)");
+static NO_ACCESS_KEPT: host::Counter = host::Counter::new("gfx: texture barrier sides with no access and sync NONE kept (a layout with no access of its own: reused in one submission, error 1417)");
+pub(crate) static UNDEFINED_SYNCED: [host::Counter; 2] = [
+    host::Counter::new("gfx: texture barrier before-sides in the undefined layout (a discard) sent with SYNC_ALL and no access (error 1417's class: accessed earlier in the submission)"),
+    host::Counter::new("gfx: texture barrier after-sides in the undefined layout (a park) sent with SYNC_ALL and no access (error 1417's class: accessed later in the submission)"),
+];
 static PARKED_IN_LAYOUT: host::Counter = host::Counter::new("gfx: texture barrier sides with no access in a layout other than common given that layout's own access and SYNC_ALL (error 1417's class, gate6a)");
 
 /// The access a texture layout allows by itself (enhanced barriers: each layout's compatible
@@ -6492,9 +6540,8 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
             if ty == 1 {
                 // LayoutBefore and LayoutAfter: word 2's halves. 31 on either side is the same
                 // substitution (`layout31`), so the game's "into 31" and its later "out of 31"
-                // name one real layout by construction. The whole texture's "after" is recorded
-                // (in recording order, which the card's order may differ from: so it is not used to
-                // translate, only checked and read by the present).
+                // name one real layout by construction. The layouts the layer holds are
+                // `layouts`' (fed below, after every rewrite here).
                 let (gb, ga) = (e[2] as u32, (e[2] >> 32) as u32);
                 let (mut before, mut after) = (console_layout(gb), console_layout(ga));
                 // The same depth textures: a barrier into or out of the unordered or target layout
@@ -6544,11 +6591,6 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                     }
                 }
                 e[2] = before as u64 | (after as u64) << 32;
-                // Subresources word 4: IndexOrFirstMipLevel u32::MAX with no count is the whole texture.
-                if e[4] as u32 == u32::MAX && kind_of(o) == Some(Kind::Resource) {
-                    // An undefined layout after (u32::MAX) is recorded as not known (0): gate4z panicked here.
-                    pre(o).layout.store(after.wrapping_add(1), Relaxed);
-                }
                 if gb == 31 || ga == 31 {
                     layout31_log(o, &e, gb, ga);
                 }
@@ -6563,30 +6605,61 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
             // layout here) and the take-up from it, often in one submission (the logs' shapes):
             // there the common access, which the common layout allows, and SYNC_ALL. A side with
             // no access in another layout (gate6a: 1417 twice, a texture's two subresources)
-            // gets that layout's own access and SYNC_ALL the same way; one in an undefined
-            // layout, or one with no access of its own, keeps NONE (counted: a 1417 if reused in
-            // the submission). A buffer has no layout: SYNC_ALL with its access as given.
+            // gets that layout's own access and SYNC_ALL the same way. One in the undefined layout
+            // keeps no access (its only access) and takes SYNC_ALL, which the PC allows there
+            // (lane S's probes: a park into undefined and a discard out of it in one submission,
+            // in one list or two, are 1417 with NONE and clean with ALL; lanes1 and lanes2's
+            // 1417s). One in a layout with no access of its own keeps NONE (counted). A buffer has
+            // no layout: SYNC_ALL with its access as given.
             for side in [0, 32] {
                 if (e[0] >> side) as u32 != 0 {
                     continue;
                 }
                 if ty == 1 && (e[1] >> side) as u32 == D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32 {
                     let layout = (e[2] >> side) as u32;
-                    let Some(access) = layout_access(layout) else {
-                        if NO_ACCESS_KEPT.hit() <= 8 {
-                            host::log!("gfx: a texture barrier side with no access and sync NONE kept on {o:p}: layout {layout:#x} ({} side), subresources word {:#x}", if side == 0 { "before" } else { "after" }, e[4]);
+                    match layout_access(layout) {
+                        Some(access) => {
+                            e[1] = e[1] & !(0xffff_ffffu64 << side) | (access.0 as u32 as u64) << side;
+                            if layout == D3D12_BARRIER_LAYOUT_COMMON.0 as u32 {
+                                PARKED_COMMON.hit();
+                            } else {
+                                PARKED_IN_LAYOUT.hit();
+                            }
                         }
-                        continue;
-                    };
-                    e[1] = e[1] & !(0xffff_ffffu64 << side) | (access.0 as u32 as u64) << side;
-                    if layout == D3D12_BARRIER_LAYOUT_COMMON.0 as u32 {
-                        PARKED_COMMON.hit();
-                    } else {
-                        PARKED_IN_LAYOUT.hit();
+                        None if layout == D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32 => {
+                            UNDEFINED_SYNCED[side as usize / 32].hit();
+                        }
+                        None => {
+                            if NO_ACCESS_KEPT.hit() <= 8 {
+                                host::log!("gfx: a texture barrier side with no access and sync NONE kept on {o:p}: layout {layout:#x} ({} side), subresources word {:#x}", if side == 0 { "before" } else { "after" }, e[4]);
+                            }
+                            continue;
+                        }
                     }
                 }
                 e[0] |= (D3D12_BARRIER_SYNC_ALL.0 as u32 as u64) << side;
                 SYNC_NONE.hit();
+            }
+            if ty == 1 {
+                // The layout model (lane S, round 3): sent from the layout this list left each
+                // subresource in, where it touched it before; else the game's, checked at submit.
+                let made = match pre(o).layout.load(Relaxed) {
+                    0 => D3D12_BARRIER_LAYOUT_COMMON.0 as u32,
+                    l => l - 1,
+                };
+                let (before, after) = (e[2] as u32, (e[2] >> 32) as u32);
+                for (sub, b) in layouts::note(real_of(this), e[3] as *mut c_void, made, [e[4], e[5], e[6]], before, after) {
+                    let mut x = e.clone();
+                    (x[4], x[5], x[6]) = (sub[0], sub[1], sub[2]);
+                    if b != before {
+                        let access = if b == u32::MAX { D3D12_BARRIER_ACCESS_NO_ACCESS } else { layout_access(b).unwrap_or(D3D12_BARRIER_ACCESS_COMMON) };
+                        x[0] = x[0] & !0xffff_ffff | D3D12_BARRIER_SYNC_ALL.0 as u32 as u64;
+                        x[1] = x[1] & !0xffff_ffff | access.0 as u32 as u64;
+                        x[2] = b as u64 | (after as u64) << 32;
+                    }
+                    v.extend_from_slice(&x);
+                }
+                continue;
             }
             v.extend_from_slice(&e);
         }

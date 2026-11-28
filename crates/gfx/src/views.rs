@@ -95,6 +95,9 @@ pub(crate) struct Views {
     /// view there that is not raw and kept with the slot (a twin changes when its slot does, so a
     /// list in flight never reads a twin another slot took).
     twins: Box<[AtomicU32]>,
+    /// Per host slot: the present count when gfx last put a view in it + 1 (0: never). With `by`,
+    /// which lap of the game's ring a table entry's view is from (the contract's unwritten line).
+    when: Box<[AtomicU32]>,
 }
 
 static UNWRITTEN_SOURCES: host::Counter = host::Counter::new("gfx: descriptor copies from a game slot gfx never made a view in (a record the game wrote itself; the card gets a stale or never-made descriptor)");
@@ -145,6 +148,7 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
         written: (0..host_slots().div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         by: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
         twins: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
+        when: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
     };
     if VIEWS.set(v).is_err() {
         host::stop!("gfx: a second placed view heap (the first kept: the second's handles reach no view)", ());
@@ -310,6 +314,7 @@ impl Views {
             self.chunk_written(s);
             self.mark(hs);
             self.by[hs as usize].store(s as u32 + 1, Relaxed);
+            self.when[hs as usize].store(host::meter::presents() as u32 + 1, Relaxed);
             let twin = self.twin(dev, game, hs, s);
             crate::engine::slot_mapped(s, hs, twin);
             let h = hs as usize * self.incr;
@@ -418,6 +423,10 @@ static TWIN_SLOTS: host::Counter = host::Counter::new("gfx: host slots given to 
 /// The view at game handle `game` has a raw twin over `t` (None: its twin is its own view). Set
 /// by every view maker before its view is shown (`publish` makes the twin).
 pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
+    // Every view maker starts here with None: a view kept at the slot (pending.rs) is replaced.
+    if t.is_none() {
+        crate::pending::forget(game);
+    }
     if !crate::engine::raw_twins() {
         return;
     }
@@ -435,6 +444,8 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
 
 /// A descriptor copy from game handle `src` to `dst` carries the twin's source with it.
 pub(crate) fn carry_twin(dst: usize, src: usize) {
+    // Every descriptor copy passes here: a kept view goes with it (pending.rs).
+    crate::pending::carry(dst, src);
     if !crate::engine::raw_twins() {
         return;
     }
@@ -507,6 +518,25 @@ impl Views {
         let h = self.in_ring(s).or_else(|| self.map[s].load(Acquire).checked_sub(1));
         Some(h.is_some_and(|h| self.was_written(h) && self.by[h as usize].load(Relaxed) == s as u32 + 1))
     }
+}
+
+/// The table at game handle `base`: its first `n` entries (at most 32) that hold a view of their
+/// own, each with the present it was written at, and the present now. Which entries the game laid
+/// out at this address and in which lap: a run of entries written this present is the table the
+/// game filled; entries from older presents are an earlier lap's.
+pub(crate) fn table_laps(base: usize, n: u32) -> String {
+    let Some(v) = get() else { return String::new() };
+    let mut s = String::new();
+    for i in 0..n.min(32) as usize {
+        let game = base + i * RECORD;
+        if v.holds_own(game) != Some(true) {
+            continue;
+        }
+        let Some(h) = v.slot_of(game).and_then(|g| v.in_ring(g).or_else(|| v.map[g].load(Acquire).checked_sub(1))) else { continue };
+        let w = v.when[h as usize].load(Relaxed);
+        s += &format!("{}{i}@{}", if s.is_empty() { "" } else { " " }, w.saturating_sub(1));
+    }
+    format!("entries with a view of their own (entry@present written): [{s}], present now {}", host::meter::presents())
 }
 
 /// Whether game handle `game` holds a view of its own: written by gfx and not since taken by
