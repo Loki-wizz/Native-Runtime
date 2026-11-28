@@ -244,6 +244,8 @@ pub(super) fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             0..=105 | 256..=511 => (c.src(s1, None)?, c.src(s1 + 1, None)?),
             128..=192 => (format!("{}u", s1 - 128), "0u".to_string()),
             193..=208 => (format!("{}u", (-((s1 - 192) as i32)) as u32), "0xffffffffu".to_string()),
+            // Lane H: a literal below 2^31 (zero and sign extension agree, guide 6.2.1, as s_mov_b64).
+            255 if i.lit.is_some_and(|l| l < 0x8000_0000) => (format!("0x{:08x}u", i.lit.unwrap()), "0u".to_string()),
             _ => return refuse(format!("{name} with 64-bit source {s1}")),
         };
         let op = if name == "v_lshrrev_b64" { ">>" } else { "<<" };
@@ -283,7 +285,9 @@ pub(super) fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let float_ops = ["v_add_f32", "v_sub_f32", "v_subrev_f32", "v_mul_f32", "v_mac_f32", "v_mad_f32", "v_madmk_f32", "v_madak_f32", "v_min_f32", "v_max_f32", "v_mul_legacy_f32", "v_floor_f32", "v_ceil_f32", "v_trunc_f32", "v_fract_f32", "v_rndne_f32", "v_fma_f32", "v_fmac_f32", "v_fmamk_f32", "v_fmaak_f32", "v_min3_f32", "v_max3_f32", "v_log_f32", "v_exp_f32", "v_rcp_f32", "v_rsq_f32", "v_sqrt_f32", "v_sin_f32", "v_cos_f32"];
     let is_float = float_ops.contains(&name);
     let is_float = is_float || compute::FLOAT_OPS.contains(&name);
-    if !is_float && (abs != 0 || neg != 0 || omod != 0 || clamp) {
+    // Lane H: integer-to-float converts take output modifiers on their float result (guide 6.2.2).
+    let out_mods = matches!(name, "v_cvt_f32_u32" | "v_cvt_f32_i32") && abs == 0 && neg == 0;
+    if !is_float && !out_mods && (abs != 0 || neg != 0 || omod != 0 || clamp) {
         return refuse(format!("{name} with input or output modifiers"));
     }
     let mut s = Vec::new();
@@ -433,7 +437,7 @@ pub(super) fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         "v_subrev_nc_u32" => format!("({} - {})", s[1], s[0]),
         // V_CNDMASK_B32 with SDWA (VOP2: the mask is VCC): D = VCC ? S1 : S0.
         "v_cndmask_b32" if i.enc == Enc::Vop2 && c.vcc => format!("(vcc_l ? {} : {})", s[1], s[0]),
-        "v_cvt_f32_u32" => format!("asuint((float){})", s[0]),
+        "v_cvt_f32_u32" => fres(format!("(float){}", s[0]), omod, clamp),
         // Guide 12.8 VOP1 V_CVT_F32_F16 / V_CVT_F16_F32; VOP3 op_sel (bits 14:11): bit 0 reads the
         // source's high half, bit 3 writes the result to the destination's high half; the other
         // half of the destination is kept (guide 12.12, op_sel[3]).
@@ -456,7 +460,7 @@ pub(super) fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
                 (true, false) => return refuse(format!("v_cvt_f16_f32 into the high half of v{dst}, whose low half is not written")),
             }
         }
-        "v_cvt_f32_i32" => format!("asuint((float)asint({}))", s[0]),
+        "v_cvt_f32_i32" => fres(format!("(float)asint({})", s[0]), omod, clamp),
         // Guide 12.8 VOP1 V_CVT_I32_F32 / V_CVT_U32_F32: truncate; out of range (and infinity)
         // saturates, NaN gives 0.
         "v_cvt_i32_f32" => format!("amd_cvt_i32(asfloat({}))", s[0]),
@@ -730,6 +734,9 @@ pub(super) fn vopc(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     if parts.len() != 4 || !(parts[1] == "cmp" || cmpx && c.tree) {
         return refuse(format!("{name} not lifted yet"));
     }
+    // Lane H: the sources are read before the destination becomes a mask (it may be one of them).
+    let (a, b) = (c.src(s0, i.lit)?, c.src(s1, i.lit)?);
+    let (a, b) = if sd { (sdwa_sel(&a, i.f(50, 48), i.f(51, 51) == 1)?, sdwa_sel(&b, i.f(58, 56), i.f(59, 59) == 1)?) } else { (a, b) };
     let dst = if cmpx {
         "act_".to_string()
     } else if sd && i.f(47, 47) == 1 && i.f(46, 40) != 106 {
@@ -747,8 +754,6 @@ pub(super) fn vopc(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     if ty == "f16" && op == "class" && matches!(s0, 240..=248) {
         return refuse(format!("{name} with an inline float constant (f16 value)"));
     }
-    let (a, b) = (c.src(s0, i.lit)?, c.src(s1, i.lit)?);
-    let (a, b) = if sd { (sdwa_sel(&a, i.f(50, 48), i.f(51, 51) == 1)?, sdwa_sel(&b, i.f(58, 56), i.f(59, 59) == 1)?) } else { (a, b) };
     if (abs | neg) != 0 && ty != "f32" {
         return refuse(format!("{name} with modifiers"));
     }

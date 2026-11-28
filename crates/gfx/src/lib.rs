@@ -216,6 +216,9 @@ fn removal_report() {
             host::log!("gfx: removal page fault at card address {:#x}", pf.PageFaultVA);
         }
     }
+    // What each queue had signalled, finished and was to wait on: a hang before a submission's
+    // first operation is a wait the card could not pass, or work outside these lists.
+    queues_report("gfx: at the removal");
 }
 
 /// Tests: a test that fails on a removed device (the shared WARP one: all tests in the process
@@ -243,12 +246,7 @@ fn removal_on_panic() {
 /// At a stall (host's reporter): each queue's own fence, signalled against done, what it would
 /// wait on next, and the present fence.
 fn stall_report() {
-    for &q in QUEUES.lock().unwrap().iter() {
-        let p = pre(q as *mut c_void);
-        let done = p.fence.get().map(|f| unsafe { f.GetCompletedValue() });
-        let waits: Vec<String> = p.waits.lock().unwrap().iter().map(|(f, v)| format!("{:p} for {v} (done {})", f.as_raw(), unsafe { f.GetCompletedValue() })).collect();
-        host::log!("STALL gfx: {}: signalled {}, done {done:?}, held work {}, waits next {waits:?}", object_name(real_of(q as *mut c_void)), p.signalled.load(Relaxed), queued_work(q as *mut c_void));
-    }
+    queues_report("STALL gfx");
     if let Ok(g) = present::PRESENTER.try_lock() {
         if let Some(pr) = g.as_ref() {
             host::log!("STALL gfx: presents signalled {}, done {}", pr.next, unsafe { pr.fence.GetCompletedValue() });
@@ -257,6 +255,37 @@ fn stall_report() {
         host::log!("STALL gfx: the presenter's lock is held (a present is waiting)");
     }
 }
+
+/// Reports other crates add to gfx's stall and removal reports (stream's copy queue: lane E; stream
+/// depends on gfx, so gfx cannot call it). Each must take no lock that may be held for good.
+static REPORTS: Mutex<Vec<fn() -> String>> = Mutex::new(Vec::new());
+pub fn add_report(f: fn() -> String) {
+    REPORTS.lock().unwrap().push(f);
+}
+
+/// Each queue's own fence, signalled against done, what it would wait on next. try_lock only: it
+/// runs from the stall reporter and from a device removal, where a lock may be held for good.
+fn queues_report(prefix: &str) {
+    let Ok(qs) = QUEUES.try_lock() else {
+        return host::log!("{prefix}: the queue list's lock is held");
+    };
+    for &q in qs.iter() {
+        let p = pre(q as *mut c_void);
+        let done = p.fence.get().map(|f| unsafe { f.GetCompletedValue() });
+        let waits: Vec<String> = match p.waits.try_lock() {
+            Ok(w) => w.iter().map(|(f, v)| format!("{:p} for {v} (done {})", f.as_raw(), unsafe { f.GetCompletedValue() })).collect(),
+            Err(_) => vec!["(lock held)".into()],
+        };
+        host::log!("{prefix}: {}: signalled {}, done {done:?}, held work {}, waits next {waits:?}", object_name(real_of(q as *mut c_void)), p.signalled.load(Relaxed), queued_work(q as *mut c_void));
+    }
+    drop(qs);
+    if let Ok(rs) = REPORTS.try_lock() {
+        for f in rs.iter() {
+            host::log!("{prefix}: {}", f());
+        }
+    }
+}
+
 
 /// Diag builds and tests: the debug layer, its messages into our log (PLAN 16 A), and the card's
 /// record for a removal (DRED), once, before any device: turning them on while a device exists
@@ -1359,12 +1388,40 @@ unsafe extern "system" fn dev_create_root_signature(this: *mut c_void, node: u32
         b.hash(&mut h);
         let key = h.finish();
         let _ = pre(unsafe { *out }).root_key.set(key);
+        record_root(key, b);
         if cfg!(debug_assertions) {
             let w: Vec<u16> = format!("game root signature {key:016x}").encode_utf16().chain([0]).collect();
             let _ = unsafe { typed::<ID3D12RootSignature>(*out).SetName(windows::core::PCWSTR(w.as_ptr())) };
         }
     }
     hr
+}
+
+/// Diag: each distinct root signature, as created (gfx's extended form), in `<run>.roots.tsv`:
+/// key (the pipelines file's root_key), parameters, static samplers.
+fn record_root(key: u64, blob: &[u8]) {
+    use std::io::Write;
+    static FILE: Mutex<Option<(std::collections::HashSet<u64>, Option<std::fs::File>)>> = Mutex::new(None);
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let mut g = FILE.lock().unwrap();
+    let (seen, f) = g.get_or_insert_with(|| {
+        let f = std::env::var_os("VICTORY_RUN").and_then(|run| {
+            let mut p = host::paths::logs_dir().join(run);
+            p.as_mut_os_string().push(".roots.tsv");
+            let mut f = std::fs::File::create(&p).ok()?;
+            let _ = f.write_all(b"root_key\tparameters\tstatic_samplers\n");
+            Some(f)
+        });
+        (std::collections::HashSet::new(), f)
+    });
+    if seen.insert(key) {
+        if let Some(f) = f {
+            let (ps, ss) = roots::describe(blob);
+            let _ = writeln!(f, "{key:016x}\t{ps}\t{ss}");
+        }
+    }
 }
 
 /// A descriptor heap the game made through us (slot 14): its real start, the end of its game
@@ -2706,14 +2763,22 @@ unsafe extern "system" fn list_slot71(_this: *mut c_void, _at: usize, _value: u3
 }
 
 // exe: X-439, X-440
-/// List slot 72: (list, address, 0, 0, u32 mode 1), an end-of-pipe timestamp written to a query
+/// List slot 72 (the console's Write64BitValueBottomOfPipeX: destination, value, flush, flags):
+/// the game passes flags GPU_TIMESTAMP (1), so the value is ignored and an end-of-pipe timestamp
+/// is written to the destination. Any other flags (a plain value, or a system timestamp) is a
+/// named stop until seen.
+/// (list, address, 0, 0, u32 mode 1), an end-of-pipe timestamp written to a query
 /// object's slot (query kind 2): a TIMESTAMP query into a page of the list's, the page resolved
 /// once at the list's close (`list_close`, the form Microsoft's samples use: one resolve per
 /// range at the end, none between the game's commands), and each 8 bytes copied to the address
 /// once the submission has completed. Pages are made once and reused (`STAMP_POOL`).
-unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, _x: usize, _y: usize, _mode: u32) -> HRESULT {
+unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, value: usize, flush: usize, mode: u32) -> HRESULT {
     let _ours = crate::ours();
     LIST_TIMESTAMPS.hit();
+    if mode != 1 {
+        host::log!("gfx: list slot 72 with flags {mode:#x} (value {value:#x}, flush {flush:#x}) to {at:#x}");
+        host::stop!("gfx: a bottom-of-pipe write that is not a GPU timestamp (list slot 72)");
+    }
     let (v, r) = unsafe { pc::<List>(this) };
     if unsafe { (v.base__.GetType)(r) } == D3D12_COMMAND_LIST_TYPE_COPY {
         host::stop!("gfx: a timestamp to an address on a copy list (copy-queue timestamps not checked)");
@@ -3751,16 +3816,19 @@ unsafe extern "system" fn list_shading_rate_image(this: *mut c_void, image: *mut
         Err(_) => host::stop!("gfx: a shading-rate image on a list without ID3D12GraphicsCommandList5"),
     }
 }
-static SLOT75: host::Counter = host::Counter::new("gfx: list slot 75 (a pixel-program flag bit, meaning open: X-528), not done");
+static SLOT75: host::Counter = host::Counter::new("gfx: list slot 75 (force Z order) with 0, the default: nothing to do");
 static CLEAR_BRACKETS: host::Counter = host::Counter::new("gfx: clear-batch brackets (list slot 101), nothing to do on the PC");
 static QUAD_MASKS: host::Counter = host::Counter::new("gfx: per-quad sample masks set (list slot 142, a screen-door fade): passed to the pixel programs at b3 space900");
 
-// exe: X-528 (open)
-/// List slot 75: (u8 flag), bit 46 of the pixel program object's flags, sent when it changes.
-// ponytail: not done; its meaning is open with lane X.
+// exe: X-528
+/// List slot 75: the console's SetPixelShaderDepthForceZOrderX(BOOL), from bit 46 of the pixel
+/// program object's flags. 0 (the default order) needs nothing; 1 forces the late-Z order, which
+/// Direct3D 12 does not offer per draw: a named stop until seen.
 unsafe extern "system" fn list_slot75(_this: *mut c_void, flag: u32) {
-    if SLOT75.hit() <= 2 {
-        host::log!("gfx: list slot 75 flag {flag:#x} (not done, X-528 open)");
+    SLOT75.hit();
+    if flag & 0xff != 0 {
+        host::log!("gfx: list slot 75 (force Z order) with {flag:#x}");
+        host::stop!("gfx: a pixel program forcing its Z order (list slot 75 = 1)");
     }
 }
 // exe: X-529
@@ -3981,18 +4049,25 @@ unsafe extern "system" fn resource_desc(this: *mut c_void, out: *mut D3D12_RESOU
     out
 }
 
-static CONSOLE_LAYOUTS: host::Counter = host::Counter::new("gfx: barrier layout 31 (direct-queue read, compute-accessible) taken as COMMON (this runtime lacks it)");
+static CONSOLE_LAYOUTS: host::Counter = host::Counter::new("gfx: barrier layout PRESENT (the console's 31) taken as COMMON (the PC's PRESENT)");
+static COMPUTE_ACCESSIBLE: host::Counter = host::Counter::new("gfx: barrier layout direct-queue read, compute-accessible (the console's 32) taken as GENERIC_READ (this runtime lacks the PC's 31)");
 
 // exe: X-454, X-455, X-456, X-457
-/// A texture barrier layout: the game's values are the PC's. 31 is
-/// DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_ACCESSIBLE, which this runtime does not know: COMMON
-/// gives the same result (perhaps a decompression on the card).
+/// A texture barrier layout. The console's values are the PC's up to 30 (the console's own header);
+/// then the console has 31 PRESENT, which on the PC is COMMON (its frame-end layout for the
+/// targets: "done rendering, ready to present"), and 32 DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_
+/// ACCESSIBLE, the PC's 31, which this machine's runtime refuses (`layout_31_pair_on_this_runtime`):
+/// GENERIC_READ, reads on the direct and compute queues.
 fn console_layout(l: u32) -> u32 {
     match l {
         0..=30 | u32::MAX => l,
         31 => {
             CONSOLE_LAYOUTS.hit();
             layout31()
+        }
+        32 => {
+            COMPUTE_ACCESSIBLE.hit();
+            D3D12_BARRIER_LAYOUT_GENERIC_READ.0 as u32
         }
         _ => {
             host::log!("gfx: a barrier layout {l}");
@@ -4001,16 +4076,11 @@ fn console_layout(l: u32) -> u32 {
     }
 }
 
-static LAYOUT_DISAGREES: host::Counter = host::Counter::new("gfx: barriers out of layout 31 where gfx last recorded another layout for the texture");
+static LAYOUT_DISAGREES: host::Counter = host::Counter::new("gfx: barriers out of layout 31 (PRESENT) where gfx last recorded another layout for the texture");
 
-/// The layout a texture goes to where the game says 31 (DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_
-/// ACCESSIBLE, the game's frame-end layout for its targets). This machine's runtime refuses 31
-/// ("UNKNOWN (31) is incompatible with command list type DIRECT", `layout_31_on_this_runtime`).
-/// COMMON by default: legal on every queue, what the game's 31 allows (direct-queue reads, the
-/// compute queues reading it), and the only layout the present's legacy barriers take. For the
-/// card test `VICTORY_LAYOUT31=generic` (GENERIC_READ, the nearest real layout: reads on direct
-/// and compute queues) or `shader` (SHADER_RESOURCE). The present starts from the layout gfx
-/// last put the surface in (`Pre::layout`), whichever is chosen.
+/// What the console's PRESENT (31) is sent as: COMMON, the PC's PRESENT. The present's legacy
+/// barriers need it. (`VICTORY_LAYOUT31=generic|shader` stays for comparison runs only; both
+/// were run on the card, gate2f and gate2g, and changed nothing.)
 fn layout31() -> u32 {
     static L: OnceLock<u32> = OnceLock::new();
     *L.get_or_init(|| match std::env::var("VICTORY_LAYOUT31").as_deref() {
