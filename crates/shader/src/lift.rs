@@ -116,6 +116,9 @@ pub struct Env {
     /// A mesh program's output limits (lane B, `ngg::emit::psv_mesh`): vertices, primitives,
     /// topology.
     pub mesh: Option<[u32; 3]>,
+    /// A pixel program's input enable word from its container's program blob (fssm.rs; bit 12
+    /// the front face, bits 8..11 the position components; D-12).
+    pub ps_ena: Option<u32>,
 }
 
 impl Env {
@@ -128,6 +131,7 @@ impl Env {
             psv_inputs: chunk(b"PSV0").and_then(|c| crate::sig::psv(c).ok()).map(|p| p.inputs),
             numthreads: chunk(b"PSV0").and_then(crate::sig::psv_numthreads),
             mesh: chunk(b"PSV0").and_then(crate::ngg::emit::psv_mesh),
+            ps_ena: crate::container::fssm(dxbc).and_then(|m| crate::fssm::stage(&m, 5)).and_then(|s| s.ps_ena),
             pos_read: chunk(b"ISG1").and_then(|c| crate::sig::elements(c).ok()).and_then(|e| e.iter().find(|x| x.system_value == 1).map(|x| x.rw_mask)),
         }
     }
