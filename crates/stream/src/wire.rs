@@ -212,8 +212,24 @@ impl Card for NoCard {
     fn free(&mut self, _: u64) {}
 }
 
+/// Submits an open copy batch about once a millisecond (the game's queues wait for its value).
+fn flusher() {
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        if crate::card::BATCH_OPEN.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let mut g = wire_lock!();
+            if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+                if let Err(e) = c.flush() {
+                    host::log!("stream: a copy batch refused: {e}");
+                }
+            }
+        }
+    }
+}
+
 pub fn start() {
     START.call_once(|| {
+        std::thread::Builder::new().name("stream flusher".into()).spawn(flusher).expect("the flusher thread");
         mem::on_pool(on_pool);
         gfx::on_console_size(console_size);
         gfx::on_processor_textures(texture_mapped, mapped_frame);
@@ -726,14 +742,18 @@ fn converter() {
     }
 }
 
-/// Ticket `t` passed: signalled on the copy queue after what the conversion submitted there.
+/// Ticket `t` passed: signalled on the copy queue after what the conversion submitted there
+/// (its batch submitted first).
 fn pass(t: u64) {
     let g = GATE.get().expect("a ticket without its gate");
-    let q = match g.1.get() {
-        Some(q) => Some(q),
-        None => {
-            let q = live(&mut wire_lock!()).and_then(|l| l.card.as_ref()).map(|c| c.copy_queue());
-            q.map(|q| g.1.get_or_init(|| q))
+    let q = {
+        let mut w = wire_lock!();
+        match live(&mut w).and_then(|l| l.card.as_mut()) {
+            Some(c) => {
+                let _ = c.flush();
+                Some(g.1.get_or_init(|| c.copy_queue()))
+            }
+            None => g.1.get(),
         }
     };
     let signalled = q.is_some_and(|q| unsafe { q.Signal(&g.0, t) }.is_ok());
