@@ -1318,13 +1318,25 @@ fn lifted_programs_agree_with_the_reference_executor() {
             Some((.., r)) => came(r),
         },
     );
+    // REF_OUT=<path>: one verdict per lifted program, key<TAB>verdict (lane D's scene table).
+    let mut verdicts = String::new();
     for ((key, _), r) in progs.iter().zip(results) {
         let Some((is_void, vertex, has_inputs, r)) = r else { continue };
         lifted += 1;
         if is_void {
             void += 1;
+            verdicts += &format!("{key}	void
+");
             continue;
         }
+        verdicts += &match &r {
+            Ok(t) if t.bad.is_empty() => format!("{key}	agree
+"),
+            Ok(t) => format!("{key}	disagree: {}
+", t.bad[0]),
+            Err(e) => format!("{key}	unchecked: {}
+", e.lines().next().unwrap_or("")),
+        };
         match r {
             Ok(t) => {
                 checked_keys.insert(key.clone());
@@ -1347,6 +1359,9 @@ fn lifted_programs_agree_with_the_reference_executor() {
             }
             Err(e) => unchecked.push((key.clone(), e)),
         }
+    }
+    if let Ok(at) = std::env::var("REF_OUT") {
+        std::fs::write(&at, verdicts).unwrap_or_else(|e| eprintln!("REF_OUT {at}: {e}"));
     }
     let disagree = disagreeing.len();
     eprintln!("time {:.0} s ({})", started.elapsed().as_secs_f64(), phases());
