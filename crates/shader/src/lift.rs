@@ -274,8 +274,9 @@ fn clobber(c: &mut Ctx, r: u32) -> Result<(), String> {
     c.sym.remove(&r);
     c.konst.remove(&r);
     c.masks.remove(&r);
-    // Lane H: in wave32 compute r is not the high half of a mask in r - 1.
-    if r > 0 && c.wave != 32 {
+    // A wave64 mask pair starting one below holds r too; a wave32 mask is one register (tree
+    // mode knows the size).
+    if r > 0 && !(c.tree && !c.w64) {
         c.masks.remove(&(r - 1));
     }
     Ok(())
@@ -376,7 +377,7 @@ impl Ctx {
                 if let Some(x) = self.sym.get(&code) {
                     return refuse(format!("s{code} holds {x:?}, used as a number"));
                 }
-                if self.masks.contains(&code) || code > 0 && self.wave != 32 && self.masks.contains(&(code - 1)) {
+                if self.masks.contains(&code) || code > 0 && !(self.tree && !self.w64) && self.masks.contains(&(code - 1)) {
                     // Lane H: the console wave's mask, asked of the group.
                     return compute::mask_value(self, code);
                 }

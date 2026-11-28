@@ -44,7 +44,8 @@ pub enum PoolEvent {
 #[derive(Default)]
 struct Known {
     /// The last processor-only page window made, waiting for its GPU twin.
-    cpu: Option<(usize, usize)>,
+    /// (base, size, the thread that made it): the boot makes both on one thread, back to back.
+    cpu: std::collections::HashMap<std::thread::ThreadId, (usize, usize)>,
     pair: Option<(usize, usize, usize)>,
     pool: Option<(usize, u32)>,
 }
@@ -56,16 +57,21 @@ static POOL_EVENTS: host::Counter = host::Counter::new("mem: streaming pool even
 
 /// Called for every region mem makes.
 pub(crate) fn region_made(what: &str, base: usize, size: usize) {
+    let me = std::thread::current().id();
     let mut g = KNOWN.lock().unwrap();
     let k = g.get_or_insert_with(Default::default);
     match what {
-        "processor-only page window" => k.cpu = Some((base, size)),
-        "streaming GPU window" => match k.cpu.take() {
-            Some((c, s)) if s == size => k.pair = Some((c, base, size)),
-            _ => host::log!("mem: a streaming GPU window with no processor-only twin of its size"),
+        "processor-only page window" => {
+            k.cpu.insert(me, (base, size));
+        }
+        "streaming GPU window" => match k.cpu.remove(&me).filter(|c| c.1 == size) {
+            Some((c, _)) => k.pair = Some((c, base, size)),
+            None => host::log!("mem: a streaming GPU window with no processor-only twin of its size made just before on its thread"),
         },
         // The twins are made back to back (exe: X-74): anything between ends the wait.
-        _ => k.cpu = None,
+        _ => {
+            k.cpu.remove(&me);
+        }
     }
 }
 
@@ -169,7 +175,8 @@ pub(crate) fn twin(size: usize) -> Option<usize> {
         return None;
     }
     let g = KNOWN.lock().unwrap();
-    g.as_ref()?.cpu.filter(|&(_, s)| s == size).map(|(b, _)| b)
+    let me = std::thread::current().id();
+    g.as_ref()?.cpu.get(&me).filter(|c| c.1 == size).map(|c| c.0)
 }
 
 /// Per tile of the shared window: the views that map it (bit 0 processor, bit 1 GPU) and its page.

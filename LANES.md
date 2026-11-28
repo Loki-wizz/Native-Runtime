@@ -72,3 +72,9 @@ The allowed list is `[workspace.dependencies]` in the root `Cargo.toml`: today t
 ## Heavy jobs and the card run (the owner, 2026-11-27: "one run at a time")
 - A card run must have the processor. Every corpus run, census, reference check and long test of yours starts at idle priority: prefix it with `powershell -NoProfile -Command "Start-Process -Wait -NoNewWindow -PriorityClass Idle -FilePath cargo -ArgumentList '<args>'"` or lower it right after start (`Get-Process <name> | % { $_.PriorityClass = 'Idle' }`). At most 8 worker threads each, as before.
 - One game instance on the machine at a time. While the file `scratch\port\CARD-RUN` exists the orchestrator is on the card: do not start a software-renderer game run or a new corpus job until it is gone. Lane C holds the software-renderer launch right and creates the same file for its own runs (and removes it).
+
+## Languages and vendor interfaces (the owner, 2026-11-27)
+- Rust stays the language of everything we own. Converted shader programs are HLSL. Analysis and tooling outside this repository are Python.
+- A vendor's C interface (Direct3D 12 beyond the `windows` crate, the upscaler interface, any SDK header) is used through bindings generated from the vendor's own header at build time, checked by a layout test (sizes and field offsets) against the header's version. Do not type a vendor structure by hand from memory or from a decompile.
+- Vendor headers and libraries live outside this repository, under `C:\Claude\tools\`; the build reads them from there and nothing of them is committed. A missing one is a named build error, not a silent fallback.
+- A small C or C++ shim is allowed only where a vendor library needs a real C++ class on our side; one file per library, named for it, with the reason in its first line.

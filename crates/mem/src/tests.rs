@@ -86,18 +86,23 @@ fn listeners_hear_maps_and_unmaps() {
     let _serial = crate::serial();
     static SEEN: AtomicUsize = AtomicUsize::new(0);
     static AT: AtomicUsize = AtomicUsize::new(0);
+    // This test's own page frame (section, offset): the listener list is global, so only events
+    // of this test's address and frame count.
+    static FRAME: Mutex<Option<(usize, u64)>> = Mutex::new(None);
     fn heard(e: &MapEvent) {
-        let (MapEvent::Mapped { va, .. } | MapEvent::Unmapped { va, .. }) = *e;
-        {
-            if va == AT.load(Ordering::Relaxed) {
-                SEEN.fetch_add(1, Ordering::Relaxed);
-            }
+        let ours = match *e {
+            MapEvent::Mapped { va, section, offset, .. } => va == AT.load(Ordering::Relaxed) && *FRAME.lock().unwrap() == Some((section, offset)),
+            MapEvent::Unmapped { va, .. } => va == AT.load(Ordering::Relaxed),
+        };
+        if ours {
+            SEEN.fetch_add(1, Ordering::Relaxed);
         }
     }
     let a = va(1 << 20, 0x20402000, 0x3, 0x801);
+    let p = pages(1);
+    *FRAME.lock().unwrap() = page_of(p[0]);
     AT.store(a, Ordering::Relaxed);
     on_map(heard);
-    let p = pages(1);
     assert!(map_pages(a, &p));
     unmap_pages(a, 1);
     assert_eq!(SEEN.load(Ordering::Relaxed), 2);
@@ -308,4 +313,15 @@ fn card_only_commit_homes_on_the_card() {
     assert!(home(c as u64).is_none(), "no PC-memory home for a card-only commit");
     let flags = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     assert!(matches!(resources::resource_made(c as u64, 4 << 20, flags), resources::ResourceHome::Card));
+}
+
+/// The GPU window shares only the processor window its own thread made just before (the boot's
+/// pair), never one another thread made meanwhile (a parallel test's).
+#[test]
+fn a_gpu_window_does_not_share_another_threads_window() {
+    let theirs = std::thread::spawn(|| va(1 << 20, 0x20402000, 0x21, 0x4)).join().unwrap();
+    let mine = va(1 << 20, 0x20402000, 0x3, 0x801);
+    assert_ne!(mine, theirs);
+    let cpu = va(1 << 20, 0x20402000, 0x21, 0x4);
+    assert_eq!(va(1 << 20, 0x20402000, 0x3, 0x801), cpu, "its own thread's twin");
 }

@@ -271,15 +271,16 @@ pub(super) fn tree_body(c: &mut Ctx, code: &[Inst], stage: u32, weights_ok: bool
             conds.entry(k.at).or_default().insert(k.reg);
         }
         Node::If { test: Test::Wave(k), .. } => {
-            // Lane G's mesh path reads the register's copy (mesh::wave).
-            if stage == NGG {
-                conds.entry(k.at).or_default().insert(k.reg);
-            }
+            // The register's copy where it was made (lane G's mesh::wave and lane H's compute
+            // hooks read it).
+            conds.entry(k.at).or_default().insert(k.reg);
             wave = true;
         }
         _ => {}
     });
-    // Lane H: compute asks the wave through compute::mask_value (group-shared ballot).
+    // A lane mask read as data is the console wave's mask (check.rs substitutes it). Compute:
+    // lane H's ballot over the threads present (compute::mask_count; the rest refused at the
+    // instruction). Graphics: the card's grouping is not the console's, so refused by name.
     if !st.mask_data.is_empty() && stage != NGG && stage != COMPUTE {
         return refuse("a lane mask read as data (a ballot, not lifted yet)");
     }
@@ -333,14 +334,14 @@ pub(super) fn tree_body(c: &mut Ctx, code: &[Inst], stage: u32, weights_ok: bool
 /// Emit nodes; Ok(true) when control falls off the end.
 pub(super) fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], frames: &mut Vec<Frame>, stage: u32, weights_ok: bool, conds: &BTreeMap<usize, BTreeSet<u32>>) -> Result<bool, String> {
     use crate::structure::{ops, Node, Test};
-    fn lane_jump(ns: &[Node], under: bool) -> bool {
+    fn lane_jump(ns: &[Node], under: bool, never_skip: bool) -> bool {
         ns.iter().any(|n| match n {
             Node::Break(_) | Node::Continue(_) => under,
             Node::If { test, then, els } => {
-                let u = under || !matches!(test, Test::Uniform(_));
-                lane_jump(then, u) || lane_jump(els, u)
+                let u = under || !matches!(test, Test::Uniform(_)) && !(never_skip && matches!(test, Test::Wave(_)));
+                lane_jump(then, u, never_skip) || lane_jump(els, u, never_skip)
             }
-            Node::Block(b) | Node::Loop(b) => lane_jump(b, under),
+            Node::Block(b) | Node::Loop(b) => lane_jump(b, under, never_skip),
             _ => false,
         })
     }
@@ -348,7 +349,7 @@ pub(super) fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], 
         // After a node that leaves this frame (or an outer one) under a lane test, the rest of
         // the frame's body runs on fewer threads.
         if let Some(f) = frames.last_mut() {
-            if !f.diverged && lane_jump(std::slice::from_ref(n), false) {
+            if !f.diverged && lane_jump(std::slice::from_ref(n), false, c.never_skip) {
                 f.diverged = true;
                 c.lane_depth += 1;
             }
@@ -427,7 +428,8 @@ pub(super) fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], 
                 };
                 let s0 = snap(c);
                 c.depth += 1;
-                let lane = !matches!(test, Test::Uniform(_));
+                // A wave test proven never to skip is `if (true)`: every thread takes it together.
+                let lane = !matches!(test, Test::Uniform(_)) && !(c.never_skip && matches!(test, Test::Wave(_)));
                 c.lane_depth += lane as u32;
                 let hk = compute::enter_if(c, test);
                 writeln!(c.body, "    if ({e}) {{").unwrap();
