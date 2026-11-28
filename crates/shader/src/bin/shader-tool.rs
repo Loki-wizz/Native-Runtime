@@ -742,21 +742,26 @@ fn lift(out: &str) -> Result<(), String> {
             Ok(_) => lifted += 1,
             Err(e) => {
                 // Group by reason with register numbers and names kept: they are the work sheet.
-                let g = if e.starts_with("reads input register") { "reads input register (inputs need the pipeline's input registers)".to_string() } else { e.clone() };
+                let e = e.split(shader::lift::TREE_WHY).next().unwrap_or(e);
+                let g = if e.starts_with("reads input register") { "reads input register (inputs need the pipeline's input registers)".to_string() } else { e.to_string() };
                 reasons.entry(g).or_default().push(&progs[*k].0);
             }
         }
     }
     let refused = results.len() - lifted;
-    // Per program: key, stage, outcome (validated / compiled / the refusal reason).
-    let mut per = String::from("key\tstage\tresult\n");
+    // Per program: key, stage, outcome (validated / compiled / the refusal reason), and the
+    // structurer's reason where tree mode was tried and refused ("-" otherwise).
+    let mut per = String::from("key\tstage\tresult\ttree\n");
     for (k, r) in &results {
-        let res = match r {
-            Ok(true) => "validated".to_string(),
-            Ok(false) => "compiled".to_string(),
-            Err(e) => e.replace('\t', " "),
+        let (res, tree) = match r {
+            Ok(true) => ("validated".to_string(), "-".to_string()),
+            Ok(false) => ("compiled".to_string(), "-".to_string()),
+            Err(e) => match e.split_once(shader::lift::TREE_WHY) {
+                Some((a, t)) => (a.replace('\t', " "), t.strip_suffix(']').unwrap_or(t).replace('\t', " ")),
+                None => (e.replace('\t', " "), "-".to_string()),
+            },
         };
-        per.push_str(&format!("{}\t{}\t{res}\n", progs[*k].0, progs[*k].1.stage));
+        per.push_str(&format!("{}\t{}\t{res}\t{tree}\n", progs[*k].0, progs[*k].1.stage));
     }
     std::fs::write(dir.join("lift.tsv"), per).map_err(|e| e.to_string())?;
     // Runtime lookup check: a lifted program's own container must lead back to it.
