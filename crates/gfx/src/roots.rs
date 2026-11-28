@@ -8,7 +8,10 @@
 //! - then the remainder table itself, a root SRV at t0 in REMAINDER_SPACE, and the view facts
 //!   table (views.rs, FACT_WORDS per host slot, same index), a root SRV at t1, and the slot table
 //!   (one u32 host slot per game slot, for programs that index the view heap directly) at t2;
-//! - before those, the draw constants (draw.rs), a root CBV at b1 in REMAINDER_SPACE.
+//! - before those, the draw constants (draw.rs), a root CBV at b1 in REMAINDER_SPACE;
+//! - after the draw constants, the screen-door fade (list slot 142): two root constants at b3 in
+//!   REMAINDER_SPACE, the game's u64 per-quad sample mask (all ones: no fade), read by converted
+//!   pixel programs into SV_Coverage (lane D).
 
 use crate::params;
 use crate::views::REMAINDER_SPACE;
@@ -30,6 +33,8 @@ pub(crate) struct RootInfo {
     pub slots: Option<u32>,
     /// The draw constants' root constant buffer (b1, draw.rs).
     pub draw: Option<u32>,
+    /// The screen-door fade mask's two root constants (b3).
+    pub fade: Option<u32>,
     /// The table starts' root-constant parameter.
     pub starts: Option<u32>,
     /// Per parameter: its place among the starts (the view tables).
@@ -138,6 +143,11 @@ fn extend(list: Vec<Param>) -> (Vec<D3D12_ROOT_PARAMETER1>, Vec<Vec<D3D12_DESCRI
         Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 1, RegisterSpace: REMAINDER_SPACE, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE } },
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
     });
+    out.push(D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 3, RegisterSpace: REMAINDER_SPACE, Num32BitValues: 2 } },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+    });
     for register in [0, 1, 2] {
         out.push(D3D12_ROOT_PARAMETER1 {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
@@ -218,6 +228,7 @@ pub(crate) fn info(blob: &[u8]) -> RootInfo {
                 D3D12_ROOT_PARAMETER_TYPE_SRV if p.Anonymous.Descriptor.RegisterSpace == REMAINDER_SPACE && p.Anonymous.Descriptor.ShaderRegister == 1 => info.facts = Some(i as u32),
                 D3D12_ROOT_PARAMETER_TYPE_SRV if p.Anonymous.Descriptor.RegisterSpace == REMAINDER_SPACE => info.slots = Some(i as u32),
                 D3D12_ROOT_PARAMETER_TYPE_CBV if p.Anonymous.Descriptor.RegisterSpace == REMAINDER_SPACE => info.draw = Some(i as u32),
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS if p.Anonymous.Constants.RegisterSpace == REMAINDER_SPACE && p.Anonymous.Constants.ShaderRegister == 3 => info.fade = Some(i as u32),
                 D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS if p.Anonymous.Constants.RegisterSpace == REMAINDER_SPACE => info.starts = Some(i as u32),
                 D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
                     let t = p.Anonymous.DescriptorTable;
