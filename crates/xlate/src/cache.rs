@@ -96,7 +96,7 @@ pub fn make(c: &[u8], v: &mut Result<Validator, String>) -> Result<Made, String>
 
 /// The translator's settings a cache's marker (its `index.tsv` first line) names, applied to
 /// every translation from now on: `max_wave`, `view_limit`, `raw_views`, `rdna`, `slot_remap`,
-/// `port_cbv`. Refused where the marker is no engine cache's, or one another translator made
+/// `port_cbv`, `fp16_rtz` (off where a marker has none). Refused where the marker is no engine cache's, or one another translator made
 /// (`xlate` version or source): its files and these would not agree.
 pub fn apply_marker(marker: &str) -> Result<(), String> {
     let field = |name: &str| marker.split('\t').find_map(|f| f.strip_prefix(name)?.strip_prefix('='));
@@ -113,6 +113,7 @@ pub fn apply_marker(marker: &str) -> Result<(), String> {
     crate::emit::set_host_rdna(num("rdna")? != 0);
     crate::emit::set_slot_remap(num("slot_remap")? != 0);
     crate::emit::set_constants_raw(num("port_cbv")? != 0);
+    crate::emit::set_fp16_rtz(field("fp16_rtz").is_some_and(|v| v != "0"));
     // (`rdna` is the float mode's bits: a host that is not RDNA has 0)
     if crate::emit::host_settings() != [num("max_wave")?, num("view_limit")?, num("raw_views")?, num("rdna")?] {
         return Err(format!("the translator does not take the marker's settings: {marker}"));
