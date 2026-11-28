@@ -91,7 +91,9 @@ impl Entry {
         let buffer = unsafe { r.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
         // A placed resource answers with its heap's properties; a reserved one fails (tiles on the card).
         let mut p = D3D12_HEAP_PROPERTIES::default();
-        let pc = unsafe { r.GetHeapProperties(Some(&mut p), None) }.is_ok() && !crate::ledger::local(&p);
+        // Buffers only: a texture's home is on the card, and asking a reserved texture raises
+        // Direct3D error 901 at every home set (boot1: 15,531 of them, the start screen at 4 fps).
+        let pc = buffer && unsafe { r.GetHeapProperties(Some(&mut p), None) }.is_ok() && !crate::ledger::local(&p);
         Entry { len, res: Res(r.clone()), offset, gpu: if buffer { unsafe { r.GetGPUVirtualAddress() } } else { 0 }, filled: None, pc: if pc { pc_class(va) } else { 0 } }
     }
 

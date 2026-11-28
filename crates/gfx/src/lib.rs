@@ -6177,8 +6177,12 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
             // later access to the resource in the same ExecuteCommandLists, and SyncBefore NONE
             // any earlier one (error 1417, gate5i and gate5j: the submission dropped, the game's
             // fence never reached, its removal trap). SYNC_ALL there, the accesses as given.
+            // A side whose access is NO_ACCESS keeps NONE: the PC requires NONE there (error 1331,
+            // the merged build's boot: the bad barrier put the list in error, its Reset failed
+            // and the game trapped). Such a resource used again in the same submission is still
+            // error 1417: lane C's to give a real access and sync.
             for side in [0, 32] {
-                if (e[0] >> side) as u32 == 0 {
+                if (e[0] >> side) as u32 == 0 && (e[1] >> side) as u32 != D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32 {
                     e[0] |= (D3D12_BARRIER_SYNC_ALL.0 as u32 as u64) << side;
                     SYNC_NONE.hit();
                 }
