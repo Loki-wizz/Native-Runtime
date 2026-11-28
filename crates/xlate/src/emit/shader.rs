@@ -1001,6 +1001,33 @@ impl Shader {
             self.m.fold(r, fields);
             return r;
         }
+        // (lane G) A row of a title root CBV (without renderer port 5): within the bytes behind
+        // it, or 0 (row 0 read and dropped).
+        if opcode == 59
+            && let Some(&limit) = args.first().and_then(|h| self.root_limit.get(h))
+        {
+            use super::bitcode::Bin;
+            let k4 = self.m.i32(4);
+            let byte = self.m.bin(block, Bin::Shl, args[1], k4);
+            let ok = self.in_limit(block, byte, 16, limit);
+            let zero = self.m.i32(0);
+            let row = self.m.select(block, ok, args[1], zero);
+            let h = args[0];
+            let l = self.root_limit.remove(&h);
+            let r = self.op(block, name, attr, ret, opcode, &[h, row]);
+            if let Some(l) = l {
+                self.root_limit.insert(h, l);
+            }
+            let fields: Vec<V> = (0..4)
+                .map(|i| {
+                    let x = self.m.extract(block, r, i);
+                    let z = if name.ends_with(".f32") { self.m.f32(0) } else { self.m.i32(0) };
+                    self.m.select(block, ok, x, z)
+                })
+                .collect();
+            self.m.fold(r, fields);
+            return r;
+        }
         if self.mesh_twin && matches!(opcode, 168 | 169 | 171 | 172) {
             return self.twin_store(block, name, opcode, args);
         }

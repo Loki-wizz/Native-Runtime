@@ -546,6 +546,33 @@ fn a_mesh_programs_compute_twin_stores_its_outputs() {
     }
 }
 
+/// (lane G) A primitive naming a vertex past the vertices the program writes (64 lanes, 64
+/// vertices) is culled, its indices (0, 0, 0): the index buffer never names a vertex past the output
+/// count, whatever the program's data. (61, 62, 63) stays, (62, 63, 64) is culled; the compute
+/// twin stores what the mesh program emits. On WARP.
+#[test]
+fn a_primitive_naming_a_vertex_past_the_outputs_is_culled() {
+    use super::host::{Dispatch, Root};
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(true).unwrap();
+    // (the twin's fourth dword: 1 for a culled primitive)
+    for (first, want) in [(61u32, [61u32, 62, 63, 0]), (62, [0, 0, 0, 1])] {
+        let mut w = vec![0xD765_0001, 0x0001_00C1, 0xD766_0001, 0x0002_02C1];
+        w.extend(corner_code());
+        w.extend(tail(first));
+        let twin = with_mesh_twin(|| mesh(&w, 64, 0));
+        let (root, pso) = host.compute_pipeline(&twin).unwrap();
+        let prims = 16 + 64 * 16;
+        let out = host
+            .dispatch(&root, &pso, &Dispatch { roots: vec![(0, Root::Constants(vec![0])), (1, Root::Uav((prims + 64 * 16) / 4))], views: &[], samplers: &[], groups: [1, 1, 1] })
+            .unwrap();
+        for i in 0..64u32 {
+            let p = (prims + 16 * i) as usize / 4;
+            assert_eq!(&out[0][p..p + 4], &want, "first {first}: primitive {i}");
+        }
+    }
+}
+
 /// `VICTORY_MESH_CENSUS=1`: every mesh program of the native cache makes a compute twin that
 /// dxil.dll takes.
 #[test]
