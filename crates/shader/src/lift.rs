@@ -245,6 +245,11 @@ fn set_sym(c: &mut Ctx, r: u32, x: Sym) -> Result<(), String> {
     c.sym.insert(r, x);
     c.written_s.remove(&r);
     c.konst.remove(&r);
+    // A lane mask held in this register (or the pair it starts) is gone (lane G).
+    c.masks.remove(&r);
+    if r > 0 {
+        c.masks.remove(&(r - 1));
+    }
     Ok(())
 }
 
@@ -597,15 +602,15 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         }
         _ => unreachable!(),
     };
-    let float_ops = ["v_add_f32", "v_sub_f32", "v_subrev_f32", "v_mul_f32", "v_mac_f32", "v_mad_f32", "v_madmk_f32", "v_madak_f32", "v_min_f32", "v_max_f32", "v_mul_legacy_f32", "v_floor_f32", "v_ceil_f32", "v_trunc_f32", "v_fract_f32", "v_rndne_f32", "v_fma_f32", "v_fmac_f32", "v_fmamk_f32", "v_fmaak_f32", "v_min3_f32", "v_max3_f32", "v_log_f32", "v_exp_f32", "v_rcp_f32", "v_rsq_f32", "v_sqrt_f32"];
+    let float_ops = ["v_add_f32", "v_sub_f32", "v_subrev_f32", "v_mul_f32", "v_mac_f32", "v_mad_f32", "v_madmk_f32", "v_madak_f32", "v_min_f32", "v_max_f32", "v_mul_legacy_f32", "v_floor_f32", "v_ceil_f32", "v_trunc_f32", "v_fract_f32", "v_rndne_f32", "v_fma_f32", "v_fmac_f32", "v_fmamk_f32", "v_fmaak_f32", "v_min3_f32", "v_max3_f32", "v_log_f32", "v_exp_f32", "v_rcp_f32", "v_rsq_f32", "v_sqrt_f32", "v_sin_f32", "v_cos_f32"];
     let is_float = float_ops.contains(&name);
     if !is_float && (abs != 0 || neg != 0 || omod != 0 || clamp) {
         return refuse(format!("{name} with input or output modifiers"));
     }
     let mut s = Vec::new();
     let nsrc = match (i.enc, name) {
-        (_, "v_mov_b32" | "v_bfrev_b32" | "v_not_b32" | "v_floor_f32" | "v_ceil_f32" | "v_trunc_f32" | "v_fract_f32" | "v_rndne_f32" | "v_cvt_f32_u32" | "v_cvt_f32_i32" | "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_log_f32" | "v_exp_f32" | "v_rcp_f32" | "v_rsq_f32" | "v_sqrt_f32") => 1,
-        (_, "v_mad_f32" | "v_fma_f32" | "v_lshl_add_u32" | "v_lshl_or_b32" | "v_and_or_b32" | "v_or3_b32" | "v_xor3_b32" | "v_bfe_u32" | "v_bfe_i32" | "v_bfi_b32" | "v_min3_f32" | "v_max3_f32" | "v_mad_u32_u16") => 3,
+        (_, "v_mov_b32" | "v_bfrev_b32" | "v_not_b32" | "v_floor_f32" | "v_ceil_f32" | "v_trunc_f32" | "v_fract_f32" | "v_rndne_f32" | "v_cvt_f32_u32" | "v_cvt_f32_i32" | "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_log_f32" | "v_exp_f32" | "v_rcp_f32" | "v_rsq_f32" | "v_sqrt_f32" | "v_sin_f32" | "v_cos_f32" | "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3") => 1,
+        (_, "v_mad_f32" | "v_fma_f32" | "v_lshl_add_u32" | "v_lshl_or_b32" | "v_and_or_b32" | "v_or3_b32" | "v_xor3_b32" | "v_bfe_u32" | "v_bfe_i32" | "v_bfi_b32" | "v_min3_f32" | "v_max3_f32" | "v_mad_u32_u16" | "v_add3_u32" | "v_mad_u32_u24" | "v_add_lshl_u32") => 3,
         (_, "v_mac_f32" | "v_fmac_f32") => 2,
         _ => 2,
     };
@@ -702,6 +707,22 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         // V_BFI_B32: D = (S0 & S1) | (~S0 & S2).
         "v_bfi_b32" => format!("(({0} & {1}) | (~{0} & {2}))", s[0], s[1], s[2]),
         "v_mul_lo_u32" => format!("({} * {})", s[0], s[1]),
+        // Guide 12.12 VOP3 V_MAD_U32_U24 (page 167): the low 24 bits of S0 and S1 multiplied,
+        // plus S2, as an unsigned 32-bit result.
+        "v_mad_u32_u24" => format!("((({} & 0xffffffu) * ({} & 0xffffffu)) + {})", s[0], s[1], s[2]),
+        // Guide 12.12 VOP3 V_ADD_LSHL_U32 (page 181): (S0 + S1) shifted left by S2[4:0].
+        "v_add_lshl_u32" => format!("(({} + {}) << ({} & 31u))", s[0], s[1], s[2]),
+        // Guide 12.8 VOP1 V_CVT_F32_UBYTE0-3 (pages 138-139): byte N of S0 as a float.
+        "v_cvt_f32_ubyte0" => format!("asuint((float)({} & 0xffu))", s[0]),
+        "v_cvt_f32_ubyte1" => format!("asuint((float)(({} >> 8) & 0xffu))", s[0]),
+        "v_cvt_f32_ubyte2" => format!("asuint((float)(({} >> 16) & 0xffu))", s[0]),
+        "v_cvt_f32_ubyte3" => format!("asuint((float)({} >> 24))", s[0]),
+        // Guide 12.12 VOP3 V_BCNT_U32_B32 (page 183): S1 plus the count of S0's one bits.
+        "v_bcnt_u32_b32" => format!("({} + countbits({}))", s[1], s[0]),
+        // Guide 12.12 VOP3 V_BFM_B32 (page 183): ((1 << S0[4:0]) - 1) << S1[4:0].
+        "v_bfm_b32" => format!("(((1u << ({} & 31u)) - 1u) << ({} & 31u))", s[0], s[1]),
+        // Guide 12.12 VOP3 V_ADD3_U32 (page 184): the sum of three unsigned integers.
+        "v_add3_u32" => format!("({} + {} + {})", s[0], s[1], s[2]),
         // Guide 12.7 VOP2 V_MIN/MAX_I32/U32 (page 133): the smaller / larger, signed or not.
         "v_min_u32" => format!("min({}, {})", s[0], s[1]),
         "v_max_u32" => format!("max({}, {})", s[0], s[1]),
@@ -756,6 +777,11 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         // intrinsics keep the special cases (log(-0) = -inf, rcp(-0) = -inf, ...) but may differ
         // in the last bits: approximate, checked with a tolerance (lane F's reference).
         "v_log_f32" => fres(format!("log2({})", a(0)), omod, clamp),
+        // Guide 12.8 VOP1 V_SIN_F32 / V_COS_F32 (pages 142-143): sin / cos of S0 * 2 pi; its
+        // examples give 0 and 1 for -MaxFloat, which taking the fraction first matches
+        // (inferred; the sign of a zero result is not kept).
+        "v_sin_f32" => fres(format!("sin(6.28318548f * frac({}))", a(0)), omod, clamp),
+        "v_cos_f32" => fres(format!("cos(6.28318548f * frac({}))", a(0)), omod, clamp),
         "v_exp_f32" => fres(format!("exp2({})", a(0)), omod, clamp),
         "v_rcp_f32" => fres(format!("(1.0f / {})", a(0)), omod, clamp),
         "v_rsq_f32" => fres(format!("rsqrt({})", a(0)), omod, clamp),
@@ -2616,8 +2642,8 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     // A pixel program with no colour export (null export only) declares no colour output.
     let void = c.outs.is_empty();
     if let Some(st) = &c.ngg {
-        h.push_str(&crate::ngg::emit::header(st));
         mesh::decls(&c, &mut h);
+        h.push_str(&crate::ngg::emit::header(st));
         let [x, y, z] = env.numthreads.unwrap();
         writeln!(h, "[numthreads({x}, {y}, {z})]").unwrap();
     }
@@ -3396,7 +3422,11 @@ fn tinst(c: &mut Ctx, code: &[Inst], k: usize, act: crate::structure::Act, stage
     let s1_used = matches!(i.enc, Enc::Sop2 | Enc::Sopc);
     let touches = ops::writes_exec(i)
         || matches!(i.enc, Enc::Sop1 | Enc::Sop2) && ops::sdst(i) == Some(106)
-        || matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopc) && (is_mask_operand(c, ops::ssrc0(i)) || s1_used && is_mask_operand(c, ops::ssrc1(i)));
+        || matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopc) && (is_mask_operand(c, ops::ssrc0(i)) || s1_used && is_mask_operand(c, ops::ssrc1(i)))
+        // S_CSELECT_B64 of all-ones and zero (guide 12.2 SOP2): a mask every lane of the wave
+        // gets alike from scc; in tree mode a mask register (lane G: mesh programs use it in
+        // v_cndmask and mask ops).
+        || c.tree && name == "s_cselect_b64" && [ops::ssrc0(i), ops::ssrc1(i)].iter().all(|x| matches!(x, 128 | 193));
     if touches {
         return mask_op(c, i);
     }
