@@ -8,6 +8,7 @@ pub mod layout;
 pub mod ledger;
 mod swizzle;
 pub mod pool;
+pub mod readback;
 mod runs;
 pub mod wire;
 mod watchdog;
