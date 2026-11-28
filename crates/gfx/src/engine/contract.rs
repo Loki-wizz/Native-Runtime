@@ -1,4 +1,4 @@
-//! The contract check (diag and test builds; `VICTORY_CONTRACT=0` off): at an engine draw,
+//! The contract check (diag and test builds; `VICTORY_CONTRACTS=0`, every crate's switch, or `VICTORY_CONTRACT=0` off): at an engine draw,
 //! dispatch or mesh dispatch, what each program's `.bind` says it reads against what gfx bound.
 //! Run the first few times a pipeline meets a shape of bindings, cached after. Each failure is counted
 //! by kind ("gfx: contract: ...") and logged once per pipeline, binding and kind; never a stop.
@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(debug_assertions) && std::env::var("VICTORY_CONTRACT").as_deref() != Ok("0"))
+    *ON.get_or_init(|| cfg!(debug_assertions) && ["VICTORY_CONTRACTS", "VICTORY_CONTRACT"].iter().all(|v| std::env::var(v).as_deref() != Ok("0")))
 }
 
 macro_rules! kinds {

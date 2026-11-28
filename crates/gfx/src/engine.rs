@@ -133,11 +133,13 @@ pub(crate) struct Expect {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Entry {
-    /// Index in the parameter's descriptor table.
+    /// Index in the parameter's descriptor table (iew entry: byte offset / 32).
     Table(u32),
     Root,
     /// Picked from the heap by a value in data.
     Heap,
+    /// Picked from the parameter's table at an offset the program computes (lane D).
+    Any,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -162,6 +164,7 @@ fn expect(w: &[&str], line: &str) -> Result<Expect, String> {
     let entry = match w.get(2).copied() {
         Some("root") => Entry::Root,
         Some("heap") => Entry::Heap,
+        Some("any") => Entry::Any,
         _ => Entry::Table(n(2)?),
     };
     let access = match w.get(3).copied() {
