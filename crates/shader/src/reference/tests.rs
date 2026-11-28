@@ -811,3 +811,24 @@ fn byte_permute_rcp_iflag_and_a_d16_format_load() {
     assert_eq!(d.wave.v[12][0], 0x3c00 | 0xc000 << 16, "1.0 and -2.0 as halves");
     assert_eq!(d.wave.v[11][0], 0xdead_3c00, "one half: the high half kept (inferred)");
 }
+
+/// Packed f16: each half from the halves OPSEL / OPSEL_HI pick, NEG / NEG_HI negating, one
+/// rounding; max takes the non-NaN operand; V_PACK_B32_F16 joins two halves.
+#[test]
+fn packed_f16_arithmetic_and_pack() {
+    // v1 = (lo 1.0, hi 2.0), v2 = (lo 0.5, hi NaN).
+    let mut p = vec![vop1("v_mov_b32", 1, 255), 0x4000_3c00, vop1("v_mov_b32", 2, 255), 0x7e00_3800];
+    p.extend(vop3p("v_pk_add_f16", 3, [V + 1, V + 2, 0], 0, 0b11, 0, 0)); // lo 1+0.5, hi 2+NaN
+    p.extend(vop3p("v_pk_mul_f16", 4, [V + 1, V + 2, 0], 0b01, 0b00, 0b10, 0)); // lo 2*-0.5, hi 1*0.5
+    p.extend(vop3p("v_pk_max_f16", 5, [V + 1, V + 2, 0], 0, 0b11, 0, 0)); // lo max(1,0.5), hi max(2,NaN)
+    p.extend(vop3p("v_pk_fma_f16", 6, [V + 1, V + 1, V + 2], 0, 0b011, 0, 0)); // lo 1*1+0.5, hi 2*2+0.5
+    p.extend(vop3("v_pack_b32_f16", 7, [V + 1, V + 2, 0]));
+    p.push(sopp("s_endpgm", 0));
+    let d = exec_prog(&p, Wave::new(32));
+    assert_eq!(d.wave.v[3][0] & 0xffff, 0x3e00, "1 + 0.5 = 1.5");
+    assert_eq!(d.wave.v[3][0] >> 16 & 0x7c00, 0x7c00, "2 + NaN is a NaN");
+    assert_eq!(d.wave.v[4][0], 0x3800 << 16 | 0xbc00, "hi 1 * 0.5, lo 2 * -0.5");
+    assert_eq!(d.wave.v[5][0], 0x4000 << 16 | 0x3c00, "max keeps 1 and drops the NaN");
+    assert_eq!(d.wave.v[6][0] & 0xffff, 0x3e00, "1 * 1 + 0.5");
+    assert_eq!(d.wave.v[7][0], 0x3800 << 16 | 0x3c00, "the low halves of S0 and S1");
+}
