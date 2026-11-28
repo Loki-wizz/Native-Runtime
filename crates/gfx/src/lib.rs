@@ -23,6 +23,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW, GWL_STYLE, WS_CAPTION};
 
+mod cbwatch;
 mod draw;
 mod frames;
 mod viewcache;
@@ -4574,6 +4575,9 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
     // Engine runs: the console dispatches any number of groups in x, the PC at most 65,535: a
     // larger dispatch runs in parts, each told its first group (UserKind::GroupBase).
     if engine::on() {
+        if cbwatch::on() {
+            cbwatch::dispatch(real_of(pre(this).pipeline.load(Relaxed)) as usize, &pre(this).ceng.lock().unwrap());
+        }
         let mut base = 0;
         loop {
             let n = (x - base).min(65535);
