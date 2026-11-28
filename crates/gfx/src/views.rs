@@ -103,6 +103,7 @@ pub(crate) fn get() -> Option<&'static Views> {
 /// Make the host heap for the game's view table at `base` with `slots` game slots.
 pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::core::Result<&'static Views> {
     host_slots_on(Some(dev));
+    crate::card::view_table(slots, host_slots());
     let d = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: host_slots(), Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
     let host: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&d) }?;
     mem::ledger::descriptors("gfx: the view table's heap", &host);

@@ -30,6 +30,7 @@ mod viewcache;
 mod indirect;
 mod pipelib;
 mod present;
+mod card;
 mod engine;
 mod later;
 mod memdir;
@@ -504,6 +505,7 @@ fn make_device() -> windows::core::Result<ID3D12Device> {
             host::stop!("gfx: the device has no enhanced barriers (ID3D12Device10): the game's layouts cannot be answered");
         }
         host::log!("gfx: enhanced barriers supported");
+        card::check(&dev);
         host::log!("gfx: view descriptor size on this device: {} (the game is answered 32)", dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV));
         // Once per device object: the device is one per adapter in a process, and a second
         // callback on it would count every message twice (tests make the device again).
