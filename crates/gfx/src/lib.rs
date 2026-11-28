@@ -3923,8 +3923,15 @@ unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void
         (v.CopyResource)(r, real_of(dst), real_of(src))
     }
 }
+/// The console's rect list (D3D_PRIMITIVE_TOPOLOGY_RECTLIST, an Xbox extension): three corners
+/// per rect, the hardware makes the fourth. The PC has no such topology; sent raw, the driver
+/// hangs the card at the first frame that sets it.
+const RECTLIST: i32 = 17;
+static RECTLISTS: host::Counter = host::Counter::new("gfx: rect lists drawn as triangle lists (one triangle of each rect; emulation pending)");
 unsafe extern "system" fn list_topology(this: *mut c_void, t: D3D_PRIMITIVE_TOPOLOGY) {
     let _ours = crate::ours();
+    // ponytail: half of each rect is drawn; the rect's fourth corner needs a 6-vertex VS form or a GS.
+    let t = if t.0 == RECTLIST { RECTLISTS.hit(); D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST } else { t };
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.IASetPrimitiveTopology)(r, t)
