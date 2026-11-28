@@ -282,14 +282,14 @@ pub(crate) fn commit_on_card(size: usize, below_4g: bool) -> Option<usize> {
 fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
     let (base, size) = (pool.base, pool.size);
     crate::census::opening(base, size);
-    // The processor writes the pool and the card reads it: a PC game's upload heap in PC memory
-    // (the card read across the bus), which leaves 2.2 GB of a 10 GB card to what the card
-    // renders (gate4y: 10,161 MB in use of 9,226 with it on the card). VICTORY_MEM_POOL_ON_CARD=1:
-    // GPU upload heaps in the card's memory.
-    let on_card = std::env::var("VICTORY_MEM_POOL_ON_CARD").as_deref() == Ok("1");
+    // GPU upload heaps in the card's memory. VICTORY_MEM_POOL_IN_PC=1: upload heaps in PC memory
+    // (2.2 GB off the card), but the game makes unordered-access views into the pool, which an
+    // upload heap's buffer cannot carry (gate5a: the device removed before the start screen):
+    // that form waits for those ranges to have card homes.
+    let on_card = std::env::var("VICTORY_MEM_POOL_IN_PC").as_deref() != Ok("1");
     let ty = if on_card { upload_heap_type(dev) } else { D3D12_HEAP_TYPE_UPLOAD };
     if ty != D3D12_HEAP_TYPE_GPU_UPLOAD {
-        host::log!("mem: write-only pool: upload heaps in PC memory ({})", if on_card { "this adapter has no GPU upload heaps" } else { "VICTORY_MEM_POOL_ON_CARD=1 puts it on the card" });
+        host::log!("mem: write-only pool: upload heaps in PC memory ({})", if on_card { "this adapter has no GPU upload heaps" } else { "VICTORY_MEM_POOL_IN_PC=1" });
     }
     let t = std::time::Instant::now();
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;

@@ -326,6 +326,7 @@ pub(crate) fn create(dev: &ID3D12Device, p: Prepared) -> Result<ID3D12PipelineSt
             name(&p, n);
             LAST_ENGINE.set(engine);
             LAST_FADE.set(fade.map(|f| std::sync::Arc::new(crate::engine::Fade::new(&s, &keep, f))));
+            LAST_VARIANTS.set(Some(std::sync::Arc::new(crate::engine::Variants::new(&s, &keep))));
             LAST_FP16.set(fp16);
             LAST_PROGRAMS.set(Some(all.iter().map(|(st, d, len, _)| format!("{st} {} ({len} bytes)", hex(d))).collect::<Vec<_>>().join(", ")));
             Ok(p)
@@ -355,6 +356,8 @@ thread_local! {
     /// The engine root signature and layout of the pipeline this thread made last (None: lifter).
     static LAST_ENGINE: std::cell::Cell<Option<(ID3D12RootSignature, std::sync::Arc<crate::engine::Layout>)>> = const { std::cell::Cell::new(None) };
     static LAST_FADE: std::cell::Cell<Option<std::sync::Arc<crate::engine::Fade>>> = const { std::cell::Cell::new(None) };
+    static LAST_THREADS: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0; 3]) };
+    static LAST_VARIANTS: std::cell::Cell<Option<std::sync::Arc<crate::engine::Variants>>> = const { std::cell::Cell::new(None) };
     static LAST_PROGRAMS: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
     static LAST_FP16: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -366,6 +369,15 @@ pub(crate) fn take_fp16() -> u32 {
 
 pub(crate) fn take_programs() -> Option<String> {
     LAST_PROGRAMS.take()
+}
+
+pub(crate) fn take_variants() -> Option<std::sync::Arc<crate::engine::Variants>> {
+    LAST_VARIANTS.take()
+}
+
+/// The made compute pipeline's group size ([0; 3]: none known).
+pub(crate) fn take_threads() -> [u32; 3] {
+    LAST_THREADS.take()
 }
 
 pub(crate) fn take_fade() -> Option<std::sync::Arc<crate::engine::Fade>> {
@@ -448,11 +460,13 @@ fn describe(n: u64, stream: &[u8], root_key: u64) {
             layout += &format!("{name},{},{},{},{},{},{};", u(8), u(12), u(16), u(20), u(24), u(28));
         }
     }
+    crate::uses::stages(n, &stages); // lane H
     write_description(format!("{n}\t{root_key:016x}\t{stages}\t{layout}\t{}", hex(&s)));
 }
 
 fn describe_compute(n: u64, cs: &[u8], root_key: u64) {
     let stages = format!("CS:{}:{};", hex(&digest(cs)), shader::container::hash(cs).map_or("-".into(), |h| hex(&h)));
+    crate::uses::stages(n, &stages); // lane H
     write_description(format!("{n}\t{root_key:016x}\t{stages}\t\t"));
 }
 
@@ -510,6 +524,8 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
             };
             let r = crate::errors_expected(|| crate::pipelib::compute(&d, &dxil, |d| unsafe { dev.CreateComputePipelineState::<ID3D12PipelineState>(d) }));
             let _ = std::mem::ManuallyDrop::into_inner(d.pRootSignature);
+            // Its group size (DispatchX with thread counts: list slot 80).
+            LAST_THREADS.set(shader::container::chunk(&dxil, b"PSV0").and_then(shader::sig::psv_numthreads).unwrap_or([0; 3]));
             r.map(|p| (p, root, layout)).map_err(|e| match crate::last_debug_error() {
                 t if t.is_empty() => e.to_string(),
                 t => t,

@@ -1123,7 +1123,9 @@ fn a_depth_twin_carries_the_bytes_at_the_games_barriers() {
         return;
     }
     let dev: ID3D12Device10 = dev.cast().unwrap();
-    let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 6, MipLevels: 1, Format: DXGI_FORMAT_R16_TYPELESS, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..Default::default() };
+    for f in [DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS] {
+    let planar = f != DXGI_FORMAT_R16_TYPELESS;
+    let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 6, MipLevels: 1, Format: f, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..Default::default() };
     assert!(twin::wanted(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0, &d));
     assert!(!twin::wanted(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0, &d));
     let depth: ID3D12Resource = unsafe {
@@ -1132,12 +1134,16 @@ fn a_depth_twin_carries_the_bytes_at_the_games_barriers() {
         (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut r).unwrap();
         ID3D12Resource::from_raw(r)
     };
-    let twin = twin::make(&dev, &d).expect("the twin");
+    let tw = twin::make(&dev, &d).expect("the twin");
+    let twin = tw.resources().next().unwrap().clone();
     let errors = || d3d_ledger::rows_with("").iter().filter(|r| r.0 == "ERROR").map(|r| r.2).sum::<u64>();
     let was = errors();
     // The view the game's would be made as: all six slices, the twin's colour reading.
-    assert_eq!(twin::view_format(DXGI_FORMAT_UNKNOWN, &twin), DXGI_FORMAT_R16_UNORM);
-    assert_eq!(twin::view_format(DXGI_FORMAT_D16_UNORM, &twin), DXGI_FORMAT_R16_UNORM);
+    if !planar {
+        assert_eq!(twin::view_format(DXGI_FORMAT_UNKNOWN, &twin), DXGI_FORMAT_R16_UNORM);
+        assert_eq!(twin::view_format(DXGI_FORMAT_D16_UNORM, &twin), DXGI_FORMAT_R16_UNORM);
+    }
+    assert_eq!(tw.plane(1).is_some(), planar, "a stencil twin for the two-plane formats");
     unsafe {
         let heap: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default() }).unwrap();
         let v = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -1163,23 +1169,26 @@ fn a_depth_twin_carries_the_bytes_at_the_games_barriers() {
         let game = |before: u32, after: u32, sub: [u64; 3]| {
             let mut e = [w(D3D12_BARRIER_SYNC_ALL.0, D3D12_BARRIER_SYNC_ALL.0), w(acc(before), acc(after)), 0, depth.as_raw() as u64, sub[0], sub[1], sub[2], 0];
             let (mut b, mut af) = (before, after);
-            let op = twin::rewrite(&mut e, &twin, &mut b, &mut af);
+            let op = twin::rewrite(&mut e, &tw, &mut b, &mut af);
             e[2] = b as u64 | (af as u64) << 32;
             if op == Some(twin::Op::Leave) {
-                twin::leave(&l, &depth, &twin, sub);
+                twin::leave(&l, &depth, &tw, sub);
             }
             let g = [1u64 | 1 << 32, e.as_ptr() as u64];
             (Interface::vtable(&l).Barrier)(l.as_raw(), 1, g.as_ptr() as *const D3D12_BARRIER_GROUP);
             if op == Some(twin::Op::Enter) {
-                twin::enter(&l, &depth, &twin, sub);
+                twin::enter(&l, &depth, &tw, sub);
+            }
+            if op == Some(twin::Op::Inside) {
+                twin::inside(&l, &tw);
             }
             op
         };
         let all = [u32::MAX as u64, 0, 0];
         // Mips 0..1, slices 2..3, plane 0..1.
-        let slice2 = [1u64 << 32, 2 | 1 << 32, 1 << 32];
+        let slice2 = [1u64 << 32, 2 | 1 << 32, (if planar { 2u64 } else { 1 }) << 32];
         assert_eq!(game(dsw, ua, all), Some(twin::Op::Enter));
-        assert_eq!(game(ua, rt, all), None);
+        assert_eq!(game(ua, rt, all), if planar { Some(twin::Op::Inside) } else { None });
         assert_eq!(game(rt, srv, all), Some(twin::Op::Leave));
         assert_eq!(game(srv, ua, slice2), Some(twin::Op::Enter));
         assert_eq!(game(ua, dsw, slice2), Some(twin::Op::Leave));
@@ -1192,5 +1201,52 @@ fn a_depth_twin_carries_the_bytes_at_the_games_barriers() {
             std::thread::yield_now();
         }
     }
-    assert_eq!(errors(), was, "the twin's barriers and copies raised errors: {:?}", d3d_ledger::rows_with(""));
+    assert_eq!(errors(), was, "format {}: the twin's barriers and copies raised errors: {:?}", f.0, d3d_ledger::rows_with(""));
+    }
+}
+
+/// The stencil-family twins' copies: each plane of a D24S8 or D32S8 texture copies to and from a
+/// one-plane colour texture (stencil R8, depth R32), subresource by subresource, with no error.
+#[test]
+fn depth_stencil_planes_copy_to_and_from_colour_textures() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| make_device().unwrap()).unwrap().join().unwrap();
+    if !debug_layer_on() {
+        println!("no debug layer here: not checked");
+        return;
+    }
+    let make = |f, flags| unsafe {
+        let d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: f, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: flags, ..Default::default() };
+        let mut r: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
+        r.unwrap()
+    };
+    let errors = || d3d_ledger::rows_with("").iter().filter(|r| r.0 == "ERROR").map(|r| r.2).sum::<u64>();
+    for (name, ds, plane, tw) in [("d24s8 stencil->r8", DXGI_FORMAT_R24G8_TYPELESS, 1u32, DXGI_FORMAT_R8_TYPELESS), ("d32s8 stencil->r8", DXGI_FORMAT_R32G8X24_TYPELESS, 1, DXGI_FORMAT_R8_TYPELESS), ("d32s8 depth->r32", DXGI_FORMAT_R32G8X24_TYPELESS, 0, DXGI_FORMAT_R32_TYPELESS), ("d24s8 depth->r32", DXGI_FORMAT_R24G8_TYPELESS, 0, DXGI_FORMAT_R32_TYPELESS)] {
+        let depth = make(ds, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        let twin = make(tw, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let was = errors();
+        unsafe {
+            let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+            let a: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let l: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+            let loc = |r: &ID3D12Resource, i: u32| D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(r), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i } };
+            let t = |r: &ID3D12Resource, from, to| D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 { Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER { pResource: std::mem::transmute_copy(r), Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, StateBefore: from, StateAfter: to }) },
+                ..Default::default()
+            };
+            l.ResourceBarrier(&[t(&depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE), t(&twin, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            l.CopyTextureRegion(&loc(&twin, 0), 0, 0, 0, &loc(&depth, plane), None);
+            l.ResourceBarrier(&[t(&depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST), t(&twin, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            l.CopyTextureRegion(&loc(&depth, plane), 0, 0, 0, &loc(&twin, 0), None);
+            let _ = l.Close();
+            q.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+            let f: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            q.Signal(&f, 1).unwrap();
+            while f.GetCompletedValue() < 1 { std::thread::yield_now(); }
+        }
+        assert_eq!(errors(), was, "{name}: {:?}", d3d_ledger::rows_with(""));
+    }
 }
