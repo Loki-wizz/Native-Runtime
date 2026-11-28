@@ -163,6 +163,23 @@ pub(super) fn table_view(c: &mut Ctx, b: usize, name: &str) -> Result<(String, S
         // Constant buffers (0x302) are raw views at tN space S+1000; SRV buffers (0x300) raw
         // views at their own register (lane C: every buffer view raw, remainder per slot).
         let want = match bind.kind {
+            // Real constants: a constant buffer at the game's own b(n) space(s), read by dword
+            // through a view with the raw view's loads (no remainder). 4096 x 16 bytes is
+            // Direct3D 12's largest constant buffer (lane C stops on a bigger one).
+            0x302 if real_constants() => {
+                let (_, space, _) = range_of(c, &bind, Range::Cbv)?;
+                let reg = bind.register;
+                let cb = format!("cb{reg}_{space}");
+                let decl = format!(
+                    "cbuffer {cb} : register(b{reg}, space{space}) {{ uint4 {cb}_c[4096]; }};\n\
+struct {cb}_view {{ uint pad_; uint Load(uint a) {{ return {cb}_c[a >> 4][(a >> 2) & 3u]; }} uint2 Load2(uint a) {{ return uint2(Load(a), Load(a + 4u)); }} uint3 Load3(uint a) {{ return uint3(Load(a), Load(a + 4u), Load(a + 8u)); }} uint4 Load4(uint a) {{ return uint4(Load(a), Load(a + 4u), Load(a + 8u), Load(a + 12u)); }} }};"
+                );
+                if !c.decls.contains(&decl) {
+                    c.decls.push(decl);
+                    writeln!(c.pre, "    {cb}_view {cb}_v = ({cb}_view)0;").unwrap();
+                }
+                return Ok((format!("{cb}_v"), String::new()));
+            }
             0x302 => Range::Cbv,
             0x300 => Range::Srv,
             // Lane H: a UAV (kind 0x303) is lane C's raw RW view, remainder as for the others.

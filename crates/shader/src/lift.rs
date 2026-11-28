@@ -423,6 +423,14 @@ pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
     lift_with(key, p, &Env::default())
 }
 
+/// VICTORY_REAL_CONSTANTS=1 at conversion: constant buffers are read as real constant buffers
+/// at the game's own register (lane C binds CBVs there; the game's constants are on the 256-byte
+/// line by lane X's patch). Off: raw views plus a remainder. The cache records which
+/// (index.tsv's first line, `constants=real` / `constants=raw`), and gfx stops on a mismatch.
+pub fn real_constants() -> bool {
+    std::env::var("VICTORY_REAL_CONSTANTS").is_ok_and(|v| v == "1")
+}
+
 /// Separates a refusal from the tree walk's own reason.
 pub const TREE_WHY: &str = " [tree: ";
 /// Separates the refusals of one program (the straight walk records every one it meets; the
@@ -450,7 +458,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
             // The tree walk's refusal for this program and this build of the crate, remembered
             // (the structurer is the slow part, and it runs again for every program it accepts).
             let tk = key.bytes().map(u32::from).chain(p.code.chunks(4).map(|w| u32::from_le_bytes([w[0], w[1], *w.get(2).unwrap_or(&0), *w.get(3).unwrap_or(&0)])))
-                .fold(0x84222325cbf29ce4u64, |h, w| (h ^ w as u64).wrapping_mul(0x100000001b3));
+                .fold(0x84222325cbf29ce4u64 ^ real_constants() as u64, |h, w| (h ^ w as u64).wrapping_mul(0x100000001b3));
             let tc = &caches()[1];
             let tree = match tc.get(tk) {
                 Some(t) => Err(t),
