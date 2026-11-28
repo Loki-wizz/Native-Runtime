@@ -31,6 +31,7 @@ mod pipelib;
 mod present;
 mod engine;
 mod later;
+mod memdir;
 mod pcrange;
 mod programs;
 mod roots;
@@ -4376,6 +4377,10 @@ fn engine_apply(list: *mut c_void, compute: bool) {
         }
         if let Some((i, va)) = a.slots {
             srv(r, i, va);
+        }
+        if let Some((dp, dv, fp, fv)) = a.memory {
+            srv(r, dp, dv);
+            uav(r, fp, fv);
         }
         for &(i, kind, addr) in &a.views {
             let gpu = root_view_address(addr, if kind == 2 { mem::Access::Write } else { mem::Access::Read });

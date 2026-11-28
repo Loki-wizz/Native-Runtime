@@ -79,6 +79,9 @@ pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void
     let Some((shape, _stride)) = signature(sig) else {
         host::stop!("gfx: ExecuteIndirect with a signature the game did not make at slot 41");
     };
+    if !crate::ready(this) {
+        return;
+    }
     if let Some(l) = crate::lacking(this) {
         return crate::programs::skipped(l, !shape.draws());
     }
@@ -94,6 +97,9 @@ pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void
     // reaches the program through SV_StartVertexLocation.
     if matches!(shape, Shape::Draw | Shape::DrawIndexed) {
         crate::draw_constants(this, 0, 0);
+    } else if crate::engine::on() {
+        // Engine runs: the root arguments on the PC list, as at a direct mesh dispatch or dispatch.
+        crate::engine_apply(this, shape != Shape::Mesh);
     }
     unsafe {
         let (v, r) = crate::pc::<crate::List>(this);
