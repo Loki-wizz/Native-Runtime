@@ -81,6 +81,53 @@ fn scatter_maps_and_zero_unmaps() {
     assert_eq!(page_at(a + 5 * PAGE), None);
 }
 
+/// Contract 1.3 (X-73): the same address twice in one scatter: the later page wins.
+#[test]
+fn a_scatter_naming_one_address_twice_keeps_the_later_page() {
+    let _serial = crate::serial();
+    let a = va(1 << 20, 0x20402000, 0x21, 0x4);
+    let p = pages(2);
+    let vas = [a as u64, a as u64];
+    assert_eq!(unsafe { map_physical_pages_scatter(vas.as_ptr(), 2, p.as_ptr()) }, 1);
+    assert_eq!(page_at(a), page_of(p[1]));
+}
+
+/// Contracts 1.9 and 5.3 (X-555, B-01.16): every region starts and ends on 64 KiB; the graphics
+/// heap (flag bit 2) lies below 4 GiB.
+#[test]
+fn regions_are_64_kib_aligned_and_the_graphics_heap_is_below_4_gib() {
+    let _serial = crate::serial();
+    for (ty, flags, protect) in [(0x20402000, 0x21, 0x4), (0x20402000, 0x23, 0x2004), (0x20003000, 0x183, 0x22004), (0x20403000, 0x181, 0x4)] {
+        let a = va(0x30000, ty, flags, protect);
+        let r = region_at(a).unwrap();
+        assert!(a % (64 << 10) == 0 && r.size % (64 << 10) == 0, "{a:#x} {:#x}", r.size);
+    }
+    let gh = va(4 << 20, 0x42000, 0x7, 0x1);
+    assert!(gh != 0 && gh + (4 << 20) <= 1 << 32, "{gh:#x}");
+}
+
+/// Contracts 2.9 and 5.11: freed physical pages leave the count; new pages read zero.
+#[test]
+fn freed_physical_pages_leave_the_count_and_new_pages_are_zero() {
+    let _serial = crate::serial();
+    let a = va(1 << 20, 0x20402000, 0x21, 0x4);
+    let before = state().pages.allocated();
+    let p = pages(2);
+    assert_eq!(state().pages.allocated(), before + 2);
+    assert_eq!(map(a, &p), a);
+    assert!(unsafe { std::slice::from_raw_parts(a as *const u64, 2 * PAGE / 8) }.iter().all(|&x| x == 0), "new pages are zero");
+    unsafe { *(a as *mut u64) = 7 };
+    unsafe { map_physical_pages(a, 2, std::ptr::null()) };
+    assert_eq!(unsafe { free_physical_pages(2, p.as_ptr()) }, 1);
+    assert_eq!(state().pages.allocated(), before);
+    // The numbers come back; the bytes do not.
+    let q = pages(2);
+    assert_eq!(map(a, &q), a);
+    assert_eq!(unsafe { *(a as *const u64) }, 0, "a page given again is zero");
+    unsafe { map_physical_pages(a, 2, std::ptr::null()) };
+    assert_eq!(unsafe { free_physical_pages(2, q.as_ptr()) }, 1);
+}
+
 #[test]
 fn listeners_hear_maps_and_unmaps() {
     let _serial = crate::serial();
@@ -137,9 +184,19 @@ fn the_graphics_heap_sits_below_4_gib_in_parts() {
 #[test]
 fn the_memory_questions_get_this_pcs_figures() {
     let _serial = crate::serial();
+    // The game's buffer: 0x78 zeroed bytes (X-422), read by the kit's offsets.
+    assert_eq!(std::mem::size_of::<crate::WorkingSet>(), 0x78);
     let mut s = [0u64; 15];
     assert_eq!(unsafe { working_set_statistics(0x2000000a, s.as_mut_ptr()) }, 1);
-    assert!(s[0] > 1 << 30 && s[1] <= s[0] && s[3] <= s[2]);
+    let dword = |o: usize| (s[o / 8] >> (8 * (o % 8))) as u32;
+    // Title (B-01.7): limit minus used above 100 MiB.
+    assert!(s[0] > 1 << 30 && s[1] <= s[0] && s[0] - s[1] > 100 << 20);
+    // Tools 0 of 0 (+0x10, +0x18): the transfer FUN_142215fd0 asks is 0 bytes.
+    assert_eq!((s[2], s[3]), (0, 0));
+    // Kernel pool (+0x48 used, +0x4c limit): headroom of 16 MiB or more.
+    assert!(dword(0x4c) - dword(0x48) >= 16 << 20, "{:#x} {:#x}", dword(0x48), dword(0x4c));
+    // The peak (+0x58) is at least the use.
+    assert!(s[0x58 / 8] >= s[1]);
     assert_eq!(is_tools_mem_available(), 1);
     assert_eq!(transfer_memory(1, 1 << 20), 1);
 }

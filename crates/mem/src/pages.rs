@@ -86,6 +86,11 @@ impl Pages {
     }
 
     /// Make `count` pages: one section. Returns their numbers.
+    /// Pages handed out and not freed (XMEM_WORKING_SET_STATISTICS' physical page count).
+    pub(crate) fn allocated(&self) -> u64 {
+        self.next - 1 - self.free.values().sum::<u64>()
+    }
+
     pub(crate) fn alloc(&mut self, flags: u64, count: u64) -> Option<Vec<u64>> {
         if count == 0 {
             return Some(Vec::new());
