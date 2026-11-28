@@ -20,6 +20,7 @@ mod residue;
 mod resources;
 mod ring;
 mod streaming;
+pub mod census;
 mod watch;
 
 pub use budget::set_streamed;
@@ -230,6 +231,7 @@ fn fire(ev: Vec<MapEvent>) {
     streaming::translate(&ev);
     resources::count(&ev);
     watch::mapped(&ev);
+    census::mapped(&ev);
 }
 
 impl State {
@@ -310,6 +312,7 @@ pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, f
     host::log!("mem: {} {} MiB at {base:#x}: kind {}, {:?} (type {ty:#x} flags {flags:#x} protect {protect:#x}) from {from:#x}", c.what, size >> 20, c.kind as u8, c.home);
     state().record(Region { base, size, ty, flags, protect, kind: c.kind, home: c.home, what: c.what });
     streaming::region_made(c.what, base, size);
+    census::region(c.what, base, size);
     base
 }
 
