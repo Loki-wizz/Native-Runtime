@@ -126,7 +126,9 @@ struct Ctx {
     scc_junk: bool,
     /// Pixel: v2 may hold the fixed-point position (see the pixel setup); word_ok lets the
     /// current source read it, pos_used records that one did.
-    fixed: bool,
+    fixed: Option<u32>,
+    /// Vertex: v3 is SV_InstanceID.
+    iid: bool,
     word_ok: bool,
     pos_used: bool,
     /// Tree mode (lane A's structurer): nesting depth of the current code, lane-mask registers
@@ -253,9 +255,9 @@ impl Ctx {
                 if self.half.contains(&v) {
                     return refuse(format!("reads v{v} with only its low half written"));
                 }
-                if v == 2 && self.fixed && !self.written_v.contains(&v) {
+                if self.fixed == Some(v) && !self.written_v.contains(&v) {
                     if !self.word_ok {
-                        return refuse("reads input v2 (the fixed-point position, inferred) other than as a 16-bit half by v_cvt_f32_u32");
+                        return refuse(format!("reads input v{v} (the fixed-point position, inferred) other than as a 16-bit half"));
                     }
                     self.pos_used = true;
                     return Ok("pos_fixed_".to_string());
@@ -479,7 +481,7 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     // A VOP1 has one source whatever the name; unknown names are refused below.
     for k in 0..nsrc.min(srcs.len()) {
         let code = srcs[k];
-        c.word_ok = sdwa && k == 0 && name == "v_cvt_f32_u32" && matches!(i.f(50, 48), 4 | 5) && i.f(51, 51) == 0;
+        c.word_ok = sdwa && k < 2 && matches!(if k == 0 { i.f(50, 48) } else { i.f(58, 56) }, 4 | 5);
         let r = c.src(code, i.lit);
         c.word_ok = false;
         s.push(r?);
@@ -1977,7 +1979,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
         sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), views: Vec::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
-        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), w64: false, cur: 0 };
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: None, iid: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), w64: false, cur: 0 };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
@@ -1993,11 +1995,20 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
         c.statics = rs.samplers.clone();
         // Root descriptors (layout kind 0x100): the 64-bit address of the root SRV or UAV whose
         // register is w3, in user registers base + byte 2 of w5 and the next.
+        // A parameter's first user register: the sizes of the parameters before it (a table one,
+        // root constants one per dword, a root descriptor two). The layout records name the
+        // parameter by index (w5 byte 2; lane X, X-541..543: the index in all 13,022 constant
+        // records, the register offset in only 590).
+        let size = |x: &Param| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 };
+        let first = |idx: usize| rs.params[..idx.min(rs.params.len())].iter().map(size).sum::<u32>();
         if let Some(base) = layout::table_base(p.stage) {
             for w in lay.other.iter().filter(|w| w[1] == 0x100) {
                 let m: Vec<usize> = rs.params.iter().enumerate().filter(|(_, x)| matches!(x, Param::Srv { reg, .. } | Param::Uav { reg, .. } if *reg == w[3])).map(|(k, _)| k).collect();
                 let [pi] = m[..] else { return refuse(format!("root descriptor record for register {}: {} root parameters match", w[3], m.len())) };
-                let r = base + (w[5] >> 16 & 0xff);
+                if (w[5] >> 16 & 0xff) as usize != pi {
+                    return refuse(format!("root descriptor record for register {} names parameter {}, the register is parameter {pi}", w[3], w[5] >> 16 & 0xff));
+                }
+                let r = base + first(pi);
                 c.sym.insert(r, Sym::Root(pi as u32, 0));
                 c.sym.insert(r + 1, Sym::Root(pi as u32, 1));
             }
@@ -2005,7 +2016,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
             // pointers follow the root parameters' user registers (a table takes one, root
             // constants one per dword, a root descriptor two), the view heap first. Fitted on
             // the corpus: the indexed loads of every graphics stage come from these registers.
-            let mut r = base + rs.params.iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 }).sum::<u32>();
+            let mut r = base + first(rs.params.len());
             for (bit, samp) in [(0x400, false), (0x800, true)] {
                 if rs.flags & bit != 0 {
                     c.sym.entry(r).or_insert(Sym::Heap(samp));
@@ -2015,8 +2026,14 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
         }
         // Root constants arrive in user registers: dword j of root constant bR in base + off + j.
         if let Some(base) = layout::table_base(p.stage) {
-            for &(reg, off) in &lay.constants {
-                let Some(num) = rs.params.iter().find_map(|x| if let Param::Constants { reg: r, num } = x { (*r == reg).then_some(*num) } else { None }) else { continue };
+            for &(reg, idx) in &lay.constants {
+                let Some(&Param::Constants { reg: r0, num }) = rs.params.get(idx as usize) else {
+                    return refuse(format!("root constants b{reg}: parameter {idx} is not root constants"));
+                };
+                if r0 != reg {
+                    return refuse(format!("root constants b{reg}: parameter {idx} is b{r0}"));
+                }
+                let off = first(idx as usize);
                 let names: Vec<String> = (0..num).map(|j| format!("rc{reg}_{j}")).collect();
                 c.decls.push(format!("cbuffer rc{reg} : register(b{reg}, space0) {{ uint {}; }};", names.join(", ")));
                 for j in 0..num {
@@ -2033,13 +2050,31 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     // linear or constant: no sample or centroid block comes before it. SV_Position (PSV kind
     // 3) is allowed: the position blocks come after every interpolation block.
     let weights_ok = env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().all(|x| (x.kind == 0 && matches!(x.interpolation, 1 | 2)) || x.kind == 3));
-    // Pixel position (inferred; the RDNA 2 guide lists only the compute VGPR inputs, 3.12): with
-    // persp_center the only interpolation block (always enabled: the hardware needs one), the
-    // next VGPR v2 is the fixed-point position block, x in bits 15:0 and y in 31:16. The
-    // programs read it only as those halves (v_cvt_f32_u32 with an SDWA word select) and add
-    // 0.5, building SV_Position.xy; any other read of v2 is refused, since then v2 is another
-    // block (a float position component, front face, ancillary or coverage).
-    c.fixed = p.stage == PIXEL && weights_ok && env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().any(|x| x.kind == 3));
+    // Pixel input VGPRs (inferred; the RDNA 2 guide lists only the compute ones, 3.12; lane X
+    // D-08, X-544..547, from the records whose enable word is known): persp_center (v0, v1)
+    // when the program interpolates, else one unread dummy (v0); then pos_z and pos_w when z and
+    // w are read, then the fixed-point position (x in bits 15:0, y in 31:16) when xy is read.
+    // One block after the weights is the fixed position, three are z, w, fixed; two (z or w,
+    // then fixed) are refused by name. The fixed position may only be read as 16-bit halves
+    // (SDWA word selects): any other read means the block is something else, and is refused.
+    if p.stage == PIXEL && weights_ok && env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().any(|x| x.kind == 3)) {
+        let interp = code.iter().any(|i| i.enc == Enc::Vintrp && i.op != 2 || i.name().is_some_and(|n| n.starts_with("v_interp") && n.ends_with("f16")));
+        let base = if interp { 2 } else { 1 };
+        let ins = crate::psin::inputs_read(&code);
+        match ins.iter().filter(|&&v| v >= base && v < base + 3).max().map(|h| h - base + 1) {
+            None => {}
+            Some(1) => c.fixed = Some(base),
+            Some(3) => {
+                for (k, comp) in [(base, "z"), (base + 1, "w")] {
+                    let d = c.vdst(k);
+                    writeln!(c.body, "    {d} = asuint(i.pos_.{comp});").unwrap();
+                }
+                c.pos_used = true;
+                c.fixed = Some(base + 2);
+            }
+            Some(_) => return refuse(format!("pixel inputs: z or w before the fixed position (v{} read; which one is not known)", base + 1)),
+        }
+    }
     // A vertex program whose container declares SV_VertexID (PSV semantic kind 1) reads it in
     // v0: the console code was compiled from that input, so v0 holds its value.
     // Legacy vertex programs (D-05, inferred, ledger X-418/X-419): v0 = the vertex index (0, 1, 2..
@@ -2051,6 +2086,16 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     if vid {
         let d = c.vdst(0);
         writeln!(c.body, "    {d} = vid;").unwrap();
+        // v3 = SV_InstanceID (inferred, lane X X-547: every vertex program that reads v3
+        // declares it, none without it reads v3; v1 and v2 are never read).
+        if crate::psin::inputs_read(&code).contains(&3) {
+            if !env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().any(|x| x.kind == 2)) {
+                return refuse("reads v3 without declaring SV_InstanceID");
+            }
+            c.iid = true;
+            let d = c.vdst(3);
+            writeln!(c.body, "    {d} = iid;").unwrap();
+        }
         c.sym.insert(0, Sym::Vb(0));
         c.sym.insert(1, Sym::Vb(1));
         c.written_s.insert(2);
@@ -2188,7 +2233,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     let ins = if numthreads.is_some() {
         "uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex".to_string()
     } else if vid {
-        "uint vid : SV_VertexID, int svl : SV_StartVertexLocation".to_string()
+        format!("uint vid : SV_VertexID, int svl : SV_StartVertexLocation{}", if c.iid { ", uint iid : SV_InstanceID" } else { "" })
     } else if c.attrs.is_empty() && !c.pos_used {
         String::new()
     } else {
