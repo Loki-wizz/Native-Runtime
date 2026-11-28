@@ -2257,6 +2257,44 @@ fn world(timing: bool) {
     let gpus: Vec<u64> = a.views.iter().map(|v| v.4).collect();
     assert_eq!(gpus, vec![args_gpu + 0x100, sink_va(), sink_va(), args_gpu + 0x100, sink_va()]);
 
+    // The contract check: one binding of each kind wrong, each named by its counter. Table 2 is
+    // bound at slot 100 (the raw 256-byte UAV of `tab`); entry 10 is an SRV of the target `rt`
+    // (left in the common layout); entry 5000 was never written, entry 262,100 is past the table.
+    use engine::contract::*;
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), rt, std::ptr::null(), ring + 32 * 110);
+    let bind = engine::parse(concat!(
+        "stage\tCs\nuser_dwords\t7\n",
+        "user\t0\t2\tTable\t0\nuser\t1\t9\tTable\t0\nuser\t2\t13\tTable\t0\nuser\t3\t4\tConstants\t3\n",
+        "user\t4\t6\tOther(272)\t0\nuser\t5\t2\tOther(257)\t40\nuser\t6\t3\tOther(272)\t0\n",
+        "root_srv\t3\nroot_srv\t5\nroot_srv\t7\nroot_srv\t11\nroot_cbv\t12\nroot_srv\t255\nroot_srv\t249\n",
+        "view\t3\troot\tsrv\traw\t0\t8000\nview\t11\troot\tsrv\ttex2d\t0\t0\n",
+        "view\t2\t0\tsrv\traw\t0\t0\nview\t2\t0\tuav\ttex2d\t0\t0\nview\t2\t0\tuav\tstructured\t16\t0\nview\t2\t0\tuav\traw\t0\t1024\n",
+        "view\t2\t10\tsrv\ttex3d\t0\t0\nview\t2\t10\tuav\ttex2d\t0\t0\n",
+        "view\t2\t5000\tsrv\traw\t0\t0\nview\t2\t262100\tsrv\traw\t0\t0\nview\t2\theap\tsrv\traw\t0\t0\ntable\t2\t1\n",
+    )).unwrap();
+    let (rs, l) = engine::root_signature(&dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind)]).unwrap();
+    let mut st = engine::ListState::default();
+    st.table(2, (ring + 32 * 100) as u64);
+    st.table(13, view_table(dev).0 as u64);
+    for (p, a) in [(3, 0x100), (11, 0x100), (12, 0x110)] {
+        st.view(p, args_va as u64 + a);
+    }
+    st.view(7, 0x5300_0000_0000);
+    let kinds = [
+        &ROOT_UNBOUND, &ROOT_NO_BYTES, &ROOT_SHORT, &ROOT_TEXTURE, &ROOT_CBV_OFF256, &LIMIT_NO_VIEW, &TABLE_UNBOUND, &TABLE_OFF_RING,
+        &CONSTANTS_UNSET, &VIEW_ADDRESS_ZERO, &ENTRY_OUTSIDE, &ENTRY_UNWRITTEN, &ENTRY_ACCESS, &ENTRY_KIND, &ENTRY_FORM,
+        &ENTRY_DIMENSION, &ENTRY_SHORT, &ENTRY_LAYOUT, &SLOTS_UNSET, &RT_UNSET,
+    ];
+    let before: Vec<u64> = kinds.iter().map(|k| k.get()).collect();
+    engine::before_draw(&mut st, &rs, &l);
+    for (k, b) in kinds.iter().zip(&before) {
+        assert!(k.get() > *b, "named: {}", k.name);
+    }
+    // Cached: the same pipeline with the same bindings is not checked again.
+    let again: Vec<u64> = kinds.iter().map(|k| k.get()).collect();
+    engine::before_draw(&mut st, &rs, &l);
+    assert_eq!(kinds.iter().map(|k| k.get()).collect::<Vec<_>>(), again);
+
     // a3: the frame's work reaches the totals at a present (other tests add too: at least ours).
     tallies_to_meter();
     for (k, least) in [(DISPATCH, 4), (INDIRECT, 5)] {
