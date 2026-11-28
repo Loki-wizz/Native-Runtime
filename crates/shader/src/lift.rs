@@ -2034,7 +2034,6 @@ fn set_mask(c: &mut Ctx, r: u32) -> Result<(), String> {
             writeln!(c.pre, "{decl}").unwrap();
         }
     }
-    compute::mask_written(c, r);
     Ok(())
 }
 
@@ -3228,7 +3227,8 @@ fn tree_body(c: &mut Ctx, code: &[Inst], stage: u32, weights_ok: bool) -> Result
         }
         _ => {}
     });
-    if !st.mask_data.is_empty() && stage != NGG {
+    // Lane H: compute asks the wave through compute::mask_value (group-shared ballot).
+    if !st.mask_data.is_empty() && stage != NGG && stage != COMPUTE {
         return refuse("a lane mask read as data (a ballot, not lifted yet)");
     }
     if stage == NGG {

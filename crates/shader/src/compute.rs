@@ -38,9 +38,6 @@ pub(super) struct State {
     st_fmt: bool,
     /// The instruction asking the wave, for refusals.
     what: &'static str,
-    /// Mask registers last written where the whole group was converged: every thread holds its
-    /// bit, so the wave's mask can be asked with enclosing lane ifs closed.
-    whole: std::collections::BTreeSet<u32>,
 }
 
 /// Compute launch: the LDS allocation from the dispatch blob's word 6 (read as
@@ -311,27 +308,8 @@ pub(super) fn wave_any(c: &mut Ctx, bit: &str) -> Result<String, String> {
 pub(super) fn mask_value(c: &mut Ctx, code: u32) -> Result<String, String> {
     let Some((bit, high)) = mask_of(c, code) else { return refuse(format!("lane mask s{code} used as data")) };
     c.h.what = "a lane mask used as data";
-    let reg = if high { code - 1 } else { code };
-    // Under lane ifs only: a mask register written by the whole group still holds every
-    // thread's bit, so it is asked with the ifs closed (the register is the wave's whatever exec).
-    if bit.starts_with('m') && c.h.whole.contains(&reg) {
-        if let Some((_, reopen)) = split(c, true)? {
-            let (lo, hi) = ballot_here(c, &bit);
-            c.body.push_str(&reopen);
-            return Ok(if high { hi } else { lo });
-        }
-    }
     let (lo, hi) = ballot(c, &bit)?;
     Ok(if high { hi } else { lo })
-}
-
-/// A mask register written (lift.rs's set_mask): whether the whole group wrote it.
-pub(super) fn mask_written(c: &mut Ctx, r: u32) {
-    if c.group > 0 && c.h.ldepth == 0 && c.h.gdepth == 0 && !c.h.partial_end {
-        c.h.whole.insert(r);
-    } else {
-        c.h.whole.remove(&r);
-    }
 }
 
 /// The per-thread bit of a mask operand, and whether the operand is the mask's high word.
