@@ -209,6 +209,8 @@ struct Ctx {
     lane_scc: BTreeSet<usize>,
     /// VGPRs whose value is the same in every thread (G2b: readfirstlane of one is a copy).
     uni: BTreeSet<u32>,
+    /// Tree mode: every wave test proven to take its "some thread" side (no wave operation).
+    never_skip: bool,
     /// The structurer's vote points (instruction, register), wave scc reads and their writers.
     votes: BTreeSet<(usize, u32)>,
     wave_scc: BTreeSet<usize>,
@@ -2481,7 +2483,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
         sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), views: Vec::new(), view_list: Vec::new(), vslots: BTreeSet::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
-        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: None, iid: false, bary: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), uni: BTreeSet::new(), votes: BTreeSet::new(), wave_scc: BTreeSet::new(), wave_any_at: BTreeSet::new(), w64: false, cur: 0, off: 0, ngg: None, gl: Default::default() };
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: None, iid: false, bary: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), uni: BTreeSet::new(), never_skip: false, votes: BTreeSet::new(), wave_scc: BTreeSet::new(), wave_any_at: BTreeSet::new(), w64: false, cur: 0, off: 0, ngg: None, gl: Default::default() };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
@@ -2718,8 +2720,8 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     h.push_str(&c.pre);
     if c.tree {
         let end = match p.stage {
-            PIXEL if void => "    if (!exp_) discard;\n    return;",
-            PIXEL => "    if (!exp_) discard;\n    return o;",
+            PIXEL if void => "    if (!exp_ || !alive_) discard;\n    return;",
+            PIXEL => "    if (!exp_ || !alive_) discard;\n    return o;",
             COMPUTE => "    return;",
             VERTEX => "    return o;",
             NGG => "",
@@ -3064,7 +3066,10 @@ fn tree_body(c: &mut Ctx, code: &[Inst], stage: u32, weights_ok: bool) -> Result
     // half of it in wave64 (proven as two 32-thread waves). Graphics: the card groups pixels
     // and vertices its own way and leaves helper pixels out of wave operations, so the tree is
     // proven with every thread alone (its votes its own bits), wave64 also as two 32s.
-    if wave && stage != NGG {
+    // First choice: the PC never skips. Every wave test takes its "some thread has its bit"
+    // side, proven against the console wave: no wave operation, whatever the card's grouping.
+    c.never_skip = wave && stage != NGG && st.wave_scc.is_empty() && structure::regrouped(&st, code, c.w64, SEEDS, structure::check::NEVER_SKIP).is_ok();
+    if wave && stage != NGG && !c.never_skip {
         let mut groups = Vec::new();
         if c.w64 {
             groups.push(32);
@@ -3077,12 +3082,12 @@ fn tree_body(c: &mut Ctx, code: &[Inst], stage: u32, weights_ok: bool) -> Result
         }
     }
     // Lane G's mesh path answers its own wave tests (mesh::wave).
-    if stage != NGG {
+    if stage != NGG && !c.never_skip {
         c.votes = st.wave_votes.clone();
         c.wave_scc = st.wave_scc.clone();
         c.wave_any_at = st.wave_any_at.clone();
     }
-    writeln!(c.pre, "    bool act_ = true;\n    bool scc_l = false;\n    bool scc_any_ = false;\n    uint jt = 0;\n    bool exp_ = false;").unwrap();
+    writeln!(c.pre, "    bool act_ = true;\n    bool scc_l = false;\n    bool scc_any_ = false;\n    uint jt = 0;\n    bool exp_ = false;\n    bool alive_ = true;").unwrap();
     for r in st.wave_votes.iter().map(|x| x.1).collect::<BTreeSet<u32>>() {
         writeln!(c.pre, "    bool v{r}_ = false;\n    bool hv{r}_ = false;").unwrap();
     }
@@ -3172,6 +3177,7 @@ fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], frames: &mu
                     Test::Wave(k) if stage == NGG => mesh::wave(k.at, k.reg),
                     // The wave's answer: any thread present, with the vote taken where the
                     // register was made (its bit now where no vote was taken yet), as check.rs.
+                    Test::Wave(_) if c.never_skip => "true".to_string(),
                     Test::Wave(k) => {
                         let b = mask_bit(c, k.reg)?;
                         format!("WaveActiveAnyTrue(hv{0}_ ? v{0}_ : {b})", k.reg)
@@ -3406,6 +3412,21 @@ fn mask_op(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         let a = mask_src(c, s0, i.lit)?;
         let e = f(op, &a, "act_").ok_or_else(|| format!("{name} not lifted yet"))?;
         (Some("act_".to_string()), Some(e)) // D takes the new exec: written after exec below
+    } else if i.enc == Enc::Sop1 && name.starts_with("s_wqm") && d == 126 && s0 != 126 {
+        // Whole quad mode from a live-pixel mask (the alpha-test discard: exec copied, the
+        // failing pixels removed with andn2, then s_wqm exec, sN). The thread stays on while any
+        // pixel of its quad is live, so its neighbours' derivatives see its values; a dead one
+        // is discarded at the end (the console's exec at the export leaves it out the same way).
+        // Quad reads need the whole quad here: top level only.
+        if c.lane_depth > 0 {
+            return refuse(format!("{name} from a mask under a lane test"));
+        }
+        let a = mask_src(c, s0, i.lit)?;
+        writeln!(c.body, "    alive_ = {a};\n    {{ uint q_ = alive_ ? 1u : 0u; act_ = (QuadReadLaneAt(q_, 0u) | QuadReadLaneAt(q_, 1u) | QuadReadLaneAt(q_, 2u) | QuadReadLaneAt(q_, 3u)) != 0u; }}").unwrap();
+        writeln!(c.body, "    scc_l = act_;").unwrap();
+        c.scc_junk = true;
+        c.scc = true;
+        return Ok(());
     } else if i.enc == Enc::Sop1 && name.starts_with("s_wqm") && d == 126 && s0 == 126 {
         // Whole quad mode: this thread's own bit is kept (its helpers are the runtime's); scc
         // is that bit, as check.rs has it.
@@ -3643,6 +3664,20 @@ mod tests {
         let w: Vec<u32> = [0xbe90_03f2, 0x7e08_0e10, 0x7d84_0881, 0x0208_0880].iter().chain(tail.iter()).copied().collect();
         let e = lift("t", &prog(PIXEL, &w)).err().unwrap();
         assert!(e.starts_with("v_readfirstlane_b32 outside wave32 compute"), "{e}");
+    }
+
+    // The alpha-test discard: v_mov v2, 2 ; v_cmp_eq_u32 vcc, 1, v2 ; s_mov_b64 s[12:13], exec ;
+    // s_andn2_b64 s[12:13], s[12:13], vcc ; s_wqm_b64 exec, s[12:13] ; s_cbranch_execz +1 ;
+    // v_mov v3, 1.0 ; exp mrt0 v3 x4 ; s_endpgm. The thread stays on for its quad, a dead one is
+    // discarded at the end, and the execz is proven never to need skipping.
+    #[test]
+    fn tree_mode_lifts_the_discard_idiom() {
+        let p = prog(PIXEL, &[0x7e04_0282, 0x7d84_0481, 0xbe8c_047e, 0x8a8c_6a0c, 0xbefe_0a0c, 0xbf88_0001, 0x7e06_02f2, 0xf800_180f, 0x0303_0303, 0xbf81_0000, isa::S_CODE_END]);
+        let l = lift("t", &p).unwrap();
+        let h = &l.hlsl;
+        assert!(h.contains("alive_ = m12;") && h.contains("QuadReadLaneAt(q_, 3u)") && h.contains("if (!exp_ || !alive_) discard;"), "{h}");
+        assert!(!h.contains("WaveActiveAnyTrue"), "{h}");
+        crate::dxc::Dxc::new().unwrap().compile(h, l.profile, DXC_ARGS).unwrap();
     }
 
     // The same branch in a vertex program exporting the position (B6: the vertex tree end).
