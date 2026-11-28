@@ -520,10 +520,22 @@ thread_local! {
 ///   path is taken at all);
 /// - `clamp` (3): red, green and blue stored as the console's target would
 ///   (exact for a target that does not blend: a blend sums after the export).
+/// [`e5_export`] as set in code (0: the switch's, else the mode + 1).
+static E5_EXPORT_SET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets [`e5_export`]'s mode (0 off, 1 paint, 2 all, 3 clamp) for every translation from now on,
+/// whatever the switch says (a cache's marker, `crate::cache`).
+pub fn set_e5_export(mode: u8) {
+    E5_EXPORT_SET.store(mode.min(3) + 1, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn e5_export() -> u8 {
     #[cfg(test)]
     if let Some(mode) = E5_EXPORT_HERE.get() {
         return mode;
+    }
+    if let n @ 1.. = E5_EXPORT_SET.load(std::sync::atomic::Ordering::Relaxed) {
+        return n - 1;
     }
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_E5_EXPORT").as_deref().map(str::trim) {
