@@ -1974,7 +1974,7 @@ fn input_packs(io: &StageIo, inputs: &[SigElement]) -> Vec<(u8, Option<u8>)> {
 /// Vertex or mesh outputs of 16-bit values (see [`Lower::half_outputs`]):
 /// a packed row's partner is the next 16-bit row of the signature that no
 /// output entry names, taken in row order.
-fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Option<u8>)> {
+pub(super) fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Option<u8>)> {
     let entries = match io {
         StageIo::Vs { outputs, .. } => outputs,
         StageIo::Ms(ms) => &ms.outputs,
@@ -14179,7 +14179,17 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
-        if let Some((row, (pack2, _))) = halves {
+        // (lane G) `with_packed_halves`: the dword as the console exports it, in the one row.
+        let packed = halves
+            .filter(|h| h.1.0 && super::packed_halves())
+            .and_then(|(row, _)| outputs.iter().position(|o| o.row == Some(u32::from(row)) && o.comp == 5));
+        if let Some(id) = packed {
+            for ch in 0..4u8 {
+                if let Some(value) = e.values[usize::from(ch)] {
+                    stores.push((id, ch, value, None));
+                }
+            }
+        } else if let Some((row, (pack2, _))) = halves {
             let packs: Vec<(u8, Option<u8>)> = self
                 .half_outputs
                 .iter()
