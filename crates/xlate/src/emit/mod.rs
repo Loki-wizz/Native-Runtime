@@ -749,6 +749,58 @@ pub fn with_packed_halves<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+thread_local! {
+    /// See [`translate_mesh_as_compute`].
+    static MESH_TWIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// (lane G) A mesh program's container translated as its compute twin, for comparing its
+/// outputs bit for bit: the same code and bindings as [`translate`]'s mesh program, a compute
+/// program of its thread group that stores what the mesh program outputs to the root UAV
+/// `u<MESH_TWIN_UAV>` (`shader::MESH_TWIN_UAV`, layout there; listed in `root_uavs`), with the
+/// layout's output rows (upper-case semantic, index, row) and the two maxima.
+pub fn translate_mesh_as_compute(container: &[u8]) -> Result<(HostShader, MeshTwinLayout), ShaderError> {
+    let plain = translate(container)?;
+    let c = Container::parse(&plain.dxil)?;
+    let rows = c.part(FourCC::OSG1).map_or(Ok(Vec::new()), |p| signature(p.data))?;
+    let max = mesh_maxima(&plain.dxil).ok_or(ShaderError::Unsupported { offset: 0, what: "no mesh program" })?;
+    let twin = with_mesh_twin(|| translate(container));
+    let rows = rows.into_iter().map(|e| (e.name.to_ascii_uppercase(), e.index, e.row.unwrap_or(0))).collect();
+    Ok((twin?, MeshTwinLayout { rows, max_vertices: max.0, max_primitives: max.1 }))
+}
+
+/// See [`translate_mesh_as_compute`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshTwinLayout {
+    pub rows: Vec<(String, u32, u32)>,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+}
+
+/// Runs `f` (a translation) making mesh programs as their compute twins.
+pub(crate) fn with_mesh_twin<T>(f: impl FnOnce() -> T) -> T {
+    let was = MESH_TWIN.with(|k| k.replace(true));
+    let out = f();
+    MESH_TWIN.with(|k| k.set(was));
+    out
+}
+
+/// Whether [`translate_mesh_as_compute`] is translating.
+pub(super) fn mesh_twin() -> bool {
+    MESH_TWIN.with(|k| k.get())
+}
+
+/// A translated mesh program's (vertex, primitive) maxima from its `PSV0`.
+fn mesh_maxima(dxil: &[u8]) -> Option<(u32, u32)> {
+    let c = Container::parse(dxil).ok()?;
+    let psv = c.part(FourCC::PSV0)?.data;
+    if psv.get(4 + 24) != Some(&13) {
+        return None;
+    }
+    let u16_at = |at: usize| psv.get(at..at + 2).map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])));
+    Some((u16_at(4 + 12)?, u16_at(4 + 14)?))
+}
+
 /// Whether [`with_packed_halves`] is on.
 pub(super) fn packed_halves() -> bool {
     PACK_HALVES.with(|k| k.get())
@@ -1801,7 +1853,12 @@ fn emit_program(
     if let Some(keep) = LINK_KEEP.with(|k| k.borrow().clone()) {
         let kept = |e: &container::SigElement| e.kind != 0 || keep.contains(&(e.name.to_ascii_uppercase(), e.index));
         match native.stage {
-            HwStage::Ms => outputs.retain(kept),
+            // (lane G) the 16-bit pairs are still reckoned from every output (`packing`), as for
+            // pixel inputs: a cut row moves no other row's partner
+            HwStage::Ms => {
+                packing = Some(outputs.clone());
+                outputs.retain(kept);
+            }
             HwStage::Ps => {
                 packing = Some(inputs.clone());
                 inputs.retain(kept);
