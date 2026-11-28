@@ -52,10 +52,10 @@ pub(crate) fn start() {
 /// The game's Sleep: Windows' own, counted when the census is on.
 pub(crate) unsafe extern "system" fn sleep(ms: u32) {
     if !CENSUS.load(Ordering::Relaxed) {
-        return Sleep(ms);
+        return crate::waits::sleep(ms, || Sleep(ms));
     }
     let t = std::time::Instant::now();
-    Sleep(ms);
+    crate::waits::sleep(ms, || Sleep(ms));
     let took = t.elapsed().as_micros() as u64;
     for (i, v) in [1, (ms == 0) as u64, ms as u64 * 1000, took].into_iter().enumerate() {
         SLEEPS[i].fetch_add(v, Ordering::Relaxed);

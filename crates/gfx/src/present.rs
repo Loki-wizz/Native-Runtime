@@ -63,11 +63,11 @@ fn swap_format(f: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 fn make_presenter(queue: *mut c_void, surface: &D3D12_RESOURCE_DESC) -> windows::core::Result<Presenter> {
     let hwnd = HWND(WINDOW.load(Relaxed) as *mut c_void);
     if hwnd.0.is_null() {
-        host::stop!("gfx: a present with no window: none was on the thread that made the device");
+        return host::stop!("gfx: a present with no window: none was on the thread that made the device (the present fails)", Err(windows::Win32::Foundation::E_HANDLE.into()));
     }
     let Some(format) = swap_format(surface.Format) else {
         host::log!("gfx: presented surface format {}", surface.Format.0);
-        host::stop!("gfx: a present of a surface format the flip model cannot show");
+        return host::stop!("gfx: a present of a surface format the flip model cannot show (the present fails)", Err(windows::Win32::Foundation::E_INVALIDARG.into()));
     };
     unsafe {
         let q = typed::<ID3D12CommandQueue>(queue);
@@ -163,7 +163,7 @@ pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes:
         return S_OK;
     }
     if n > 1 {
-        host::stop!("gfx: a present of two planes: the compose pass is not written");
+        host::stop!("gfx: a present of two planes: the compose pass is not written (the first plane shown)", ());
     }
     let k = host::frames::present_called();
     let p = unsafe { &*(planes as *const Plane) };
@@ -213,7 +213,7 @@ fn present_now(queue: *mut c_void, surface: *mut c_void, rect: RECT, k: u64) -> 
     }
     let pr = guard.as_mut().unwrap();
     if pr.queue != queue {
-        host::stop!("gfx: a present on a second queue: the swap chain is on the first");
+        host::stop!("gfx: a present on a second queue: the swap chain is on the first (shown there)", ());
     }
     let layout = crate::texture_layout(surface).unwrap_or(0);
     unsafe { show(pr, res, rect, layout, k) }.unwrap_or_else(|e| e.code())

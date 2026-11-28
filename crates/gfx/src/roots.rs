@@ -102,7 +102,7 @@ unsafe fn from_1_1(ps: &[D3D12_ROOT_PARAMETER1]) -> Vec<Param> {
 fn ours(space: u32) {
     if space >= REMAINDER_SPACE {
         host::log!("gfx: a game root signature uses register space {space}");
-        host::stop!("gfx: a game root signature in the register spaces gfx adds");
+        host::stop!("gfx: a game root signature in the register spaces gfx adds (its registers may meet gfx's)", ());
     }
 }
 
@@ -182,7 +182,7 @@ pub(crate) unsafe fn serialize(d: &D3D12_VERSIONED_ROOT_SIGNATURE_DESC, blob: *m
             D3D_ROOT_SIGNATURE_VERSION_1_2 => from_1_1(&params(d.Anonymous.Desc_1_2.pParameters, d.Anonymous.Desc_1_2.NumParameters)),
             v => {
                 host::log!("gfx: root signature version {}", v.0);
-                host::stop!("gfx: a root signature version gfx does not extend");
+                return host::stop!("gfx: a root signature version gfx does not extend (refused: E_INVALIDARG)", Err(windows::Win32::Foundation::E_INVALIDARG.into()));
             }
         }
     };
