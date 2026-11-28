@@ -1,6 +1,6 @@
 # For every agent and person working on this repository
 
-A private port: this Rust workspace runs a console game's own x86-64 executable on Windows by answering the
+A port: this Rust workspace runs a console game's own x86-64 executable on Windows by answering the
 console's platform and Direct3D 12 API with PC code. The owner's goal: the game on any PC stronger than the
 console, at 30 fps first, then 4K, ultrawide and raised quality.
 
@@ -35,4 +35,5 @@ console, at 30 fps first, then 4K, ultrawide and raised quality.
   no skipping, no "went on".
 - A claim about what the game expects needs evidence: a ledger id, or the place in the executable you read.
 - No `cargo fmt` over the tree, no new dependencies without asking (only `windows` is allowed).
-- `crates\xlate` is GPL-3 code from an open-source project; this repository is private and is not distributed.
+- `crates\xlate` is GPL-3 code from an open-source project. This repository is public (the owner's
+  decision, 2026-11-28), so the GPL's terms apply to it as distributed.
