@@ -1143,9 +1143,13 @@ fn engine_buffer_views_keep_the_titles_form_on_their_line() {
     assert_eq!(title_first(48, 1000, 24, 10, false), Some(2));
     assert_eq!(title_first(40, 1000, 24, 10, false), None);
     assert_eq!(title_first(48, 200, 24, 10, false), None);
-    // raw: 16-byte line, first element in 4-byte units
+    // raw: the exact start (engine programs add no remainder), first element in 4-byte units
     assert_eq!(title_first(32, u64::MAX, 4, 8, true), Some(8));
-    assert_eq!(title_first(36, u64::MAX, 4, 8, true), None);
+    assert_eq!(title_first(36, u64::MAX, 4, 8, true), Some(9));
+    assert_eq!(title_first(38, u64::MAX, 4, 8, true), None);
+    // the raw form: from the 16-byte line with the remainder, or (engine runs) the exact start
+    assert_eq!(raw_span_on(40, u64::MAX, 16, 16), (8, 6, 8));
+    assert_eq!(raw_span_on(40, u64::MAX, 16, 4), (10, 4, 0));
     // the console's views carry a format and a stride: typed where they agree, else structured
     assert_eq!(title_buffer_form(DXGI_FORMAT_R8G8B8A8_UNORM, 4), (DXGI_FORMAT_R8G8B8A8_UNORM, 0));
     assert_eq!(title_buffer_form(DXGI_FORMAT_R8G8B8A8_UNORM, 16), (DXGI_FORMAT_UNKNOWN, 16));
