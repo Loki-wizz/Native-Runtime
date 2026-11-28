@@ -4242,13 +4242,20 @@ mod barycentric_tests {
             values.push(f32::from_bits((r & 0x8000_0000) | e << 23 | (r.rotate_left(13) & 0x7f_ffff)));
         }
         let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(host) = Host::new(true) else {
-            eprintln!("no WARP device; skipped");
+        // (`VICTORY_TEST_CARD=1`: the card instead of WARP, the orchestrator's proof run)
+        let card = std::env::var("VICTORY_TEST_CARD").is_ok_and(|v| v.trim() == "1");
+        let Ok(host) = Host::new(!card) else {
+            eprintln!("no device; skipped");
             return;
         };
-        let (root, pso) = host.pipeline(&vs, &ps).expect("the pipeline");
         let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan();
+        // An RGBA32F target (the exported f32 as it is), then an RGBA16F one: what the target
+        // stores, the bit set (the truncated half) and clear (the host's own rounding).
+        for half in [false, true] {
+        super::host::HALF_TARGET.set(half);
+        let (root, pso) = host.pipeline(&vs, &ps).expect("the pipeline");
         let mut rounded = 0;
+        let mut host_rounds = 0;
         for four in values.chunks(4) {
             let mut t = [0.0f32; 4];
             t[..four.len()].copy_from_slice(four);
@@ -4268,15 +4275,27 @@ mod barycentric_tests {
                     .draw(&root, &pso, &Draw { roots: vec![(1, Root::Constants(k))], textures: &[], samplers: &[], vertices: &vertices, stride: 32, size: (2, 2), mesh_groups: 0 })
                     .expect("the draw");
                 for (ch, &x) in four.iter().enumerate() {
-                    let want = if bit == 1 { reference(x) } else { x };
                     let got = out[0][ch];
-                    assert!(same(got, want), "bit {bit}: {x:e} ({:#010x}) exported as {got:e} ({:#010x}), not {want:e} ({:#010x})", x.to_bits(), got.to_bits(), want.to_bits());
+                    if half && bit == 0 {
+                        // (the host's rounding: counted where it is not the console's)
+                        host_rounds += usize::from(!same(got, reference(x)));
+                        continue;
+                    }
+                    let want = if bit == 1 { reference(x) } else { x };
+                    assert!(same(got, want), "half target {half}, bit {bit}: {x:e} ({:#010x}) exported as {got:e} ({:#010x}), not {want:e} ({:#010x})", x.to_bits(), got.to_bits(), want.to_bits());
                     rounded += usize::from(bit == 0 && !same(x, reference(x)));
                 }
             }
         }
-        // (the control: values the round toward zero changes, exported as they are without it)
-        assert!(rounded > 40, "{rounded} values the round changes");
+        if half {
+            // (where the host's own rounding differs from the console's: the switch's reason)
+            eprintln!("an RGBA16F target with the bit clear: {host_rounds} of {} values not the console's", values.len());
+        } else {
+            // (the control: values the round toward zero changes, exported as they are without it)
+            assert!(rounded > 40, "{rounded} values the round changes");
+        }
+        }
+        super::host::HALF_TARGET.set(false);
     }
 
     #[test]

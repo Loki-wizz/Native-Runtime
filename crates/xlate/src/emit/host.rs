@@ -50,9 +50,31 @@ fn format(e: &SigElement) -> DXGI_FORMAT {
     }
 }
 
+thread_local! {
+    /// Tests: [`Host::draw`]'s float target is RGBA16F on this thread (its texels read back as
+    /// the f32 of each stored half), not RGBA32F.
+    pub(crate) static HALF_TARGET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The float target's format ([`HALF_TARGET`]).
+fn float_target() -> DXGI_FORMAT {
+    if HALF_TARGET.get() { DXGI_FORMAT_R16G16B16A16_FLOAT } else { DXGI_FORMAT_R32G32B32A32_FLOAT }
+}
+
+/// A 16-bit float's value, exactly.
+fn half_to_f32(h: u16) -> f32 {
+    let (sign, e, m) = (if h & 0x8000 != 0 { -1.0f32 } else { 1.0 }, (h >> 10) & 0x1f, f32::from(h & 0x3ff));
+    sign * match e {
+        0 => m * 2f32.powi(-24),
+        31 if m == 0.0 => f32::INFINITY,
+        31 => f32::NAN,
+        _ => (1024.0 + m) * 2f32.powi(i32::from(e) - 25),
+    }
+}
+
 fn target_format(e: &SigElement) -> DXGI_FORMAT {
     match e.comp {
-        9 => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        9 => float_target(),
         4 => DXGI_FORMAT_R32G32B32A32_SINT,
         _ => DXGI_FORMAT_R32G32B32A32_UINT,
     }
@@ -877,10 +899,10 @@ impl Host {
             };
             let target = make(
                 D3D12_HEAP_TYPE_DEFAULT,
-                &tex_desc(w, h, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+                &D3D12_RESOURCE_DESC { Format: float_target(), ..tex_desc(w, h, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) },
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
                 Some(&D3D12_CLEAR_VALUE {
-                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    Format: float_target(),
                     Anonymous: D3D12_CLEAR_VALUE_0 { Color: [0.0; 4] },
                 }),
             )?;
@@ -1058,7 +1080,8 @@ impl Host {
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            let pitch = (w as usize * 16).next_multiple_of(256);
+            let texel = if HALF_TARGET.get() { 8 } else { 16 };
+            let pitch = (w as usize * texel).next_multiple_of(256);
             let readback = make(
                 D3D12_HEAP_TYPE_READBACK,
                 &buf_desc((pitch * h as usize) as u64),
@@ -1072,7 +1095,7 @@ impl Host {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                         Offset: 0,
                         Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                            Format: float_target(),
                             Width: w,
                             Height: h,
                             Depth: 1,
@@ -1109,6 +1132,11 @@ impl Host {
             readback.Map(0, None, Some(&mut p)).map_err(err)?;
             let mut out = Vec::with_capacity((w * h) as usize);
             for y in 0..h as usize {
+                if texel == 8 {
+                    let row = std::slice::from_raw_parts(p.cast::<u8>().add(y * pitch).cast::<[u16; 4]>(), w as usize);
+                    out.extend(row.iter().map(|t| t.map(half_to_f32)));
+                    continue;
+                }
                 let row = std::slice::from_raw_parts(
                     p.cast::<u8>().add(y * pitch).cast::<[f32; 4]>(),
                     w as usize,
