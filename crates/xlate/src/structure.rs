@@ -216,7 +216,7 @@ impl Bools {
         r
     }
 
-    fn and(&mut self, a: Bool, b: Bool) -> Bool {
+    pub(crate) fn and(&mut self, a: Bool, b: Bool) -> Bool {
         self.ite(a, b, Bool::FALSE)
     }
 
@@ -332,7 +332,7 @@ impl Bools {
         found
     }
 
-    fn implies(&mut self, a: Bool, b: Bool) -> bool {
+    pub(crate) fn implies(&mut self, a: Bool, b: Bool) -> bool {
         let nb = self.not(b);
         self.and(a, nb) == Bool::FALSE
     }
@@ -377,7 +377,7 @@ impl Bools {
     }
 
     /// `b` with each atom that `known` decides replaced by its value.
-    fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
+    pub(crate) fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
         for v in self.vars(b) {
             let x = self.mk(v, Bool::FALSE, Bool::TRUE);
             let nx = self.not(x);
