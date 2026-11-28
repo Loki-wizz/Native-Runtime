@@ -38,6 +38,12 @@ pub fn storage_dir() -> PathBuf {
     from_env("VICTORY_STORAGE", r"run\native-storage")
 }
 
+/// The owner's changes to the game for PC: `mods\shaders\<key>.dxil` / `.hlsl` replace a
+/// converted program (shader::overrides). `VICTORY_MODS` overrides.
+pub fn mods_dir() -> PathBuf {
+    from_env("VICTORY_MODS", "mods")
+}
+
 /// Disk caches (converted shaders, pipeline library). `VICTORY_CACHE` overrides.
 pub fn cache_dir() -> PathBuf {
     from_env("VICTORY_CACHE", r"run\native-cache")

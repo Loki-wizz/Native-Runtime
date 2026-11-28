@@ -110,11 +110,24 @@ fn the_library_keys_stores_reloads_and_warms_pipelines() {
         unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) }
     };
     let mut s1 = stream(&root, &vs, &ps, &el, 1);
+    // A cold library: the first ask is never a load (the driver warns for every name it lacks),
+    // it is made and stored; the repeat is loaded.
+    let (loaded0, misses) = (LOADED.get(), LOAD_MISSES.get());
+    let k = graphics_key(&s1).unwrap().0;
+    assert!(!holds(k));
     let p1 = graphics(&mut s1, mk).unwrap();
+    assert!(holds(k) && LOADED.get() == loaded0, "made and stored, not loaded");
     let (loaded, repeats) = (LOADED.get(), REPEATS.get());
     let p2 = graphics(&mut s1.clone(), mk).unwrap();
     assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1, "a repeat is loaded from the library, not made again");
-    assert_eq!((LOADED.get() - loaded, REPEATS.get() - repeats), (1, 1));
+    assert_eq!((LOADED.get() - loaded, REPEATS.get() - repeats, LOAD_MISSES.get() - misses), (1, 1, 0));
+    // The miss counter can fire: a key the library is said to hold but does not.
+    let ps9 = compile("float4 main() : SV_Target { return 0.5; }", windows::core::s!("ps_5_1"));
+    let mut s9 = stream(&root, &vs, &ps9, &el, 1);
+    let k9 = graphics_key(&s9).unwrap().0;
+    LIB.lock().unwrap().as_mut().unwrap().held.insert(k9);
+    crate::errors_expected(|| graphics(&mut s9, mk)).unwrap();
+    assert_eq!(LOAD_MISSES.get() - misses, 1, "a held key the library refuses is counted");
     assert!(MAP.lock().unwrap().as_ref().is_none_or(|m| m.is_empty()), "a game-made pipeline is not held");
 
     // The key: stable when pointers move, new when one program byte changes.
@@ -140,7 +153,8 @@ fn the_library_keys_stores_reloads_and_warms_pipelines() {
 
     // The library round-trips through its file: a fresh map, the library reopened, the pipeline loaded.
     flush();
-    assert!(d.join("library.bin").exists() && d.join("warm.tsv").exists());
+    let file = lib_file(&header(&dev));
+    assert!(file.exists() && d.join("warm.tsv").exists());
     *MAP.lock().unwrap() = None;
     *LIB.lock().unwrap() = open(&dev);
     let loaded = LOADED.get();
@@ -155,7 +169,9 @@ fn the_library_keys_stores_reloads_and_warms_pipelines() {
     // A key the game asked for already this run is not warmed into the map: a fresh run's list.
     *WARM.lock().unwrap() = None;
     let mut rows = read_warm(&d.join("warm.tsv"));
+    rows.retain(|r| r.0 != k9); // the miss-counter probe's row
     assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), [k1, kc], "both rows, in order of first use");
+    seed(&rows);
     let mut stale = rows[0].1.clone();
     stale.root ^= 1;
     rows.push((1, stale));
@@ -169,20 +185,25 @@ fn the_library_keys_stores_reloads_and_warms_pipelines() {
     let _ = graphics(&mut stream(&root, &vs2, &ps2, &el2, 1), |_| panic!("not warmed")).unwrap();
     assert!(MAP_HITS.get() > hits, "a warmed pipeline is a map hit");
     assert!(!held(k1) && held(kc), "the first ask takes the warmed pipeline out of the map");
+    // This run asked only k1, but its list keeps the last list's kc (and the probe's k9 row).
+    flush();
+    assert_eq!(read_warm(&d.join("warm.tsv")).iter().map(|r| r.0).filter(|&k| k != k9).collect::<Vec<_>>(), [k1, kc], "a short run keeps the last list's rows");
     // Asked already: the warm-up keeps its rebuild out of the map.
     warm_up(&dev, read_warm(&d.join("warm.tsv")).into_iter().filter(|r| r.0 == k1).collect());
     assert!(!held(k1), "a pipeline the game asked for is not warmed into the map");
 
-    // Another adapter's header starts a fresh library, the old file kept.
+    // Another adapter's library is a file of its own, left alone; another driver's header in
+    // this adapter's file starts a fresh library, the old file kept.
     flush();
-    let mut f = std::fs::read(d.join("library.bin")).unwrap();
-    f[8] ^= 0xff; // the vendor
-    std::fs::write(d.join("library.bin"), f).unwrap();
+    let other = d.join("library-ffff-ffff.bin");
+    std::fs::write(&other, b"another adapter").unwrap();
+    let mut f = std::fs::read(&file).unwrap();
+    f[24] ^= 0xff; // the driver version
+    std::fs::write(&file, f).unwrap();
     *LIB.lock().unwrap() = open(&dev);
-    assert!(d.join("library.old").exists(), "the other adapter's library set aside");
-    let n = name(k1);
-    let l = library().unwrap();
-    assert!(unsafe { l.LoadPipeline::<_, ID3D12PipelineState>(PCWSTR(n.as_ptr()), &D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: s1.len(), pPipelineStateSubobjectStream: s1.as_mut_ptr() as *mut _ }) }.is_err(), "a fresh library holds nothing");
+    assert!(file.with_extension("old").exists(), "the other driver's library set aside");
+    assert_eq!(std::fs::read(&other).unwrap(), b"another adapter", "another adapter's file untouched");
+    assert!(!holds(k1), "a fresh library holds nothing");
     let _ = std::mem::ManuallyDrop::into_inner(cdesc.pRootSignature);
     *TEST_DIR.lock().unwrap() = None;
     let _ = std::fs::remove_dir_all(&d);

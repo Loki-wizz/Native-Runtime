@@ -1,0 +1,265 @@
+//! `xlate build <shaders.rpf> --out <cache folder> [--threads N]`: the one-time offline run of the
+//! conversion engine (PLAN Decision 9). Every distinct container the game can hand to pipeline
+//! creation (the archive's two program files and the exe's own) is translated by its own code,
+//! root layout and used-resource tables; per container `<key>.dxil` (validated and signed) and
+//! `<key>.bind` (what the host binds, below), and `index.tsv` from the hashes the game asks with
+//! to the key, under a first line `engine=container` with the translator's version.
+//!
+//! The key is the container's own digest (DXBC bytes 4..20, what gfx calls a container's digest).
+//!
+//! `.bind`, one item per line, fields separated by tabs (the old `HostShader` contract, top of
+//! `emit\mod.rs`):
+//! - `xlate <version> <source hash>`, `stage <Vs|Ps|Cs|Ms>`
+//! - `spaces <user data> <root views> <samplers>`: the register spaces
+//! - `user_dwords <n>`: the 32-bit root constants at b0 in the user-data space must cover n
+//! - `user <dword> <root parameter> <Constants|Table|...> <dword in the parameter>`: a root
+//!   constant's dword is the constant; a table's is the byte offset of its first descriptor in its
+//!   heap (descriptor index * 32 for views, * 16 for samplers)
+//! - `sampler <n> <filter> <address u v w> <mip bias> <anisotropy> <comparison> <border> <min lod>
+//!   <max lod>`: static sampler s<n> in the sampler space
+//! - `root_cbv <i>`, `root_srv <i>`, `root_uav <i> <written 0|1>`: root views b/t/u<i> in the root
+//!   space, i the title's root parameter index
+//! - `table_uav_write <root parameter> <dword>`: a table UAV it stores to (dword u32::MAX: any)
+//! - `root_view <table parameter> <constant parameter> <constant dword> <byte offset> <shift>`: a
+//!   heap descriptor chosen from root state at bind time
+//! - `threads <x> <y> <z>` (compute, mesh: the DXIL's thread group)
+//! - descriptors not listed are heap-indexed at the title's own index (both heaps directly
+//!   indexed), each view of the kind the program reads it as (module notes of `emit`)
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use shader::pack::{Exe, Pack, Sites};
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let r = match args.get(1).map(String::as_str) {
+        Some("build") if args.len() >= 5 && args[3] == "--out" => {
+            let num = |flag: &str, default: u32| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|t| t.parse().ok()).unwrap_or(default);
+            // What the translation is made for (each changes the output; all in the marker
+            // line): the host's widest wave (the RTX 3080: 32), the view heap's null slot (0: no
+            // limit), where raw twins of views start (0: none), and the slot-remap table (gfx's
+            // game slot to host slot map; on unless --no-slot-remap).
+            xlate::emit::set_host_max_wave(num("--max-wave", 32));
+            xlate::emit::set_view_heap_limit(num("--view-limit", 0));
+            xlate::emit::set_raw_views(num("--raw-views", 0));
+            if !args.iter().any(|a| a == "--no-slot-remap") {
+                // SAFETY: set before any thread starts; the translator reads it once.
+                unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
+            }
+            build(&args[2], &args[4], num("--threads", 16) as usize)
+        }
+        _ => Err("usage: xlate build <shaders.rpf> --out <cache folder> [--threads N] [--max-wave N] [--view-limit N] [--raw-views N] [--no-slot-remap]".into()),
+    };
+    match r {
+        Err(e) => {
+            eprintln!("xlate: {e}");
+            std::process::exit(1);
+        }
+        // The bar is the whole archive: any miss fails the run.
+        Ok(misses) if misses > 0 => {
+            eprintln!("xlate: {misses} programs not converted (misses.tsv)");
+            std::process::exit(2);
+        }
+        Ok(_) => {}
+    }
+}
+
+/// Every distinct container: (where it came from, its name where the archive gives one, its bytes).
+fn containers(rpf: &str) -> Result<Vec<(String, String, Vec<u8>)>, String> {
+    let sites = Sites::load(&host::paths::sites_dir().join("shader.pack.txt"))?;
+    let exe_path = host::paths::exe();
+    let exe = Exe::load(&exe_path)?;
+    let mut pack = Pack::open(std::path::Path::new(rpf), &exe, &sites)?;
+    let wrap = shader::container::Wrap::from_sites(&sites)?;
+    let sgd = sites.get("sgd_magic")? as u32;
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (i, e) in pack.entries.clone().iter().enumerate() {
+        let data = pack.read(e)?;
+        if data.get(..4).map(|m| u32::from_le_bytes(m.try_into().unwrap())) != Some(sgd) {
+            continue;
+        }
+        for (o, d) in shader::container::scan(&data, &wrap) {
+            if seen.insert(d[4..20].to_vec()) {
+                out.push((format!("{rpf}@entry{i}+{o:#x}"), shader::container::name_before(&data, o).unwrap_or_default(), d));
+            }
+        }
+    }
+    let raw = std::fs::read(&exe_path).map_err(|e| format!("{}: {e}", exe_path.display()))?;
+    for (o, d) in shader::container::scan_raw(&raw) {
+        if seen.insert(d[4..20].to_vec()) {
+            out.push((format!("exe+{o:#x}"), String::new(), d));
+        }
+    }
+    Ok(out)
+}
+
+fn bind(h: &xlate::emit::HostShader, dxil: &[u8]) -> String {
+    use xlate::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+    let t = char::from(9);
+    let line = |f: Vec<String>| f.join(&t.to_string()) + "\n";
+    let mut s = line(vec!["xlate".into(), xlate::TRANSLATOR_VERSION.to_string(), env!("VICTORY_SHADER_SOURCE_HASH").into()]);
+    s += &line(vec!["stage".into(), format!("{:?}", h.stage)]);
+    s += &line(vec!["spaces".into(), USER_DATA_SPACE.to_string(), ROOT_CBV_SPACE.to_string(), SAMPLER_SPACE.to_string()]);
+    s += &line(vec!["user_dwords".into(), h.user_data_dwords().to_string()]);
+    for u in &h.user_data {
+        s += &line(vec!["user".into(), u.index.to_string(), u.slot.to_string(), format!("{:?}", u.root), u.dword.to_string()]);
+    }
+    for (n, x) in h.static_samplers.iter().enumerate() {
+        s += &line(vec!["sampler".into(), n.to_string(), x.filter.to_string(), x.address[0].to_string(), x.address[1].to_string(), x.address[2].to_string(), x.mip_lod_bias.to_string(), x.max_anisotropy.to_string(), x.comparison.to_string(), x.border.to_string(), x.min_lod.to_string(), x.max_lod.to_string()]);
+    }
+    for i in &h.root_cbvs {
+        s += &line(vec!["root_cbv".into(), i.to_string()]);
+    }
+    for i in &h.root_srvs {
+        s += &line(vec!["root_srv".into(), i.to_string()]);
+    }
+    for i in &h.root_uavs {
+        s += &line(vec!["root_uav".into(), i.to_string(), (h.written_root_uavs.contains(i) as u8).to_string()]);
+    }
+    for (p, d) in &h.written_table_uavs {
+        s += &line(vec!["table_uav_write".into(), p.to_string(), d.to_string()]);
+    }
+    for v in &h.root_indexed_views {
+        s += &line(vec!["root_view".into(), v.table_slot.to_string(), v.constant_slot.to_string(), v.constant_dword.to_string(), v.byte_offset.to_string(), v.shift.to_string()]);
+    }
+    if let Some([x, y, z]) = shader::container::chunk(dxil, b"PSV0").and_then(shader::sig::psv_numthreads).filter(|_| matches!(h.stage, xlate::HwStage::Cs | xlate::HwStage::Ms)) {
+        s += &line(vec!["threads".into(), x.to_string(), y.to_string(), z.to_string()]);
+    }
+    s
+}
+
+/// The stage column the bar counts (scratch\port\shaderbar.ps1: the native census numbers;
+/// geometry 3).
+fn stage_number(kind: &str) -> &'static str {
+    match kind {
+        "ps" => "0",
+        "vs" => "1",
+        "ms" => "2",
+        "gs" => "3",
+        "cs" => "7",
+        _ => "-",
+    }
+}
+
+/// Returns the number of programs not converted (misses.tsv).
+fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
+    let t0 = std::time::Instant::now();
+    let out = std::path::PathBuf::from(out);
+    let dxil_dir = out.join("dxil");
+    std::fs::create_dir_all(&dxil_dir).map_err(|e| e.to_string())?;
+    let list = containers(rpf)?;
+    eprintln!("xlate: {} distinct containers ({:.0} s)", list.len(), t0.elapsed().as_secs_f64());
+    let next = AtomicUsize::new(0);
+    // (index row, stage, Ok or the reason)
+    let rows: Mutex<Vec<(usize, String, String, Result<(), String>)>> = Mutex::new(Vec::new());
+    let rects: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    std::fs::create_dir_all(out.join("rectgs")).map_err(|e| e.to_string())?;
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| {
+                let mut v = xlate::emit::validator::Validator::load(xlate::emit::validator::Validator::default_path().as_deref());
+                loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((src, _, c)) = list.get(k) else { break };
+                    let key = hex(&c[4..20]);
+                    let kind = shader::container::kind(c).map_or("?".to_string(), |x| x.0.to_string());
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| xlate::emit::translate(c)));
+                    let res = match r {
+                        Err(_) => Err("translator panic".to_string()),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Ok(Ok(mut h)) => match v.as_mut().map_err(|e| e.clone()).and_then(|v| v.validate(&mut h.dxil)) {
+                            Err(e) => Err(format!("validator: {}", e.lines().next().unwrap_or(""))),
+                            Ok(()) => std::fs::write(dxil_dir.join(format!("{key}.dxil")), &h.dxil)
+                                .and_then(|_| std::fs::write(dxil_dir.join(format!("{key}.bind")), bind(&h, &h.dxil)))
+                                .map_err(|e| e.to_string())
+                                .map(|()| {
+                                    // Rectangle lists: the old crate's geometry program for this
+                                    // vertex program (emit::rect: the corner that shares x with
+                                    // one vertex and y with the other, flat values the first's),
+                                    // in gfx's rectgs.tsv form (vertex key, geometry key).
+                                    if matches!(h.stage, xlate::HwStage::Vs) {
+                                        let gs = xlate::emit::rect_list_gs(&h.dxil, None).map_err(|e| e.to_string()).and_then(|mut g| {
+                                            v.as_mut().map_err(|e| e.clone()).and_then(|v| v.validate(&mut g))?;
+                                            Ok(g)
+                                        });
+                                        match gs {
+                                            Ok(g) => {
+                                                let gk = hex(&g[4..20]);
+                                                let _ = std::fs::write(out.join("rectgs").join(format!("{gk}.dxil")), &g);
+                                                rects.lock().unwrap().push((key.clone(), gk));
+                                            }
+                                            Err(e) => rects.lock().unwrap().push((key.clone(), format!("-{}{e}", char::from(9)))),
+                                        }
+                                    }
+                                }),
+                        },
+                    };
+                    if res.is_err() {
+                        for ext in ["dxil", "bind"] {
+                            let _ = std::fs::remove_file(dxil_dir.join(format!("{key}.{ext}")));
+                        }
+                    }
+                    let _ = src;
+                    rows.lock().unwrap().push((k, kind, key, res));
+                }
+            });
+        }
+    });
+    let mut rows = rows.into_inner().unwrap();
+    rows.sort_by_key(|r| r.0);
+    let t = char::from(9);
+    let mut rects = rects.into_inner().unwrap();
+    rects.sort();
+    let made = rects.iter().filter(|r| !r.1.starts_with('-')).count();
+    std::fs::write(out.join("rectgs.tsv"), rects.iter().map(|(v, g)| format!("{v}{t}{g}\n")).collect::<String>()).map_err(|e| e.to_string())?;
+    let [wave, limit, raw, rdna] = xlate::emit::host_settings();
+    let marker = format!("engine=container{t}xlate={}{t}source={}{t}max_wave={wave}{t}view_limit={limit}{t}raw_views={raw}{t}rdna={rdna}{t}slot_remap={}", xlate::TRANSLATOR_VERSION, env!("VICTORY_SHADER_SOURCE_HASH"), xlate::emit::slot_remap() as u8);
+    let mut index = format!("{marker}\n");
+    index += &format!("key{t}layout_hash{t}stage{t}kind{t}name{t}source{t}result\n");
+    let mut misses = format!("key{t}stage{t}name{t}reason\n");
+    let mut missed = 0;
+    let mut by_kind: std::collections::BTreeMap<String, [usize; 2]> = Default::default();
+    let mut reasons: std::collections::BTreeMap<String, (usize, String)> = Default::default();
+    for (k, kind, key, res) in &rows {
+        let (src, name, c) = &list[*k];
+        let lh = shader::container::hash(c).map_or("-".to_string(), |h| hex(&h));
+        let e = by_kind.entry(kind.clone()).or_default();
+        e[0] += 1;
+        let result = match res {
+            Ok(()) => {
+                e[1] += 1;
+                "ok".to_string()
+            }
+            Err(why) => {
+                let r = reasons.entry(format!("{kind}: {why}")).or_insert((0, format!("{key} {name} {src}")));
+                r.0 += 1;
+                let why = why.replace(['\t', '\n'], " ");
+                misses += &format!("{key}{t}{kind}{t}{name}{t}{why}\n");
+                missed += 1;
+                why
+            }
+        };
+        index += &format!("{key}{t}{lh}{t}{}{t}{kind}{t}{name}{t}{src}{t}{result}\n", stage_number(kind));
+    }
+    std::fs::write(out.join("index.tsv"), index).map_err(|e| e.to_string())?;
+    std::fs::write(out.join("misses.tsv"), &misses).map_err(|e| e.to_string())?;
+    let mut report = format!("xlate build: {} containers in {:.0} s on {threads} threads\n{marker}\n", rows.len(), t0.elapsed().as_secs_f64());
+    for (k, [n, ok]) in &by_kind {
+        report += &format!("  {k}: {ok} of {n}\n");
+    }
+    report += &format!("rect geometry programs: {made} of {} vertex programs\n", rects.len());
+    report += "not converted:\n";
+    for (why, (n, eg)) in &reasons {
+        report += &format!("  {n:6}  {why}  (e.g. {eg})\n");
+    }
+    std::fs::write(out.join("report.txt"), &report).map_err(|e| e.to_string())?;
+    print!("{report}");
+    print!("misses ({missed}):\n{}", misses.lines().skip(1).map(|l| format!("  {l}\n")).collect::<String>());
+    Ok(missed)
+}

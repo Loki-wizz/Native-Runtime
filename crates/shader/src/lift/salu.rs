@@ -237,15 +237,6 @@ pub(super) fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
                     let o = old(c)?;
                     (Some(format!("(scc != 0u ? {a} : {o})")), None)
                 }
-                // Lane H (guide 12.3 SOP1): one bit of D, at S0[4:0], set to 0 or 1; SCC kept.
-                "s_bitset0_b32" => {
-                    let o = old(c)?;
-                    (Some(format!("({o} & ~(1u << ({a} & 31u)))")), None)
-                }
-                "s_bitset1_b32" => {
-                    let o = old(c)?;
-                    (Some(format!("({o} | (1u << ({a} & 31u)))")), None)
-                }
                 _ => return refuse(format!("{name} not lifted yet")),
             }
         }

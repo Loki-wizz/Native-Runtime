@@ -11,10 +11,14 @@
 //!   loaded from the library again, counted. Repeats are rare (gate runs: 53,159 made, 53,152
 //!   distinct): the warm-up is the win.
 //! - **On disk** (`cache_dir/pipelines/`):
-//!   - `library.bin`: an `ID3D12PipelineLibrary1` behind a 64-byte header (adapter vendor,
-//!     device, subsystem, revision, driver version). A header of another adapter or driver, or a
-//!     library Direct3D 12 refuses, is renamed `.old` and a fresh library starts.
-//!   - `warm.tsv`: the keys this run asked for, in order of first use, each with what rebuilds it
+//!   - `library-<vendor>-<device>.bin`, one per adapter (the card's and the software
+//!     renderer's never displace each other): a 64-byte header (adapter vendor, device, subsystem, revision, driver
+//!     version), the keys the library holds (a count, then 16 bytes each), then the serialized
+//!     `ID3D12PipelineLibrary1`. A header of another adapter or driver, or a library Direct3D 12
+//!     refuses, is renamed `.old` and a fresh library starts. Only a key the library holds is
+//!     loaded: a cold miss never asks the driver (it warns for every name it lacks).
+//!   - `warm.tsv`: every key asked for, the last list's first and this run's new ones after
+//!     (a short run keeps a longer run's keys; a stale row is dropped), each with what rebuilds it
 //!     without the game: the stream with pointers zeroed, the root blob (`roots/<hash>.bin`), and
 //!     each program (`programs/<hash>.bin`), each written once.
 //! - **A flusher thread** writes both every 30 s once there is something new, and again at exit
@@ -235,9 +239,12 @@ fn asked(key: u128, row: &Row, programs: &[(u128, Vec<u8>)]) {
     let w = g.get_or_insert_with(Default::default);
     let e = w.rows.entry(key).or_insert_with(|| {
         w.order.push(key);
-        DISTINCT.hit();
-        (row.clone(), host::meter::presents(), 0)
+        (row.clone(), 0, 0)
     });
+    if e.2 == 0 {
+        DISTINCT.hit();
+        e.1 = host::meter::presents();
+    }
     e.2 += 1;
     if e.2 > 1 {
         REPEATS.hit();
@@ -265,7 +272,7 @@ fn take(key: u128) -> Option<ID3D12PipelineState> {
 /// the game's ask is recorded before it takes: none slips between.
 fn keep_warmed(key: u128, p: &ID3D12PipelineState) {
     let mut m = MAP.lock().unwrap();
-    if WARM.lock().unwrap().as_ref().is_some_and(|w| w.rows.contains_key(&key)) {
+    if WARM.lock().unwrap().as_ref().is_some_and(|w| w.rows.get(&key).is_some_and(|r| r.2 > 0)) {
         return;
     }
     m.get_or_insert_with(HashMap::new).insert(key, p.clone());
@@ -276,6 +283,8 @@ fn keep_warmed(key: u128, p: &ID3D12PipelineState) {
 struct Lib {
     lib: ID3D12PipelineLibrary1,
     header: [u8; 64],
+    /// The keys stored in `lib`: from the file, and each store since.
+    held: HashSet<u128>,
     /// The serialized blob the library was opened from: Direct3D 12 reads it for the library's life.
     _blob: Vec<u8>,
     dirty: bool,
@@ -284,7 +293,7 @@ unsafe impl Send for Lib {}
 /// The library; its lock is the one store and serialize share.
 static LIB: Mutex<Option<Lib>> = Mutex::new(None);
 
-const MAGIC: &[u8; 8] = b"VICTPLB1";
+const MAGIC: &[u8; 8] = b"VICTPLB2";
 
 /// This machine's header: magic, adapter vendor, device, subsystem, revision, driver version.
 fn header(dev: &ID3D12Device) -> [u8; 64] {
@@ -308,18 +317,27 @@ fn name(key: u128) -> Vec<u16> {
     hex(key).encode_utf16().chain([0]).collect()
 }
 
-/// Open the library at `dir()/library.bin`, or start a fresh one (another adapter or driver, or
-/// a file Direct3D 12 refuses: renamed `.old`).
+/// This adapter's library file (vendor and device from the header).
+fn lib_file(h: &[u8; 64]) -> PathBuf {
+    let id = |o: usize| u32::from_le_bytes(h[o..o + 4].try_into().unwrap());
+    dir().join(format!("library-{:04x}-{:04x}.bin", id(8), id(12)))
+}
+
+/// Open this adapter's library, or start a fresh one (another driver, or a file Direct3D 12
+/// refuses: renamed `.old`).
 fn open(dev: &ID3D12Device) -> Option<Lib> {
     let dev1: ID3D12Device1 = dev.cast().ok()?;
     let h = header(dev);
-    let path = dir().join("library.bin");
+    let path = lib_file(&h);
     let file = std::fs::read(&path).ok();
-    if let Some(f) = file.filter(|f| f.len() >= 64) {
-        if f[..64] == h {
-            let blob = f[64..].to_vec();
+    if let Some(f) = file.filter(|f| f.len() >= 72) {
+        let n = u64::from_le_bytes(f[64..72].try_into().unwrap()) as usize;
+        let keys_end = 72usize.saturating_add(n.saturating_mul(16));
+        if f[..64] == h && f.len() >= keys_end {
+            let held = f[72..keys_end].chunks_exact(16).map(|k| u128::from_le_bytes(k.try_into().unwrap())).collect();
+            let blob = f[keys_end..].to_vec();
             match unsafe { dev1.CreatePipelineLibrary::<ID3D12PipelineLibrary1>(&blob) } {
-                Ok(lib) => return Some(Lib { lib, header: h, _blob: blob, dirty: false }),
+                Ok(lib) => return Some(Lib { lib, header: h, held, _blob: blob, dirty: false }),
                 Err(e) => host::log!("gfx: the pipeline library {} was refused ({e}): starting a fresh one (the old one kept as .old)", path.display()),
             }
         } else {
@@ -328,18 +346,33 @@ fn open(dev: &ID3D12Device) -> Option<Lib> {
         let _ = std::fs::rename(&path, path.with_extension("old"));
     }
     let lib = unsafe { dev1.CreatePipelineLibrary::<ID3D12PipelineLibrary1>(&[]) }.ok()?;
-    Some(Lib { lib, header: h, _blob: Vec::new(), dirty: false })
+    Some(Lib { lib, header: h, held: HashSet::new(), _blob: Vec::new(), dirty: false })
 }
 
-fn library() -> Option<ID3D12PipelineLibrary1> {
-    LIB.lock().unwrap().as_ref().map(|l| l.lib.clone())
+static LOAD_MISSES: host::Counter = host::Counter::new("gfx: pipeline library loads that failed for a key it holds (theory: 0)");
+
+/// `key`'s pipeline from the library, only if the library holds it.
+fn load<T>(key: u128, f: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<T>) -> Option<T> {
+    let lib = LIB.lock().unwrap().as_ref().filter(|l| l.held.contains(&key)).map(|l| l.lib.clone())?;
+    let n = name(key);
+    let r = f(&lib, PCWSTR(n.as_ptr())).ok();
+    if r.is_none() {
+        LOAD_MISSES.hit();
+    }
+    r
+}
+
+#[cfg(test)]
+fn holds(key: u128) -> bool {
+    LIB.lock().unwrap().as_ref().is_some_and(|l| l.held.contains(&key))
 }
 
 fn store(key: u128, p: &ID3D12PipelineState) {
     let mut g = LIB.lock().unwrap();
     if let Some(l) = g.as_mut() {
         let n = name(key);
-        if unsafe { l.lib.StorePipeline(PCWSTR(n.as_ptr()), p) }.is_ok() {
+        if !l.held.contains(&key) && unsafe { l.lib.StorePipeline(PCWSTR(n.as_ptr()), p) }.is_ok() {
+            l.held.insert(key);
             l.dirty = true;
         }
     }
@@ -363,9 +396,8 @@ pub(crate) fn graphics(stream: &mut [u8], make: impl FnOnce(&D3D12_PIPELINE_STAT
         MAP_HITS.hit();
         return Ok(p);
     }
-    let n = name(key);
-    let p = match library().map(|l| unsafe { l.LoadPipeline::<_, ID3D12PipelineState>(PCWSTR(n.as_ptr()), &desc) }) {
-        Some(Ok(p)) => {
+    let p = match load(key, |l, n| unsafe { l.LoadPipeline::<_, ID3D12PipelineState>(n, &desc) }) {
+        Some(p) => {
             LOADED.hit();
             p
         }
@@ -396,9 +428,8 @@ pub(crate) fn compute(desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC, cs: &[u8], make:
         MAP_HITS.hit();
         return Ok(p);
     }
-    let n = name(key);
-    let p = match library().map(|l| unsafe { l.LoadComputePipeline::<_, ID3D12PipelineState>(PCWSTR(n.as_ptr()), desc) }) {
-        Some(Ok(p)) => {
+    let p = match load(key, |l, n| unsafe { l.LoadComputePipeline::<_, ID3D12PipelineState>(n, desc) }) {
+        Some(p) => {
             LOADED.hit();
             p
         }
@@ -448,9 +479,14 @@ pub(crate) fn flush() {
             let mut b = vec![0u8; unsafe { l.lib.GetSerializedSize() }];
             if unsafe { l.lib.Serialize(&mut b) }.is_ok() {
                 let mut f = l.header.to_vec();
+                f.extend_from_slice(&(l.held.len() as u64).to_le_bytes());
+                for k in &l.held {
+                    f.extend_from_slice(&k.to_le_bytes());
+                }
                 f.extend_from_slice(&b);
-                let tmp = d.join("library.bin.tmp");
-                if std::fs::write(&tmp, f).is_ok() && std::fs::rename(&tmp, d.join("library.bin")).is_ok() {
+                let path = lib_file(&l.header);
+                let tmp = path.with_extension("bin.tmp");
+                if std::fs::write(&tmp, f).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
                     l.dirty = false;
                 }
             }
@@ -475,6 +511,7 @@ pub(crate) fn start(dev: &ID3D12Device) {
         return;
     }
     let rows = read_warm(&dir().join("warm.tsv"));
+    seed(&rows);
     *LIB.lock().unwrap() = open(dev);
     host::on_write(flush);
     std::thread::spawn(|| loop {
@@ -519,10 +556,24 @@ fn read_warm(p: &Path) -> Vec<(u128, Row)> {
         .collect()
 }
 
-/// Rebuild each row on worker threads at idle priority, into the map: (rebuilt, stale).
+/// The last list's rows start this run's list (not asked yet), so they are written again.
+fn seed(rows: &[(u128, Row)]) {
+    let mut g = WARM.lock().unwrap();
+    let w = g.get_or_insert_with(Default::default);
+    for (k, r) in rows {
+        if !w.rows.contains_key(k) {
+            w.order.push(*k);
+            w.rows.insert(*k, (r.clone(), 0, 0));
+        }
+    }
+}
+
+/// Rebuild each row on worker threads at idle priority, into the map: (rebuilt, stale; stale
+/// rows not asked this run leave the list).
 fn warm_up(dev: &ID3D12Device, rows: Vec<(u128, Row)>) -> (u64, u64) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     let (warmed, stale) = (AtomicU64::new(0), AtomicU64::new(0));
+    let gone = Mutex::new(Vec::new());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let roots: Mutex<HashMap<u128, Option<ID3D12RootSignature>>> = Mutex::new(HashMap::new());
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(2).max(1);
@@ -546,12 +597,22 @@ fn warm_up(dev: &ID3D12Device, rows: Vec<(u128, Row)>) -> (u64, u64) {
                         None => {
                             STALE.hit();
                             stale.fetch_add(1, Relaxed);
+                            gone.lock().unwrap().push(*key);
                         }
                     }
                 }
             });
         }
     });
+    let gone: HashSet<u128> = gone.into_inner().unwrap().into_iter().collect();
+    if !gone.is_empty() {
+        if let Some(w) = WARM.lock().unwrap().as_mut() {
+            w.rows.retain(|k, r| !gone.contains(k) || r.2 > 0);
+            let rows = &w.rows;
+            w.order.retain(|k| rows.contains_key(k));
+            w.dirty = true;
+        }
+    }
     (warmed.into_inner(), stale.into_inner())
 }
 
@@ -570,17 +631,15 @@ fn rebuild(dev: &ID3D12Device, roots: &Mutex<HashMap<u128, Option<ID3D12RootSign
             .clone()?
     };
     let progs: Vec<Vec<u8>> = row.stages.iter().map(|(_, h)| std::fs::read(d.join("programs").join(format!("{}.bin", hex(*h)))).ok()).collect::<Option<_>>()?;
-    let n = name(key);
-    let lib = library();
     if row.compute {
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(root)),
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: progs[0].as_ptr() as *const _, BytecodeLength: progs[0].len() },
             ..Default::default()
         };
-        let p = match lib.as_ref().map(|l| unsafe { l.LoadComputePipeline::<_, ID3D12PipelineState>(PCWSTR(n.as_ptr()), &desc) }) {
-            Some(Ok(p)) => Some(p),
-            _ => unsafe { dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) }.ok().inspect(|p| store(key, p)),
+        let p = match load(key, |l, n| unsafe { l.LoadComputePipeline::<_, ID3D12PipelineState>(n, &desc) }) {
+            Some(p) => Some(p),
+            None => unsafe { dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) }.ok().inspect(|p| store(key, p)),
         };
         let _ = std::mem::ManuallyDrop::into_inner(desc.pRootSignature);
         return p;
@@ -607,9 +666,9 @@ fn rebuild(dev: &ID3D12Device, roots: &Mutex<HashMap<u128, Option<ID3D12RootSign
         s[LAYOUT_PTR..LAYOUT_PTR + 8].copy_from_slice(&(elements.as_ptr() as u64).to_le_bytes());
     }
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: s.len(), pPipelineStateSubobjectStream: s.as_mut_ptr() as *mut _ };
-    let p = match lib.as_ref().map(|l| unsafe { l.LoadPipeline::<_, ID3D12PipelineState>(PCWSTR(n.as_ptr()), &desc) }) {
-        Some(Ok(p)) => Some(p),
-        _ => {
+    let p = match load(key, |l, n| unsafe { l.LoadPipeline::<_, ID3D12PipelineState>(n, &desc) }) {
+        Some(p) => Some(p),
+        None => {
             let dev2: ID3D12Device2 = dev.cast().ok()?;
             unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(&desc) }.ok().inspect(|p| store(key, p))
         }

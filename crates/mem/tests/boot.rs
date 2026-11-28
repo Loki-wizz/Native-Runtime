@@ -137,8 +137,8 @@ fn the_boot_sequence_is_answered_without_a_stop() {
     let (lo, hi) = mem::WINDOW;
     assert!(v("wo") >= lo && v("wo") + size("wo") <= hi && v("wo") % (2 << 20) == 0, "write-only pool at {:#x}", v("wo"));
     assert_eq!(kind("cpu"), mem::Kind::ProcessorOnly);
-    // One view of the pool by default: the GPU window is the processor window.
-    let one = std::env::var("VICTORY_MEM_ONE_POOL_WINDOW").as_deref() != Ok("0");
+    // Two windows by default; with VICTORY_MEM_ONE_POOL_WINDOW=1 the GPU window is the processor window.
+    let one = std::env::var("VICTORY_MEM_ONE_POOL_WINDOW").as_deref() == Ok("1");
     assert_eq!(v("gpu") == v("cpu"), one);
     if !one {
         assert_eq!(kind("gpu"), mem::Kind::StaticAsset);
