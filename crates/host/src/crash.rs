@@ -60,7 +60,7 @@ struct ThreadEntry {
     flags: u32,
 }
 
-/// The stall reporter: once the game has presented, 30 s with no further present writes every
+/// The stall reporter: once the game has presented, 8, 20 and 30 s with no further present write every
 /// thread's stack to the log (the place each one waits), then the counters. The run goes on; a
 /// stall that ends and comes back reports again. A run that waits names what it waits on.
 unsafe extern "system" fn stall_watch(_: *mut c_void) -> u32 {
@@ -80,7 +80,9 @@ unsafe extern "system" fn stall_watch(_: *mut c_void) -> u32 {
         }
         // After a present: 30 s without the next. Before the first: 150 s (the start-up and the
         // driver's one-time waits take about two minutes).
-        let stalled = !moved && still == if p == 0 { 150 } else { 30 };
+        // Three reports of one stall (8, 20 and 30 s): the game's own watchdog ends a run at 30 s,
+        // and a single report then raced it and was lost (gate6l, gate6m).
+        let stalled = !moved && if p == 0 { still == 150 } else { matches!(still, 8 | 20 | 30) };
         if stalled {
             log!("STALL no present for {still} s after present {p}: every thread's stack follows");
         } else if at.contains(&secs) {
