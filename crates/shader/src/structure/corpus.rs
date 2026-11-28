@@ -139,6 +139,10 @@ fn one() {
                 println!("{t:#?}");
             }
             println!("Ok({n})");
+            // STRUCTURE_GROUP=<n>: the tree proven again as PC waves of n threads.
+            if let Some(g) = std::env::var("STRUCTURE_GROUP").ok().and_then(|g| g.parse().ok()) {
+                println!("GROUP {g}: {:?}", super::regrouped(&t, &code, w64, 6, g));
+            }
         }
         Err(e) => {
             println!("Err({e})");

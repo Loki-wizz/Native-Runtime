@@ -690,6 +690,22 @@ fn lift(out: &str) -> Result<(), String> {
         envs.insert(f[0].to_string(), shader::lift::Env::from_container(&d, tag));
         hash_of.insert(f[0].to_string(), f[6].to_string());
     }
+    // The static samplers' table, from every program's root signature (so a partial lift makes
+    // the same one): sorted distinct states, written beside the index for gfx.
+    let mut table: Vec<[u32; 10]> = envs.values().filter_map(|e| e.rootsig.as_ref()).flat_map(|r| r.samplers.iter().map(shader::lift::sampler_key)).collect();
+    table.sort();
+    table.dedup();
+    if table.len() > (shader::lift::STATIC_SAMPLER_TOP as usize + 1) / 2 {
+        return Err(format!("{} distinct static samplers: more than half the sampler heap", table.len()));
+    }
+    host::log!("static samplers: {} distinct", table.len());
+    if only.is_none() {
+        let t: String = table.iter().map(|k| k.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(&char::from(9).to_string()) + "\n").collect();
+        std::fs::write(dir.join("statics.tsv"), t).map_err(|e| e.to_string())?;
+    } else if std::fs::read_to_string(dir.join("statics.tsv")).ok().is_some_and(|t| t.lines().count() != table.len()) {
+        return Err("statics.tsv differs from this lift's static-sampler table (run a whole lift)".into());
+    }
+    shader::lift::set_static_samplers(table);
     let no_env = shader::lift::Env::default();
     for d in ["hlsl", "dxil"] {
         std::fs::create_dir_all(dir.join(d)).map_err(|e| e.to_string())?;
@@ -815,9 +831,9 @@ fn lift(out: &str) -> Result<(), String> {
     // compares it with VICTORY_REAL_CONSTANTS and stops by name on a mismatch).
     if let Ok(t) = std::fs::read_to_string(dir.join("index.tsv")) {
         let (first, rest) = t.split_once(char::from(10)).unwrap_or((&t, ""));
-        let first: Vec<&str> = first.split(char::from(9)).filter(|w| !w.starts_with("constants=") && !w.starts_with("rootconst=")).collect();
+        let first: Vec<&str> = first.split(char::from(9)).filter(|w| !w.starts_with("constants=") && !w.starts_with("rootconst=") && !w.starts_with("samplers=")).collect();
         // rootconst=index: root constants at b{parameter index} in ROOT_CONSTANT_SPACE (gfx 9799feb).
-        let mode = if shader::lift::real_constants() { "constants=real\trootconst=index" } else { "constants=raw\trootconst=index" };
+        let mode = if shader::lift::real_constants() { "constants=real\trootconst=index\tsamplers=heap" } else { "constants=raw\trootconst=index\tsamplers=heap" };
         std::fs::write(dir.join("index.tsv"), format!("{}{}{mode}{}{rest}", first.join(&char::from(9).to_string()), char::from(9), char::from(10))).map_err(|e| e.to_string())?;
     }
     // Runtime lookup check: a lifted program's own container must lead back to it.

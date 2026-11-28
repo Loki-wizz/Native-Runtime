@@ -51,6 +51,16 @@ pub(super) fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
         None if (0..4).all(|k| c.konst.contains_key(&(ssamp + k))) => {
             let w: Vec<u32> = (0..4).map(|k| c.konst[&(ssamp + k)]).collect();
             let st = static_sampler(&c.statics, &w).map_err(|e| format!("{name}: {e}"))?;
+            // The cache-wide table of static samplers (shader-tool, statics.tsv): gfx writes entry
+            // k at the shader-visible sampler heap's slot STATIC_SAMPLER_TOP - k, so the pipeline's
+            // root signature needs no static samplers of its own.
+            if let Some(t) = super::static_samplers() {
+                let k = t.iter().position(|x| *x == super::sampler_key(&st)).ok_or_else(|| format!("{name}: a static sampler missing from the cache's table"))?;
+                if !c.used_statics.contains(&st) {
+                    c.used_statics.push(st.clone());
+                }
+                format!("((SamplerState)SamplerDescriptorHeap[{}u])", super::STATIC_SAMPLER_TOP - k as u32)
+            } else {
             let n = format!("ss{}_{}", st.reg, st.space);
             let decl = format!("SamplerState {n} : register(s{}, space{});", st.reg, st.space);
             if !c.decls.contains(&decl) {
@@ -58,6 +68,7 @@ pub(super) fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
                 c.used_statics.push(st.clone());
             }
             n
+            }
         }
         x => return refuse(format!("{name}: sampler s{ssamp} is {x:?}")),
     };

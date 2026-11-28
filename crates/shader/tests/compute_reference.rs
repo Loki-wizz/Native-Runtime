@@ -94,15 +94,18 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
         Ok(())
     };
     // s0..s3 are named by no layout record: a mapped zero page behind each pair.
-    mem.map(0x3000_0000, vec![0; SIZE]);
+    mem.map(0xe000_0000, vec![0; SIZE]);
     for r in 0..4.min(n_user) {
-        set(&mut user, r, if r % 2 == 0 { 0x3000_0000 } else { 0 })?;
+        set(&mut user, r, if r % 2 == 0 { 0xe000_0000 } else { 0 })?;
     }
     let mut binds = vec![];
     let Some(rs) = &env.rootsig else { return Ok((user, mem, binds)) };
     let base = shader::layout::table_base(p.stage).ok_or("no table base for the stage")? as usize;
     let lay = shader::layout::parse(&p.layout);
-    let at = |n: usize| 0x10_0000u64 * (n as u64 + 1);
+    // Address plan: each binding 16 MiB apart (a TEX x TEX 32_32_32_32 image is 16 MiB), below
+    // the tables (0xc000_0000), heaps (0xd000_0000, 0xd800_0000) and zero page (0xe000_0000).
+    let at = |n: usize| 0x100_0000u64 * (n as u64 + 1);
+    const _: () = assert!(16 * TEX * TEX <= 0x100_0000);
     let mut bufs = 0usize;
     // Root constants: small integers.
     for &(reg, idx) in &lay.constants {
@@ -131,6 +134,9 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
         let o = 4 * b.dword as usize;
         let n = bufs;
         bufs += 1;
+        if at(n) >= 0xc000_0000 {
+            return Err("more bindings than the check's address plan".into());
+        }
         let d: Vec<u32> = if b.dwords >= 8 {
             // A 2D image: T# base / 256, format 77 (32_32_32_32 float), TEX x TEX, dst_sel XYZW,
             // linear (as lane F's check).
@@ -163,14 +169,14 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
     }
     for (t, (&k, b)) in tables.iter().zip(bytes).enumerate() {
         let off: u32 = rs.params[..k].iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 }).sum();
-        let a = 0x1000_0000 + 0x1_0000 * t as u64;
+        let a = 0xc000_0000 + 0x1_0000 * t as u64;
         mem.map(a, b);
         set(&mut user, base + off as usize, a as u32)?;
     }
     // Heap pointers after the parameters: the view heap, then the sampler heap (as the
     // layout places them), over zeroed (unbound) descriptors.
     let mut r = base + rs.params.iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num as usize, _ => 2 }).sum::<usize>();
-    for (flag, a) in [(0x400, 0x2000_0000u64), (0x800, 0x2800_0000)] {
+    for (flag, a) in [(0x400, 0xd000_0000u64), (0x800, 0xd800_0000)] {
         if rs.flags & flag != 0 {
             mem.map(a, vec![0; 1 << 20]);
             set(&mut user, r, a as u32)?;
@@ -840,7 +846,11 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
     let mut w = Warp::new();
     let one = std::env::var("VICTORY_COMPUTE_KEY").ok();
     let only: Option<usize> = std::env::var("VICTORY_COMPUTE_LIMIT").ok().and_then(|v| v.parse().ok());
-    let (mut ran, mut agree, mut disagree, mut unchecked): (usize, Vec<String>, Vec<(String, String)>, BTreeMap<String, Vec<String>>) = Default::default();
+    // Rounding apart: the console's V_RCP/V_SQRT/V_EXP/V_LOG are 1-ulp approximations (guide
+    // 12.x) and filtered samples weigh with the unit's own fixed-point precision, so a program
+    // whose every mismatch is within ULPS is tallied on its own, not as agreeing.
+    const ULPS: u32 = 4;
+    let (mut ran, mut agree, mut near, mut disagree, mut unchecked): (usize, Vec<String>, Vec<(String, String)>, Vec<(String, String)>, BTreeMap<String, Vec<String>>) = Default::default();
     for key in keys.iter().filter(|k| one.as_ref().is_none_or(|o| o == *k)).take(only.unwrap_or(usize::MAX)) {
         let mut no = |r: String| unchecked.entry(r).or_default().push(key.clone());
         let Ok(b) = std::fs::read(shader::programs_dir().join(format!("{key}.prog"))) else { no("no extracted program".into()); continue };
@@ -887,6 +897,12 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
             for x in env.rootsig.iter().flat_map(|r| &r.samplers) {
                 eprintln!("{key}: static sampler s{} space{}: filter {:#x} address {:?} compare {} lod {}..{}", x.reg, x.space, x.filter, x.address, x.compare, x.min_lod, x.max_lod);
             }
+            for b in &binds {
+                eprintln!("{key}: bind table {} dword {} at {:#x} uav {} texture {} typed {}", b.table, b.dword, b.addr, b.uav, b.texture, b.typed);
+            }
+            for v in &l.views {
+                eprintln!("{key}: view {} {} table {} index {}", v.name, v.ty, v.table, v.index);
+            }
             for (addr, bytes) in &pc {
                 let w: Vec<String> = bytes.chunks(4).take(8).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
                 let c: Vec<String> = (0..8u64).map(|k| format!("{:08x}", g.mem.dword(addr + 4 * k).unwrap_or(0))).collect();
@@ -895,24 +911,32 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
   WARP    {}", c.join(" "), w.join(" "));
             }
         }
-        let mut first = None;
-        'outer: for (addr, bytes) in &pc {
+        // The first mismatch, how many dwords mismatch, and the widest float distance in ulps
+        // (u32::MAX when a mismatch is not two same-signed floats).
+        let (mut first, mut count, mut widest) = (None, 0usize, 0u32);
+        for (addr, bytes) in &pc {
             for (k, c) in bytes.chunks(4).enumerate() {
                 let x = u32::from_le_bytes(c.try_into().unwrap());
                 let y = g.mem.dword(addr + 4 * k as u64).unwrap_or(0);
                 if !same(x, y) {
-                    first = Some(format!("UAV at {addr:#x} dword {k}: console {y:#010x}, WARP {x:#010x}"));
-                    break 'outer;
+                    first.get_or_insert_with(|| format!("UAV at {addr:#x} dword {k}: console {y:#010x}, WARP {x:#010x}"));
+                    count += 1;
+                    let finite = |v: u32| v >> 23 & 0xff != 0xff;
+                    widest = widest.max(if x >> 31 == y >> 31 && finite(x) && finite(y) { x.abs_diff(y) } else { u32::MAX });
                 }
             }
         }
         match first {
             None => agree.push(key.clone()),
-            Some(d) => disagree.push((key.clone(), d)),
+            Some(d) if widest <= ULPS => near.push((key.clone(), format!("{d} ({count} dwords, at most {widest} ulps)"))),
+            Some(d) => disagree.push((key.clone(), format!("{d} ({count} dwords{})", if widest == u32::MAX { String::new() } else { format!(", at most {widest} ulps") }))),
         }
     }
-    let compared = agree.len() + disagree.len();
-    eprintln!("compute compare: runs to its end {ran}, compared {compared}, agrees {}, disagrees {}", agree.len(), disagree.len());
+    let compared = agree.len() + near.len() + disagree.len();
+    eprintln!("compute compare: runs to its end {ran}, compared {compared}, agrees {}, within {ULPS} ulps {}, disagrees {}", agree.len(), near.len(), disagree.len());
+    for (k, d) in &near {
+        eprintln!("  within {ULPS} ulps {k}: {d}");
+    }
     for (k, d) in &disagree {
         eprintln!("  disagrees {k}: {d}");
     }

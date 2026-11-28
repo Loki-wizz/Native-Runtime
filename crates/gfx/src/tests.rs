@@ -606,6 +606,11 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     unsafe { pr.as_ref().unwrap().swap.GetSourceSize(&mut sw, &mut sh) }.unwrap();
     assert_eq!((sw as i32, sh as i32), (shown_w, shown_h));
     drop(pr);
+    // A still is the presented surface read back at its shown size: magenta in, magenta out.
+    let rect = RECT { left: 0, top: 0, right: shown_w, bottom: shown_h };
+    let (sw, sh, px) = present::clear_and_read_back(&real_resource(surface).unwrap(), rect, [1.0, 0.0, 1.0, 1.0]).unwrap();
+    assert_eq!((sw, sh, px.len()), (shown_w, shown_h, (shown_w * shown_h * 4) as usize));
+    assert!(px.chunks_exact(4).all(|p| p == [255, 0, 255, 255]), "a read-back still pixel was not magenta");
 
     // Format caps: a 16-bit colour texture the console lets shaders write keeps its flag through
     // a same-size cast (sized with its castable list, no debug-layer error); a stencil family,

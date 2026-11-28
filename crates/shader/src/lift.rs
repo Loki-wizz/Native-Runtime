@@ -34,6 +34,8 @@ use tree::*;
 mod stage;
 use stage::*;
 mod prelude;
+// Lane F: walk regions as ray queries.
+mod rt;
 /// Lane G: descriptor forms built in scalar registers (G13).
 mod views;
 use prelude::*;
@@ -166,6 +168,27 @@ enum Sym {
 /// The register space root constants are declared in, at b{root parameter index} (gfx roots.rs
 /// moves the game's constants parameters there).
 pub const ROOT_CONSTANT_SPACE: u32 = 901;
+
+/// Static samplers: entry k of the cache-wide table (statics.tsv) sits at the shader-visible
+/// sampler heap's slot STATIC_SAMPLER_TOP - k (gfx makes that heap 2048 slots, the most a
+/// shader-visible sampler heap may have; the game asks for 128).
+pub const STATIC_SAMPLER_TOP: u32 = 2047;
+static STATIC_TABLE: std::sync::OnceLock<Vec<[u32; 10]>> = std::sync::OnceLock::new();
+
+/// A static sampler's state without its register: filter, address u v w, compare, anisotropy,
+/// border, and the bits of mip bias, min lod and max lod.
+pub fn sampler_key(s: &crate::rootsig::Sampler) -> [u32; 10] {
+    [s.filter, s.address[0], s.address[1], s.address[2], s.compare, s.anisotropy, s.border, s.mip_bias.to_bits(), s.min_lod.to_bits(), s.max_lod.to_bits()]
+}
+
+/// Set once, before lifting: the static samplers are then read from the sampler heap's table.
+/// Without it (unit tests) they stay `register(s, space)` declarations.
+pub fn set_static_samplers(t: Vec<[u32; 10]>) {
+    let _ = STATIC_TABLE.set(t);
+}
+pub fn static_samplers() -> Option<&'static Vec<[u32; 10]>> {
+    STATIC_TABLE.get()
+}
 pub const DXC_ARGS: &[&str] = &["-Gis", "-denorm", "ftz", "-HV", "2021", "-O3"];
 /// The reference check's arguments on WARP: the same program, with the exact fused multiply-add
 /// (WARP does not fuse FMad; the card does, see the prelude's fmaf).
@@ -314,9 +337,10 @@ fn set_sym(c: &mut Ctx, r: u32, x: Sym) -> Result<(), String> {
     c.sym.insert(r, x);
     c.written_s.remove(&r);
     c.konst.remove(&r);
-    // A lane mask held in this register (or the pair it starts) is gone (lane G).
+    // A lane mask held in this register (or the wave64 pair it ends) is gone (lane G); a wave32
+    // mask is one register (tree mode knows the size).
     c.masks.remove(&r);
-    if r > 0 {
+    if r > 0 && !(c.tree && !c.w64) {
         c.masks.remove(&(r - 1));
     }
     Ok(())
@@ -401,6 +425,8 @@ impl Ctx {
                 if let Some(x) = self.sym.get(&code) {
                     return refuse(format!("s{code} holds {x:?}, used as a number"));
                 }
+                // The high word of a wave64 mask pair too; a wave32 mask is one register (tree
+                // mode knows the size).
                 if self.masks.contains(&code) || code > 0 && !(self.tree && !self.w64) && self.masks.contains(&(code - 1)) {
                     // Lane H: the console wave's mask, asked of the group.
                     return compute::mask_value(self, code);
@@ -883,6 +909,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
 
 /// One instruction other than a scalar branch or stop (SOPP), as either walk runs it.
 fn step(c: &mut Ctx, i: &Inst, stage: u32, weights_ok: bool) -> Result<(), String> {
+    let uni_load = uniform_load(c, i);
     let name = i.name().unwrap();
     match i.enc {
         Enc::Smem => smem(c, i)?,
@@ -911,8 +938,9 @@ fn step(c: &mut Ctx, i: &Inst, stage: u32, weights_ok: bool) -> Result<(), Strin
         Enc::Vop3p if name.starts_with("v_fma_mix") => fma_mix(c, i)?,
         Enc::Vop3p => compute::vop3p(c, i)?,
     }
-    // Any other vector write (loads, interpolation, compares into VGPRs): not known uniform.
-    uniform_after(c, i, false);
+    // Any other vector write (interpolation, compares into VGPRs, loads from per-thread
+    // addresses): not known uniform.
+    uniform_after(c, i, uni_load);
     Ok(())
 }
 
