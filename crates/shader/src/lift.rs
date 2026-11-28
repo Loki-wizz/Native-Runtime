@@ -345,8 +345,6 @@ fn desc_part(c: &Ctx, name: &str, s0: u32, s1: u32, lit: Option<u32>) -> Option<
 
 /// Lane C's space for the remainder table, the per-table starts and the per-draw constants.
 const LANE_C_SPACE: u32 = 900;
-/// Root constants: the game's 32-bit-constants parameter k is b{k} in this space (gfx roots.rs).
-pub const ROOT_CONST_SPACE: u32 = 901;
 
 fn refuse<T>(why: impl Into<String>) -> Result<T, String> {
     Err(why.into())
@@ -558,17 +556,14 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
                     return refuse(format!("root constants b{reg}: parameter {idx} is b{r0}"));
                 }
                 let off = first(idx as usize);
-                // Lane H: bound by parameter index (gfx places the game's constants parameter k at
-                // b{k} space ROOT_CONST_SPACE): the register a program's own root signature gives is
-                // the compiler's per-program choice, not the game's (gate2b, b500..b508).
-                let names: Vec<String> = (0..num).map(|j| format!("rc{idx}_{j}")).collect();
-                c.decls.push(format!("cbuffer rc{idx} : register(b{idx}, space{ROOT_CONST_SPACE}) {{ uint {}; }};", names.join(", ")));
+                let names: Vec<String> = (0..num).map(|j| format!("rc{reg}_{j}")).collect();
+                c.decls.push(format!("cbuffer rc{reg} : register(b{reg}, space0) {{ uint {}; }};", names.join(", ")));
                 for j in 0..num {
                     let r = base + off + j;
                     c.sym.remove(&r);
                     c.written_s.insert(r);
                     c.max_s = c.max_s.max(r);
-                    writeln!(c.body, "    s{r} = rc{idx}_{j};").unwrap();
+                    writeln!(c.body, "    s{r} = rc{reg}_{j};").unwrap();
                 }
             }
         }

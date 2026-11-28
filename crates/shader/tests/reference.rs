@@ -811,7 +811,7 @@ fn resources_with(l: &shader::lift::Lifted, p: &shader::store::Program, env: &sh
             continue;
         }
         let off: u32 = rs.params[..idx as usize].iter().map(size).sum();
-        if let Some(b) = bufs.iter_mut().find(|b| b.name == format!("rc{idx}")) {
+        if let Some(b) = bufs.iter_mut().find(|b| b.name == format!("rc{reg}")) {
             for j in 0..num as usize {
                 sregs.push(((base + off) as usize + j, u32::from_le_bytes(b.bytes[4 * j..4 * j + 4].try_into().unwrap())));
             }
