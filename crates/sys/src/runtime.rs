@@ -103,6 +103,10 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
     use crate::asyncs as a;
     use crate::tasks as t;
     use crate::saves as g;
+    use crate::net as n;
+    use crate::package as p;
+    use crate::speech as sp;
+    use crate::store as s;
     use crate::user as u;
     match iface {
         // The task queue (exe: forwarders read, A-05).
@@ -131,6 +135,14 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
         ]),
         // Networking (exe: forwarders read, A-05): the connectivity hint and its change notice.
         "bf2346b2-39af-4658-b5ea-44713c7e83b3" => v.extend([
+            // exe: read by lane B, to be validated (B-11).
+            (3, n::udp_port as *const () as usize),
+            (4, n::udp_port_async as *const () as usize),
+            (5, n::udp_port_result as *const () as usize),
+            (8, n::security_async as *const () as usize),
+            (9, n::security_size as *const () as usize),
+            (10, n::security_result as *const () as usize),
+            (14, n::verify_certificates as *const () as usize),
             (15, connectivity_hint as *const () as usize),
             (16, register_change as *const () as usize),
             (17, unregister_change as *const () as usize),
@@ -167,6 +179,58 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
             (4, sandbox_id as *const () as usize),
             (5, app_device_id as *const () as usize),
         ]),
+        // XStore (exe: SYSTEM-SLOTS.md; the GDK's XStore.h order): an offline store. The slots
+        // whose shapes the samples do not settle wait for request B-11.
+        "b09d803c-2414-4a05-82c6-66dfdc9e9a44" | "0dd112ac-7c24-448c-b92b-3960fb5bd30c" => v.extend([
+            (3, s::create_context as *const () as usize),
+            (4, s::close_context as *const () as usize),
+            (5, s::query_products_async as *const () as usize),
+            (6, s::query_products_result as *const () as usize),
+            (9, s::query_products_async as *const () as usize),
+            (10, s::query_products_result as *const () as usize),
+            (15, s::enumerate_products as *const () as usize),
+            (16, s::has_more_pages as *const () as usize),
+            (17, s::next_page_async as *const () as usize),
+            (18, s::query_products_result as *const () as usize),
+            (19, s::close_handle as *const () as usize),
+            (20, s::license_for_package_async as *const () as usize),
+            (21, s::license_for_package_result as *const () as usize),
+            (22, s::license_valid as *const () as usize),
+            (23, s::close_handle as *const () as usize),
+            (28, s::game_license_async as *const () as usize),
+            (29, s::game_license_result as *const () as usize),
+            (55, s::updates_async as *const () as usize),
+            (56, s::updates_count as *const () as usize),
+            (57, s::updates_result as *const () as usize),
+            // exe: read by lane B, to be validated (B-11).
+            (33, s::consumable_balance_async as *const () as usize),
+            (34, s::consumable_balance_result as *const () as usize),
+            (35, s::report_fulfilment_async as *const () as usize),
+            (37, s::collections_id_async as *const () as usize),
+            (38, s::id_size as *const () as usize),
+            (39, s::collections_id_result as *const () as usize),
+            (40, s::purchase_id_async as *const () as usize),
+            (41, s::id_size as *const () as usize),
+            (42, s::purchase_id_result as *const () as usize),
+            (49, s::purchase_ui_async as *const () as usize),
+            (53, s::redeem_ui_async as *const () as usize),
+            (60, s::install_async as *const () as usize),
+            (61, s::install_updates_result as *const () as usize),
+            (62, s::install_async as *const () as usize),
+            (63, s::install_count as *const () as usize),
+            (64, s::install_result as *const () as usize),
+            (65, s::package_identifier as *const () as usize),
+            (66, s::register as *const () as usize),
+            (67, s::unregister as *const () as usize),
+            (68, s::register as *const () as usize),
+            (69, s::unregister as *const () as usize),
+            (75, s::product_page_ui_async as *const () as usize),
+        ]),
+        // XStore, later additions (exe: read by lane B, to be validated (B-11)).
+        "2d42fea5-e71d-4b76-97cd-c50afbb3ae5d" => v.extend([
+            (71, s::license_for_durables_async as *const () as usize),
+            (72, s::license_for_durables_result as *const () as usize),
+        ]),
         // XGameSave (exe: X-590..X-593, the public header's order).
         "1bfff3af-f14a-40a3-8e35-9ada906593f9" | "704c3f58-e629-4cc2-b197-30511b996fe2" => v.extend([
             (4, g::initialize_async as *const () as usize),
@@ -191,19 +255,57 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
             (28, g::submit_async as *const () as usize),
             (29, g::submit_result as *const () as usize),
         ]),
-        "0b9d556e-ab70-43f4-baa0-9999ac4cb040" => v.extend([(4, is_packaged as *const () as usize), (39, enumerate_packages as *const () as usize)]),
+        // The rest: a complete install (exe: read by lane B, to be validated (B-11)).
+        "0b9d556e-ab70-43f4-baa0-9999ac4cb040" => v.extend([
+            (3, p::current_identifier as *const () as usize),
+            (4, is_packaged as *const () as usize),
+            (5, p::create_monitor as *const () as usize),
+            (6, p::close as *const () as usize),
+            (7, p::progress as *const () as usize),
+            (9, p::register_progress as *const () as usize),
+            (12, p::chunk_availability as *const () as usize),
+            (14, p::chunks_noop as *const () as usize),
+            (16, p::install_chunks_async as *const () as usize),
+            (17, p::install_chunks_result as *const () as usize),
+            (18, p::estimate_download as *const () as usize),
+            (19, p::chunks_noop as *const () as usize),
+            (25, p::mount_path as *const () as usize),
+            (26, p::close as *const () as usize),
+            (34, p::uninstall_package as *const () as usize),
+            (37, p::mount_async as *const () as usize),
+            (38, p::mount_result as *const () as usize),
+            (39, enumerate_packages as *const () as usize),
+        ]),
         // Persistent local storage (exe: forwarders read; slot 4 (size, buffer, used) and the
         // game falls back to G:\settings when it is empty: GetPath).
-        "41a4e10c-5a7e-41d9-8c37-37bde62a07d6" => v.extend([(4, storage_path as *const () as usize)]),
+        "41a4e10c-5a7e-41d9-8c37-37bde62a07d6" => v.extend([(4, storage_path as *const () as usize), (5, n::space_info as *const () as usize)]),
+        // The runtime's feature query, game events, the accessibility handle pair (exe: read by
+        // lane B, to be validated (B-11)).
+        "8836fe87-edb9-4fe3-8dad-05f0d2cd5b40" => v.extend([(3, n::feature_available as *const () as usize)]),
+        "bbfbdcc7-bfe7-409b-a5ca-edf054960b4d" => v.extend([(3, n::game_event as *const () as usize)]),
+        "1b339674-328d-4283-a200-3171f18d3639" => v.extend([(3, n::user_handle as *const () as usize), (4, n::handle_open as *const () as usize), (5, n::handle_close as *const () as usize)]),
+        // XSystemGetAnalyticsInfo, XAppCapture's status, the package service (exe: read by lane B, to
+        // be validated (B-11)).
+        "b884675d-b738-4a9c-815d-9a9a1e0c6c9b" => v.extend([(3, n::analytics_info as *const () as usize)]),
+        "22e672d7-b4e3-406c-bd50-8f0d25236f9e" => v.extend([(5, n::capture_status as *const () as usize)]),
+        "eaf669df-5542-4590-99a3-8dc061f837cc" => v.extend([7, 8, 17, 18, 19].map(|k| (k, n::package_service as *const () as usize))),
         // XDisplay (exe: forwarders read; slot 4 (preference, 12-byte info) -> result, and on
         // result 1 the game copies the info and turns HDR on: TryEnableHdrMode).
         "35f07670-706e-4bfb-9476-090798c5ebf3" => v.extend([(4, hdr_mode as *const () as usize)]),
-        // Orchestrator (run fix; lane A owns the rest of this table). The text-to-speech API,
-        // narration for accessibility. exe: X-485 to X-487: the game calls slots 8 to 16 and 21,
-        // tests every result and treats a failure as "no narration", never as an error. So every
-        // method answers "not implemented": no voices, no speech. The faithful form is
-        // Windows' own speech synthesizer behind the same ten methods.
-        "d722b373-8c4d-4692-9e51-d6ad9b37aa7d" => v.extend([8usize, 9, 10, 11, 12, 13, 14, 15, 16, 21].map(|s| (s, no_speech as *const () as usize))),
+        // XSpeechSynthesizer, the narration for accessibility (exe: X-485 to X-487): Windows' own
+        // speech synthesizer behind the ten methods the game calls.
+        "d722b373-8c4d-4692-9e51-d6ad9b37aa7d" | "3e241977-6237-41e9-8559-102c2d9983f1" => v.extend([
+            (8, sp::enumerate_voices as *const () as usize),
+            (9, sp::create as *const () as usize),
+            (10, sp::close as *const () as usize),
+            (11, sp::set_default_voice as *const () as usize),
+            (12, sp::set_custom_voice as *const () as usize),
+            (13, sp::stream_from_text as *const () as usize),
+            (14, sp::close_stream as *const () as usize),
+            (15, sp::stream_size as *const () as usize),
+            (16, sp::stream_data as *const () as usize),
+            (21, sp::stream_from_ssml as *const () as usize),
+        ]),
         // The game's process (exe: forwarders read, SYSTEM-SLOTS; slot 3 writes one u32 the game
         // keeps once: XGameGetXboxTitleId; slot 4 (exe path, arguments, user), "create new game
         // process": XLaunchNewGame).
@@ -213,16 +315,11 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
     v
 }
 
-static NO_SPEECH: host::Counter = host::Counter::new("sys: text-to-speech asked (answered: not implemented; the game goes on without narration)");
-unsafe extern "system" fn no_speech(_this: usize) -> i32 {
-    if NO_SPEECH.hit() == 1 {
-        host::log!("sys: text-to-speech asked: not implemented (no narration; the game tolerates it, X-486)");
-    }
-    0x8000_4001u32 as i32 // E_NOTIMPL
-}
-
 /// Not a packaged process: the game's content is its folder (G:), with no package store to
-/// ask for chunks or languages.
+/// ask for chunks or languages. The game takes false at two places and goes on (ANSWERS.tsv,
+/// XPackage slot 4). At one, it skips the package id and an install-progress monitor: nothing
+/// installs here. At the other, it skips the chunk-selector walk that picks its region and
+/// language flags, and keeps the build's defaults.
 static PACKAGED: host::Counter = host::Counter::new("sys: XPackage asked whether packaged (answered: no)");
 unsafe extern "system" fn is_packaged(_this: usize) -> bool {
     if PACKAGED.hit() == 1 {

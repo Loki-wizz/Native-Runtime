@@ -220,11 +220,24 @@ pub fn build(code: &[Inst], w64: bool) -> Result<Graph, Refuse> {
 
 /// The same, with the thread's activity decided at run time at the instructions in `merge`.
 pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<usize>) -> Result<Graph, Refuse> {
+    let prof = std::env::var_os("STRUCTURE_TIME").is_some();
+    let t0 = std::time::Instant::now();
     let index: HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.off, k)).collect();
     let target = |k: usize| -> Result<usize, Refuse> {
         index.get(&code[k].branch_target().unwrap()).copied().ok_or(("branch into no instruction", code[k].off))
     };
     let live = liveness(code, &index);
+    // The same skip question is asked each time the fixpoint revisits a branch: answer once.
+    let skips: std::cell::RefCell<HashMap<(usize, usize, Abs), bool>> = Default::default();
+    let skip = |on: usize, off: usize, a0: &Abs| -> bool {
+        let key = (on, off, a0.clone());
+        if let Some(&v) = skips.borrow().get(&key) {
+            return v;
+        }
+        let v = inactive_until(code, &index, on, off, a0, w64, &live);
+        skips.borrow_mut().insert(key, v);
+        v
+    };
     // One abstract state per (instruction, active): a fixpoint that joins what incoming paths
     // disagree on into unknowns (sound: the lifter evaluates an unknown bit at run time).
     let step_of = |k: usize, a: &Abs| -> Result<(Option<(usize, Act)>, IExit), Refuse> {
@@ -269,7 +282,7 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
                         let b = a.resolve(b);
                         let mut a0 = a.clone();
                         a0.assume(b, false);
-                        let safe = b == B::One || inactive_until(code, &index, on, off, &a0, w64, &live);
+                        let safe = b == B::One || skip(on, off, &a0);
                         match b {
                             B::One => (None, IExit::Goto(on, a.clone())),
                             B::Zero if safe => (None, IExit::Goto(off, a.clone())),
@@ -321,9 +334,11 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
     let mut s0 = Abs { act: Act::On, bits: BTreeMap::new(), scc: None, facts: BTreeMap::new(), mixed: Default::default() };
     normalise(&mut s0, live.get(0));
     state.insert((0, Act::On), s0);
-    let mut work = vec![(0usize, Act::On)];
+    // In program order: paths join before they are carried on (fewer visits than last-in
+    // first-out).
+    let mut work: std::collections::BTreeSet<(usize, Act)> = std::collections::BTreeSet::from([(0usize, Act::On)]);
     let mut rounds = 0usize;
-    while let Some(key) = work.pop() {
+    while let Some(key) = work.pop_first() {
         rounds += 1;
         if rounds > MAX_STATES * 20 {
             return Err(("per-thread states do not settle", 0));
@@ -347,11 +362,10 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
                 }
             };
             state.insert(kk, new);
-            if !work.contains(&kk) {
-                work.push(kk);
-            }
+            work.insert(kk);
         }
     }
+    let t_fix = t0.elapsed().as_secs_f64();
     let mut keys: Vec<(usize, Act)> = state.keys().copied().collect();
     keys.sort();
     let idx: HashMap<(usize, Act), usize> = keys.iter().enumerate().map(|(n, &k)| (k, n)).collect();
@@ -371,6 +385,7 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
         };
         step.push(Some((inst, IExit::Done(ex))));
     }
+    let t_steps = t0.elapsed().as_secs_f64();
     // Chains of single-successor, single-predecessor states become one node.
     let succ = |id: usize| -> Vec<usize> {
         match &step[id].as_ref().unwrap().1 {
@@ -452,6 +467,7 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
         }
     }
     // Where scc carries a lane bit rather than data.
+    let t_nodes = t0.elapsed().as_secs_f64();
     let mut lane_scc = std::collections::BTreeSet::new();
     let mut wave_scc = std::collections::BTreeSet::new();
     let mut mask_data = std::collections::BTreeSet::new();
@@ -516,8 +532,13 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
     }
     // Each wave test's register comes from the nearest writers back from the test.
     let mut wave_votes = std::collections::BTreeSet::new();
-    for node in &nodes {
-        let Exit::Wave { cond, .. } = &node.exit else { continue };
+    // One search per (test, register), however many copies of the test the graph holds.
+    let tests: std::collections::BTreeSet<(usize, u32)> = nodes.iter().filter_map(|node| match &node.exit {
+        Exit::Wave { cond, .. } => Some((cond.at, cond.reg)),
+        _ => None,
+    }).collect();
+    for &(at, reg) in &tests {
+        let cond = Cond { reg, at };
         let mut seen = std::collections::HashSet::new();
         let mut work = vec![cond.at];
         while let Some(k) = work.pop() {
@@ -530,6 +551,16 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
                 work.extend(preds[k].iter().copied());
             }
         }
+    }
+    if prof {
+        eprintln!(
+            "BUILD liveness+fixpoint {t_fix:.2} s ({rounds} visits, {} states, {} skip searches), steps {:.2} s, nodes {:.2} s, sets {:.2} s",
+            state.len(),
+            skips.borrow().len(),
+            t_steps - t_fix,
+            t_nodes - t_steps,
+            t0.elapsed().as_secs_f64() - t_nodes
+        );
     }
     Ok(Graph { nodes, lane_scc, wave_scc, wave_any_at, wave_votes, mask_data, skip_searches_cut: CUT.with(|c| c.replace(0)) })
 }

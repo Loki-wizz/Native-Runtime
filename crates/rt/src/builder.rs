@@ -1,4 +1,4 @@
-//! The core: the console builder's work done as Direct3D 12 builds on the real device and list.
+//! The core: the game's build requests done as Direct3D 12 builds on the real device and list.
 //! Every structure is ours, keyed by the game's destination address; nothing is written there.
 
 use std::collections::BTreeMap;
@@ -14,7 +14,7 @@ static BUILDS: host::Counter = host::Counter::new("rt: builds");
 static REFITS: host::Counter = host::Counter::new("rt: refits");
 static REFIT_REBUILT: host::Counter = host::Counter::new("rt: refit made a full build (source missing or not updatable)");
 static FLAGS_DROPPED: host::Counter = host::Counter::new("rt: build flags outside Direct3D 12 dropped");
-static STREAMS: host::Counter = host::Counter::new("rt: console builder tuning streams ignored");
+static STREAMS: host::Counter = host::Counter::new("rt: build-quality hint records with no Direct3D 12 counterpart ignored");
 static POST_DEST_MISSING: host::Counter = host::Counter::new("rt: postbuild destination has no home");
 static POST_TYPE_IGNORED: host::Counter = host::Counter::new("rt: postbuild type not answered");
 static GEOM_MISSING: host::Counter = host::Counter::new("rt: geometry address has no home (geometry left empty)");
@@ -22,7 +22,7 @@ static INST_SRC_MISSING: host::Counter = host::Counter::new("rt: instance descri
 static INST_LAYOUT: host::Counter = host::Counter::new("rt: instance array of pointers not answered");
 static INST_NOT_FOUND: host::Counter = host::Counter::new("rt: instances naming a structure we never built");
 static COPIES: host::Counter = host::Counter::new("rt: compaction copies");
-static COPY_MODE: host::Counter = host::Counter::new("rt: copy mode not answered (console builder ignores it too)");
+static COPY_MODE: host::Counter = host::Counter::new("rt: copy mode serialize, deserialize or visualize not answered");
 static COPY_SRC_MISSING: host::Counter = host::Counter::new("rt: copy source never built");
 static COMPACT_NOT_READY: host::Counter = host::Counter::new("rt: compacted size not ready (copy sized as source)");
 static REHYD_FOUND: host::Counter = host::Counter::new("rt: rehydrates whose geometry was found");
@@ -33,6 +33,8 @@ static REHYD_VB: host::Counter = host::Counter::new("rt: rehydrate bottom levels
 static REHYD_IB: host::Counter = host::Counter::new("rt: rehydrate bottom levels whose first index address is not 0");
 static EVICTED: host::Counter = host::Counter::new("rt: structures evicted by a new one over their range");
 static GROWTH: host::Counter = host::Counter::new("rt: buffer growth");
+static POOL_CHUNKS: host::Counter = host::Counter::new("rt: structure pool chunks made");
+static TABLE_VERSIONS: host::Counter = host::Counter::new("rt: geometry table or key snapshot versions sent to the card");
 
 const PERFORM_UPDATE: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0;
 const ALLOW_UPDATE: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0;
@@ -62,10 +64,10 @@ const BUILD_FLAGS: i32 = 0x3f;
 const ALIGN: u64 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64;
 
 // exe: X-82 (0x50 stride, postbuild count and records), X-86 and X-88 (the callers fill the
-// standard parts); the tuning stream at +0x40 is request F-01's own reading (inferred).
+// standard parts); the hint records after them are request F-01's own reading (inferred).
 /// The console's batched build description (0x50 bytes): the standard build description, the
-/// postbuild requests of the standard build call, then the console builder's tuning stream
-/// (records of build quality hints with no meaning for a PC driver).
+/// postbuild requests of the standard build call, then build-quality hint records that Direct3D
+/// 12 has no counterpart for (its build flags carry the choices it does have).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BatchedDesc2 {
@@ -77,7 +79,8 @@ pub struct BatchedDesc2 {
 }
 
 /// Where the game's bytes live on the card: (game address, byte count) to the real GPU address.
-/// The call is also the bind: the owner of the home may send arrived bytes to the card here.
+/// The call is also the bind: `rt::mem_home` tells stream of the range first, so bytes that
+/// arrived in the streaming pool reach the card before the build reads them.
 pub type Home<'a> = &'a dyn Fn(u64, u64) -> Option<u64>;
 
 fn index_bytes(f: DXGI_FORMAT) -> u64 {
@@ -103,7 +106,8 @@ pub struct GeometryEntry {
 pub const INSTANCE_ENTRY: u64 = 80;
 
 struct Structure {
-    buf: ID3D12Resource,
+    /// Where it lives in the structure pool: the chunk's index.
+    chunk: usize,
     va: u64,
     /// Our buffer's capacity.
     size: u64,
@@ -121,7 +125,6 @@ struct Structure {
 struct Mapped {
     buf: ID3D12Resource,
     ptr: *mut u8,
-    size: u64,
 }
 
 pub struct Builder {
@@ -129,11 +132,18 @@ pub struct Builder {
     map: BTreeMap<u64, Structure>,
     scratch: Option<(ID3D12Resource, u64)>,
     retired: Vec<ID3D12Resource>,
-    geo: Mapped,
-    geo_used: u32,
-    keys: Mapped,
-    keys_head: u64,
-    keys_last: Option<(u64, u32)>,
+    /// The per-geometry table: the processor's rows (free ranges reused), and the card's version,
+    /// a default-heap buffer replaced whole when a row changes. A version the card may still read
+    /// is never written: the old one is released after the card is past the lists recorded so far.
+    rows: Vec<GeometryEntry>,
+    rows_free: Vec<(u32, u32)>,
+    rows_changed: bool,
+    geo: ID3D12Resource,
+    /// The key snapshot the instance pass reads, in its own default-heap buffer, replaced (and
+    /// the old one released the same way) on change: (buffer, its address, rows).
+    keys_last: Option<(ID3D12Resource, u64, u32)>,
+    post_free: Vec<u32>,
+    pool: Pool,
     /// What the card writes for us: [0] instance misses, then u64 slots of compacted sizes.
     /// Written in a default-heap buffer, copied to read-back memory at the end of each call that
     /// wrote it, read by the processor after the game's own fence (memory kind 3).
@@ -197,18 +207,60 @@ unsafe fn mapped(dev: &ID3D12Device5, hp: &D3D12_HEAP_PROPERTIES, size: u64, uav
     let mut ptr = std::ptr::null_mut();
     buf.Map(0, None, Some(&mut ptr)).unwrap();
     std::ptr::write_bytes(ptr as *mut u8, 0, size as usize);
-    Mapped { buf, ptr: ptr as *mut u8, size }
+    Mapped { buf, ptr: ptr as *mut u8 }
 }
 
-/// A Mapped grown to at least `need` bytes, contents kept; the old buffer is retired.
-unsafe fn grow(dev: &ID3D12Device5, m: &mut Mapped, need: u64, hp: &D3D12_HEAP_PROPERTIES, uav: bool, state: D3D12_RESOURCE_STATES, retired: &mut Vec<ID3D12Resource>) {
-    if need <= m.size {
-        return;
+/// Card memory for structures: large buffers carved at the structure alignment, so a structure
+/// is a range, not an allocation of its own. A chunk is released (after the card is past the
+/// lists recorded so far) once nothing in it lives and it is no longer the one being carved.
+// ponytail: freed ranges are not reused inside a chunk, so a chunk pinned by a few long-lived
+// structures stays whole; a free list released by gfx's fence if the pool's bytes keep climbing.
+#[derive(Default)]
+struct Pool {
+    /// (buffer, its address, size, bytes still in use); None once released.
+    chunks: Vec<Option<(ID3D12Resource, u64, u64, u64)>>,
+    /// The chunk being carved and its next free byte.
+    head: u64,
+}
+
+impl Pool {
+    /// Each new chunk holds at least this much, or the structure asking, whichever is larger.
+    const CHUNK: u64 = 64 << 20;
+
+    unsafe fn alloc(&mut self, dev: &ID3D12Device5, size: u64, retired: &mut Vec<ID3D12Resource>) -> (usize, u64) {
+        let fits = matches!(self.chunks.last(), Some(Some(c)) if self.head + size <= c.2);
+        if !fits {
+            let last = self.chunks.len().wrapping_sub(1);
+            if matches!(self.chunks.last(), Some(Some(c)) if c.3 == 0) {
+                retired.push(self.chunks[last].take().unwrap().0);
+            }
+            let n = size.max(Self::CHUNK);
+            let b = buffer(dev, &heap(D3D12_HEAP_TYPE_DEFAULT), n, true, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+            let va = b.GetGPUVirtualAddress();
+            self.chunks.push(Some((b, va, n, 0)));
+            self.head = 0;
+            POOL_CHUNKS.hit();
+        }
+        let k = self.chunks.len() - 1;
+        let c = self.chunks[k].as_mut().unwrap();
+        let va = c.1 + self.head;
+        self.head += size;
+        c.3 += size;
+        (k, va)
     }
-    GROWTH.hit();
-    let n = mapped(dev, hp, need.max(m.size * 2), uav, state);
-    std::ptr::copy_nonoverlapping(m.ptr, n.ptr, m.size as usize);
-    retired.push(std::mem::replace(m, n).buf);
+
+    fn free(&mut self, k: usize, size: u64, retired: &mut Vec<ID3D12Resource>) {
+        let c = self.chunks[k].as_mut().unwrap();
+        c.3 -= size;
+        if c.3 == 0 && k + 1 != self.chunks.len() {
+            retired.push(self.chunks[k].take().unwrap().0);
+        }
+    }
+}
+
+/// A slice of plain values as its bytes.
+fn bytes<T: Copy>(x: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, std::mem::size_of_val(x)) }
 }
 
 fn align(v: u64) -> u64 {
@@ -345,10 +397,8 @@ impl Builder {
             };
             let pso: ID3D12PipelineState = dev.CreateComputePipelineState(&pd).unwrap();
             drop(std::mem::ManuallyDrop::into_inner(pd.pRootSignature));
-            let up = heap(D3D12_HEAP_TYPE_UPLOAD);
             Builder {
-                geo: mapped(&dev, &up, 64 << 10, false, D3D12_RESOURCE_STATE_GENERIC_READ),
-                keys: mapped(&dev, &up, 1 << 20, false, D3D12_RESOURCE_STATE_GENERIC_READ),
+                geo: buffer(&dev, &heap(D3D12_HEAP_TYPE_DEFAULT), 256, false, D3D12_RESOURCE_STATE_COMMON),
                 post_gpu: buffer(&dev, &heap(D3D12_HEAP_TYPE_DEFAULT), POST_SLOTS as u64 * 8, true, D3D12_RESOURCE_STATE_COMMON),
                 post_rb: mapped(&dev, &heap(D3D12_HEAP_TYPE_READBACK), POST_SLOTS as u64 * 8, false, D3D12_RESOURCE_STATE_COPY_DEST),
                 post_cap: POST_SLOTS,
@@ -356,9 +406,12 @@ impl Builder {
                 map: BTreeMap::new(),
                 scratch: None,
                 retired: Vec::new(),
-                geo_used: 0,
-                keys_head: 0,
+                rows: Vec::new(),
+                rows_free: Vec::new(),
+                rows_changed: false,
                 keys_last: None,
+                post_free: Vec::new(),
+                pool: Pool::default(),
                 post_used: 1,
                 misses_seen: 0,
                 root,
@@ -391,7 +444,7 @@ impl Builder {
     /// The per-geometry table (`GeometryEntry`), indexed by an instance's geometry base plus the
     /// committed geometry index.
     pub fn geometry_table(&self) -> u64 {
-        unsafe { self.geo.buf.GetGPUVirtualAddress() }
+        unsafe { self.geo.GetGPUVirtualAddress() }
     }
     /// Buffers no longer ours to use; release them once the card is past the lists recorded so far.
     pub fn drain_retired(&mut self) -> Vec<ID3D12Resource> {
@@ -410,15 +463,17 @@ impl Builder {
                 if k != key {
                     EVICTED.hit();
                 }
-                self.retired.push(s.buf);
+                self.geo_free(s.geom);
+                self.post_free.extend(s.post_slot);
+                self.pool.free(s.chunk, s.size, &mut self.retired);
                 if let Some((a, b, _)) = s.instances {
                     self.retired.extend([a, b]);
                 }
             }
-            let buf = buffer(&self.dev, &heap(D3D12_HEAP_TYPE_DEFAULT), size, true, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
-            let va = buf.GetGPUVirtualAddress();
-            self.map.insert(key, Structure { buf, va, size, span, tlas, updatable: false, geom: (0, 0), instances: None, post_slot: None });
-            self.keys_last = None;
+            let size = align(size);
+            let (chunk, va) = self.pool.alloc(&self.dev, size, &mut self.retired);
+            self.map.insert(key, Structure { chunk, va, size, span, tlas, updatable: false, geom: (0, 0), instances: None, post_slot: None });
+            self.keys_changed();
         }
         let s = self.map.get_mut(&key).unwrap();
         s.span = span;
@@ -553,13 +608,19 @@ impl Builder {
             }
         } else {
             let old = s.geom;
-            let geom = if old.1 >= n { old } else { (self.geo_alloc(n), n) };
-            if geom != old {
-                self.keys_last = None;
-            }
+            let geom = if old.1 >= n {
+                old
+            } else {
+                self.geo_free(old);
+                self.keys_changed();
+                (self.geo_alloc(n), n)
+            };
             self.map.get_mut(&key).unwrap().geom = geom;
-            let base = geom.0;
-            std::ptr::copy_nonoverlapping(entries.as_ptr() as *const u8, self.geo.ptr.add(base as usize * 48), entries.len() * 48);
+            let at = &mut self.rows[geom.0 as usize..geom.0 as usize + entries.len()];
+            if bytes(at) != bytes(&entries) {
+                at.copy_from_slice(&entries);
+                self.rows_changed = true;
+            }
         }
         if want_compact {
             let slot = match self.map[&key].post_slot {
@@ -618,20 +679,78 @@ impl Builder {
         self.empty = Some((s, [vb, sc]));
     }
 
-    unsafe fn geo_alloc(&mut self, n: u32) -> u32 {
-        let base = self.geo_used;
-        self.geo_used += n;
-        let up = heap(D3D12_HEAP_TYPE_UPLOAD);
-        grow(&self.dev, &mut self.geo, self.geo_used as u64 * 48, &up, false, D3D12_RESOURCE_STATE_GENERIC_READ, &mut self.retired);
+    /// The key snapshot no longer matches: the next instance pass makes a new one.
+    fn keys_changed(&mut self) {
+        if let Some((old, ..)) = self.keys_last.take() {
+            self.retired.push(old);
+        }
+    }
+
+    /// `n` rows of the geometry table: the first free range that holds them, else new rows.
+    // ponytail: first fit, no merging of neighbouring free ranges; a sorted free map if the
+    // table's high-water mark keeps climbing over a session.
+    fn geo_alloc(&mut self, n: u32) -> u32 {
+        if let Some(k) = self.rows_free.iter().position(|f| f.1 >= n) {
+            let (base, len) = self.rows_free[k];
+            if len == n {
+                self.rows_free.swap_remove(k);
+            } else {
+                self.rows_free[k] = (base + n, len - n);
+            }
+            return base;
+        }
+        let base = self.rows.len() as u32;
+        self.rows.resize(self.rows.len() + n as usize, GeometryEntry::default());
         base
     }
 
-    /// u64 slots after the miss counter (which takes slot 0); room is made by `post_room`.
+    fn geo_free(&mut self, (base, n): (u32, u32)) {
+        if n != 0 {
+            self.rows_free.push((base, n));
+        }
+    }
+
+    /// u64 slots after the miss counter (which takes slot 0): a freed one first, else the next;
+    /// room is made by `post_room`.
     unsafe fn post_alloc(&mut self) -> u32 {
+        if let Some(slot) = self.post_free.pop() {
+            return slot;
+        }
         let slot = self.post_used;
         self.post_used += 1;
         assert!(self.post_used <= self.post_cap);
         slot
+    }
+
+    /// `data` in a new default-heap buffer, copied on `list` from an upload buffer that is
+    /// released once the card is past this list. Neither is ever written again, so nothing the
+    /// card may still read changes under it.
+    // ponytail: two committed buffers per change of a table; a staging ring if a counter shows
+    // changes every frame.
+    unsafe fn upload(&mut self, list: &ID3D12GraphicsCommandList4, data: &[u8]) -> ID3D12Resource {
+        let n = data.len() as u64;
+        let dst = buffer(&self.dev, &heap(D3D12_HEAP_TYPE_DEFAULT), n, false, D3D12_RESOURCE_STATE_COMMON);
+        if n != 0 {
+            let st = mapped(&self.dev, &heap(D3D12_HEAP_TYPE_UPLOAD), n, false, D3D12_RESOURCE_STATE_GENERIC_READ);
+            std::ptr::copy_nonoverlapping(data.as_ptr(), st.ptr, data.len());
+            // A buffer in the common state is promoted to the copy's state, then handed back to
+            // common, so the passes that read it promote it to theirs.
+            list.CopyBufferRegion(&dst, 0, &st.buf, 0, n);
+            transition(list, &dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+            self.retired.push(st.buf);
+        }
+        TABLE_VERSIONS.hit();
+        dst
+    }
+
+    /// The geometry table's rows to the card, on `list`, if any changed.
+    unsafe fn flush_rows(&mut self, list: &ID3D12GraphicsCommandList4) {
+        if std::mem::take(&mut self.rows_changed) {
+            let rows = std::mem::take(&mut self.rows);
+            let g = self.upload(list, bytes(&rows));
+            self.rows = rows;
+            self.retired.push(std::mem::replace(&mut self.geo, g));
+        }
     }
 
     /// Room for `more` slots, the card's values carried into the larger buffer on `list`.
@@ -653,26 +772,17 @@ impl Builder {
     }
 
     /// The sorted (game address, our address, geometry base) table of every bottom-level
-    /// structure, written once per change into a ring the card reads.
-    // ponytail: the ring is reused after it wraps without a fence; 1 MiB+ holds many frames of
-    // snapshots. Upgrade to gfx's fence when it is on main.
-    unsafe fn snapshot(&mut self) -> (u64, u32) {
-        if let Some(last) = self.keys_last {
-            return last;
+    /// structure, made once per change on `list` (the previous one released as `upload` says).
+    unsafe fn snapshot(&mut self, list: &ID3D12GraphicsCommandList4) -> (u64, u32) {
+        if let Some((_, va, n)) = self.keys_last {
+            return (va, n);
         }
         let rows: Vec<[u64; 4]> = self.map.iter().filter(|(_, s)| !s.tlas).map(|(k, s)| [*k, s.va, s.geom.0 as u64, 0]).collect();
-        let bytes = (rows.len() * 32) as u64;
-        let up = heap(D3D12_HEAP_TYPE_UPLOAD);
-        if bytes > self.keys.size {
-            grow(&self.dev, &mut self.keys, bytes, &up, false, D3D12_RESOURCE_STATE_GENERIC_READ, &mut self.retired);
+        let b = self.upload(list, bytes(&rows));
+        let at = (b.GetGPUVirtualAddress(), rows.len() as u32);
+        if let Some((old, ..)) = self.keys_last.replace((b, at.0, at.1)) {
+            self.retired.push(old);
         }
-        if self.keys_head + bytes > self.keys.size {
-            self.keys_head = 0;
-        }
-        std::ptr::copy_nonoverlapping(rows.as_ptr() as *const u8, self.keys.ptr.add(self.keys_head as usize), bytes as usize);
-        let at = (self.keys.buf.GetGPUVirtualAddress() + self.keys_head, rows.len() as u32);
-        self.keys_head = (self.keys_head + bytes + 255) & !255;
-        self.keys_last = Some(at);
         at
     }
 
@@ -719,7 +829,7 @@ impl Builder {
                 bottom_before = false;
             }
             if let Some((src, n, ours, table)) = p.patch {
-                let (keys, entries) = self.snapshot();
+                let (keys, entries) = self.snapshot(list);
                 list.SetComputeRootSignature(&self.root);
                 list.SetPipelineState(&self.pso);
                 let e = self.empty.as_ref().unwrap().0.GetGPUVirtualAddress();
@@ -753,12 +863,16 @@ impl Builder {
             list.CopyBufferRegion(&self.post_rb.buf, 0, &self.post_gpu, 0, self.post_used as u64 * 8);
             transition(list, &self.post_gpu, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
         }
+        self.flush_rows(list);
         patched
     }
 
-    /// Compaction copies: the console builder answers only `COMPACT` (exe: X-83).
+    /// Copies, as Direct3D 12 takes them: `COMPACT` to the compacted size, `CLONE` at the source's
+    /// size. Serialize and deserialize write or read a game buffer in the driver's own format;
+    /// they wait for a counter to show them.
     pub unsafe fn copy(&mut self, list: &ID3D12GraphicsCommandList4, dest: u64, src: u64, mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) {
-        if mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT {
+        let compact = mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT;
+        if !compact && mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE {
             COPY_MODE.hit();
             return;
         }
@@ -767,8 +881,8 @@ impl Builder {
             return;
         };
         let (va, mut size, span, tlas, geom, slot) = (s.va, s.size, s.span, s.tlas, s.geom, s.post_slot);
-        let compacted = slot.map_or(0, |i| std::ptr::read_volatile((self.post_rb.ptr as *const u64).add(i as usize)));
-        if compacted == 0 {
+        let compacted = if compact { slot.map_or(0, |i| std::ptr::read_volatile((self.post_rb.ptr as *const u64).add(i as usize))) } else { 0 };
+        if compact && compacted == 0 {
             COMPACT_NOT_READY.hit();
         } else {
             size = compacted;
@@ -779,18 +893,25 @@ impl Builder {
         // The copy gets table entries of its own: the source's range is the source key's, and a
         // later build at that key rewrites it.
         if !tlas && geom.1 != 0 {
-            let base = if mine.1 >= geom.1 { mine.0 } else { self.geo_alloc(geom.1) };
-            std::ptr::copy(self.geo.ptr.add(geom.0 as usize * 48), self.geo.ptr.add(base as usize * 48), geom.1 as usize * 48);
+            let base = if mine.1 >= geom.1 {
+                mine.0
+            } else {
+                self.geo_free(mine);
+                self.geo_alloc(geom.1)
+            };
+            self.rows.copy_within(geom.0 as usize..(geom.0 + geom.1) as usize, base as usize);
+            self.rows_changed = true;
             self.map.get_mut(&dest).unwrap().geom = (base, geom.1.max(mine.1));
-            self.keys_last = None;
+            self.keys_changed();
         }
         list.CopyRaytracingAccelerationStructure(dva, va, mode);
+        self.flush_rows(list);
         COPIES.hit();
     }
 
     /// Structures arriving from disk, rebuilt from the geometry in the descriptions the game
     /// passes beside each stored blob. `blobs` (or each description's source, when it is null)
-    /// is the stored blob's processor address, checked for presence as the console builder does.
+    /// is the stored blob's processor address, checked for presence: a request without one is refused.
     pub unsafe fn rehydrate(&mut self, list: &ID3D12GraphicsCommandList4, descs: &[D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC], blobs: *const u64, home: Home) -> HRESULT {
         for (i, d) in descs.iter().enumerate() {
             let blob = if blobs.is_null() { d.SourceAccelerationStructureData } else { *blobs.add(i) };

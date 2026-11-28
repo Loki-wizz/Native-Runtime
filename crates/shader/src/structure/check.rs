@@ -13,7 +13,8 @@ pub struct Thread {
     /// Wave64: vcc and exec are register pairs (wave32 looks at the low register only).
     pub w64: bool,
     pub r: Regs,
-    pub runs: HashMap<usize, u32>,
+    /// Runs of each instruction so far, by instruction index (sized on first use).
+    pub runs: Vec<u32>,
     pub trace: Trace,
     /// The thread's bit of the last mask result an instruction tested (scc of a mask op).
     pub scc_bit: bool,
@@ -34,7 +35,7 @@ impl Thread {
         r.v[EXEC as usize] = 0;
         r.v[EXEC as usize + 1] = 0;
         set_bit(&mut r, EXEC, l, true);
-        Thread { l, w64, r, runs: HashMap::new(), trace: Trace::new(), scc_bit: false, scc_any: false, votes: HashMap::new(), steps: 0, path: Vec::new() }
+        Thread { l, w64, r, runs: Vec::new(), trace: Trace::new(), scc_bit: false, scc_any: false, votes: HashMap::new(), steps: 0, path: Vec::new() }
     }
 
     pub fn act(&self) -> bool {
@@ -60,10 +61,13 @@ impl Thread {
         }
         debug_assert_eq!(active, self.act());
         if vector(i) {
+            if self.runs.len() < code.len() {
+                self.runs.resize(code.len(), 0);
+            }
             let read = vmask_src(i).map_or(2, |s| bit(&self.r, s, l) as u8);
             if let Some(d) = vmask_dst(i) {
                 let b = if active {
-                    let n = self.runs.entry(k).or_insert(0);
+                    let n = &mut self.runs[k];
                     *n += 1;
                     lane_bit(seed, k, l, *n)
                 } else {
@@ -80,8 +84,7 @@ impl Thread {
                     self.trace.push((k as u32, read));
                 }
             } else if active {
-                let n = self.runs.entry(k).or_insert(0);
-                *n += 1;
+                self.runs[k] += 1;
                 self.trace.push((k as u32, read));
             }
             // v_readlane / v_readfirstlane write a scalar register whatever exec is.
@@ -263,7 +266,13 @@ struct Simt<'a> {
     t: Vec<Thread>,
     steps: usize,
     cap: usize,
+    /// Every wave test answered "some thread has its bit" (the PC never skips; see `NEVER_SKIP`).
+    never_skip: bool,
 }
+
+/// `run_tree_in`'s group for the never-skip check: no PC wave is asked anything, every wave
+/// test takes its "some thread has its bit" side.
+pub const NEVER_SKIP: u32 = 0;
 
 impl Simt<'_> {
     /// Run `nodes` for the lanes in `set`; each lane's way out.
@@ -318,8 +327,9 @@ impl Simt<'_> {
                                 self.t[l].r.scc = self.t[l].scc_any;
                             }
                         }
+                        let lane_scc = self.lane_scc.contains(&k);
                         for &l in &live {
-                            self.t[l].run(self.code, k, active, self.seed, self.lane_scc.contains(&k));
+                            self.t[l].run(self.code, k, active, self.seed, lane_scc);
                         }
                         if self.wave_any_at.contains(&k) {
                             let any = live.iter().any(|&l| self.t[l].scc_bit);
@@ -343,6 +353,7 @@ impl Simt<'_> {
                 Node::If { test, then, els } => {
                     let any = match test {
                         // The vote taken where the register was made; at the entry, the threads here.
+                        Test::Wave(_) if self.never_skip => true,
                         Test::Wave(c) => live.iter().any(|&l| self.t[l].votes.get(&c.reg).copied().unwrap_or_else(|| self.t[l].lane(c.reg))),
                         _ => false,
                     };
@@ -412,13 +423,23 @@ impl Simt<'_> {
 
 /// Run every lane through the tree together (as threads of one wave on the PC).
 pub fn run_tree(tree: &[super::tree::Node], g: &super::Structured, code: &[Inst], lanes: u32, seed: u64, cap: usize) -> Vec<(Trace, Ending)> {
-    let mut s = Simt { code, lane_scc: &g.lane_scc, wave_scc: &g.wave_scc, wave_any_at: &g.wave_any_at, wave_votes: &g.wave_votes, mask_data: &g.mask_data, seed, t: (0..lanes).map(|l| Thread::new(l, seed, lanes == 64)).collect(), steps: 0, cap };
-    let all: Vec<usize> = (0..lanes as usize).collect();
-    let outs = s.run(tree, &all);
-    let capped = s.steps > cap;
+    run_tree_in(tree, g, code, lanes, lanes, seed, cap)
+}
+
+/// The tree run as PC waves of `group` threads each (a 64-lane program as two 32-thread waves):
+/// the threads of one PC wave vote and ballot among themselves only.
+pub fn run_tree_in(tree: &[super::tree::Node], g: &super::Structured, code: &[Inst], lanes: u32, group: u32, seed: u64, cap: usize) -> Vec<(Trace, Ending)> {
+    let mut s = Simt { code, lane_scc: &g.lane_scc, wave_scc: &g.wave_scc, wave_any_at: &g.wave_any_at, wave_votes: &g.wave_votes, mask_data: &g.mask_data, seed, t: (0..lanes).map(|l| Thread::new(l, seed, lanes == 64)).collect(), steps: 0, cap, never_skip: group == NEVER_SKIP };
+    let group = if group == NEVER_SKIP { lanes } else { group };
     let mut end = vec![Ending::Capped; lanes as usize];
-    for (l, o) in outs {
-        end[l] = if capped { Ending::Capped } else if o == Out::Ended { Ending::Ended } else { Ending::Capped };
+    for first in (0..lanes).step_by(group.max(1) as usize) {
+        let wave: Vec<usize> = (first..(first + group).min(lanes)).map(|l| l as usize).collect();
+        s.steps = 0;
+        let outs = s.run(tree, &wave);
+        let capped = s.steps > cap;
+        for (l, o) in outs {
+            end[l] = if capped { Ending::Capped } else if o == Out::Ended { Ending::Ended } else { Ending::Capped };
+        }
     }
     if sim::paths() {
         THREAD_PATHS.with(|p| *p.borrow_mut() = s.t.iter().map(|t| t.path.clone()).collect());
@@ -468,12 +489,25 @@ pub fn check(code: &[Inst], w64: bool, seeds: u32) -> Result<(super::Structured,
 /// The same, with the thread's activity decided at run time at the instructions in `merge`
 /// from the start (lane G: NGG barriers, so every thread meets each at one place in the tree).
 pub fn check_with(code: &[Inst], w64: bool, seeds: u32, merge: std::collections::HashSet<usize>) -> Result<(super::Structured, u32), String> {
-    let lanes = if w64 { 64 } else { 32 };
+    check_in(code, w64, seeds, merge, if w64 { 64 } else { 32 })
+}
+
+/// The check with the tree run as PC waves of `group` threads (32 for a wave64 program on a
+/// 32-wide card): the console's wave of 64 lanes against two independent 32-thread waves.
+pub fn check_in(code: &[Inst], w64: bool, seeds: u32, merge: std::collections::HashSet<usize>, group: u32) -> Result<(super::Structured, u32), String> {
     let mut st = structured_with(code, w64, merge)?;
+    let n = recheck(&mut st, code, w64, seeds, group)?;
+    Ok((st, n))
+}
+
+/// An already structured program checked again with the tree run as PC waves of `group`
+/// threads (no new graph build): Ok(seeds compared).
+pub fn recheck(st: &mut super::Structured, code: &[Inst], w64: bool, seeds: u32, group: u32) -> Result<u32, String> {
+    let lanes = if w64 { 64 } else { 32 };
     let mut cache: Option<(u64, Vec<(Trace, Ending)>)> = None;
     let (n, capped) = compare(code, lanes, seeds, |l, seed, cap| {
         if cache.as_ref().is_none_or(|c| c.0 != seed) {
-            cache = Some((seed, run_tree(&st.body, &st, code, lanes, seed, cap)));
+            cache = Some((seed, run_tree_in(&st.body, st, code, lanes, group, seed, cap)));
         }
         cache.as_ref().unwrap().1[l as usize].clone()
     })?;
@@ -483,7 +517,7 @@ pub fn check_with(code: &[Inst], w64: bool, seeds: u32, merge: std::collections:
     if n == 0 && seeds > 0 {
         return Err(format!("refused: no seed compared: all {capped} wave runs reached the 60,000-step cap (at 0x0)"));
     }
-    Ok((st, n))
+    Ok(n)
 }
 
 fn run_count(nodes: &[super::tree::Node]) -> u32 {
@@ -525,16 +559,23 @@ pub fn structured_with(code: &[Inst], w64: bool, mut merge: std::collections::Ha
         }
         let asks = g.wave_votes.iter().map(|x| x.0).chain(g.mask_data.iter().map(|x| x.0)).chain(g.wave_any_at.iter().copied());
         let split: std::collections::BTreeSet<usize> = asks.filter(|k| !merge.contains(k) && acts.get(k).is_some_and(|v| v.len() > 1)).collect();
+        let tree = super::tree::structure(&g);
         if !split.is_empty() {
+            // The vote copies and, when the tree also failed, the cycle: merged in one round.
             cut += g.skip_searches_cut;
             if rounds > 8 {
                 merge.extend(0..code.len());
             } else {
                 merge.extend(split);
+                if let Err(cycle) = &tree {
+                    for &n in cycle {
+                        merge.extend(g.nodes[n].states.iter().copied());
+                    }
+                }
             }
             continue;
         }
-        match super::tree::structure(&g) {
+        match tree {
             Ok(t) => {
                 let all_run = merge.len() >= code.len();
                 let caps = super::Caps { rounds, all_run, skip_searches_cut: cut + g.skip_searches_cut, run_instructions: run_count(&t), ..Default::default() };

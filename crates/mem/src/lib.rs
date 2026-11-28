@@ -20,11 +20,12 @@ mod residue;
 mod resources;
 mod ring;
 mod streaming;
+pub mod census;
 mod watch;
 
 pub use budget::set_streamed;
 pub use card::{attach_device, write_only_heaps, WINDOW};
-pub use homes::{clear_home, clear_outer_home, gpu_address, home, home_for, set_home, set_outer_home, set_outer_home_filled, slow_line, Access, GpuHome};
+pub use homes::{clear_home, clear_outer_home, gpu_address, home, home_for, set_home, set_outer_home, set_outer_home_filled, set_release_later, slow_line, Access, GpuHome};
 pub use pages::{MapEvent, PAGE};
 pub use resources::{resource_made, resource_released, resource_spans, ResourceHome, Span};
 pub use residue::graphics_page_sent;
@@ -230,6 +231,7 @@ fn fire(ev: Vec<MapEvent>) {
     streaming::translate(&ev);
     resources::count(&ev);
     watch::mapped(&ev);
+    census::mapped(&ev);
 }
 
 impl State {
@@ -284,6 +286,15 @@ pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, f
         host::log!("mem: XMemVirtualAlloc at {addr:#x} for a {} from {from:#x}", c.what);
         host::stop!("mem: XMemVirtualAlloc: a new region at a given address");
     }
+    // The streaming GPU window shares the processor window's view (`streaming::one_window`).
+    if c.what == "streaming GPU window" {
+        if let Some(b) = streaming::twin(size) {
+            host::log!("mem: {} {} MiB answered with the processor window at {b:#x}: one view of the pool (VICTORY_MEM_ONE_POOL_WINDOW=0 keeps two), from {from:#x}", c.what, size >> 20);
+            streaming::region_made(c.what, b, size);
+            census::region(c.what, b, size);
+            return b;
+        }
+    }
     if ty & 0x2000_0000 != 0 && c.home != Placeholder && c.home != Part {
         PAGE_SIZE_ASKED.hit();
     }
@@ -310,6 +321,7 @@ pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, f
     host::log!("mem: {} {} MiB at {base:#x}: kind {}, {:?} (type {ty:#x} flags {flags:#x} protect {protect:#x}) from {from:#x}", c.what, size >> 20, c.kind as u8, c.home);
     state().record(Region { base, size, ty, flags, protect, kind: c.kind, home: c.home, what: c.what });
     streaming::region_made(c.what, base, size);
+    census::region(c.what, base, size);
     base
 }
 
@@ -345,7 +357,30 @@ unsafe extern "system" fn free_physical_pages(count: u64, pages: *const u64) -> 
 unsafe extern "system" fn map_physical_pages(va: usize, count: u64, pages: *const u64) -> usize {
     MAP_CALLS.hit();
     let p = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, count as usize) });
-    if map_pages_inner(va, count as usize, p) { va } else { 0 }
+    if map_as(PoolView::Cpu, va, count as usize, p) { va } else { 0 }
+}
+
+/// A map or unmap through one view: in the shared streaming window page by page (`streaming::
+/// shared_step`), elsewhere as it is.
+fn map_as(view: PoolView, va: usize, count: usize, pages: Option<&[u64]>) -> bool {
+    let shared = streaming::pool_windows().is_some_and(|w| w.cpu == w.gpu && va >= w.cpu && va < w.cpu + w.window);
+    if !shared {
+        return map_pages_inner(va, count, pages);
+    }
+    let mut told = Vec::new();
+    let ok = streaming::serving(view, || {
+        let mut ok = true;
+        for i in 0..count {
+            let at = va + i * PAGE;
+            let p = pages.map(|p| &p[i..i + 1]);
+            if streaming::shared_step(at, p.map(|p| p[0]), view, &mut told) {
+                ok &= map_pages_inner(at, 1, p);
+            }
+        }
+        ok
+    });
+    streaming::tell(told);
+    ok
 }
 
 fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
@@ -353,6 +388,10 @@ fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
     if pages.is_some() && region_at(va).is_some_and(|r| r.home == Part) && !resources::on_card(va, count * PAGE) {
         resources::graphics_heap_mapped(Some(va));
     }
+    // Asked before the state lock (it takes the move's own locks).
+    let lay_out = pages.is_some()
+        && region_at(va).is_some_and(|r| r.home == Part)
+        && regions().iter().find(|r| r.home == Placeholder && va >= r.base && va < r.base + r.size).is_some_and(|gh| !resources::graphics_heap_moved(gh.base, gh.size));
     let mut ev = Vec::new();
     let ok = {
         let mut s = state();
@@ -368,8 +407,12 @@ fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
             }
             Some(p) => {
                 shown_twice(&s, va, p);
-                // The graphics heap's parts: their pages laid out in one section by address.
-                if s.region(va, PAGE).is_some_and(|r| r.home == Part) {
+                // The graphics heap's parts: their pages laid out in one section by address, so
+                // one buffer over the section reads three parts as one (exe: X-416). Only while
+                // the heap is in PC memory (the =0 fallback, or a move the driver refused): a
+                // moved heap's card-read parts are a card buffer already, and the parts still
+                // mapped here are read by the processor alone (X-566..X-585).
+                if lay_out {
                     if let Some(gh) = s.regions.iter().find(|r| r.home == Placeholder && va >= r.base && va < r.base + r.size).cloned() {
                         s.pages.lay_out(va, p, gh.base, gh.size);
                     }
@@ -398,10 +441,16 @@ unsafe extern "system" fn map_physical_pages_scatter(vas: *const u64, count: u32
     let vas = unsafe { std::slice::from_raw_parts(vas, count as usize) };
     let mut ev = Vec::new();
     let mut ok = true;
+    let mut told = Vec::new();
+    let w = streaming::pool_windows().filter(|w| w.cpu == w.gpu);
     {
         let mut s = state();
         for (i, &va) in vas.iter().enumerate() {
             let page = if pages.is_null() { 0 } else { unsafe { *pages.add(i) } };
+            let shared = w.is_some_and(|w| va as usize >= w.cpu && (va as usize) < w.cpu + w.window);
+            if shared && !streaming::shared_step(va as usize, (page != 0).then_some(page), PoolView::Cpu, &mut told) {
+                continue;
+            }
             if resources::on_card(va as usize, PAGE) {
                 drop(s);
                 if page == 0 {
@@ -418,7 +467,8 @@ unsafe extern "system" fn map_physical_pages_scatter(vas: *const u64, count: u32
             }
         }
     }
-    fire(ev);
+    streaming::serving(PoolView::Cpu, || fire(ev));
+    streaming::tell(told);
     ok as i32
 }
 
@@ -510,6 +560,17 @@ extern "system" fn transfer_memory(dir: u32, bytes: u64) -> i32 {
     1
 }
 
+// XMemVirtualQuery(address, info, length) -> bytes written, as VirtualQuery: our memory is
+// Windows memory, so Windows' own answer is the PC one (XboxBvhBuilder.dll imports it; exe:
+// lane X's ANSWERS.tsv; the shape is VirtualQuery's, inferred from the name, to be validated).
+extern "system" fn virtual_query(addr: usize, info: *mut c_void, len: usize) -> usize {
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn VirtualQuery(addr: usize, info: *mut c_void, len: usize) -> usize;
+    }
+    unsafe { VirtualQuery(addr, info, len) }
+}
+
 macro_rules! export {
     ($name:literal, $f:expr) => {
         host::Export { dll: "xmem.dll", name: $name, addr: $f as *const c_void }
@@ -518,7 +579,7 @@ macro_rules! export {
 
 type SiteFn = unsafe extern "system" fn(usize, usize, usize, usize, usize);
 
-static EXPORTS: [host::Export; 14] = [
+static EXPORTS: [host::Export; 15] = [
     // Patch sites of `sites\mem.patches.txt`, called by host after the original call.
     host::Export { dll: "site", name: "mem_chunk_pop_a", addr: ring::chunk_popped as SiteFn as *const c_void },
     host::Export { dll: "site", name: "mem_chunk_pop_b", addr: ring::chunk_popped as SiteFn as *const c_void },
@@ -534,9 +595,10 @@ static EXPORTS: [host::Export; 14] = [
     export!("XMemMapPhysicalPagesScatter", map_physical_pages_scatter as unsafe extern "system" fn(*const u64, u32, *const u64) -> i32),
     export!("XMemTransferMemory", transfer_memory as extern "system" fn(u32, u64) -> i32),
     export!("XMemVirtualAlloc", virtual_alloc as extern "system" fn(usize, usize, u32, u64, u32) -> usize),
+    export!("XMemVirtualQuery", virtual_query as extern "system" fn(usize, *mut c_void, usize) -> usize),
 ];
 
-/// The console-only imports this crate answers (the 12 of xmem.dll), and its patch sites, for
+/// The console-only imports this crate answers (the 13 of xmem.dll), and its patch sites, for
 /// the binder in `host`.
 pub fn exports() -> host::Exports {
     &EXPORTS
@@ -572,11 +634,11 @@ pub fn on_map(f: fn(&MapEvent)) {
 /// Map `pages` (numbers from XMemAllocatePhysicalPages) at `va`, as the game's own call does.
 /// For `stream` answering CopyPageMappings into the GPU window.
 pub fn map_pages(va: usize, pages: &[u64]) -> bool {
-    map_pages_inner(va, pages.len(), Some(pages))
+    map_as(PoolView::Gpu, va, pages.len(), Some(pages))
 }
 
 pub fn unmap_pages(va: usize, count: usize) {
-    map_pages_inner(va, count, None);
+    map_as(PoolView::Gpu, va, count, None);
 }
 
 /// The section and byte offset showing at `va`, if a page is mapped there.

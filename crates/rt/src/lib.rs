@@ -16,14 +16,22 @@ pub mod builder;
 pub use builder::{BatchedDesc2, Builder, GeometryEntry, Home, INSTANCE_ENTRY};
 
 static CURRENT: AtomicPtr<Mutex<Builder>> = AtomicPtr::new(std::ptr::null_mut());
-static KNOBS: host::Counter = host::Counter::new("rt: console builder knob (64-bit Morton codes) with no PC meaning");
+static KNOBS: host::Counter = host::Counter::new("rt: build option with no Direct3D 12 counterpart (64-bit Morton codes)");
 static SHORT_HOME: host::Counter = host::Counter::new("rt: home shorter than the range a build reads");
 
-/// `bytes` bytes at game GPU address `game`, where the card reads them (`mem`'s home).
+/// `bytes` bytes at game GPU address `game`, where the card reads them (`mem`'s home). A build
+/// is a bind: stream is told of the range first (through gfx, as for a view), so bytes that
+/// arrived in the streaming pool get their card copy before the home is looked up. A home that
+/// is still shorter than the range leaves that geometry empty, and is named in the log, never
+/// silently.
 pub fn mem_home(game: u64, bytes: u64) -> Option<u64> {
+    gfx::tell_buffer_use(game, bytes);
     let h = mem::home(game)?;
     if h.contiguous < bytes {
         SHORT_HOME.hit();
+        if SHORT_HOME.get() <= 16 {
+            host::log!("rt: the home at {game:#x} holds {:#x} of the {bytes:#x} bytes a build reads: that geometry is left empty", h.contiguous);
+        }
         return None;
     }
     Some(h.gpu)
@@ -57,8 +65,8 @@ unsafe fn list(p: *mut c_void) -> ID3D12GraphicsCommandList4 {
     }
 }
 
-// The 7 answers. `this` is the game's storage for the builder object; the console builder writes
-// its first 0x18 bytes and nothing else, so we keep one pointer there and zero the rest.
+// The 7 answers. `this` is the game's storage for the builder object (0x18 bytes, which the game
+// never reads itself): we keep one pointer there and zero the rest.
 
 unsafe extern "system" fn ctor(this: *mut c_void, device: *mut c_void, _no_validation: bool) -> *mut c_void {
     match gfx::real_device5(device) {

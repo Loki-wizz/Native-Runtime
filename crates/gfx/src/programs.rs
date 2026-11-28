@@ -36,7 +36,24 @@ pub(crate) fn skip_missing() -> bool {
 
 /// The converted program for a stage's container (lane D's cache, keyed by the container's HASH).
 fn converted(container: &[u8]) -> Option<std::sync::Arc<[u8]>> {
+    cache_matches_constants();
     shader::cache::dxil_for(container)
+}
+
+/// The converted programs and gfx's binds must agree on constants (lane D): the cache's index
+/// says `constants=real` in its first line when its programs read `cbuffer`s, and gfx binds real
+/// constant buffers only under `VICTORY_REAL_CONSTANTS=1`. A mismatch is a named stop, once.
+fn cache_matches_constants() {
+    static DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    DONE.get_or_init(|| {
+        let index = host::paths::cache_dir().join("shader").join("index.tsv");
+        let first = std::fs::read_to_string(&index).ok().and_then(|t| t.lines().next().map(str::to_string)).unwrap_or_default();
+        let cache_real = first.split(['\t', ' ']).any(|w| w == "constants=real");
+        if cache_real != crate::real_constants() {
+            host::log!("gfx: the shader cache's programs read constants as {} ({}), gfx binds them as {} (VICTORY_REAL_CONSTANTS)", if cache_real { "real constant buffers" } else { "raw views" }, index.display(), if crate::real_constants() { "real constant buffers" } else { "raw views" });
+            host::stop!("gfx: the shader cache and gfx's constant-buffer form disagree (convert again, or set VICTORY_REAL_CONSTANTS to match)");
+        }
+    });
 }
 
 /// A missing program, as the work list writes it.
@@ -260,8 +277,16 @@ fn record(n: u64, progs: &[(&'static str, [u8; 16], usize, &[u8])], refused: Opt
         }
         rows.push(i);
     }
-    // Rewritten at each such pipeline (counts exact if the run stops), and at presents.
-    write_list(&m);
+    // Rewritten at most once a second here, and at presents: rewriting the whole file at every
+    // such pipeline, under this lock, held the game's pipeline threads for over 30 s in the
+    // burst of about 26,000 after the first frame (the card runs' stall). A stop within the
+    // second loses that second's counts.
+    static WRITTEN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut w = WRITTEN.lock().unwrap();
+    if w.is_none_or(|t| t.elapsed().as_secs_f64() >= 1.0) {
+        *w = Some(std::time::Instant::now());
+        write_list(&m);
+    }
     Lacks(rows)
 }
 

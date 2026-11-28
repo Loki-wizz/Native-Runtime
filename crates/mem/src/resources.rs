@@ -135,6 +135,10 @@ pub fn resource_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> Resource
     let (va, len) = (va as usize, (len as usize).div_ceil(PAGE) * PAGE);
     let r = match crate::region_at(va) {
         Some(r) if r.what == "write-only placeholder area" && va + len <= r.base + r.size => r,
+        Some(r) if card_only(r.what) && va + len <= r.base + r.size => {
+            TO_CARD.hit();
+            return ResourceHome::Card;
+        }
         _ => {
             // Whole inside a range already on the card (the graphics heap's one buffer): its home.
             let pieces = PIECES.lock().unwrap();
@@ -274,8 +278,7 @@ fn free_range(va: usize, len: usize) {
 /// `VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=0` is the fallback that leaves it in PC memory.
 /// Homes made over the range before the move would go stale: one stops the run.
 pub(crate) fn graphics_heap_mapped(at: Option<usize>) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("VICTORY_MEM_GRAPHICS_HEAP_ON_CARD").as_deref() != Ok("0")) {
+    if !graphics_heap_goes_to_card() {
         return;
     }
     if crate::card::device0().is_none() {
@@ -332,6 +335,26 @@ pub(crate) fn graphics_heap_refused() -> u64 {
 }
 
 static GRAPHICS_HEAP_REFUSED: host::Counter = host::Counter::new("mem: the graphics heap's one buffer REFUSED by the card, left in PC memory (slow form)");
+/// Whether the graphics heap's card-read parts go onto the card (the default) rather than stay in
+/// PC memory (`VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=0`).
+/// A commit of a class only the card uses. The game makes one resource over each, a depth
+/// target, and the processor never writes it: its making skips the initial-data copy and keeps no
+/// processor pointer (exe: read by lane B, to be validated (B-12)). Its home is that resource,
+/// made on the card; the PC commit only holds the address.
+pub(crate) fn card_only(what: &str) -> bool {
+    what == "graphics read-write commit"
+}
+
+pub(crate) fn graphics_heap_goes_to_card() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MEM_GRAPHICS_HEAP_ON_CARD").as_deref() != Ok("0"))
+}
+
+/// Whether the graphics heap at `base` has moved its card-read parts onto the card.
+pub(crate) fn graphics_heap_moved(base: usize, size: usize) -> bool {
+    GH_DONE.lock().unwrap().contains(&base) && PIECES.lock().unwrap().range(base..base + size).next().is_some()
+}
+
 static GRAPHICS_HEAP_ON_CARD: host::Counter = host::Counter::new("mem: the graphics heap's one buffer moved onto a GPU upload heap");
 
 fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), String> {
@@ -342,6 +365,7 @@ fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), Stri
     }
     // The pages under it now: (address, section, offset), and their bytes.
     crate::watch::moving(va, len);
+    crate::census::opening(va, len);
     let mut ev = Vec::new();
     let carried: Vec<(usize, usize, u64, Vec<u8>)> = {
         let mut s = crate::state();
@@ -372,6 +396,7 @@ fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), Stri
                 BYTES_CARRIED.add((carried.len() * PAGE) as u64);
             }
             crate::watch::moved(va, len);
+            crate::census::remade(va, len);
             Ok((heap, res))
         }
         other => {
@@ -434,6 +459,7 @@ mod probe {
         // A page's bytes written before it is mapped (as DirectStorage would) arrive with the map.
         unsafe { *(crate::page_bytes(pg[0]).unwrap() as *mut u64) = 0xcafe };
         // The game's order: cached, write-combined, the first part, then the tables last.
+        let not_laid_out = crate::pages::NOT_LAID_OUT.get();
         let mut used = 0;
         for i in [3, 2, 0, 1] {
             let (at, len, _) = parts[i];
@@ -448,6 +474,7 @@ mod probe {
         assert_eq!(h.contiguous, 40 * M as u64, "one card buffer from the tables part to the end");
         assert_eq!(unsafe { h.resource.GetDesc() }.Width, 40 * M as u64);
         assert!(!on_card(gh, 8 * M), "the descriptor slots below it stay PC memory");
+        assert_eq!(crate::pages::NOT_LAID_OUT.get(), not_laid_out, "a moved heap's PC-memory part needs no layout (none refused)");
         assert_eq!(unsafe { *((gh + 32 * M + 8) as *const u64) }, 0, "a fresh page");
         assert_eq!(unsafe { *((gh + 32 * M) as *const u64) }, 0xcafe, "the first page mapped (cached part) carries its bytes");
         assert_eq!(crate::home((gh + 8 * M + 8) as u64).map(|x| x.offset), Some(8));

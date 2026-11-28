@@ -120,6 +120,25 @@ pub fn structure_with(code: &[Inst], w64: bool, seeds: u32, merge: std::collecti
     }
 }
 
+/// A wave64 program structured and checked as it runs on a 32-wide card: the console's
+/// 64-lane wave against the tree run as two independent 32-thread waves (each PC wave's votes
+/// and ballots see only its own threads). Ok means the 32-wide form is the console's.
+pub fn structure_pc32(code: &[Inst], seeds: u32) -> Result<Structured, Refusal> {
+    match check::check_in(code, true, seeds, Default::default(), 32) {
+        Ok((t, _)) => Ok(t),
+        Err(e) => {
+            let at = e.split("(at ").nth(1).and_then(|x| u32::from_str_radix(x.trim_start_matches("0x").trim_end_matches(')'), 16).ok()).unwrap_or(0);
+            Err(Refusal { why: e, at })
+        }
+    }
+}
+
+/// A structured program's tree checked again as PC waves of `group` threads against the
+/// console's wave (votes, ballots and wave scc see only their own group).
+pub fn regrouped(st: &Structured, code: &[Inst], w64: bool, seeds: u32, group: u32) -> Result<(), String> {
+    check::recheck(&mut st.clone(), code, w64, seeds, group).map(|_| ())
+}
+
 /// The first and last instruction offset a node covers.
 pub fn span(n: &Node, code: &[Inst]) -> Option<(u32, u32)> {
     let mut lo = u32::MAX;

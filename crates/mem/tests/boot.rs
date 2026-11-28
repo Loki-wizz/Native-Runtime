@@ -134,7 +134,12 @@ fn the_boot_sequence_is_answered_without_a_stop() {
     let (lo, hi) = mem::WINDOW;
     assert!(v("wo") >= lo && v("wo") + size("wo") <= hi && v("wo") % (2 << 20) == 0, "write-only pool at {:#x}", v("wo"));
     assert_eq!(kind("cpu"), mem::Kind::ProcessorOnly);
-    assert_eq!(kind("gpu"), mem::Kind::StaticAsset);
+    // One view of the pool by default: the GPU window is the processor window.
+    let one = std::env::var("VICTORY_MEM_ONE_POOL_WINDOW").as_deref() != Ok("0");
+    assert_eq!(v("gpu") == v("cpu"), one);
+    if !one {
+        assert_eq!(kind("gpu"), mem::Kind::StaticAsset);
+    }
     assert_eq!(kind("coh0"), mem::Kind::CardResults);
     assert_eq!(kind("wo"), mem::Kind::PerFrame);
     assert_eq!(kind("lin"), mem::Kind::StaticAsset);
@@ -162,8 +167,25 @@ fn the_boot_sequence_is_answered_without_a_stop() {
         assert!(!ev.iter().any(|e| matches!(e, Mapped { view: Gpu, .. })));
     }
     let sp = &n.pages["sp"];
+    if one {
+        use mem::{PoolEvent::*, PoolView::*};
+        // The GPU view maps the page the processor view shows at tile 3: stream hears it, nothing moves.
+        let shown = mem::page_at(cpu + 3 * PAGE);
+        assert!(mem::map_pages(v("gpu") + 3 * PAGE, &sp[4..5]));
+        assert!(POOL_EVENTS.lock().unwrap().contains(&Mapped { view: Gpu, tile: 3, pages: vec![4] }));
+        assert_eq!(mem::page_at(cpu + 3 * PAGE), shown);
+        // Its unmap is kept while the processor view still maps the tile.
+        mem::unmap_pages(v("gpu") + 3 * PAGE, 1);
+        assert!(POOL_EVENTS.lock().unwrap().contains(&Unmapped { view: Gpu, tile: 3, n: 1 }));
+        assert_eq!(mem::page_at(cpu + 3 * PAGE), shown);
+    }
     assert!(mem::map_pages(v("gpu") + 3 * PAGE, &sp[5..7]));
-    assert!(POOL_EVENTS.lock().unwrap().contains(&mem::PoolEvent::Mapped { view: mem::PoolView::Gpu, tile: 3, pages: vec![5, 6] }));
+    {
+        let ev = POOL_EVENTS.lock().unwrap();
+        let gpu: Vec<_> = ev.iter().filter_map(|e| if let mem::PoolEvent::Mapped { view: mem::PoolView::Gpu, tile, pages } = e { Some((*tile, pages.clone())) } else { None }).collect();
+        // One event for the run with two windows, one per page through the shared window.
+        assert!(gpu.contains(&(3, vec![5, 6])) || (gpu.contains(&(3, vec![5])) && gpu.contains(&(4, vec![6]))), "{gpu:?}");
+    }
     assert_eq!(mem::pool_page(sp[42]), Some(42));
     assert_eq!(mem::pool_page_number(42), Some(sp[42]));
     assert_eq!(mem::pool_page_number(w.pages), None, "past the pool");
