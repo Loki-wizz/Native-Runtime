@@ -161,9 +161,10 @@ enum Handoff {
     /// Nothing: LDS as the group found it. WARP gives zeros; a card need not (groupshared
     /// memory is not cleared), so this draws whatever was left there.
     Nothing,
-    /// The corners, written only after a long chain of dependent integer multiplies the compiler
-    /// cannot drop (its result picks the corner at the end): wave 1 reads before the write lands
-    /// unless the barrier makes it wait.
+    /// The corners, written only after a long chain of dependent integer squares the compiler
+    /// cannot drop or fold (its result picks the corner at the end): wave 1 reads before the write
+    /// lands unless the barrier makes it wait. (A first form, multiplies by one constant, folded
+    /// to one multiply: it passed on the card with no group wait, 2026-11-28.)
     Delayed,
 }
 
@@ -188,7 +189,10 @@ fn handoff(what: Handoff) -> HostShader {
     if what == Handoff::Delayed {
         w.push(0x7E14_0301); // v_mov_b32 v10, v1
         for _ in 0..DELAY {
-            w.extend([0xD569_000A, 0x0001_FF0A, 0x9E37_79B1]); // v_mul_lo_u32 v10, v10, 0x9e3779b1
+            // (a square, then the lane number mixed in: no compiler folds the chain, as it
+            // folds repeated multiplies by one constant into a single multiply)
+            w.extend([0xD569_000A, 0x0002_150A]); // v_mul_lo_u32 v10, v10, v10
+            w.push(0x3A14_1501); // v_xor_b32 v10, v1, v10
         }
         w.extend([
             0x7E18_02FF, 100.0f32.to_bits(), // v_mov_b32 v12, 100.0
@@ -539,6 +543,33 @@ fn a_mesh_programs_compute_twin_stores_its_outputs() {
         assert_eq!(&d[at..at + 4], &[x.to_bits(), y.to_bits(), 0.5f32.to_bits(), 1.0f32.to_bits()], "vertex {i}");
         let p = (prims + 16 * i) as usize / 4;
         assert_eq!(&d[p..p + 4], &[0, 1, 2, 0], "primitive {i}");
+    }
+}
+
+/// (lane G) A primitive naming a vertex past the vertices the program writes (64 lanes, 64
+/// vertices) is culled, its indices (0, 0, 0): the index buffer never names a vertex past the output
+/// count, whatever the program's data. (61, 62, 63) stays, (62, 63, 64) is culled; the compute
+/// twin stores what the mesh program emits. On WARP.
+#[test]
+fn a_primitive_naming_a_vertex_past_the_outputs_is_culled() {
+    use super::host::{Dispatch, Root};
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(true).unwrap();
+    // (the twin's fourth dword: 1 for a culled primitive)
+    for (first, want) in [(61u32, [61u32, 62, 63, 0]), (62, [0, 0, 0, 1])] {
+        let mut w = vec![0xD765_0001, 0x0001_00C1, 0xD766_0001, 0x0002_02C1];
+        w.extend(corner_code());
+        w.extend(tail(first));
+        let twin = with_mesh_twin(|| mesh(&w, 64, 0));
+        let (root, pso) = host.compute_pipeline(&twin).unwrap();
+        let prims = 16 + 64 * 16;
+        let out = host
+            .dispatch(&root, &pso, &Dispatch { roots: vec![(0, Root::Constants(vec![0])), (1, Root::Uav((prims + 64 * 16) / 4))], views: &[], samplers: &[], groups: [1, 1, 1] })
+            .unwrap();
+        for i in 0..64u32 {
+            let p = (prims + 16 * i) as usize / 4;
+            assert_eq!(&out[0][p..p + 4], &want, "first {first}: primitive {i}");
+        }
     }
 }
 
@@ -976,7 +1007,9 @@ fn mesh_dxil_by_console_instruction() {
             });
         }
     });
-    let t = total.into_inner().unwrap();
+    let mut t = total.into_inner().unwrap();
+    let after = t.remove("(after clean-up)").unwrap_or_default();
+    eprintln!("after clean-up: {} DXIL in {} programs", after.1, after.0);
     let (n_all, m_all): (usize, usize) = t.values().fold((0, 0), |a, x| (a.0 + x.0, a.1 + x.1));
     eprintln!("programs {} (translated {}); console instructions {n_all}; DXIL made {m_all} ({:.2} per console instruction)", files.len(), ok.into_inner(), m_all as f64 / n_all.max(1) as f64);
     let mut v: Vec<_> = t.into_iter().collect();
@@ -1011,4 +1044,22 @@ fn card_a_delayed_lds_hand_off_waits_at_the_barrier() {
     let got = lit_on(&handoff(Handoff::Delayed), false);
     eprintln!("CARD: delayed LDS hand-off (VICTORY_GROUP_SYNC {}): {got:?} texels, the console's {want}", super::group_sync());
     assert_eq!(got, Ok(want));
+}
+
+/// `VICTORY_MESH_BARRIERS=1`: the barriers (dx.op.barrier and their modes) in the delayed
+/// hand-off's DXIL at this run's `VICTORY_GROUP_SYNC`, with the instruction before each.
+#[test]
+fn delayed_hand_off_barriers() {
+    if std::env::var_os("VICTORY_MESH_BARRIERS").is_none() {
+        return;
+    }
+    let ms = handoff(Handoff::Delayed);
+    let dis = ::shader::dxc::Dxc::new().unwrap().disassemble(&ms.dxil).unwrap();
+    let lines: Vec<&str> = dis.lines().collect();
+    let muls = lines.iter().filter(|l| l.contains(" mul i32 ")).count();
+    let xors = lines.iter().filter(|l| l.contains(" xor i32 ")).count();
+    eprintln!("GROUP_SYNC {}: {muls} i32 multiplies, {xors} xors", super::group_sync());
+    for (k, l) in lines.iter().enumerate().filter(|(_, l)| l.contains("@dx.op.barrier(i32 80")) {
+        eprintln!("  {}\n    <- {}", l.trim(), lines[k.saturating_sub(1)].trim());
+    }
 }

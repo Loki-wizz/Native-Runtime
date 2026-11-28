@@ -32,8 +32,10 @@ macro_rules! gap {
 
 mod budget;
 mod card;
+mod contract;
 mod homes;
 pub mod ledger;
+pub mod residency;
 mod honest;
 mod pages;
 mod residue;
@@ -45,7 +47,7 @@ mod watch;
 
 pub use budget::set_streamed;
 pub use card::{attach_device, write_only_heaps, WINDOW};
-pub use homes::{buffer_homes, on_homes_changed, registered_covering, clear_home, clear_outer_home, gpu_address, gpu_at, home, home_covering, home_for, set_home, set_outer_home, set_outer_home_filled, set_outer_homes_filled, set_release_later, slow_line, Access, GpuHome};
+pub use homes::{buffer_homes, card_reads, on_homes_changed, registered_covering, clear_home, clear_outer_home, gpu_address, gpu_at, home, home_covering, home_for, set_home, set_outer_home, set_outer_home_filled, set_outer_homes_filled, set_release_later, slow_line, Access, GpuHome, Use};
 pub use pages::{MapEvent, PAGE};
 pub use resources::{buffer_made, resource_made, resource_released, resource_spans, ResourceHome, Span};
 pub use residue::graphics_page_sent;
@@ -389,6 +391,10 @@ pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, f
         return 0;
     }
     host::log!("mem: {} {} MiB at {base:#x}: kind {}, {:?} (type {ty:#x} flags {flags:#x} protect {protect:#x}) from {from:#x}", c.what, size >> 20, c.kind as u8, c.home);
+    if contract::due("XMemVirtualAlloc", from) {
+        contract::check("1.9 a region on 64 KiB", from, "base and size multiples of 64 KiB (X-555)", base % PAGE == 0 && size % PAGE == 0, || format!("{} at {base:#x}, {size:#x} bytes", c.what));
+        contract::check("5.3 below 4 GiB", from, "flag bit 2: the region below 4 GiB (B-01.16)", flags & FLAG_32BIT == 0 || base + size <= 1 << 32, || format!("{} at {base:#x}", c.what));
+    }
     state().record(Region { base, size, ty, flags, protect, kind: c.kind, home: c.home, what: c.what });
     streaming::region_made(c.what, base, size);
     census::region(c.what, base, size);
@@ -400,6 +406,13 @@ pub(crate) unsafe extern "system" fn allocate_physical_pages(flags: u64, count: 
     let got = state().pages.alloc(flags, n);
     match got {
         Some(v) => {
+            if contract::on() {
+                let site = caller();
+                if contract::due("XMemAllocatePhysicalPages", site) {
+                    let bad = v.iter().find(|&&x| x & 0xf != 0 || x >= 1 << 25);
+                    contract::check("1.4 page values in the 21-bit field", site, "multiples of 16 below 2^25 (X-76)", bad.is_none(), || format!("page {:#x}", bad.unwrap()));
+                }
+            }
             if let Some(&first) = v.first() {
                 streaming::pages_made(flags, page_of(first).unwrap().0, n);
             }
@@ -423,10 +436,28 @@ unsafe extern "system" fn free_physical_pages(count: u64, pages: *const u64) -> 
     1
 }
 
+/// Contracts 1.1 and 1.9 at a map: each address on a 64 KiB page inside a region of ours, each
+/// page one of ours or 0 (an unmap). First calls per site only (`contract`).
+fn check_maps(call: &'static str, site: usize, vas: &mut dyn Iterator<Item = usize>, pages: Option<&[u64]>) {
+    if !contract::due(call, site) {
+        return;
+    }
+    let vas: Vec<usize> = vas.collect();
+    let off = vas.iter().find(|&&v| v % PAGE != 0);
+    contract::check("1.9 a map on a 64 KiB page", site, "every address a multiple of 64 KiB", off.is_none(), || format!("{call} at {:#x}", off.unwrap()));
+    let outside = vas.iter().find(|&&v| region_at(v).is_none());
+    contract::check("1.1 a map inside a region of ours", site, "every address in a region the game made", outside.is_none(), || format!("{call} at {:#x}, in no region", outside.unwrap()));
+    let stranger = pages.and_then(|p| p.iter().find(|&&x| x != 0 && page_of(x).is_none()).copied());
+    contract::check("1.1 a page of ours", site, "every page one XMemAllocatePhysicalPages gave, or 0", stranger.is_none(), || format!("{call} page {:#x}", stranger.unwrap()));
+}
+
 /// Map (or with `pages` null, unmap) `count` pages at `va`.
 unsafe extern "system" fn map_physical_pages(va: usize, count: u64, pages: *const u64) -> usize {
     MAP_CALLS.hit();
     let p = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, count as usize) });
+    if contract::on() {
+        check_maps("XMemMapPhysicalPages", caller(), &mut (0..count as usize).map(|i| va + i * PAGE), p);
+    }
     if map_as(PoolView::Cpu, va, count as usize, p) { va } else { 0 }
 }
 
@@ -509,6 +540,10 @@ fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
 unsafe extern "system" fn map_physical_pages_scatter(vas: *const u64, count: usize, pages: *const u64) -> i32 {
     SCATTER_CALLS.hit();
     let vas = unsafe { std::slice::from_raw_parts(vas, count) };
+    if contract::on() {
+        let p = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, count) });
+        check_maps("XMemMapPhysicalPagesScatter", caller(), &mut vas.iter().map(|&v| v as usize), p);
+    }
     let mut ev = Vec::new();
     let mut ok = true;
     let mut told = Vec::new();
@@ -601,15 +636,49 @@ fn status() -> MEMORYSTATUSEX {
     m
 }
 
-/// Answered with this PC's figures: +0 total physical, +8 physical in use, +0x10 commit limit,
-/// +0x18 commit in use (the pairs the callers subtract, exe: B-01.7). The rest stays as the caller
-/// zeroed it: its meaning is not read.
+/// XMEM_WORKING_SET_STATISTICS (kit xmem.h), 0x78 bytes: the game hands a zeroed buffer of
+/// that size (exe: X-422).
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct WorkingSet {
+    pub(crate) game_limit: u64,
+    pub(crate) game_used: u64,
+    pub(crate) tools_limit: u64,
+    pub(crate) tools_used: u64,
+    pub(crate) stack_used: u32,
+    pub(crate) physical_pages: u32,
+    pub(crate) gpu_optimal: [u64; 4],
+    pub(crate) kernel_pool_used: u32,
+    pub(crate) kernel_pool_limit: u32,
+    pub(crate) direct_storage_used: u32,
+    pub(crate) frame_preserve: u32,
+    pub(crate) game_used_peak: u64,
+    pub(crate) page_tables: [u32; 2],
+    pub(crate) reserved: [u64; 2],
+}
+
+/// The kernel pool's limit we answer: fixed, so the game's headroom test (16 MiB, X-422) passes.
+const KERNEL_POOL_LIMIT: u32 = 256 << 20;
+
+/// Each field by the kit's meaning, from this PC: the game's limit and use are physical memory
+/// (B-01.7: the device-removed handler wants 100 MiB free); there is no tools partition (0 of 0:
+/// the tools-to-system transfer FUN_142215fd0 asks is 0 bytes, X-422); the kernel pool a fixed
+/// limit with nothing used; the physical page count and the peak are ours.
 unsafe extern "system" fn working_set_statistics(selector: u32, out: *mut u64) -> i32 {
+    static PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let m = status();
-    let v = [m.ullTotalPhys, m.ullTotalPhys - m.ullAvailPhys, m.ullTotalPageFile, m.ullTotalPageFile - m.ullAvailPageFile];
-    unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), out, 4) };
+    let used = m.ullTotalPhys - m.ullAvailPhys;
+    let ws = WorkingSet {
+        game_limit: m.ullTotalPhys,
+        game_used: used,
+        physical_pages: state().pages.allocated() as u32,
+        kernel_pool_limit: KERNEL_POOL_LIMIT,
+        game_used_peak: PEAK.fetch_max(used, Ordering::Relaxed).max(used),
+        ..Default::default()
+    };
+    unsafe { std::ptr::write_unaligned(out as *mut WorkingSet, ws) };
     if QUESTIONS.hit() <= 16 {
-        host::log!("mem: XMemGetWorkingSetStatistics({selector:#x}) from {:#x}: physical {} of {} MiB in use, commit {} of {} MiB", caller(), v[1] >> 20, v[0] >> 20, v[3] >> 20, v[2] >> 20);
+        host::log!("mem: XMemGetWorkingSetStatistics({selector:#x}) from {:#x}: physical {} of {} MiB in use, no tools partition", caller(), used >> 20, m.ullTotalPhys >> 20);
     }
     1
 }

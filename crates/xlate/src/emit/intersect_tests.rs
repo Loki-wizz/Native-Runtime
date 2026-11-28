@@ -1185,6 +1185,82 @@ fn a_raw_twin_is_read_at_the_slot_the_remap_tables_second_run_gives() {
     }
 }
 
+/// (lane G, with lane C's gfx 11fff0e) A raw view of a title descriptor reads at the title's
+/// address although the PC's view starts on the 16-byte line below: every byte offset adds the
+/// view's remainder, read from `t<SLOT_REMAINDERS>` at the host slot the remap gives. The view
+/// picked here starts 0, 4, 8 and 12 bytes early; the store's view 0. WARP only (never the card).
+#[test]
+fn a_raw_views_reads_add_its_remainder() {
+    use super::{SLOT_REMAINDERS, SLOT_REMAP, SLOT_REMAP_BYTES, SLOT_STRIDES, SLOT_STRIDES_COUNT};
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x8F06_8500, // s_lshl_b32 s6, s0, 5
+        0xF408_0202,
+        0x0C00_0000, // s_load_dwordx4 s[8:11], s[4:5], s6     (the picked view)
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20  (the UAV, slot 1)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_0000,
+        0x8002_0100, // buffer_load_dword v1, off, s[8:11], 0
+        0xBF8C_0000, // s_waitcnt (all)
+        0x342A_0082, // v_lshlrev_b32 v21, 2, v0
+        0xE070_1000,
+        0x8003_0115, // buffer_store_dword v1, v21, s[12:15], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let was = super::shader::TEST_SLOT_REMAP.replace(true);
+    let rem_was = super::shader::TEST_REMAINDERS.replace(true);
+    let made = build_compute_shader(&native(&words));
+    super::shader::TEST_REMAINDERS.set(rem_was);
+    super::shader::TEST_SLOT_REMAP.set(was);
+    let shader = made.expect("the program lowers").0;
+    assert!(shader.root_srvs.contains(&SLOT_REMAINDERS) && shader.root_srvs.contains(&SLOT_STRIDES), "{:?}", shader.root_srvs);
+    // Index 7 is host slot 0 (the data), the UAV's index 1 host slot 1.
+    let mut table = vec![0u32; SLOT_REMAP_BYTES as usize / 4];
+    table[(SLOT_REMAP / 4 + 7) as usize] = 0;
+    table[(SLOT_REMAP / 4 + 1) as usize] = 1;
+    let data = [0xD000_0000u32, 0xD000_0001, 0xD000_0002, 0xD000_0003, 0xD000_0004];
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(true) else {
+        eprintln!("no SM 6.6 WARP device; skipped");
+        return;
+    };
+    let (root, pso) = host
+        .compute_pipeline(&shader)
+        .unwrap_or_else(|e| panic!("compute_pipeline failed: {e}"));
+    for rem in [0u32, 4, 8, 12] {
+        let mut constants = vec![0; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            if (u.root, u.slot, u.dword) == (RootType::Constants, 0, 0) {
+                constants[u.index as usize] = 7;
+            }
+        }
+        let mut rems = vec![0u32; SLOT_STRIDES_COUNT as usize];
+        rems[0] = rem;
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    // (root views by register: t244, then t255)
+                    roots: vec![
+                        (0, Root::Constants(constants)),
+                        (1, Root::View { srv: true, data: rems }),
+                        (2, Root::View { srv: true, data: table.clone() }),
+                    ],
+                    views: &[View::Buffer { data: &data, stride: Stride::Raw }, View::RawUav(THREADS)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+        assert_eq!(out[0][0], data[rem as usize / 4], "a view {rem} bytes early");
+        assert!(out[0].iter().take(THREADS as usize).all(|&x| x == out[0][0]), "every lane's store at its own place");
+    }
+}
+
 /// `VICTORY_COUNT_UNMADE` (guards lane, ZERO-AUDIT M1): a pick whose remap entry is the null
 /// slot (the table's last entry says which), or carries `UNMADE_BIT`, adds 1 to the root UAV
 /// `u<SLOT_UNMADE>`; a pick of a made slot adds 0, and the flagged one still reads its slot.
@@ -1505,6 +1581,168 @@ fn an_uncapped_step_counter_gets_the_titles_cap_and_its_count() {
     assert!(!plain.root_uavs.contains(&super::SLOT_BVH_CENSUS));
 }
 
+/// (lane G) No access through a title root view leaves the bytes behind its address
+/// (`USER_ROOT_LIMIT`): 32 threads load the dword at byte 128 + 4 x id of a root UAV and store it
+/// at byte 4 x id. With 256 bytes behind the view every load and store runs; with 192 the loads
+/// past byte 192 read 0 (threads 16 up store 0); with 0 nothing is read or written (the view
+/// keeps what it held). The buffer is larger than every limit, so a missing bound would show as
+/// the old words. WARP only (never the card).
+#[test]
+fn a_root_views_accesses_stay_within_the_bytes_behind_it_on_warp() {
+    use super::USER_ROOT_LIMIT;
+    let words: [u32; 14] = [
+        0xBE88_0300, // s_mov_b32 s8, s0
+        0xBE89_0301, // s_mov_b32 s9, s1
+        0xBE8A_03C1, // s_mov_b32 s10, -1
+        0xBE8B_03FF,
+        0x1101_4FAC, // s_mov_b32 s11, 0x11014fac
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xE030_1080,
+        0x8002_0201, // buffer_load_dword v2, v1, s[8:11], 0 offen offset:128
+        0xBF8C_0000, // s_waitcnt (all)
+        0xE070_1000,
+        0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        0xBF8C_0000, // s_waitcnt (all)
+        0xBF81_0000, // s_endpgm
+        0xBF81_0000,
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![RootParam { root: RootType::Descriptor, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 0, slot: 0 }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 1,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo { rsrc2: 2 << 1, threads: [THREADS, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let shader = build_compute_shader(&native).expect("the program lowers").0;
+    assert!(
+        shader.user_data.iter().any(|u| u.root == RootType::Other(USER_ROOT_LIMIT) && u.slot == 0),
+        "the view's limit is asked for: {:?}",
+        shader.user_data
+    );
+    let Ok(host) = Host::new(true) else {
+        eprintln!("no SM 6.6 WARP device; not run");
+        return;
+    };
+    let (root, pso) = host.compute_pipeline(&shader).unwrap_or_else(|e| panic!("WARP: compute_pipeline failed: {e}"));
+    let held: Vec<u32> = (0..128).map(|k| 1000 + k).collect();
+    for limit in [256u32, 192, 0] {
+        let mut constants = vec![0; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            if u.root == RootType::Other(USER_ROOT_LIMIT) {
+                constants[u.index as usize] = limit;
+            }
+        }
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(constants)), (1, Root::UavData(held.clone()))],
+                    views: &[],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("WARP: dispatch failed: {e}"));
+        let want: Vec<u32> = (0..THREADS)
+            .map(|t| match limit {
+                0 => 1000 + t,
+                _ if 128 + 4 * t + 4 <= limit => 1032 + t,
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(&out[0][..THREADS as usize], &want[..], "{limit} bytes behind the view");
+        assert_eq!(&out[0][THREADS as usize..], &held[THREADS as usize..], "{limit}: nothing past the stores");
+    }
+}
+
+/// (lane G) A title root constant buffer is read within the bytes behind it, as a real CBV and
+/// read as a root SRV (renderer port 5): `s_buffer_load_dword` at a byte the user data gives,
+/// from a view holding 512 bytes whose limit says 256; byte 16 reads its word, byte 300 reads 0
+/// (not the word there). WARP only (never the card).
+#[test]
+fn a_root_constant_buffer_is_read_within_the_bytes_behind_it_on_warp() {
+    use super::USER_ROOT_LIMIT;
+    let words: [u32; 18] = [
+        0xBE88_0300, // s_mov_b32 s8, s0
+        0xBE89_0301, // s_mov_b32 s9, s1
+        0xBE8A_03C1, // s_mov_b32 s10, -1
+        0xBE8B_03FF,
+        0x1101_4FAC, // s_mov_b32 s11, 0x11014fac
+        0xBE8C_0302, // s_mov_b32 s12, s2
+        0xBE8D_0303, // s_mov_b32 s13, s3
+        0xBE8E_03C1, // s_mov_b32 s14, -1
+        0xBE8F_03FF,
+        0x1101_4FAC, // s_mov_b32 s15, 0x11014fac
+        0xF420_0404,
+        0x0800_0000, // s_buffer_load_dword s16, s[8:11], s4
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E02_0210, // v_mov_b32 v1, s16
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+        0xE070_1000,
+        0x8003_0102, // buffer_store_dword v1, v2, s[12:15], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let root = |slot: u8, user: u8| RootParam { root: RootType::Descriptor, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: user, slot };
+    let used = |kind, slot: u8, user: u8, stride| UsedResource { kind, root: RootType::Descriptor, table_offset_dwords: 0, lower_bound: 0, stride, dwords: 4, user_data: user, slot };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![
+            root(0, 0),
+            root(1, 2),
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 2 },
+        ],
+        used: vec![used(ResourceType::Cbv, 0, 0, 0), used(ResourceType::Uav, 1, 2, 1)],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [THREADS, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let held: Vec<u32> = (0..128).map(|k| 500 + k).collect();
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for port5 in [false, true] {
+        let was = super::shader::CONSTANTS_RAW_HERE.replace(Some(port5));
+        let made = build_compute_shader(&native);
+        super::shader::CONSTANTS_RAW_HERE.set(was);
+        let shader = made.expect("the program lowers").0;
+        assert!(shader.user_data.iter().any(|u| u.root == RootType::Other(USER_ROOT_LIMIT) && u.slot == 0), "port 5 {port5}: {:?}", shader.user_data);
+        let Ok(host) = Host::new(true) else {
+            eprintln!("no SM 6.6 WARP device; not run");
+            return;
+        };
+        let (rs, pso) = host.compute_pipeline(&shader).unwrap_or_else(|e| panic!("WARP: compute_pipeline failed: {e}"));
+        for (at, want) in [(16u32, 504u32), (300, 0)] {
+            let mut constants = vec![0; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                constants[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Other(USER_ROOT_LIMIT), 0) => 256,
+                    (RootType::Other(USER_ROOT_LIMIT), 1) => 4 * THREADS,
+                    (RootType::Constants, 2) => at,
+                    _ => 0,
+                };
+            }
+            // (root views by register then kind: b0, then u1)
+            let view = if port5 { Root::View { srv: true, data: held.clone() } } else { Root::View { srv: false, data: held.clone() } };
+            let out = host
+                .dispatch(&rs, &pso, &Dispatch { roots: vec![(0, Root::Constants(constants)), (1, view), (2, Root::Uav(THREADS))], views: &[], samplers: &[], groups: [1, 1, 1] })
+                .unwrap_or_else(|e| panic!("WARP: dispatch failed: {e}"));
+            assert_eq!(out[0][0], want, "port 5 {port5}: byte {at}");
+        }
+    }
+}
+
 /// `VICTORY_PAGE_MARKS_ROOT=1`: stores through a root UAV of the title's mark the 64 KiB pages
 /// they reach in `u<SLOT_PAGE_MARKS>`, from the title address the host gives for the view's byte
 /// 0 (`USER_ROOT_MARK`), and the shader says all its root-UAV stores are marked
@@ -1513,7 +1751,7 @@ fn an_uncapped_step_counter_gets_the_titles_cap_and_its_count() {
 /// is marked and the flag is absent. WARP only (never the card).
 #[test]
 fn stores_through_a_root_uav_mark_their_pages_on_warp() {
-    use super::{PAGE_MARK_BYTES, PAGE_MARKS_ROOT_FLAG, SLOT_PAGE_MARKS, USER_ROOT_MARK, USER_VIEW_BIAS};
+    use super::{PAGE_MARK_BYTES, PAGE_MARKS_ROOT_FLAG, SLOT_PAGE_MARKS, USER_ROOT_LIMIT, USER_ROOT_MARK, USER_VIEW_BIAS};
     let words: [u32; 9] = [
         0xBE88_0300, // s_mov_b32 s8, s0
         0xBE89_0301, // s_mov_b32 s9, s1
@@ -1580,6 +1818,8 @@ fn stores_through_a_root_uav_mark_their_pages_on_warp() {
             (RootType::Other(USER_VIEW_BIAS), 0, 0) => 0,
             (RootType::Other(k), 0, 0) if k == USER_ROOT_MARK => title as u32,
             (RootType::Other(k), 0, 0) if k == USER_ROOT_MARK + 1 => (title >> 32) as u32,
+            // (the whole view: the root UAV's bytes)
+            (RootType::Other(USER_ROOT_LIMIT), 0, 0) => 4 * THREADS,
             _ => 0,
         };
     }

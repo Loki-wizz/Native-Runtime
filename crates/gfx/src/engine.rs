@@ -16,6 +16,8 @@
 //!   parameter index), immediate samplers as static samplers s<n> in space 0 (the stage's
 //!   visibility), and both heaps indexed directly.
 
+pub(crate) mod contract;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::Interface;
@@ -107,11 +109,97 @@ pub(crate) enum UserKind {
     /// Lane D's USER_DISPATCH_THREADS (0x10f): `in_param` 0..2 the thread counts of a DispatchX
     /// in threads (X-699), u32::MAX for any other dispatch (all run).
     DispatchThreads,
+    /// Lane G's USER_ROOT_LIMIT (0x110): the bytes behind the root view at title root parameter
+    /// `param`, to the end of its home (0: none; the view is then the sink buffer).
+    RootLimit,
+}
+
+/// What a program reads through one binding (a `view` line, lanes D and G): the contract check's
+/// expectation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Expect {
+    /// The title root parameter (a table's, or the root view's own number).
+    pub param: u8,
+    pub entry: Entry,
+    pub access: Access,
+    /// Direct3D 12's view dimension for a texture (2 tex1d .. 10 cubearray), else 1 (a buffer).
+    pub dim: u32,
+    pub form: Form,
+    /// Bytes an element (0: unknown or raw).
+    pub elem: u32,
+    /// The most bytes from the view's start the program touches, where static (0: not static).
+    pub reach: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Entry {
+    /// Index in the parameter's descriptor table.
+    Table(u32),
+    Root,
+    /// Picked from the heap by a value in data.
+    Heap,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Access {
+    Srv,
+    Uav,
+    Cbv,
+}
+
+/// A buffer's form (Texture for a texture).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Form {
+    Raw,
+    Typed,
+    Structured,
+    Texture,
+}
+
+fn expect(w: &[&str], line: &str) -> Result<Expect, String> {
+    let bad = || format!("bad line {line:?}");
+    let n = |i: usize| w.get(i).and_then(|x| x.parse::<u32>().ok()).ok_or_else(bad);
+    let entry = match w.get(2).copied() {
+        Some("root") => Entry::Root,
+        Some("heap") => Entry::Heap,
+        _ => Entry::Table(n(2)?),
+    };
+    let access = match w.get(3).copied() {
+        Some("srv") => Access::Srv,
+        Some("uav") => Access::Uav,
+        Some("cbv") => Access::Cbv,
+        _ => return Err(bad()),
+    };
+    let (form, dim) = match w.get(4).copied() {
+        Some("raw") => (Form::Raw, 1),
+        Some("typed") => (Form::Typed, 1),
+        Some("structured") => (Form::Structured, 1),
+        Some(t) => (Form::Texture, match t {
+            "tex1d" => 2,
+            "tex1darray" => 3,
+            "tex2d" => 4,
+            "tex2darray" => 5,
+            "tex2dms" => 6,
+            "tex2dmsarray" => 7,
+            "tex3d" => 8,
+            "cube" => 9,
+            "cubearray" => 10,
+            _ => return Err(bad()),
+        }),
+        None => return Err(bad()),
+    };
+    Ok(Expect { param: n(1)? as u8, entry, access, dim, form, elem: n(5)?, reach: n(6)? })
 }
 
 /// A program's `.bind`.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub(crate) struct Bind {
+    /// The program's container digest (its cache key), for the contract check's lines.
+    pub key: String,
+    /// What the program reads through each binding (`view` lines; empty in caches before them).
+    pub expects: Vec<Expect>,
+    /// Descriptor tables' reachable entries (`table <param> <count>`; 0 unknown).
+    pub tables: Vec<(u8, u32)>,
     pub stage: String,
     pub user_dwords: u32,
     pub user: Vec<User>,
@@ -127,6 +215,10 @@ pub(crate) struct Bind {
 pub(crate) const SLOT_TABLE: u8 = 255;
 /// Native ray tracing's registry's root SRV register (the engine's SLOT_RT_TABLE; rt's table).
 pub(crate) const RT_TABLE: u8 = 249;
+/// The remainder table's root SRV register (t244 space 1; xlate holds 245..=255): one u32 per host slot, the 0, 4, 8 or
+/// 12 bytes a raw view's start was moved down to its 16-byte line by (the PC takes raw views only
+/// from a 16-byte line); a program adds it to its offsets in that view (lane G).
+pub(crate) const REMAINDERS: u8 = 244;
 
 pub(crate) fn parse(text: &str) -> Result<Bind, String> {
     let mut b = Bind::default();
@@ -155,6 +247,7 @@ pub(crate) fn parse(text: &str) -> Result<Bind, String> {
                     Some("Other(270)") => UserKind::Fp16Targets,
                     Some("Other(271)") => UserKind::DispatchThreads,
                     Some("Other(256)") => UserKind::MemoryBase,
+                    Some("Other(272)") => UserKind::RootLimit,
                     other => return Err(format!("user data of kind {other:?}")),
                 };
                 b.user.push(User { dword: n(1)?, param: n(2)? as u8, kind, in_param: n(4)? });
@@ -176,6 +269,8 @@ pub(crate) fn parse(text: &str) -> Result<Bind, String> {
             "root_cbv" => b.root_cbv.push(n(1)? as u8),
             "root_srv" => b.root_srv.push(n(1)? as u8),
             "root_uav" => b.root_uav.push(n(1)? as u8),
+            "view" => b.expects.push(expect(&w, line)?),
+            "table" => b.tables.push((n(1)? as u8, n(2)?)),
             // memory <directory slot> <pages> <page bytes> <read-only bit> <faults slot> <faults dwords>
             "memory" => {
                 if (n(2)?, n(3)?) != (1 << 21, 1 << 16) || n(6)? > 16384 {
@@ -210,24 +305,24 @@ pub(crate) fn program(container: &[u8]) -> Result<Program, String> {
         None => String::new(),
     };
     let dir = dir().join("dxil");
-    let cached_bind = || std::fs::read(dir.join(format!("{key}.bind"))).ok();
+    let cached_bind = || cache_read(&dir.join(format!("{key}.bind")));
     let (dxil, bind): (Option<Arc<[u8]>>, Option<Vec<u8>>) = match shader::overrides::find(&key, &profile) {
         Some(o) => {
             OVERRIDES_USED.hit();
             (Some(o.dxil), o.bind.map(|b| b.to_vec()).or_else(cached_bind))
         }
-        None => (std::fs::read(dir.join(format!("{key}.dxil"))).ok().map(Into::into), cached_bind()),
+        None => (cache_read(&dir.join(format!("{key}.dxil"))).map(Into::into), cached_bind()),
     };
     // Not in the offline cache: translated here, on a pipeline worker, and written into it.
     let (dxil, bind) = match (dxil, bind) {
         (None, _) | (_, None) if crate::later::on_worker() && !pair_forms_only(&key) && translate_here(container, &key) => {
-            (std::fs::read(dir.join(format!("{key}.dxil"))).ok().map(Into::into), cached_bind())
+            (cache_read(&dir.join(format!("{key}.dxil"))).map(Into::into), cached_bind())
         }
         x => x,
     };
     let p = match (dxil, bind) {
         (Some(dxil), Some(b)) => match parse(&String::from_utf8_lossy(&b)) {
-            Ok(bind) => Ok(Program { dxil, bind: Arc::new(bind), key: key.clone() }),
+            Ok(bind) => Ok(Program { dxil, bind: Arc::new(Bind { key: key.clone(), ..bind }), key: key.clone() }),
             Err(e) => {
                 host::log!("gfx: engine program {key}: {e}");
                 BIND_REFUSED.hit();
@@ -267,20 +362,16 @@ fn translate_here(container: &[u8], key: &str) -> bool {
         Ok(files) => {
             static LISTS: Mutex<()> = Mutex::new(());
             let d = dir();
-            for (path, bytes) in &files {
-                let to = d.join(path);
-                if path.ends_with(".tsv") {
-                    let _g = LISTS.lock().unwrap();
-                    use std::io::Write;
-                    let _ = std::fs::OpenOptions::new().append(true).create(true).open(&to).and_then(|mut f| f.write_all(bytes));
-                } else {
-                    // Whole or not at all for the other workers reading the cache: a temporary, renamed.
-                    let _ = to.parent().map(std::fs::create_dir_all);
-                    let tmp = to.with_extension(format!("tmp{}", std::process::id()));
-                    if std::fs::write(&tmp, bytes).is_ok() {
-                        let _ = std::fs::rename(&tmp, &to);
-                    }
-                }
+            let (lists, programs): (Vec<_>, Vec<_>) = files.iter().cloned().partition(|(path, _)| path.ends_with(".tsv"));
+            let _g = LISTS.lock().unwrap();
+            // Into the cache's pack (one writer at a time: lane D's contract), or loose files
+            // where it has none; then the list lines.
+            if let Err(e) = xlate::cachepack::add(&d, &programs) {
+                host::log!("gfx: container {key}: its programs not added to the cache: {e}");
+            }
+            for (path, bytes) in &lists {
+                use std::io::Write;
+                let _ = std::fs::OpenOptions::new().append(true).create(true).open(d.join(path)).and_then(|mut f| f.write_all(bytes));
             }
             TRANSLATED_HERE.hit();
             host::log!("gfx: container {key} translated at run time ({} files, {:.0} ms): written into the cache", files.len(), t.elapsed().as_secs_f64() * 1000.0);
@@ -294,15 +385,25 @@ fn translate_here(container: &[u8], key: &str) -> bool {
     }
 }
 
+/// A file of the shader cache: from its pack (lane D's cachepack, opened once) or, where the
+/// cache has none, the loose file.
+fn cache_read(p: &std::path::Path) -> Option<Vec<u8>> {
+    let d = dir();
+    match p.strip_prefix(&d) {
+        Ok(rel) => xlate::cachepack::read(&d, &rel.to_string_lossy().replace('\\', "/")),
+        Err(_) => std::fs::read(p).ok(),
+    }
+}
+
 /// A program from the files `<base>.dxil` and `<base>.bind` (None: not there), cached by base.
 fn files(base: std::path::PathBuf, key: &str) -> Option<Result<Program, String>> {
     static C: Mutex<Option<HashMap<std::path::PathBuf, Option<Result<Program, String>>>>> = Mutex::new(None);
     if let Some(p) = C.lock().unwrap().get_or_insert_with(HashMap::new).get(&base) {
         return p.clone();
     }
-    let with = |ext: &str| std::fs::read(format!("{}.{ext}", base.display())).ok();
+    let with = |ext: &str| cache_read(std::path::Path::new(&format!("{}.{ext}", base.display())));
     let p = with("dxil").zip(with("bind")).map(|(dxil, b)| {
-        parse(&String::from_utf8_lossy(&b)).map(|bind| Program { dxil: dxil.into(), bind: Arc::new(bind), key: key.to_string() }).map_err(|e| {
+        parse(&String::from_utf8_lossy(&b)).map(|bind| Program { dxil: dxil.into(), bind: Arc::new(Bind { key: key.to_string(), ..bind }), key: key.to_string() }).map_err(|e| {
             host::log!("gfx: engine program {}: {e}", base.display());
             BIND_REFUSED.hit();
             format!("engine program {}: its binding refused: {e}", base.display())
@@ -503,6 +604,10 @@ pub(crate) struct Layout {
     pub memory: Option<(u32, u32)>,
     /// Native ray tracing's registry: our root parameter.
     pub rt: Option<u32>,
+    /// The remainder table: our root parameter.
+    pub remainders: Option<u32>,
+    /// The stages' bindings, for the contract check.
+    pub binds: Vec<Arc<Bind>>,
 }
 
 /// The engine root signature for a pipeline's stages (visibility, bind), made once per distinct
@@ -544,6 +649,8 @@ pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBIL
             layout.slots = Some(params.len() as u32);
         } else if kind == 1 && i == RT_TABLE {
             layout.rt = Some(params.len() as u32);
+        } else if kind == 1 && i == REMAINDERS {
+            layout.remainders = Some(params.len() as u32);
         } else if memory.is_some_and(|m| kind == 1 && i == m.0) {
             dir_p = Some(params.len() as u32);
         } else if memory.is_some_and(|m| kind == 2 && i == m.1) {
@@ -559,6 +666,7 @@ pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBIL
         });
     }
     layout.memory = dir_p.zip(faults_p);
+    layout.binds = stages.iter().map(|(_, b)| Arc::new((*b).clone())).collect();
     if memory.is_some() && layout.memory.is_none() {
         return Err("a title-memory program without its directory and faults views".into());
     }
@@ -586,17 +694,19 @@ pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBIL
     }
     let blob = blob.ok_or("no root signature blob")?;
     let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) };
-    static MADE: Mutex<Option<HashMap<Vec<u8>, (ID3D12RootSignature, Arc<Layout>)>>> = Mutex::new(None);
+    // The root signature is shared by its bytes; the layout is the caller's own: the user words'
+    // kinds and places (which dword holds a table's offset, a constant, a root view's limit) do
+    // not change the bytes, so a shared layout gave a later program the first one's user data.
+    static MADE: Mutex<Option<HashMap<Vec<u8>, ID3D12RootSignature>>> = Mutex::new(None);
     let mut g = MADE.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
-    if let Some((r, l)) = m.get(bytes) {
-        return Ok((r.clone(), l.clone()));
+    if let Some(r) = m.get(bytes) {
+        return Ok((r.clone(), Arc::new(layout)));
     }
     let r: ID3D12RootSignature = unsafe { dev.CreateRootSignature(0, bytes) }.map_err(|e| format!("the engine root signature: {e}"))?;
     crate::pipelib::root_made(r.as_raw() as usize, bytes);
-    let l = Arc::new(layout);
-    m.insert(bytes.to_vec(), (r.clone(), l.clone()));
-    Ok((r, l))
+    m.insert(bytes.to_vec(), r.clone());
+    Ok((r, Arc::new(layout)))
 }
 
 /// A pipeline from engine programs: the stream with each stage's engine DXIL and the engine root
@@ -742,8 +852,8 @@ impl Bounded {
     /// `key`'s program with `form` (".tc": bounded; "": the plain one, for comparison).
     pub(crate) fn files(key: &str, form: &str) -> Option<Arc<Bounded>> {
         let d = dir().join("dxil");
-        let dxil = std::fs::read(d.join(format!("{key}{form}.dxil"))).ok()?;
-        let bind = parse(&std::fs::read_to_string(d.join(format!("{key}{form}.bind"))).ok()?).ok()?;
+        let dxil = cache_read(&d.join(format!("{key}{form}.dxil")))?;
+        let bind = parse(&String::from_utf8_lossy(&cache_read(&d.join(format!("{key}{form}.bind")))?)).ok()?;
         Some(Arc::new(Bounded { dxil: dxil.into(), bind, made: OnceLock::new(), queued: Default::default() }))
     }
     /// Its pipeline, root and layout (None: refused, or not made yet: queued at the first ask).
@@ -847,7 +957,7 @@ pub(crate) fn rect_gs(vs: &[u8]) -> Option<Arc<[u8]>> {
     static M: OnceLock<HashMap<String, String>> = OnceLock::new();
     let m = M.get_or_init(|| std::fs::read_to_string(dir().join("rectgs.tsv")).unwrap_or_default().lines().filter_map(|l| l.split_once('\t')).map(|(v, g)| (v.to_string(), g.to_string())).collect());
     let g = m.get(&shader::overrides::digest(vs)?)?;
-    std::fs::read(dir().join("rectgs").join(format!("{g}.dxil"))).ok().map(Into::into)
+    cache_read(&dir().join("rectgs").join(format!("{g}.dxil"))).map(Into::into)
 }
 
 #[cfg(test)]
@@ -866,6 +976,9 @@ mod tests {
         assert_eq!((q.user[0].kind, q.user[1].kind), (super::UserKind::QuadMask { high: false }, super::UserKind::QuadMask { high: true }));
         assert_eq!(b.samplers[0].1.MaxLOD, 12.0);
         assert!(super::parse("root_view\t0\t1\t2\t3\t4\n").is_err(), "an item gfx cannot bind is named");
+        // The remainder table (t244) is a root SRV of its own, beside the slot table.
+        let r = super::parse("root_srv\t255\nroot_srv\t244\n").unwrap();
+        assert_eq!(r.root_srv, vec![255, super::REMAINDERS]);
     }
 }
 
@@ -965,7 +1078,7 @@ impl ListState {
 }
 
 static MEMORY_UNMADE: host::Counter = host::Counter::new("gfx: title-memory binds with no directory (it could not be made: the program reads zeros)");
-static VIEWS_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a root view the title had not bound (left unset: the program reads nothing there)");
+static VIEWS_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a root view the title had not bound (the sink buffer, limit 0: the program reads 0 there)");
 static RT_TABLE_UNSET: host::Counter = host::Counter::new("gfx: engine draws that trace with no ray-tracing registry yet (t249 left unset)");
 static TABLES_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a user-data table the title had not bound (0 given)");
 static SAMPLER_TABLES: host::Counter = host::Counter::new("gfx: engine user-data sampler tables");
@@ -983,16 +1096,19 @@ fn table_value(h: u64) -> u32 {
 
 /// What a draw of an engine pipeline puts on the PC list (the caller makes the calls): its root
 /// signature when it is not there yet, each stage's user data, the slot table, the root views
-/// (our parameter, kind 0 CBV 1 SRV 2 UAV, the title's address).
+/// (title parameter, our parameter, kind 0 CBV 1 SRV 2 UAV, the title's address, its card address,
+/// the bytes behind it).
 pub(crate) struct Apply {
     pub root: Option<ID3D12RootSignature>,
     pub user: Vec<(u32, Vec<u32>)>,
     pub slots: Option<(u32, u64)>,
-    pub views: Vec<(u32, u8, u64)>,
+    pub views: Vec<(u8, u32, u8, u64, u64, u32)>,
     /// Title memory: (directory parameter, its address, faults parameter, its address).
     pub memory: Option<(u32, u64, u32, u64)>,
     /// Native ray tracing's registry: (parameter, its address).
     pub rt: Option<(u32, u64)>,
+    /// The remainder table: (parameter, its address).
+    pub remainders: Option<(u32, u64)>,
 }
 
 pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout: &Layout) -> Apply {
@@ -1004,6 +1120,23 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
         st.root = root.as_raw() as usize;
         root.clone()
     });
+    // The root views first: their card addresses and the bytes behind each (RootLimit). One the
+    // title had not bound is the sink buffer with 0 bytes (a program's read there gives 0).
+    // (title parameter, our parameter, kind, title address, card address, bytes behind it)
+    let views: Vec<(u8, u32, u8, u64, u64, u32)> = layout.views.iter().map(|&(gp, kind, i)| {
+        let access = if kind == 2 { mem::Access::Write } else { mem::Access::Read };
+        match get(&st.views, gp as u32).filter(|&a| a != 0) {
+            Some(a) => {
+                let (gpu, limit) = crate::root_view(a, access);
+                (gp, i, kind, a, gpu, limit)
+            }
+            None => {
+                VIEWS_UNSET.hit();
+                (gp, i, kind, 0, crate::sink_va(), 0)
+            }
+        }
+    }).collect();
+    let limit_of = |param: u8| views.iter().find(|v| v.0 == param).map_or(0, |v| v.5);
     let mut bufs = std::mem::take(&mut st.user_buf);
     bufs.resize_with(layout.user.len(), Default::default);
     let mut user = bufs;
@@ -1023,6 +1156,7 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
                 UserKind::QuadMask { high } => if high { (st.quad_mask >> 32) as u32 } else { st.quad_mask as u32 },
                 UserKind::Fp16Targets => st.fp16,
                 UserKind::DispatchThreads => st.threads.get(u.in_param as usize).copied().unwrap_or(u32::MAX),
+                UserKind::RootLimit => limit_of(u.param),
                 UserKind::MemoryBase => match u.in_param {
                     0 => crate::memdir::BASE,
                     1 => st.memory.map_or(0, |m| m.2),
@@ -1038,13 +1172,6 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
             }
         }
     }
-    let views = layout.views.iter().filter_map(|&(gp, kind, i)| match get(&st.views, gp as u32) {
-        Some(a) => Some((i, kind, a)),
-        None => {
-            VIEWS_UNSET.hit();
-            None
-        }
-    }).collect();
     let memory = layout.memory.zip(st.memory).map(|((dp, fp), (dv, fv, _))| (dp, dv, fp, fv));
     let rt = layout.rt.and_then(|i| match crate::memdir::rt_table() {
         0 => {
@@ -1053,7 +1180,9 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
         }
         va => Some((i, va)),
     });
-    Apply { root: new_root, user, slots: layout.slots.and_then(|i| slot_table().map(|t| (i, t.2))), views, memory, rt }
+    contract::check(st, layout, &views);
+    let remainders = layout.remainders.zip(crate::views::remainders_va());
+    Apply { root: new_root, user, slots: layout.slots.and_then(|i| slot_table().map(|t| (i, t.2))), views, memory, rt, remainders }
 }
 
 // --- The slot table (the old translator's SLOT_STRIDES at t255 in space 1) ------------------------

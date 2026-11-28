@@ -493,6 +493,7 @@ fn describe(n: u64, stream: &[u8], root_key: u64) {
             layout += &format!("{name},{},{},{},{},{},{};", u(8), u(12), u(16), u(20), u(24), u(28));
         }
     }
+    crate::leave_out_note(n, &stages);
     crate::uses::stages(n, &stages); // lane H
     write_description(format!("{n}\t{root_key:016x}\t{stages}\t{layout}\t{}", hex(&s)));
 }

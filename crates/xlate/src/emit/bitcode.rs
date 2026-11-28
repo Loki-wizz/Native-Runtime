@@ -430,6 +430,11 @@ impl Module {
         self.insts.len()
     }
 
+    /// (lane G) The instructions in blocks (what is written, after the clean-up).
+    pub(crate) fn live_count(&self) -> usize {
+        self.blocks.iter().map(|b| b.body.len()).sum()
+    }
+
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op });

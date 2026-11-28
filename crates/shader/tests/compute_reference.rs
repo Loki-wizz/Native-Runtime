@@ -1530,6 +1530,8 @@ fn on_warp_engine(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], bind
     views.dedup();
     let mut vas = vec![];
     let mut twin_out = None;
+    // (lane G) Each title root view's bytes, for its USER_ROOT_LIMIT word.
+    let mut root_bytes: Vec<(u8, u32)> = Vec::new();
     for &(slot, kind) in &views {
         // The engine's own root views: the twin's output, and the heap's buffer strides (dword
         // i the element bytes of slot i's buffer view, as its console descriptor holds them).
@@ -1537,6 +1539,14 @@ fn on_warp_engine(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], bind
             let n = twin.ok_or("a twin's output without its size")?;
             let (res, ptr) = w.buffer(&[], n, true);
             twin_out = Some((ptr, n));
+            vas.push(unsafe { res.GetGPUVirtualAddress() });
+            keep.push(res);
+            continue;
+        }
+        // The remainder table: every view here starts at its console address (0 bytes early).
+        if kind == 1 && slot == xlate::emit::SLOT_REMAINDERS {
+            let bytes = vec![0u8; xlate::emit::SLOT_STRIDES_COUNT as usize * 4];
+            let (res, _) = w.buffer(&bytes, bytes.len() as u64, false);
             vas.push(unsafe { res.GetGPUVirtualAddress() });
             keep.push(res);
             continue;
@@ -1555,6 +1565,7 @@ fn on_warp_engine(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], bind
             continue;
         }
         let b = binds.iter().find(|b| b.table == u32::MAX && b.dword == slot as u32).ok_or("a root view without its console buffer")?;
+        root_bytes.push((slot, b.bytes.len() as u32));
         let (res, ptr) = w.buffer(&b.bytes, b.bytes.len() as u64, kind == 2);
         if kind == 2 {
             uavs.push((b.addr, ptr, b.bytes.len()));
@@ -1563,7 +1574,12 @@ fn on_warp_engine(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], bind
         keep.push(res);
     }
     let n_user = hs.user_data_dwords().max(1);
-    let consts: Vec<u32> = (0..n_user as usize).map(|i| user.get(i).copied().unwrap_or(0)).collect();
+    let mut consts: Vec<u32> = (0..n_user as usize).map(|i| user.get(i).copied().unwrap_or(0)).collect();
+    for u in hs.user_data.iter().filter(|u| u.root == xlate::native::RootType::Other(xlate::emit::USER_ROOT_LIMIT)) {
+        if let (Some(&(_, n)), Some(x)) = (root_bytes.iter().find(|r| r.0 == u.slot), consts.get_mut(u.index as usize)) {
+            *x = n;
+        }
+    }
     let _alive = unsafe {
         let mut params = vec![D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: xlate::emit::USER_DATA_SPACE, Num32BitValues: n_user } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL }];
         for &(slot, kind) in &views {

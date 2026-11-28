@@ -1,0 +1,285 @@
+//! The contract check (diag and test builds; `VICTORY_CONTRACT=0` off): at an engine draw,
+//! dispatch or mesh dispatch, what each program's `.bind` says it reads against what gfx bound.
+//! Run the first time a pipeline meets a set of bindings, cached after. Each failure is counted
+//! by kind ("gfx: contract: ...") and logged once per pipeline, binding and kind; never a stop.
+
+use super::{get, Access, Bind, Entry, Form, Layout, ListState, UserKind};
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
+use std::sync::{Mutex, OnceLock};
+use windows::Win32::Graphics::Direct3D12::*;
+
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(debug_assertions) && std::env::var("VICTORY_CONTRACT").as_deref() != Ok("0"))
+}
+
+macro_rules! kinds {
+    ($($name:ident: $text:literal,)*) => {
+        $(pub(crate) static $name: host::Counter = host::Counter::new(concat!("gfx: contract: ", $text));)*
+    };
+}
+kinds! {
+    ROOT_UNBOUND: "a root view the program reads that the title never bound (the sink buffer: reads give 0)",
+    ROOT_NO_BYTES: "a root view with no home or under 16 bytes behind it (limit 0: reads give 0)",
+    ROOT_SHORT: "a root view with fewer bytes behind it than the program reads",
+    ROOT_TEXTURE: "a program reading a texture through a root view (a root view is a buffer)",
+    ROOT_CBV_OFF256: "a root constant buffer off the 256-byte line (not set)",
+    LIMIT_NO_VIEW: "a root-view limit word (Other(272)) for a parameter with no root view",
+    TABLE_UNBOUND: "a descriptor table the program reads that the title never bound (0 given)",
+    TABLE_OFF_RING: "a descriptor table outside the view ring (not bound)",
+    CONSTANTS_UNSET: "a constant the program reads that the title never set (0 given)",
+    VIEW_ADDRESS_ZERO: "a view-address word with no buffer view's address behind it (0 given)",
+    ENTRY_OUTSIDE: "a table entry the program reads outside the view table",
+    ENTRY_UNWRITTEN: "a table entry the program reads that gfx never put a view in (a stale or never-made descriptor)",
+    ENTRY_ACCESS: "a table entry of another access than the program's (SRV, UAV, constant buffer)",
+    ENTRY_KIND: "a table entry of another kind than the program's (buffer or texture)",
+    ENTRY_FORM: "a buffer entry of another form than the program's (raw, typed, structured, element size)",
+    ENTRY_DIMENSION: "a texture entry of another dimension than the program's",
+    ENTRY_SHORT: "a buffer entry with fewer bytes than the program reads",
+    ENTRY_LAYOUT: "a texture entry in a layout the program's access does not allow",
+    SLOTS_UNSET: "a heap-indexing program with no slot table",
+    REMAINDERS_UNSET: "a program reading the remainder table (t244) with none made",
+    RT_UNSET: "a tracing program with no ray-tracing registry",
+    MEMORY_UNMADE: "a title-memory program with no directory",
+}
+
+static CHECKS: host::Counter = host::Counter::new("gfx: contract: pipelines and binding sets checked");
+static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+static LOGGED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+
+/// The bindings a check depends on, with the layout: one check per distinct set.
+fn bindings(st: &ListState, layout: &Layout) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (layout as *const Layout as usize).hash(&mut h);
+    st.tables.set.hash(&mut h);
+    st.tables.v.hash(&mut h);
+    st.views.set.hash(&mut h);
+    st.views.v.hash(&mut h);
+    st.memory.is_some().hash(&mut h);
+    h.finish()
+}
+
+struct Ctx<'a> {
+    program: u32,
+    bind: &'a Bind,
+    layout: usize,
+}
+
+impl Ctx<'_> {
+    fn fail(&self, kind: &'static host::Counter, binding: &str, expected: &str, found: &str) {
+        kind.hit();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.layout, kind.name, binding).hash(&mut h);
+        let first = LOGGED.lock().unwrap().get_or_insert_with(HashSet::new).insert(h.finish());
+        if first && kind.get() <= 64 {
+            host::log!("{}: pipeline {} program {} ({}): {binding}: expected {expected}, found {found}", kind.name, self.program, self.bind.key, self.bind.stage);
+        }
+    }
+}
+
+/// The check at one draw (before_draw's resolved root views: title parameter, our parameter,
+/// kind, title address, card address, bytes behind it).
+pub(crate) fn check(st: &ListState, layout: &Layout, views: &[(u8, u32, u8, u64, u64, u32)]) {
+    if !on() {
+        return;
+    }
+    let key = bindings(st, layout);
+    {
+        let mut g = SEEN.lock().unwrap();
+        let s = g.get_or_insert_with(HashSet::new);
+        // ponytail: a set cleared at 2^20 sets (the view ring hands out new tables every draw);
+        // an aged set if the re-checks show in a diag frame.
+        if s.len() >= 1 << 20 {
+            s.clear();
+        }
+        if !s.insert(key) {
+            return;
+        }
+    }
+    CHECKS.hit();
+    let lay = layout as *const Layout as usize;
+    if layout.slots.is_some() && super::slot_table().is_none() {
+        let c = Ctx { program: st.program, bind: &layout.binds[0], layout: lay };
+        c.fail(&SLOTS_UNSET, "t255", "the slot table", "none");
+    }
+    if layout.remainders.is_some() && crate::views::remainders_va().is_none() {
+        let c = Ctx { program: st.program, bind: &layout.binds[0], layout: lay };
+        c.fail(&REMAINDERS_UNSET, "t244", "the remainder table", "none");
+    }
+    if layout.rt.is_some() && crate::memdir::rt_table() == 0 {
+        let c = Ctx { program: st.program, bind: &layout.binds[0], layout: lay };
+        c.fail(&RT_UNSET, "t249", "the ray-tracing registry", "none");
+    }
+    if layout.memory.is_some() && st.memory.is_none() {
+        let c = Ctx { program: st.program, bind: &layout.binds[0], layout: lay };
+        c.fail(&MEMORY_UNMADE, "title memory", "its directory", "none");
+    }
+    for b in &layout.binds {
+        let c = Ctx { program: st.program, bind: b, layout: lay };
+        users(&c, st, views);
+        roots(&c, b, views);
+        entries(&c, st, b);
+    }
+}
+
+fn users(c: &Ctx, st: &ListState, views: &[(u8, u32, u8, u64, u64, u32)]) {
+    for u in &c.bind.user {
+        let at = || format!("user dword {} (parameter {})", u.dword, u.param);
+        match u.kind {
+            UserKind::Table | UserKind::ViewAddress { .. } => match get(&st.tables, u.param as u32) {
+                None => c.fail(&TABLE_UNBOUND, &at(), "a descriptor table", "none bound"),
+                Some(h) if crate::views::get().is_some_and(|v| v.game_slot(h as usize).is_some() && v.table_start(h).is_none()) => c.fail(&TABLE_OFF_RING, &at(), "a table in the view ring", &format!("{h:#x}")),
+                Some(h) => {
+                    if matches!(u.kind, UserKind::ViewAddress { high: false }) && crate::views::address(h as usize + u.in_param as usize * 4) == 0 {
+                        c.fail(&VIEW_ADDRESS_ZERO, &at(), "a buffer view's address", &format!("none at {:#x}", h as usize + u.in_param as usize * 4));
+                    }
+                }
+            },
+            UserKind::Constants => {
+                if st.consts.get(u.param as usize).is_none_or(|v| v.len() <= u.in_param as usize) {
+                    c.fail(&CONSTANTS_UNSET, &at(), &format!("constant {}", u.in_param), "not set");
+                }
+            }
+            UserKind::RootLimit => {
+                if !views.iter().any(|v| v.0 == u.param) {
+                    c.fail(&LIMIT_NO_VIEW, &at(), "a root view at that parameter", "none declared");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn roots(c: &Ctx, b: &Bind, views: &[(u8, u32, u8, u64, u64, u32)]) {
+    let mine = |kind: u8, i: u8| match kind {
+        0 => b.root_cbv.contains(&i),
+        1 => b.root_srv.contains(&i),
+        _ => b.root_uav.contains(&i),
+    };
+    for &(gp, _, kind, addr, gpu, limit) in views.iter().filter(|v| mine(v.2, v.0)) {
+        let at = format!("root {} {gp}", ["CBV", "SRV", "UAV"][kind as usize]);
+        if addr == 0 {
+            c.fail(&ROOT_UNBOUND, &at, "a bound view", "none");
+            continue;
+        }
+        if limit == 0 {
+            c.fail(&ROOT_NO_BYTES, &at, "bytes behind it", &format!("none at {addr:#x}"));
+        }
+        if kind == 0 && gpu % 256 != 0 {
+            c.fail(&ROOT_CBV_OFF256, &at, "a 256-byte line", &format!("card address {gpu:#x}"));
+        }
+        for e in b.expects.iter().filter(|e| e.param == gp && e.entry == Entry::Root) {
+            if e.form == Form::Texture {
+                c.fail(&ROOT_TEXTURE, &at, "a buffer", &format!("the program reads view dimension {}", e.dim));
+            }
+            if limit != 0 && e.reach > limit {
+                c.fail(&ROOT_SHORT, &at, &format!("{} bytes", e.reach), &format!("{limit} at {addr:#x}"));
+            }
+        }
+    }
+}
+
+fn entries(c: &Ctx, st: &ListState, b: &Bind) {
+    for e in &b.expects {
+        let Entry::Table(i) = e.entry else { continue };
+        let Some(h) = get(&st.tables, e.param as u32) else { continue }; // counted at its user word
+        entry(c, h as usize + i as usize * crate::views::RECORD, &format!("table {} entry {i}", e.param), Some(e));
+    }
+    for &(param, n) in &b.tables {
+        let Some(h) = get(&st.tables, param as u32) else { continue };
+        // ponytail: the first 4,096 entries of a table (bindless ranges are heap-indexed).
+        for i in 0..n.min(4096) {
+            if b.expects.iter().any(|e| e.param == param && e.entry == Entry::Table(i)) {
+                continue;
+            }
+            entry(c, h as usize + i as usize * crate::views::RECORD, &format!("table {param} entry {i}"), None);
+        }
+    }
+}
+
+/// One table entry at game handle `game` against what the program reads there.
+fn entry(c: &Ctx, game: usize, at: &str, e: Option<&super::Expect>) {
+    match crate::views::written(game) {
+        None => return c.fail(&ENTRY_OUTSIDE, at, "a slot of the view table", &format!("{game:#x}")),
+        Some(false) => return c.fail(&ENTRY_UNWRITTEN, at, "a view (real or null)", &format!("nothing made at {game:#x}")),
+        Some(true) => {}
+    }
+    let Some(e) = e else { return };
+    let f = crate::views::facts(game);
+    let kind = f[0] & 0xff;
+    if kind == 0 {
+        return; // a null view: reads give 0, which is legal
+    }
+    let uav = f[0] & 0x100 != 0;
+    let found_access = if kind == 3 { "a constant buffer" } else if uav { "a UAV" } else { "an SRV" };
+    let want_access = match e.access {
+        Access::Srv => "an SRV",
+        Access::Uav => "a UAV",
+        Access::Cbv => "a constant buffer",
+    };
+    // A constant buffer is a raw buffer view the program reads as one (port 5's twins too).
+    let access_ok = match e.access {
+        Access::Uav => uav,
+        Access::Srv => !uav,
+        Access::Cbv => !uav && kind != 2,
+    };
+    if !access_ok {
+        c.fail(&ENTRY_ACCESS, at, want_access, found_access);
+    }
+    let texture = kind == 2;
+    if texture != (e.form == Form::Texture) {
+        return c.fail(&ENTRY_KIND, at, if texture { "a buffer" } else { "a texture" }, if texture { "a texture" } else { "a buffer" });
+    }
+    if texture {
+        if let Some(d) = crate::views::dim(game).filter(|&d| d != 0 && d != e.dim) {
+            c.fail(&ENTRY_DIMENSION, at, &format!("view dimension {}", e.dim), &format!("{d}"));
+        }
+        layout_ok(c, game, at, e.access == Access::Uav);
+        return;
+    }
+    let (elem, bytes, flags) = (f[1], f[3], f[6]);
+    let form_ok = match e.form {
+        Form::Raw => flags & 1 != 0 || kind == 3,
+        Form::Structured => flags & 2 != 0 && (e.elem == 0 || elem == e.elem),
+        Form::Typed => flags & 3 == 0 && (e.elem == 0 || elem == e.elem),
+        Form::Texture => true,
+    };
+    if !form_ok && e.access != Access::Cbv {
+        let found = if flags & 1 != 0 { "raw".to_string() } else if flags & 2 != 0 { format!("structured of {elem} bytes") } else { format!("typed of {elem} bytes") };
+        c.fail(&ENTRY_FORM, at, &format!("{:?} of {} bytes", e.form, e.elem), &found);
+    }
+    if e.reach != 0 && bytes < e.reach {
+        c.fail(&ENTRY_SHORT, at, &format!("{} bytes", e.reach), &format!("{bytes}"));
+    }
+}
+
+/// A texture entry's layout (the one gfx last recorded it in) against the program's access.
+fn layout_ok(c: &Ctx, game: usize, at: &str, uav: bool) {
+    let owner = crate::views::owner(game);
+    if owner == 0 || owner & crate::OWNER_AT != 0 {
+        return;
+    }
+    let Some(l) = crate::texture_layout(owner as *mut _) else { return };
+    let l = D3D12_BARRIER_LAYOUT(l as i32);
+    let ok = if uav {
+        [D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS].contains(&l)
+    } else {
+        [
+            D3D12_BARRIER_LAYOUT_COMMON,
+            D3D12_BARRIER_LAYOUT_GENERIC_READ,
+            D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+            D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE,
+        ]
+        .contains(&l)
+    };
+    if !ok {
+        c.fail(&ENTRY_LAYOUT, at, if uav { "the unordered-access layout" } else { "a readable layout" }, &format!("layout {}", l.0));
+    }
+}

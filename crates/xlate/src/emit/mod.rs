@@ -135,8 +135,8 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, TABLE_UAVS_ALL, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_REMAP, SLOT_REMAP_BYTES, SLOT_REMAP_TWIN_BYTES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_E5_TARGETS, USER_FP16_TARGETS, USER_DISPATCH_THREADS, USER_QUAD_MASK, quad_mask, with_quad_mask, thread_count, with_thread_count, USER_GROUP_BASE, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    MEMORY_FAULTS, TABLE_UAVS_ALL, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_REMAINDERS, SLOT_STRIDES,
+    SLOT_REMAP, SLOT_REMAP_BYTES, SLOT_REMAP_TWIN_BYTES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_E5_TARGETS, USER_FP16_TARGETS, USER_DISPATCH_THREADS, USER_QUAD_MASK, quad_mask, with_quad_mask, thread_count, with_thread_count, USER_GROUP_BASE, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_ROOT_LIMIT, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, set_constants_raw, set_e5_export, set_slot_remap, fp16_rtz, set_fp16_rtz, e5_export, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
     slot_remap, count_unmade, SLOT_UNMADE, UNMADE_BIT, bvh_census, SLOT_BVH_CENSUS, CENSUS_DWORDS, CENSUS_WHAT, CENSUS_LOOP_CAP, page_marks, SLOT_PAGE_MARKS, PAGE_MARK_BYTES, page_marks_root, PAGE_MARKS_ROOT_FLAG, USER_ROOT_MARK, read_marks, SLOT_READ_MARKS, READ_MARK_BITS,
     SLOT_RT_TABLE, RT_VERIFY_RAYS, RT_VERIFY_T, RT_VERIFY_HIT, RT_COUNT_NATIVE, RT_COUNT_CONSOLE, RT_COUNT_TRACES, RT_DWORDS,
@@ -619,9 +619,50 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
+    out.extend_from_slice(&step_budget(false).to_le_bytes());
+    out.extend_from_slice(&step_budget(true).to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
     out
+}
+
+/// (lane G) The steps (loop back edges taken, all loops together) after which a thread of a
+/// translated program stops: no program can hang the card on data it was not meant to see, a
+/// loop's own cap ([`loop_limit`], per loop entry) being multiplied by every loop around it.
+/// `VICTORY_STEP_BUDGET` (decimal or `0x` hex; `0` none) sets it for every stage; unset, 2^20
+/// for compute programs and 2^16 for the others, far above any loop the title runs to its end
+/// under the per-loop caps (128 pixel, 256 vertex and mesh, 4,096 compute). A thread stopped
+/// returns (a pixel discarded first). Part of the translation: the shader cache keys on it.
+pub fn step_budget(compute: bool) -> u32 {
+    #[cfg(test)]
+    if let Some(n) = TEST_STEP_BUDGET.get() {
+        return n;
+    }
+    static SET: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        std::env::var("VICTORY_STEP_BUDGET").ok().and_then(|v| {
+            let v = v.trim();
+            match v.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => v.parse().ok(),
+            }
+        })
+    });
+    set.unwrap_or(if compute { 1 << 20 } else { 1 << 16 })
+}
+
+/// (lane G) `VICTORY_STEP_BUDGET_COUNT=1`: a thread [`step_budget`] stops adds 1 to dword 0 of
+/// the root UAV `u<SLOT_STEP_BUDGET>`, which the host binds per pipeline and reads back (a run
+/// says which pipelines a budget stopped). Off until gfx binds it: without that bind the view
+/// would be taken for one of the title's. Part of the translation.
+pub fn step_budget_count() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STEP_BUDGET_COUNT").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// [`step_budget`] in tests.
+    pub(crate) static TEST_STEP_BUDGET: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
@@ -4267,13 +4308,26 @@ mod barycentric_tests {
             values.push(f32::from_bits((r & 0x8000_0000) | e << 23 | (r.rotate_left(13) & 0x7f_ffff)));
         }
         let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(host) = Host::new(true) else {
-            eprintln!("no WARP device; skipped");
-            return;
+        // (`VICTORY_TEST_CARD=1` with `VICTORY_CARD=1`: the card instead of WARP, the
+        // orchestrator's proof run; no card then is a failure, never a skip)
+        let card = std::env::var("VICTORY_TEST_CARD").is_ok_and(|v| v.trim() == "1");
+        let host = if card {
+            Host::card().unwrap_or_else(|e| panic!("VICTORY_TEST_CARD=1 and no card device: {e}"))
+        } else {
+            match Host::new(true) {
+                Ok(h) => h,
+                Err(e) => return eprintln!("skipped: no WARP device ({e})"),
+            }
         };
-        let (root, pso) = host.pipeline(&vs, &ps).expect("the pipeline");
+        eprintln!("fp16 targets: drawing on {}", if card { "the card" } else { "WARP" });
         let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan();
+        // An RGBA32F target (the exported f32 as it is), then an RGBA16F one: what the target
+        // stores, the bit set (the truncated half) and clear (the host's own rounding).
+        for half in [false, true] {
+        super::host::HALF_TARGET.set(half);
+        let (root, pso) = host.pipeline(&vs, &ps).expect("the pipeline");
         let mut rounded = 0;
+        let mut host_rounds = 0;
         for four in values.chunks(4) {
             let mut t = [0.0f32; 4];
             t[..four.len()].copy_from_slice(four);
@@ -4293,15 +4347,27 @@ mod barycentric_tests {
                     .draw(&root, &pso, &Draw { roots: vec![(1, Root::Constants(k))], textures: &[], samplers: &[], vertices: &vertices, stride: 32, size: (2, 2), mesh_groups: 0 })
                     .expect("the draw");
                 for (ch, &x) in four.iter().enumerate() {
-                    let want = if bit == 1 { reference(x) } else { x };
                     let got = out[0][ch];
-                    assert!(same(got, want), "bit {bit}: {x:e} ({:#010x}) exported as {got:e} ({:#010x}), not {want:e} ({:#010x})", x.to_bits(), got.to_bits(), want.to_bits());
+                    if half && bit == 0 {
+                        // (the host's rounding: counted where it is not the console's)
+                        host_rounds += usize::from(!same(got, reference(x)));
+                        continue;
+                    }
+                    let want = if bit == 1 { reference(x) } else { x };
+                    assert!(same(got, want), "half target {half}, bit {bit}: {x:e} ({:#010x}) exported as {got:e} ({:#010x}), not {want:e} ({:#010x})", x.to_bits(), got.to_bits(), want.to_bits());
                     rounded += usize::from(bit == 0 && !same(x, reference(x)));
                 }
             }
         }
-        // (the control: values the round toward zero changes, exported as they are without it)
-        assert!(rounded > 40, "{rounded} values the round changes");
+        if half {
+            // (where the host's own rounding differs from the console's: the switch's reason)
+            eprintln!("an RGBA16F target with the bit clear: {host_rounds} of {} values not the console's", values.len());
+        } else {
+            // (the control: values the round toward zero changes, exported as they are without it)
+            assert!(rounded > 40, "{rounded} values the round changes");
+        }
+        }
+        super::host::HALF_TARGET.set(false);
     }
 
     #[test]
