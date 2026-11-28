@@ -159,9 +159,7 @@ fn the_library_keys_stores_reloads_and_warms_pipelines() {
     let mut stale = rows[0].1.clone();
     stale.root ^= 1;
     rows.push((1, stale));
-    let (warmed, gone) = (WARMED.get(), STALE.get());
-    warm_up(&dev, rows);
-    assert_eq!((WARMED.get() - warmed, STALE.get() - gone), (2, 1));
+    assert_eq!(warm_up(&dev, rows), (2, 1), "both rebuilt, the stale row dropped");
     let held = |k| MAP.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&k));
     assert!(held(k1) && held(kc), "both warmed into the map");
     let hits = MAP_HITS.get();

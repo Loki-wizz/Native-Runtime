@@ -27,7 +27,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -66,7 +66,7 @@ fn files_on() -> bool {
     #[cfg(test)]
     return TEST_DIR.lock().unwrap().is_some();
     #[cfg(not(test))]
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[cfg(not(test))]
     *ON.get_or_init(|| std::env::var("VICTORY_PIPELINE_CACHE").as_deref() != Ok("off"))
 }
@@ -456,7 +456,9 @@ pub(crate) fn start(dev: &ID3D12Device) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     let mut first = false;
     ONCE.call_once(|| first = true);
-    if !first {
+    // Tests drive the library themselves (a game-start test's device would warm and flush
+    // into another test's folder).
+    if !first || cfg!(test) {
         return;
     }
     if !files_on() {
@@ -474,8 +476,8 @@ pub(crate) fn start(dev: &ID3D12Device) {
     let dev = dev.clone();
     std::thread::spawn(move || {
         let t = std::time::Instant::now();
-        warm_up(&dev, rows);
-        host::log!("gfx: pipeline warm-up: {} of {n} rows rebuilt, {} stale, in {:.1} s", WARMED.get(), STALE.get(), t.elapsed().as_secs_f64());
+        let (warmed, stale) = warm_up(&dev, rows);
+        host::log!("gfx: pipeline warm-up: {warmed} of {n} rows rebuilt, {stale} stale, in {:.1} s", t.elapsed().as_secs_f64());
     });
 }
 
@@ -508,8 +510,10 @@ fn read_warm(p: &Path) -> Vec<(u128, Row)> {
         .collect()
 }
 
-/// Rebuild each row on worker threads at idle priority, into the map.
-fn warm_up(dev: &ID3D12Device, rows: Vec<(u128, Row)>) {
+/// Rebuild each row on worker threads at idle priority, into the map: (rebuilt, stale).
+fn warm_up(dev: &ID3D12Device, rows: Vec<(u128, Row)>) -> (u64, u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let (warmed, stale) = (AtomicU64::new(0), AtomicU64::new(0));
     let next = std::sync::atomic::AtomicUsize::new(0);
     let roots: Mutex<HashMap<u128, Option<ID3D12RootSignature>>> = Mutex::new(HashMap::new());
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(2).max(1);
@@ -527,16 +531,19 @@ fn warm_up(dev: &ID3D12Device, rows: Vec<(u128, Row)>) {
                     match crate::errors_expected(|| rebuild(dev, &roots, *key, row)) {
                         Some(p) => {
                             WARMED.hit();
+                            warmed.fetch_add(1, Relaxed);
                             keep_warmed(*key, &p);
                         }
                         None => {
                             STALE.hit();
+                            stale.fetch_add(1, Relaxed);
                         }
                     }
                 }
             });
         }
     });
+    (warmed.into_inner(), stale.into_inner())
 }
 
 /// One row's pipeline, made again from its files: from the library, or made and stored.

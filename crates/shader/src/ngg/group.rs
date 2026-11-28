@@ -966,6 +966,9 @@ pub struct Lift {
     pub scc_votes: BTreeSet<usize>,
     /// The last mask op the lifter ran (its SCC is per thread).
     pub mask_scc: Option<usize>,
+    /// The last instruction the lifter ran, and at each open if's entry.
+    pub prev: Option<usize>,
+    pub prevs: Vec<Option<usize>>,
     /// Registers holding a copied lane scc (one bit per thread).
     pub scc_copies: BTreeSet<u32>,
     /// Instructions that read s3 as it was at launch.

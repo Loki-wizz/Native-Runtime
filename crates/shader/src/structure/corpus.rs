@@ -139,6 +139,45 @@ fn one() {
                 println!("{t:#?}");
             }
             println!("Ok({n})");
+            // STRUCTURE_SHOW=1: the tree, one line per node, instructions as offset ranges.
+            if std::env::var_os("STRUCTURE_SHOW").is_some() {
+                use super::tree::{Node, Test};
+                fn show(ns: &[Node], d: usize, code: &[Inst]) {
+                    let pad = "  ".repeat(d);
+                    for n in ns {
+                        match n {
+                            Node::Code(v) => {
+                                let (a, b) = (v.first().map_or(0, |x| code[x.0].off), v.last().map_or(0, |x| code[x.0].off));
+                                let acts: std::collections::BTreeSet<String> = v.iter().map(|x| format!("{:?}", x.1)).collect();
+                                println!("{pad}code {a:x}..{b:x} {acts:?}");
+                            }
+                            Node::If { test, then, els } => {
+                                let t = match test {
+                                    Test::Lane(c) => format!("lane {:x} r{}", code[c.at].off, c.reg),
+                                    Test::Wave(c) => format!("wave {:x} r{}", code[c.at].off, c.reg),
+                                    Test::Uniform(k) => format!("uniform {:x}", code[*k].off),
+                                };
+                                println!("{pad}if {t}");
+                                show(then, d + 1, code);
+                                if !els.is_empty() {
+                                    println!("{pad}else");
+                                    show(els, d + 1, code);
+                                }
+                            }
+                            Node::Block(b) => {
+                                println!("{pad}block");
+                                show(b, d + 1, code);
+                            }
+                            Node::Loop(b) => {
+                                println!("{pad}loop");
+                                show(b, d + 1, code);
+                            }
+                            x => println!("{pad}{x:?}"),
+                        }
+                    }
+                }
+                show(&t.body, 0, &code);
+            }
             // STRUCTURE_GROUP=<n>: the tree proven again as PC waves of n threads.
             if let Some(g) = std::env::var("STRUCTURE_GROUP").ok().and_then(|g| g.parse().ok()) {
                 println!("GROUP {g}: {:?}", super::regrouped(&t, &code, w64, 6, g));
