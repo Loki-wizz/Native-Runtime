@@ -25,6 +25,8 @@ static RECT_PIPELINES: host::Counter = host::Counter::new("gfx: rect-list pipeli
 static D16S8_FORMATS: host::Counter = host::Counter::new("gfx: the console's 16-bit depth with stencil (D16_UNORM_S8_UINT family) made as the PC's 24-bit one");
 static MESH_STREAMS: host::Counter = host::Counter::new("gfx: pipeline streams with the console's mesh or amplification subobject numbers moved to the PC's");
 static FEEDBACK_FORMATS: host::Counter = host::Counter::new("gfx: the console's sampler-feedback format numbers translated to the PC's");
+static STAND_IN_TARGETS: host::Counter = host::Counter::new("gfx: pipeline target formats this card cannot render to, named as their stand-in (as the textures are made)");
+static INTEGER_BLENDS: host::Counter = host::Counter::new("gfx: pipelines blending on an integer target (blending off there: the PC refuses it)");
 static NO_SYNC_QUERIES: host::Counter = host::Counter::new("gfx: the console's no-sync query heaps made as the plain kind");
 
 /// List slot 20's topology.
@@ -121,10 +123,44 @@ pub(crate) fn resource_flags(f: i32) -> i32 {
 }
 
 /// A legacy resource state: the console's present state (0x100000) is the PC's common (0); its
-/// preserve-compression bits (0x2000000..0x40000000) are dropped.
+/// preserve-compression bits (0x2000000..0x40000000) are dropped. A write state goes alone on the
+/// PC (the console takes it with others): with others, the write state.
 pub(crate) fn state(s: i32) -> i32 {
     dropped("resource state", s & 0x7e00_0000);
-    s & !(0x0010_0000 | 0x7e00_0000)
+    let s = s & !(0x0010_0000 | 0x7e00_0000);
+    // Render target, unordered access, depth write, stream out, copy and resolve destination.
+    let writes = s & (0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000);
+    if writes != 0 && (writes != s || writes.count_ones() > 1) {
+        WRITE_MIXES.hit();
+        return writes & writes.wrapping_neg();
+    }
+    s
+}
+
+static WRITE_MIXES: host::Counter = host::Counter::new("gfx: legacy states with a write state among others (the write state alone)");
+
+/// A legacy state the PC takes for a resource with flags `flags` (the PC's, after `pc_desc1`): a
+/// target, unordered or depth state needs its flag (a depth texture the console made in the
+/// unordered state, its flag dropped, starts in depth-write); vertex, index and indirect states
+/// are buffers'.
+pub(crate) fn legal_for(s: i32, flags: i32, buffer: bool) -> i32 {
+    let mut s = s;
+    if flags & 0x1 == 0 {
+        s &= !0x4;
+    }
+    if flags & 0x4 == 0 && s & 0x8 != 0 {
+        s &= !0x8;
+        if flags & 0x2 != 0 {
+            s |= 0x10;
+        }
+    }
+    if flags & 0x2 == 0 {
+        s &= !(0x10 | 0x20);
+    }
+    if !buffer {
+        s &= !(0x1 | 0x2 | 0x200);
+    }
+    s
 }
 
 /// A legacy barrier's flags: the PC has begin-only and end-only (the console's 0x10000, keep the
@@ -293,13 +329,52 @@ pub(crate) fn stream(s: &mut [u8], layout_formats: &[u32]) -> Result<bool, Strin
     let n = u(s, 0x2a4).min(8) as usize;
     for f in (0..n).map(|i| 0x284 + 4 * i).chain([0x2ac]) {
         let v = u(s, f);
-        let Some(pc) = format_number(v) else { return bad("target format", v) };
+        let Some(mut pc) = format_number(v) else { return bad("target format", v) };
+        // A colour target this card cannot render to: its texture is made in a stand-in
+        // (`packed_form`), and the pipeline names that.
+        if let Some(sf) = (f != 0x2ac).then(|| crate::target_stand_in(DXGI_FORMAT(pc as i32))).flatten() {
+            STAND_IN_TARGETS.hit();
+            pc = sf.0 as u32;
+        }
         s[f..f + 4].copy_from_slice(&pc.to_le_bytes());
+    }
+    // Blending on an integer target: the PC refuses the pipeline, the console blends nothing
+    // there. With one blend for all targets, each target gets target 0's first.
+    let int = |f: u32| matches!(f, 3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59 | 62 | 64);
+    let ints: Vec<usize> = (0..n).filter(|&i| int(u(s, 0x284 + 4 * i))).collect();
+    if !ints.is_empty() && (0..n).any(|i| u(s, 0x94 + 40 * i) != 0) {
+        if u(s, 0x90) == 0 {
+            let rt0 = s[0x94..0x94 + 40].to_vec();
+            for i in 1..8 {
+                s[0x94 + 40 * i..0x94 + 40 * (i + 1)].copy_from_slice(&rt0);
+            }
+            s[0x90..0x94].copy_from_slice(&1u32.to_le_bytes());
+        }
+        for i in ints {
+            if u(s, 0x94 + 40 * i) != 0 {
+                INTEGER_BLENDS.hit();
+                s[0x94 + 40 * i..0x98 + 40 * i].copy_from_slice(&0u32.to_le_bytes());
+            }
+        }
     }
     if let Some(&v) = layout_formats.iter().find(|&&v| format_number(v).is_none_or(|pc| pc != v)) {
         return bad("vertex format", v);
     }
     Ok(rect)
+}
+
+/// A graphics stream's colour target formats as the pipeline made from it names them (the PC's
+/// numbers, stand-ins included; 0 for none or one `stream` refuses).
+pub(crate) fn target_formats(s: &[u8]) -> [u32; 8] {
+    let mut out = [0; 8];
+    if s.len() < 0x2b0 {
+        return out;
+    }
+    let u = |o: usize| u32::from_le_bytes(s[o..o + 4].try_into().unwrap());
+    for (i, f) in out.iter_mut().enumerate().take(u(0x2a4).min(8) as usize) {
+        *f = format_number(u(0x284 + 4 * i)).map_or(0, |pc| crate::target_stand_in(DXGI_FORMAT(pc as i32)).map_or(pc, |sf| sf.0 as u32));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -363,6 +438,16 @@ mod tests {
         s[0x2ac..0x2b0].copy_from_slice(&118u32.to_le_bytes());
         assert_eq!(super::stream(&mut s, &[]), Ok(false));
         assert_eq!(w(&s, 0x2ac), 45);
+        // Blending on an integer target, one blend for all: each target its own, off on the integer one.
+        let mut s = plain();
+        s[0x2a4..0x2a8].copy_from_slice(&2u32.to_le_bytes());
+        s[0x288..0x28c].copy_from_slice(&57u32.to_le_bytes());
+        s[0x94..0x98].copy_from_slice(&1u32.to_le_bytes());
+        for (o, v) in [(8, 2), (12, 1), (16, 1), (20, 2), (24, 1), (28, 1)] {
+            s[0x94 + o..0x98 + o].copy_from_slice(&(v as u32).to_le_bytes());
+        }
+        assert_eq!(super::stream(&mut s, &[]), Ok(false));
+        assert_eq!((w(&s, 0x90), w(&s, 0x94), w(&s, 0x94 + 40)), (1, 1, 0));
         // The console's 189..191 are its own formats, not the PC's.
         let mut s = plain();
         s[0x284..0x288].copy_from_slice(&191u32.to_le_bytes());
@@ -376,5 +461,11 @@ mod tests {
         assert_eq!(super::state(0x100000), 0);
         assert_eq!(super::state(0x4000_0000 | 0x80), 0x80);
         assert_eq!(super::barrier_flags(0x10001), 1);
+        // Write states alone; flags the PC took.
+        assert_eq!(super::state(0x10 | 0x80), 0x10);
+        assert_eq!(super::state(0x8 | 0x4), 0x4);
+        assert_eq!(super::legal_for(0x8, 0x2, false), 0x10);
+        assert_eq!(super::legal_for(0x8 | 0x1, 0x0, false), 0);
+        assert_eq!(super::legal_for(0x1 | 0x40, 0x0, true), 0x41);
     }
 }
