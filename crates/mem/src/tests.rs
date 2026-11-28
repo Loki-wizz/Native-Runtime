@@ -86,18 +86,23 @@ fn listeners_hear_maps_and_unmaps() {
     let _serial = crate::serial();
     static SEEN: AtomicUsize = AtomicUsize::new(0);
     static AT: AtomicUsize = AtomicUsize::new(0);
+    // This test's own page frame (section, offset): the listener list is global, so only events
+    // of this test's address and frame count.
+    static FRAME: Mutex<Option<(usize, u64)>> = Mutex::new(None);
     fn heard(e: &MapEvent) {
-        let (MapEvent::Mapped { va, .. } | MapEvent::Unmapped { va, .. }) = *e;
-        {
-            if va == AT.load(Ordering::Relaxed) {
-                SEEN.fetch_add(1, Ordering::Relaxed);
-            }
+        let ours = match *e {
+            MapEvent::Mapped { va, section, offset, .. } => va == AT.load(Ordering::Relaxed) && *FRAME.lock().unwrap() == Some((section, offset)),
+            MapEvent::Unmapped { va, .. } => va == AT.load(Ordering::Relaxed),
+        };
+        if ours {
+            SEEN.fetch_add(1, Ordering::Relaxed);
         }
     }
     let a = va(1 << 20, 0x20402000, 0x3, 0x801);
+    let p = pages(1);
+    *FRAME.lock().unwrap() = page_of(p[0]);
     AT.store(a, Ordering::Relaxed);
     on_map(heard);
-    let p = pages(1);
     assert!(map_pages(a, &p));
     unmap_pages(a, 1);
     assert_eq!(SEEN.load(Ordering::Relaxed), 2);
