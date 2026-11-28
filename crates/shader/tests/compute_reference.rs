@@ -121,7 +121,11 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
             let off: u32 = rs.params[..k].iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 }).sum();
             let n = bufs;
             bufs += 1;
-            mem.map(at(n), if matches!(x, Param::Uav { .. }) { vec![0; SIZE] } else { pattern(n, SIZE, ints) });
+            let uav = matches!(x, Param::Uav { .. });
+            let bytes = if uav { vec![0; SIZE] } else { pattern(n, SIZE, ints) };
+            // A root view's Bind: table u32::MAX, dword = its parameter index.
+            binds.push(Bind { typed: false, table: u32::MAX, dword: k as u32, addr: at(n), bytes: bytes.clone(), texture: false, uav });
+            mem.map(at(n), bytes);
             set(&mut user, base + off as usize, at(n) as u32)?;
             set(&mut user, base + off as usize + 1, (at(n) >> 32) as u32)?;
         }
@@ -596,12 +600,11 @@ fn typed_views(l: &shader::lift::Lifted, env: &shader::lift::Env) -> Vec<(u32, u
 /// over the same bytes as the console's descriptor, root constants with the console's user
 /// register values, the root signature's static samplers. One group runs; returns each UAV's
 /// contents by its console address. Err: not checkable (named).
-fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store::Program, env: &shader::lift::Env, user: &[u32], binds: &[Bind]) -> Result<Vec<(u64, Vec<u8>)>, String> {
+/// `extra`: bytes of a zeroed UAV bound at u0 space899 (the mesh compare's outputs), read back
+/// as address u64::MAX.
+fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store::Program, env: &shader::lift::Env, user: &[u32], binds: &[Bind], extra: Option<u64>) -> Result<Vec<(u64, Vec<u8>)>, String> {
     if l.heap_by_index {
         return Err("a computed heap index (not bound yet)".into());
-    }
-    if l.registers.iter().any(|r| r.name == "lane_c_slot") {
-        return Err("descriptors from memory through lane_c_slot (not bound yet)".into());
     }
     let rs = env.rootsig.as_ref().ok_or("no root signature")?;
     let base = shader::layout::table_base(p.stage).ok_or("no table base")? as usize;
@@ -736,12 +739,35 @@ fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store:
     }
     // Root parameters: lane C's three tables, then the game's root constants.
     let first = |idx: usize| rs.params[..idx].iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 }).sum::<u32>() as usize;
-    let mut consts: Vec<(u32, Vec<u32>)> = vec![];
+    // The game's root parameters as the PC binds them: (type, register, space) and its value.
+    enum Root {
+        Consts(Vec<u32>),
+        View(u64),
+    }
+    let mut consts: Vec<(D3D12_ROOT_PARAMETER_TYPE, u32, u32, Root)> = vec![];
     for r in l.registers.iter().filter(|r| !r.name.starts_with("lane_c_")) {
         match r.kind {
+            // Root constants by parameter index: parameter k at b(k) space 901 (lift.rs
+            // ROOT_CONSTANT_SPACE, lanes C and H).
+            'b' if r.space == shader::lift::ROOT_CONSTANT_SPACE => {
+                let idx = r.reg as usize;
+                let Some(Param::Constants { num, .. }) = rs.params.get(idx) else { return Err(format!("{} (b{} space{}) is not root constants", r.name, r.reg, r.space)) };
+                consts.push((D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, r.reg, r.space, Root::Consts((0..*num as usize).map(|j| user.get(base + first(idx) + j).copied().unwrap_or(0)).collect())));
+            }
+            't' | 'u' => {
+                let k = rs.params.iter().position(|x| match x { Param::Srv { reg, space } => r.kind == 't' && *reg == r.reg && *space == r.space, Param::Uav { reg, space } => r.kind == 'u' && *reg == r.reg && *space == r.space, _ => false }).ok_or_else(|| format!("a game register {}{} space{} ({}) that is no root view (not bound yet)", r.kind, r.reg, r.space, r.name))?;
+                let b = binds.iter().find(|b| b.table == u32::MAX && b.dword == k as u32).ok_or("a root view without its console buffer")?;
+                let (res, ptr) = w.buffer(&b.bytes, b.bytes.len() as u64, b.uav);
+                if b.uav {
+                    uavs.push((b.addr, ptr, b.bytes.len()));
+                }
+                let va = unsafe { res.GetGPUVirtualAddress() };
+                keep.push(res);
+                consts.push((if b.uav { D3D12_ROOT_PARAMETER_TYPE_UAV } else { D3D12_ROOT_PARAMETER_TYPE_SRV }, r.reg, r.space, Root::View(va)));
+            }
             'b' => {
                 let (idx, num) = lay.constants.iter().find(|c| c.0 == r.reg).and_then(|&(_, idx)| match rs.params.get(idx as usize) { Some(Param::Constants { num, .. }) => Some((idx as usize, *num)), _ => None }).ok_or_else(|| format!("{} (b{}) is not root constants (not bound yet)", r.name, r.reg))?;
-                consts.push((r.reg, (0..num as usize).map(|j| user.get(base + first(idx) + j).copied().unwrap_or(0)).collect()));
+                consts.push((D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, r.reg, 0, Root::Consts((0..num as usize).map(|j| user.get(base + first(idx) + j).copied().unwrap_or(0)).collect())));
             }
             's' => {}
             k => return Err(format!("a game register {}{} ({}) (not bound yet)", k, r.reg, r.name)),
@@ -751,6 +777,10 @@ fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store:
     let (fct, _) = w.buffer(&facts, facts.len() as u64, false);
     let starts: Vec<u8> = (0..64u32).flat_map(|k| (256 * k).to_le_bytes()).collect();
     let (stb, _) = w.buffer(&starts, 256, false);
+    // lane_c_slot (t2 space900): every game slot "none" (u32::MAX), as the console side's view
+    // heap holds only zeroed (unbound) descriptors.
+    let (slt, _) = w.buffer(&vec![0xff; SLOTS as usize * 4], SLOTS as u64 * 4, false);
+    let ext = extra.map(|n| w.buffer(&[], n, true));
     // The root signature and pipeline live until the list has run.
     let _alive = unsafe {
         let mut params = vec![
@@ -758,8 +788,13 @@ fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store:
             D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV, Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 1, RegisterSpace: 900 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
             D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV, Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 900 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
         ];
-        for (reg, v) in &consts {
-            params.push(D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: *reg, RegisterSpace: 0, Num32BitValues: v.len() as u32 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL });
+        params.push(D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV, Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 2, RegisterSpace: 900 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL });
+        params.push(D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV, Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 899 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL });
+        for (ty, reg, space, v) in &consts {
+            params.push(match v {
+                Root::Consts(v) => D3D12_ROOT_PARAMETER { ParameterType: *ty, Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: *reg, RegisterSpace: *space, Num32BitValues: v.len() as u32 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+                Root::View(_) => D3D12_ROOT_PARAMETER { ParameterType: *ty, Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: *reg, RegisterSpace: *space } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+            });
         }
         let statics: Vec<D3D12_STATIC_SAMPLER_DESC> = rs
             .samplers
@@ -797,8 +832,15 @@ fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store:
         w.list.SetComputeRootShaderResourceView(0, rem.GetGPUVirtualAddress());
         w.list.SetComputeRootShaderResourceView(1, fct.GetGPUVirtualAddress());
         w.list.SetComputeRootConstantBufferView(2, stb.GetGPUVirtualAddress());
-        for (k, (_, v)) in consts.iter().enumerate() {
-            w.list.SetComputeRoot32BitConstants(3 + k as u32, v.len() as u32, v.as_ptr() as *const c_void, 0);
+        w.list.SetComputeRootShaderResourceView(3, slt.GetGPUVirtualAddress());
+        // u0 space899: the extra output, or the facts buffer as a stand-in no program declares.
+        w.list.SetComputeRootUnorderedAccessView(4, ext.as_ref().map_or(fct.GetGPUVirtualAddress(), |e| e.0.GetGPUVirtualAddress()));
+        for (k, (ty, _, _, v)) in consts.iter().enumerate() {
+            match v {
+                Root::Consts(v) => w.list.SetComputeRoot32BitConstants(5 + k as u32, v.len() as u32, v.as_ptr() as *const c_void, 0),
+                Root::View(va) if *ty == D3D12_ROOT_PARAMETER_TYPE_UAV => w.list.SetComputeRootUnorderedAccessView(5 + k as u32, *va),
+                Root::View(va) => w.list.SetComputeRootShaderResourceView(5 + k as u32, *va),
+            }
         }
         w.list.Dispatch(1, 1, 1);
         for (_, tx, rb, _) in &images {
@@ -821,7 +863,10 @@ fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store:
             rb.Unmap(0, None);
         }
     }
-    drop((rem, fct, stb, keep));
+    if let (Some((_, ptr)), Some(n)) = (&ext, extra) {
+        out.push((u64::MAX, unsafe { std::slice::from_raw_parts(*ptr, n as usize) }.to_vec()));
+    }
+    drop((rem, fct, stb, slt, ext, keep));
     Ok(out)
 }
 
@@ -885,7 +930,7 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
             Ok(c) => c,
             Err(e) => { no(format!("dxc: {}", reason(e.lines().next().unwrap_or("")))); continue }
         };
-        let pc = match on_warp(&mut w, &cs, &l, &p, env, &user, &binds) {
+        let pc = match on_warp(&mut w, &cs, &l, &p, env, &user, &binds, None) {
             Ok(x) => x,
             Err(e) => { no(e); continue }
         };
