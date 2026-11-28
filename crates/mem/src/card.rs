@@ -61,11 +61,14 @@ pub(crate) fn pool_bytes() -> (usize, bool) {
 
 /// `VICTORY_MEM_POOL_IN_PC=1`: the write-only pool stays the game's own PC memory, opened as a
 /// heap for the card at its first bind (the slow form, every bind counted): no fence and so no
-/// driver wait at boot (15-18 s), and 2.2 GB of the card left to what it renders. The buffer
+/// driver wait at boot (15-30 s), and 2.2 GB of the card left to what it renders. Nothing else
+/// is fenced either (the graphics heap, the placeholder area's pieces, the uncached commits stay
+/// PC memory opened for the card): the driver's wait comes at the first fenced heap, whichever
+/// it is (gate5e: the graphics heap's move waited past the game's 18 s watchdog). The buffer
 /// over opened memory takes unordered access (the game's views into the pool, gate5a); an upload
 /// heap's does not. Tests set it with `set_in_pc`.
 static IN_PC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-fn in_pc() -> bool {
+pub(crate) fn in_pc() -> bool {
     *IN_PC.get_or_init(|| std::env::var("VICTORY_MEM_POOL_IN_PC").as_deref() == Ok("1"))
 }
 #[cfg(test)]
@@ -170,7 +173,9 @@ pub(crate) fn release(va: usize) {
 }
 
 /// Reserve every free range of at least `min` bytes, except `[keep, keep+keep_len)`.
+pub(crate) static FENCES: host::Counter = host::Counter::new("mem: address-space fences raised for a card heap's placement (the driver's one-time wait comes at the first)");
 pub(crate) fn fence(min: usize, keep: usize, keep_len: usize) -> Vec<usize> {
+    FENCES.hit();
     let mut si = SYSTEM_INFO::default();
     unsafe { GetSystemInfo(&mut si) };
     let (mut va, top) = (si.lpMinimumApplicationAddress as usize, si.lpMaximumApplicationAddress as usize);
@@ -262,7 +267,7 @@ pub(crate) fn commit_on_card_at(base: usize) -> bool {
 /// `VICTORY_MEM_UNCACHED_ON_CARD=0` is the fallback that keeps PC memory.
 pub(crate) fn commit_on_card(size: usize, below_4g: bool) -> Option<usize> {
     let made = (|| {
-        if std::env::var("VICTORY_MEM_UNCACHED_ON_CARD").as_deref() == Ok("0") {
+        if std::env::var("VICTORY_MEM_UNCACHED_ON_CARD").as_deref() == Ok("0") || in_pc() {
             return None;
         }
         let dev = device0()?;

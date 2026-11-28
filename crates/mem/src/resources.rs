@@ -118,6 +118,7 @@ pub(crate) fn piece_ranges() -> Vec<(usize, usize)> {
 
 const POOL_TARGETS: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0);
 static POOL_TO_CARD: host::Counter = host::Counter::new("mem: write-only pool resources the card writes, homed in a card heap (the pool in PC memory)");
+static KEPT_IN_PC: host::Counter = host::Counter::new("mem: placeholder-area resources kept in PC memory opened for the card (VICTORY_MEM_POOL_IN_PC=1: no fenced heaps)");
 static MADE: host::Counter = host::Counter::new("mem: placeholder-area resources made");
 static TO_CARD: host::Counter = host::Counter::new("mem: placeholder-area resources homed in a card heap (targets, shader-written)");
 static IN_PIECE: host::Counter = host::Counter::new("mem: placeholder-area resources homed in a piece on the card");
@@ -196,6 +197,10 @@ pub fn resource_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> Resource
             }
             return ResourceHome::PcMemory;
         }
+    }
+    if crate::card::in_pc() {
+        KEPT_IN_PC.hit();
+        return ResourceHome::PcMemory;
     }
     // Move the pieces it touches, as one heap.
     let lo = r.base + (va - r.base) / PIECE * PIECE;
@@ -369,6 +374,9 @@ pub(crate) fn graphics_heap_moved(base: usize, size: usize) -> bool {
 static GRAPHICS_HEAP_ON_CARD: host::Counter = host::Counter::new("mem: the graphics heap's one buffer moved onto a GPU upload heap");
 
 fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), String> {
+    if crate::card::in_pc() {
+        return Err("VICTORY_MEM_POOL_IN_PC=1: no fenced card heaps".into());
+    }
     let dev = crate::card::device0().ok_or("no device yet")?;
     let ty = crate::card::upload_heap_type(&dev);
     if ty != D3D12_HEAP_TYPE_GPU_UPLOAD {
