@@ -434,110 +434,177 @@ pub fn query_stubs(code: &[u8], wave64: bool, vgprs: u16, plans: &[QueryPlan]) -
 }
 
 
-/// (lane F) A [`QueryPlan`] for one site, from the site finder's record and the code around it:
-/// the registers the code after the walk reads (written in the loop, read after its exit
-/// before an SGPR write replaces them; a VGPR write may be partial, so it does not end the
-/// search) each given a role, or the site refused with why. Roles: the extent (the committed
-/// distance); far (selected from a `v_min_f32` in the loop); hit (the one other committed
-/// register); a cut-off marker (first read as `== -1`: 0, a query always finishes); the
-/// loop's active mask (`s_andn2 s, s, exec` in the loop: 0 at the exit). The instance mask comes
-/// from `shader::walks` (a literal or nothing). Every walk is planned closest-hit: a first-hit
-/// walk gets the nearest hit, which is one of its own.
-pub fn derive_plan(code: &[u8], wave64: bool, vgprs: u16, site: &rtsites::Site, program: &str) -> Result<QueryPlan, &'static str> {
-    use crate::ir::effects_of;
+/// (lane F) The program's walks' plans ([`QueryPlan`]), one per site in order, or why not:
+/// from the site finder's record and the code after each walk. A register the walk writes is
+/// one the code after it reads when some lane can read the walk's value: the read's SSA value
+/// is followed back through partial writes (a lane outside a write's guard keeps the old value)
+/// and phis to a value made in the loop, and the engine's lane analysis must leave a lane that
+/// meets the read's conditions and none of those writes' guards
+/// ([`crate::structure::Bools::meet`]; when that search grows too large the lane is assumed to
+/// exist). Each such register gets a role or the site is refused, naming the register and the
+/// read: the extent (the committed distance); far (selected from a `v_min_f32` in the loop);
+/// hit (the one other committed register, or one the loop selects into that the code after
+/// only tests against 0); a cut-off marker (read as `== -1`: 0, a query always
+/// finishes); the loop's active mask (`s_andn2 s, s, exec` in the loop: 0 at the exit). Every
+/// walk is planned closest-hit: a first-hit walk gets the nearest hit, which is one of its own.
+pub fn derive_plans(code: &[u8], wave64: bool, vgprs: u16, sites: &[rtsites::Site], program: &str) -> Vec<Result<QueryPlan, String>> {
+    use crate::ir::{Value, effects_of};
     if wave64 {
-        return Err("wave64");
+        return sites.iter().map(|_| Err("wave64".to_string())).collect();
     }
-    let list = gfx10::decode(code).map_err(|_| "decode")?;
-    let start = site.top_loop.unwrap_or(site.lane_loop).0;
-    let exit = site.exit;
+    let (Ok(list), Ok(p)) = (gfx10::decode(code), crate::ir::build(code, wave64, vgprs)) else {
+        return sites.iter().map(|_| Err("the program does not decode or build".to_string())).collect();
+    };
+    let Ok(st) = crate::structure::structure(&p) else {
+        return sites.iter().map(|_| Err("the lane analysis refuses the program".to_string())).collect();
+    };
+    // Where each value is made: (block, Some(instruction)), or (block, None) for a phi.
+    let mut defs: Defs = Default::default();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for ph in &blk.phis {
+            defs.insert(ph.value, (b, None));
+        }
+        for (i, inst) in blk.insts.iter().enumerate() {
+            for &(_, v) in &inst.writes {
+                defs.insert(v, (b, Some(i)));
+            }
+        }
+    }
     let name = |i: &Instruction| i.name().unwrap_or("");
     let fx = |i: &Instruction| effects_of(i, wave64, vgprs);
-    let inside: Vec<&Instruction> = list.iter().filter(|i| i.offset >= start && i.offset < exit).collect();
-    let after: Vec<&Instruction> = list.iter().filter(|i| i.offset >= exit).take(600).collect();
-    let mut written: Vec<Reg> = Vec::new();
-    for i in &inside {
-        // (None: an instruction the IR drops, a wait or a nop: no effects.)
-        for r in fx(i).map_or(Vec::new(), |e| e.1) {
-            if !written.contains(&r) {
-                written.push(r);
-            }
-        }
-    }
-    // The first instruction after the exit that reads r, unless a write replaces it first: any
-    // scalar write, and a vector write until the code first narrows exec (a saveexec, a
-    // `v_cmpx`, an AND into exec). After that a vector write may leave lanes holding the walk's
-    // value; it hides it only from reads before exec next changes (the same lanes).
-    let first_read = |r: Reg| -> Option<&Instruction> {
-        let (mut narrowed, mut epoch, mut hidden) = (false, 0usize, None);
-        for i in &after {
-            let Some((rd, wr)) = fx(i) else { continue };
-            if rd.contains(&r) && hidden != Some(epoch) {
-                return Some(i);
-            }
-            if wr.contains(&r) {
-                if !matches!(r, Reg::V(_)) || !narrowed {
-                    return None;
+    sites
+        .iter()
+        .map(|site| {
+            let start = site.top_loop.unwrap_or(site.lane_loop).0;
+            let exit = site.exit;
+            let inside = |b: usize| p.blocks[b].offset >= start && p.blocks[b].offset < exit;
+            let mut written: Vec<Reg> = Vec::new();
+            for blk in p.blocks.iter().enumerate().filter(|(b, _)| inside(*b)).map(|x| x.1) {
+                for inst in &blk.insts {
+                    for &(r, _) in &inst.writes {
+                        if !written.contains(&r) && !matches!(r, Reg::S(126) | Reg::S(127) | Reg::Scc) {
+                            written.push(r);
+                        }
+                    }
                 }
-                hidden = Some(epoch);
             }
-            if wr.contains(&Reg::S(126)) {
-                epoch += 1;
-                let n = name(i);
-                narrowed |= n.contains("saveexec") || n.starts_with("v_cmpx") || !n.starts_with("s_mov");
-            }
-        }
-        None
-    };
-    let mins: Vec<u8> = inside.iter().filter(|i| name(i) == "v_min_f32").filter_map(|i| fx(i)).flat_map(|e| e.1).filter_map(|r| if let Reg::V(v) = r { Some(v) } else { None }).collect();
-    let selects_min = |v: u8| inside.iter().any(|i| name(i) == "v_cndmask_b32" && fx(i).is_some_and(|e| e.1.contains(&Reg::V(v)) && e.0.iter().any(|r| matches!(r, Reg::V(m) if mins.contains(m)))));
-    let active_mask = |s: u8| inside.iter().any(|i| name(i) == "s_andn2_b32" && fx(i).is_some_and(|e| e.1.contains(&Reg::S(s)) && e.0.contains(&Reg::S(126))));
-    let mut p = QueryPlan {
-        program: program.to_string(),
-        first: start,
-        exit,
-        va: 0,
-        origin: site.ray.origin.map(u32::from),
-        dir: site.ray.direction.map(u32::from),
-        extent: u32::from(site.ray.extent),
-        tmin: site.tmin.map(u32::from),
-        mask: 0xFF,
-        closest: true,
-        hit: None,
-        far: None,
-        zero: Vec::new(),
-        vzero: Vec::new(),
-    };
-    for r in written {
-        let Some(reader) = first_read(r) else { continue };
-        match r {
-            Reg::V(v) if u32::from(v) == p.extent => {}
-            Reg::V(v) if selects_min(v) && p.far.is_none() => p.far = Some(u32::from(v)),
-            // (-1 is inline constant 193, in a source field's low nine bits.)
-            Reg::V(v) if name(reader).starts_with("v_cmp_eq") && reader.words.iter().any(|&w| w & 0x1FF == 0xC1) => p.vzero.push(u32::from(v)),
-            Reg::V(v) if site.committed.contains(&v) && p.hit.is_none() => p.hit = Some(u32::from(v)),
-            Reg::S(s) if active_mask(s) => p.zero.push(u32::from(s)),
-            Reg::S(126) | Reg::S(127) => {}
-            Reg::Scc => {}
-            _ => {
-                if std::env::var_os("XLATE_PLAN_WHY").is_some() {
-                    eprintln!("{program} {start:#x}: {r:?} first read by {} at {:#x} has no role (committed {:?}, extent v{})", name(reader), reader.offset, site.committed, p.extent);
+            // The first read (by offset) after the walk that can see the walk's value of r.
+            let live_read = |r: Reg| -> Option<&crate::ir::Inst> {
+                let mut best: Option<&crate::ir::Inst> = None;
+                for (b, blk) in p.blocks.iter().enumerate().filter(|(b, _)| !inside(*b)) {
+                    for (i, inst) in blk.insts.iter().enumerate() {
+                        let Some(&(_, v)) = inst.reads.iter().find(|x| x.0 == r) else { continue };
+                        // A read of the instruction's own operands, not a partial write's old value.
+                        if !fx(&inst.machine).is_some_and(|e| e.0.contains(&r)) {
+                            continue;
+                        }
+                        let mut cond = vec![(st.reach[b], true)];
+                        if let Some(g) = st.guards[b][i] {
+                            cond.push((g, true));
+                        }
+                        if walk_value(&p, &st, &defs, &inside, r, v, &mut cond, &mut Default::default()) && best.is_none_or(|x| inst.machine.offset < x.machine.offset) {
+                            best = Some(inst);
+                        }
+                    }
                 }
-                return Err("a register the code after the walk reads that has no role");
+                best
+            };
+            let in_loop: Vec<&Instruction> = list.iter().filter(|i| i.offset >= start && i.offset < exit).collect();
+            let mins: Vec<u8> = in_loop.iter().filter(|i| name(i) == "v_min_f32").filter_map(|i| fx(i)).flat_map(|e| e.1).filter_map(|r| if let Reg::V(v) = r { Some(v) } else { None }).collect();
+            let selects_min = |v: u8| in_loop.iter().any(|i| name(i) == "v_cndmask_b32" && fx(i).is_some_and(|e| e.1.contains(&Reg::V(v)) && e.0.iter().any(|r| matches!(r, Reg::V(m) if mins.contains(m)))));
+            // Written in the loop by a select, or moved there from one.
+            let selects: Vec<Reg> = in_loop.iter().filter(|i| name(i) == "v_cndmask_b32").filter_map(|i| fx(i)).flat_map(|e| e.1).collect();
+            let selected = |v: u8| selects.contains(&Reg::V(v)) || in_loop.iter().any(|i| name(i) == "v_mov_b32" && fx(i).is_some_and(|e| e.1.contains(&Reg::V(v)) && e.0.iter().any(|r| selects.contains(r))));
+            let active_mask = |s: u8| in_loop.iter().any(|i| name(i) == "s_andn2_b32" && fx(i).is_some_and(|e| e.1.contains(&Reg::S(s)) && e.0.contains(&Reg::S(126))));
+            let mut q = QueryPlan {
+                program: program.to_string(),
+                first: start,
+                exit,
+                va: 0,
+                origin: site.ray.origin.map(u32::from),
+                dir: site.ray.direction.map(u32::from),
+                extent: u32::from(site.ray.extent),
+                tmin: site.tmin.map(u32::from),
+                mask: 0xFF,
+                closest: true,
+                hit: None,
+                far: None,
+                zero: Vec::new(),
+                vzero: Vec::new(),
+            };
+            for r in written {
+                let Some(reader) = live_read(r) else { continue };
+                let rn = reader.name();
+                match r {
+                    Reg::V(v) if u32::from(v) == q.extent => {}
+                    Reg::V(v) if selects_min(v) && q.far.is_none() => q.far = Some(u32::from(v)),
+                    // (-1 is inline constant 193, in a source field's low nine bits.)
+                    Reg::V(v) if rn.starts_with("v_cmp_eq") && reader.machine.words.iter().any(|&w| w & 0x1FF == 0xC1) => q.vzero.push(u32::from(v)),
+                    Reg::V(v) if site.committed.contains(&v) && q.hit.is_none() => q.hit = Some(u32::from(v)),
+                    // A register the loop selects into (or moves a select's result to) and the code after tests against 0
+                    // (inline constant 128): the committed node, as hit.
+                    Reg::V(v) if q.hit.is_none() && rn.starts_with("v_cmp_ne") && reader.machine.words.iter().any(|&w| w & 0x1FF == 0x80) && selected(v) => q.hit = Some(u32::from(v)),
+                    Reg::S(s) if active_mask(s) => q.zero.push(u32::from(s)),
+                    _ => return Err(format!("{r:?} read by {rn} at {:#x} has no role", reader.machine.offset)),
+                }
             }
+            // The structure's title address: the descriptor the walk's set-up loaded.
+            let k = list.partition_point(|i| i.offset < start);
+            let load = descriptor_load(&list, start).or_else(|| descriptor_load_x2(&list, k)).ok_or("no descriptor load before the walk")?;
+            let Fields::Smem { data: Some(Operand::Scalar { code, .. }), .. } = list[load].fields(wave64) else {
+                return Err("the descriptor load's form".to_string());
+            };
+            if list[load + 1..k].iter().any(|i| fx(i).is_some_and(|e| e.1.contains(&Reg::S(code)) || e.1.contains(&Reg::S(code + 1)))) {
+                return Err("the descriptor's dwords rewritten before the loop".to_string());
+            }
+            q.va = u32::from(code);
+            Ok(q)
+        })
+        .collect()
+}
+
+type Defs = std::collections::HashMap<crate::ir::Value, (usize, Option<usize>)>;
+
+/// Whether some lane meeting `cond` holds in `v` a value made in the loop (`inside`): through
+/// phis, and through partial writes to the lanes outside their guards.
+#[allow(clippy::too_many_arguments)]
+fn walk_value(p: &crate::ir::Program, st: &crate::structure::Structured, defs: &Defs, inside: &dyn Fn(usize) -> bool, reg: Reg, v: crate::ir::Value, cond: &mut Vec<(crate::structure::Bool, bool)>, seen: &mut std::collections::HashSet<crate::ir::Value>) -> bool {
+    // A value met again on this path (a loop's phi through its own body) adds no new way in.
+    if !seen.insert(v) {
+        return false;
+    }
+    if seen.len() > 4096 {
+        return true;
+    }
+    let Some(&(b, i)) = defs.get(&v) else { return false };
+    if inside(b) {
+        return st.bools.meet(cond);
+    }
+    match i {
+        None => {
+            // Each argument as the lanes that come along its edge hold it: they met what holds
+            // entering its predecessor.
+            let args = p.blocks[b].phis.iter().find(|ph| ph.value == v).map(|ph| ph.args.clone()).unwrap_or_default();
+            args.into_iter().zip(p.blocks[b].preds.clone()).any(|(a, pred)| {
+                cond.push((st.reach[pred], true));
+                let live = walk_value(p, st, defs, inside, reg, a, cond, seen);
+                cond.pop();
+                live
+            })
+        }
+        Some(i) => {
+            let inst = &p.blocks[b].insts[i];
+            let Some(g) = st.guards[b][i] else { return false };
+            if !matches!(reg, Reg::V(_)) {
+                return false;
+            }
+            let Some(&(_, old)) = inst.reads.iter().find(|r| r.0 == reg) else { return false };
+            cond.push((g, false));
+            let live = walk_value(p, st, defs, inside, reg, old, cond, seen);
+            cond.pop();
+            live
         }
     }
-    // The structure's title address: the descriptor the walk's set-up loaded, as the trace does.
-    let k = list.partition_point(|i| i.offset < start);
-    let load = descriptor_load(&list, start).or_else(|| descriptor_load_x2(&list, k)).ok_or("no descriptor load before the walk")?;
-    let Fields::Smem { data: Some(Operand::Scalar { code, .. }), .. } = list[load].fields(wave64) else { return Err("the descriptor load's form") };
-    let d = u32::from(code);
-    // Still holding the descriptor at the loop's entry: no write to its two dwords between.
-    if list[load + 1..k].iter().any(|i| fx(i).is_some_and(|e| e.1.contains(&Reg::S(d as u8)) || e.1.contains(&Reg::S(d as u8 + 1)))) {
-        return Err("the descriptor's dwords rewritten before the loop");
-    }
-    p.va = d;
-    Ok(p)
 }
 
 /// The two-dword scalar load of a structure view's descriptor nearest before instruction `k`
