@@ -1182,6 +1182,14 @@ pub enum Stride {
     Format(DXGI_FORMAT, u32),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// (lane F's cost probes) With n > 0, [`Host::dispatch`] runs the dispatch once untimed,
+    /// then n times between GPU timestamps, and leaves the mean milliseconds in [`TIMED_MS`].
+    pub static TIME_REPEATS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub static TIMED_MS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
 /// Bindings for [`Host::dispatch`]: root arguments, the view heap in order,
 /// the sampler heap, and the group counts.
 #[cfg(test)]
@@ -1665,6 +1673,31 @@ impl Host {
             }
             let [x, y, z] = d.groups;
             list.Dispatch(x, y, z);
+            let repeats = TIME_REPEATS.with(|c| c.get());
+            let timing = if repeats > 0 {
+                let qh: ID3D12QueryHeap = {
+                    let mut q: Option<ID3D12QueryHeap> = None;
+                    dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut q).map_err(err)?;
+                    q.ok_or("no query heap")?
+                };
+                let rb = make(D3D12_HEAP_TYPE_READBACK, &buffer(16, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST)?;
+                let all_uav = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }) },
+                };
+                list.ResourceBarrier(&[all_uav.clone()]);
+                list.EndQuery(&qh, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                for _ in 0..repeats {
+                    list.Dispatch(x, y, z);
+                    list.ResourceBarrier(&[all_uav.clone()]);
+                }
+                list.EndQuery(&qh, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                list.ResolveQueryData(&qh, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &rb, 0);
+                Some((qh, rb))
+            } else {
+                None
+            };
             for (r, size, n, rb) in &uavs {
                 // (Buffers were promoted from the common state by the dispatch.)
                 list.ResourceBarrier(&[transition(
@@ -1693,6 +1726,14 @@ impl Host {
                     return Err(format!("device removed: {}", err(e)));
                 }
                 std::thread::yield_now();
+            }
+            if let Some((_qh, rb)) = &timing {
+                let mut p = std::ptr::null_mut();
+                rb.Map(0, None, Some(&mut p)).map_err(err)?;
+                let t = std::slice::from_raw_parts(p.cast::<u64>(), 2);
+                let f = queue.GetTimestampFrequency().map_err(err)? as f64;
+                TIMED_MS.with(|c| c.set((t[1] - t[0]) as f64 / f * 1000.0 / f64::from(repeats)));
+                rb.Unmap(0, None);
             }
             let mut out = Vec::new();
             for (_, size, n, rb) in &uavs {

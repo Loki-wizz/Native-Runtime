@@ -1092,3 +1092,128 @@ fn the_kits_own_walk_over_images_finds_the_closest_accepted_triangle_on_the_card
         eprintln!("kit walk over images ok with alpha {alpha:?}");
     }
 }
+
+/// (lane F) The cost probe's scene: a 16 x 16 grid of instances of one BLAS. Geometry 0 is
+/// opaque, a 32 x 32 grid of quads at z 10 (2,048 triangles); geometry 1 is alpha-tested (no
+/// flags), four layers of 16 x 16 quads at z 2, 4, 6, 8 (2,048 triangles).
+fn bench_scene() -> Scene {
+    let quads = |n: usize, z: f32| -> Vec<[f32; 3]> {
+        let s = 1.0 / n as f32;
+        (0..n * n)
+            .flat_map(|k| {
+                let (x, y) = ((k % n) as f32 * s, (k / n) as f32 * s);
+                [[x, y, z], [x, y + s, z], [x + s, y, z], [x + s, y, z], [x, y + s, z], [x + s, y + s, z]]
+            })
+            .collect()
+    };
+    let leaves: Vec<[f32; 3]> = [2.0, 4.0, 6.0, 8.0].iter().flat_map(|&z| quads(16, z)).collect();
+    Scene {
+        geometries: vec![(1, quads(32, 10.0)), (0, leaves)],
+        instances: (0..256).map(|i| (translation((i % 16) as f32, (i / 16) as f32, 0.0), 0)).collect(),
+        masks: Vec::new(),
+    }
+}
+
+/// (lane F) Card cost of the image form against the plain form, on the cost probe's scene and
+/// rays (`XLATE_BENCH_DIR=<folder>` holding `kit_ss.bin`, `kit_ht.bin` (the kit's walks, compiled
+/// by the console compiler) and `plain.cso` (the same source with a plain `RayQuery`, by the
+/// SDK's dxc): one ray a pixel of 1280 x 720, the alpha test in the Proceed loop). Prints the
+/// mean milliseconds of each over 20 dispatches, the candidates a ray, and whether the forms
+/// agree ray by ray. Card only (`VICTORY_CARD=1`).
+#[test]
+fn the_image_form_against_a_plain_ray_query_on_the_card() {
+    use super::host::{TIMED_MS, TIME_REPEATS};
+    use super::{MEMORY_FAULTS, MEMORY_PAGES, USER_MEMORY_BASE, USER_VIEW_ADDRESS};
+    let Some(dir) = std::env::var_os("XLATE_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+    let (w, h) = (1280u32, 720u32);
+    let scene = bench_scene();
+    let (memory, _) = title_memory(&scene);
+    let alpha: Vec<u32> = (0..128u32).map(|k| (k * 7 / 3) & 1).collect();
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no card allowed (VICTORY_CARD=1); skipped");
+        return;
+    };
+    assert!(inline_rays(&host), "DXR 1.1");
+    TIME_REPEATS.set(20);
+    let mut results: Vec<(&str, f64, Vec<u32>)> = Vec::new();
+    // The plain form: its own root signature (in the DXIL); table t0-t1, u0.
+    let cso = std::fs::read(dir.join("plain.cso")).expect("plain.cso");
+    let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &cso) }.expect("its root signature");
+    let pso = host.compute_pipeline_with(&root, &cso).expect("plain pipeline");
+    let out = host
+        .dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Table { sampler: false, index: 0 })],
+            views: &[View::Accel(&scene), View::Buffer { data: &alpha, stride: Stride::Raw }, View::RawUav(4 * w * h)],
+            samplers: &[],
+            groups: [w / 32, h, 1],
+        })
+        .expect("plain dispatch");
+    results.push(("plain RayQuery", TIMED_MS.get(), out[0].clone()));
+    for name in ["kit_ss", "kit_ht"] {
+        let bytes = std::fs::read(dir.join(format!("{name}.bin"))).expect("the kit probe");
+        super::TEST_NATIVE_RT.set(Some(true));
+        let mut shader = super::translate(&bytes).expect("translates");
+        super::TEST_NATIVE_RT.set(None);
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut shader.dxil).expect("DXIL validation");
+        }
+        const ACCEL: u32 = 3;
+        const COPIES: u32 = 4;
+        let mut constants = vec![0; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            constants[u.index as usize] = match (u.root, u.slot, u.dword) {
+                (RootType::Other(USER_VIEW_ADDRESS), 0, 0) => TLAS_AT as u32,
+                (RootType::Other(a), 0, 0) if a == USER_VIEW_ADDRESS + 1 => (TLAS_AT >> 32) as u32,
+                (RootType::Other(USER_MEMORY_BASE), _, 0) => COPIES,
+                (RootType::Other(USER_MEMORY_BASE), _, 1) => 1,
+                _ => 0,
+            };
+        }
+        let mut directory = vec![0u32; 2 * MEMORY_PAGES as usize];
+        let p0 = (TLAS_AT >> 16) as usize;
+        for k in 0..memory.len().div_ceil(0x4000) {
+            directory[2 * (p0 + k)] = 1;
+            directory[2 * (p0 + k) + 1] = 0x1_0000 * k as u32;
+        }
+        let mut table = vec![0u32; 4 + 16];
+        table[0] = 1;
+        table[4] = TLAS_AT as u32;
+        table[5] = (TLAS_AT >> 32) as u32;
+        table[6] = ACCEL;
+        table[7] = scene.instances.len() as u32;
+        table[8] = TLAS_AT as u32;
+        table[9] = (TLAS_AT >> 32) as u32;
+        let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
+        let out = host
+            .dispatch(&root, &pso, &Dispatch {
+                roots: vec![
+                    (0, Root::Constants(constants)),
+                    (1, Root::View { srv: true, data: table }),
+                    (2, Root::Uav(2 * MEMORY_FAULTS + 4096)),
+                    (3, Root::View { srv: true, data: directory }),
+                ],
+                views: &[
+                    View::Buffer { data: &[0; 4], stride: Stride::Raw },
+                    View::Buffer { data: &alpha, stride: Stride::Raw },
+                    View::RawUav(4 * w * h),
+                    View::Accel(&scene),
+                    View::RawUav(4),
+                    View::RawUavData(&memory),
+                ],
+                samplers: &[],
+                groups: [w / 32, h, 1],
+            })
+            .expect("image dispatch");
+        results.push((name, TIMED_MS.get(), out[0].clone()));
+    }
+    TIME_REPEATS.set(0);
+    let plain = results[0].2.clone();
+    let rays = (w * h) as usize;
+    for (name, ms, out) in &results {
+        let hits = (0..rays).filter(|&r| out[4 * r] != 0).count();
+        let cands: u64 = (0..rays).map(|r| u64::from(out[4 * r + 3] & 0xffff)).sum();
+        let agree = (0..rays).filter(|&r| out[4 * r] == plain[4 * r] && (f32::from_bits(out[4 * r + 1]) - f32::from_bits(plain[4 * r + 1])).abs() < 1e-4 && out[4 * r + 2] == plain[4 * r + 2]).count();
+        eprintln!("{name:16} {ms:8.3} ms for {rays} rays; hits {hits}; candidates a ray {:.2}; agrees with plain on {agree} of {rays}", cands as f64 / rays as f64);
+    }
+}

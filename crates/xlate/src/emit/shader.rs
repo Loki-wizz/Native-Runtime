@@ -465,6 +465,12 @@ pub const USER_QUAD_MASK: u32 = 0x10c;
 /// R9G9B9E5 target held as 16-bit float is not one unless the console's is). 0: none. Asked for
 /// by pixel programs with colour exports only with [`fp16_rtz`] on.
 pub const USER_FP16_TARGETS: u32 = 0x10e;
+/// `RootType::Other` code of the user-data dwords the host sets at a dispatch the title counts in
+/// threads (the console's `DispatchX` with `USE_THREAD_DIMENSIONS`, 0x20, X-699): the metadata's
+/// `dword` 0, 1, 2 say which of x, y, z, each the count of threads along it that run (u32::MAX:
+/// all of every group). Asked for by the thread-count form of a compute program
+/// ([`thread_count`]), whose threads past the counts are not launched.
+pub const USER_DISPATCH_THREADS: u32 = 0x10f;
 
 thread_local! {
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -476,6 +482,28 @@ thread_local! {
 /// should pay for it (the host picks the form where the draw's mask is not all ones).
 pub fn quad_mask() -> bool {
     QUAD_MASK.get()
+}
+
+thread_local! {
+    static THREAD_COUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether compute programs translated on this thread now take their thread-count form
+/// ([`USER_DISPATCH_THREADS`]): the console runs a dispatch counted in threads as whole groups
+/// less the last group's threads past the counts, which it never launches. Those threads return
+/// at entry, or, in a program whose group waits at barriers, stay for the barriers and do nothing
+/// else (no memory, no part in ballots and wave reductions). A second form: the host picks it for
+/// such a dispatch whose counts are not whole groups.
+pub fn thread_count() -> bool {
+    THREAD_COUNT.get()
+}
+
+/// `f` with [`thread_count`] on for this thread.
+pub fn with_thread_count<T>(f: impl FnOnce() -> T) -> T {
+    let was = THREAD_COUNT.replace(true);
+    let r = f();
+    THREAD_COUNT.set(was);
+    r
 }
 
 /// `f` with [`quad_mask`] on for this thread.
@@ -499,6 +527,8 @@ const _: () = assert!(
         && USER_E5_TARGETS != USER_VIEW_BIAS
         && USER_FP16_TARGETS != USER_QUAD_MASK + 1
         && USER_FP16_TARGETS != USER_ROOT_MARK + 1
+        && USER_DISPATCH_THREADS != USER_QUAD_MASK + 1
+        && USER_DISPATCH_THREADS != USER_ROOT_MARK + 1
 );
 
 thread_local! {
@@ -569,6 +599,7 @@ mod host_word_tests {
             USER_QUAD_MASK,
             USER_QUAD_MASK + 1,
             USER_FP16_TARGETS,
+            USER_DISPATCH_THREADS,
         ];
         let n = codes.len();
         codes.sort_unstable();

@@ -514,6 +514,17 @@ fn frame_waits_return_once_a_boundary() {
     assert_eq!(next_boundary(450, 100, 200), 500, "a late wait takes the next boundary, not a missed one");
 }
 
+/// The pacing timer blocks about as long as asked (not spinning: the thread's processor time
+/// stays small).
+#[cfg(test)]
+#[test]
+fn the_pacing_timer_blocks_for_its_time() {
+    let t = std::time::Instant::now();
+    assert!(timer_to(5000), "a high-resolution waitable timer on this system");
+    let us = t.elapsed().as_micros();
+    assert!((4500..20000).contains(&us), "blocked {us} us for 5000");
+}
+
 fn clock_us() -> u64 {
     static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
@@ -528,6 +539,21 @@ fn pace_on() -> bool {
 /// game set (an origin event at offset 0 is the interval's start), once per boundary, so the game
 /// loop runs at the console's rate and not at the PC's (gate4c: about 300 presents a second
 /// against the game's 33,333 us). `VICTORY_FRAME_PACE=0`: not held. False: the timeout came first.
+/// Block the calling thread `us` microseconds on a high-resolution waitable timer (false: the
+/// system has none).
+fn timer_to(us: u64) -> bool {
+    use windows::Win32::System::Threading::*;
+    thread_local! {
+        static TIMER: Option<windows::Win32::Foundation::HANDLE> = unsafe { CreateWaitableTimerExW(None, windows::core::PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.ok();
+    }
+    TIMER.with(|t| {
+        let Some(t) = *t else { return false };
+        // Relative, in 100 ns units.
+        let due = -(us as i64 * 10);
+        unsafe { SetWaitableTimer(t, &due, 0, None, None, false) }.is_ok() && unsafe { WaitForSingleObject(t, INFINITE) } == windows::Win32::Foundation::WAIT_OBJECT_0
+    })
+}
+
 fn paced_wait(timeout_ms: u32) -> bool {
     let len = INTERVAL_US.load(Relaxed) as u64;
     if len == 0 || !pace_on() {
@@ -541,13 +567,23 @@ fn paced_wait(timeout_ms: u32) -> bool {
         return false;
     }
     PACED.hit();
-    // Sleep to a millisecond before, then yield to the boundary.
-    if target - now > 1500 {
-        std::thread::sleep(std::time::Duration::from_micros(target - now - 1000));
+    // A high-resolution timer to the boundary (blocked, not spun); a millisecond's sleep and a
+    // spin where the system has none.
+    let spun = std::time::Instant::now();
+    // (The timer to 300 us before the boundary, then a short spin: the boundary kept to the microsecond.)
+    if target - now > 300 && timer_to(target - now - 300) {
+        while clock_us() < target {
+            std::thread::yield_now();
+        }
+    } else {
+        if target - now > 1500 {
+            std::thread::sleep(std::time::Duration::from_micros(target - now - 1000));
+        }
+        while clock_us() < target {
+            std::thread::yield_now();
+        }
     }
-    while clock_us() < target {
-        std::thread::yield_now();
-    }
+    host::meter::count("gfx: frame pacing wait, microseconds", spun.elapsed().as_micros() as u64, false);
     NEXT_US.store(target + len, Relaxed);
     true
 }
