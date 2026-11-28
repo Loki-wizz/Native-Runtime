@@ -710,6 +710,9 @@ struct Pre {
     rt_formats: Mutex<[u32; 8]>,
     /// Lists: the pipeline or the targets changed since the last draw's format check.
     rt_dirty: AtomicBool,
+    /// Lists: the queue fence and value of their last submission (a list runs again only once
+    /// that one is done: Direct3D 12's rule, error 553; the console's runs it at once).
+    last_run: Mutex<Option<(ID3D12Fence, u64)>>,
     /// Pipelines: their programs (census).
     programs: OnceLock<String>,
     /// Lists: the render targets and depth target bound (census: real resource, format, size).
@@ -3935,6 +3938,8 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
 }
 
 /// The game's lists to the real queue (after their gates, on the worker when one is held).
+static RUN_AGAIN_WAITS: host::Counter = host::Counter::new("gfx: lists submitted again before their last run finished (waited for it: the PC runs a list once at a time)");
+
 fn submit(this: usize, game: &[usize]) {
     let this = this as *mut c_void;
     let game: Vec<*mut c_void> = game.iter().map(|&l| l as *mut c_void).collect();
@@ -3975,6 +3980,20 @@ fn submit(this: usize, game: &[usize]) {
         // Diag: `VICTORY_SUBMITS_UPTO=<n>` executes the lists of the first n submissions only (the
         // signals still follow): a card hang bisected by submission.
         let upto = submits_upto();
+        for &l in game {
+            if let Some((f, at)) = pre(l).last_run.lock().unwrap().take() {
+                if f.GetCompletedValue() < at {
+                    RUN_AGAIN_WAITS.hit();
+                    // At most 2 s: a run held by a wait the game satisfies after this call would
+                    // never end (logged; the PC's error then follows).
+                    let ev = windows::Win32::System::Threading::CreateEventW(None, false, false, None).unwrap_or_default();
+                    if f.SetEventOnCompletion(at, ev).is_ok() && windows::Win32::System::Threading::WaitForSingleObject(ev, 2000) != WAIT_OBJECT_0 {
+                        host::log!("gfx: a list submitted again: its last run (value {at}) not done after 2 s");
+                    }
+                    let _ = CloseHandle(ev);
+                }
+            }
+        }
         if EXECUTED.fetch_add(1, Relaxed) < upto {
             (v.ExecuteCommandLists)(r, real.len() as u32, real.as_ptr());
         } else if first(&EXECUTED_NOT, 8) {
@@ -3990,6 +4009,9 @@ fn submit(this: usize, game: &[usize]) {
         }
         q.signalled.store(value, Release);
         frames::submitted(fence, value);
+        for &l in game {
+            *pre(l).last_run.lock().unwrap() = Some((fence.clone(), value));
+        }
         let mut open = OPEN_LISTS.lock().unwrap();
         let mut waiting = q.waiting.lock().unwrap();
         for &l in game {
