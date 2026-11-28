@@ -27,6 +27,14 @@ pub(super) fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             set_sym(c, d + 1, Sym::Vb(1))?;
             return Ok(());
         }
+        // Lane H: a copy of a descriptor's (or table pointer's) two dwords stays symbolic, as
+        // s_mov_b32 copies one (386 compute programs copy a V# this way).
+        (Enc::Sop1, "s_mov_b64") if d < 104 && s0 < 104 && c.sym.contains_key(&s0) && c.sym.contains_key(&(s0 + 1)) => {
+            let (lo, hi) = (c.sym[&s0], c.sym[&(s0 + 1)]);
+            set_sym(c, d, lo)?;
+            set_sym(c, d + 1, hi)?;
+            return Ok(());
+        }
         // The compiler's raw-view rewrite of a loaded buffer descriptor (guide 8.1.8 Table 35/37:
         // STRIDE dword 1 29:16, NUM_RECORDS dword 2, OOB_SELECT dword 3 29:28): stride = max(1,
         // dword1[29:16]); dword 2 *= stride; OOB_SELECT = 3 (raw, bytes); dword 1 stride = 0. The
