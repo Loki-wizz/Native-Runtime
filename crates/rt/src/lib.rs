@@ -143,7 +143,10 @@ unsafe extern "system" fn rehydrate(this: *mut c_void, game_list: *mut c_void, c
     if count == 0 || descs.is_null() {
         return HRESULT(0);
     }
-    let hr = at::rehydrate(this, &list(game_list), std::slice::from_raw_parts(descs, count as usize), blobs, &mem_home);
+    let (hr, changed) = at::rehydrate(this, &list(game_list), std::slice::from_raw_parts(descs, count as usize), blobs, &mem_home);
+    if changed {
+        gfx::restore_compute(game_list);
+    }
     release(this);
     hr
 }
@@ -171,7 +174,8 @@ pub mod at {
     pub unsafe fn copy(this: *mut c_void, list: &ID3D12GraphicsCommandList4, dest: u64, src: u64, mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) -> bool {
         this_builder(this).copy(list, dest, src, mode)
     }
-    pub unsafe fn rehydrate(this: *mut c_void, list: &ID3D12GraphicsCommandList4, descs: &[D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC], blobs: *const u64, home: Home) -> HRESULT {
+    /// One rehydrate call: its result, and whether the list's compute state must be put back.
+    pub unsafe fn rehydrate(this: *mut c_void, list: &ID3D12GraphicsCommandList4, descs: &[D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC], blobs: *const u64, home: Home) -> (HRESULT, bool) {
         this_builder(this).rehydrate(list, descs, blobs, home)
     }
 }

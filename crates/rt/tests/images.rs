@@ -267,6 +267,19 @@ fn images_at_each_destination_hold_the_layouts_and_the_geometrys_vertices() {
         // The header is written once for a count; the records every build.
         assert_eq!(count("rt: images written at a destination (whole: a new structure or new counts)"), 2, "round {round}");
     }
+    // A count seen before is written from the header kept on the card: 2 instances, then 3 again.
+    for (k, n) in [(3u64, 2u32), (4, 3)] {
+        let mut t = tlas_in;
+        t.NumDescs = n;
+        unsafe { rt::at::build(this_p, &g.list, &[batched(tlas, t, &[])], &home) };
+        g.submit();
+        let mut want = vec![0u8; img::tlas_image_size(n) as usize];
+        img::write_tlas_header(&mut want, n);
+        let head = img::instance_offset(n, 0) as usize;
+        assert_eq!(unsafe { std::slice::from_raw_parts(tp, head) }, &want[..head], "{n} instances: the header and tree");
+        assert_eq!(count("rt: images written at a destination (whole: a new structure or new counts)"), k);
+    }
+    assert_eq!(count("rt: top-level image headers made (one per distinct instance count, kept on the card)"), 2, "made once a count");
     assert_eq!(count("rt: images not written: the destination has no card buffer with unordered access holding all of it (the structure reads empty)"), 0);
     assert_eq!(count("rt: image vertex passes (a bottom level's triangle nodes, every build and refit)"), 2);
     unsafe {

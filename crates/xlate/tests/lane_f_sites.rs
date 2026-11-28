@@ -204,6 +204,7 @@ fn native_rt_programs_translate_and_validate() {
     let mut v = xlate::emit::validator::Validator::load(xlate::emit::validator::Validator::default_path().as_deref()).unwrap();
     let (mut programs, mut sites_all, mut ok_programs, mut ok_sites, mut tests_memory, mut tests_other) = (0, 0, 0, 0, 0, 0);
     let mut bad = Vec::new();
+    let (mut max_dwords, mut with_table) = (0u32, 0u32);
     for e in std::fs::read_dir(&dir).unwrap() {
         let path = e.unwrap().path();
         let Ok(bytes) = std::fs::read(&path) else { continue };
@@ -234,6 +235,31 @@ fn native_rt_programs_translate_and_validate() {
                 Ok(_) => {
                     ok_programs += 1;
                     ok_sites += sites.len();
+                    // What gfx's engine binds (crates/gfx/src/engine.rs `parse` and the root
+                    // signature): its items, its user kinds, at most 64 root dwords.
+                    let text = xlate::cache::bind(&h, &h.dxil);
+                    let (mut dwords, mut views, mut table) = (0u32, Vec::new(), false);
+                    for l in text.lines() {
+                        let w: Vec<&str> = l.split('\t').collect();
+                        match w[0] {
+                            "xlate" | "table_uav_write" | "threads" | "" | "stage" | "spaces" | "sampler" | "memory" => {}
+                            "user_dwords" => dwords += w[1].parse::<u32>().unwrap(),
+                            "user" if ["Table", "Constants", "Other(263)", "Other(257)", "Other(258)", "Other(268)", "Other(269)", "Other(270)", "Other(256)"].contains(&w[3]) => {}
+                            "root_cbv" | "root_srv" | "root_uav" => {
+                                table |= w[0] == "root_srv" && w[1] == "249";
+                                if !views.contains(&(w[0], w[1])) {
+                                    views.push((w[0], w[1]));
+                                }
+                            }
+                            _ => bad.push(format!("{name}: gfx does not bind {l:?}")),
+                        }
+                    }
+                    dwords += 2 * views.len() as u32;
+                    max_dwords = max_dwords.max(dwords);
+                    if dwords > 64 {
+                        bad.push(format!("{name}: {dwords} root dwords"));
+                    }
+                    with_table += u32::from(table);
                 }
                 Err(e) => bad.push(format!("{name}: validation: {e:?}")),
             },
@@ -241,6 +267,7 @@ fn native_rt_programs_translate_and_validate() {
         }
     }
     println!("{programs} programs, {sites_all} sites; translated and validated {ok_programs} programs, {ok_sites} sites");
+    println!("binds: {with_table} list the registry (t249); most root dwords {max_dwords} of 64");
     println!("node tests over title memory {tests_memory}, other {tests_other}");
     for b in &bad {
         println!("  {b}");
