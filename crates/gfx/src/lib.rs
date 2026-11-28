@@ -3737,9 +3737,11 @@ fn ready(list: *mut c_void) -> bool {
     if pre(p).pending.load(Acquire) {
         WAITED.hit();
         let _part = part(208, "part a draw waiting for its pipeline");
-        if let Some(w) = later::take(p as usize) {
+        // Never made on the game's thread (gate6f: a render worker sat in the driver's compiler
+        // for the whole frame, one cold pipeline after another, and the game's watchdog ended
+        // the run): to the front of the workers, which compile side by side.
+        if later::urge(p as usize) {
             MADE_HERE.hit();
-            later::run_here(w);
         }
         let start = std::time::Instant::now();
         // ponytail: a 50 us sleep poll while a worker finishes (a driver compile is ms); an event
