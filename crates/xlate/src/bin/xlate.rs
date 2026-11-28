@@ -55,11 +55,21 @@ fn main() {
             // game slot to host slot map; on unless --no-slot-remap).
             xlate::emit::set_host_max_wave(num("--max-wave", 32));
             xlate::emit::set_view_heap_limit(num("--view-limit", 0));
-            xlate::emit::set_raw_views(num("--raw-views", 0));
-            if !args.iter().any(|a| a == "--no-slot-remap") {
+            let remap = !args.iter().any(|a| a == "--no-slot-remap");
+            if remap {
                 // SAFETY: set before any thread starts; the translator reads it once.
                 unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
             }
+            // Renderer port 5 (VICTORY_PORT_CBV=1) reads constant buffers through raw twins;
+            // under the slot remap those are the table's second run, so they start at its
+            // entry count (SLOT_REMAP_TWIN_BYTES) and no other place will do.
+            let twins = xlate::emit::SLOT_STRIDES_COUNT;
+            let raw = num("--raw-views", if remap && xlate::emit::constants_raw() { twins } else { 0 });
+            if remap && raw != 0 && raw != twins {
+                eprintln!("xlate: with the slot remap, --raw-views is {twins} or 0");
+                std::process::exit(1);
+            }
+            xlate::emit::set_raw_views(raw);
             build(&args[2], &args[4], num("--threads", 16) as usize)
         }
         // (lane G) `xlate meshfit <native shader cache> --out <cache folder>`: the mesh programs
@@ -259,7 +269,7 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     let made = rects.iter().filter(|r| !r.1.starts_with('-')).count();
     std::fs::write(out.join("rectgs.tsv"), rects.iter().map(|(v, g)| format!("{v}{t}{g}\n")).collect::<String>()).map_err(|e| e.to_string())?;
     let [wave, limit, raw, rdna] = xlate::emit::host_settings();
-    let marker = format!("engine=container{t}xlate={}{t}source={}{t}max_wave={wave}{t}view_limit={limit}{t}raw_views={raw}{t}rdna={rdna}{t}slot_remap={}", xlate::TRANSLATOR_VERSION, env!("VICTORY_SHADER_SOURCE_HASH"), xlate::emit::slot_remap() as u8);
+    let marker = format!("engine=container{t}xlate={}{t}source={}{t}max_wave={wave}{t}view_limit={limit}{t}raw_views={raw}{t}rdna={rdna}{t}slot_remap={}{t}port_cbv={}", xlate::TRANSLATOR_VERSION, env!("VICTORY_SHADER_SOURCE_HASH"), xlate::emit::slot_remap() as u8, xlate::emit::constants_raw() as u8);
     let mut index = format!("{marker}\n");
     index += &format!("key{t}layout_hash{t}stage{t}kind{t}name{t}source{t}result\n");
     let mut misses = format!("key{t}stage{t}name{t}reason\n");
