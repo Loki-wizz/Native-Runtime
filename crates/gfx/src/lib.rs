@@ -683,6 +683,10 @@ struct Pre {
     /// Pipelines made from engine programs: their root signature and where the title's root
     /// arguments go in it (engine.rs).
     engine: OnceLock<(ID3D12RootSignature, Arc<engine::Layout>)>,
+    /// Engine pipelines: their fade form (engine.rs Fade), for draws with a screen-door mask.
+    fade_form: OnceLock<Arc<engine::Fade>>,
+    /// Lists: the fade form of the current pipeline is on the PC list.
+    fade_on: AtomicBool,
     /// Lists in engine runs: the title's root arguments, kept for the draws (engine.rs).
     eng: Mutex<engine::ListState>,
     /// The same for compute.
@@ -2753,6 +2757,9 @@ unsafe extern "system" fn dev_create_pipeline(this: *mut c_void, desc: *const [u
     if let Some(e) = programs::take_engine() {
         let _ = pre(o as *mut c_void).engine.set(e);
     }
+    if let Some(f) = programs::take_fade() {
+        let _ = pre(o as *mut c_void).fade_form.set(f);
+    }
     unsafe { *out = o as *mut c_void };
     S_OK
 }
@@ -3908,6 +3915,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     }
     p.eng.lock().unwrap().reset();
     p.ceng.lock().unwrap().reset();
+    p.fade_on.store(false, Relaxed);
     // Pages of a recording that was not submitted: not on the card, back to the pool.
     for (_, s) in std::mem::take(&mut *p.stamp_pages.lock().unwrap()) {
         s.put();
@@ -4046,6 +4054,7 @@ fn draw_constants(list: *mut c_void, s2: u32, v0_bias: u32) {
     }
 }
 
+static FADED_SOLID: host::Counter = host::Counter::new("gfx: engine draws with a screen-door mask drawn solid (their pixel program has no fade form, or the pipeline none)");
 static DISPATCH_PARTS: host::Counter = host::Counter::new("gfx: engine dispatch parts past the first (dispatches of more than 65,535 groups in x)");
 static ENGINE_NO_LAYOUT: host::Counter = host::Counter::new("gfx: engine-run draws with a pipeline not made from engine programs (its root arguments not set)");
 static ENGINE_ROOT_CBVS_OFF256: host::Counter = host::Counter::new("gfx: engine root constant buffers off the 256-byte line (not set)");
@@ -4058,7 +4067,36 @@ fn engine_apply(list: *mut c_void, compute: bool) {
         ENGINE_NO_LAYOUT.hit();
         return;
     };
-    let a = engine::before_draw(&mut if compute { &pre(list).ceng } else { &pre(list).eng }.lock().unwrap(), root, layout);
+    // A draw with a screen-door mask (slot 142): the pipeline's fade form on the PC list (lane
+    // D's quad-mask pixel programs), the plain one again after.
+    let fade = if compute { 0 } else { pre(list).fade.load(Relaxed) };
+    let (root, layout) = match (fade != 0).then(|| pre(p).fade_form.get().and_then(|f| f.pipeline().map(|q| (f, q)))).flatten() {
+        Some((f, q)) => {
+            if !pre(list).fade_on.swap(true, Relaxed) {
+                unsafe {
+                    let (v, r) = pc::<List>(list);
+                    (v.SetPipelineState)(r, q.as_raw());
+                }
+            }
+            (&f.root, &f.layout)
+        }
+        None => {
+            if fade != 0 {
+                FADED_SOLID.hit();
+            }
+            if pre(list).fade_on.swap(false, Relaxed) {
+                unsafe {
+                    let (v, r) = pc::<List>(list);
+                    (v.SetPipelineState)(r, real_of(p));
+                }
+            }
+            (root, layout)
+        }
+    };
+    let mut st = if compute { &pre(list).ceng } else { &pre(list).eng }.lock().unwrap();
+    st.quad_mask = !fade;
+    let a = engine::before_draw(&mut st, root, layout);
+    drop(st);
     unsafe {
         let (v, r) = pc::<List>(list);
         let (sig, consts, cbv, srv, uav) = if compute {
@@ -4641,6 +4679,7 @@ unsafe extern "system" fn list_stencil_ref(this: *mut c_void, s: u32) {
 unsafe extern "system" fn list_set_pipeline(this: *mut c_void, p: *mut c_void) {
     let _ours = crate::ours();
     pre(this).pipeline.store(p, Relaxed);
+    pre(this).fade_on.store(false, Relaxed);
     // A pipeline with no real one (skip mode) leaves the list's real pipeline as it was: every
     // draw and dispatch until the next pipeline is skipped.
     if real_of(p).is_null() {

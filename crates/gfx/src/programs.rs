@@ -172,12 +172,14 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
     }).collect();
     // VICTORY_SHADERS=engine: every stage's engine program and the engine root signature
     // (engine.rs); the lifter's cache is not read.
+    let mut fade = None;
     let engine = if crate::engine::on() {
         let every: Vec<_> = present.iter().map(|&(_, st, c)| (st, digest(c), c.len(), c)).collect();
         match crate::engine::stream(dev, &mut s, &present, &mut keep) {
-            Ok(e) => {
+            Ok((root, layout, f)) => {
                 all = every;
-                Some(e)
+                fade = f;
+                Some((root, layout))
             }
             Err(why) => {
                 if MISSING_PIPELINES.hit() <= 8 {
@@ -254,6 +256,7 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
         Ok(p) => {
             name(&p, n);
             LAST_ENGINE.set(engine);
+            LAST_FADE.set(fade.map(|f| std::sync::Arc::new(crate::engine::Fade::new(&s, &keep, f))));
             Ok(p)
         }
         Err(e) => {
@@ -280,8 +283,13 @@ thread_local! {
     static LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The engine root signature and layout of the pipeline this thread made last (None: lifter).
     static LAST_ENGINE: std::cell::Cell<Option<(ID3D12RootSignature, std::sync::Arc<crate::engine::Layout>)>> = const { std::cell::Cell::new(None) };
+    static LAST_FADE: std::cell::Cell<Option<std::sync::Arc<crate::engine::Fade>>> = const { std::cell::Cell::new(None) };
 }
 /// The engine root signature and layout of the pipeline this thread made last, once.
+pub(crate) fn take_fade() -> Option<std::sync::Arc<crate::engine::Fade>> {
+    LAST_FADE.take()
+}
+
 pub(crate) fn take_engine() -> Option<(ID3D12RootSignature, std::sync::Arc<crate::engine::Layout>)> {
     LAST_ENGINE.take()
 }
