@@ -136,6 +136,33 @@ struct Writes {
     count: u64,
     bytes: u64,
     offsets: Vec<usize>,
+    /// Pages written (the first 1,024), to mark the row when one is let go.
+    pages: std::collections::HashSet<usize>,
+    more_pages: bool,
+}
+
+/// Write faults per watched page before the page is let go (`VICTORY_CENSUS_WRITER_BUDGET`,
+/// default 300). Protection is per page, so a page let go is no longer watched for any writer;
+/// rows that wrote one are marked. Faulting is the only way to learn the writing instruction: a
+/// write watch (`GetWriteWatch`) names dirty pages, not who wrote them, and hardware store
+/// sampling (IBS) or data breakpoints need a driver or cover four addresses.
+fn writer_budget() -> u64 {
+    #[cfg(test)]
+    if let n @ 1.. = TEST_WRITER_BUDGET.load(std::sync::atomic::Ordering::Relaxed) {
+        return n;
+    }
+    static B: OnceLock<u64> = OnceLock::new();
+    *B.get_or_init(|| std::env::var("VICTORY_CENSUS_WRITER_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(300))
+}
+#[cfg(test)]
+static TEST_WRITER_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Write faults per watched page so far, and the pages let go at the budget.
+static PAGE_SPENT: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
+static PAGES_GONE: RwLock<Option<std::collections::HashSet<usize>>> = RwLock::new(None);
+static PAGES_LET_GO: host::Counter = host::Counter::new("mem: census: written pages let go at their fault budget (counts there stop)");
+
+fn page_gone(page: usize) -> bool {
+    PAGES_GONE.read().unwrap().as_ref().is_some_and(|g| g.contains(&page))
 }
 /// (writer, range start) -> what it wrote.
 static WRITES: Mutex<Option<HashMap<(usize, usize), Writes>>> = Mutex::new(None);
@@ -208,6 +235,11 @@ fn close_range(va: usize, len: usize) {
             let k = closed_form(p, Watch::Range);
             if protect(at, end - at, k).is_some() {
                 c.insert(at, (end - at, p, k, Watch::Range));
+                let gone: Vec<usize> = PAGES_GONE.read().unwrap().as_ref().map(|g| g.iter().copied().filter(|&pg| pg >= at && pg < end).collect()).unwrap_or_default();
+                for pg in gone {
+                    protect(pg, SYS_PAGE, p);
+                    forget(&mut c, pg, SYS_PAGE);
+                }
             } else if UNPROTECTED.hit() <= 4 {
                 host::log!("mem: census: Windows would not protect {at:#x} ({} KiB): {:?}", (end - at) >> 10, unsafe { windows::Win32::Foundation::GetLastError() });
             }
@@ -373,6 +405,23 @@ unsafe extern "system" fn handler(p: *mut EXCEPTION_POINTERS) -> i32 {
                 if w.offsets.len() < FIRST_OFFSETS && !w.offsets.contains(&(at - start)) {
                     w.offsets.push(at - start);
                 }
+                if w.pages.len() < 1024 {
+                    w.pages.insert(page);
+                } else if !w.pages.contains(&page) {
+                    w.more_pages = true;
+                }
+            }
+            let spent = {
+                let mut g = PAGE_SPENT.lock().unwrap();
+                let n = g.get_or_insert_with(HashMap::new).entry(page).or_default();
+                *n += 1;
+                *n
+            };
+            if spent == writer_budget() {
+                PAGES_LET_GO.hit();
+                PAGES_GONE.write().unwrap().get_or_insert_with(Default::default).insert(page);
+                // Not closed again after this write's single step (it is no longer listed).
+                forget(&mut CLOSED.write().unwrap(), page, SYS_PAGE);
             }
             let n = WINDOW.min(page + SYS_PAGE - at);
             let mut before = [0u8; WINDOW];
@@ -409,13 +458,20 @@ fn write() {
         if let (Ok(w), Ok(r)) = (WRITES.try_lock(), RANGES.try_read()) {
             let mut rows: Vec<_> = w.as_ref().map(|m| m.iter().collect()).unwrap_or_default();
             rows.sort_by(|a, b| b.1.count.cmp(&a.1.count));
-            let mut t = String::from("writer\trange\tcount\tbytes_changed\tfirst_offsets\tsource\n");
+            // `counted`: "all", or "to budget" where a page the writer wrote ran out its budget
+            // and later writes there were not seen.
+            let gone = PAGES_GONE.try_read().ok().and_then(|g| g.clone()).unwrap_or_default();
+            let mut t = String::from("writer\trange\tcount\tbytes_changed\tfirst_offsets\tsource\tcounted\n");
             for (&(from, start), v) in rows {
                 let name = r.get(&start).map_or("unnamed", |x| x.1);
                 let offs = v.offsets.iter().map(|o| format!("{o:#x}")).collect::<Vec<_>>().join(",");
-                t += &format!("{}\t{name}\t{}\t{}\t{offs}\t{}\n", host::place(from), v.count, v.bytes, src(from));
+                let cut = (v.more_pages && !gone.is_empty()) || v.pages.iter().any(|p| gone.contains(p));
+                t += &format!("{}\t{name}\t{}\t{}\t{offs}\t{}\t{}\n", host::place(from), v.count, v.bytes, src(from), if cut { "to budget" } else { "all" });
             }
             let _ = std::fs::write(dir.join(format!("{run}.writers.tsv")), t);
+            if !gone.is_empty() {
+                host::log!("mem: census: {} written pages ran out their budget of {} faults: their writers' counts stop there (rows marked \"to budget\")", gone.len(), writer_budget());
+            }
         }
     }
     if objects_on() {
@@ -523,6 +579,35 @@ mod tests {
         assert_eq!(rows.len(), 1, "only the counts before the budget: {a}");
         assert!(rows[0].contains("\tbudget test\t0x8\tread\t3\t") && rows[0].ends_with("\tto budget"), "{a}");
         TEST_BUDGET.store(0, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::remove_file(p);
+    }
+
+    /// A written page is let go at its budget: later writes there are not counted, and the
+    /// file marks the writer's counts that stopped.
+    #[test]
+    fn a_written_page_past_its_budget_is_let_go_and_said_so() {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        TEST_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        TEST_WRITER_BUDGET.store(3, std::sync::atomic::Ordering::Relaxed);
+        std::env::set_var("VICTORY_RUN", format!("census-wbudget-{}", std::process::id()));
+        std::env::set_var("VICTORY_LOGS", std::env::temp_dir());
+        let buf = unsafe { VirtualAlloc(None, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        range("budget range", buf, 0x10000);
+        for _ in 0..5 {
+            site_a(buf + 0x40); // the third spends the page's budget; the last two go unseen
+        }
+        site_b(buf + 0x80); // the same page: unseen
+        site_b(buf + 0x1008); // another page: still watched
+        assert_eq!(field(buf + 0x40) as u32, 0x1111);
+        write();
+        let p = host::paths::logs_dir().join(format!("{}.writers.tsv", host::run_name()));
+        let w = std::fs::read_to_string(&p).unwrap();
+        let rows: Vec<Vec<&str>> = w.lines().filter(|l| l.contains("\tbudget range\t")).map(|l| l.split('\t').collect()).collect();
+        let a = rows.iter().find(|c| c[4] == "0x40").expect(&w);
+        assert_eq!((a[2], a[6]), ("3", "to budget"), "{w}");
+        let b = rows.iter().find(|c| c[4] == "0x1008").expect(&w);
+        assert_eq!((b[2], b[6]), ("1", "all"), "the write to the page let go is not counted: {w}");
+        TEST_WRITER_BUDGET.store(0, std::sync::atomic::Ordering::Relaxed);
         let _ = std::fs::remove_file(p);
     }
 }
