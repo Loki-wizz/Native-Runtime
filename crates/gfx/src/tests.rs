@@ -365,6 +365,30 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     call!(dev, 70, fn(*const D3D12_RESOURCE_DESC, *const SrvAt, usize), &buf_at, &srv_at, table + 14 * 32);
     assert_eq!(VIEWS_AT.get(), before_at + 1);
     assert_eq!(views::facts(table + 14 * 32), [1, 4, 64, 256, DXGI_FORMAT_R32_TYPELESS.0 as u32, 0x1688, 1, 0]);
+    // A texture view at an address with no texture yet (X-335): a null view, kept; a copy carries
+    // it; once a texture's home starts there it is made again over it, checked once a present.
+    let t4 = D3D12_RESOURCE_DESC { Width: 4, Height: 4, Flags: D3D12_RESOURCE_FLAG_NONE, ..tex };
+    let tex_va = 0x5100_0000_0000usize;
+    let srv_tex = SrvAt(D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: t4.Format, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+    }, tex_va as u64, 0, 0, 0);
+    let (null0, kept0, remade0) = (NULL_TEXTURE_VIEWS.get(), pending::MADE_NULL.get(), pending::REMADE.get());
+    call!(dev, 70, fn(*const D3D12_RESOURCE_DESC, *const SrvAt, usize), &t4, &srv_tex, table + 15 * 32);
+    assert_eq!((NULL_TEXTURE_VIEWS.get(), pending::MADE_NULL.get()), (null0 + 1, kept0 + 1), "no texture there: a null view, kept");
+    call!(dev, 24, fn(u32, usize, usize, u32), 1, ring + 6 * 32, table + 15 * 32, 0);
+    assert!(pending::kept(table + 15 * 32) && pending::kept(ring + 6 * 32), "a copy carries it");
+    let now = host::meter::presents();
+    assert!(!remake_pending(ring + 6 * 32, now), "no texture yet: left null");
+    let real4 = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &t4, D3D12_RESOURCE_STATE_COMMON);
+    mem::set_home(tex_va, 0x10000, &real_resource(real4).unwrap(), 0);
+    assert!(!remake_pending(ring + 6 * 32, now), "checked once a present");
+    assert!(remake_pending(ring + 6 * 32, now + 1), "the texture there now: made again over it");
+    assert_eq!((pending::REMADE.get(), NULL_TEXTURE_VIEWS.get()), (remade0 + 1, null0 + 1), "made over the texture, not null again");
+    assert!(!pending::kept(ring + 6 * 32) && pending::kept(table + 15 * 32), "the slot made again is done; the other still waits");
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), std::ptr::null_mut(), &srv, table + 15 * 32);
+    assert!(!pending::kept(table + 15 * 32), "a view made at the slot replaces it");
+    mem::clear_home(tex_va, 0x10000);
     // Slot 61 (X-350..X-352): the console's sampler description, as the WARP run's first one:
     // linear everywhere, wrap, LOD 0..12, anisotropy 1, no comparison.
     let mut cs = [0u32; 0x54 / 4];
@@ -2405,6 +2429,10 @@ fn world(timing: bool) {
     assert!(a9.views.iter().all(|v| v.4 != 0), "every game root view bound");
     assert!(holes.iter().all(|&g| views::holds_own(g) == Some(true)), "each hole a null view of its own");
     assert_eq!(views::NULLS_FILLED.get(), filled + 4);
+    // The unwritten line's extent and laps: entries 0 and 1 now hold views of their own, written
+    // at this present.
+    let p = host::meter::presents();
+    assert_eq!(views::table_laps(t9, 2), format!("entries with a view of their own (entry@present written): [0@{p} 1@{p}], present now {p}"));
     engine::before_draw(&mut st9, &rs9, &l9);
     assert_eq!(views::NULLS_FILLED.get(), filled + 4, "filled once");
 

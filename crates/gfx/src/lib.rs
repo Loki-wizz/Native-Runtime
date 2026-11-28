@@ -29,6 +29,7 @@ mod frames;
 mod viewcache;
 mod indirect;
 mod pipelib;
+mod pending;
 mod places;
 mod present;
 mod card;
@@ -3247,7 +3248,13 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
     views::set_facts(game, srv_facts(Some(r), Some(&v)));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
     views::set_owner(game, OWNER_AT | addr as usize, v.ViewDimension.0 as u32);
-    match home_at(&r, addr, mem::Access::Read) {
+    let at = home_at(&r, addr, mem::Access::Read);
+    // A texture not there yet: the null view made below is kept, to be made again once one is
+    // (pending.rs). Address 0 is no texture on the console either.
+    if matches!(at, AtHome::NoTexture) && addr != 0 && r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        pending::keep(game, r, unsafe { std::ptr::read_unaligned(view as *const [u64; 6]) }, false);
+    }
+    match at {
         AtHome::Buffer(home) => {
             let b = unsafe { v.Anonymous.Buffer };
             let elem = srv_elem(&v);
@@ -3291,7 +3298,11 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
     views::set_facts(game, uav_facts(Some(r), Some(&v)));
     views::set_owner(game, OWNER_AT | unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) } as usize, v.ViewDimension.0 as u32);
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
-    match home_at(&r, addr, mem::Access::Write) {
+    let at = home_at(&r, addr, mem::Access::Write);
+    if matches!(at, AtHome::NoTexture) && addr != 0 && r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        pending::keep(game, r, unsafe { std::ptr::read_unaligned(view as *const [u64; 6]) }, true);
+    }
+    match at {
         AtHome::Buffer(home) => {
             let b = unsafe { v.Anonymous.Buffer };
             if b.CounterOffsetInBytes != 0 {
@@ -3319,6 +3330,30 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
         },
         _ => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null_uav(&v)), h),
     }
+}
+
+// exe: X-334, X-335
+/// A texture view kept at game handle `game` (pending.rs), made again at its slot once a texture's
+/// home starts at its address; checked once a present (`now`). Called where every draw's table
+/// entries pass (engine.rs `fill_holes`).
+pub(crate) fn remake_pending(game: usize, now: u64) -> bool {
+    let Some(p) = pending::due(game, now) else { return false };
+    let access = if p.uav { mem::Access::Write } else { mem::Access::Read };
+    let there = mem::home_for(p.addr(), access).is_some_and(|h| h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == p.res.Dimension);
+    let dev = DEVICE.load(Acquire);
+    if !there || dev.is_null() {
+        return false;
+    }
+    let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: game };
+    unsafe {
+        if p.uav {
+            dev_uav_at(dev as *mut c_void, &p.res, p.view.as_ptr() as *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h);
+        } else {
+            dev_view_at(dev as *mut c_void, &p.res, p.view.as_ptr() as *const D3D12_SHADER_RESOURCE_VIEW_DESC, h);
+        }
+    }
+    pending::REMADE.hit();
+    true
 }
 
 // exe: X-160, X-294
