@@ -412,3 +412,31 @@ fn a_released_home_does_not_stall_a_lookup_from_the_release_hooks_lock_holder() 
         clearer.join().unwrap();
     });
 }
+
+/// The game's own VirtualFree: the region and every home over it go at once (the address can
+/// come back before a new region lands there); a placeholder split changes nothing.
+#[test]
+fn a_game_virtual_free_forgets_the_region_and_its_homes() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    let base = va(1 << 20, 0x20003000, 0x183, 0x22004);
+    assert!(region_at(base).is_some());
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 65536, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+    let mut r: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+    set_home(base + 0x10000, 65536, &r.unwrap(), 0);
+    freed(base, 1 << 20, 0x8000 | 0x2); // a placeholder kept: nothing of ours changes
+    assert!(region_at(base).is_some());
+    freed(base, 0, 0x8000);
+    assert!(region_at(base).is_none(), "the region goes at the release");
+    assert!(home(base as u64 + 0x10000).is_none(), "and the home over it");
+}
