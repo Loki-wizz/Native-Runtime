@@ -967,6 +967,11 @@ fn salu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             let imm = i.f(15, 0) as u16 as i16 as i32;
             match name {
                 "s_movk_i32" => sdst(w, d, imm as u32)?,
+                // S_SETREG(_IMM32)_B32 (5.8): SIMM16 = {size, offset, hwRegId}. Writes to
+                // FLAT_SCRATCH_LO/HI (ids 20, 21, table 16) set a base only flat and scratch
+                // instructions read, which this executor refuses by name, so they are kept as
+                // nothing; any other register is refused.
+                "s_setreg_imm32_b32" | "s_setreg_b32" if matches!(i.f(5, 0), 20 | 21) => {}
                 "s_addk_i32" => {
                     let a = src(w, i, d, 0)? as i32;
                     let (r, o) = a.overflowing_add(imm);

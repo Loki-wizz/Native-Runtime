@@ -853,3 +853,15 @@ fn sine_and_cosine_take_turns_and_their_modifiers() {
     assert!(f32::from_bits(v(23)).abs() < 1e-7, "cos(0.25) = 0 (to the f64 rounding of pi/2)");
     assert_eq!(v(30), 0xbf80_0000, "NEG applies: sin(-0.25) = -1");
 }
+
+#[test]
+fn setreg_of_the_flat_scratch_base_is_kept_as_nothing_and_of_mode_refused() {
+    // s_setreg_imm32_b32 hwreg(FLAT_SCRATCH_LO, 0, 32), 0 ; ... (FLAT_SCRATCH_HI), 0x400 ;
+    // s_movk_i32 s0, 7 (SIMM16 = {size - 1 = 31, offset 0, id}).
+    let setreg = |id: u32| 0xb000_0000 | op(Enc::Sopk, "s_setreg_imm32_b32") << 23 | 31 << 11 | id;
+    let p = [setreg(20), 0, setreg(21), 0x400, 0xb000_0000 | op(Enc::Sopk, "s_movk_i32") << 23 | 7, sopp("s_endpgm", 0)];
+    assert_eq!(exec_prog(&p, Wave::new(64)).wave.s[0], 7);
+    let words = [setreg(1), 0, sopp("s_endpgm", 0), isa::S_CODE_END];
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    assert!(run(&code, Wave::new(64), &Memory::default(), 100).is_err(), "MODE is not kept as nothing");
+}
