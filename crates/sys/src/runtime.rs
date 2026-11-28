@@ -213,6 +213,8 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
     v
 }
 
+// Every caller goes on when this fails (ANSWERS.tsv, XSpeechSynthesizer slots 9, 15 and 16:
+// the HRESULT is checked and the failure path continues; X-486).
 static NO_SPEECH: host::Counter = host::Counter::new("sys: text-to-speech asked (answered: not implemented; the game goes on without narration)");
 unsafe extern "system" fn no_speech(_this: usize) -> i32 {
     if NO_SPEECH.hit() == 1 {
@@ -222,7 +224,10 @@ unsafe extern "system" fn no_speech(_this: usize) -> i32 {
 }
 
 /// Not a packaged process: the game's content is its folder (G:), with no package store to
-/// ask for chunks or languages.
+/// ask for chunks or languages. The game takes false at two places and goes on (ANSWERS.tsv,
+/// XPackage slot 4). At one, it skips the package id and an install-progress monitor: nothing
+/// installs here. At the other, it skips the chunk-selector walk that picks its region and
+/// language flags, and keeps the build's defaults.
 static PACKAGED: host::Counter = host::Counter::new("sys: XPackage asked whether packaged (answered: no)");
 unsafe extern "system" fn is_packaged(_this: usize) -> bool {
     if PACKAGED.hit() == 1 {
