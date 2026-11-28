@@ -392,11 +392,12 @@ mod tests {
             (2, &[(256, 1, 1, 1), (100, 1, 1, 1), (64, 1, 1, 7), (300, 1, 3, 9)]),
             // (2D a row high: what a swizzled 1D texture is read as, `Shape::proven_as_2d`.)
             (3, &[(256, 128, 1, 1), (100, 37, 1, 1), (64, 64, 1, 7), (512, 256, 2, 10), (1, 1, 1, 1), (200, 120, 1, 8), (128, 1, 1, 1), (300, 1, 1, 1)]),
-            (4, &[(32, 32, 32, 1), (20, 9, 17, 1), (32, 32, 32, 6), (64, 32, 16, 7), (40, 24, 33, 6)]),
+            (4, &[(32, 32, 32, 1), (20, 9, 17, 1), (32, 32, 32, 6), (64, 32, 16, 7), (40, 24, 33, 6), (32, 32, 36, 1), (5, 3, 7, 3), (511, 3, 2, 3)]),
         ];
-        // (mode, element bytes, dimension) -> (shapes compared, first disagreement, not read)
-        let mut table: std::collections::BTreeMap<(u32, usize, i32), (u32, Option<String>, u32)> = Default::default();
-        for mode in [0u32, 1, 2, 5, 6, 9, 10] {
+        // (mode, element bytes, dimension) -> (shapes compared, first disagreement, not read,
+        // the first not read)
+        let mut table: std::collections::BTreeMap<(u32, usize, i32), (u32, Option<String>, u32, Option<String>)> = Default::default();
+        for mode in 0u32..32 {
             for &fmt in &formats {
                 for &(dim, list) in shapes {
                     for &(w, h, d, mips) in list {
@@ -404,11 +405,6 @@ mod tests {
                         if bc && dim == 2 {
                             continue;
                         }
-                        let e = table.entry((mode, bpe, dim)).or_default();
-                        let Some(shape) = layout::Shape::of(dim, w as u64, h, d as u16, mips, fmt, 0x100 | mode, 1) else {
-                            e.2 += 1;
-                            continue;
-                        };
                         // XG_TEXTURE1D/2D/3D_DESC (xg_xs.h): bind flag 8 a shader resource.
                         let kit_desc: Vec<u32> = match dim {
                             2 => vec![w, mips as u32, d, fmt, 0, 8, 0, 0, mode, 0],
@@ -422,6 +418,15 @@ mod tests {
                         if hr < 0 {
                             continue;
                         }
+                        let e = table.entry((mode, bpe, dim)).or_default();
+                        let Some(shape) = layout::Shape::of(dim, w as u64, h, d as u16, mips, fmt, 0x100 | mode, 1) else {
+                            e.2 += 1;
+                            if e.3.is_none() {
+                                e.3 = Some(format!("{w}x{h}x{d} levels {mips} format {fmt}"));
+                            }
+                            unsafe { (slot::<Rel>(kit, 0x08))(kit) };
+                            continue;
+                        };
                         let ko: Offset = unsafe { slot(kit, 0x30) };
                         let mut first = None;
                         'levels: for (mip, l) in shape.levels.iter().enumerate() {
@@ -455,9 +460,9 @@ mod tests {
             }
         }
         let mut bad = vec![];
-        for (&(mode, bpe, dim), (n, first, not_read)) in &table {
+        for (&(mode, bpe, dim), (n, first, not_read, unread)) in &table {
             let agree = *n > 0 && first.is_none() && *not_read == 0;
-            eprintln!("mode {mode:2} {bpe:2}-byte dim {dim}: {n} shapes, {not_read} not read: {}", first.as_deref().unwrap_or(if *n > 0 { "all agree" } else { "none compared" }));
+            eprintln!("mode {mode:2} {bpe:2}-byte dim {dim}: {n} shapes, {not_read} not read{}: {}", unread.as_ref().map_or(String::new(), |u| format!(" (first {u})")), first.as_deref().unwrap_or(if *n > 0 { "all agree" } else { "none compared" }));
             if layout::kit_proven(mode, bpe, dim) != agree {
                 bad.push(format!("mode {mode} {bpe}-byte dim {dim}: listed proven {}, agrees on every shape {agree}", layout::kit_proven(mode, bpe, dim)));
             }
