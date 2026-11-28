@@ -1,6 +1,7 @@
 //! The load watch (`VICTORY_LOAD_WATCH`, on unless `0`): what the game requires before it draws
-//! the world, read from inside the process while its load loop runs. Lane X's
-//! `sites_dir()\load.watch.txt` says where everything is, as expressions over the game's memory;
+//! the world, read from inside the process while its load loop runs.
+//! `sites_dir()\load.watch.expr.txt` (the loop's layout from `load.watch.txt`, written as
+//! expressions over the game's memory) says where everything is;
 //! a thread of ours reads them every second and logs a line every 5 s:
 //!
 //! `load: 12.3 s in loop; required A/B/C objects n/n/n, not resident m/m/m; thresholds [..];
@@ -17,7 +18,8 @@
 //! `list A begin count object` (object from b, i), `entry x` (from o), `id x` and `flags x` (from
 //! e), `resident x` (from e, f; 0 = resident), `name x` (optional, from o: an ASCII name's
 //! address), `threshold x count` (f32s), `escalations x`, `noprogress x`, `blocker x`,
-//! `flag label x` (more "world may start" values).
+//! `flag label x` (more "world may start" values, decimal with their change since the last
+//! line), `hex label x` (the same in hex). With no `resident` the lists show their sizes alone.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -166,7 +168,8 @@ struct Watch {
     escalations: Option<E>,
     noprogress: Option<E>,
     blocker: Option<E>,
-    extra: Vec<(String, E)>,
+    /// (label, value, hex).
+    extra: Vec<(String, E, bool)>,
 }
 
 fn load(text: &str) -> Result<Watch, String> {
@@ -192,12 +195,12 @@ fn load(text: &str) -> Result<Watch, String> {
             "escalations" => w.escalations = Some(x(1)?),
             "noprogress" => w.noprogress = Some(x(1)?),
             "blocker" => w.blocker = Some(x(1)?),
-            "flag" => w.extra.push((f.get(1).ok_or("flag without a label")?.to_string(), x(2)?)),
+            "flag" | "hex" => w.extra.push((f.get(1).ok_or("flag without a label")?.to_string(), x(2)?, f[0] == "hex")),
             k => return Err(format!("line {}: unknown key {k:?}", n + 1)),
         }
     }
-    if w.looped.is_none() || w.lists.is_empty() || w.entry.is_none() || w.resident.is_none() {
-        return Err("loop, a list, entry and resident are needed".into());
+    if w.looped.is_none() || w.lists.is_empty() || w.resident.is_some() && w.entry.is_none() {
+        return Err("loop and a list are needed (and entry, with resident)".into());
     }
     Ok(w)
 }
@@ -206,15 +209,15 @@ fn load(text: &str) -> Result<Watch, String> {
 #[derive(Default, Debug)]
 struct Look {
     running: bool,
-    /// Per list: (name, objects, not resident; None unreadable).
-    lists: Vec<(String, Option<usize>, usize)>,
+    /// Per list: (name, objects, not resident; None unreadable or no resident test).
+    lists: Vec<(String, Option<usize>, Option<usize>)>,
     /// The not-resident ones: (id, flags, name).
     missing: Vec<(Option<u64>, Option<u64>, String)>,
     thresholds: Vec<Option<f32>>,
     escalations: Option<u64>,
     noprogress: Option<u64>,
     blocker: Option<u64>,
-    extra: Vec<(String, Option<u64>)>,
+    extra: Vec<(String, Option<u64>, bool)>,
     /// Keys that read a bad pointer this look, with the address.
     bad: Vec<(String, usize)>,
 }
@@ -252,7 +255,11 @@ impl Watch {
             for (list, begin, count, object) in &self.lists {
                 let mut s = names.clone();
                 let (Some(b), Some(c)) = (eval(&s, list, begin, &mut bad), eval(&s, list, count, &mut bad)) else {
-                    out.lists.push((list.clone(), None, 0));
+                    out.lists.push((list.clone(), None, None));
+                    continue;
+                };
+                let (Some(entry), Some(resident)) = (&self.entry, &self.resident) else {
+                    out.lists.push((list.clone(), Some(c as usize), None));
                     continue;
                 };
                 s.insert("b".into(), b);
@@ -261,11 +268,11 @@ impl Watch {
                     s.insert("i".into(), i);
                     let Some(o) = eval(&s, list, object, &mut bad) else { continue };
                     s.insert("o".into(), o);
-                    let Some(e) = eval(&s, "entry", self.entry.as_ref().unwrap(), &mut bad) else { continue };
+                    let Some(e) = eval(&s, "entry", entry, &mut bad) else { continue };
                     s.insert("e".into(), e);
                     let flags = self.flags.as_ref().and_then(|x| eval(&s, "flags", x, &mut bad));
                     s.insert("f".into(), flags.unwrap_or(0));
-                    if eval(&s, "resident", self.resident.as_ref().unwrap(), &mut bad) == Some(0) {
+                    if eval(&s, "resident", resident, &mut bad) == Some(0) {
                         continue;
                     }
                     missing += 1;
@@ -273,7 +280,7 @@ impl Watch {
                     let name = self.name.as_ref().and_then(|x| eval(&s, "name", x, &mut bad)).map(|a| text_at(a as usize)).unwrap_or_default();
                     out.missing.push((id, flags, name));
                 }
-                out.lists.push((list.clone(), Some(c as usize), missing));
+                out.lists.push((list.clone(), Some(c as usize), Some(missing)));
             }
         } else {
             // Out of the loop the loop-relative keys point nowhere: not read.
@@ -287,7 +294,7 @@ impl Watch {
         out.escalations = self.escalations.as_ref().and_then(|x| eval(&names, "escalations", x, &mut bad));
         out.noprogress = self.noprogress.as_ref().and_then(|x| eval(&names, "noprogress", x, &mut bad));
         out.blocker = self.blocker.as_ref().and_then(|x| eval(&names, "blocker", x, &mut bad));
-        out.extra = self.extra.iter().map(|(l, x)| (l.clone(), eval(&names, l, x, &mut bad))).collect();
+        out.extra = self.extra.iter().map(|(l, x, h)| (l.clone(), eval(&names, l, x, &mut bad), *h)).collect();
         out.bad = bad;
         out
     }
@@ -312,11 +319,11 @@ fn opt(v: Option<impl std::fmt::Display>) -> String {
     v.map_or("?".into(), |v| v.to_string())
 }
 
-/// The 5 s line.
-fn line(t: f64, l: &Look) -> String {
+/// The 5 s line; `before` is the last line's extra values, for their change.
+fn line(t: f64, l: &Look, before: &[Option<u64>]) -> String {
     let names: Vec<_> = l.lists.iter().map(|x| x.0.as_str()).collect();
     let totals: Vec<_> = l.lists.iter().map(|x| opt(x.1)).collect();
-    let missing: Vec<_> = l.lists.iter().map(|x| x.2.to_string()).collect();
+    let missing: Vec<_> = l.lists.iter().map(|x| opt(x.2)).collect();
     let th: Vec<_> = l.thresholds.iter().map(|v| v.map_or("?".into(), |v| format!("{v}"))).collect();
     let mut s = format!(
         "load: {t:.1} s in loop; required {} objects {}, not resident {}; thresholds [{}]; escalations used {} of 6; no-progress {}; blocker {}",
@@ -328,8 +335,16 @@ fn line(t: f64, l: &Look) -> String {
         opt(l.noprogress),
         opt(l.blocker)
     );
-    for (k, v) in &l.extra {
-        s += &format!("; {k}={}", v.map_or("?".into(), |v| format!("{v:#x}")));
+    for (k, (label, v, hex)) in l.extra.iter().enumerate() {
+        let shown = match v {
+            None => "?".to_string(),
+            Some(v) if *hex => format!("{v:#x}"),
+            Some(v) => match before.get(k).copied().flatten() {
+                Some(b) if b != *v => format!("{v} ({:+})", *v as i64 - b as i64),
+                _ => v.to_string(),
+            },
+        };
+        s += &format!("; {label} {shown}");
     }
     s
 }
@@ -345,6 +360,7 @@ struct Watcher {
     set: Vec<Option<u64>>,
     since: f64,
     told_bad: HashSet<String>,
+    before: Vec<Option<u64>>,
 }
 
 impl Watcher {
@@ -379,7 +395,8 @@ impl Watcher {
         }
         if now - self.last_line >= 5.0 {
             self.last_line = now;
-            out.push(line(now - start, l));
+            out.push(line(now - start, l, &self.before));
+            self.before = l.extra.iter().map(|x| x.1).collect();
             if !l.missing.is_empty() && (l.missing.len() < 32 || now - self.since >= 15.0) {
                 let shown: Vec<_> = l.missing.iter().take(NAMED).map(|(id, f, n)| format!("{} flags {}{}", opt(*id), f.map_or("?".into(), |f| format!("{f:#x}")), if n.is_empty() { String::new() } else { format!(" {n}") })).collect();
                 out.push(format!("load missing: {} not resident (unchanged {:.0} s): {}{}", l.missing.len(), now - self.since, shown.join(", "), if l.missing.len() > NAMED { ", ..." } else { "" }));
@@ -394,7 +411,7 @@ pub(crate) fn start(exe: usize) {
     if std::env::var("VICTORY_LOAD_WATCH").as_deref() == Ok("0") || cfg!(test) {
         return;
     }
-    let f = crate::paths::sites_dir().join("load.watch.txt");
+    let f = crate::paths::sites_dir().join("load.watch.expr.txt");
     let w = match std::fs::read_to_string(&f).map_err(|e| e.to_string()).and_then(|t| load(&t)) {
         Ok(w) => w,
         Err(e) => {
@@ -466,7 +483,8 @@ mod tests {
         noprogress [loop+0x20]
         escalations [loop+0x28]
         blocker [exe+0x8]
-        flag world [exe+0x10].1
+        hex world [exe+0x10].1
+        flag steps [loop+0x30].4
     ";
 
     #[test]
@@ -499,12 +517,12 @@ mod tests {
         let exe = f.exe.as_ptr() as usize;
         let l = w.look(exe);
         assert!(l.running && l.bad.is_empty(), "{l:?}");
-        assert_eq!(l.lists, vec![("A".to_string(), Some(5), 2)]);
+        assert_eq!(l.lists, vec![("A".to_string(), Some(5), Some(2))]);
         let mut watcher = Watcher::default();
         assert!(watcher.step(1.0, &l)[0].starts_with("load: the load loop runs"));
         assert!(watcher.step(3.0, &l).is_empty(), "a line every 5 s");
         let lines = watcher.step(6.5, &l);
-        assert_eq!(lines[0], "load: 5.5 s in loop; required A objects 5, not resident 2; thresholds [1 6 6 1.5 6 6]; escalations used 6 of 6; no-progress 2; blocker 0; world=0x0");
+        assert_eq!(lines[0], "load: 5.5 s in loop; required A objects 5, not resident 2; thresholds [1 6 6 1.5 6 6]; escalations used 6 of 6; no-progress 2; blocker 0; world 0x0; steps 0");
         assert_eq!(lines[1], "load missing: 2 not resident (unchanged 6 s): 101 flags 0x10, 103 flags 0x81");
     }
 
@@ -531,6 +549,29 @@ mod tests {
         watcher.step(2.0, &w.look(exe));
         f.exe[0] = 0;
         assert_eq!(watcher.step(9.0, &w.look(exe)), vec!["load: the loop is over after 7.0 s".to_string()]);
+    }
+
+    #[test]
+    fn without_a_resident_test_the_lists_show_their_sizes_and_counters_their_change() {
+        let mut f = fake(&[0, 1, 1]);
+        let w = load("loop [exe]\nlist A [loop+0x10] [loop+0x18].4 b+i*12\nflag steps [loop+0x30].4\nhex bits [loop+0x28]").unwrap();
+        let exe = f.exe.as_ptr() as usize;
+        let mut watcher = Watcher::default();
+        watcher.step(0.0, &w.look(exe));
+        f.looped[6] = 40;
+        assert_eq!(watcher.step(5.0, &w.look(exe)), vec!["load: 5.0 s in loop; required A objects 3, not resident ?; thresholds []; escalations used ? of 6; no-progress ?; blocker ?; steps 40; bits 0x6".to_string()]);
+        f.looped[6] = 52;
+        assert!(watcher.step(10.0, &w.look(exe))[0].ends_with("steps 52 (+12); bits 0x6"));
+    }
+
+    /// The run's file (outside the repo: it holds the game's addresses) parses.
+    #[test]
+    fn the_sites_file_parses_when_present() {
+        let f = crate::paths::sites_dir().join("load.watch.expr.txt");
+        let Ok(text) = std::fs::read_to_string(&f) else { return };
+        if let Err(e) = load(&text) {
+            panic!("{}: {e}", f.display());
+        }
     }
 
     #[test]
