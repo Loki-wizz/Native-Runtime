@@ -107,9 +107,28 @@ fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, de
     unsafe { dev.CopyDescriptorsSimple(1, dest, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
 }
 
+/// Whether real resource `res` is a texture with a single plane, or no resource at all (a null
+/// view has one plane: the game's stencil-plane view of a texture gfx answers null).
+fn one_plane(res: *mut c_void) -> bool {
+    unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() }).is_none_or(|d| d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && !crate::planar(d.Format))
+}
+
 /// A shader-resource view (None: the resource's default view).
 pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let d = d.map(|d| D3D12_SHADER_RESOURCE_VIEW_DESC { Format: crate::pcrange::format(d.Format, "a shader-resource view"), ..*d });
+    let d = d.map(|d| {
+        let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: crate::packed_view(res, crate::pcrange::format(d.Format, "a shader-resource view")), ..*d };
+        // A second plane asked of a texture with one (the console's stencil views: error 344).
+        if one_plane(res) {
+            unsafe {
+                if d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D {
+                    d.Anonymous.Texture2D.PlaneSlice = 0;
+                } else if d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY {
+                    d.Anonymous.Texture2DArray.PlaneSlice = 0;
+                }
+            }
+        }
+        d
+    });
     if let Some(v) = d.filter(|v| v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
         crate::pcrange::buffer_view_flags(unsafe { v.Anonymous.Buffer }.Flags.0, "a shader-resource view");
     }
@@ -223,7 +242,19 @@ pub(crate) fn target_fits(res: *mut c_void, view: i32, depth: bool) -> bool {
 
 /// An unordered-access view (None: the resource's default view).
 pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let d = d.map(|d| D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: crate::pcrange::format(d.Format, "an unordered-access view"), ..*d });
+    let d = d.map(|d| {
+        let mut d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: crate::packed_view(res, crate::pcrange::format(d.Format, "an unordered-access view")), ..*d };
+        if one_plane(res) {
+            unsafe {
+                if d.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D {
+                    d.Anonymous.Texture2D.PlaneSlice = 0;
+                } else if d.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY {
+                    d.Anonymous.Texture2DArray.PlaneSlice = 0;
+                }
+            }
+        }
+        d
+    });
     if let Some(v) = d.filter(|v| v.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
         crate::pcrange::buffer_view_flags(unsafe { v.Anonymous.Buffer }.Flags.0, "an unordered-access view");
     }

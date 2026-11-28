@@ -36,6 +36,13 @@ pub struct GpuHome {
     pub contiguous: u64,
 }
 
+impl GpuHome {
+    /// A buffer's home (a texture's has no GPU address).
+    pub fn is_buffer(&self) -> bool {
+        self.gpu != 0
+    }
+}
+
 #[derive(Clone)]
 struct Res(ID3D12Resource);
 
@@ -165,6 +172,21 @@ pub fn set_outer_home(va: usize, len: usize, resource: &ID3D12Resource, offset: 
 /// yet: every lookup into it that finds them missing is counted (it reads zeros).
 pub fn set_outer_home_filled(va: usize, len: usize, resource: &ID3D12Resource, offset: u64, filled: fn(u64) -> bool) {
     set_outer(va, Entry { filled: Some(filled), ..Entry::new(len, resource, offset) });
+}
+
+/// Enclosing homes that overlap one another, set together (stream's window parts, lane E: each
+/// part also maps the next part's first bytes, so a buffer across a part boundary still has one
+/// home covering it, `home_covering`). Earlier homes they overlap are dropped; these keep each
+/// other. A lookup at an address in two takes the first listed.
+pub fn set_outer_homes_filled(parts: &[(usize, usize, ID3D12Resource)], filled: fn(u64) -> bool) {
+    let gone: Vec<(usize, Entry)> = {
+        let mut g = OUTER.write().unwrap();
+        let (keep, gone) = std::mem::take(&mut *g).into_iter().partition(|(b, x)| parts.iter().all(|(va, len, _)| b + x.len <= *va || *b >= va + len));
+        *g = keep;
+        g.extend(parts.iter().map(|(va, len, r)| (*va, Entry { filled: Some(filled), ..Entry::new(*len, r, 0) })));
+        gone
+    };
+    drop(gone);
 }
 
 fn set_outer(va: usize, e: Entry) {
@@ -321,6 +343,7 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
     }
 }
 
+static TEXTURE_UNDER_BUFFER: host::Counter = host::Counter::new("mem: buffers asked at an address inside a texture's home (answered with the memory under it, not the texture)");
 static COVERING_OVER_INNER: host::Counter = host::Counter::new("mem: homes covering a whole range past the inner home at its start (the region's or an enclosing one; console practice: a small resource inside a bigger buffer)");
 
 /// The home holding all of `[game, game+len)` as one buffer: the innermost home at `game` when its
@@ -332,11 +355,15 @@ pub fn home_covering(game: u64, len: u64, access: Access) -> Option<GpuHome> {
     let va = game as usize;
     let inner = INNER.read().unwrap().range(..=va).next_back().filter(|(b, e)| va < *b + e.len).map(|(&b, e)| e.at(b, va));
     if let Some(h) = &inner {
-        if h.contiguous >= len {
+        // A texture's home is no buffer's: a buffer the game places in the rest of a texture's
+        // allocation (gate4g: 0xd600 into a 128x72 R32 texture's home) is the memory under it.
+        if !h.is_buffer() {
+            TEXTURE_UNDER_BUFFER.hit();
+        } else if h.contiguous >= len {
             return inner;
         }
     }
-    let outer = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va as u64 + len <= (b + e.len) as u64).map(|(b, e)| e.at(*b, va));
+    let outer = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va as u64 + len <= (b + e.len) as u64).map(|(b, e)| e.at(*b, va)).filter(GpuHome::is_buffer);
     let found = outer.or_else(|| region_home(va, access).filter(|h| h.contiguous >= len));
     if found.is_some() && inner.is_some() {
         COVERING_OVER_INNER.hit();

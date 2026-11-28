@@ -31,6 +31,7 @@ mod pipelib;
 mod present;
 mod engine;
 mod later;
+mod memdir;
 mod pcrange;
 mod programs;
 mod roots;
@@ -702,6 +703,8 @@ struct Pre {
     fade_form: OnceLock<Arc<engine::Fade>>,
     /// Lists: the fade form of the current pipeline is on the PC list.
     fade_on: AtomicBool,
+    /// Pipelines: the colour targets the console exports as FP16 (engine user data 0x10e).
+    fp16: AtomicU32,
     /// Pipelines: their programs (census).
     programs: OnceLock<String>,
     /// Lists: the render targets and depth target bound (census: real resource, format, size).
@@ -2010,6 +2013,9 @@ unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, de
         let (v, r) = pc::<ID3D12Device>(this);
         let mut d = desc.as_ref().map(|d| D3D12_RENDER_TARGET_VIEW_DESC { Format: pcrange::format(d.Format, "a render-target view"), ..*d });
         let mut real = real_of(res);
+        if let Some(d) = d.as_mut() {
+            d.Format = packed_view(real, d.Format);
+        }
         if !viewcache::target_fits(real, d.map_or(0, |d| d.ViewDimension.0), false) {
             // A null target needs a description with a format.
             let f = d.map(|d| d.Format).filter(|f| f.0 != 0).unwrap_or(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -2258,6 +2264,8 @@ unsafe extern "system" fn dev_removal_step(_this: *mut c_void, step: u32) {
 unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, desc: *const D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, clear: *const D3D12_CLEAR_VALUE, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let _ours = crate::ours();
     note(Kind::Resource, riid);
+    let clear_pc = pc_clear(clear);
+    let clear = clear_pc.as_ref().map_or(std::ptr::null(), |c| c as *const D3D12_CLEAR_VALUE);
     let mut real = std::ptr::null_mut();
     let pd = unsafe { *desc };
     let game = GameDesc(pd);
@@ -2290,6 +2298,50 @@ unsafe extern "system" fn dev_create_fence(this: *mut c_void, value: u64, flags:
     unsafe { give(Kind::Fence, typed::<ID3D12Device>(this).CreateFence::<ID3D12Fence>(value, pcrange::fence_flags(flags)), out, "a fence") }
 }
 
+static PACKED: host::Counter = host::Counter::new("gfx: 16-bit colour textures the console renders to or writes from shaders, made R8G8B8A8 (this card cannot; views follow the texture)");
+
+/// The console renders to and writes from shaders the packed 16-bit colour formats (B5G6R5,
+/// B5G5R5A1, B4G4R4A4); this card does neither (errors 36 and 342 on the views, then the device is
+/// removed). Such a texture is R8G8B8A8: a shader reads and writes the same channels.
+/// ponytail: a byte copy between it and a real 16-bit texture no longer matches; convert there if
+/// a run shows one.
+fn packed_form(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, dim: D3D12_RESOURCE_DIMENSION, flags: i32) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
+    let target = flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 != 0 && !caps::own(f, D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0);
+    let written = flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 && !caps::own(f, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0);
+    if dim != D3D12_RESOURCE_DIMENSION_BUFFER && matches!(f.0, 85 | 86 | 115) && (target || written) {
+        PACKED.hit();
+        return windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+    f
+}
+
+/// A view's format on real resource `res`: a packed 16-bit one follows a texture made R8G8B8A8.
+pub(crate) fn packed_view(res: *mut c_void, f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
+    if !matches!(f.0, 85 | 86 | 115) {
+        return f;
+    }
+    match unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() }.Format) {
+        Some(rf) if rf == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM => rf,
+        _ => f,
+    }
+}
+
+/// Whether a texture of format `f` has a second plane (depth with stencil).
+pub(crate) fn planar(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool {
+    matches!(f.0, 19..=22 | 44..=47)
+}
+
+/// A clear value with its format as the PC names it (the console's D16S8 numbers, 118..120,
+/// are refused there: errors 816 and 817, and the game traps on the failed creation).
+fn pc_clear(c: *const D3D12_CLEAR_VALUE) -> Option<D3D12_CLEAR_VALUE> {
+    // A format this card cannot have as a target (the console's B4G4R4A4 targets: error 817) gets
+    // no clear value: it is only a hint for the fastest clear.
+    unsafe { c.as_ref() }
+        .map(|c| D3D12_CLEAR_VALUE { Format: pcrange::format(c.Format, "a clear value"), ..*c })
+        // (and none in a packed 16-bit format: its texture may be made R8G8B8A8, `packed_form`)
+        .filter(|c| !matches!(c.Format.0, 85 | 86 | 115) && caps::own(c.Format, D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0 | D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL.0))
+}
+
 // exe: C-01#14, X-654
 /// The PC description of a game resource: its flags as the PC's (pcrange: the console's own bits,
 /// 0x20000 seen, X-213, are dropped and logged once per pattern), its format and layout.
@@ -2298,6 +2350,7 @@ fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
     // D24S8, which takes no unordered access).
     let d = &D3D12_RESOURCE_DESC1 { Format: pcrange::format(d.Format, "a resource"), ..*d };
     let mut flags = pcrange::resource_flags(d.Flags.0);
+    let d = &D3D12_RESOURCE_DESC1 { Format: packed_form(d.Format, d.Dimension, flags), ..*d };
     // What this card allows the format (caps): the console lets more formats be targets or be
     // written by shaders. A flag the format can take directly or through a same-size cast (the
     // castable list every texture is made with) stays; one it cannot take at all goes, named and
@@ -2344,6 +2397,11 @@ mod caps {
         };
         g.push((f.0, s));
         s
+    }
+
+    /// Whether the card lets `f` itself have any of `need` (unknown: yes).
+    pub(super) fn own(f: DXGI_FORMAT, need: i32) -> bool {
+        support1(f) & need != 0
     }
 
     /// Whether the card lets `f`, or a format it is made castable to, have `need`.
@@ -2396,6 +2454,8 @@ fn pc_layout(dim: D3D12_RESOURCE_DIMENSION, l: D3D12_TEXTURE_LAYOUT) -> D3D12_TE
 unsafe extern "system" fn dev_create_committed3(this: *mut c_void, props: *const D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, desc: *const D3D12_RESOURCE_DESC1, layout: D3D12_BARRIER_LAYOUT, clear: *const D3D12_CLEAR_VALUE, session: *mut c_void, ncast: u32, cast: *const windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let _ours = crate::ours();
     note(Kind::Resource, riid);
+    let clear_pc = pc_clear(clear);
+    let clear = clear_pc.as_ref().map_or(std::ptr::null(), |c| c as *const D3D12_CLEAR_VALUE);
     let game = GameDesc::of1(unsafe { &*desc });
     let d = pc_desc1(unsafe { &*desc });
     let (flags, layout) = (pcrange::heap_flags(flags), D3D12_BARRIER_LAYOUT(console_layout(layout.0 as u32) as i32));
@@ -2826,6 +2886,7 @@ fn pipeline_made(o: *mut c_void, r: Result<ID3D12PipelineState, programs::Lacks>
     if let Some(t) = programs::take_programs() {
         let _ = pre(o).programs.set(t);
     }
+    pre(o).fp16.store(programs::take_fp16(), Relaxed);
     match r {
         Ok(p) => unsafe { AtomicPtr::from_ptr(&raw mut (*(o as *mut Obj)).real).store(p.into_raw(), Release) },
         Err(lacks) => {
@@ -3040,7 +3101,8 @@ fn census(list: *mut c_void, what: std::fmt::Arguments) {
     let targets: Vec<String> = pre(list).targets.lock().unwrap().iter().map(|t| {
         format!("{} {}x{}{}", t.format, t.width, t.height, if t.real != 0 && presented.contains(&t.real) { " (the presented surface)" } else if t.real == 0 { " (none)" } else { "" })
     }).collect();
-    host::log!("gfx: census present {n}: {what} on {}: pipeline {num} [{progs}] into [{}]", object_name(real_of(list)), targets.join(", "));
+    let views = if engine::on() { pre(list).eng.lock().unwrap().views_text() } else { String::new() };
+    host::log!("gfx: census present {n}: {what} on {}: pipeline {num} [{progs}] into [{}]; root views [{views}]", object_name(real_of(list)), targets.join(", "));
 }
 
 static WAITING: host::Counter = host::Counter::new("gfx: draws and dispatches skipped waiting for a pipeline being made (load time: 0 once warm)");
@@ -3512,6 +3574,8 @@ static MADE_AT: host::Counter = host::Counter::new("gfx: resources made at a gam
 unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const D3D12_RESOURCE_DESC1, layout: D3D12_BARRIER_LAYOUT, clear: *const D3D12_CLEAR_VALUE, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let _ours = crate::ours();
     note(Kind::Resource, riid);
+    let clear_pc = pc_clear(clear);
+    let clear = clear_pc.as_ref().map_or(std::ptr::null(), |c| c as *const D3D12_CLEAR_VALUE);
     MADE_AT.hit();
     let d = pc_desc1(unsafe { &*desc });
     let layout = D3D12_BARRIER_LAYOUT(console_layout(layout.0 as u32) as i32);
@@ -3603,7 +3667,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             }
             None => match mem::home(va) {
             // A buffer inside one home: that home's buffer from the address's offset.
-            Some(h) if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && h.contiguous >= d.Width => {
+            Some(h) if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && h.is_buffer() && h.contiguous >= d.Width => {
                 real = h.resource.clone().into_raw();
                 parts = Some(vec![Part { offset: 0, len: d.Width, res: h.resource, res_off: h.offset, card: false }]);
                 S_OK
@@ -4295,6 +4359,7 @@ fn engine_apply(list: *mut c_void, compute: bool) {
     };
     let mut st = if compute { &pre(list).ceng } else { &pre(list).eng }.lock().unwrap();
     st.quad_mask = !fade;
+    st.fp16 = pre(p).fp16.load(Relaxed);
     let a = engine::before_draw(&mut st, root, layout);
     drop(st);
     unsafe {
@@ -4312,6 +4377,10 @@ fn engine_apply(list: *mut c_void, compute: bool) {
         }
         if let Some((i, va)) = a.slots {
             srv(r, i, va);
+        }
+        if let Some((dp, dv, fp, fv)) = a.memory {
+            srv(r, dp, dv);
+            uav(r, fp, fv);
         }
         for &(i, kind, addr) in &a.views {
             let gpu = root_view_address(addr, if kind == 2 { mem::Access::Write } else { mem::Access::Read });

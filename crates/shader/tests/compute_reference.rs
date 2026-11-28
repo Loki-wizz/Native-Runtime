@@ -1472,10 +1472,26 @@ fn engine_textures(key: &str, p: &shader::store::Program, env: &shader::lift::En
     Ok(l.views.iter().filter(|v| v.ty.contains("Texture")).filter_map(|v| Some(((*view_tables.get(v.table)? as u32, 8 * v.index), v.ty.clone()))).collect())
 }
 
+/// [`on_warp_engine`], with WARP's device lost while it runs (a call that panics: WARP reports
+/// a removal late, at the next resource made) as a "device removed" error; the caller drops
+/// the device and makes a new one.
+fn engine_run(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], binds: &[Bind], twin: Option<u64>, tex: [&str; 2]) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_warp_engine(w, hs, user, binds, twin, tex)));
+    std::panic::set_hook(hook);
+    r.unwrap_or_else(|_| Err("device removed (while it ran)".into()))
+}
+
 /// `tex`: the kind of the engine's texture views, SRV and UAV ([`engine_kinds`]).
 fn on_warp_engine(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], binds: &[Bind], twin: Option<u64>, tex: [&str; 2]) -> Result<Vec<(u64, Vec<u8>)>, String> {
     if !hs.root_cbvs.is_empty() {
         return Err("a root CBV (not bound yet)".into());
+    }
+    // A device an earlier program removed (WARP reports it late): named, the caller makes a
+    // new one.
+    if unsafe { w.dev.GetDeviceRemovedReason() }.is_err() {
+        return Err("device removed (by the program before)".into());
     }
     let mut keep: Vec<ID3D12Resource> = vec![];
     unsafe { w.dev.CopyDescriptorsSimple(SLOTS, w.views.GetCPUDescriptorHandleForHeapStart(), w.nulls.GetCPUDescriptorHandleForHeapStart(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
@@ -1684,7 +1700,7 @@ fn the_engines_compute_programs_agree_with_the_reference() {
     }).collect();
     let envs = envs();
     let dxc = shader::dxc::Dxc::new().unwrap();
-    let mut w = Warp::new();
+    let mut w = Some(Warp::new());
     let one = std::env::var("VICTORY_COMPUTE_KEY").ok();
     let (mut translated, mut ran, mut same_code, mut same_out, mut both) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut out_differ: Vec<String> = vec![];
@@ -1784,9 +1800,20 @@ fn the_engines_compute_programs_agree_with_the_reference() {
             Ok(m) => binds.iter_mut().filter(|b| b.texture).for_each(|b| b.view = m.get(&(b.table, b.dword)).cloned().unwrap_or_default()),
             Err(e) => { no(e); continue }
         }
-        let pc = match on_warp_engine(&mut w, &hs, &cuser, &binds, None, kinds.2) {
+        let pc = match engine_run(w.as_mut().unwrap(), &hs, &cuser, &binds, None, kinds.2) {
             Ok(x) => x,
-            Err(e) => { no(reason(&e)); continue }
+            Err(e) => {
+                // A program that loses WARP's device: named, and a new device for the rest.
+                if e.contains("device removed") {
+                    // The old device dropped first: D3D12 gives a live one back.
+                    w = None;
+                    w = Some(Warp::new());
+                    no(format!("removes WARP's device ({})", reason(&e)));
+                } else {
+                    no(reason(&e));
+                }
+                continue;
+            }
         };
         if one.is_some() {
             for b in &binds {
@@ -1915,11 +1942,11 @@ fn the_engines_mesh_programs_agree_with_the_reference() {
     }).collect();
     let envs = envs();
     let dxc = shader::dxc::Dxc::new().unwrap();
-    let mut w = Warp::new();
+    let mut w = Some(Warp::new());
     let one = std::env::var("VICTORY_COMPUTE_KEY").ok();
     let only: Option<usize> = std::env::var("VICTORY_COMPUTE_LIMIT").ok().and_then(|v| v.parse().ok());
     let (mut translated, mut ran, mut both, mut same_out, mut half_rows) = (0usize, 0usize, 0usize, 0usize, 0usize);
-    let (mut record_stops, mut record_differ): (BTreeMap<String, usize>, BTreeMap<String, usize>) = Default::default();
+    let (mut record_stops, mut record_differ): (BTreeMap<String, usize>, BTreeMap<String, Vec<String>>) = Default::default();
     let (mut agree, mut near, mut disagree, mut unchecked): (Vec<String>, Vec<(String, String)>, Vec<(String, String)>, BTreeMap<String, Vec<String>>) = Default::default();
     for key in keys.iter().filter(|k| one.as_ref().is_none_or(|o| o == *k)).take(only.unwrap_or(usize::MAX)) {
         let mut no = |r: String| unchecked.entry(r).or_default().push(key.clone());
@@ -1991,9 +2018,20 @@ fn the_engines_mesh_programs_agree_with_the_reference() {
             Ok(m) => binds.iter_mut().filter(|b| b.texture).for_each(|b| b.view = m.get(&(b.table, b.dword)).cloned().unwrap_or_default()),
             Err(e) => { no(e); continue }
         }
-        let pc = match on_warp_engine(&mut w, &hs, &udata, &binds, Some(bytes), kinds.2) {
+        let pc = match engine_run(w.as_mut().unwrap(), &hs, &udata, &binds, Some(bytes), kinds.2) {
             Ok(x) => x,
-            Err(e) => { no(reason(&e)); continue }
+            Err(e) => {
+                // A program that loses WARP's device: named, and a new device for the rest.
+                if e.contains("device removed") {
+                    // The old device dropped first: D3D12 gives a live one back.
+                    w = None;
+                    w = Some(Warp::new());
+                    no(format!("removes WARP's device ({})", reason(&e)));
+                } else {
+                    no(reason(&e));
+                }
+                continue;
+            }
         };
         let out = &pc.iter().find(|x| x.0 == u64::MAX).unwrap().1;
         let word = |at: u64| u32::from_le_bytes(out[at as usize..at as usize + 4].try_into().unwrap());
@@ -2054,7 +2092,7 @@ fn the_engines_mesh_programs_agree_with_the_reference() {
                     same_out += 1;
                 } else {
                     let what = if (o.verts, o.prims) != (c.verts, c.prims) { format!("counts {} {} against {} {}", o.verts, o.prims, c.verts, c.prims) } else if o.pos != c.pos { "positions".into() } else if o.tris != c.tris { "primitives".into() } else { "parameters".into() };
-                    *record_differ.entry(what).or_default() += 1;
+                    record_differ.entry(what).or_default().push(key.clone());
                 }
             }
             Err(e) => *record_stops.entry(reason(&e)).or_default() += 1,
@@ -2065,8 +2103,8 @@ fn the_engines_mesh_programs_agree_with_the_reference() {
     eprintln!("  (a) engine against the container's program: agrees {}, within {ULPS} ulps {}, disagrees {}", agree.len(), near.len(), disagree.len());
     eprintln!("  (b) container's program against the record's: same outputs {same_out} of {both}");
     eprintln!("  16-bit output rows set aside (not compared): {half_rows}");
-    for (r, n) in &record_differ {
-        eprintln!("  {n:5}  container and record outputs differ in {r}");
+    for (r, k) in &record_differ {
+        eprintln!("  {:5}  container and record outputs differ in {r} (e.g. {})", k.len(), k[..k.len().min(3)].join(", "));
     }
     for (r, n) in &record_stops {
         eprintln!("  {n:5}  the record's program stops: {r}");

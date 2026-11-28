@@ -36,6 +36,14 @@ pub fn bind(h: &HostShader, dxil: &[u8]) -> String {
     for i in &h.root_uavs {
         s += &line(vec!["root_uav".into(), i.to_string(), (h.written_root_uavs.contains(i) as u8).to_string()]);
     }
+    // Lane H: title memory by address (`emit::SLOT_MEMORY`, scratch\port\TITLE-MEMORY.md): the
+    // directory's root SRV, its 64 KiB pages and the read-only bit of an entry, the faults
+    // buffer's root UAV and its dwords. The three `USER_MEMORY_BASE` dwords are `user` lines.
+    if h.root_srvs.contains(&crate::emit::SLOT_MEMORY) {
+        use crate::emit::{MEMORY_PAGES, MEMORY_READ_ONLY, RT_DWORDS, SLOT_FAULTS, SLOT_MEMORY};
+        let v = [SLOT_MEMORY as u32, MEMORY_PAGES, 1 << 16, MEMORY_READ_ONLY, SLOT_FAULTS as u32, RT_DWORDS];
+        s += &line(std::iter::once("memory".to_string()).chain(v.iter().map(u32::to_string)).collect());
+    }
     for (p, d) in &h.written_table_uavs {
         s += &line(vec!["table_uav_write".into(), p.to_string(), d.to_string()]);
     }
@@ -96,7 +104,7 @@ pub fn make(c: &[u8], v: &mut Result<Validator, String>) -> Result<Made, String>
 
 /// The translator's settings a cache's marker (its `index.tsv` first line) names, applied to
 /// every translation from now on: `max_wave`, `view_limit`, `raw_views`, `rdna`, `slot_remap`,
-/// `port_cbv`. Refused where the marker is no engine cache's, or one another translator made
+/// `port_cbv`, `fp16_rtz` (off where a marker has none). Refused where the marker is no engine cache's, or one another translator made
 /// (`xlate` version or source): its files and these would not agree.
 pub fn apply_marker(marker: &str) -> Result<(), String> {
     let field = |name: &str| marker.split('\t').find_map(|f| f.strip_prefix(name)?.strip_prefix('='));
@@ -113,6 +121,7 @@ pub fn apply_marker(marker: &str) -> Result<(), String> {
     crate::emit::set_host_rdna(num("rdna")? != 0);
     crate::emit::set_slot_remap(num("slot_remap")? != 0);
     crate::emit::set_constants_raw(num("port_cbv")? != 0);
+    crate::emit::set_fp16_rtz(field("fp16_rtz").is_some_and(|v| v != "0"));
     // (`rdna` is the float mode's bits: a host that is not RDNA has 0)
     if crate::emit::host_settings() != [num("max_wave")?, num("view_limit")?, num("raw_views")?, num("rdna")?] {
         return Err(format!("the translator does not take the marker's settings: {marker}"));

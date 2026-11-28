@@ -74,6 +74,16 @@ impl Pattern {
         })
     }
 
+    /// The element (x, y, z) of the block that byte `offset` of the block falls in.
+    pub fn at3(&self, offset: usize) -> (usize, usize, usize) {
+        let e = offset / self.bpe;
+        self.bits.iter().enumerate().filter(|(i, _)| e >> i & 1 != 0).fold((0, 0, 0), |(x, y, z), (_, b)| match b {
+            Bit::X(k) => (x | 1 << k, y, z),
+            Bit::Y(k) => (x, y | 1 << k, z),
+            Bit::Z(k) => (x, y, z | 1 << k),
+        })
+    }
+
     pub fn block_bytes(&self) -> usize {
         self.bw * self.bh * self.bd * self.bpe
     }
@@ -202,8 +212,8 @@ fn parse_bit(b: &str) -> Option<Bit> {
 }
 
 /// addrlib's rows for a volume (3D) in an S mode, which takes the thick S3 swizzle (RB+ and
-/// first-GFX10 rows agree): 4 KiB, and the extra bits of a 64 KiB block. Not checked against
-/// the game's textures.
+/// first-GFX10 rows agree): 4 KiB, and the extra bits of a 64 KiB block. The 4 KiB rows agree
+/// with the console kit's XG texel by texel (xg tests); the 64 KiB extra bits are unchecked.
 const S3_4K: [&str; 5] = [
     "X0 X1 Z0 Y0 Z1 Y1 X2 Z2 Y2 X3 Z3 Y3",
     "0 X0 Z0 Y0 Z1 Y1 X1 Z2 Y2 X2 Z3 Y3",
@@ -258,6 +268,27 @@ pub struct Level {
     pub start: usize,
     pub len: usize,
     pub tail: Option<(usize, usize)>,
+    /// A volume's mip chain (kit XG, X-ledger lane E): the chain is laid out per block plane
+    /// (`bd` elements deep), every level's plane k `zplane` bytes after its plane 0; 0 where a
+    /// level's planes follow one another (a volume of one level, every 2D level). `tz`: the
+    /// tail corner's depth in the tail block.
+    pub zplane: usize,
+    pub tz: usize,
+}
+
+impl Level {
+    /// Byte offset of element (x, y, z) from the level's start (`start`): z a volume's depth.
+    #[inline]
+    pub fn offset(&self, p: &Pattern, x: usize, y: usize, z: usize) -> usize {
+        let (planes, z) = if self.zplane > 0 { (z / p.bd * self.zplane, z % p.bd) } else { (0, z) };
+        planes
+            + match self.tail {
+                None if self.d > 1 || self.zplane > 0 => p.offset3(self.w, self.h, x, y, z),
+                None => p.offset(self.w, x, y),
+                Some((ox, oy)) if p.bd > 1 => p.offset3(p.bw, p.bh, ox + x, oy + y, self.tz + z),
+                Some((ox, oy)) => p.offset(p.bw, ox + x, oy + y),
+            }
+    }
 }
 
 /// The mip tail's constants (GFX10 hardware, as AMD's address library states them; checked
@@ -277,7 +308,7 @@ pub fn chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> Option<(Ve
     if mips <= 1 {
         let (w, h) = size(0);
         let len = p.level_bytes(w, h);
-        return Some((vec![Level { w, h, d: 1, start: 0, len, tail: None }], len));
+        return Some((vec![Level { w, h, d: 1, start: 0, len, tail: None, zplane: 0, tz: 0 }], len));
     }
     let room = (block.trailing_zeros() as usize).checked_sub(4).filter(|&n| n >= 8)?;
     let fits = |i: u32| {
@@ -290,7 +321,7 @@ pub fn chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> Option<(Ve
     let mut levels: Vec<Level> = (0..mips)
         .map(|i| {
             let (lw, lh) = size(i);
-            Level { w: lw, h: lh, d: 1, start: 0, len: block, tail: None }
+            Level { w: lw, h: lh, d: 1, start: 0, len: block, tail: None, zplane: 0, tz: 0 }
         })
         .collect();
     for i in (0..tail_from).rev() {
@@ -303,6 +334,60 @@ pub fn chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> Option<(Ve
         levels[i as usize].tail = Some(p.at(TAIL_SLOT[room - 1 - (i - tail_from) as usize]));
     }
     Some((levels, at))
+}
+
+/// A volume's tail in a 4 KiB thick block (the kit XG's offsets, lane E's oracle test): its
+/// k-th level (k = 0 the largest) at byte `TAIL_SLOT_3D[TAIL_ROOM_3D - 1 - k]` of the block.
+const TAIL_SLOT_3D: [usize; 5] = [0, 256, 512, 768, 2048];
+const TAIL_ROOM_3D: usize = 5;
+
+/// A volume's mip chain (the kit XG's layout, checked texel by texel in lane E's oracle test):
+/// laid out per block plane (`bd` elements deep). A plane holds the tail block first (the
+/// levels at most a block wide and half a block high, at most five), then the other levels'
+/// planes from the smallest to level 0, each in whole blocks; the volume is as many planes as
+/// level 0 has, `slice` bytes apart (a level with fewer planes leaves its place in the rest
+/// unused). Sizes in elements (a block format's 4x4 blocks in x and y; depth in texels).
+/// Returns the levels and the volume's bytes. None for blocks other than 4 KiB.
+fn volume_chain(p: &Pattern, w: usize, h: usize, d: usize, bc: bool, mips: u32) -> Option<(Vec<Level>, usize)> {
+    let block = p.block_bytes();
+    if block != 4096 {
+        return None;
+    }
+    let size = |i: u32| {
+        let (lw, lh) = level_elements(w, h, bc, i);
+        (lw, lh, (d >> i).max(1))
+    };
+    let fits = |i: u32| {
+        let (lw, lh, _) = size(i);
+        lw <= p.bw && lh <= p.bh / 2 && (mips - i) as usize <= TAIL_ROOM_3D
+    };
+    let tail_from = (0..mips).find(|&i| fits(i)).unwrap_or(mips);
+    let mut levels: Vec<Level> = (0..mips)
+        .map(|i| {
+            let (lw, lh, ld) = size(i);
+            Level { w: lw, h: lh, d: ld, start: 0, len: block, tail: None, zplane: 0, tz: 0 }
+        })
+        .collect();
+    let mut at = if tail_from < mips { block } else { 0 };
+    for i in (0..tail_from).rev() {
+        let l = &mut levels[i as usize];
+        l.start = at;
+        l.len = l.w.div_ceil(p.bw) * l.h.div_ceil(p.bh) * block;
+        at += l.len;
+    }
+    for i in tail_from..mips {
+        let (x, y, z) = p.at3(TAIL_SLOT_3D[TAIL_ROOM_3D - 1 - (i - tail_from) as usize]);
+        let l = &mut levels[i as usize];
+        l.tail = Some((x, y));
+        l.tz = z;
+    }
+    let pitch = at;
+    for l in &mut levels {
+        // Its span: every plane it has, the last one's own bytes.
+        l.zplane = pitch;
+        l.len += (l.d.div_ceil(p.bd) - 1) * pitch;
+    }
+    Some((levels, pitch * size(0).2.div_ceil(p.bd)))
 }
 
 /// Level `i`'s elements of a `w` x `h`-pixel texture: its pixels as Direct3D sizes a level
@@ -321,7 +406,7 @@ fn linear_chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> (Vec<Le
         .map(|i| {
             let (lw, lh) = level_elements(w, h, bc, i);
             let len = p.level_bytes(lw, lh);
-            let l = Level { w: lw, h: lh, d: 1, start: at, len, tail: None };
+            let l = Level { w: lw, h: lh, d: 1, start: at, len, tail: None, zplane: 0, tz: 0 };
             at += len;
             l
         })
@@ -336,13 +421,12 @@ pub fn detile_level(p: &Pattern, l: &Level, src: &[u8], dst: &mut [u8], pitch: u
     assert!(src.len() >= l.len);
     let put = |row: &mut [u8], x: usize, off: usize| row[x * p.bpe..][..p.bpe].copy_from_slice(&src[off..off + p.bpe]);
     match l.tail {
-        None if l.d > 1 => {
+        None if l.d == 1 && l.zplane == 0 => detile(p, src, l.w, l.h, dst, pitch),
+        _ => {
             for z in 0..l.d {
-                convert(p, l.w, l.h, pitch, &mut dst[z * slice_pitch..], |x, y| p.offset3(l.w, l.h, x, y, z), put);
+                convert(p, l.w, l.h, pitch, &mut dst[z * slice_pitch..], |x, y| l.offset(p, x, y, z), put);
             }
         }
-        None => detile(p, src, l.w, l.h, dst, pitch),
-        Some((ox, oy)) => convert(p, l.w, l.h, pitch, dst, |x, y| p.offset(p.bw, ox + x, oy + y), put),
     }
 }
 
@@ -354,11 +438,7 @@ pub fn tile_level(p: &Pattern, l: &Level, src: &[u8], pitch: usize, slice_pitch:
         for y in 0..l.h {
             let row = &src[z * slice_pitch + y * pitch..];
             for x in 0..l.w {
-                let off = match l.tail {
-                    None if l.d > 1 => p.offset3(l.w, l.h, x, y, z),
-                    None => p.offset(l.w, x, y),
-                    Some((ox, oy)) => p.offset(p.bw, ox + x, oy + y),
-                };
+                let off = l.offset(p, x, y, z);
                 dst[off..off + p.bpe].copy_from_slice(&row[x * p.bpe..][..p.bpe]);
             }
         }
@@ -367,13 +447,16 @@ pub fn tile_level(p: &Pattern, l: &Level, src: &[u8], pitch: usize, slice_pitch:
 
 static UNCHECKED: host::Counter = host::Counter::new("stream: streamed textures in a layout taken on the source's word (rows not checked against the game's textures; the first of each logged)");
 
-/// The rows checked against the game's own textures: 4KB_S at 4, 8 and 16 bytes an element
-/// (level 0 searched blind for 4 and 8; every level's content for 8 and 16; the chain's sizes
-/// for about 990 textures). Every other mode and size is the source's word, counted for the
-/// textures whose bytes come from the game's files (streamed): a texture the game writes itself
-/// goes through our own XG computer, so its layout agrees with ours whatever the rows are.
+/// The rows checked: 4KB_S 2D textures at 4, 8 and 16 bytes an element against the game's own
+/// textures (level 0 searched blind for 4 and 8; every level's content for 8 and 16; the chain's
+/// sizes for about 990 textures), and 4KB_S 2D textures and volumes at every element size, mip
+/// chains and sizes included, texel by texel against the owner's console kit's XG (lane E's
+/// `xg::tests::element_offsets_agree_with_the_kits_xg`). Every other mode and 1D textures are
+/// the source's word, counted for the textures whose bytes come from the game's files
+/// (streamed): a texture the game writes itself goes through our own XG computer, so its
+/// layout agrees with ours whatever the rows are.
 fn checked(mode: u32, bpe: usize, dim: i32) {
-    if mode == 5 && matches!(bpe, 4 | 8 | 16) && dim == 3 {
+    if mode == 5 && matches!(dim, 3 | 4) {
         return;
     }
     UNCHECKED.hit();
@@ -426,14 +509,15 @@ impl Shape {
         let (ew, eh) = if bc { (w.div_ceil(4), h.div_ceil(4)) } else { (w, h) };
         let mode = layout & 0xff;
         if dim == 4 {
-            // ponytail: one level only; a volume's mip chain (its thick tail) when one shows up.
-            if mips > 1 {
-                return None;
-            }
             let pattern = console_3d(mode, bpe)?;
             let d = arrays.max(1) as usize;
+            if mips != 1 {
+                let mips = if mips == 0 { w.max(h).max(d).max(1).ilog2() + 1 } else { mips as u32 };
+                let (levels, slice) = volume_chain(pattern, w, h, d, bc, mips)?;
+                return Some(Shape { pattern, levels, slice, mips, arrays: 1, bc, rows: (mode, bpe, dim) });
+            }
             let len = pattern.volume_bytes(ew, eh, d);
-            return Some(Shape { pattern, levels: vec![Level { w: ew, h: eh, d, start: 0, len, tail: None }], slice: len, mips: 1, arrays: 1, bc, rows: (mode, bpe, dim) });
+            return Some(Shape { pattern, levels: vec![Level { w: ew, h: eh, d, start: 0, len, tail: None, zplane: 0, tz: 0 }], slice: len, mips: 1, arrays: 1, bc, rows: (mode, bpe, dim) });
         }
         let mips = if mips == 0 { w.max(h).max(1).ilog2() + 1 } else { mips as u32 };
         let pattern = console(mode, bpe)?;
@@ -535,8 +619,8 @@ mod tests {
         assert_eq!((p.bw, p.bh), (32, 16));
         let (ls, total) = chain(p, 64, 64, false, 9).unwrap();
         assert_eq!(total, 4096 + 8192 + 32768);
-        assert_eq!(ls[0], Level { w: 64, h: 64, d: 1, start: 4096 + 8192, len: 32768, tail: None });
-        assert_eq!(ls[1], Level { w: 32, h: 32, d: 1, start: 4096, len: 8192, tail: None });
+        assert_eq!(ls[0], Level { w: 64, h: 64, d: 1, start: 4096 + 8192, len: 32768, tail: None, zplane: 0, tz: 0 });
+        assert_eq!(ls[1], Level { w: 32, h: 32, d: 1, start: 4096, len: 8192, tail: None, zplane: 0, tz: 0 });
         let corners: Vec<_> = ls[2..].iter().map(|l| l.tail.unwrap()).collect();
         assert_eq!(corners, [(16, 0), (8, 8), (0, 12), (0, 8), (8, 4), (8, 0), (0, 4)]);
         assert!(ls[2..].iter().all(|l| l.start == 0 && l.len == 4096));
@@ -566,7 +650,21 @@ mod tests {
             }
         }
         assert_eq!(Shape::of(4, 1, 1, 1, 1, 28, 0x105, 1).unwrap().slice, 4096);
-        assert!(Shape::of(4, 16, 16, 16, 2, 28, 0x105, 1).is_none(), "volumes with mips: not read");
+        // A volume's mip chain (xg's kit test checks its offsets): each level round-trips
+        // through its planes: 4 planes (8 x 16 x 8-element blocks) of 32 + 8 + 4 KiB (levels
+        // 0, 1, the tail).
+        let s = Shape::of(4, 32, 32, 32, 6, 28, 0x105, 1).unwrap();
+        assert_eq!(s.slice, (32 + 8 + 4) * 1024 * 4);
+        let mut tiled = vec![0u8; s.slice];
+        let lins: Vec<Vec<u8>> = s.levels.iter().enumerate().map(|(i, l)| (0..l.w * 4 * l.h * l.d).map(|k| (k * 13 + i * 31) as u8).collect()).collect();
+        for (l, lin) in s.levels.iter().zip(&lins) {
+            tile_level(s.pattern, l, lin, l.w * 4, l.w * 4 * l.h, &mut tiled[l.start..]);
+        }
+        for (l, lin) in s.levels.iter().zip(&lins) {
+            let mut back = vec![0u8; lin.len()];
+            detile_level(s.pattern, l, &tiled[l.start..], &mut back, l.w * 4, l.w * 4 * l.h);
+            assert_eq!(&back, lin, "level {}x{}x{}", l.w, l.h, l.d);
+        }
     }
 
     /// The sizes the game places textures by: a 1 x 1 RGBA texture of 6 slices (a cube) takes

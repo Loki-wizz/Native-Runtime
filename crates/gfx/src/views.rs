@@ -242,6 +242,31 @@ pub(crate) fn own_view(res: &ID3D12Resource, d: &D3D12_SHADER_RESOURCE_VIEW_DESC
     Some(n)
 }
 
+impl Views {
+    /// A raw unordered-access view of gfx's own in a host slot of its own (title memory by
+    /// address, memdir.rs): over `res` from 4-byte element `first`, `n` of them; None: a null one.
+    pub(crate) fn own_uav(&self, dev: &ID3D12Device, res: Option<(&ID3D12Resource, u64, u32)>) -> Option<u32> {
+        let n = self.next.fetch_add(1, Relaxed);
+        let cap = HOST_SLOTS - self.ring.get().map_or(0, |(a, b)| (b - a) as u32);
+        if n >= cap {
+            host::stop!("gfx: more live views than the driver's 1,000,000 host slots hold");
+        }
+        let (r, first, count) = res.map_or((None, 0, 0), |(r, f, c)| (Some(r), f, c));
+        let d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, NumElements: count, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() } },
+        };
+        let at = n as usize * self.incr;
+        self.mark(n);
+        unsafe {
+            dev.CreateUnorderedAccessView(r, None, Some(&d), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + at });
+            dev.CopyDescriptorsSimple(1, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + at }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + at }, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+        Some(n)
+    }
+}
+
 /// The slot table's GPU address, for the root SRV at t2.
 pub(crate) fn slot_table_va() -> Option<u64> {
     get().map(|v| unsafe { v.slot_table.GetGPUVirtualAddress() })
