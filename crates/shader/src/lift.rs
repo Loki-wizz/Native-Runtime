@@ -472,6 +472,7 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     };
     let float_ops = ["v_add_f32", "v_sub_f32", "v_subrev_f32", "v_mul_f32", "v_mac_f32", "v_mad_f32", "v_madmk_f32", "v_madak_f32", "v_min_f32", "v_max_f32", "v_mul_legacy_f32", "v_floor_f32", "v_ceil_f32", "v_trunc_f32", "v_fract_f32", "v_rndne_f32", "v_fma_f32", "v_fmac_f32", "v_fmamk_f32", "v_fmaak_f32", "v_min3_f32", "v_max3_f32", "v_log_f32", "v_exp_f32", "v_rcp_f32", "v_rsq_f32", "v_sqrt_f32"];
     let is_float = float_ops.contains(&name);
+    let is_float = is_float || compute::FLOAT_OPS.contains(&name);
     if !is_float && (abs != 0 || neg != 0 || omod != 0 || clamp) {
         return refuse(format!("{name} with input or output modifiers"));
     }
@@ -480,7 +481,7 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         (_, "v_mov_b32" | "v_bfrev_b32" | "v_not_b32" | "v_floor_f32" | "v_ceil_f32" | "v_trunc_f32" | "v_fract_f32" | "v_rndne_f32" | "v_cvt_f32_u32" | "v_cvt_f32_i32" | "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_log_f32" | "v_exp_f32" | "v_rcp_f32" | "v_rsq_f32" | "v_sqrt_f32") => 1,
         (_, "v_mad_f32" | "v_fma_f32" | "v_lshl_add_u32" | "v_lshl_or_b32" | "v_and_or_b32" | "v_or3_b32" | "v_bfe_u32" | "v_bfe_i32" | "v_bfi_b32" | "v_min3_f32" | "v_max3_f32") => 3,
         (_, "v_mac_f32" | "v_fmac_f32") => 2,
-        _ => 2,
+        _ => compute::nsrc(name),
     };
     // A VOP1 has one source whatever the name; unknown names are refused below.
     for k in 0..nsrc.min(srcs.len()) {
@@ -623,7 +624,11 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         // guide). Round to nearest even gives 1.0 for tiny negatives, as on the console.
         "v_fract_f32" => fres(format!("({0} - floor({0}))", a(0)), omod, clamp),
         "v_cvt_pkrtz_f16_f32" => format!("pkrtz({}, {})", s[0], s[1]),
-        _ => return refuse(format!("{name} not lifted yet")),
+        // Lane H: the operations compute.rs holds.
+        _ => match compute::valu_more(name, &s, &a, &|e| fres(e, omod, clamp)) {
+            Some(e) => e,
+            None => return refuse(format!("{name} not lifted yet")),
+        },
     };
     let (dsel, unused) = (i.f(42, 40), i.f(44, 43));
     let expr = if !sdwa || dsel == 6 {
@@ -1142,6 +1147,7 @@ fn mubuf(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         "buffer_load_dwordx4" => 4,
         "buffer_load_format_x" | "buffer_load_format_xy" | "buffer_load_format_xyz" | "buffer_load_format_xyzw" => return mubuf_format(c, i),
         n if n.starts_with("buffer_atomic_") || n.starts_with("buffer_store_") && !n.contains("format") => return compute::buffer_write(c, i),
+        n if n.starts_with("buffer_store_format_") => return compute::buffer_store_format(c, i),
         _ => return refuse(format!("memory: {name} (not lifted yet)")),
     };
     let (off12, offen, idxen, lds) = (i.f(11, 0), i.f(12, 12) == 1, i.f(13, 13) == 1, i.f(16, 16) == 1);
@@ -1213,12 +1219,16 @@ fn mubuf_format(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let Some(Sym::Desc(b, 0)) = c.sym.get(&srsrc).copied() else {
         return refuse(format!("{name} through s{srsrc} ({:?}), not a table view", c.sym.get(&srsrc)));
     };
-    if c.bindings[b].kind != 0x300 {
-        return refuse(format!("{name} through a kind {:#x} view", c.bindings[b].kind));
-    }
+    // Lane H: a UAV (0x303) reads the same way through its RW view (lane C's facts 0x101).
+    let want = match c.bindings[b].kind {
+        0x300 => Range::Srv,
+        0x303 => Range::Uav,
+        k => return refuse(format!("{name} through a kind {k:#x} view")),
+    };
+    c.h.rw_fmt |= want == Range::Uav;
     let (buf, rem) = table_view(c, b, name)?;
     let bind = c.bindings[b].clone();
-    let (t, _, at) = range_of(c, &bind, Range::Srv)?;
+    let (t, _, at) = range_of(c, &bind, want)?;
     let k = c.cb_tables.iter().position(|&x| x == t).ok_or("a view in a sampler table")?;
     c.facts = true;
     let idx = if idxen { c.src(256 + vaddr, None)? } else { "0u".to_string() };
@@ -1229,7 +1239,7 @@ fn mubuf_format(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     if soff != 0x7d {
         off = format!("{off} + {}", c.src(soff, None)?);
     }
-    writeln!(c.body, "    {{ uint s_ = lane_c_start({k}) + {at}u; uint4 f0_ = lane_c_facts.Load4(s_ * 32u); uint4 f1_ = lane_c_facts.Load4(s_ * 32u + 16u); uint4 r_ = 0u; if (f0_.x == 1u && {idx} < f0_.z) r_ = amd_fmt({buf}, {idx} * f0_.y + {off}{rem}, f1_.x, f1_.y);").unwrap();
+    writeln!(c.body, "    {{ uint s_ = lane_c_start({k}) + {at}u; uint4 f0_ = lane_c_facts.Load4(s_ * 32u); uint4 f1_ = lane_c_facts.Load4(s_ * 32u + 16u); uint4 r_ = 0u; if ((f0_.x & 0xffu) == 1u && {idx} < f0_.z) r_ = amd_fmt({buf}, {idx} * f0_.y + {off}{rem}, f1_.x, f1_.y);").unwrap();
     for j in 0..n {
         let d = c.vdst(vdata + j);
         writeln!(c.body, "      {d} = r_.{};", ["x", "y", "z", "w"][j as usize]).unwrap();
@@ -1776,7 +1786,7 @@ fn export(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
     Ok(())
 }
 
-const PKRTZ: &str = "// f32 pair to f16 pair, rounding toward zero; fp32 denormals are flushed (float mode)\n\
+pub(super) const PKRTZ: &str = "// f32 pair to f16 pair, rounding toward zero; fp32 denormals are flushed (float mode)\n\
 uint f16rtz(uint x) {\n\
     uint s = (x >> 16) & 0x8000u, e = (x >> 23) & 0xffu, m = x & 0x7fffffu;\n\
     if (e == 0xffu) return s | (m != 0u ? 0x7e00u : 0x7c00u);\n\
@@ -2123,6 +2133,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     let mut h = String::new();
     writeln!(h, "// Lifted from console program {key} ({}). #line = console dword index + 1.", crate::census::STAGES[p.stage as usize]).unwrap();
     h.push_str(PKRTZ);
+    h.push_str(compute::VALU_HELPERS);
     if !c.decls.is_empty() || !c.views.is_empty() {
         writeln!(h, "ByteAddressBuffer lane_c_rem : register(t0, space{LANE_C_SPACE});").unwrap();
         writeln!(h, "cbuffer lane_c_starts : register(b0, space{LANE_C_SPACE}) {{ uint4 lane_c_start4[{}]; }};", c.cb_tables.len().div_ceil(4).max(1)).unwrap();

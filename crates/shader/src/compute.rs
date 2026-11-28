@@ -26,6 +26,12 @@ pub(super) struct State {
     pub(super) partial_end: bool,
     /// HLSL helper functions (typed image access), in order of first use.
     helpers: Vec<String>,
+    /// A typed buffer load through a RW view: amd_fmt and vb_bytes for RWByteAddressBuffer.
+    pub(super) rw_fmt: bool,
+    /// A typed buffer store: amd_fmt_st.
+    st_fmt: bool,
+    /// The instruction asking the wave, for refusals.
+    what: &'static str,
 }
 
 /// Compute launch: the LDS allocation from the dispatch blob's word 6 (read as
@@ -52,6 +58,17 @@ pub(super) fn decls(c: &Ctx, h: &mut String) -> Result<(), String> {
         // Sub-dword writes clear then set their bytes atomically, so threads writing the other
         // bytes of the same dword keep theirs.
         writeln!(h, "void lds_stn(uint a, uint v, uint m) {{ uint i = a >> 2; uint sh = (a & 3u) * 8u; if (i < {n}u) {{ InterlockedAnd(lds_[i], ~(m << sh)); InterlockedOr(lds_[i], (v & m) << sh); }} }}").unwrap();
+    }
+    if c.h.rw_fmt {
+        // lane D's typed-buffer helpers again, over a RW view (HLSL overloads by type).
+        let vb = PKRTZ.lines().find(|l| l.starts_with("uint vb_bytes(ByteAddressBuffer")).ok_or("no vb_bytes helper")?;
+        let at = PKRTZ.find("uint4 amd_fmt(ByteAddressBuffer").ok_or("no amd_fmt helper")?;
+        let end = at + PKRTZ[at..].find("\n}\n").ok_or("amd_fmt without its end")? + 3;
+        writeln!(h, "{}", vb.replace("ByteAddressBuffer b", "RWByteAddressBuffer b")).unwrap();
+        h.push_str(&PKRTZ[at..end].replace("ByteAddressBuffer b", "RWByteAddressBuffer b"));
+    }
+    if c.h.st_fmt {
+        h.push_str(FMT_STORE);
     }
     if !c.h.helpers.is_empty() {
         writeln!(h, "{FMT_CLASS}").unwrap();
@@ -141,7 +158,8 @@ pub(super) fn barrier(c: &mut Ctx) -> Result<(), String> {
 /// The console wave's mask of a per-thread bit: (low word, high word) as HLSL names; the high
 /// word is "0u" in wave32. Every thread sets its bit in its 32-lane word of bal_ between barriers.
 fn ballot(c: &mut Ctx, bit: &str) -> Result<(String, String), String> {
-    converged(c, "a question of the whole console wave")?;
+    let what = format!("{} (the console wave's mask of {bit})", c.h.what);
+    converged(c, &what)?;
     let n = c.h.ballots;
     c.h.ballots += 1;
     let lo = format!("b{n}_lo");
@@ -162,6 +180,7 @@ fn ballot(c: &mut Ctx, bit: &str) -> Result<(String, String), String> {
 /// A wave-level branch's test (the structurer's Test::Wave: taken when any lane of the console
 /// wave has its bit) in a wave64 compute program.
 pub(super) fn wave_any(c: &mut Ctx, bit: &str) -> Result<String, String> {
+    c.h.what = "a wave-level branch";
     let (lo, hi) = ballot(c, bit)?;
     Ok(format!("(({lo} | {hi}) != 0u)"))
 }
@@ -206,6 +225,7 @@ pub(super) fn wave_inst(c: &mut Ctx, i: &Inst, act: Act) -> Result<bool, String>
         return Ok(false);
     }
     let Some(name) = i.name() else { return Ok(false) };
+    c.h.what = name;
     match (i.enc, name) {
         // V_MBCNT_LO/HI_U32_B32 (guide 12.12 VOP3): D = S1 + the count of S0's bits below this
         // lane, in mask word 0 (lanes 0-31) or word 1 (32-63); in wave32 the HI form is a move.
@@ -294,6 +314,7 @@ pub(super) fn mask_count(c: &mut Ctx, i: &Inst) -> Result<bool, String> {
     }
     let (d, s0) = (i.w[0] >> 16 & 0x7f, i.w[0] & 0xff);
     let Some((bit, hi)) = mask_of(c, s0) else { return Ok(false) };
+    c.h.what = name;
     if d > 105 {
         return refuse(format!("{name} into s{d}"));
     }
@@ -516,6 +537,115 @@ pub(super) fn buffer_write(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     Ok(())
 }
 
+/// BUFFER_STORE_FORMAT_X..XYZW and their D16 forms (guide 8.1, 12.14: the format comes from the
+/// resource; D16 data is two 16-bit elements per VGPR, low half first) through a typed buffer
+/// view from a user table: lane C's facts give the element bytes, count and DXGI format, and the
+/// element is converted as D3D converts to that format (inferred to be the console's: UNORM and
+/// SNORM clamped and rounded to nearest even, integers clamped to the format's range, FLOAT16
+/// rounded to nearest even). Channels the instruction does not supply are written 0 (inferred).
+/// An index at or past the element count writes nothing (Table 35); an unknown format writes
+/// nothing.
+pub(super) fn buffer_store_format(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    let name = i.name().unwrap();
+    let d16 = name.contains("_d16_");
+    let n = name.rsplit('_').next().unwrap().len() as u32;
+    let (off12, offen, idxen, lds) = (i.f(11, 0), i.f(12, 12) == 1, i.f(13, 13) == 1, i.f(16, 16) == 1);
+    let (vaddr, vdata, srsrc, tfe, soff) = (i.f(39, 32), i.f(47, 40), i.f(52, 48) * 4, i.f(55, 55) == 1, i.f(63, 56));
+    if lds || tfe {
+        return refuse(format!("{name} with lds or tfe"));
+    }
+    let Some(Sym::Desc(b, 0)) = c.sym.get(&srsrc).copied() else {
+        return refuse(format!("{name} through s{srsrc} ({:?}), not a table view", c.sym.get(&srsrc)));
+    };
+    if c.bindings[b].kind != 0x303 {
+        return refuse(format!("{name} through a kind {:#x} view", c.bindings[b].kind));
+    }
+    let (buf, rem) = table_view(c, b, name)?;
+    let slot = table_slot(c, b, Range::Uav)?;
+    c.facts = true;
+    c.h.st_fmt = true;
+    let idx = if idxen { c.src(256 + vaddr, None)? } else { "0u".to_string() };
+    let mut off = format!("{off12}u");
+    if offen {
+        off = format!("{off} + {}", c.src(256 + vaddr + idxen as u32, None)?);
+    }
+    if soff != 0x7d {
+        off = format!("{off} + {}", c.src(soff, None)?);
+    }
+    let mut v = Vec::new();
+    for k in 0..4 {
+        v.push(if k >= n {
+            "0u".to_string()
+        } else if d16 {
+            format!("(({} >> {}u) & 0xffffu)", c.src(256 + vdata + k / 2, None)?, 16 * (k % 2))
+        } else {
+            c.src(256 + vdata + k, None)?
+        });
+    }
+    writeln!(c.body, "    {{ uint s_ = {slot}; uint4 f0_ = lane_c_facts.Load4(s_ * 32u); uint4 f1_ = lane_c_facts.Load4(s_ * 32u + 16u); if ((f0_.x & 0xffu) == 1u && {idx} < f0_.z) amd_fmt_st({buf}, {idx} * f0_.y + {off}{rem}, f1_.x, uint4({}), {d16}); }}", v.join(", ")).unwrap();
+    Ok(())
+}
+
+/// The store-side conversion: a DXGI format's bytes from four 32-bit channels (float bits for
+/// float and normalized formats, integers for integer ones; d16: 16-bit halves and integers).
+const FMT_STORE: &str = r#"uint amd_unq(uint x, uint n, bool d16) { float f = d16 ? f16tof32(x) : asfloat(x); f = isnan(f) ? 0.0f : saturate(f); return (uint)round(f * (float)((1u << n) - 1u)); }
+uint amd_snq(uint x, uint n, bool d16) { float f = d16 ? f16tof32(x) : asfloat(x); f = isnan(f) ? 0.0f : clamp(f, -1.0f, 1.0f); return asuint((int)round(f * (float)((1u << (n - 1u)) - 1u))) & ((1u << n) - 1u); }
+uint amd_uiq(uint x, uint n) { return n >= 32u ? x : min(x, (1u << n) - 1u); }
+uint amd_siq(uint x, uint n, bool d16) { int v = d16 ? (asint(x << 16) >> 16) : asint(x); int hi = (1 << (n - 1u)) - 1; return asuint(clamp(v, -hi - 1, hi)) & ((1u << n) - 1u); }
+uint amd_h(uint x, bool d16) { return d16 ? (x & 0xffffu) : f16rne(x); }
+void amd_put(RWByteAddressBuffer b, uint a, uint v, uint bytes) {
+    if (bytes >= 4u) { b.Store(a & ~3u, v); return; }
+    uint sh = (a & 3u) * 8u, m = (bytes == 1u ? 0xffu : 0xffffu) << sh;
+    b.InterlockedAnd(a & ~3u, ~m); b.InterlockedOr(a & ~3u, (v << sh) & m);
+}
+void amd_fmt_st(RWByteAddressBuffer b, uint a, uint f, uint4 v, bool d16) {
+    if ((f >= 2u && f <= 4u) || (f >= 6u && f <= 8u) || (f >= 16u && f <= 18u) || (f >= 41u && f <= 43u)) {
+        uint n = f <= 4u ? 4u : f <= 8u ? 3u : f <= 18u ? 2u : 1u;
+        bool fl = f == 2u || f == 6u || f == 16u || f == 41u, si = f == 4u || f == 8u || f == 18u || f == 43u;
+        [unroll] for (uint i = 0u; i < 4u; i++) if (i < n) b.Store(a + 4u * i, !d16 ? v[i] : fl ? asuint(f16tof32(v[i])) : si ? asuint(asint(v[i] << 16) >> 16) : v[i]);
+        return;
+    }
+    uint4 q;
+    if (f >= 10u && f <= 14u) {
+        if (f == 10u) q = uint4(amd_h(v.x, d16), amd_h(v.y, d16), amd_h(v.z, d16), amd_h(v.w, d16));
+        else if (f == 11u) q = uint4(amd_unq(v.x, 16u, d16), amd_unq(v.y, 16u, d16), amd_unq(v.z, 16u, d16), amd_unq(v.w, 16u, d16));
+        else if (f == 12u) q = uint4(amd_uiq(v.x, 16u), amd_uiq(v.y, 16u), amd_uiq(v.z, 16u), amd_uiq(v.w, 16u));
+        else if (f == 13u) q = uint4(amd_snq(v.x, 16u, d16), amd_snq(v.y, 16u, d16), amd_snq(v.z, 16u, d16), amd_snq(v.w, 16u, d16));
+        else q = uint4(amd_siq(v.x, 16u, d16), amd_siq(v.y, 16u, d16), amd_siq(v.z, 16u, d16), amd_siq(v.w, 16u, d16));
+        b.Store(a & ~3u, q.x | (q.y << 16)); b.Store((a & ~3u) + 4u, q.z | (q.w << 16)); return;
+    }
+    if (f >= 34u && f <= 38u) {
+        if (f == 34u) q.xy = uint2(amd_h(v.x, d16), amd_h(v.y, d16)); else if (f == 35u) q.xy = uint2(amd_unq(v.x, 16u, d16), amd_unq(v.y, 16u, d16));
+        else if (f == 36u) q.xy = uint2(amd_uiq(v.x, 16u), amd_uiq(v.y, 16u)); else if (f == 37u) q.xy = uint2(amd_snq(v.x, 16u, d16), amd_snq(v.y, 16u, d16));
+        else q.xy = uint2(amd_siq(v.x, 16u, d16), amd_siq(v.y, 16u, d16));
+        amd_put(b, a, q.x | (q.y << 16), 4u); return;
+    }
+    if (f >= 54u && f <= 59u && f != 55u) {
+        uint h = f == 54u ? amd_h(v.x, d16) : f == 56u ? amd_unq(v.x, 16u, d16) : f == 57u ? amd_uiq(v.x, 16u) : f == 58u ? amd_snq(v.x, 16u, d16) : amd_siq(v.x, 16u, d16);
+        amd_put(b, a, h, 2u); return;
+    }
+    if ((f >= 28u && f <= 32u && f != 29u) || f == 87u) {
+        uint4 x = f == 87u ? v.zyxw : v;
+        if (f == 28u || f == 87u) q = uint4(amd_unq(x.x, 8u, d16), amd_unq(x.y, 8u, d16), amd_unq(x.z, 8u, d16), amd_unq(x.w, 8u, d16));
+        else if (f == 30u) q = uint4(amd_uiq(x.x, 8u), amd_uiq(x.y, 8u), amd_uiq(x.z, 8u), amd_uiq(x.w, 8u));
+        else if (f == 31u) q = uint4(amd_snq(x.x, 8u, d16), amd_snq(x.y, 8u, d16), amd_snq(x.z, 8u, d16), amd_snq(x.w, 8u, d16));
+        else q = uint4(amd_siq(x.x, 8u, d16), amd_siq(x.y, 8u, d16), amd_siq(x.z, 8u, d16), amd_siq(x.w, 8u, d16));
+        amd_put(b, a, q.x | (q.y << 8) | (q.z << 16) | (q.w << 24), 4u); return;
+    }
+    if (f >= 49u && f <= 52u) {
+        if (f == 49u) q.xy = uint2(amd_unq(v.x, 8u, d16), amd_unq(v.y, 8u, d16)); else if (f == 50u) q.xy = uint2(amd_uiq(v.x, 8u), amd_uiq(v.y, 8u));
+        else if (f == 51u) q.xy = uint2(amd_snq(v.x, 8u, d16), amd_snq(v.y, 8u, d16)); else q.xy = uint2(amd_siq(v.x, 8u, d16), amd_siq(v.y, 8u, d16));
+        amd_put(b, a, q.x | (q.y << 8), 2u); return;
+    }
+    if (f >= 61u && f <= 64u) {
+        uint x = f == 61u ? amd_unq(v.x, 8u, d16) : f == 62u ? amd_uiq(v.x, 8u) : f == 63u ? amd_snq(v.x, 8u, d16) : amd_siq(v.x, 8u, d16);
+        amd_put(b, a, x, 1u); return;
+    }
+    if (f == 24u) { amd_put(b, a, amd_unq(v.x, 10u, d16) | (amd_unq(v.y, 10u, d16) << 10) | (amd_unq(v.z, 10u, d16) << 20) | (amd_unq(v.w, 2u, d16) << 30), 4u); return; }
+    if (f == 25u) { amd_put(b, a, amd_uiq(v.x, 10u) | (amd_uiq(v.y, 10u) << 10) | (amd_uiq(v.z, 10u) << 20) | (amd_uiq(v.w, 2u) << 30), 4u); return; }
+}
+"#;
+
 /// The host heap slot of a table view (lane C: view i of table k is ResourceDescriptorHeap[
 /// starts[k] + i]), with lane D's checks of heap_view.
 fn table_slot(c: &mut Ctx, b: usize, want: Range) -> Result<String, String> {
@@ -642,6 +772,91 @@ pub(super) fn image_store(c: &mut Ctx, i: &Inst, tex: &str, regs: &[u32], dmask:
     writeln!(c.body, "    {f}({s}, {at}, uint4({}), {d16});", comp.join(", ")).unwrap();
     Ok(())
 }
+
+/// Vector ALU operations lift.rs's valu() has no arm for: their source count (default 2).
+pub(super) fn nsrc(name: &str) -> usize {
+    match name {
+        "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" | "v_cvt_f32_f16" | "v_sin_f32" | "v_cos_f32" | "v_ffbh_u32" | "v_ffbl_b32" | "v_ffbh_i32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" | "v_rcp_iflag_f32" => 1,
+        "v_med3_f32" | "v_med3_i32" | "v_med3_u32" | "v_min3_i32" | "v_min3_u32" | "v_max3_i32" | "v_max3_u32" | "v_add3_u32" | "v_mad_u32_u24" | "v_mad_i32_i24" | "v_xad_u32" | "v_add_lshl_u32" | "v_alignbit_b32" | "v_alignbyte_b32" | "v_xor3_b32" => 3,
+        _ => 2,
+    }
+}
+
+/// Of the operations below, those with float results: VOP3 abs/neg apply to their float
+/// sources and omod/clamp to the result.
+pub(super) const FLOAT_OPS: &[&str] = &["v_med3_f32", "v_sin_f32", "v_cos_f32", "v_cvt_f32_f16", "v_cvt_f32_ubyte0", "v_cvt_f32_ubyte1", "v_cvt_f32_ubyte2", "v_cvt_f32_ubyte3", "v_ldexp_f32", "v_rcp_iflag_f32"];
+
+/// The HLSL value of a vector ALU operation lift.rs's valu() has no arm for, from its sources
+/// (`s` raw, `a(k)` as a float with VOP3 abs/neg; `res` applies omod/clamp to a float result).
+/// Meanings: guide 12.7 (VOP2), 12.8 (VOP1), 12.12 (VOP3).
+pub(super) fn valu_more(name: &str, s: &[String], a: &dyn Fn(usize) -> String, res: &dyn Fn(String) -> String) -> Option<String> {
+    let sx24 = |x: &str| format!("(asint({x} << 8) >> 8)");
+    // V_MED3_I32/U32: the larger of the two sources other than the largest (12.12).
+    let med3 = |ty: &str, cast: &str| {
+        let (x, y, z) = (format!("{cast}({})", s[0]), format!("{cast}({})", s[1]), format!("{cast}({})", s[2]));
+        format!("asuint(({ty})med3_{}({x}, {y}, {z}))", if ty == "int" { "i" } else { "u" })
+    };
+    Some(match name {
+        "v_min_u32" => format!("min({}, {})", s[0], s[1]),
+        "v_max_u32" => format!("max({}, {})", s[0], s[1]),
+        "v_min_i32" => format!("asuint(min(asint({}), asint({})))", s[0], s[1]),
+        "v_max_i32" => format!("asuint(max(asint({}), asint({})))", s[0], s[1]),
+        "v_min3_u32" => format!("min(min({}, {}), {})", s[0], s[1], s[2]),
+        "v_max3_u32" => format!("max(max({}, {}), {})", s[0], s[1], s[2]),
+        "v_min3_i32" => format!("asuint(min(min(asint({}), asint({})), asint({})))", s[0], s[1], s[2]),
+        "v_max3_i32" => format!("asuint(max(max(asint({}), asint({})), asint({})))", s[0], s[1], s[2]),
+        "v_med3_u32" => med3("uint", ""),
+        "v_med3_i32" => med3("int", "asint"),
+        // V_MED3_F32: any NaN source gives V_MIN3_F32 of the three; else the larger of the two
+        // sources other than the largest, by V_MAX3_F32 equality in source order.
+        "v_med3_f32" => res(format!("med3_f({}, {}, {})", a(0), a(1), a(2))),
+        "v_add3_u32" => format!("({} + {} + {})", s[0], s[1], s[2]),
+        "v_xad_u32" => format!("(({} ^ {}) + {})", s[0], s[1], s[2]),
+        "v_xor3_b32" => format!("({} ^ {} ^ {})", s[0], s[1], s[2]),
+        "v_add_lshl_u32" => format!("(({} + {}) << ({} & 31u))", s[0], s[1], s[2]),
+        // V_ALIGNBIT_B32: ({S0, S1} >> S2[4:0]) low 32 bits; V_ALIGNBYTE_B32: >> 8 * S2[4:0] as
+        // the guide prints it (a shift of 64 or more gives 0).
+        "v_alignbit_b32" => format!("(uint)((((uint64_t){}) << 32 | (uint64_t){}) >> ({} & 31u))", s[0], s[1], s[2]),
+        "v_alignbyte_b32" => format!("((({2} & 31u) * 8u) >= 64u ? 0u : (uint)((((uint64_t){0}) << 32 | (uint64_t){1}) >> (({2} & 31u) * 8u)))", s[0], s[1], s[2]),
+        // 24-bit multiplies: the low 24 bits of each source, unsigned or sign extended; the low
+        // 32 bits of the product (HI: bits 63:32 of the signed product), plus S2 for MAD.
+        "v_mad_u32_u24" => format!("((({} & 0xffffffu) * ({} & 0xffffffu)) + {})", s[0], s[1], s[2]),
+        "v_mad_i32_i24" => format!("asuint({} * {} + asint({}))", sx24(&s[0]), sx24(&s[1]), s[2]),
+        "v_mul_i32_i24" => format!("asuint({} * {})", sx24(&s[0]), sx24(&s[1])),
+        "v_mul_hi_i32_i24" => format!("(uint)(((int64_t){} * (int64_t){}) >> 32)", sx24(&s[0]), sx24(&s[1])),
+        "v_mul_hi_i32" => format!("(uint)(((int64_t)asint({}) * (int64_t)asint({})) >> 32)", s[0], s[1]),
+        "v_bcnt_u32_b32" => format!("(countbits({}) + {})", s[0], s[1]),
+        "v_bfm_b32" => format!("(((1u << ({} & 31u)) - 1u) << ({} & 31u))", s[0], s[1]),
+        "v_xnor_b32" => format!("~({} ^ {})", s[0], s[1]),
+        // V_FFBH_U32: the first one counted from the MSB (-1 if none); V_FFBL_B32 from the LSB;
+        // V_FFBH_I32: the first bit unlike the sign bit counted from the MSB (-1 for 0 and -1).
+        "v_ffbh_u32" => format!("({0} == 0u ? 0xffffffffu : 31u - firstbithigh({0}))", s[0]),
+        "v_ffbl_b32" => format!("firstbitlow({})", s[0]),
+        "v_ffbh_i32" => format!("(({0} == 0u || {0} == 0xffffffffu) ? 0xffffffffu : 31u - firstbithigh(asint({0})))", s[0]),
+        "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
+            let k = name.as_bytes()[name.len() - 1] - b'0';
+            res(format!("(float)(({} >> {}u) & 0xffu)", s[0], 8 * k))
+        }
+        // The half in S0[15:0], widened exactly (fp16 denormals are kept: float mode bits 7:6).
+        "v_cvt_f32_f16" => res(format!("f16tof32({} & 0xffffu)", s[0])),
+        // V_SIN/COS_F32: sin(S0 * 2 pi), approximate as the other transcendentals.
+        "v_sin_f32" => res(format!("sin({} * 6.2831853f)", a(0))),
+        "v_cos_f32" => res(format!("cos({} * 6.2831853f)", a(0))),
+        "v_rcp_iflag_f32" => res(format!("(1.0f / {})", a(0))),
+        "v_ldexp_f32" => res(format!("ldexp({}, (float)asint({}))", a(0), s[1])),
+        // V_CVT_FLR_I32_F32: (int)floor(S0); V_CVT_RPI_I32_F32: (int)floor(S0 + 0.5); out of
+        // range as V_CVT_I32_F32 (saturating, NaN 0; inferred to be the same conversion).
+        "v_cvt_flr_i32_f32" => format!("amd_cvt_i32(floor({}))", a(0)),
+        "v_cvt_rpi_i32_f32" => format!("amd_cvt_i32(floor({} + 0.5f))", a(0)),
+        _ => return None,
+    })
+}
+
+/// HLSL helpers valu_more's expressions use (at the top of every lifted program).
+pub(super) const VALU_HELPERS: &str = "uint med3_u(uint x, uint y, uint z) { uint m = max(max(x, y), z); return m == x ? max(y, z) : m == y ? max(x, z) : max(x, y); }
+int med3_i(int x, int y, int z) { int m = max(max(x, y), z); return m == x ? max(y, z) : m == y ? max(x, z) : max(x, y); }
+float med3_f(float x, float y, float z) { if (isnan(x) || isnan(y) || isnan(z)) return amd_min(amd_min(x, y), z); float m = amd_max(amd_max(x, y), z); return m == x ? amd_max(y, z) : m == y ? amd_max(x, z) : amd_max(x, y); }
+";
 
 #[cfg(test)]
 mod tests {
