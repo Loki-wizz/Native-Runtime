@@ -87,6 +87,7 @@ pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void
     if !crate::ready(this) {
         return;
     }
+    crate::uses::count(this, match shape { Shape::Draw | Shape::DrawIndexed => crate::uses::Use::Draw, Shape::Mesh => crate::uses::Use::Mesh, _ => crate::uses::Use::Dispatch }); // lane H
     if let Some(l) = crate::lacking(this) {
         return crate::programs::skipped(l, !shape.draws());
     }
