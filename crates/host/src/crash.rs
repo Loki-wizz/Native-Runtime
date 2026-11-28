@@ -365,7 +365,7 @@ fn walk_into(ctx: &mut Context, out: &mut [usize]) -> usize {
 
 /// This thread's callers outside our own program, unwound through every registered table:
 /// the frames of ours at the top (the reporter itself, a thunk) are left out.
-pub(crate) fn callers(n: usize) -> String {
+pub fn callers(n: usize) -> String {
     let mut ctx = Context([0; 1232]);
     unsafe { RtlCaptureContext(&mut ctx) };
     let (me, size) = (OUR_IMAGE.load(Ordering::Relaxed), OUR_SIZE.load(Ordering::Relaxed));

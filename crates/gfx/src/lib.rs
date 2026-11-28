@@ -1536,8 +1536,34 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
                 return viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(d.Format), ..*d }), h);
             }
         }
+        if let Some(null) = uav_on_dropped(real_of(res), desc.as_ref()) {
+            return viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null), h);
+        }
         viewcache::uav(dev, real_of(res), real_of(counter), desc.as_ref(), h)
     }
+}
+
+static UAV_ON_DROPPED: host::Counter = host::Counter::new("gfx: unordered-access views on a texture whose UAV flag was dropped (made null: its shader writes are lost; run-judged)");
+
+/// A texture view for writing on a resource made without the flag (the format cannot take it
+/// on this card, `caps::dropped`): counted and named by size and format, and answered with a
+/// null view of the same shape, so the device is never handed an invalid view. A run where this
+/// fires needs the PC form for the surface (a typeless sibling that can be written, copied
+/// where the use switches).
+fn uav_on_dropped(real: *mut c_void, desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
+    if real.is_null() {
+        return None;
+    }
+    let r = unsafe { ID3D12Resource::from_raw_borrowed(&real) }?;
+    let d = unsafe { r.GetDesc() };
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 {
+        return None;
+    }
+    UAV_ON_DROPPED.hit();
+    host::log!("gfx: an unordered-access view on {}x{}x{} format {} ({} levels), made without the flag: the view is null, its writes are lost; from {}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.MipLevels, host::callers(4));
+    let mut v = desc.copied().unwrap_or(D3D12_UNORDERED_ACCESS_VIEW_DESC { ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, ..Default::default() });
+    v.Format = if v.Format.0 == 0 { windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT } else { pc_format(v.Format) };
+    Some(v)
 }
 unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_RENDER_TARGET_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours();
@@ -1879,7 +1905,7 @@ mod caps {
         let mut g = DROPPED.lock().unwrap();
         if !g.contains(&(f.0, what)) {
             g.push((f.0, what));
-            host::log!("gfx: format {} cannot be a {what} on this card, directly or by a same-size cast: the flag is dropped", f.0);
+            host::log!("gfx: format {} cannot be a {what} on this card, directly or by a same-size cast: the flag is dropped; made from {}", f.0, host::callers(4));
         }
     }
 }
@@ -2242,7 +2268,10 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             set_view_remainder(game, rem);
             viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&raw_uav(first, n)), h)
         }
-        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, true, addr) => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
+        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, true, addr) => match uav_on_dropped(t.as_raw(), Some(&v)) {
+            Some(null) => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null), h),
+            None => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
+        },
         _ => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(v.Format), ..v }), h),
     }
 }
