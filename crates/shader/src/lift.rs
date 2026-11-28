@@ -3199,10 +3199,9 @@ fn tree_body(c: &mut Ctx, code: &[Inst], stage: u32, weights_ok: bool) -> Result
             conds.entry(k.at).or_default().insert(k.reg);
         }
         Node::If { test: Test::Wave(k), .. } => {
-            // Lane G's mesh path reads the register's copy (mesh::wave).
-            if stage == NGG {
-                conds.entry(k.at).or_default().insert(k.reg);
-            }
+            // The register's copy where it was made (lane G's mesh::wave and lane H's compute
+            // hooks read it).
+            conds.entry(k.at).or_default().insert(k.reg);
             wave = true;
         }
         _ => {}

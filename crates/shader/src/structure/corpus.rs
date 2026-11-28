@@ -286,3 +286,29 @@ fn trees_build() {
     }
     println!("{bad} panicked");
 }
+
+/// Lane F's opaque regions: STRUCTURE_OPAQUE="key=first-last,first-last;key=..." (hex byte
+/// offsets), each program structured with and without its regions.
+#[test]
+#[ignore]
+fn opaque_regions() {
+    use crate::census::{facts, Wave};
+    let spec = std::env::var("STRUCTURE_OPAQUE").unwrap_or_default();
+    for item in spec.split(';').filter(|s| !s.is_empty()) {
+        let (key, ranges) = item.split_once('=').unwrap();
+        let rs: Vec<(u32, u32)> = ranges
+            .split(',')
+            .map(|r| {
+                let (a, b) = r.split_once('-').unwrap();
+                let h = |x: &str| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).unwrap();
+                (h(a), h(b))
+            })
+            .collect();
+        let p = Program::from_bytes(&std::fs::read(crate::programs_dir().join(format!("{key}.prog"))).unwrap()).unwrap();
+        let code = decode(&p.code).unwrap();
+        let w64 = facts(&code).wave != Wave::W32;
+        let plain = super::structure(&code, w64, 4).map(|_| ()).map_err(|e| e.why);
+        let with = super::structure_opaque(&code, w64, 4, Default::default(), &rs).map(|s| s.opaque.len()).map_err(|e| e.why);
+        println!("{key} w64 {w64}: plain {plain:?}; with {} regions {with:?}", rs.len());
+    }
+}
