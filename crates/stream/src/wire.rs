@@ -26,49 +26,107 @@ struct Live {
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 
-/// The wire lock, taken with the taker's site recorded: a wait past 2 s logs who holds it (its
-/// site and thread), once per wait, then keeps waiting. For the card hang where threads wait on
-/// this lock and the holder is not found (lane C, gate2c).
+/// The wire lock, taken with the taker's site recorded. A waiter spins a moment, then blocks
+/// (gate4v: waiters spun with yields for up to 2 s, a core each, 18 to 24 cores busy in the
+/// loading screen). A watcher logs a hold past 2 s with its site and thread, once per hold (the
+/// card hang where threads wait on this lock, lane C, gate2c). Time waited and held is counted
+/// a second (the meter's line) and held by site at the run's end (`write_holds`).
 macro_rules! wire_lock {
     () => {
         WireGuard::take(concat!(file!(), ":", line!()))
     };
 }
 
-static HOLDER: Mutex<(&'static str, u32)> = Mutex::new(("", 0));
-static LONG_WAITS: host::Counter = host::Counter::new("stream: waits of over 2 s for the wire lock");
+/// The holder: site, thread, since when, and the hold's number.
+static HOLDER: Mutex<(&'static str, u32, Option<std::time::Instant>, u64)> = Mutex::new(("", 0, None, 0));
+static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LONG_WAITS: host::Counter = host::Counter::new("stream: holds of the wire lock past 2 s while others waited");
+/// Held time by site: (takes, nanoseconds held, nanoseconds others waited to take it there).
+static HOLDS: Mutex<Vec<(&'static str, u64, u64, u64)>> = Mutex::new(Vec::new());
 
-struct WireGuard(std::sync::MutexGuard<'static, Option<Live>>);
+struct WireGuard(std::sync::MutexGuard<'static, Option<Live>>, &'static str, std::time::Instant);
 
 impl WireGuard {
     fn take(site: &'static str) -> WireGuard {
+        static WATCH: Once = Once::new();
+        WATCH.call_once(|| {
+            std::thread::spawn(watch);
+        });
         let start = std::time::Instant::now();
-        let mut told = false;
-        let g = loop {
+        let mut g = None;
+        for _ in 0..64 {
             match LIVE.try_lock() {
-                Ok(g) => break g,
-                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) if told => break LIVE.lock().unwrap_or_else(|e| e.into_inner()),
+                Ok(x) => g = Some(x),
+                Err(std::sync::TryLockError::Poisoned(e)) => g = Some(e.into_inner()),
                 Err(std::sync::TryLockError::WouldBlock) => {
-                    if start.elapsed() > std::time::Duration::from_secs(2) {
-                        told = true;
-                        LONG_WAITS.hit();
-                        let (h, t) = *HOLDER.lock().unwrap_or_else(|e| e.into_inner());
-                        let me = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-                        host::log!("stream: the wire lock waited 2 s at {site} (thread {me}); held from {h} by thread {t}{}", if t == me { ": the same thread (a re-entry)" } else { "" });
-                    }
-                    std::thread::yield_now();
+                    std::hint::spin_loop();
+                    continue;
                 }
             }
-        };
-        *HOLDER.lock().unwrap_or_else(|e| e.into_inner()) = (site, unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
-        WireGuard(g)
+            break;
+        }
+        let g = g.unwrap_or_else(|| {
+            WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let g = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+            WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            g
+        });
+        let now = std::time::Instant::now();
+        let waited = (now - start).as_nanos() as u64;
+        host::meter::count("stream: wire lock waited, microseconds", waited / 1000, false);
+        {
+            let mut h = HOLDER.lock().unwrap_or_else(|e| e.into_inner());
+            let n = h.3 + 1;
+            *h = (site, unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }, Some(now), n);
+        }
+        if waited > 0 {
+            let mut hs = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+            match hs.iter_mut().find(|x| x.0 == site) {
+                Some(x) => x.3 += waited,
+                None => hs.push((site, 0, 0, waited)),
+            }
+        }
+        WireGuard(g, site, now)
     }
 }
 
 impl Drop for WireGuard {
     fn drop(&mut self) {
-        *HOLDER.lock().unwrap_or_else(|e| e.into_inner()) = ("", 0);
+        let held = self.2.elapsed().as_nanos() as u64;
+        HOLDER.lock().unwrap_or_else(|e| e.into_inner()).2 = None;
+        host::meter::count("stream: wire lock held, microseconds", held / 1000, false);
+        let mut hs = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        match hs.iter_mut().find(|x| x.0 == self.1) {
+            Some(x) => {
+                x.1 += 1;
+                x.2 += held;
+            }
+            None => hs.push((self.1, 1, held, 0)),
+        }
+    }
+}
+
+/// The watcher: a hold past 2 s with others waiting is logged once, with its site and thread.
+fn watch() {
+    let mut told = 0;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let (site, t, since, n) = *HOLDER.lock().unwrap_or_else(|e| e.into_inner());
+        let waiting = WAITING.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(since) = since.filter(|s| s.elapsed() > std::time::Duration::from_secs(2) && n != told && waiting > 0) {
+            told = n;
+            LONG_WAITS.hit();
+            host::log!("stream: the wire lock held {:.1} s from {site} by thread {t}, {waiting} waiting", since.elapsed().as_secs_f64());
+        }
+    }
+}
+
+/// The wire lock's holds by site at the run's end, most time held first.
+fn write_holds() {
+    let Ok(mut hs) = HOLDS.try_lock().map(|h| h.clone()) else { return };
+    hs.sort_by_key(|x| std::cmp::Reverse(x.2));
+    for (site, n, held, waited) in hs.iter().take(12) {
+        host::log!("stream: wire lock at {site}: {n} takes, held {:.0} ms, others waited {:.0} ms to take it there", *held as f64 / 1e6, *waited as f64 / 1e6);
     }
 }
 
@@ -145,6 +203,7 @@ pub fn start() {
         gfx::set_fill_reporter(crate::card::fill_report);
         // The texture ledger with the run's other files: at exit, a stop, a crash, a stall.
         host::on_write(crate::ledger::write);
+        host::on_write(write_holds);
         // Every DirectStorage request not finished, by queue (the game's load watchdog, X-695).
         host::on_write(crate::dstorage::write_pending);
         // At the game's load watchdog trap: its stalled entries walked to their records (X-697).
@@ -426,18 +485,50 @@ fn texture_mapped(va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D12Res
         return;
     };
     let cpu = if (l.gpu..l.gpu + l.window).contains(&va) { va - l.gpu + l.cpu } else { va };
-    match l.card.as_mut() {
+    let job = match l.card.as_mut() {
         Some(c) => c.texture_mapped(va, cpu, res, d),
-        None => host::stub!("stream: a texture mapped with no card (not converted)"),
-    }
+        None => {
+            host::stub!("stream: a texture mapped with no card (not converted)");
+            None
+        }
+    };
+    drop(g);
+    fill_and_finish(job.into_iter().collect());
 }
 
 /// Once a frame (gfx, after a present; None: released ones dropped, nothing converted) and at a
 /// texture's unmap (its address: converted).
 fn mapped_frame(only: Option<u64>) {
+    let jobs = {
+        let mut g = wire_lock!();
+        match live(&mut g).and_then(|l| l.card.as_mut()) {
+            Some(c) => c.mapped_frame(only, &crate::bink::is_plane),
+            None => return,
+        }
+    };
+    fill_and_finish(jobs);
+}
+
+/// Whole-texture conversions begun under the lock: filled from the game's bytes without it (on
+/// the calling thread: the console's card sees a processor write at once, so the game's next
+/// submit must find it converted), then copied in under it.
+fn fill_and_finish(jobs: Vec<(Job, u64, usize)>) {
+    if jobs.is_empty() {
+        return;
+    }
+    let filled: Vec<Job> = jobs
+        .into_iter()
+        .map(|(mut j, at, len)| {
+            // SAFETY: checked readable at begin; the game's own bytes.
+            j.fill(unsafe { std::slice::from_raw_parts(at as *const u8, len) });
+            j
+        })
+        .collect();
     let mut g = wire_lock!();
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
-        c.mapped_frame(only, &crate::bink::is_plane);
+        for j in filled {
+            c.finish_whole(j);
+        }
     }
 }
 
@@ -451,24 +542,7 @@ pub fn bink_decoded(planes: &[u64]) {
             None => return,
         }
     };
-    if jobs.is_empty() {
-        return;
-    }
-    let filled: Vec<Job> = jobs
-        .into_iter()
-        .map(|(mut j, at, len)| {
-            // SAFETY: checked readable at begin; the game's own plane, written by Bink before
-            // the decode call returned.
-            j.fill(unsafe { std::slice::from_raw_parts(at as *const u8, len) });
-            j
-        })
-        .collect();
-    let mut g = wire_lock!();
-    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
-        for j in filled {
-            c.finish_whole(j);
-        }
-    }
+    fill_and_finish(jobs);
 }
 
 /// A DirectStorage completion wrote `len` bytes at `va`.
@@ -514,8 +588,9 @@ mod tests {
         let t = std::thread::spawn(|| {
             let _g = wire_lock!();
         });
-        std::thread::sleep(std::time::Duration::from_millis(2300));
+        std::thread::sleep(std::time::Duration::from_millis(2700));
         assert_eq!(HOLDER.lock().unwrap().0.split(':').next(), Some(file!()), "the holder's site is recorded");
+        assert!(WAITING.load(std::sync::atomic::Ordering::Relaxed) >= 1, "the waiter blocks");
         drop(held);
         t.join().unwrap();
         assert!(LONG_WAITS.get() > before, "the long wait was counted");
