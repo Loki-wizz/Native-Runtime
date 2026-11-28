@@ -41,7 +41,7 @@ mod stamps;
 mod textures;
 mod twin;
 mod uses;
-pub use textures::{castable_formats, on_processor_textures};
+pub use textures::{castable_formats, on_processor_textures, on_texture_read_back};
 mod views;
 pub use roots::CONSTANT_SPACE;
 pub use views::{copy_descriptor, host_slot_of, set_view_ring, FACT_WORDS, REMAINDER_SPACE};

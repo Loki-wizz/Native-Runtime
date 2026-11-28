@@ -150,6 +150,7 @@ pub(crate) unsafe extern "system" fn list_copy_resource_86(this: *mut c_void, ds
 }
 
 static TEXTURE_MAPS: host::Counter = host::Counter::new("gfx: textures the processor maps (X-393, X-478), answered with their game address");
+static CARD_WRITTEN_MAPS: host::Counter = host::Counter::new("gfx: processor maps of textures the card writes (read back by stream)");
 static TEXTURE_UNMAPS: host::Counter = host::Counter::new("gfx: texture unmaps (stream converts what changed: held maps, X-483)");
 
 /// Stream's side of textures the processor writes: (game address, the real resource, the game's
@@ -162,6 +163,19 @@ static PROCESSOR_TEXTURES: OnceLock<(Mapped, fn(Option<u64>))> = OnceLock::new()
 pub fn on_processor_textures(mapped: Mapped, frame: fn(Option<u64>)) {
     if PROCESSOR_TEXTURES.set((mapped, frame)).is_err() {
         host::stop!("gfx: on_processor_textures registered twice (the first kept)", ());
+    }
+}
+
+/// Stream's read-back of a texture the card writes, at the processor's map: (game address, the
+/// real resource, the game's description, the layout gfx last put it in); true when the
+/// texture's console bytes are in the game's memory.
+type ReadBack = fn(u64, &ID3D12Resource, &D3D12_RESOURCE_DESC, u32) -> bool;
+static READ_BACK: OnceLock<ReadBack> = OnceLock::new();
+
+/// Stream registers how a texture the card writes is read back into the game's memory.
+pub fn on_texture_read_back(f: ReadBack) {
+    if READ_BACK.set(f).is_err() {
+        host::stop!("gfx: on_texture_read_back registered twice");
     }
 }
 
@@ -207,10 +221,19 @@ pub(crate) unsafe fn map(this: *mut c_void, sub: u32, range: *const D3D12_RANGE,
         host::stop!("gfx: the processor maps a texture's subresource other than 0 (X-478 maps 0 with a byte range; answered at the texture's address)", ());
     }
     if d.Flags.0 & 7 != 0 {
-        host::log!("gfx: the processor maps the texture at {at:#x} ({}x{} format {}), range {:?}, flags {:#x}", d.Width, d.Height, d.Format.0, (!range.is_null()).then(|| unsafe { ((*range).Begin, (*range).End) }), d.Flags.0);
-        // Answered with the game's own memory until stream's copy back exists: the game reads
-        // what that memory holds, and the card's texture is left as the GPU wrote it.
-        host::stop!("gfx: the processor maps a texture the GPU writes (its bytes are on the card: a copy back into the console layout is needed)", ());
+        // The first few (X-704: which of the lock's callers reads it): the callers, and the
+        // game's lock record behind `out` (its engine object at +0x30, subresource +0x38,
+        // mode +0x3c) read before the answer is written.
+        if CARD_WRITTEN_MAPS.hit() <= 16 {
+            let rec = (!out.is_null()).then(|| unsafe { let r = out as *const u8; (*(r.add(0x30) as *const u64), *(r.add(0x38) as *const u32), *(r.add(0x3c) as *const u32)) });
+            host::log!("gfx: the processor maps the texture at {at:#x} (dim {} {}x{}x{} format {} levels {} layout {:#x}), range {:?}, flags {:#x}; record (object, sub, mode) {rec:x?}; callers {}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.MipLevels, d.Layout.0, (!range.is_null()).then(|| unsafe { ((*range).Begin, (*range).End) }), d.Flags.0, host::callers(4));
+        }
+        // Its card bytes copied back into the game's memory in the console layout (stream); a
+        // failed one goes on with what that memory holds.
+        let res = unsafe { typed::<ID3D12Resource>(this) };
+        if !READ_BACK.get().is_some_and(|f| f(at, res, &d, crate::texture_layout(this).unwrap_or(0))) {
+            host::stop!("gfx: the processor maps a texture the GPU writes and its read-back failed (the game reads its memory's old bytes)", ());
+        }
         if !out.is_null() {
             unsafe { *out = at as *mut c_void };
         }
