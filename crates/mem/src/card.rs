@@ -59,6 +59,20 @@ pub(crate) fn pool_bytes() -> (usize, bool) {
     }
 }
 
+/// `VICTORY_MEM_POOL_IN_PC=1`: the write-only pool stays the game's own PC memory, opened as a
+/// heap for the card at its first bind (the slow form, every bind counted): no fence and so no
+/// driver wait at boot (15-18 s), and 2.2 GB of the card left to what it renders. The buffer
+/// over opened memory takes unordered access (the game's views into the pool, gate5a); an upload
+/// heap's does not. Tests set it with `set_in_pc`.
+static IN_PC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+fn in_pc() -> bool {
+    *IN_PC.get_or_init(|| std::env::var("VICTORY_MEM_POOL_IN_PC").as_deref() == Ok("1"))
+}
+#[cfg(test)]
+pub(crate) fn set_in_pc() {
+    let _ = IN_PC.set(true);
+}
+
 /// The game's write-only pool request: an address at the top of the window. With the device
 /// already handed down the pool goes straight onto the card; else PC memory stands there for now.
 pub(crate) fn write_only_pool(size: usize) -> usize {
@@ -75,12 +89,17 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
     if base == 0 {
         return 0;
     }
+    // In PC memory (`in_pc`): the game's own memory, opened for the card at its first bind.
+    let dev = dev.filter(|_| !in_pc());
     // Only the address is needed when the card takes the pool at once: no fallback, nothing to carry.
     if dev.is_none() && unsafe { VirtualAlloc(Some(base as _), size, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
         release(base);
         return 0;
     }
     *pool = Some(Pool { base, size, heaps: Heaps(Vec::new()), card: false });
+    if in_pc() {
+        host::log!("mem: write-only pool {} MiB at {base:#x} in PC memory, opened for the card at its first bind (VICTORY_MEM_POOL_IN_PC=1: no fence, no driver wait, none of the card's memory)", size >> 20);
+    }
     if let Some(d) = dev {
         place(&d, pool.as_mut().unwrap(), true);
     }
@@ -99,7 +118,7 @@ pub fn attach_device(dev: &ID3D12Device) {
     *DEVICE.lock().unwrap() = Some(Dev(dev.clone()));
     crate::budget::start(dev);
     if let Some(p) = POOL.lock().unwrap().as_mut() {
-        if p.heaps.0.is_empty() {
+        if p.heaps.0.is_empty() && !in_pc() {
             place(dev, p, false);
         }
     }
@@ -282,14 +301,9 @@ pub(crate) fn commit_on_card(size: usize, below_4g: bool) -> Option<usize> {
 fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
     let (base, size) = (pool.base, pool.size);
     crate::census::opening(base, size);
-    // GPU upload heaps in the card's memory. VICTORY_MEM_POOL_IN_PC=1: upload heaps in PC memory
-    // (2.2 GB off the card), but the game makes unordered-access views into the pool, which an
-    // upload heap's buffer cannot carry (gate5a: the device removed before the start screen):
-    // that form waits for those ranges to have card homes.
-    let on_card = std::env::var("VICTORY_MEM_POOL_IN_PC").as_deref() != Ok("1");
-    let ty = if on_card { upload_heap_type(dev) } else { D3D12_HEAP_TYPE_UPLOAD };
+    let ty = upload_heap_type(dev);
     if ty != D3D12_HEAP_TYPE_GPU_UPLOAD {
-        host::log!("mem: write-only pool: upload heaps in PC memory ({})", if on_card { "this adapter has no GPU upload heaps" } else { "VICTORY_MEM_POOL_IN_PC=1" });
+        host::log!("mem: write-only pool: this adapter has no GPU upload heaps; upload heaps in PC memory");
     }
     let t = std::time::Instant::now();
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
