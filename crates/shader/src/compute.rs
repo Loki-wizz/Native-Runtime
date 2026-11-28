@@ -146,9 +146,23 @@ pub(super) fn enter_frame(c: &mut Ctx, is_loop: bool, body: &[crate::structure::
     if is_loop && ends(body) {
         c.h.partial_end = true;
     }
-    let g = is_loop && multi(c);
+    let m = multi(c);
+    let g = is_loop && m;
     c.h.gdepth += g as u32;
     c.h.frames.push(if g { 4 } else { 0 });
+    // A loop left by a break (or continued) under a splitting test runs its whole body on fewer
+    // threads from the second iteration on, not only after the jump.
+    if is_loop {
+        let f = c.h.frames.last_mut().unwrap();
+        if body.iter().any(|n| jumps(n, false, m, true)) {
+            *f |= 1;
+            c.h.ldepth += 1;
+        }
+        if m && body.iter().any(|n| jumps(n, false, m, false)) {
+            *f |= 2;
+            c.h.gdepth += 1;
+        }
+    }
 }
 
 pub(super) fn leave_frame(c: &mut Ctx) {
@@ -160,22 +174,6 @@ pub(super) fn leave_frame(c: &mut Ctx) {
 /// Before node `n` of the innermost frame's body: a break or continue under a test in `n`
 /// leaves the rest of the frame to fewer threads.
 pub(super) fn frame_node(c: &mut Ctx, n: &crate::structure::Node) {
-    use crate::structure::{Node, Test};
-    fn jumps(n: &Node, under: bool, multi: bool, lane_only: bool) -> bool {
-        match n {
-            Node::Break(_) | Node::Continue(_) => under,
-            Node::If { test, then, els } => {
-                let split = match test {
-                    Test::Lane(_) => true,
-                    _ => !lane_only && multi,
-                };
-                let u = under || split;
-                then.iter().chain(els.iter()).any(|x| jumps(x, u, multi, lane_only))
-            }
-            Node::Block(b) | Node::Loop(b) => b.iter().any(|x| jumps(x, under, multi, lane_only)),
-            _ => false,
-        }
-    }
     let m = multi(c);
     let Some(f) = c.h.frames.last_mut() else { return };
     if *f & 1 == 0 && jumps(n, false, m, true) {
@@ -185,6 +183,25 @@ pub(super) fn frame_node(c: &mut Ctx, n: &crate::structure::Node) {
     if *f & 2 == 0 && m && jumps(n, false, m, false) {
         *f |= 2;
         c.h.gdepth += 1;
+    }
+}
+
+/// Whether `n` holds a break or continue under a test that splits the group (a lane test; with
+/// several waves per group (`multi`) and not `lane_only`, any test).
+fn jumps(n: &crate::structure::Node, under: bool, multi: bool, lane_only: bool) -> bool {
+    use crate::structure::{Node, Test};
+    match n {
+        Node::Break(_) | Node::Continue(_) => under,
+        Node::If { test, then, els } => {
+            let split = match test {
+                Test::Lane(_) => true,
+                _ => !lane_only && multi,
+            };
+            let u = under || split;
+            then.iter().chain(els.iter()).any(|x| jumps(x, u, multi, lane_only))
+        }
+        Node::Block(b) | Node::Loop(b) => b.iter().any(|x| jumps(x, under, multi, lane_only)),
+        _ => false,
     }
 }
 
@@ -937,6 +954,13 @@ mod tests {
         assert!(lift_with("t", &cs(&br, 0), &env).is_ok());
         let two = Env { numthreads: Some([128, 1, 1]), ..Default::default() };
         assert!(lift_with("t", &cs(&br, 0), &two).err().unwrap().contains("group of several waves"));
+        // A loop the threads leave one by one (exec narrowed each pass, wave-level back branch):
+        // v_mov_b32 v1, 0 ; L: s_barrier ; v_add_nc_u32 v1, 1, v1 ; v_cmpx_gt_u32 v0, v1 ;
+        // s_cbranch_execnz L ; s_endpgm. The barrier heads the body but runs on fewer threads
+        // from the second pass on: refused.
+        let lp = [0x7e02_0280, 0xbf8a_0000, (37 << 25) | (1 << 17) | (1 << 9) | 129, (0x3e << 25) | (212 << 17) | (1 << 9) | 256, 0xbf89_fffc, 0xbf81_0000, isa::S_CODE_END];
+        let r = lift_with("t", &cs(&lp, 0), &env);
+        assert!(r.as_ref().err().is_some_and(|e| e.contains("s_barrier under a lane test")), "{:?}", r.as_ref().map(|l| l.hlsl.clone()));
         // The same code with no LDS allocation is refused by name.
         assert!(lift_with("t", &cs(&words, 0), &env).err().unwrap().contains("no LDS allocation"));
     }

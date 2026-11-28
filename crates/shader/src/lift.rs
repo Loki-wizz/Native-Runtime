@@ -2179,11 +2179,12 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     }
     // A pixel program with no colour export (null export only) declares no colour output.
     let void = c.outs.is_empty();
+    // Lane H: groupshared memory and helpers (typed image access serves every stage).
+    compute::decls(&c, &mut h)?;
     if let Some([x, y, z]) = numthreads {
         if c.exchange {
             writeln!(h, "groupshared uint lane_x[{}];", x * y * z).unwrap();
         }
-        compute::decls(&c, &mut h)?;
         writeln!(h, "[numthreads({x}, {y}, {z})]").unwrap();
     }
     if void {
