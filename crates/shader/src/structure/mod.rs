@@ -133,6 +133,12 @@ pub fn structure_pc32(code: &[Inst], seeds: u32) -> Result<Structured, Refusal> 
     }
 }
 
+/// A structured program's tree checked again as PC waves of `group` threads against the
+/// console's wave (votes, ballots and wave scc see only their own group).
+pub fn regrouped(st: &Structured, code: &[Inst], w64: bool, seeds: u32, group: u32) -> Result<(), String> {
+    check::recheck(&mut st.clone(), code, w64, seeds, group).map(|_| ())
+}
+
 /// The first and last instruction offset a node covers.
 pub fn span(n: &Node, code: &[Inst]) -> Option<(u32, u32)> {
     let mut lo = u32::MAX;

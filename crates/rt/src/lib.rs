@@ -19,11 +19,19 @@ static CURRENT: AtomicPtr<Mutex<Builder>> = AtomicPtr::new(std::ptr::null_mut())
 static KNOBS: host::Counter = host::Counter::new("rt: build option with no Direct3D 12 counterpart (64-bit Morton codes)");
 static SHORT_HOME: host::Counter = host::Counter::new("rt: home shorter than the range a build reads");
 
-/// `bytes` bytes at game GPU address `game`, where the card reads them (`mem`'s home).
+/// `bytes` bytes at game GPU address `game`, where the card reads them (`mem`'s home). A build
+/// is a bind: stream is told of the range first (through gfx, as for a view), so bytes that
+/// arrived in the streaming pool get their card copy before the home is looked up. A home that
+/// is still shorter than the range leaves that geometry empty, and is named in the log, never
+/// silently.
 pub fn mem_home(game: u64, bytes: u64) -> Option<u64> {
+    gfx::tell_buffer_use(game, bytes);
     let h = mem::home(game)?;
     if h.contiguous < bytes {
         SHORT_HOME.hit();
+        if SHORT_HOME.get() <= 16 {
+            host::log!("rt: the home at {game:#x} holds {:#x} of the {bytes:#x} bytes a build reads: that geometry is left empty", h.contiguous);
+        }
         return None;
     }
     Some(h.gpu)
