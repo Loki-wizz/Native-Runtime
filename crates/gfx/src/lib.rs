@@ -4097,10 +4097,17 @@ unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, 
     }
 }
 
-// exe: kit d3d12_xs.h (BeginQuery(heap, type, index))
+static TIMESTAMP_BEGINS: host::Counter = host::Counter::new("gfx: BeginQuery of a timestamp (nothing to begin; left out)");
+// exe: kit d3d12_xs.h (BeginQuery(heap, type, index)), X-670
 /// List slot 28: BeginQuery(query heap, type, index), Direct3D 12's shape at the console's place.
 unsafe extern "system" fn list_begin_query(this: *mut c_void, heap: *mut c_void, ty: D3D12_QUERY_TYPE, i: u32) {
     let _ours = crate::ours();
+    // A timestamp has no begin (Direct3D 12 refuses one): nothing, as on the console (X-670: the
+    // game's heaps are occlusion or timestamp; only occlusion begins).
+    if pcrange::query_type(ty) == D3D12_QUERY_TYPE_TIMESTAMP {
+        TIMESTAMP_BEGINS.hit();
+        return;
+    }
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if first(&N, 8) {
         host::log!("gfx: list slot 28: begin query {i} of type {} in heap {heap:p} on list {this:p}", ty.0);
