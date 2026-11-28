@@ -39,19 +39,38 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let r = match args.get(1).map(String::as_str) {
         Some("build") if args.len() >= 5 && args[3] == "--out" => {
-            let threads = args.iter().position(|a| a == "--threads").and_then(|i| args.get(i + 1)).and_then(|t| t.parse().ok()).unwrap_or(16);
-            build(&args[2], &args[4], threads)
+            let num = |flag: &str, default: u32| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|t| t.parse().ok()).unwrap_or(default);
+            // What the translation is made for (each changes the output; all in the marker
+            // line): the host's widest wave (the RTX 3080: 32), the view heap's null slot (0: no
+            // limit), where raw twins of views start (0: none), and the slot-remap table (gfx's
+            // game slot to host slot map; on unless --no-slot-remap).
+            xlate::emit::set_host_max_wave(num("--max-wave", 32));
+            xlate::emit::set_view_heap_limit(num("--view-limit", 0));
+            xlate::emit::set_raw_views(num("--raw-views", 0));
+            if !args.iter().any(|a| a == "--no-slot-remap") {
+                // SAFETY: set before any thread starts; the translator reads it once.
+                unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
+            }
+            build(&args[2], &args[4], num("--threads", 16) as usize)
         }
-        _ => Err("usage: xlate build <shaders.rpf> --out <cache folder> [--threads N]".into()),
+        _ => Err("usage: xlate build <shaders.rpf> --out <cache folder> [--threads N] [--max-wave N] [--view-limit N] [--raw-views N] [--no-slot-remap]".into()),
     };
-    if let Err(e) = r {
-        eprintln!("xlate: {e}");
-        std::process::exit(1);
+    match r {
+        Err(e) => {
+            eprintln!("xlate: {e}");
+            std::process::exit(1);
+        }
+        // The bar is the whole archive: any miss fails the run.
+        Ok(misses) if misses > 0 => {
+            eprintln!("xlate: {misses} programs not converted (misses.tsv)");
+            std::process::exit(2);
+        }
+        Ok(_) => {}
     }
 }
 
-/// Every distinct container: (where it came from, its bytes).
-fn containers(rpf: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+/// Every distinct container: (where it came from, its name where the archive gives one, its bytes).
+fn containers(rpf: &str) -> Result<Vec<(String, String, Vec<u8>)>, String> {
     let sites = Sites::load(&host::paths::sites_dir().join("shader.pack.txt"))?;
     let exe_path = host::paths::exe();
     let exe = Exe::load(&exe_path)?;
@@ -67,14 +86,14 @@ fn containers(rpf: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
         }
         for (o, d) in shader::container::scan(&data, &wrap) {
             if seen.insert(d[4..20].to_vec()) {
-                out.push((format!("{rpf}@entry{i}+{o:#x}"), d));
+                out.push((format!("{rpf}@entry{i}+{o:#x}"), shader::container::name_before(&data, o).unwrap_or_default(), d));
             }
         }
     }
     let raw = std::fs::read(&exe_path).map_err(|e| format!("{}: {e}", exe_path.display()))?;
     for (o, d) in shader::container::scan_raw(&raw) {
         if seen.insert(d[4..20].to_vec()) {
-            out.push((format!("exe+{o:#x}"), d));
+            out.push((format!("exe+{o:#x}"), String::new(), d));
         }
     }
     Ok(out)
@@ -115,7 +134,21 @@ fn bind(h: &xlate::emit::HostShader, dxil: &[u8]) -> String {
     s
 }
 
-fn build(rpf: &str, out: &str, threads: usize) -> Result<(), String> {
+/// The stage column the bar counts (scratch\port\shaderbar.ps1: the native census numbers;
+/// geometry 3).
+fn stage_number(kind: &str) -> &'static str {
+    match kind {
+        "ps" => "0",
+        "vs" => "1",
+        "ms" => "2",
+        "gs" => "3",
+        "cs" => "7",
+        _ => "-",
+    }
+}
+
+/// Returns the number of programs not converted (misses.tsv).
+fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     let t0 = std::time::Instant::now();
     let out = std::path::PathBuf::from(out);
     let dxil_dir = out.join("dxil");
@@ -133,7 +166,7 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<(), String> {
                 let mut v = xlate::emit::validator::Validator::load(xlate::emit::validator::Validator::default_path().as_deref());
                 loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((src, c)) = list.get(k) else { break };
+                    let Some((src, _, c)) = list.get(k) else { break };
                     let key = hex(&c[4..20]);
                     let kind = shader::container::kind(c).map_or("?".to_string(), |x| x.0.to_string());
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| xlate::emit::translate(c)));
@@ -185,12 +218,16 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<(), String> {
     rects.sort();
     let made = rects.iter().filter(|r| !r.1.starts_with('-')).count();
     std::fs::write(out.join("rectgs.tsv"), rects.iter().map(|(v, g)| format!("{v}{t}{g}\n")).collect::<String>()).map_err(|e| e.to_string())?;
-    let mut index = format!("engine=container{t}xlate={}{t}source={}\n", xlate::TRANSLATOR_VERSION, env!("VICTORY_SHADER_SOURCE_HASH"));
-    index += &format!("key{t}layout_hash{t}kind{t}source{t}result\n");
+    let [wave, limit, raw, rdna] = xlate::emit::host_settings();
+    let marker = format!("engine=container{t}xlate={}{t}source={}{t}max_wave={wave}{t}view_limit={limit}{t}raw_views={raw}{t}rdna={rdna}{t}slot_remap={}", xlate::TRANSLATOR_VERSION, env!("VICTORY_SHADER_SOURCE_HASH"), xlate::emit::slot_remap() as u8);
+    let mut index = format!("{marker}\n");
+    index += &format!("key{t}layout_hash{t}stage{t}kind{t}name{t}source{t}result\n");
+    let mut misses = format!("key{t}stage{t}name{t}reason\n");
+    let mut missed = 0;
     let mut by_kind: std::collections::BTreeMap<String, [usize; 2]> = Default::default();
     let mut reasons: std::collections::BTreeMap<String, (usize, String)> = Default::default();
     for (k, kind, key, res) in &rows {
-        let (src, c) = &list[*k];
+        let (src, name, c) = &list[*k];
         let lh = shader::container::hash(c).map_or("-".to_string(), |h| hex(&h));
         let e = by_kind.entry(kind.clone()).or_default();
         e[0] += 1;
@@ -200,15 +237,19 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<(), String> {
                 "ok".to_string()
             }
             Err(why) => {
-                let r = reasons.entry(format!("{kind}: {why}")).or_insert((0, format!("{key} {src}")));
+                let r = reasons.entry(format!("{kind}: {why}")).or_insert((0, format!("{key} {name} {src}")));
                 r.0 += 1;
-                why.replace(['\t', '\n'], " ")
+                let why = why.replace(['\t', '\n'], " ");
+                misses += &format!("{key}{t}{kind}{t}{name}{t}{why}\n");
+                missed += 1;
+                why
             }
         };
-        index += &format!("{key}{t}{lh}{t}{kind}{t}{src}{t}{result}\n");
+        index += &format!("{key}{t}{lh}{t}{}{t}{kind}{t}{name}{t}{src}{t}{result}\n", stage_number(kind));
     }
     std::fs::write(out.join("index.tsv"), index).map_err(|e| e.to_string())?;
-    let mut report = format!("xlate build: {} containers in {:.0} s on {threads} threads\n", rows.len(), t0.elapsed().as_secs_f64());
+    std::fs::write(out.join("misses.tsv"), &misses).map_err(|e| e.to_string())?;
+    let mut report = format!("xlate build: {} containers in {:.0} s on {threads} threads\n{marker}\n", rows.len(), t0.elapsed().as_secs_f64());
     for (k, [n, ok]) in &by_kind {
         report += &format!("  {k}: {ok} of {n}\n");
     }
@@ -219,5 +260,6 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<(), String> {
     }
     std::fs::write(out.join("report.txt"), &report).map_err(|e| e.to_string())?;
     print!("{report}");
-    Ok(())
+    print!("misses ({missed}):\n{}", misses.lines().skip(1).map(|l| format!("  {l}\n")).collect::<String>());
+    Ok(missed)
 }
