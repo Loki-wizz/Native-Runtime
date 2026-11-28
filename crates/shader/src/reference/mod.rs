@@ -1381,7 +1381,8 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         Enc::Vop3 => {
             // OPSEL (13.3.4 table 82): [11] src0, [12] src1 high half. Executed only for the
             // 16-bit multiplies of V_MAD_U32_U16 / V_MAD_I32_I16.
-            let halves = matches!(name, "v_mad_u32_u16" | "v_mad_i32_i16");
+            // V_PERMLANE16/X16 overload OPSEL[0] as FI and OPSEL[1] as BOUND_CTRL (12.12).
+            let halves = matches!(name, "v_mad_u32_u16" | "v_mad_i32_i16" | "v_permlane16_b32" | "v_permlanex16_b32");
             if i.f(14, 11) != 0 && !(halves && i.f(14, 13) == 0) {
                 return refuse("with opsel");
             }
@@ -1497,6 +1498,29 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         }
         let v = src(w, i, srcs[0], 0)?;
         w.v[dst as usize][lane] = v;
+        return Ok(());
+    }
+    // V_PERMLANE16_B32 / V_PERMLANEX16_B32 (12.12 opcodes 887, 888): lane i
+    // of each row of 16 takes S0 from lane lanesel[4i + 3:4i] of its own row (X16: of the other
+    // row of its pair), lanesel = {S2, S1}. inferred: an inactive source lane reads 0 unless FI
+    // (OPSEL[0]), as DPP's FI (13.3.9); BOUND_CTRL has no lane out of range to act on.
+    if name == "v_permlane16_b32" || name == "v_permlanex16_b32" {
+        if !(256..512).contains(&srcs[0]) {
+            return refuse("a permlane source 0 that is not a VGPR");
+        }
+        let (src0, fi) = ((srcs[0] - 256) as usize, i.f(11, 11) == 1);
+        let sel = src(w, i, srcs[1], 0)? as u64 | (src(w, i, srcs[2], 0)? as u64) << 32;
+        let exec = w.exec();
+        let (old, taint, filt) = (w.v[src0], w.approx[src0], w.filtered[src0]);
+        for lane in (0..w.lanes as usize).filter(|l| exec >> l & 1 == 1) {
+            let row = if name == "v_permlanex16_b32" { (lane >> 4) ^ 1 } else { lane >> 4 };
+            let from = row * 16 + (sel >> (4 * (lane & 15)) & 15) as usize;
+            let live = exec >> from & 1 == 1 || fi;
+            w.v[dst as usize][lane] = if live { old[from] } else { 0 };
+            let bit = |m: u64| (live && m >> from & 1 == 1) as u64;
+            w.approx[dst as usize] = w.approx[dst as usize] & !(1 << lane) | bit(taint) << lane;
+            w.filtered[dst as usize] = w.filtered[dst as usize] & !(1 << lane) | bit(filt) << lane;
+        }
         return Ok(());
     }
     // V_LSHLREV_B64 / V_LSHRREV_B64 / V_ASHRREV_I64: D.u64 = S1.u64 shifted by S0[5:0].
@@ -1639,6 +1663,9 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                 fres((r(0)? >> (8 * n) & 0xff) as f32)
             }
             // V_MUL_HI_I32 (12.12 opcode 364): D.i = (S0.i * S1.i) >> 32.
+            // V_MAD_U32_U24 / V_MAD_I32_I24 (opcodes 323, 322): D = S0[23:0] * S1[23:0] + S2.
+            "v_mad_u32_u24" => (r(0)? & 0xff_ffff).wrapping_mul(r(1)? & 0xff_ffff).wrapping_add(r(2)?),
+            "v_mad_i32_i24" => ((r(0)? << 8) as i32 >> 8).wrapping_mul((r(1)? << 8) as i32 >> 8).wrapping_add(r(2)? as i32) as u32,
             "v_mul_hi_i32" => ((r(0)? as i32 as i64 * r(1)? as i32 as i64) >> 32) as u32,
             // V_MAD_U32_U16 / V_MAD_I32_I16 (opcodes 883, 885): D = S0.16 * S1.16 + S2.32, the
             // halves by OPSEL.
@@ -1788,7 +1815,8 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
     if let Some(d) = sdwa {
         // A float to integer convert's result is an integer: its DST_SEL applies.
         let int_out = matches!(name, "v_cvt_u32_f32" | "v_cvt_i32_f32");
-        if float && (d >> 16 & 7 != 6 || d >> 24 & 7 != 6 || !int_out && d >> 8 & 7 != 6) {
+        // A VOP1 has no source 1: its SRC1_SEL is not read.
+        if float && (d >> 16 & 7 != 6 || i.enc == Enc::Vop2 && d >> 24 & 7 != 6 || !int_out && d >> 8 & 7 != 6) {
             return refuse("SDWA sub-dword select on a float operation");
         }
     }

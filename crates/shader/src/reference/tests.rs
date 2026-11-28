@@ -632,3 +632,24 @@ fn a_2d_array_load_reads_its_slice() {
     let d = run(&code, w, &mem, 100).unwrap();
     assert_eq!((d.wave.v[10][0], d.wave.v[10][1]), (105, 0), "slice 2, texel 1; slice 3 is past the array");
 }
+
+#[test]
+fn permlanes_swizzle_within_and_across_rows_and_24_bit_mads() {
+    // The guide's rotation: lanesel {s1, s0} = {0x0fedcba9, 0x87654321}.
+    // v_permlane16_b32 v1, v0, s0, s1 ; v_permlanex16_b32 v2, v0, s0, s1 ; v_mad_u32_u24 v3, v4, v5, v6
+    let (a, b, c) = (vop3("v_permlane16_b32", 1, [V, 0, 1]), vop3("v_permlanex16_b32", 2, [V, 0, 1]), vop3("v_mad_u32_u24", 3, [V + 4, V + 5, V + 6]));
+    let p = [a[0], a[1], b[0], b[1], c[0], c[1], sopp("s_endpgm", 0)];
+    let mut w = Wave::new(32);
+    (w.s[0], w.s[1]) = (0x8765_4321, 0x0fed_cba9);
+    for l in 0..32 {
+        w.v[0][l] = 100 + l as u32;
+    }
+    (w.v[4][0], w.v[5][0], w.v[6][0]) = (0xff00_0003, 0x0100_0005, 7);
+    let d = exec_prog(&p, w).wave;
+    for l in 0..32 {
+        let next = l / 16 * 16 + (l + 1) % 16;
+        assert_eq!(d.v[1][l], 100 + next as u32, "lane {l} from lane {next} of its row");
+        assert_eq!(d.v[2][l], 100 + (next ^ 16) as u32, "lane {l} from the other row");
+    }
+    assert_eq!(d.v[3][0], 3 * 5 + 7, "the high bytes are not multiplied");
+}
