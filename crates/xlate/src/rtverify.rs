@@ -466,20 +466,26 @@ pub fn derive_plan(code: &[u8], wave64: bool, vgprs: u16, site: &rtsites::Site, 
     }
     // The first instruction after the exit that reads r, unless a write replaces it first: any
     // scalar write, and a vector write until the code first narrows exec (a saveexec, a
-    // `v_cmpx`, an AND into exec); after that a vector write may leave lanes holding the walk's
-    // value, so it does not end the search.
+    // `v_cmpx`, an AND into exec). After that a vector write may leave lanes holding the walk's
+    // value; it hides it only from reads before exec next changes (the same lanes).
     let first_read = |r: Reg| -> Option<&Instruction> {
-        let mut narrowed = false;
+        let (mut narrowed, mut epoch, mut hidden) = (false, 0usize, None);
         for i in &after {
             let Some((rd, wr)) = fx(i) else { continue };
-            if rd.contains(&r) {
+            if rd.contains(&r) && hidden != Some(epoch) {
                 return Some(i);
             }
-            if wr.contains(&r) && (!matches!(r, Reg::V(_)) || !narrowed) {
-                return None;
+            if wr.contains(&r) {
+                if !matches!(r, Reg::V(_)) || !narrowed {
+                    return None;
+                }
+                hidden = Some(epoch);
             }
-            let n = name(i);
-            narrowed |= n.contains("saveexec") || n.starts_with("v_cmpx") || (wr.contains(&Reg::S(126)) && !n.starts_with("s_mov"));
+            if wr.contains(&Reg::S(126)) {
+                epoch += 1;
+                let n = name(i);
+                narrowed |= n.contains("saveexec") || n.starts_with("v_cmpx") || !n.starts_with("s_mov");
+            }
         }
         None
     };
