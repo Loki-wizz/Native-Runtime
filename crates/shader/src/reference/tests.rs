@@ -741,3 +741,18 @@ fn a_packed_2_10_10_10_vertex_reads_its_four_fields() {
     assert_eq!([r.v[1][0], r.v[2][0], r.v[3][0], r.v[4][0]], [f(1.0), 0, f(512.0 / 1023.0), f(2.0 / 3.0)]);
     assert_eq!([r.v[5][0], r.v[6][0], r.v[7][0], r.v[8][0]], [(-1i32) as u32, 0, (-512i32) as u32, (-2i32) as u32], "fields sign-extended");
 }
+
+#[test]
+fn f32_to_f16_rounds_to_nearest_even_and_makes_denormals() {
+    let p = [vop1("v_cvt_f16_f32", 2, V + 1), sopp("s_endpgm", 0)];
+    let mut w = Wave::new(32);
+    // 1 + 2^-11 is halfway between 1.0 and the next half: even (1.0). 1 + 3 * 2^-11: up.
+    // 2^-20 is an f16 denormal (16 x 2^-24). 70000 overflows to infinity.
+    let xs = [1.0 + 2f32.powi(-11), 1.0 + 3.0 * 2f32.powi(-11), 2f32.powi(-20), 70000.0, -0.0];
+    for (l, x) in xs.iter().enumerate() {
+        (w.v[1][l], w.v[2][l]) = (x.to_bits(), 0xffff_ffff);
+    }
+    w.set_mask(EXEC, 0x1f);
+    let d = exec_prog(&p, w).wave;
+    assert_eq!((0..5).map(|l| d.v[2][l]).collect::<Vec<_>>(), [0x3c00, 0x3c02, 0x0010, 0x7c00, 0x8000]);
+}

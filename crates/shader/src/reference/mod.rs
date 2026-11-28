@@ -1871,6 +1871,10 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             "v_cos_f32" => fres((f32::from_bits(r(0)?) as f64 * std::f64::consts::TAU).cos() as f32),
             // V_CVT_F32_F16: D.f32 = f16_to_f32(S0.f16), exact; denormal results flushed.
             "v_cvt_f32_f16" => ftz(f32::from_bits(f16_to_f32(r(0)? & 0xffff))).to_bits(),
+            // V_CVT_F16_F32 (12.8 VOP1 opcode 10): D.f16 = flt32_to_flt16(S0.f), "0.5ULP accuracy
+            // ... creates FP16 denormals"; the current rounding mode (V_CVT_PKRTZ's text).
+            // inferred: the mode is round to nearest even (the default) and the high half is 0.
+            "v_cvt_f16_f32" => f64_to_f16(fa(0)? as f64),
             "v_cvt_pkrtz_f16_f32" => f32_to_f16_rtz(fa(0)?.to_bits()) | f32_to_f16_rtz(fa(1)?.to_bits()) << 16,
             _ => return refuse("not executed yet"),
         };
