@@ -26,6 +26,7 @@ static STARTED: Once = Once::new();
 static LOWERED: host::Counter = host::Counter::new("mem: loader budget word lowered below the game's value");
 static RESTORED: host::Counter = host::Counter::new("mem: loader budget word restored to the game's value");
 static CHANGED_BY_GAME: host::Counter = host::Counter::new("mem: loader budget word changed by the game after start (mem stops writing it)");
+static FLOORED: host::Counter = host::Counter::new("mem: loader budget word held at the loader's running total (no further load fits: VICTORY_LOADER_WORD=follow only)");
 static BUDGET_EVENTS: host::Counter = host::Counter::new("mem: card budget changes from Windows");
 
 /// `stream` reports the streaming pool's system pages held and the bytes of its graphics pages
@@ -49,6 +50,14 @@ pub(crate) fn site(name: &str) -> Option<usize> {
 pub(crate) fn word_for(start: u64, held: u64, system: u64, budget: u64, usage: u64, graphics_on_card: u64) -> u64 {
     let other = usage.saturating_sub(graphics_on_card);
     start.min((system + budget.saturating_sub(other)).max(held))
+}
+
+/// The console keeps the game's word (6,236 MiB): over the card's budget, Windows pages. Following
+/// the budget (`VICTORY_LOADER_WORD=follow`) starved the loader when card memory outside mem's
+/// homes filled the budget (gate4s/t: the word at the loader's total, the load watchdog, X-695).
+fn follow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LOADER_WORD").as_deref() == Ok("follow"))
 }
 
 fn committed(va: usize) -> bool {
@@ -100,7 +109,10 @@ impl Word {
                 return true; // the game has not written it yet
             }
             (self.start, self.last) = (now, now);
-            host::log!("mem: loader budget word: the game's value {} MiB", now >> 20);
+            host::log!("mem: loader budget word: the game's value {} MiB ({})", now >> 20, if follow() { "following the card's budget" } else { "kept, as the console does" });
+        }
+        if !follow() {
+            return true;
         }
         if now != self.last {
             CHANGED_BY_GAME.hit();
@@ -111,6 +123,9 @@ impl Word {
         let (system, graphics) = (SYSTEM.load(Ordering::Relaxed), GRAPHICS_ON_CARD.load(Ordering::Relaxed));
         let held = unsafe { &*(total as *const AtomicU64) }.load(Ordering::Relaxed);
         let want = word_for(self.start, held, system, info.Budget, info.CurrentUsage, graphics);
+        if want == held && want < self.start {
+            FLOORED.hit();
+        }
         if want != self.last {
             word.store(want, Ordering::Relaxed);
             if want < self.start { LOWERED.hit() } else { RESTORED.hit() };
