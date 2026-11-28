@@ -3617,7 +3617,18 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     let cast = casts(&d);
     // A streamed texture: `stream` made it at the use above and registered it as the address's home.
     let streamed = match mem::home(va) {
-        Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == d.Dimension => Some(h.resource),
+        // The texture already at the address is this one only if it has this one's shape: the
+        // game makes several depth textures of different sizes at one address (128x128x6,
+        // 512x512x1, 256x256x3 in gate4u), and taking the first for all of them put a view of six
+        // slices on a twin of three (error 345, then the device was removed).
+        Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && {
+            let t = unsafe { h.resource.GetDesc() };
+            t.Dimension == d.Dimension && (t.Width, t.Height, t.DepthOrArraySize) == (d.Width, d.Height, d.DepthOrArraySize)
+        } => Some(h.resource),
+        Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == d.Dimension => {
+            OTHER_SHAPE.hit();
+            None
+        }
         _ => None,
     };
     let mut is_streamed = streamed.is_some();
@@ -4664,6 +4675,7 @@ unsafe extern "system" fn list_graphics_constant(this: *mut c_void, i: u32, valu
 /// GPU addresses, on the card in the list's order, from the source's home to the destination's
 /// (the texture readback helper copies into a processor buffer this way, then waits on its fence).
 /// Both must be buffers whose homes hold the whole copy: anything else is a named stop.
+static OTHER_SHAPE: host::Counter = host::Counter::new("gfx: textures made at an address that holds a texture of another shape (a resource of their own)");
 static TEXTURE_SOURCE_COPIES: host::Counter = host::Counter::new("gfx: memory copies out of a texture's home into a buffer, NOT copied (list slot 62: the readback gets stale bytes)");
 static MEMORY_COPIES: host::Counter = host::Counter::new("gfx: memory-to-memory copies between game addresses (list slot 62)");
 static TEXTURE_BYTES_COPIES: host::Counter = host::Counter::new("gfx: memory copies out of a texture's home (from the game's bytes under it)");
