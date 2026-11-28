@@ -161,7 +161,7 @@ fn read_into(dev: &ID3D12Device, queue: &ID3D12CommandQueue, res: &ID3D12Resourc
         let pitch = fp.Footprint.RowPitch as usize;
         let plane = pitch * rows[sub] as usize;
         let at = fp.Offset as usize;
-        ok &= layout::rows_to_console(game, sub as u32, &bytes[at..at + plane * fp.Footprint.Depth as usize], pitch, plane, console);
+        ok &= layout::rows_to_console(game, sub as u32, &bytes[at..(at + plane * fp.Footprint.Depth as usize).min(bytes.len())], pitch, plane, console);
     }
     unsafe { buf.Unmap(0, Some(&D3D12_RANGE::default())) };
     let t2 = Instant::now();
