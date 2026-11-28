@@ -88,7 +88,7 @@ impl Thread {
                 let b = if active {
                     let n = &mut self.runs[k];
                     *n += 1;
-                    sim::uniform_bit(&self.r, i, k, seed).unwrap_or_else(|| lane_bit(seed, k, l, *n))
+                    sim::uniform_bit(&self.r, i, k, seed, *n).unwrap_or_else(|| lane_bit(seed, k, l, *n))
                 } else {
                     false
                 };
