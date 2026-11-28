@@ -2382,8 +2382,10 @@ unsafe extern "system" fn list_slot71(_this: *mut c_void, _at: usize, _value: u3
 
 // exe: X-439, X-440
 /// List slot 72: (list, address, 0, 0, u32 mode 1), an end-of-pipe timestamp written to a query
-/// object's slot (query kind 2): a TIMESTAMP query resolved to a read-back page of the list's,
-/// and its 8 bytes copied to the address once the submission has completed.
+/// object's slot (query kind 2): a TIMESTAMP query into a page of the list's, the page resolved
+/// once at the list's close (`list_close`, the form Microsoft's samples use: one resolve per
+/// range at the end, none between the game's commands), and each 8 bytes copied to the address
+/// once the submission has completed. Pages are made once and reused (`STAMP_POOL`).
 unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, _x: usize, _y: usize, _mode: u32) -> HRESULT {
     let _ours = crate::ours();
     LIST_TIMESTAMPS.hit();
@@ -2391,9 +2393,15 @@ unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, _x: us
     if unsafe { (v.base__.GetType)(r) } == D3D12_COMMAND_LIST_TYPE_COPY {
         host::stop!("gfx: a timestamp to an address on a copy list (copy-queue timestamps not checked)");
     }
+    // `VICTORY_SLOT72=0`: record nothing on the list (for isolating a card hang; the game's
+    // address keeps what it held).
+    static OFF: OnceLock<bool> = OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("VICTORY_SLOT72").as_deref() == Ok("0")) {
+        return S_OK;
+    }
     let mut pages = pre(this).stamp_pages.lock().unwrap();
     if pages.last().is_none_or(|(_, s)| s.outs.len() as u32 == STAMPS_PER_PAGE) {
-        match StampPage::new() {
+        match StampPage::get() {
             Some(s) => pages.push((0, s)),
             None => host::stop!("gfx: a timestamp page could not be made"),
         }
@@ -2406,17 +2414,25 @@ unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, _x: us
     if first(&N, 32) {
         host::log!("gfx: list slot 72: timestamp {i} of page {page} on list {this:p} to {at:#x}");
     }
-    // `VICTORY_SLOT72=0`: record nothing on the list (for isolating a card hang; the value delivered is then 0).
-    static OFF: OnceLock<bool> = OnceLock::new();
-    if *OFF.get_or_init(|| std::env::var("VICTORY_SLOT72").as_deref() == Ok("0")) {
-        return S_OK;
-    }
-    unsafe {
-        (v.EndQuery)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, i);
-        (v.ResolveQueryData)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, i, 1, s.back.as_raw(), i as u64 * 8);
-    }
+    unsafe { (v.EndQuery)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, i) };
     S_OK
 }
+
+/// At a list's close: each of its timestamp pages resolved in one call, after every command of
+/// the game's.
+fn resolve_stamps(this: *mut c_void) {
+    let pages = pre(this).stamp_pages.lock().unwrap();
+    if pages.is_empty() {
+        return;
+    }
+    let (v, r) = unsafe { pc::<List>(this) };
+    for (_, s) in pages.iter() {
+        unsafe { (v.ResolveQueryData)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, 0, s.outs.len() as u32, s.back.as_raw(), 0) };
+    }
+}
+
+/// Timestamp pages not in use: made once, back here after their submission is delivered.
+static STAMP_POOL: Mutex<Vec<StampPage>> = Mutex::new(Vec::new());
 
 const STAMPS_PER_PAGE: u32 = 64;
 
@@ -2429,6 +2445,20 @@ struct StampPage {
 }
 
 impl StampPage {
+    /// A page from the pool, or a new one.
+    fn get() -> Option<StampPage> {
+        if let Some(s) = STAMP_POOL.lock().unwrap().pop() {
+            return Some(s);
+        }
+        StampPage::new()
+    }
+
+    /// Back to the pool, empty.
+    fn put(mut self) {
+        self.outs.clear();
+        STAMP_POOL.lock().unwrap().push(self);
+    }
+
     fn new() -> Option<StampPage> {
         let dev = device()?;
         let mut heap: Option<ID3D12QueryHeap> = None;
@@ -2456,10 +2486,10 @@ fn deliver_stamps(q: &Pre) {
         return;
     }
     let done = unsafe { fence.GetCompletedValue() };
-    pages.retain(|(value, s)| {
-        if *value > done {
-            return true;
-        }
+    let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut *pages).into_iter().partition(|(value, _)| *value <= done);
+    *pages = waiting;
+    drop(pages);
+    for (_, s) in ready {
         let mut p = std::ptr::null_mut();
         let n = s.outs.len();
         if unsafe { s.back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: n * 8 }), Some(&mut p)) }.is_ok() {
@@ -2469,8 +2499,8 @@ fn deliver_stamps(q: &Pre) {
             unsafe { s.back.Unmap(0, Some(&D3D12_RANGE::default())) };
             STAMPS_DELIVERED.add(n as u64);
         }
-        false
-    });
+        s.put();
+    }
 }
 
 #[allow(dead_code)]
@@ -3092,6 +3122,7 @@ unsafe extern "system" fn list_type(this: *mut c_void) -> D3D12_COMMAND_LIST_TYP
 unsafe extern "system" fn list_close(this: *mut c_void) -> HRESULT {
     let _ours = crate::ours();
     cursor_unmoved(this);
+    resolve_stamps(this);
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.Close)(r)
@@ -3121,7 +3152,10 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
         d.vbs = Default::default();
     }
     p.memory_waits.lock().unwrap().clear();
-    p.stamp_pages.lock().unwrap().clear();
+    // Pages of a recording that was not submitted: not on the card, back to the pool.
+    for (_, s) in std::mem::take(&mut *p.stamp_pages.lock().unwrap()) {
+        s.put();
+    }
     let hr = unsafe {
         let (v, r) = pc::<List>(this);
         (v.Reset)(r, real_of(alloc), real_of(pipeline))
