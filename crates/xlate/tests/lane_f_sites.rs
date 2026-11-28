@@ -184,3 +184,12 @@ fn dump_listing() {
     let text: String = xlate::gfx10::decode(&native.code).unwrap().iter().map(|i| format!("{:8x}  {}\n", i.offset, i.text(native.wave64))).collect();
     std::fs::write(format!("{path}.txt"), text).unwrap();
 }
+
+/// Lane F: XLATE_BIND=<container path>: its translation's binding (user data, root views).
+#[test]
+fn print_binding() {
+    let Ok(path) = std::env::var("XLATE_BIND") else { return };
+    let bytes = std::fs::read(&path).unwrap();
+    let h = xlate::emit::translate(&bytes).unwrap();
+    println!("user data {:?}\nroot srvs {:?} uavs {:?} cbvs {:?}\nindexed {:?}", h.user_data, h.root_srvs, h.root_uavs, h.root_cbvs, h.root_indexed_views);
+}
