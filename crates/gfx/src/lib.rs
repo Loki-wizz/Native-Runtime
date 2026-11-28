@@ -1900,6 +1900,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
         host::log!("gfx: constant buffer at {addr:#x} ({bytes} bytes) has no home");
         host::stop!("gfx: a constant buffer at an address with no home (a null view)", return viewcache::srv(&dev, std::ptr::null_mut(), Some(&raw(0, 0)), h));
     };
+    mem::card_reads(&home, bytes as u64, mem::Use::View);
     if real_constants() {
         views::set_remainder(game, 0);
         views::set_facts(game, [3, 4, bytes.div_ceil(4), bytes, 0, 0x1688, 1, 0]);
@@ -3006,7 +3007,10 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64, access: mem::Access) -> AtHome {
         tell_gpu_use(GpuUse::Buffer { va: addr, len: r.Width });
         // The home holding the whole buffer first (a smaller resource's home may sit at its start).
         return match mem::home_covering(addr, r.Width, access).or_else(|| mem::home_for(addr, access)) {
-            Some(h) => AtHome::Buffer(h),
+            Some(h) => {
+                mem::card_reads(&h, r.Width, mem::Use::View);
+                AtHome::Buffer(h)
+            }
             None => {
                 host::log!("gfx: a view at {addr:#x} ({} bytes) has no home", r.Width);
                 host::stop!("gfx: a view at a GPU address with no home (a null view)", AtHome::NoTexture)
@@ -4972,12 +4976,13 @@ fn engine_apply(list: *mut c_void, compute: bool) {
 }
 
 /// A game address the card reads (index and vertex buffers): its home's card address.
-fn card_address(addr: u64) -> u64 {
+fn card_address(addr: u64, bytes: u64) -> u64 {
     if addr == 0 {
         return 0;
     }
-    // mem's address-only lookup (lane B a61ffca): no resource clone or driver call per bind.
-    match mem::gpu_at(addr, mem::Access::Read) {
+    // mem's address-only lookup (lane B a61ffca): no resource clone or driver call per bind; the
+    // view's size counts the bytes the card reads over the bus when the home is PC memory.
+    match mem::gpu_at(addr, mem::Access::Read, bytes) {
         Some((gpu, _)) => gpu,
         None => {
             if host::go_on("gfx: an index or vertex buffer at an address with no home (bound to the sink buffer)") {
@@ -4995,7 +5000,7 @@ unsafe extern "system" fn list_index_buffer(this: *mut c_void, v: *const D3D12_I
     let _ours = crate::ours_at(59, "list_index_buffer");
     let real = (!v.is_null()).then(|| {
         let mut d = unsafe { *v };
-        d.BufferLocation = card_address(d.BufferLocation);
+        d.BufferLocation = card_address(d.BufferLocation, d.SizeInBytes as u64);
         d.Format = pcrange::format(d.Format, "an index buffer");
         d
     });
@@ -5025,7 +5030,7 @@ unsafe extern "system" fn list_vertex_buffers(this: *mut c_void, start: u32, n: 
         }
     }
     for v in vs.iter_mut() {
-        v.BufferLocation = card_address(v.BufferLocation);
+        v.BufferLocation = card_address(v.BufferLocation, v.SizeInBytes as u64);
     }
     unsafe {
         let (vt, r) = pc::<List>(this);
@@ -5315,6 +5320,8 @@ unsafe extern "system" fn list_copy_memory(this: *mut c_void, dst: u64, src: u64
         host::log!("gfx: list slot 62: copy of {bytes} bytes {src:#x} -> {dst:#x} (flags {flags:#x}): an address with no home");
         host::stop!("gfx: a memory copy between game addresses with no home (skipped)", return);
     };
+    mem::card_reads(&s, bytes, mem::Use::Bind);
+    mem::card_reads(&d, bytes, mem::Use::Bind);
     // A source that is a texture's home (the game reads a streamed texture's bytes back into a
     // processor buffer, gate4r): the texture on the card is in the PC layout, so the bytes must
     // come from the game's own pages.
@@ -6148,7 +6155,7 @@ fn root_view_address(addr: u64, access: mem::Access) -> u64 {
     if addr == 0 {
         return 0;
     }
-    let Some((gpu, _)) = mem::gpu_at(addr, access) else {
+    let Some((gpu, _)) = mem::gpu_at(addr, access, 0) else {
         if host::go_on("gfx: a root view at an address with no home (bound to the sink buffer)") {
             host::log!("gfx: root view at {addr:#x} has no home");
         }

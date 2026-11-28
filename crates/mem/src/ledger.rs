@@ -60,7 +60,7 @@ fn held(owner: &'static str, bytes: i64) {
 }
 
 /// Whether heap properties place memory on the card itself.
-fn local(p: &D3D12_HEAP_PROPERTIES) -> bool {
+pub(crate) fn local(p: &D3D12_HEAP_PROPERTIES) -> bool {
     match p.Type {
         D3D12_HEAP_TYPE_DEFAULT | D3D12_HEAP_TYPE_GPU_UPLOAD => true,
         D3D12_HEAP_TYPE_CUSTOM => p.MemoryPoolPreference == D3D12_MEMORY_POOL_L1,

@@ -351,6 +351,48 @@ fn a_card_written_placeholder_buffer_is_a_window_of_the_area() {
     resources::resource_released((ph + PAGE) as u64);
 }
 
+/// The bytes the card reads from PC memory are counted by class at each sized bind: through the
+/// region's opened heap, through a registered home over PC memory (an upload heap), never through
+/// a home on the card; the bind's own size, never the home's width.
+#[test]
+fn card_reads_of_pc_memory_are_counted_by_class() {
+    let _serial = crate::serial();
+    use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_11_0, Direct3D12::*, Dxgi::Common::DXGI_SAMPLE_DESC, Dxgi::*};
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&f.EnumWarpAdapter::<IDXGIAdapter>().unwrap(), D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    attach_device(&dev);
+    let c = va(4 << 20, 0x20003000, 0x183, 0x22004);
+    let h = home_for(c as u64, Access::Read).expect("the region opened for the card");
+    assert_ne!(h.pc, 0, "PC memory");
+    let k = (h.pc - 1) as usize;
+    assert_eq!(class_name(k), region_at(c).unwrap().what);
+    let before = homes::read_bytes(k);
+    card_reads(&h, 4096, Use::View);
+    assert_eq!(gpu_at((c + 0x10) as u64, Access::Read, 256).map(|g| g.1), Some(((4 << 20) - 0x10) as u64));
+    assert_eq!(homes::read_bytes(k), (before.0 + 256, before.1 + 4096), "the bind's size, not the home's width");
+    // Registered homes: an upload heap's buffer is PC memory, a default heap's is the card's.
+    let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 1 << 16, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+    let make = |ty, state| {
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let (up, card) = (make(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ), make(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON));
+    set_home(c + (1 << 20), 1 << 16, &up, 0);
+    set_home(c + (2 << 20), 1 << 16, &card, 0);
+    assert!(gpu_at((c + (1 << 20)) as u64, Access::Read, 100).is_some());
+    assert!(gpu_at((c + (2 << 20)) as u64, Access::Read, 1000).is_some());
+    assert_eq!(home((c + (2 << 20)) as u64).unwrap().pc, 0, "a card home");
+    assert_eq!(homes::read_bytes(k), (before.0 + 356, before.1 + 4096), "the upload heap's bind counted, the card's not");
+    assert!(slow_line().contains(", views "), "{}", slow_line());
+    clear_home(c + (1 << 20), 1 << 16);
+    clear_home(c + (2 << 20), 1 << 16);
+}
+
 /// The GPU window shares only the processor window its own thread made just before (the boot's
 /// pair), never one another thread made meanwhile (a parallel test's).
 #[test]
@@ -527,7 +569,7 @@ fn a_covering_home_holds_the_whole_range_past_an_inner_one() {
     // The draw path's lookup answers what `home` does, inner and enclosing alike.
     for a in [at + 0x100, at + 65536 + 0x40] {
         let h = home(a as u64).unwrap();
-        assert_eq!(gpu_at(a as u64, Access::Read), Some((h.gpu, h.contiguous)));
+        assert_eq!(gpu_at(a as u64, Access::Read, 0), Some((h.gpu, h.contiguous)));
     }
     assert!(home_covering(at as u64, 2 << 20, Access::Read).is_none(), "no home holds more than the range");
     clear_home(at, 65536);
@@ -644,6 +686,7 @@ fn pool_in_pc_takes_unordered_access_and_waits_for_nothing() {
     assert!(resources::piece_ranges().is_empty(), "the graphics heap stays PC memory");
     let g = home((gh + 0x100) as u64).expect("the graphics heap opened for the card");
     assert!(g.is_buffer());
+    assert_ne!(g.pc, 0, "the graphics heap's binds reach the census of reads over the bus");
     // A card-written buffer in the pool stays a window of its opened buffer, so a view past the
     // buffer's own length (the game's: gate5g, 4 elements at byte 80 of an 80-byte buffer) still
     // lies in memory the card can view; a card-written texture gets a card heap of its own.
@@ -660,6 +703,7 @@ fn pool_in_pc_takes_unordered_access_and_waits_for_nothing() {
     assert!(home((ph + 80) as u64).is_some_and(|h| h.is_buffer()));
     let h = home((base + 0x1000) as u64).expect("the pool's PC memory opened for the card");
     assert!(h.is_buffer() && h.offset >= 0x1000);
+    assert_ne!(h.pc, 0, "the pool's binds reach the census of reads over the bus");
     unsafe {
         let views: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default() }).unwrap();
         let v = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_UAV_DIMENSION_BUFFER, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: h.offset / 4, NumElements: 115200, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() } } };
