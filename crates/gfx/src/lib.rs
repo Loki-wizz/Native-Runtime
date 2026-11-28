@@ -3053,7 +3053,8 @@ fn census(list: *mut c_void, what: std::fmt::Arguments) {
     let targets: Vec<String> = pre(list).targets.lock().unwrap().iter().map(|t| {
         format!("{} {}x{}{}", t.format, t.width, t.height, if t.real != 0 && presented.contains(&t.real) { " (the presented surface)" } else if t.real == 0 { " (none)" } else { "" })
     }).collect();
-    host::log!("gfx: census present {n}: {what} on {}: pipeline {num} [{progs}] into [{}]", object_name(real_of(list)), targets.join(", "));
+    let views = if engine::on() { pre(list).eng.lock().unwrap().views_text() } else { String::new() };
+    host::log!("gfx: census present {n}: {what} on {}: pipeline {num} [{progs}] into [{}]; root views [{views}]", object_name(real_of(list)), targets.join(", "));
 }
 
 static WAITING: host::Counter = host::Counter::new("gfx: draws and dispatches skipped waiting for a pipeline being made (load time: 0 once warm)");

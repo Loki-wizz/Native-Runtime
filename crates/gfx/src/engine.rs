@@ -699,8 +699,18 @@ impl ListState {
     pub(crate) fn view(&mut self, param: u32, addr: u64) {
         self.views.insert(param, addr);
     }
+    /// The census: each root view the title bound, its game address and first four words.
+    pub(crate) fn views_text(&self) -> String {
+        let mut v: Vec<_> = self.views.iter().collect();
+        v.sort();
+        v.iter().map(|&(&p, &a)| {
+            let words = if crate::readable(a as usize, 16) { format!(" {:?}", unsafe { std::ptr::read_unaligned(a as *const [f32; 4]) }) } else { String::new() };
+            format!("root {p} at {a:#x}{words}")
+        }).collect::<Vec<_>>().join(", ")
+    }
 }
 
+static VIEWS_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a root view the title had not bound (left unset: the program reads nothing there)");
 static TABLES_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a user-data table the title had not bound (0 given)");
 static SAMPLER_TABLES: host::Counter = host::Counter::new("gfx: engine user-data sampler tables");
 
@@ -754,7 +764,13 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
         }
         (*param, vals)
     }).collect();
-    let views = layout.views.iter().filter_map(|&(gp, kind, i)| st.views.get(&(gp as u32)).map(|&a| (i, kind, a))).collect();
+    let views = layout.views.iter().filter_map(|&(gp, kind, i)| match st.views.get(&(gp as u32)) {
+        Some(&a) => Some((i, kind, a)),
+        None => {
+            VIEWS_UNSET.hit();
+            None
+        }
+    }).collect();
     Apply { root: new_root, user, slots: layout.slots.and_then(|i| slot_table().map(|t| (i, t.2))), views }
 }
 
