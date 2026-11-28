@@ -76,6 +76,10 @@ pub struct Lifted {
     /// game may create the pipeline with another program's root signature).
     pub statics: Vec<crate::rootsig::Sampler>,
     pub root_constants: Vec<(u32, u32, u32)>,
+    /// Vertex fetches at a fixed place: (input slot, byte offset in the vertex, buffer data
+    /// format). gfx picks among a container's store variants by matching them to the pipeline's
+    /// input layout (lane X D-04: legacy-vertex variants follow the input layout).
+    pub fetches: Vec<(u32, u32, u32)>,
 }
 
 /// A register-bound global: `name : register(<kind><reg>, space<space>)`.
@@ -279,6 +283,7 @@ struct Ctx {
     /// Static samplers and root constants the program declares (Lifted::statics, root_constants).
     used_statics: Vec<crate::rootsig::Sampler>,
     used_rc: Vec<(u32, u32, u32)>,
+    fetches: Vec<(u32, u32, u32)>,
 }
 
 /// A scalar register is about to take a number: it stops being a symbol or a known constant.
@@ -513,7 +518,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
         sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), views: Vec::new(), view_list: Vec::new(), vslots: BTreeSet::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
-        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: None, iid: false, bary: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), uni: BTreeSet::new(), never_skip: false, votes: BTreeSet::new(), wave_scc: BTreeSet::new(), wave_any_at: BTreeSet::new(), w64: false, cur: 0, off: 0, low_ok: false, errs: Vec::new(), dead: BTreeSet::new(), stage: p.stage, snapped: BTreeSet::new(), f16_rtz: false, used_statics: Vec::new(), used_rc: Vec::new(), ngg: None, gl: Default::default(), h: Default::default() };
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: None, iid: false, bary: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), uni: BTreeSet::new(), never_skip: false, votes: BTreeSet::new(), wave_scc: BTreeSet::new(), wave_any_at: BTreeSet::new(), w64: false, cur: 0, off: 0, low_ok: false, errs: Vec::new(), dead: BTreeSet::new(), stage: p.stage, snapped: BTreeSet::new(), f16_rtz: false, used_statics: Vec::new(), used_rc: Vec::new(), fetches: Vec::new(), ngg: None, gl: Default::default(), h: Default::default() };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
@@ -869,6 +874,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
         heap_by_index: c.nheap > 0,
         statics: c.used_statics.clone(),
         root_constants: c.used_rc.clone(),
+        fetches: c.fetches.clone(),
     })
 }
 
