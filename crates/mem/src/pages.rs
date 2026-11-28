@@ -53,7 +53,7 @@ struct Section {
 
 const NO_SLOT: u32 = u32::MAX;
 static LAID_OUT: host::Counter = host::Counter::new("mem: pages laid out in their section by the address they are mapped at (the graphics heap)");
-static NOT_LAID_OUT: host::Counter = host::Counter::new("mem: pages that could not be laid out by address (mapped before, or a slot taken)");
+pub(crate) static NOT_LAID_OUT: host::Counter = host::Counter::new("mem: pages that could not be laid out by address (mapped before, or a slot taken)");
 
 #[derive(Clone, Copy)]
 struct View {

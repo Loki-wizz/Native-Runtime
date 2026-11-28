@@ -158,21 +158,30 @@ pub fn structure(g: &Graph) -> Result<Vec<Node>, Vec<usize>> {
     // one run of siblings): each node outside the natural loop whose immediate dominator is
     // inside it becomes a follow block placed at the outermost loop it leaves.
     let mut exit_of: Vec<Option<usize>> = vec![None; n];
+    let mut dom_children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &v in order.iter().skip(1) {
+        dom_children[idom[v]].push(v);
+    }
+    // in_body[x] == h: x is in h's natural loop (one stamp array for every loop: the work is
+    // the loops' sizes, not loops times the program).
+    let mut in_body = vec![usize::MAX; n];
     for &h in order.iter().filter(|&&h| header[h]) {
-        let mut body = vec![false; n];
-        body[h] = true;
+        let mut body = vec![h];
+        in_body[h] = h;
         let mut stack: Vec<usize> = preds[h].iter().copied().filter(|&p| rpo[p] >= rpo[h]).collect();
         while let Some(x) = stack.pop() {
-            if !std::mem::replace(&mut body[x], true) {
+            if in_body[x] != h {
+                in_body[x] = h;
+                body.push(x);
                 stack.extend(preds[x].iter().copied());
             }
         }
-        for v in 0..n {
-            // Outside the loop with its immediate dominator inside: entered only from the loop
-            // (an exit, or where exits meet).
-            if !body[v] && rpo[v] != usize::MAX && v != 0 && body[idom[v]] {
-                // Headers come in reverse postorder, so the outermost loop is seen first.
-                if exit_of[v].is_none() {
+        for &x in &body {
+            for &v in &dom_children[x] {
+                // Outside the loop with its immediate dominator inside: entered only from the
+                // loop (an exit, or where exits meet). Headers come in reverse postorder, so
+                // the outermost loop is seen first.
+                if in_body[v] != h && exit_of[v].is_none() {
                     exit_of[v] = Some(h);
                     merge[v] = true;
                 }

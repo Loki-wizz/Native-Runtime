@@ -192,13 +192,17 @@ pub fn run_graph(g: &Graph, code: &[Inst], l: u32, seed: u64, cap: usize) -> (Tr
 }
 
 /// The verdict over several seeds: Ok(runs compared) or the first lane that differs.
-pub fn compare(code: &[Inst], lanes: u32, seeds: u32, mut per_lane: impl FnMut(u32, u64, usize) -> (Trace, Ending)) -> Result<u32, String> {
+/// The verdict over several seeds: Ok((seeds compared, seeds whose wave run hit the step cap))
+/// or the first lane that differs.
+pub fn compare(code: &[Inst], lanes: u32, seeds: u32, mut per_lane: impl FnMut(u32, u64, usize) -> (Trace, Ending)) -> Result<(u32, u32), String> {
     let cap = 60_000;
     let mut compared = 0;
+    let mut capped = 0;
     for s in 0..seeds {
         let seed = mix(0x5eed, s as u64);
         let (wave, end) = sim::wave(code, lanes, seed, cap);
         if end == Ending::Capped {
+            capped += 1;
             continue;
         }
         for l in 0..lanes {
@@ -230,7 +234,7 @@ pub fn compare(code: &[Inst], lanes: u32, seeds: u32, mut per_lane: impl FnMut(u
         }
         compared += 1;
     }
-    Ok(compared)
+    Ok((compared, capped))
 }
 
 /// STRUCTURE_VOTE=k: print each vote taken after instruction k (debug).
@@ -408,13 +412,22 @@ impl Simt<'_> {
 
 /// Run every lane through the tree together (as threads of one wave on the PC).
 pub fn run_tree(tree: &[super::tree::Node], g: &super::Structured, code: &[Inst], lanes: u32, seed: u64, cap: usize) -> Vec<(Trace, Ending)> {
+    run_tree_in(tree, g, code, lanes, lanes, seed, cap)
+}
+
+/// The tree run as PC waves of `group` threads each (a 64-lane program as two 32-thread waves):
+/// the threads of one PC wave vote and ballot among themselves only.
+pub fn run_tree_in(tree: &[super::tree::Node], g: &super::Structured, code: &[Inst], lanes: u32, group: u32, seed: u64, cap: usize) -> Vec<(Trace, Ending)> {
     let mut s = Simt { code, lane_scc: &g.lane_scc, wave_scc: &g.wave_scc, wave_any_at: &g.wave_any_at, wave_votes: &g.wave_votes, mask_data: &g.mask_data, seed, t: (0..lanes).map(|l| Thread::new(l, seed, lanes == 64)).collect(), steps: 0, cap };
-    let all: Vec<usize> = (0..lanes as usize).collect();
-    let outs = s.run(tree, &all);
-    let capped = s.steps > cap;
     let mut end = vec![Ending::Capped; lanes as usize];
-    for (l, o) in outs {
-        end[l] = if capped { Ending::Capped } else if o == Out::Ended { Ending::Ended } else { Ending::Capped };
+    for first in (0..lanes).step_by(group.max(1) as usize) {
+        let wave: Vec<usize> = (first..(first + group).min(lanes)).map(|l| l as usize).collect();
+        s.steps = 0;
+        let outs = s.run(tree, &wave);
+        let capped = s.steps > cap;
+        for (l, o) in outs {
+            end[l] = if capped { Ending::Capped } else if o == Out::Ended { Ending::Ended } else { Ending::Capped };
+        }
     }
     if sim::paths() {
         THREAD_PATHS.with(|p| *p.borrow_mut() = s.t.iter().map(|t| t.path.clone()).collect());
@@ -464,16 +477,41 @@ pub fn check(code: &[Inst], w64: bool, seeds: u32) -> Result<(super::Structured,
 /// The same, with the thread's activity decided at run time at the instructions in `merge`
 /// from the start (lane G: NGG barriers, so every thread meets each at one place in the tree).
 pub fn check_with(code: &[Inst], w64: bool, seeds: u32, merge: std::collections::HashSet<usize>) -> Result<(super::Structured, u32), String> {
+    check_in(code, w64, seeds, merge, if w64 { 64 } else { 32 })
+}
+
+/// The check with the tree run as PC waves of `group` threads (32 for a wave64 program on a
+/// 32-wide card): the console's wave of 64 lanes against two independent 32-thread waves.
+pub fn check_in(code: &[Inst], w64: bool, seeds: u32, merge: std::collections::HashSet<usize>, group: u32) -> Result<(super::Structured, u32), String> {
     let lanes = if w64 { 64 } else { 32 };
-    let st = structured_with(code, w64, merge)?;
+    let mut st = structured_with(code, w64, merge)?;
     let mut cache: Option<(u64, Vec<(Trace, Ending)>)> = None;
-    let n = compare(code, lanes, seeds, |l, seed, cap| {
+    let (n, capped) = compare(code, lanes, seeds, |l, seed, cap| {
         if cache.as_ref().is_none_or(|c| c.0 != seed) {
-            cache = Some((seed, run_tree(&st.body, &st, code, lanes, seed, cap)));
+            cache = Some((seed, run_tree_in(&st.body, &st, code, lanes, group, seed, cap)));
         }
         cache.as_ref().unwrap().1[l as usize].clone()
     })?;
+    st.caps.seeds_compared = n;
+    st.caps.seeds_capped = capped;
+    // A check that compared nothing proves nothing.
+    if n == 0 && seeds > 0 {
+        return Err(format!("refused: no seed compared: all {capped} wave runs reached the 60,000-step cap (at 0x0)"));
+    }
     Ok((st, n))
+}
+
+fn run_count(nodes: &[super::tree::Node]) -> u32 {
+    use super::tree::Node;
+    nodes
+        .iter()
+        .map(|n| match n {
+            Node::Code(v) => v.iter().filter(|x| x.1 == Act::Run).count() as u32,
+            Node::If { then, els, .. } => run_count(then) + run_count(els),
+            Node::Block(b) | Node::Loop(b) => run_count(b),
+            _ => 0,
+        })
+        .sum()
 }
 
 /// The structured form alone (no check).
@@ -485,6 +523,7 @@ pub fn structured_with(code: &[Inst], w64: bool, mut merge: std::collections::Ha
     // Where keeping active and inactive threads apart makes a cycle with two entries, decide
     // activity at run time there instead (predicated), until the graph is reducible.
     let mut rounds = 0;
+    let mut cut = 0;
     let st = loop {
         rounds += 1;
         let g = super::thread::build_merged(code, w64, &merge).map_err(|(w, at)| format!("refused: {w} (at {at:#x})"))?;
@@ -502,6 +541,7 @@ pub fn structured_with(code: &[Inst], w64: bool, mut merge: std::collections::Ha
         let asks = g.wave_votes.iter().map(|x| x.0).chain(g.mask_data.iter().map(|x| x.0)).chain(g.wave_any_at.iter().copied());
         let split: std::collections::BTreeSet<usize> = asks.filter(|k| !merge.contains(k) && acts.get(k).is_some_and(|v| v.len() > 1)).collect();
         if !split.is_empty() {
+            cut += g.skip_searches_cut;
             if rounds > 8 {
                 merge.extend(0..code.len());
             } else {
@@ -510,11 +550,16 @@ pub fn structured_with(code: &[Inst], w64: bool, mut merge: std::collections::Ha
             continue;
         }
         match super::tree::structure(&g) {
-            Ok(t) => break super::Structured { body: t, lane_scc: g.lane_scc, wave_scc: g.wave_scc, wave_any_at: g.wave_any_at, wave_votes: g.wave_votes, mask_data: g.mask_data },
+            Ok(t) => {
+                let all_run = merge.len() >= code.len();
+                let caps = super::Caps { rounds, all_run, skip_searches_cut: cut + g.skip_searches_cut, run_instructions: run_count(&t), ..Default::default() };
+                break super::Structured { body: t, lane_scc: g.lane_scc, wave_scc: g.wave_scc, wave_any_at: g.wave_any_at, wave_votes: g.wave_votes, mask_data: g.mask_data, caps };
+            }
             Err(cycle) => {
+                cut += g.skip_searches_cut;
                 let before = merge.len();
                 if rounds > 4 {
-                    // Past a few rounds: every instruction predicated (the console's own flow).
+                    // Past a few rounds: every instruction predicated (every thread's activity decided at run time).
                     merge.extend(0..code.len());
                 } else {
                     for n in cycle {

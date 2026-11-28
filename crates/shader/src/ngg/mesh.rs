@@ -1,0 +1,185 @@
+//! Lane G: the mesh stage's pieces of the lifter (a child module of `lift`, on the lifter's own
+//! context; `lift.rs` calls in from one line per site). The group-level work (barriers, lane
+//! reads and wave tests over the console's 64-lane waves, LDS) is `ngg::group`; this is where
+//! the lifter meets it.
+
+use super::*;
+use crate::ngg::group;
+use crate::structure::{Node, Test};
+
+/// The tree, cut at the group-level points and emitted one segment at a time, each point at
+/// the top level of the entry.
+pub(super) fn tree(c: &mut Ctx, code: &[Inst], body: &[Node], frames: &mut Vec<Frame>, weights_ok: bool, conds: &BTreeMap<usize, BTreeSet<u32>>) -> Result<(), String> {
+    let segs = group::cut(code, body)?;
+    c.gl = group::Lift::new(code, &segs, c.ngg.as_ref().map_or(128, |s| s.threads));
+    c.pre.push_str(&group::clear(&segs, "gi"));
+    c.pre.push_str(&group::locals(&segs));
+    for k in c.gl.rep.clone() {
+        writeln!(c.pre, "    bool u{k}_ = false;").unwrap();
+    }
+    for f in group::flags(&segs) {
+        writeln!(c.pre, "    bool t{f}_{} = false;", group::FLAG).unwrap();
+    }
+    // s3 at launch: the wave's index in the group at bits 27:24 (guide 3.12.2, page 24); its
+    // other fields are refused where read (`launch_s3`). v5: the group's first thread number,
+    // group x 128 (lane B, inferred).
+    writeln!(c.pre, "    s3 = (gi >> 6u) << 24u;\n    v5 = gid.x * 128u;").unwrap();
+    c.written_s.insert(3);
+    c.written_v.insert(5);
+    c.max_s = c.max_s.max(3);
+    c.max_v = c.max_v.max(5);
+    for (seg, p) in &segs {
+        tnodes(c, code, seg, frames, NGG, weights_ok, conds)?;
+        let seen = std::mem::take(&mut c.gl.seen);
+        c.gl.settled.extend(seen);
+        if let Some(p) = p {
+            if c.depth != 0 {
+                return refuse("a group-level point below the top level");
+            }
+            let written = c.written_v.clone();
+            let t = group::point(p, "gi", "act_", &mut |v| written.contains(&v).then(|| format!("v{v}")), &mut |t| test(t));
+            c.body.push_str(&t);
+        }
+    }
+    Ok(())
+}
+
+/// A test as a point renders it (a cut uniform test by its kept answer).
+fn test(t: &Test) -> String {
+    match t {
+        Test::Lane(k) => format!("t{}_{}", k.at, k.reg),
+        Test::Uniform(k) => format!("u{k}_"),
+        Test::Wave(k) => group::wave_answer(k.at, k.reg, "gi"),
+    }
+}
+
+/// A Code entry past the last instruction sets one of the cut's flags: Ok(true).
+pub(super) fn flag(c: &mut Ctx, code: &[Inst], k: usize) -> bool {
+    if k < code.len() {
+        return false;
+    }
+    writeln!(c.body, "    t{k}_{} = true;", group::FLAG).unwrap();
+    true
+}
+
+/// A uniform test: a kept answer in later segments; where a cut test first stands, the answer
+/// is kept as it is evaluated. `e` computes it (scc checks included).
+pub(super) fn uniform(c: &mut Ctx, k: usize, e: &mut dyn FnMut(&mut Ctx) -> Result<String, String>) -> Result<String, String> {
+    if c.gl.settled.contains(&k) {
+        return Ok(format!("u{k}_"));
+    }
+    let x = e(c)?;
+    if !c.gl.rep.contains(&k) {
+        return Ok(x);
+    }
+    writeln!(c.body, "    u{k}_ = {x};").unwrap();
+    c.gl.seen.insert(k);
+    Ok(format!("u{k}_"))
+}
+
+/// A wave test's answer: the console wave's vote.
+pub(super) fn wave(at: usize, reg: u32) -> String {
+    group::wave_answer(at, reg, "gi")
+}
+
+/// Before an instruction in tree mode. Ok(true): handled here. Launch s3 reads are checked;
+/// a lane read writes its SGPR whatever exec holds (guide 12.8, 12.12): every thread takes it.
+pub(super) fn inst(c: &mut Ctx, i: &Inst, stage: u32, weights_ok: bool) -> Result<bool, String> {
+    launch_s3(c, i)?;
+    if matches!(i.name(), Some("v_readfirstlane_b32" | "v_readlane_b32")) {
+        step(c, i, stage, weights_ok)?;
+        return Ok(true);
+    }
+    if i.name() == Some("s_barrier") {
+        return refuse("s_barrier outside the group cut");
+    }
+    Ok(false)
+}
+
+/// Launch s3 holds only the wave index (bits 27:24) here; any read of it other than
+/// `s_and_b32 s3, 0x0f000000` or `s_bfe_u32 s3, offset 24 width 4` is refused by name.
+fn launch_s3(c: &Ctx, i: &Inst) -> Result<(), String> {
+    if !c.gl.s3_launch.contains(&c.cur) {
+        return Ok(());
+    }
+    let name = i.name().unwrap_or("");
+    let lit = i.lit.unwrap_or(0);
+    let other = if i.enc == Enc::Sop2 { if i.f(7, 0) == 3 { i.f(15, 8) } else { i.f(7, 0) } } else { 0 };
+    let ok = other == 255 && (name == "s_and_b32" && lit == 0x0f00_0000 || name == "s_bfe_u32" && lit == 0x0004_0018);
+    if ok { Ok(()) } else { refuse(format!("{name} reads launch s3 beyond the wave index")) }
+}
+
+/// Vector instructions that ask the console wave. Ok(true): handled.
+pub(super) fn valu(c: &mut Ctx, i: &Inst) -> Result<bool, String> {
+    let name = i.name().unwrap_or("");
+    if i.ext != Ext::None {
+        return Ok(false);
+    }
+    // The console wave is 64 lanes over two PC waves: a lane read's value comes through the
+    // group cut's storage, from the lane a known exec names or the read's ballot.
+    if matches!(name, "v_readfirstlane_b32" | "v_readlane_b32") {
+        let (d, lane) = if name == "v_readfirstlane_b32" {
+            let d = if i.enc == Enc::Vop1 { i.f(24, 17) } else { i.f(7, 0) };
+            let l = c.gl.first.get(&c.cur).cloned().unwrap_or_else(|| Err("v_readfirstlane_b32 not found".into()))?;
+            (d, l)
+        } else {
+            if i.f(15, 8) != 0 || i.f(63, 59) != 0 {
+                return refuse(format!("{name} with modifiers"));
+            }
+            (i.f(7, 0), c.src(i.f(49, 41), i.lit)?)
+        };
+        if d > 105 {
+            return refuse(format!("{name} into s{d}"));
+        }
+        clobber(c, d)?;
+        c.written_s.insert(d);
+        c.max_s = c.max_s.max(d);
+        writeln!(c.body, "    s{d} = {};", group::read_lane(c.cur, "gi", &lane)).unwrap();
+        return Ok(true);
+    }
+    // V_MBCNT_LO/HI_U32_B32 (guide 12.12, page 183): S1 plus the bits of S0 below this thread's
+    // position in the wave, low or high half of the 64-bit thread mask; the position is the
+    // group index mod 64 (inferred). S0 as data (a mask register as S0 is refused by c.src).
+    if matches!(name, "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32") && i.enc == Enc::Vop3 {
+        if i.f(15, 8) != 0 || i.f(63, 59) != 0 {
+            return refuse(format!("{name} with modifiers"));
+        }
+        let (dst, s0, s1) = (i.f(7, 0), i.f(40, 32), i.f(49, 41));
+        let (m, a) = (c.src(s0, i.lit)?, c.src(s1, i.lit)?);
+        let below = if name.ends_with("lo_u32_b32") {
+            "((gi & 63u) >= 32u ? 0xffffffffu : ((1u << (gi & 63u)) - 1u))"
+        } else {
+            "((gi & 63u) <= 32u ? 0u : ((1u << ((gi & 63u) - 32u)) - 1u))"
+        };
+        let d = c.vdst(dst);
+        writeln!(c.body, "    {d} = {a} + countbits({m} & {below});").unwrap();
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// A 64-lane mask from an inline integer 1..64 (zero above bit 31): this thread's bit, its
+/// console lane being its group index mod 64 (inferred).
+pub(super) fn mask_const(code: u32) -> Option<String> {
+    (129..=192).contains(&code).then(|| format!("((gi & 63u) < 32u && ((({}u) >> (gi & 63u)) & 1u) != 0u)", code - 128))
+}
+
+/// LDS instructions.
+pub(super) fn ds(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    let (t, w) = group::lds(i, &mut |v| c.src(256 + v, None))?;
+    if let Some(w) = w {
+        c.written_v.insert(w);
+        c.max_v = c.max_v.max(w);
+    }
+    c.gl.lds = true;
+    c.body.push_str(&t);
+    Ok(())
+}
+
+/// Declarations before the entry.
+pub(super) fn decls(c: &Ctx, h: &mut String) {
+    h.push_str(&c.gl.decl);
+    if c.gl.lds {
+        writeln!(h, "groupshared uint ngg_lds[{}];", group::LDS_DWORDS).unwrap();
+    }
+}

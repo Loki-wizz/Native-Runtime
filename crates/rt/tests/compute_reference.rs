@@ -1,0 +1,212 @@
+//! The compute check (lane E): the game's compute programs through the reference executor's
+//! thread group (`shader::reference::group`), one whole group from the same inputs the HLSL side
+//! gets. This first part answers which programs the group runner executes to their end; the
+//! compare against the converted HLSL on the software renderer builds on it.
+//!
+//! Inputs, from the program's own layout and root signature (lane F's pixel check builds the
+//! same, `reference.rs`): each user table a 64 KiB table whose bindings are descriptors over
+//! their own pattern buffers (64 KiB each; images 2D RGBA32F, linear; writable buffers zeroed); root
+//! descriptors' addresses and root constants (small integers: they index heaps) in their user
+//! registers; heap pointers after them over unbound (all-zero) descriptors.
+
+use shader::reference::{group, Memory};
+use shader::rootsig::Param;
+use std::collections::{BTreeMap, HashMap};
+
+const SIZE: usize = 1 << 16;
+const TEX: u64 = 16;
+
+fn pattern(n: usize, bytes: usize) -> Vec<u8> {
+    (0..bytes / 4).flat_map(|k| (((n * 64 + k % 61) as f32 * 0.25 + 1.0) * 1.1).fract().to_bits().to_le_bytes()).collect()
+}
+
+/// The scene set's programs of `stage` ("compute", "mesh"): their program keys.
+fn scene(stage: &str) -> Vec<String> {
+    let path = std::env::var_os("VICTORY_SCENE_PROGRAMS").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../scratch/port/scene-programs.tsv"));
+    let Ok(t) = std::fs::read_to_string(&path) else { return vec![] };
+    t.lines().skip(1).filter_map(|l| {
+        let f: Vec<&str> = l.split('\t').collect();
+        (f.get(2) == Some(&stage)).then(|| f[1].to_string())
+    }).collect()
+}
+
+/// Each program's lift environment from its container, as lane F's check builds it.
+fn envs() -> HashMap<String, shader::lift::Env> {
+    let dir = host::paths::cache_dir().join("shader");
+    let sites = shader::pack::Sites::load(&host::paths::sites_dir().join("shader.pack.txt")).unwrap();
+    let tag = sites.get("priv_tag").unwrap() as u16;
+    let mut out = HashMap::new();
+    for l in std::fs::read_to_string(dir.join("index.tsv")).unwrap().lines().skip(1) {
+        let f: Vec<&str> = l.split('\t').collect();
+        let Ok(d) = std::fs::read(dir.join("containers").join(format!("{}.dxbc", f[6]))) else { continue };
+        out.insert(f[0].to_string(), shader::lift::Env::from_container(&d, tag));
+    }
+    out
+}
+
+/// The dispatch blob's words: (wave lanes, COMPUTE_PGM_RSRC2). Word 4 bit 20 is wave32 (lane
+/// H's census), word 6 RSRC2 (X-587).
+fn blob(p: &shader::store::Program) -> Option<(u32, u32)> {
+    let b = p.extra.first().filter(|b| b.len() >= 28)?;
+    let w = |k: usize| u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
+    Some((if w(4) >> 20 & 1 == 1 { 32 } else { 64 }, w(6)))
+}
+
+/// The console side's user registers and memory.
+fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize) -> Result<(Vec<u32>, Memory), String> {
+    let mut mem = Memory::default();
+    let mut user = vec![0u32; n_user];
+    let set = |user: &mut Vec<u32>, r: usize, v: u32| -> Result<(), String> {
+        *user.get_mut(r).ok_or_else(|| format!("user register s{r} past the {n_user} the program takes"))? = v;
+        Ok(())
+    };
+    // s0..s3 are named by no layout record: a mapped zero page behind each pair.
+    mem.map(0x3000_0000, vec![0; SIZE]);
+    for r in 0..4.min(n_user) {
+        set(&mut user, r, if r % 2 == 0 { 0x3000_0000 } else { 0 })?;
+    }
+    let Some(rs) = &env.rootsig else { return Ok((user, mem)) };
+    let base = shader::layout::table_base(p.stage).ok_or("no table base for the stage")? as usize;
+    let lay = shader::layout::parse(&p.layout);
+    let at = |n: usize| 0x10_0000u64 * (n as u64 + 1);
+    let mut bufs = 0usize;
+    // Root constants: small integers.
+    for &(reg, idx) in &lay.constants {
+        let Some(Param::Constants { num, .. }) = rs.params.get(idx as usize) else { continue };
+        let off: u32 = rs.params[..idx as usize].iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 }).sum();
+        for j in 0..*num as usize {
+            set(&mut user, base + off as usize + j, 1 + (j as u32 * 37 + reg * 11) % 61)?;
+        }
+    }
+    // Root descriptors: a buffer's address in two user registers.
+    for (k, x) in rs.params.iter().enumerate() {
+        if matches!(x, Param::Srv { .. } | Param::Uav { .. }) {
+            let off: u32 = rs.params[..k].iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 }).sum();
+            let n = bufs;
+            bufs += 1;
+            mem.map(at(n), if matches!(x, Param::Uav { .. }) { vec![0; SIZE] } else { pattern(n, SIZE) });
+            set(&mut user, base + off as usize, at(n) as u32)?;
+            set(&mut user, base + off as usize + 1, (at(n) >> 32) as u32)?;
+        }
+    }
+    // Tables: descriptors over their own buffers.
+    let tables: Vec<usize> = rs.params.iter().enumerate().filter(|(_, x)| matches!(x, Param::Table { .. })).map(|(k, _)| k).collect();
+    let mut bytes = vec![vec![0u8; SIZE]; tables.len()];
+    for b in &lay.bindings {
+        let Some(t) = bytes.get_mut(b.table as usize) else { continue };
+        let o = 4 * b.dword as usize;
+        let n = bufs;
+        bufs += 1;
+        let d: Vec<u32> = if b.dwords >= 8 {
+            // A 2D image: T# base / 256, format 77 (32_32_32_32 float), TEX x TEX, dst_sel XYZW,
+            // linear (as lane F's check).
+            mem.map(at(n), pattern(n, 16 * (TEX * TEX) as usize));
+            let (b8, m) = (at(n) >> 8, TEX - 1);
+            let q0 = b8 | 77 << 52 | (m & 3) << 62;
+            let q1 = m >> 2 | m << 14 | (4 | 5 << 3 | 6 << 6 | 7 << 9) << 32;
+            vec![q0 as u32, (q0 >> 32) as u32, q1 as u32, (q1 >> 32) as u32, 0, 0, 0, 0]
+        } else {
+            mem.map(at(n), if b.kind == 0x303 { vec![0; SIZE] } else { pattern(n, SIZE) });
+            vec![at(n) as u32, (at(n) >> 32) as u32 & 0xffff, SIZE as u32, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 3 << 28]
+        };
+        for (k, x) in d.iter().enumerate() {
+            if o + 4 * k + 4 <= t.len() {
+                t[o + 4 * k..o + 4 * k + 4].copy_from_slice(&x.to_le_bytes());
+            }
+        }
+    }
+    for (t, (&k, b)) in tables.iter().zip(bytes).enumerate() {
+        let off: u32 = rs.params[..k].iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 }).sum();
+        let a = 0x1000_0000 + 0x1_0000 * t as u64;
+        mem.map(a, b);
+        set(&mut user, base + off as usize, a as u32)?;
+    }
+    // Heap pointers after the parameters: the view heap, then the sampler heap (as the
+    // layout places them), over zeroed (unbound) descriptors.
+    let mut r = base + rs.params.iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num as usize, _ => 2 }).sum::<usize>();
+    for (flag, a) in [(0x400, 0x2000_0000u64), (0x800, 0x2800_0000)] {
+        if rs.flags & flag != 0 {
+            mem.map(a, vec![0; 1 << 20]);
+            set(&mut user, r, a as u32)?;
+            r += 1;
+        }
+    }
+    Ok((user, mem))
+}
+
+/// The reason of a refusal without its addresses and numbers, for the tally.
+fn reason(e: &str) -> String {
+    let e = e.split_once(": ").map_or(e, |x| x.1);
+    let e = e.split_once(" at 0x").map_or(e.to_string(), |(a, b)| format!("{a} at{}", b.split_once(':').map_or(String::new(), |x| format!(":{}", x.1))));
+    e.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect::<String>().split("0x").next().unwrap().trim().to_string()
+}
+
+/// How many of the scene set's compute programs the group runner executes to their end (one
+/// group, the inputs above), and why the others stop. Prints the tally; asserts only that the
+/// set was read.
+#[test]
+fn the_group_runner_executes_the_scene_sets_compute_programs() {
+    let keys = scene("compute");
+    if keys.is_empty() || !shader::programs_dir().is_dir() {
+        eprintln!("SKIPPED: no scene-programs.tsv or no extracted programs");
+        return;
+    }
+    let envs = envs();
+    let (mut ran, mut why): (Vec<String>, BTreeMap<String, Vec<String>>) = (vec![], BTreeMap::new());
+    let only: Option<usize> = std::env::var("VICTORY_COMPUTE_LIMIT").ok().and_then(|v| v.parse().ok());
+    // One program, told in full (its refusal and the user registers it was given).
+    let one = std::env::var("VICTORY_COMPUTE_KEY").ok();
+    for key in keys.iter().filter(|k| one.as_ref().is_none_or(|o| o == *k)).take(only.unwrap_or(usize::MAX)) {
+        let mut no = |r: String| why.entry(r).or_default().push(key.clone());
+        let Ok(b) = std::fs::read(shader::programs_dir().join(format!("{key}.prog"))) else { no("no extracted program".into()); continue };
+        let p = shader::store::Program::from_bytes(&b).unwrap();
+        let Some((lanes, rsrc2)) = blob(&p) else { no("no dispatch blob".into()); continue };
+        let Some(env) = envs.get(key) else { no("no container".into()); continue };
+        let Some(nt) = env.numthreads else { no("no thread-group size".into()); continue };
+        let code = match shader::isa::decode(&p.code) {
+            Ok(c) => c,
+            Err(e) => { no(format!("decode: {e:?}")); continue }
+        };
+        let (user, mem) = match inputs(&p, env, (rsrc2 >> 1 & 31) as usize) {
+            Ok(x) => x,
+            Err(e) => { no(format!("inputs: {e}")); continue }
+        };
+        let waves = match group::compute_waves(rsrc2, lanes, nt, [0; 3], &user) {
+            Ok(w) => w,
+            Err(e) => { no(format!("launch: {e}")); continue }
+        };
+        let lds = (rsrc2 >> 15 & 0x1ff) as usize * 512;
+        if one.is_some() {
+            eprintln!("{key}: wave {lanes}, rsrc2 {rsrc2:#x}, threads {nt:?}, lds {lds}, user {:x?}", user);
+        }
+        match group::run_group(&code, waves, lds, mem, 2_000_000) {
+            Ok(_) => ran.push(key.clone()),
+            Err(e) => {
+                if one.is_some() {
+                    eprintln!("{key}: {e}");
+                }
+                no(reason(&e))
+            }
+        }
+    }
+    let total = ran.len() + why.values().map(Vec::len).sum::<usize>();
+    eprintln!("compute: {} of {total} executed to their end", ran.len());
+    let mut v: Vec<_> = why.iter().collect();
+    v.sort_by_key(|(_, k)| std::cmp::Reverse(k.len()));
+    for (r, k) in v.iter().take(40) {
+        eprintln!("  {:5}  {r}  (e.g. {})", k.len(), k[0]);
+    }
+    if let Ok(out) = std::env::var("VICTORY_COMPUTE_TSV") {
+        let mut s = String::from("key\tresult\n");
+        for k in &ran {
+            s += &format!("{k}\texecuted\n");
+        }
+        for (r, ks) in &why {
+            for k in ks {
+                s += &format!("{k}\t{r}\n");
+            }
+        }
+        std::fs::write(out, s).unwrap();
+    }
+    assert!(total > 0);
+}

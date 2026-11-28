@@ -221,6 +221,81 @@ impl Update {
     }
 }
 
+// The owner's earlier saves: the old layer kept them as <title>\saves\<user>\<config id>\
+// <name>~<hash>\v<N>\{manifest, 0, 1, ...}. The manifest is strings with a u32 length before
+// each (the container's name, its display name, then each blob's name), blob i is file i, and
+// the highest version with a readable manifest is the save. They are read once into this
+// layout at the first open that finds it empty, and are never changed, moved or deleted.
+
+/// Written when the import has run: it never runs again (even if every save is deleted later).
+const IMPORTED: &str = ".imported";
+static IMPORTS: host::Counter = host::Counter::new("sys: earlier game saves copied into the PC layout (once)");
+
+/// The old layer's folder for this title, user and config id (`VICTORY_IMPORT_SAVES` overrides).
+fn old_saves(config: &str) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("VICTORY_IMPORT_SAVES") {
+        return Some(PathBuf::from(p));
+    }
+    let title = crate::runtime::title()?;
+    let data = host::paths::storage_dir().parent()?.join("data");
+    Some(data.join(format!("{title:08X}")).join("saves").join("0009000000000001").join(config.to_ascii_lowercase()))
+}
+
+fn old_manifest(bytes: &[u8]) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (len, tail) = rest.split_first_chunk::<4>()?;
+        let len = u32::from_le_bytes(*len) as usize;
+        out.push(String::from_utf8(tail.get(..len)?.to_vec()).ok()?);
+        rest = &tail[len..];
+    }
+    (out.len() >= 2).then_some(out)
+}
+
+/// One old container: (name, display name, [(blob name, its file)]), from its newest readable
+/// version.
+fn old_container(dir: &Path) -> Option<(String, String, Vec<(String, PathBuf)>)> {
+    let mut versions: Vec<u64> = std::fs::read_dir(dir).ok()?.flatten().filter_map(|e| e.file_name().to_str()?.strip_prefix('v')?.parse().ok()).collect();
+    versions.sort_unstable_by(|a, b| b.cmp(a));
+    versions.into_iter().find_map(|n| {
+        let v = dir.join(format!("v{n}"));
+        let mut names = old_manifest(&std::fs::read(v.join("manifest")).ok()?)?;
+        let blobs = names.split_off(2);
+        let files = blobs.into_iter().enumerate().map(|(i, b)| (b, v.join(i.to_string()))).collect();
+        Some((names[0].clone(), names[1].clone(), files))
+    })
+}
+
+/// Copy the old saves at `from` into `root` if `root` has never been imported into and holds
+/// no container. Each container is written to a staging folder, then renamed into place.
+/// Returns how many were copied.
+fn import(root: &Path, from: &Path) -> std::io::Result<usize> {
+    let marker = root.join(IMPORTED);
+    let empty = !marker.exists() && !std::fs::read_dir(root)?.flatten().any(|e| e.path().is_dir());
+    if !empty || !from.is_dir() {
+        return Ok(0);
+    }
+    let mut n = 0;
+    for e in std::fs::read_dir(from)?.flatten() {
+        let Some((name, display, blobs)) = old_container(&e.path()) else {
+            host::log!("sys: an earlier save at {} has no readable version: not copied", e.path().display());
+            continue;
+        };
+        let stage = root.join(format!("{}.new", encode(&name)));
+        let _ = std::fs::remove_dir_all(&stage);
+        std::fs::create_dir_all(&stage)?;
+        for (b, file) in &blobs {
+            std::fs::copy(file, stage.join(encode(b)))?;
+        }
+        std::fs::write(stage.join(DISPLAY), &display)?;
+        std::fs::rename(&stage, root.join(encode(&name)))?;
+        n += 1;
+    }
+    std::fs::write(&marker, format!("copied {n} containers from {}\n", from.display()))?;
+    Ok(n)
+}
+
 static INIT: u8 = 0;
 static QUOTA_ID: u8 = 0;
 static DELETE: u8 = 0;
@@ -237,7 +312,21 @@ pub(crate) unsafe extern "system" fn initialize_async(_this: usize, _user: usize
             0x8000_4005u32 as i32
         }
     };
-    host::log!("sys: game saves ({}) are in {}", text(config).unwrap_or_default(), root.display());
+    let config = text(config).unwrap_or_default();
+    host::log!("sys: game saves ({config}) are in {}", root.display());
+    if hr == S_OK {
+        if let Some(from) = old_saves(&config) {
+            let _g = SAVES.lock().unwrap();
+            match import(&root, &from) {
+                Ok(0) => {}
+                Ok(n) => {
+                    IMPORTS.hit();
+                    host::log!("sys: {n} earlier game saves copied from {} to {} (once; the originals are left as they are)", from.display(), root.display());
+                }
+                Err(e) => host::log!("sys: copying the earlier game saves from {} failed: {e}", from.display()),
+            }
+        }
+    }
     asyncs::finish(block, &INIT, hr, give(Provider { root }).to_le_bytes().to_vec())
 }
 // Slot 5: XGameSaveInitializeProviderResult(block, out provider).
@@ -437,10 +526,66 @@ mod tests {
     }
 
     static SEEN: Mutex<Vec<(String, String, u32)>> = Mutex::new(Vec::new());
+    /// The tests that list containers share SEEN.
+    static LISTING: Mutex<()> = Mutex::new(());
     unsafe extern "system" fn note_container(i: *const ContainerInfo, _: *mut c_void) -> bool {
         let i = &*i;
         SEEN.lock().unwrap().push((text(i.name).unwrap(), text(i.display_name).unwrap(), i.blob_count));
         true
+    }
+
+    /// The owner's real saves (the Chapter 1 save, the measuring point), copied once into a
+    /// scratch layout and read back through the answers the game calls: the container list,
+    /// and the header blob. The originals are compared before and after. Skipped (said so)
+    /// where the saves are not on this machine.
+    #[test]
+    fn the_chapter_one_save_imports_and_lists() {
+        let _one = LISTING.lock().unwrap_or_else(|e| e.into_inner());
+        let from = PathBuf::from(r"C:\Claude\Victory 30FPS Playable\run\data\7952987A\saves\0009000000000001\00000000-0000-0000-0000-00007952987a");
+        if !from.is_dir() {
+            println!("skipped: no earlier saves at {}", from.display());
+            return;
+        }
+        let snapshot = |d: &Path| -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+            let mut v = Vec::new();
+            for c in std::fs::read_dir(d).unwrap().flatten() {
+                for ver in std::fs::read_dir(c.path()).unwrap().flatten() {
+                    for f in std::fs::read_dir(ver.path()).unwrap().flatten() {
+                        let m = f.metadata().unwrap();
+                        v.push((f.path(), m.len(), m.modified().unwrap()));
+                    }
+                }
+            }
+            v.sort();
+            v
+        };
+        let before = snapshot(&from);
+        let root = std::env::temp_dir().join(format!("victory-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(import(&root, &from).unwrap() >= 1);
+        assert_eq!(import(&root, &from).unwrap(), 0, "never twice");
+        unsafe {
+            let p = give(Provider { root: root.clone() });
+            SEEN.lock().unwrap().clear();
+            assert_eq!(enumerate_containers(0, p, std::ptr::null_mut(), Some(note_container)), S_OK);
+            let seen = SEEN.lock().unwrap().clone();
+            println!("containers: {seen:?}");
+            assert!(seen.iter().any(|c| c.0 == "SARC0001" && c.2 == 2), "the Chapter 1 save, with its two blobs");
+            let mut c = 0;
+            let name = CString::new("SARC0001").unwrap();
+            assert_eq!(create_container(0, p, name.as_ptr(), &mut c), S_OK);
+            let h = CString::new("Save Game Header").unwrap();
+            let list = [h.as_ptr()];
+            let (mut cnt, mut out) = (1u32, vec![0u8; 4096]);
+            assert_eq!(read_blobs(0, c, list.as_ptr(), &mut cnt, out.len(), out.as_mut_ptr()), S_OK);
+            let size = *(out.as_ptr().add(8) as *const u32);
+            assert_eq!(size as u64, std::fs::metadata(from.join(r"SARC0001~f3a9b5e1a0576e49\v1\1")).unwrap().len(), "the header's bytes");
+            close_container(0, c);
+            close_provider(0, p);
+        }
+        assert_eq!(snapshot(&from), before, "the originals are untouched");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -452,6 +597,7 @@ mod tests {
 
     #[test]
     fn a_save_is_written_read_and_deleted() {
+        let _one = LISTING.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let root = std::env::temp_dir().join(format!("victory-saves-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
@@ -470,6 +616,7 @@ mod tests {
             assert_eq!(submit_async(0, u, blk), S_OK);
             assert_eq!(submit_result(0, blk), S_OK);
             close_update(0, u);
+            SEEN.lock().unwrap().clear();
             assert_eq!(enumerate_containers(0, p, std::ptr::null_mut(), Some(note_container)), S_OK);
             assert_eq!(*SEEN.lock().unwrap(), vec![("Slot 1".to_string(), "Chapter 1".to_string(), 2)]);
             // Read all, asynchronously, into a buffer the size the result asks for.

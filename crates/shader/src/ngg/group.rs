@@ -28,8 +28,11 @@ use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
-    /// Before `v_readfirstlane_b32` / `v_readlane_b32` at `at`: publish VGPR `src`.
-    Read { at: usize, src: u32 },
+    /// Before `v_readfirstlane_b32` / `v_readlane_b32` at `at`: publish VGPR `src`. `paths`:
+    /// the tests (and sides) that lead to the read, one list per copy of it; with `ballot`
+    /// (a first-lane read whose exec is not known at lift time) the threads on a path that are
+    /// active also publish their bit, and the first one set is the lane read.
+    Read { at: usize, src: u32, paths: Vec<Vec<(Test, bool)>>, ballot: bool },
     /// After instruction `at`: publish this thread's bit of `reg` (its copy `t{at}_{reg}`).
     Vote { at: usize, reg: u32 },
 }
@@ -56,9 +59,15 @@ fn lane_read(i: &Inst) -> Option<u32> {
     }
 }
 
+/// The register number of our own flags: `Test::Lane(Cond { reg: FLAG, at })` reads flag `at`
+/// (`t{at}_{FLAG}` in the lifter), and a `Code` entry whose index is `at` (past the program's
+/// last instruction) sets it.
+pub const FLAG: u32 = 4096;
+
 /// Drop jumps that change nothing (a break or end in tail position of what it leaves), then
-/// flatten blocks no jump leaves.
-pub fn simplify(body: &[Node]) -> Vec<Node> {
+/// flatten blocks no jump leaves. `base`: the program's instruction count (flags are numbered
+/// from it).
+pub fn simplify(body: &[Node], base: usize) -> Vec<Node> {
     // `tail`: the break depths that are no-ops at the end of this list; `end`: whether `End`
     // there is a no-op (the program's own end: the lifter falls through to the epilogue).
     fn strip(ns: &[Node], tail: &BTreeSet<u32>, end: bool) -> Vec<Node> {
@@ -121,6 +130,11 @@ pub fn simplify(body: &[Node]) -> Vec<Node> {
         for (i, x) in ns.iter().enumerate() {
             match x {
                 Node::Break(0) => return Some(out),
+                // Leaving further out: what follows here, and `k`, never runs.
+                Node::Break(_) | Node::Continue(_) | Node::End => {
+                    out.extend(lower(std::slice::from_ref(x), 0));
+                    return Some(out);
+                }
                 Node::If { test, then, els } if breaks_here(then) || breaks_here(els) => {
                     // The arms and the rest of this list are at the block's own level: each arm
                     // goes on with the rest, then with `k` (already placed).
@@ -142,23 +156,62 @@ pub fn simplify(body: &[Node]) -> Vec<Node> {
         out.extend(k.iter().cloned());
         Some(out)
     }
-    fn flatten(ns: Vec<Node>) -> Vec<Node> {
+    // The same without copies: a break sets the block's flag `f`, and what follows anything
+    // that may break runs under `if (!f)`: `if (c) { a; break; } y;` becomes
+    // `if (c) { a; f = true; } if (!f) { y; }`. Linear in size; for blocks outside loops (the
+    // flag starts false once).
+    fn guard(ns: &[Node], f: usize) -> Option<Vec<Node>> {
+        let mut out = Vec::new();
+        for (i, x) in ns.iter().enumerate() {
+            match x {
+                Node::Break(0) => {
+                    out.push(Node::Code(vec![(f, crate::structure::Act::On)]));
+                    return Some(out);
+                }
+                Node::Break(_) | Node::Continue(_) | Node::End => {
+                    out.extend(lower(std::slice::from_ref(x), 0));
+                    return Some(out);
+                }
+                Node::If { test, then, els } if breaks_here(then) || breaks_here(els) => {
+                    out.push(Node::If { test: *test, then: guard(then, f)?, els: guard(els, f)? });
+                    let rest = guard(&ns[i + 1..], f)?;
+                    if !rest.is_empty() {
+                        out.push(Node::If { test: Test::Lane(crate::structure::Cond { reg: FLAG, at: f }), then: Vec::new(), els: rest });
+                    }
+                    return Some(out);
+                }
+                o => {
+                    if targets(std::slice::from_ref(o), 0) {
+                        return None;
+                    }
+                    out.extend(lower(std::slice::from_ref(o), 0));
+                }
+            }
+        }
+        Some(out)
+    }
+    fn flatten(ns: Vec<Node>, next: &mut usize, in_loop: bool) -> Vec<Node> {
         let mut out = Vec::new();
         for x in ns {
             match x {
                 Node::Block(b) => {
-                    let b = flatten(b);
-                    let mut budget = 4096;
+                    let b = flatten(b, next, in_loop);
+                    // ponytail: copies first (they keep wave-index arms aligned at barriers),
+                    // flags past 256 copied nodes.
+                    let mut budget = 256;
                     if !targets(&b, 0) {
                         out.extend(lower(&b, 0));
                     } else if let Some(p) = place(&b, &[], &mut budget) {
-                        out.extend(flatten(p));
+                        out.extend(flatten(p, next, in_loop));
+                    } else if let Some(p) = (!in_loop).then(|| guard(&b, *next)).flatten() {
+                        *next += 1;
+                        out.extend(flatten(p, next, in_loop));
                     } else {
                         out.push(Node::Block(b));
                     }
                 }
-                Node::Loop(b) => out.push(Node::Loop(flatten(b))),
-                Node::If { test, then, els } => out.push(Node::If { test, then: flatten(then), els: flatten(els) }),
+                Node::Loop(b) => out.push(Node::Loop(flatten(b, next, true))),
+                Node::If { test, then, els } => out.push(Node::If { test, then: flatten(then, next, in_loop), els: flatten(els, next, in_loop) }),
                 Node::Code(v) => match out.last_mut() {
                     // Runs of code that flattening put side by side are one run.
                     Some(Node::Code(w)) => w.extend(v),
@@ -169,7 +222,34 @@ pub fn simplify(body: &[Node]) -> Vec<Node> {
         }
         out
     }
-    flatten(strip(body, &BTreeSet::new(), true))
+    let mut next = base;
+    flatten(strip(body, &BTreeSet::new(), true), &mut next, false)
+}
+
+/// The flags a cut program uses (to declare, false at the start).
+pub fn flags(segs: &Segments) -> BTreeSet<usize> {
+    fn walk(ns: &[Node], out: &mut BTreeSet<usize>) {
+        for n in ns {
+            match n {
+                Node::If { test, then, els } => {
+                    if let Test::Lane(c) = test {
+                        if c.reg == FLAG {
+                            out.insert(c.at);
+                        }
+                    }
+                    walk(then, out);
+                    walk(els, out);
+                }
+                Node::Block(b) | Node::Loop(b) => walk(b, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    for (ns, _) in segs {
+        walk(ns, &mut out);
+    }
+    out
 }
 
 /// A jump or end anywhere in `ns` that leaves `ns` (frames inside it may be left freely).
@@ -185,7 +265,7 @@ fn escapes(ns: &[Node], d: u32) -> bool {
 
 fn has_point(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>) -> bool {
     ns.iter().any(|x| match x {
-        Node::Code(v) => v.iter().any(|&(k, _)| name(&code[k]) == "s_barrier" || lane_read(&code[k]).is_some() || votes.iter().any(|&(a, _)| a == k)),
+        Node::Code(v) => v.iter().any(|&(k, _)| code.get(k).is_some_and(|i| name(i) == "s_barrier" || lane_read(i).is_some()) || votes.iter().any(|&(a, _)| a == k)),
         Node::If { then, els, .. } => has_point(then, code, votes) || has_point(els, code, votes),
         Node::Block(b) | Node::Loop(b) => has_point(b, code, votes),
         _ => false,
@@ -194,7 +274,7 @@ fn has_point(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>) -> bool
 
 /// Cut a (simplified) node list at its group-level points. `votes`: the (instruction,
 /// register) pairs some wave test reads.
-fn split(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>) -> Result<Segments, String> {
+fn split(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>, path: &[(Test, bool)]) -> Result<Segments, String> {
     let mut segs: Segments = vec![(Vec::new(), None)];
     let push = |segs: &mut Segments, n: Node| {
         let cur = &mut segs.last_mut().unwrap().0;
@@ -213,7 +293,10 @@ fn split(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>) -> Result<S
             Node::Code(v) => {
                 let mut run = Vec::new();
                 for &(k, act) in v {
-                    let i = &code[k];
+                    let Some(i) = code.get(k) else {
+                        run.push((k, act)); // one of our flags
+                        continue;
+                    };
                     if name(i) == "s_barrier" {
                         push(&mut segs, Node::Code(std::mem::take(&mut run)));
                         close(&mut segs, Point::Barrier);
@@ -224,7 +307,8 @@ fn split(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>) -> Result<S
                             return Err(format!("{} from a scalar source in a mesh program", name(i)));
                         }
                         push(&mut segs, Node::Code(std::mem::take(&mut run)));
-                        close(&mut segs, Point::Sync(vec![Op::Read { at: k, src: src - 256 }]));
+                        let ballot = name(i) == "v_readfirstlane_b32" && exec_at(code, k).is_none();
+                        close(&mut segs, Point::Sync(vec![Op::Read { at: k, src: src - 256, paths: vec![path.to_vec()], ballot }]));
                     }
                     run.push((k, act));
                     for &(a, reg) in votes.iter().filter(|v| v.0 == k) {
@@ -241,10 +325,13 @@ fn split(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>) -> Result<S
                     push(&mut segs, x.clone());
                     continue;
                 }
-                if matches!(test, Test::Wave(_)) {
+                // A voted wave test has one answer per console wave, kept in group-shared
+                // memory: it can be cut like a uniform test.
+                if matches!(test, Test::Wave(c) if !votes.contains(&(c.at, c.reg))) {
                     return Err("a group-level point inside a wave-level branch".into());
                 }
-                let (a, b) = (split(then, code, votes)?, split(els, code, votes)?);
+                let with = |side: bool| path.iter().copied().chain([(*test, side)]).collect::<Vec<_>>();
+                let (a, b) = (split(then, code, votes, &with(true))?, split(els, code, votes, &with(false))?);
                 if a.iter().chain(&b).any(|s| escapes(&s.0, 0)) {
                     return Err("a jump or end inside an if cut at a group-level point".into());
                 }
@@ -277,6 +364,19 @@ fn split(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>) -> Result<S
 
 /// Line up two arms' segments: console barriers one to one, our own syncs merged in order
 /// between them (the arm with fewer gets empty segments).
+/// Add an op to a sync's list; a read already there from another copy takes this copy's paths.
+fn merge_op(ops: &mut Vec<Op>, o: Op) {
+    if let Op::Read { at, paths, .. } = &o {
+        if let Some(Op::Read { paths: p, .. }) = ops.iter_mut().find(|x| matches!(x, Op::Read { at: a, .. } if a == at)) {
+            p.extend(paths.iter().cloned());
+            return;
+        }
+    }
+    if !ops.contains(&o) {
+        ops.push(o);
+    }
+}
+
 fn join(a: Segments, b: Segments) -> Result<Vec<(Vec<Node>, Vec<Node>, Option<Point>)>, String> {
     // Group each arm by console barriers: intervals of (segment, sync after it).
     fn intervals(s: Segments) -> Vec<Vec<(Vec<Node>, Option<Vec<Op>>)>> {
@@ -310,9 +410,7 @@ fn join(a: Segments, b: Segments) -> Result<Vec<(Vec<Node>, Vec<Node>, Option<Po
                 // The same instruction's point in both arms (a lane test's two copies) is one.
                 let mut ops = pa.unwrap_or_default();
                 for o in pb.unwrap_or_default() {
-                    if !ops.contains(&o) {
-                        ops.push(o);
-                    }
+                    merge_op(&mut ops, o);
                 }
                 Some(Point::Sync(ops))
             } else if j + 1 < n {
@@ -335,12 +433,68 @@ pub fn meets(code: &[Inst]) -> std::collections::HashSet<usize> {
 /// The program as segments between group-level points; wave tests left after `known_waves`
 /// get votes.
 pub fn cut(code: &[Inst], body: &[Node]) -> Result<Segments, String> {
-    let b = simplify(&known_waves(code, body));
-    split(&b, code, &wave_tests(&b))
+    let b = simplify(&known_waves(code, body), code.len());
+    split(&b, code, &wave_tests(&b), &[])
+}
+
+/// Whether skipping the code an execz branch at `at` jumps over changes nothing a thread can see
+/// when no lane of the wave is active: what it writes in scalar registers (and VCC, M0) is read
+/// nowhere after it before being written again, its exec writes keep exec 0 (they AND with exec
+/// or are compares, which write 0 for inactive lanes), and it holds no barrier, message, scalar
+/// store or end. Then an inactive thread may run it as if some lane were active: the console's
+/// answer to the wave test does not matter to it.
+pub fn dead_when_idle(code: &[Inst], at: usize) -> bool {
+    idle_use(code, at).is_none()
+}
+
+/// Why `dead_when_idle` fails: (register or u32::MAX, instruction) of the first use found.
+pub fn idle_use(code: &[Inst], at: usize) -> Option<(u32, usize)> {
+    let index: std::collections::HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.off, k)).collect();
+    let Some(&tgt) = code[at].branch_target().and_then(|t| index.get(&t)) else { return Some((u32::MAX, at)) };
+    if tgt <= at {
+        return Some((u32::MAX, at));
+    }
+    let region = at + 1..tgt;
+    let mut written = BTreeSet::new();
+    for k in region.clone() {
+        let i = &code[k];
+        let n = name(i);
+        if matches!(n, "s_barrier" | "s_sendmsg" | "s_endpgm") || n.starts_with("s_store") || n.starts_with("s_buffer_store") || n.starts_with("s_atomic") {
+            return Some((u32::MAX, k));
+        }
+        if crate::structure::ops::writes_exec(i) && !(n.starts_with("v_cmpx") || n.contains("and") && crate::structure::ops::sreads(i).contains(&126) || n.contains("and") && n.contains("saveexec")) {
+            return Some((126, k));
+        }
+        for r in (0..108).chain([124]) {
+            if crate::mask::writes(i, r) {
+                written.insert(r);
+            }
+        }
+    }
+    // Forward from every way out of the region: a read of a written register before it is
+    // written again outside the region is a use.
+    for r in written {
+        let mut seen = vec![false; code.len()];
+        let mut work: Vec<usize> = region.clone().flat_map(|k| crate::mask::successors(code, &index, k)).filter(|s| !region.contains(s)).collect();
+        while let Some(k) = work.pop() {
+            if std::mem::replace(&mut seen[k], true) {
+                continue;
+            }
+            if crate::structure::ops::sreads(&code[k]).contains(&r) {
+                return Some((r, k));
+            }
+            if crate::mask::writes(&code[k], r) {
+                continue;
+            }
+            work.extend(crate::mask::successors(code, &index, k).into_iter().filter(|s| !region.contains(s)));
+        }
+    }
+    None
 }
 
 /// Wave tests of exec where exec is known at lift time (`exec_at`): the wave's answer is
-/// whether it is nonzero, so the if is the side taken.
+/// whether it is nonzero, so the if is the side taken. Wave tests whose skipped code is dead
+/// when the wave is idle (`dead_when_idle`) take the side that runs it.
 pub fn known_waves(code: &[Inst], ns: &[Node]) -> Vec<Node> {
     let mut out = Vec::new();
     for x in ns {
@@ -348,6 +502,9 @@ pub fn known_waves(code: &[Inst], ns: &[Node]) -> Vec<Node> {
             Node::If { test: Test::Wave(c), then, els } if c.reg == 126 && exec_at(code, c.at).is_some() => {
                 let side = if exec_at(code, c.at) != Some(0) { then } else { els };
                 out.extend(known_waves(code, side));
+            }
+            Node::If { test: Test::Wave(c), then, .. } if c.reg == 126 && crate::structure::ops::branch(&code[c.at]).is_some_and(|b| b.0 == crate::structure::ops::EXECZ) && dead_when_idle(code, c.at) => {
+                out.extend(known_waves(code, then));
             }
             Node::If { test, then, els } => out.push(Node::If { test: *test, then: known_waves(code, then), els: known_waves(code, els) }),
             Node::Block(b) => out.push(Node::Block(known_waves(code, b))),
@@ -367,7 +524,7 @@ pub struct Lift {
     pub settled: BTreeSet<usize>,
     pub seen: BTreeSet<usize>,
     /// Each `v_readfirstlane_b32`'s lane, or why it is not known.
-    pub first: std::collections::BTreeMap<usize, Result<u32, String>>,
+    pub first: std::collections::BTreeMap<usize, Result<String, String>>,
     /// Declarations before the entry (point storage, group-shared memory).
     pub decl: String,
     pub lds: bool,
@@ -381,14 +538,17 @@ pub const LDS_DWORDS: u32 = 4096;
 
 impl Lift {
     pub fn new(code: &[Inst], segs: &Segments, threads: u32) -> Lift {
-        let first = code.iter().enumerate().filter(|(_, i)| name(i) == "v_readfirstlane_b32").map(|(k, _)| (k, first_lane(code, k))).collect();
+        // A first lane not known at lift time comes from the read's ballot (`ngg_f{k}`).
+        let first = code.iter().enumerate().filter(|(_, i)| name(i) == "v_readfirstlane_b32").map(|(k, _)| (k, Ok(first_lane(code, k).map_or(format!("ngg_f{k}"), |l| format!("{l}u"))))).collect();
         let s3_launch = code
             .iter()
             .enumerate()
             .filter(|(_, i)| crate::structure::ops::sreads(i).contains(&3) && crate::mask::reaching_writes(code, i.off, 3).contains(&u32::MAX))
             .map(|(k, _)| k)
             .collect();
-        Lift { rep: repeated_uniform(segs), first, decl: decls(segs, threads), s3_launch, ..Default::default() }
+        let mut rep = repeated_uniform(segs);
+        rep.extend(path_uniforms(segs));
+        Lift { rep, first, decl: decls(segs, threads), s3_launch, ..Default::default() }
     }
 }
 
@@ -499,12 +659,40 @@ pub fn first_lane(code: &[Inst], k: usize) -> Result<u32, String> {
 /// console wave per vote (set before the group starts: the prologue zeroes them).
 pub fn decls(segs: &Segments, threads: u32) -> String {
     let mut h = String::new();
+    let mut done = BTreeSet::new();
     for (_, p) in segs {
         if let Some(Point::Sync(ops)) = p {
             for o in ops {
-                match o {
-                    Op::Read { at, .. } => h += &format!("groupshared uint ngg_x{at}[{threads}];\n"),
-                    Op::Vote { at, reg } => h += &format!("groupshared uint ngg_w{at}_{reg}[{}];\n", threads.div_ceil(64)),
+                let d = match o {
+                    Op::Read { at, ballot, .. } => {
+                        let mut d = format!("groupshared uint ngg_x{at}[{threads}];\n");
+                        if *ballot {
+                            d += &format!("groupshared uint ngg_b{at}[{}];\n", 2 * threads.div_ceil(64));
+                        }
+                        d
+                    }
+                    Op::Vote { at, reg } => format!("groupshared uint ngg_w{at}_{reg}[{}];\n", threads.div_ceil(64)),
+                };
+                if done.insert(d.clone()) {
+                    h += &d;
+                }
+            }
+        }
+    }
+    h
+}
+
+/// Function-scope variables: the first lane of each balloted read.
+pub fn locals(segs: &Segments) -> String {
+    let mut h = String::new();
+    let mut done = BTreeSet::new();
+    for (_, p) in segs {
+        if let Some(Point::Sync(ops)) = p {
+            for o in ops {
+                if let Op::Read { at, ballot: true, .. } = o {
+                    if done.insert(*at) {
+                        h += &format!("    uint ngg_f{at} = 0u;\n");
+                    }
                 }
             }
         }
@@ -518,8 +706,10 @@ pub fn clear(segs: &Segments, gi: &str) -> String {
     for (_, p) in segs {
         if let Some(Point::Sync(ops)) = p {
             for o in ops {
-                if let Op::Vote { at, reg } = o {
-                    h += &format!("    if ({gi} < 2u) ngg_w{at}_{reg}[{gi}] = 0u;\n");
+                match o {
+                    Op::Vote { at, reg } => h += &format!("    if ({gi} < 2u) ngg_w{at}_{reg}[{gi}] = 0u;\n"),
+                    Op::Read { at, ballot: true, .. } => h += &format!("    if ({gi} < 4u) ngg_b{at}[{gi}] = 0u;\n"),
+                    _ => {}
                 }
             }
         }
@@ -529,21 +719,57 @@ pub fn clear(segs: &Segments, gi: &str) -> String {
 
 /// A point's HLSL, at the top level. `vreg(n)` names VGPR n (the lifter's name, or an error
 /// when the thread never wrote it: then 0 is published, which only lanes no read selects hold).
-pub fn point(p: &Point, gi: &str, vreg: &mut dyn FnMut(u32) -> Option<String>) -> String {
+/// `test(t)` renders a test as the lifter does where the point stands (a cut uniform test by
+/// its kept answer); `act` is the thread's exec bit.
+pub fn point(p: &Point, gi: &str, act: &str, vreg: &mut dyn FnMut(u32) -> Option<String>, test: &mut dyn FnMut(&Test) -> String) -> String {
     let bar = "    GroupMemoryBarrierWithGroupSync();\n";
     match p {
         Point::Barrier => bar.to_string(),
         Point::Sync(ops) => {
             let mut h = String::from(bar);
+            let mut after = String::new();
             for o in ops {
                 match o {
-                    Op::Read { at, src } => h += &format!("    ngg_x{at}[{gi}] = {};\n", vreg(*src).unwrap_or_else(|| "0u".into())),
+                    Op::Read { at, src, paths, ballot } => {
+                        h += &format!("    ngg_x{at}[{gi}] = {};\n", vreg(*src).unwrap_or_else(|| "0u".into()));
+                        if *ballot {
+                            let on: Vec<String> = paths
+                                .iter()
+                                .map(|p| {
+                                    let t: Vec<String> = p.iter().map(|(t, side)| format!("{}{}", if *side { "" } else { "!" }, test(t))).collect();
+                                    if t.is_empty() { "true".to_string() } else { format!("({})", t.join(" && ")) }
+                                })
+                                .collect();
+                            h += &format!("    if ({act} && ({})) InterlockedOr(ngg_b{at}[(({gi} >> 6u) << 1u) | (({gi} >> 5u) & 1u)], 1u << ({gi} & 31u));\n", on.join(" || "));
+                            // Guide 12.8 VOP1: the first lane set in exec, lane 0 when none is.
+                            after += &format!("    {{ uint lo_ = ngg_b{at}[({gi} >> 6u) << 1u], hi_ = ngg_b{at}[(({gi} >> 6u) << 1u) | 1u]; ngg_f{at} = lo_ != 0u ? firstbitlow(lo_) : (hi_ != 0u ? 32u + firstbitlow(hi_) : 0u); }}\n");
+                        }
+                    }
                     Op::Vote { at, reg } => h += &format!("    if (t{at}_{reg}) InterlockedOr(ngg_w{at}_{reg}[{gi} >> 6u], 1u);\n"),
                 }
             }
-            h + bar
+            h + bar + &after
         }
     }
+}
+
+/// Uniform tests that a ballot's paths read (kept like the cut ones).
+pub fn path_uniforms(segs: &Segments) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    for (_, p) in segs {
+        if let Some(Point::Sync(ops)) = p {
+            for o in ops {
+                if let Op::Read { paths, ballot: true, .. } = o {
+                    for (t, _) in paths.iter().flatten() {
+                        if let Test::Uniform(k) = t {
+                            out.insert(*k);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The value a lane read at `k` takes, after its point: lane `lane` of the thread's console
@@ -611,7 +837,7 @@ mod tests {
         let padded = vec![Node::If { test: Test::Uniform(2), then: vec![on(&[1, 2])], els: vec![on(&[2])] }];
         let s = cut(&c, &padded).unwrap();
         assert_eq!(s.len(), 2);
-        assert_eq!(s[0].1, Some(Point::Sync(vec![Op::Read { at: 1, src: 5 }])));
+        assert!(matches!(&s[0].1, Some(Point::Sync(o)) if matches!(&o[..], [Op::Read { at: 1, src: 5, .. }])));
         assert_eq!(repeated_uniform(&s), BTreeSet::from([2]));
         let looped = vec![Node::Loop(vec![on(&[0]), Node::Break(0)])];
         assert!(cut(&c, &looped).unwrap_err().contains("loop"));
@@ -648,9 +874,7 @@ mod tests {
                             if let Some(Point::Sync(ops)) = p {
                                 for o in ops {
                                     if let Op::Read { at, .. } = o {
-                                        if name(&code[*at]) == "v_readfirstlane_b32" {
-                                            first_lane(&code, *at)?;
-                                        }
+                                        let _ = at;
                                     }
                                 }
                             }
@@ -682,7 +906,14 @@ mod tests {
             let p = "  ".repeat(d);
             for n in ns {
                 match n {
-                    Node::Code(v) => println!("{p}code {:x}..{:x} ({}) {}", code[v[0].0].off, code[v[v.len() - 1].0].off, v.len(), v.iter().filter(|x| matches!(name(&code[x.0]), "s_barrier" | "v_readfirstlane_b32")).map(|x| format!("{}@{:x}", name(&code[x.0]), code[x.0].off)).collect::<Vec<_>>().join(" ")),
+                    Node::Code(v) => {
+                        let v: Vec<_> = v.iter().filter(|x| x.0 < code.len()).collect();
+                        if v.is_empty() {
+                            println!("{p}set flag");
+                            continue;
+                        }
+                        println!("{p}code {:x}..{:x} ({}) {}", code[v[0].0].off, code[v[v.len() - 1].0].off, v.len(), v.iter().filter(|x| matches!(name(&code[x.0]), "s_barrier" | "v_readfirstlane_b32")).map(|x| format!("{}@{:x}", name(&code[x.0]), code[x.0].off)).collect::<Vec<_>>().join(" "))
+                    }
                     Node::If { test, then, els } => {
                         println!("{p}if {test:?}");
                         pr(then, code, d + 1);
@@ -695,7 +926,19 @@ mod tests {
                 }
             }
         }
-        pr(&simplify(&known_waves(&code, &t.body)), &code, 0);
+        pr(&simplify(&known_waves(&code, &t.body), code.len()), &code, 0);
+        for (at, reg) in wave_tests(&t.body) {
+            println!("wave test at {:x} reg {reg}: first use {:?}", code[at].off, idle_use(&code, at).map(|(r, k)| (r, format!("{:x} {}", code[k].off, name(&code[k])))));
+        }
+        fn count(ns: &[Node]) -> usize {
+            ns.iter().map(|n| match n {
+                Node::Code(v) => v.len(),
+                Node::If { then, els, .. } => count(then) + count(els),
+                Node::Block(b) | Node::Loop(b) => count(b),
+                _ => 0,
+            }).sum()
+        }
+        println!("{:?} tree {} instructions, cut {:?}, program {}", cut(&code, &t.body).map(|s| s.len()), count(&t.body), cut(&code, &t.body).map(|s| s.iter().map(|x| count(&x.0)).sum::<usize>()), code.len());
     }
 
     /// A wave test's vote comes right after the instruction it reads.
@@ -706,6 +949,6 @@ mod tests {
         let body = vec![on(&[0]), Node::If { test: Test::Wave(cond), then: vec![on(&[1])], els: vec![] }, on(&[2]), Node::End];
         let s = cut(&c, &body).unwrap();
         assert_eq!(s[0].1, Some(Point::Sync(vec![Op::Vote { at: 0, reg: 126 }])));
-        assert!(point(s[0].1.as_ref().unwrap(), "gi", &mut |_| None).contains("InterlockedOr(ngg_w0_126[gi >> 6u], 1u)"));
+        assert!(point(s[0].1.as_ref().unwrap(), "gi", "act_", &mut |_| None, &mut |_| String::new()).contains("InterlockedOr(ngg_w0_126[gi >> 6u], 1u)"));
     }
 }
