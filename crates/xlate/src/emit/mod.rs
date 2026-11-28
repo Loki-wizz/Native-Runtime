@@ -942,6 +942,21 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 }
 
 thread_local! {
+    /// Lane H (contracts): the wave form the last translation on this thread took.
+    static FORM: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Lane H: the wave form the last translation on this thread took ("first form", a retry's
+/// name, "group form (first)", ...; empty: none recorded), taken.
+pub fn take_form() -> String {
+    FORM.with(|f| std::mem::take(&mut *f.borrow_mut()))
+}
+
+fn note_form(what: &str) {
+    FORM.with(|f| *f.borrow_mut() = what.to_string());
+}
+
+thread_local! {
     /// [`translate`]'s retries on this thread: 1 without the verify rewrite, 2 without native
     /// ray tracing (the console's test over the DLL's BVH).
     static NATIVE_OFF_HERE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
@@ -1517,6 +1532,7 @@ pub fn emit(
         && native.wave64
         && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
     {
+        note_form("group form (first)");
         return lower::with_group_lanes(|| widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some())).map(|(shader, _)| shader);
     }
     // ported from Belobug/VIctory-Belobug-AMD PR #366 (GPL-3.0-or-later);
@@ -1547,6 +1563,11 @@ pub fn emit(
     }
 
     let original = emit_program(c, native, p, st, io, res);
+    if let Ok((_, wave)) = &original {
+        if *wave != Some(64) {
+            note_form(if native.wave64 { "first form" } else { "console wave32" });
+        }
+    }
     if native.wave64 && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
         match &original {
             Ok((_, wave)) => eprintln!("WAVE64-FIRST wave {wave:?}"),
@@ -1574,6 +1595,7 @@ pub fn emit(
                 }
             }
             if matches!(&r, Ok((_, wave)) if *wave != Some(64)) {
+                note_form("two lanes per host lane");
                 return r.map(|(shader, _)| shader);
             }
             lower::take_needs();
@@ -1595,6 +1617,9 @@ pub fn emit(
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
         let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
+            if matches!(r, Ok((_, wave)) if *wave != Some(64)) {
+                note_form(what);
+            }
             if why {
                 match r {
                     Ok((_, wave)) => eprintln!("WAVE64-RETRY {what}: wave {wave:?}"),
@@ -4936,4 +4961,10 @@ mod trim_tests {
             println!("cut mesh: {:?}; cut pixel: {:?}", v.validate(&mut cut.dxil.clone()).map_err(first), v.validate(&mut ps_cut.dxil.clone()).map_err(first));
         }
     }
+}
+
+/// (lane D) Bytes per element of a GFX10 buffer format (`tbuffer_*`, [`lower`]'s table), 0
+/// where it names none.
+pub(crate) fn buffer_format_bytes(format: u8) -> u32 {
+    lower::buffer_format(format).map_or(0, |(w, _)| w.iter().sum::<u32>() / 8)
 }
