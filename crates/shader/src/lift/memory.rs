@@ -411,7 +411,8 @@ pub(super) fn mtbuf(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     if !idxen {
         return refuse(format!("{name} from a vertex buffer without an index"));
     }
-    if !offen && soff == 0x7d && !c.fetches.contains(&(slot, off12, dfmt)) {
+    // A fixed place: no vector offset, and a null or constant-0 scalar offset.
+    if !offen && matches!(soff, 0x7d | 128) && !c.fetches.contains(&(slot, off12, dfmt)) {
         c.fetches.push((slot, off12, dfmt));
     }
     let idx = c.src(256 + vaddr, None)?;
