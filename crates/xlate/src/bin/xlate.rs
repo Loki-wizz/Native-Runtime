@@ -314,8 +314,7 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     rects.sort();
     let made = rects.iter().filter(|r| !r.1.starts_with('-')).count();
     std::fs::write(out.join("rectgs.tsv"), rects.iter().map(|(v, g)| format!("{v}{t}{g}\n")).collect::<String>()).map_err(|e| e.to_string())?;
-    let [wave, limit, raw, rdna] = xlate::emit::host_settings();
-    let marker = format!("engine=container{t}xlate={}{t}source={}{t}max_wave={wave}{t}view_limit={limit}{t}raw_views={raw}{t}rdna={rdna}{t}slot_remap={}{t}port_cbv={}{t}fp16_rtz={}", xlate::TRANSLATOR_VERSION, env!("VICTORY_SHADER_SOURCE_HASH"), xlate::emit::slot_remap() as u8, xlate::emit::constants_raw() as u8, xlate::emit::fp16_rtz() as u8);
+    let marker = xlate::cache::marker();
     let mut index = format!("{marker}\n");
     index += &format!("key{t}layout_hash{t}stage{t}kind{t}name{t}source{t}result\n");
     let mut misses = format!("key{t}stage{t}name{t}reason\n");
