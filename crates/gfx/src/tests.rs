@@ -1990,6 +1990,21 @@ fn world(timing: bool) {
     assert_eq!(indirect::ARGUMENT_STATES.get(), moved + 1);
     assert_eq!(read(rb_out, 64)[52..56], [1100, 1101, 1102, 1103], "dispatched from the copied records");
 
+    // Device slots 18 and 19: buffer views past their buffer's end, gate5g's shapes (the console
+    // reads 0 there; the PC refused them, error 31): one wholly past (null), one partly (cut).
+    let small = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf(128, uav), D3D12_RESOURCE_STATE_COMMON);
+    let raw_srv = |first: u64, n: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: 0x1688,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+    };
+    let past = viewcache::PAST_END.get();
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), small, &raw_srv(32, 20), ring + 32 * 101);
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), small, &raw_srv(16, 20), ring + 32 * 102);
+    let wide = D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: 64, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW } };
+    let wide = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_UAV_DIMENSION_BUFFER, Anonymous: wide };
+    call!(dev, 19, fn(P, P, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, usize), small, std::ptr::null_mut(), &wide, ring + 32 * 103);
+    assert_eq!(viewcache::PAST_END.get(), past + 3);
+
     if timing {
         // Each family N times through gfx's table, then the same call on the PC objects.
         const N: usize = 4000;

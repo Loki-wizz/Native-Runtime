@@ -2928,7 +2928,7 @@ fn part_at(res: *mut c_void, off: u64) -> (*mut c_void, u64, u64) {
 }
 
 /// Bytes per element of a typed buffer view's format (None: a format gfx has no size for).
-fn format_bytes(f: u32) -> Option<u64> {
+pub(crate) fn format_bytes(f: u32) -> Option<u64> {
     Some(match f {
         1..=4 => 16,
         5..=8 => 12,

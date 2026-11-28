@@ -192,6 +192,11 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
                 }
             }
         }
+        if d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
+            let b = unsafe { &mut d.Anonymous.Buffer };
+            let elem = if b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { crate::format_bytes(d.Format.0 as u32).unwrap_or(0) };
+            fit_buffer(res, b.FirstElement, &mut b.NumElements, elem);
+        }
         d
     });
     if let Some(v) = d.filter(|v| v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
@@ -229,6 +234,24 @@ pub(crate) fn making() -> Option<String> {
 /// The console takes a buffer view of no elements; the PC removes the device for one (gate5i:
 /// error 345 on a structured view of 0 elements).
 static EMPTY: host::Counter = host::Counter::new("gfx: buffer views of 0 elements (null views: the PC refuses them)");
+
+/// The console reads 0 past a buffer view's end; the PC refuses a view that runs past its
+/// buffer (gate5g: error 31, then the device removed). The element count is cut to what the
+/// buffer holds: none when the view starts past its end (then a null view, below).
+pub(crate) static PAST_END: host::Counter = host::Counter::new("gfx: buffer views running past their buffer's end (cut to it: the PC refuses them)");
+
+fn fit_buffer(res: *mut c_void, first: u64, n: &mut u32, elem: u64) {
+    let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&res) }) else { return };
+    let d = unsafe { r.GetDesc() };
+    if elem == 0 || d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        return;
+    }
+    let have = (d.Width / elem).saturating_sub(first);
+    if *n as u64 > have {
+        PAST_END.hit();
+        *n = have as u32;
+    }
+}
 
 /// A misfit view's null form. A structured buffer view (a stride, no format) becomes a typed one:
 /// the PC refuses a format beside a stride (errors 28 and 342, then the device is removed).
@@ -323,6 +346,11 @@ pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d:
                     d.Anonymous.Texture2DArray.PlaneSlice = 0;
                 }
             }
+        }
+        if d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER {
+            let b = unsafe { &mut d.Anonymous.Buffer };
+            let elem = if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { crate::format_bytes(d.Format.0 as u32).unwrap_or(0) };
+            fit_buffer(res, b.FirstElement, &mut b.NumElements, elem);
         }
         d
     });
