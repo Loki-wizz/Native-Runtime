@@ -588,8 +588,9 @@ fn build_refit_compact_rehydrate_and_query_agree_with_the_processor() {
     let misses = count("rt: instances naming a structure we never built");
     let rebuilt = count("rt: refit made a full build (source missing or not updatable)");
     // One batched call holding both bottom levels and the top level, as the game sends them.
+    let restores = *RESTORES.lock().unwrap();
     game.build(&g, &[batched(A, 0, ia, &[]), batched(B, 0, blas_inputs(&gb, 0), &post), batched(T, 0, tl, &[])]);
-    assert_eq!(*RESTORES.lock().unwrap(), 1, "the list's compute state is handed back after the instance pass");
+    assert_eq!(*RESTORES.lock().unwrap(), restores + 1, "the list's compute state is handed back after the instance pass");
     g.submit();
     let vbs = [unsafe { ga[0].Anonymous.Triangles.VertexBuffer.StartAddress }, unsafe { gb[0].Anonymous.Triangles.VertexBuffer.StartAddress }];
     let want = reference(&[&qa, &tb], &place, &rays());
