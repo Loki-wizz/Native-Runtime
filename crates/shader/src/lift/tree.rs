@@ -392,7 +392,8 @@ pub(super) fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], 
                 // A test taken at the branch itself (the branch is not in a Code node): the
                 // registers are as the branch saw them right here, so the copy is taken now.
                 if let Test::Lane(k) | Test::Wave(k) = test {
-                    if !c.snapped.contains(&k.at) {
+                    // Lane G's flags (past the program) are set where they are written.
+                    if k.at < code.len() && !c.snapped.contains(&k.at) {
                         if ops::branch(&code[k.at]).is_none() {
                             return refuse(format!("a lane test reads the state after instruction {} before it runs", k.at));
                         }
@@ -463,7 +464,7 @@ pub(super) fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], 
                     fn writes(ns: &[Node], code: &[Inst], w: &mut BTreeSet<u32>) {
                         for n in ns {
                             match n {
-                                Node::Code(v) => v.iter().for_each(|&(k, _)| w.extend(crate::sin::writes(&code[k]))),
+                                Node::Code(v) => v.iter().filter_map(|&(k, _)| code.get(k)).for_each(|i| w.extend(crate::sin::writes(i))),
                                 Node::If { then, els, .. } => {
                                     writes(then, code, w);
                                     writes(els, code, w);
