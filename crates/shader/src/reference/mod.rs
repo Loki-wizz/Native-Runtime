@@ -505,7 +505,7 @@ fn vmem_buffer(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), S
         "buffer_load_sshort" => (1, Some((16, 1, Kind::Sint)), identity(1)),
         _ if name.starts_with("buffer_load_format_") || name.starts_with("tbuffer_load_format_") => {
             let comps = name.rsplit('_').next().unwrap().len();
-            if name.contains("_d16_") || !(1..=4).contains(&comps) {
+            if name.contains("_d16_hi_") || !(1..=4).contains(&comps) {
                 return refuse("not executed yet");
             }
             let fcode = if i.enc == Enc::Mtbuf { i.f(25, 19) } else { v.format };
@@ -596,6 +596,19 @@ fn vmem_buffer(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), S
                     };
                 }
             }
+        }
+        if name.contains("_d16_") {
+            // 8.1.4: "data returned from the texture unit is converted to 16 bits, and a pair
+            // of data are stored in each 32-bit VGPR (LSBs first, then MSBs)"; float, UNORM and
+            // SNORM data to f16 (inferred: round to nearest even), integers to their low 16
+            // bits. inferred: an odd last element leaves its VGPR's high half as it was.
+            let ints = matches!(fmt, Some((_, _, Kind::Uint | Kind::Sint)));
+            let h = |x: u32| if ints { x & 0xffff } else { f64_to_f16(f32::from_bits(x) as f64) };
+            for k in (0..n).step_by(2) {
+                let r = &mut w.v[vdata + k / 2][lane];
+                *r = if k + 1 < n { h(out[k]) | h(out[k + 1]) << 16 } else { *r & 0xffff_0000 | h(out[k]) };
+            }
+            continue;
         }
         for (k, o) in out.iter().enumerate().take(n) {
             w.v[vdata + k][lane] = *o;
@@ -914,15 +927,15 @@ fn smem(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
         let base = d0 | (d1 & 0xffff) << 32;
         let (stride, records) = (d1 >> 16, d2);
         let off = imm as u64 + soff;
-        if stride != 0 {
-            return refuse("buffer read with a nonzero stride (bounds rule not stated)");
-        }
         // Guide 7.5: "If the memory address is out-of-range (clamped), the operation is not
         // performed for any Dwords that are out-of-range." inferred: such a dword reads 0 (D3D's
-        // rule for an out-of-bounds buffer read, the HLSL side's); num_records counts bytes.
+        // rule for an out-of-bounds buffer read, the HLSL side's); num_records counts bytes, or
+        // records of `stride` bytes when the stride is not 0 (inferred: the range the guide's
+        // buffer chapter gives a strided resource, num_records x stride; 7.5 states none).
+        let range = if stride == 0 { records } else { records * stride };
         let at = (base + off) & !3;
         for k in 0..n {
-            let v = if (off & !3) + 4 * k as u64 + 4 > records { 0 } else { mem.dword(at + 4 * k as u64)? };
+            let v = if (off & !3) + 4 * k as u64 + 4 > range { 0 } else { mem.dword(at + 4 * k as u64)? };
             sdst(w, sdata + k, v)?;
         }
         return Ok(());
@@ -1786,6 +1799,24 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             "v_or3_b32" => r(0)? | r(1)? | r(2)?,
             "v_xor3_b32" => r(0)? ^ r(1)? ^ r(2)?,
             "v_lshl_add_u32" => (r(0)? << (r(1)? & 31)).wrapping_add(r(2)?),
+            // V_PERM_B32 (12.x): each byte of D picks a byte of {S0, S1} (S1 the low dword) by
+            // the selector byte of S2: 0-7 that byte, 8-11 the sign of bytes 1, 3, 5, 7 spread,
+            // 12 zero, 13 and above 0xff.
+            "v_perm_b32" => {
+                let b = (r(0)? as u64) << 32 | r(1)? as u64;
+                let byte = |k: u32| (b >> (8 * k) & 0xff) as u32;
+                let sel = r(2)?;
+                (0..4).map(|j| {
+                    let s = sel >> (8 * j) & 0xff;
+                    let v = match s {
+                        13.. => 0xff,
+                        12 => 0,
+                        8..=11 => (byte(2 * (s - 8) + 1) >> 7) * 0xff,
+                        _ => byte(s),
+                    };
+                    v << (8 * j)
+                }).fold(0, |a, x| a | x)
+            }
             "v_add_lshl_u32" => r(0)?.wrapping_add(r(1)?) << (r(2)? & 31),
             "v_add3_u32" => r(0)?.wrapping_add(r(1)?).wrapping_add(r(2)?),
             "v_min3_u32" => r(0)?.min(r(1)?).min(r(2)?),
@@ -1862,7 +1893,8 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             // V_RCP/RSQ/SQRT/EXP/LOG_F32 (PDF pages 150-151): "1ULP accuracy, denormals are
             // flushed"; V_SIN/COS_F32 (151-152): sin/cos(S0 * 2 * PI), denormals supported. The
             // correctly rounded value stands in; the lane is marked approximate.
-            "v_rcp_f32" => fres(ftz((1.0 / fa(0)? as f64) as f32)),
+            // V_RCP_IFLAG_F32: "D.f = 1.0 / S0.f" (12.x), the integer-divide form of V_RCP_F32.
+            "v_rcp_f32" | "v_rcp_iflag_f32" => fres(ftz((1.0 / fa(0)? as f64) as f32)),
             "v_rsq_f32" => fres(ftz((1.0 / (fa(0)? as f64).sqrt()) as f32)),
             "v_sqrt_f32" => fres(ftz((fa(0)? as f64).sqrt() as f32)),
             "v_exp_f32" => fres(ftz((fa(0)? as f64).exp2() as f32)),
@@ -1899,7 +1931,7 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         }
     }
     let exec = exec & dpp_write;
-    let transcendental = matches!(name, "v_rcp_f32" | "v_rsq_f32" | "v_sqrt_f32" | "v_exp_f32" | "v_log_f32" | "v_sin_f32" | "v_cos_f32");
+    let transcendental = matches!(name, "v_rcp_f32" | "v_rcp_iflag_f32" | "v_rsq_f32" | "v_sqrt_f32" | "v_exp_f32" | "v_log_f32" | "v_sin_f32" | "v_cos_f32");
     let mut tainted = if transcendental { u64::MAX } else { 0 };
     let mut filt = 0u64;
     for &c in &srcs {
