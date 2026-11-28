@@ -152,11 +152,29 @@ fn reason(e: &str) -> String {
 /// set was read.
 #[test]
 fn the_group_runner_executes_the_scene_sets_compute_programs() {
-    let keys = scene("compute");
+    run_set("compute");
+}
+
+/// The same for the scene set's mesh programs: one group of 64-lane waves (`group::mesh_waves`),
+/// with the GS-alloc messages and exports it sends counted.
+#[test]
+fn the_group_runner_executes_the_scene_sets_mesh_programs() {
+    run_set("mesh");
+}
+
+/// Mesh groups get the largest LDS allocation (inferred: the GS stage's LDS size is not read
+/// from the program's blob yet).
+const MESH_LDS: usize = 64 * 1024;
+
+fn run_set(stage: &str) {
+    let mesh = stage == "mesh";
+    let keys = scene(stage);
     if keys.is_empty() || !shader::programs_dir().is_dir() {
         eprintln!("SKIPPED: no scene-programs.tsv or no extracted programs");
         return;
     }
+    // Mesh: groups that sent a GS alloc, and that exported.
+    let (mut alloc, mut exported) = (0usize, 0usize);
     let envs = envs();
     let (mut ran, mut why): (Vec<String>, BTreeMap<String, Vec<String>>) = (vec![], BTreeMap::new());
     let mut with_ints = 0usize;
@@ -170,45 +188,59 @@ fn the_group_runner_executes_the_scene_sets_compute_programs() {
         let mut no = |r: String| why.entry(r).or_default().push(key.clone());
         let Ok(b) = std::fs::read(shader::programs_dir().join(format!("{key}.prog"))) else { no("no extracted program".into()); continue };
         let p = shader::store::Program::from_bytes(&b).unwrap();
-        let Some((lanes, rsrc2)) = blob(&p) else { no("no dispatch blob".into()); continue };
+        let (lanes, rsrc2) = if mesh {
+            (64, 0)
+        } else {
+            let Some(b) = blob(&p) else { no("no dispatch blob".into()); continue };
+            b
+        };
         let Some(env) = envs.get(key) else { no("no container".into()); continue };
         let Some(nt) = env.numthreads else { no("no thread-group size".into()); continue };
         let code = match shader::isa::decode(&p.code) {
             Ok(c) => c,
             Err(e) => { no(format!("decode: {e:?}")); continue }
         };
-        let lds = (rsrc2 >> 15 & 0x1ff) as usize * 512;
+        let lds = if mesh { MESH_LDS } else { (rsrc2 >> 15 & 0x1ff) as usize * 512 };
         // The RSRC2 fields against the program: TIDIG_COMP_CNT covers the group's dimensions;
         // an LDS allocation exactly when the code has LDS (DS, not GDS) instructions.
         let dims = if nt[2] > 1 { 2 } else if nt[1] > 1 { 1 } else { 0 };
-        census[0] += (rsrc2 >> 11 & 3 < dims) as usize;
+        census[0] += (!mesh && rsrc2 >> 11 & 3 < dims) as usize;
         // DS_SWIZZLE, DS_PERMUTE and DS_BPERMUTE move data between lanes without LDS memory.
         let uses_lds = code.iter().any(|i| i.enc == shader::isa::Enc::Ds && i.f(17, 17) == 0 && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_permute_b32" | "ds_bpermute_b32")));
-        if (lds > 0) != uses_lds {
+        if !mesh && (lds > 0) != uses_lds {
             census[1] += 1;
             if census[1] <= 3 {
                 eprintln!("  rsrc2 census: {key} has LDS {lds} bytes, LDS instructions {uses_lds}");
             }
         }
-        census[2] += 1;
-        census[3] += (lds > 0) as usize;
-        census[4] += (dims > 0) as usize;
+        census[2] += !mesh as usize;
+        census[3] += (!mesh && lds > 0) as usize;
+        census[4] += (!mesh && dims > 0) as usize;
         // Float buffers first; a stop at an address or offset read from the data, again with
         // integer buffers.
         let mut last = Err(String::new());
         for ints in [false, true] {
-            let (user, mem) = match inputs(&p, env, (rsrc2 >> 1 & 31) as usize, ints) {
+            // A mesh program's user data: the registers up to its last table or heap pointer.
+            let n_user = if mesh { 48 } else { (rsrc2 >> 1 & 31) as usize };
+            let (user, mem) = match inputs(&p, env, n_user, ints) {
                 Ok(x) => x,
                 Err(e) => { last = Err(format!("inputs: {e}")); break }
             };
-            let waves = match group::compute_waves(rsrc2, lanes, nt, [0; 3], &user) {
+            let waves = if mesh { group::mesh_waves(lanes, nt[0] * nt[1] * nt[2], 0, &user) } else { group::compute_waves(rsrc2, lanes, nt, [0; 3], &user) };
+            let waves = match waves {
                 Ok(w) => w,
                 Err(e) => { last = Err(format!("launch: {e}")); break }
             };
             if one.is_some() {
                 eprintln!("{key}: wave {lanes}, rsrc2 {rsrc2:#x}, threads {nt:?}, lds {lds}, integer buffers {ints}, user {:x?}", user);
             }
-            last = group::run_group(&code, waves, lds, mem, 2_000_000).map(|_| ints);
+            last = group::run_group(&code, waves, lds, mem, 2_000_000).map(|g| {
+                if mesh {
+                    alloc += !g.gs_alloc.is_empty() as usize;
+                    exported += g.waves.iter().any(|d| !d.exports.is_empty()) as usize;
+                }
+                ints
+            });
             match &last {
                 Err(e) if ["unmapped memory", "past num_records", "outside the"].iter().any(|x| e.contains(x)) => {
                     if one.is_some() {
@@ -232,14 +264,18 @@ fn the_group_runner_executes_the_scene_sets_compute_programs() {
         }
     }
     let total = ran.len() + why.values().map(Vec::len).sum::<usize>();
-    eprintln!("rsrc2 census over {} programs: {} with TIDIG_COMP_CNT below the group's dimensions, {} with an LDS size that disagrees with the code ({} have LDS, {} a 2D or 3D group)", census[2], census[0], census[1], census[3], census[4]);
-    eprintln!("compute: {} of {total} executed to their end ({with_ints} of them with integer buffers)", ran.len());
+    if mesh {
+        eprintln!("mesh: {alloc} groups sent a GS alloc, {exported} exported");
+    } else {
+        eprintln!("rsrc2 census over {} programs: {} with TIDIG_COMP_CNT below the group's dimensions, {} with an LDS size that disagrees with the code ({} have LDS, {} a 2D or 3D group)", census[2], census[0], census[1], census[3], census[4]);
+    }
+    eprintln!("{stage}: {} of {total} executed to their end ({with_ints} of them with integer buffers)", ran.len());
     let mut v: Vec<_> = why.iter().collect();
     v.sort_by_key(|(_, k)| std::cmp::Reverse(k.len()));
     for (r, k) in v.iter().take(40) {
         eprintln!("  {:5}  {r}  (e.g. {})", k.len(), k[0]);
     }
-    if let Ok(out) = std::env::var("VICTORY_COMPUTE_TSV") {
+    if let Ok(out) = std::env::var(if mesh { "VICTORY_MESH_TSV" } else { "VICTORY_COMPUTE_TSV" }) {
         let mut s = String::from("key\tresult\n");
         for k in &ran {
             s += &format!("{k}\texecuted\n");
