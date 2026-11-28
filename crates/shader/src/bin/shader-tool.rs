@@ -3,6 +3,7 @@
 //!   shader-tool census <out>   the gate 0 census of those containers: markdown, and a .tsv beside it
 //!   shader-tool lift <out>     lift every container, compile with DXC on all threads, report
 //!   shader-tool dis <key>      one container: stage, instructions (offset, words, name), layout bytes
+//!   shader-tool show <key or name> [out]  one program to read and change: name, parameters, HLSL or listing
 
 use shader::pack::{Exe, Pack, Sites};
 use shader::store::{self, Store};
@@ -22,6 +23,7 @@ fn main() {
         Some("ps-attrs") if args.len() == 3 => ps_attrs(&args[2]),
         Some("sgpr-inputs") => sgpr_inputs(),
         Some("structure") if args.len() >= 3 => structure(&args[2..]),
+        Some("show") if args.len() >= 3 => shader::show::run(&args[2..]),
         Some("fssm-dump") if args.len() >= 3 => fssm_dump(&args[2..]),
         Some("fssm-check") => fssm_check(),
         Some("rectgs") => rectgs(),

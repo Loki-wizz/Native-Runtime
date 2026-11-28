@@ -257,10 +257,6 @@ pub(super) fn caches() -> &'static [RefusalCache; 2] {
     C.get_or_init(|| [RefusalCache::open(structure_tag(), ""), RefusalCache::open(u64::from_str_radix(env!("SHADER_SRC_HASH"), 16).unwrap(), ".tree")])
 }
 
-/// Tree mode: lane A's structurer (structure/, checked lane for lane on synthetic lanes)
-/// gives blocks and ifs; exec is this thread's `act_` bit, vcc `vcc_l`, scc of a mask op
-/// `scc_l`, a saved mask `m{r}`. Loops, wave-level tests and predicated code (Act::Run) are
-/// refused by name for now.
 thread_local! {
     /// Of the lane tests enclosing the node being emitted (`lane_depth`), how many give every
     /// pixel of a 2x2 quad the same answer: a test of exec right after `s_wqm exec` (the
@@ -286,6 +282,10 @@ fn quad_same(code: &[Inst], test: &crate::structure::Test) -> bool {
     }
 }
 
+/// Tree mode: lane A's structurer (structure/, checked lane for lane on synthetic lanes)
+/// gives blocks and ifs; exec is this thread's `act_` bit, vcc `vcc_l`, scc of a mask op
+/// `scc_l`, a saved mask `m{r}`. Loops, wave-level tests and predicated code (Act::Run) are
+/// refused by name for now.
 pub(super) fn tree_body(c: &mut Ctx, code: &[Inst], stage: u32, weights_ok: bool) -> Result<(), String> {
     use crate::structure::{self, Node, Test};
     QUAD_SAME.with(|q| q.set(0));
