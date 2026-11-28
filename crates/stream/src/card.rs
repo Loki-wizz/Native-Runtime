@@ -210,6 +210,9 @@ struct Slot {
 }
 
 pub struct D3dCard {
+    /// The copy queue's calls, made in order by a thread of its own outside the wire lock
+    /// (first, so it ends, after the calls queued, before the lists and heaps they name go).
+    sub: crate::submit::Submitter,
     /// Small textures' heaps, in 4 KiB units, and runs going back after the card's last use.
     small_tiles: Runs,
     small_heaps: Vec<Option<ID3D12Heap>>,
@@ -225,7 +228,6 @@ pub struct D3dCard {
     /// When the open batch was opened (the flusher's watch logs one left open too long).
     open_since: Option<std::time::Instant>,
     device: ID3D12Device,
-    queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     /// Every queue that runs the game's lists waits for (fence, value) before its next lists.
     wait: fn(&ID3D12Fence, u64),
@@ -309,7 +311,7 @@ impl Window {
 static WINDOW_PARTS: host::Counter = host::Counter::new("stream: card buffers over the streaming window (its outer home; parts the card's per-resource size)");
 static WINDOW_TILES: host::Counter = host::Counter::new("stream: window tiles given card memory (bytes that are no texture's arrived in them)");
 static WINDOW_TILES_BACK: host::Counter = host::Counter::new("stream: window tiles whose card memory went back (their page left the GPU view)");
-static WINDOW_BYTES: host::Counter = host::Counter::new("stream: bytes copied into the window buffer");
+pub(crate) static WINDOW_BYTES: host::Counter = host::Counter::new("stream: bytes copied into the window buffer");
 static BUFFER_BY_WINDOW: host::Counter = host::Counter::new("stream: buffer ranges answered by the window buffer (no copy of their own)");
 
 /// Whether window tile `t` has card memory: one bit a tile, read by binds without a lock.
@@ -587,7 +589,6 @@ fn buffer(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, len: u64, state: D3D12_R
 }
 
 static COPY_FENCE: std::sync::OnceLock<ID3D12Fence> = std::sync::OnceLock::new();
-static COPY_SIGNALLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static COPY_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// stream's copy queue for a hang or removal report, taking no lock: its fence's completed
@@ -595,8 +596,8 @@ static COPY_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 pub fn copy_queue_report() -> String {
     let Some(f) = COPY_FENCE.get() else { return "stream copy queue: not made".into() };
     let done = unsafe { f.GetCompletedValue() };
-    let last = COPY_SIGNALLED.load(std::sync::atomic::Ordering::Acquire);
-    format!("stream copy queue: fence {done} of {last} signalled{}, {} lists", if done < last { " (work in flight)" } else { "" }, COPY_LISTS.load(std::sync::atomic::Ordering::Relaxed))
+    let last = crate::submit::COPY_SIGNALLED.load(std::sync::atomic::Ordering::Acquire);
+    format!("stream copy queue: fence {done} of {last} signalled{}, {} lists; {}", if done < last { " (work in flight)" } else { "" }, COPY_LISTS.load(std::sync::atomic::Ordering::Relaxed), crate::submit::report())
 }
 
 impl D3dCard {
@@ -609,7 +610,7 @@ impl D3dCard {
             let _ = fence.SetName(windows::core::w!("stream copy fence"));
         }
         let _ = COPY_FENCE.set(fence.clone());
-        Ok(D3dCard { open: None, batched: 0, open_since: None, device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], retire_small: VecDeque::new() })
+        Ok(D3dCard { sub: crate::submit::Submitter::new(queue), open: None, batched: 0, open_since: None, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], retire_small: VecDeque::new() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
@@ -686,10 +687,8 @@ impl D3dCard {
         self.batched = 0;
         unsafe {
             s.list.Close()?;
-            self.queue.ExecuteCommandLists(&[Some(s.list.cast::<ID3D12CommandList>()?)]);
-            self.queue.Signal(&self.fence, s.value)?;
-            COPY_SIGNALLED.store(s.value, std::sync::atomic::Ordering::Release);
         }
+        self.sub.push(crate::submit::Op::Run { list: s.list.cast::<ID3D12CommandList>()?, fence: self.fence.clone(), value: s.value });
         self.slots.push_back(s);
         Ok(())
     }
@@ -1415,7 +1414,7 @@ impl D3dCard {
             // Every tile mapped away first: its heap may be given up before the resource goes
             // (after the copies recorded before it).
             let _ = self.flush();
-            unsafe { self.queue.UpdateTileMappings(&t.res, 1, None, None, None, 1, Some(&D3D12_TILE_RANGE_FLAG_NULL), None, None, D3D12_TILE_MAPPING_FLAG_NONE) };
+            self.sub.push(crate::submit::Op::Tiles { res: t.res.clone(), region: None, heap: None, start: 0 });
         }
         self.let_go(t.res);
         if let Some(run) = t.small {
@@ -1433,14 +1432,14 @@ impl D3dCard {
             // After the copies recorded before it.
             let _ = self.flush();
             let (at, size) = (D3D12_TILED_RESOURCE_COORDINATE { X: start, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: n, ..Default::default() });
-            unsafe { self.queue.UpdateTileMappings(res, 1, Some(&at), Some(&size), None, 1, Some(&D3D12_TILE_RANGE_FLAG_NULL), Some(&0), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE) };
+            self.sub.push(crate::submit::Op::Tiles { res: res.clone(), region: Some((at, size)), heap: None, start: 0 });
             return;
         };
         let mut x = start;
         for &(c, s, k) in runs {
             let (at, size, k) = (D3D12_TILED_RESOURCE_COORDINATE { X: x, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: k as u32, ..Default::default() }, k as u32);
-            let heap = self.tile_heaps[c].as_ref().expect("a run's heap is held while the run is");
-            unsafe { self.queue.UpdateTileMappings(res, 1, Some(&at), Some(&size), heap, 1, Some(&D3D12_TILE_RANGE_FLAG_NONE), Some(&(s as u32)), Some(&k), D3D12_TILE_MAPPING_FLAG_NONE) };
+            let heap = self.tile_heaps[c].clone().expect("a run's heap is held while the run is");
+            self.sub.push(crate::submit::Op::Tiles { res: res.clone(), region: Some((at, size)), heap: Some(heap), start: s as u32 });
             x += k;
         }
         debug_assert_eq!(x, start + n);
@@ -1915,9 +1914,10 @@ impl D3dCard {
     }
 
     /// The queue has passed everything submitted so far.
-    /// The copy queue, for the converter's gate (signalled after the copies it submitted).
-    pub fn copy_queue(&self) -> ID3D12CommandQueue {
-        self.queue.clone()
+    /// `fence` signalled to `value` on the copy queue after every call queued before (the
+    /// converter's gate, after the copies it submitted).
+    pub fn signal_after(&self, fence: &ID3D12Fence, value: u64) {
+        self.sub.push(crate::submit::Op::Signal { fence: fence.clone(), value });
     }
 
     /// The open batch: (its fence value, how long it has been open, its copies, the value
@@ -1925,6 +1925,12 @@ impl D3dCard {
     pub fn open_batch(&self) -> Option<(u64, std::time::Duration, u32, u64)> {
         let s = self.open.as_ref()?;
         Some((s.value, self.open_since.map_or(std::time::Duration::ZERO, |t| t.elapsed()), self.batched, unsafe { self.fence.GetCompletedValue() }))
+    }
+
+    /// A test's driver that blocks in every UpdateTileMappings of this card until let go.
+    #[cfg(test)]
+    pub(crate) fn submitter(&self) -> &crate::submit::Submitter {
+        &self.sub
     }
 
     pub fn idle(&self) -> bool {
@@ -1972,8 +1978,8 @@ impl Card for D3dCard {
             let (heap, offset) = (self.page_heaps[run.0].as_ref().expect("a tile's heap is held while it is"), run.1 as u32);
             // The same card memory in every part holding the tile.
             for (part, at) in w.holding(tile) {
-                let (coord, size, flags, n) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() }, D3D12_TILE_RANGE_FLAG_NONE, 1u32);
-                unsafe { self.queue.UpdateTileMappings(part, 1, Some(&coord), Some(&size), heap, 1, Some(&flags), Some(&offset), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE) };
+                let (coord, size) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() });
+                self.sub.push(crate::submit::Op::Tiles { res: part.clone(), region: Some((coord, size)), heap: Some(heap.clone()), start: offset });
             }
             w.runs.insert(tile, run);
             set_filled(tile, true);
@@ -1997,8 +2003,8 @@ impl Card for D3dCard {
         }
         let Some(w) = self.window.as_mut() else { return };
         for (part, at) in w.holding(tile) {
-            let (coord, size, flags, n) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() }, D3D12_TILE_RANGE_FLAG_NULL, 1u32);
-            unsafe { self.queue.UpdateTileMappings(part, 1, Some(&coord), Some(&size), None, 1, Some(&flags), Some(&0u32), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE) };
+            let (coord, size) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() });
+            self.sub.push(crate::submit::Op::Tiles { res: part.clone(), region: Some((coord, size)), heap: None, start: 0 });
         }
         set_filled(tile, false);
         WINDOW_TILES_BACK.hit();
@@ -2243,10 +2249,8 @@ mod tests {
         // Sub-allocated: one heap held every texture's tiles, one upload buffer the staging, and
         // every run comes back once the queue has passed the next submission.
         assert_eq!((card.tile_heaps.len(), card.upload_chunks.len()), (1, 1));
-        unsafe {
-            card.value += 1;
-            card.queue.Signal(&card.fence, card.value).unwrap();
-        }
+        card.value += 1;
+        card.signal_after(&card.fence.clone(), card.value);
         wait_idle(&mut card);
         card.reclaim();
         assert_eq!(card.tiles.free_units(), card.tiles.total(), "every tile run back");
@@ -2911,9 +2915,8 @@ mod tests {
         unsafe {
             s.list.CopyBufferRegion(&back, 0, &copy, 0, bytes.len() as u64);
             s.list.Close().unwrap();
-            card.queue.ExecuteCommandLists(&[Some(s.list.cast::<ID3D12CommandList>().unwrap())]);
             card.value += 1;
-            card.queue.Signal(&card.fence, card.value).unwrap();
+            card.sub.push(crate::submit::Op::Run { list: s.list.cast::<ID3D12CommandList>().unwrap(), fence: card.fence.clone(), value: card.value });
         }
         let t = std::time::Instant::now();
         while !card.idle() {

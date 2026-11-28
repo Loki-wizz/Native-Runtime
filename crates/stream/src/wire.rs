@@ -787,9 +787,9 @@ enum Conv {
 // SAFETY: Direct3D 12 resources may be used from any thread.
 unsafe impl Send for Conv {}
 
-/// The gate fence and the copy queue that signals it.
-struct Gate(windows::Win32::Graphics::Direct3D12::ID3D12Fence, std::sync::OnceLock<windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue>);
-// SAFETY: Direct3D 12 fences and queues may be used from any thread.
+/// The gate fence (signalled on the copy queue by the card submitter).
+struct Gate(windows::Win32::Graphics::Direct3D12::ID3D12Fence);
+// SAFETY: Direct3D 12 fences may be used from any thread.
 unsafe impl Send for Gate {}
 unsafe impl Sync for Gate {}
 
@@ -831,7 +831,7 @@ fn gate() -> Option<&'static Gate> {
         return Some(g);
     }
     let f = unsafe { gfx::device()?.CreateFence(0, windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE) }.ok()?;
-    let _ = GATE.set(Gate(f, std::sync::OnceLock::new()));
+    let _ = GATE.set(Gate(f));
     GATE.get()
 }
 
@@ -952,20 +952,22 @@ fn finished(t: u64) {
 /// (its batch submitted first).
 fn pass(t: u64) {
     let g = GATE.get().expect("a ticket without its gate");
-    let q = {
+    // Queued for the card submitter after the batch (no queue call under the wire lock; a
+    // refused signal is passed on the processor there).
+    let queued = {
         let mut w = wire_lock!();
         match live(&mut w).and_then(|l| l.card.as_mut()) {
             Some(c) => {
                 let _ = c.flush();
-                Some(g.1.get_or_init(|| c.copy_queue()))
+                c.signal_after(&g.0, t);
+                true
             }
-            None => g.1.get(),
+            None => false,
         }
     };
-    let signalled = q.is_some_and(|q| unsafe { q.Signal(&g.0, t) }.is_ok());
-    if !signalled {
-        // Nothing was copied for any ticket yet (no card), or the queue refused: the gate passes
-        // here, never left behind.
+    if !queued {
+        // Nothing was copied for any ticket yet (no card): the gate passes here, never left
+        // behind.
         GATE_ON_PROCESSOR.hit();
         let _ = unsafe { g.0.Signal(t) };
     }
@@ -992,10 +994,8 @@ mod tests {
             D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
             d.unwrap()
         };
-        let q: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() }) }.unwrap();
         let fence: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
-        let gate = Gate(fence.clone(), std::sync::OnceLock::new());
-        let _ = gate.1.set(q);
+        let gate = Gate(fence.clone());
         assert!(GATE.set(gate).is_ok(), "the gate is this test's");
         // The lock held here the whole time: a hand must not need it.
         let held = wire_lock!();
@@ -1129,27 +1129,38 @@ mod tests {
     /// processor window and a map into the GPU window, a DirectStorage completion by page list,
     /// then a buffer bound there: the pool counts the pages, the bytes land in the game's
     /// pages, and the described range is sent (to the stand-in card: no device in this test).
+    /// The pool's pair of windows and its four pages, through mem's own answers to the game's
+    /// calls, once for the process (mem knows one pool): (processor window, GPU window, pages).
+    fn pool_up() -> &'static (usize, usize, Vec<u64>) {
+        static POOL: std::sync::OnceLock<(usize, usize, Vec<u64>)> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            type Alloc = extern "system" fn(usize, usize, u32, u64, u32) -> usize;
+            type Pages = unsafe extern "system" fn(u64, *mut u64, *mut u64) -> i32;
+            let (alloc, pages): (Alloc, Pages) = unsafe { (std::mem::transmute(export("XMemVirtualAlloc")), std::mem::transmute(export("XMemAllocatePhysicalPages"))) };
+            start();
+            // exe: X-74, X-76 (the pair's classes and the pool's page allocation), as mem answers them.
+            let window = 1usize << 30;
+            let cpu = alloc(0, window, 0x20402000, 0x21, 0x4);
+            let gpu = alloc(0, window, 0x20402000, 0x3, 0x801);
+            assert!(cpu != 0 && gpu != 0);
+            let mut n = 4u64;
+            let mut p = vec![0u64; 4];
+            assert_eq!(unsafe { pages(0x380, &mut n, p.as_mut_ptr()) }, 1);
+            (cpu, gpu, p)
+        })
+    }
+
     #[test]
     fn mem_events_page_list_completion_and_a_bind_reach_the_card_step() {
-        type Alloc = extern "system" fn(usize, usize, u32, u64, u32) -> usize;
-        type Pages = unsafe extern "system" fn(u64, *mut u64, *mut u64) -> i32;
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         type Scatter = unsafe extern "system" fn(*const u64, usize, *const u64) -> i32;
-        let (alloc, pages, scatter): (Alloc, Pages, Scatter) = unsafe {
-            (
-                std::mem::transmute(export("XMemVirtualAlloc")),
-                std::mem::transmute(export("XMemAllocatePhysicalPages")),
-                std::mem::transmute(export("XMemMapPhysicalPagesScatter")),
-            )
+        let scatter: Scatter = unsafe { std::mem::transmute(export("XMemMapPhysicalPagesScatter")) };
+        let (cpu, gpu, p) = pool_up().clone();
+        // Pages the other test of the pool left (back to system pages).
+        let (s0, g0) = {
+            let g = wire_lock!();
+            g.as_ref().map_or((0, 0), |l| (l.pool.system_pages, l.pool.graphics_pages))
         };
-        start();
-        // exe: X-74, X-76 (the pair's classes and the pool's page allocation), as mem answers them.
-        let window = 1usize << 30;
-        let cpu = alloc(0, window, 0x20402000, 0x21, 0x4);
-        let gpu = alloc(0, window, 0x20402000, 0x3, 0x801);
-        assert!(cpu != 0 && gpu != 0);
-        let mut n = 4u64;
-        let mut p = vec![0u64; 4];
-        assert_eq!(unsafe { pages(0x380, &mut n, p.as_mut_ptr()) }, 1);
         let w = mem::pool_windows().expect("mem knows the pool");
         assert_eq!((w.cpu, w.gpu, w.pages), (cpu, gpu, 4));
 
@@ -1160,7 +1171,7 @@ mod tests {
         {
             let g = wire_lock!();
             let l = g.as_ref().expect("the pool came alive at the first event");
-            assert_eq!((l.pool.system_pages, l.pool.graphics_pages), (1, 2));
+            assert_eq!((l.pool.system_pages, l.pool.graphics_pages), (s0 + 1, g0 + 2));
         }
 
         // A zlib request into pages p[1], p[2] by page list, from 0x100 into the first page.
@@ -1196,6 +1207,114 @@ mod tests {
         // Leaving the GPU window turns the two graphics pages back into system pages.
         mem::unmap_pages(gpu + 3 * mem::PAGE, 2);
         let g = wire_lock!();
-        assert_eq!((g.as_ref().unwrap().pool.system_pages, g.as_ref().unwrap().pool.graphics_pages), (3, 0));
+        assert_eq!((g.as_ref().unwrap().pool.system_pages, g.as_ref().unwrap().pool.graphics_pages), (s0 + 3, g0));
+    }
+
+    /// lanes2's stall, by class: the card's driver blocks inside UpdateTileMappings (a test's
+    /// driver on a WARP card in the live wire); a DirectStorage completion that gives a window
+    /// tile card memory returns, and the game's thread gets through `on_gpu_use` for a buffer and
+    /// a texture, while that call is still blocked. A card call made under the wire lock again
+    /// would hold the lock inside the blocked call, or never reach the submitter: either fails.
+    #[test]
+    fn a_blocked_card_call_leaves_the_wire_lock_free() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, gpu, p) = pool_up().clone();
+        let dev: ID3D12Device = unsafe {
+            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+            let mut d: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+            d.unwrap()
+        };
+        let mut card = D3dCard::new(dev, |_, _| {}).unwrap();
+        {
+            let mut g = wire_lock!();
+            let l = live(&mut g).expect("the pool");
+            card.make_window(l.gpu, l.window).unwrap();
+            assert!(l.card.replace(card).is_none(), "no card in the live wire of a test (no device)");
+        }
+        // However the test ends: the driver lets go and the card leaves the live wire (the other
+        // tests of the wire have none).
+        struct Out;
+        impl Drop for Out {
+            fn drop(&mut self) {
+                let mine = wire_lock!().as_mut().and_then(|l| l.card.take());
+                if let Some(c) = mine {
+                    c.submitter().block_tiles(false);
+                }
+            }
+        }
+        let _out = Out;
+        let sub = |f: &dyn Fn(&crate::submit::Submitter)| {
+            let g = wire_lock!();
+            f(g.as_ref().unwrap().card.as_ref().unwrap().submitter());
+        };
+        sub(&|s| s.block_tiles(true));
+        // Page p[3] enters the GPU view at tile 8 and its bytes arrive: the tile gets card
+        // memory (an UpdateTileMappings, blocked in the driver) and the completion returns.
+        let tile = gpu + 8 * mem::PAGE;
+        let p3 = p[3];
+        let copied = crate::card::WINDOW_BYTES.get();
+        let (done, seen) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            assert!(mem::map_pages(tile, &[p3]));
+            arrived_at(tile as u64, 4096);
+            done.send(()).unwrap();
+        });
+        assert!(seen.recv_timeout(std::time::Duration::from_secs(20)).is_ok(), "the completion stood behind the blocked card call");
+        worker.join().unwrap();
+        let t = std::time::Instant::now();
+        loop {
+            let (blocked, queued) = {
+                let g = wire_lock!();
+                let s = g.as_ref().unwrap().card.as_ref().unwrap().submitter();
+                (s.in_blocked_tiles(), s.queued())
+            };
+            if blocked {
+                eprintln!("the submitter is inside the blocked UpdateTileMappings, {queued} calls queued behind it");
+                break;
+            }
+            assert!(t.elapsed().as_secs() < 20, "the tile's mapping never reached the card submitter");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // The game's thread: a buffer's bind and a texture's view in the window.
+        let (done, seen) = std::sync::mpsc::channel();
+        let game = std::thread::spawn(move || {
+            on_gpu_use(gfx::GpuUse::Buffer { va: tile as u64 + 0x100, len: 2048 });
+            let desc = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 256, Height: 256, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default() };
+            on_gpu_use(gfx::GpuUse::Texture { va: (gpu + 12 * mem::PAGE) as u64, desc });
+            done.send(()).unwrap();
+        });
+        assert!(seen.recv_timeout(std::time::Duration::from_secs(20)).is_ok(), "the game's thread stood in on_gpu_use behind the blocked card call");
+        game.join().unwrap();
+        // A stream worker's copy of the bytes into the tile takes the lock twice and is queued
+        // behind the mapping (its order on the queue).
+        let t = std::time::Instant::now();
+        while crate::card::WINDOW_BYTES.get() < copied + 4096 {
+            assert!(t.elapsed().as_secs() < 20, "the worker's copy stood behind the blocked card call");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        sub(&|s| assert!(s.in_blocked_tiles(), "the card call was still blocked when the others got through"));
+        // Let go: every call queued is made, in order, and the copy queue comes idle.
+        sub(&|s| s.block_tiles(false));
+        let t = std::time::Instant::now();
+        loop {
+            let idle = {
+                let mut g = wire_lock!();
+                let c = g.as_mut().unwrap().card.as_mut().unwrap();
+                let _ = c.flush();
+                c.submitter().queued() == 0 && c.idle()
+            };
+            if idle {
+                break;
+            }
+            assert!(t.elapsed().as_secs() < 30, "the copy queue never came idle after the driver let go");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        mem::unmap_pages(tile, 1);
     }
 }

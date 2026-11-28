@@ -48,11 +48,13 @@ static WRITE_KITS: Mutex<Vec<Kit>> = Mutex::new(Vec::new());
 static WRITING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static WRITE_BACKS: host::Counter = host::Counter::new("stream: write-backs of card-written textures the processor wrote through a map (console bytes onto the card at the unmap)");
 static UNKNOWN_LAYOUT: host::Counter = host::Counter::new("stream: read-backs and write-backs refused because gfx did not know the texture's layout");
+static WRITE_LOCKS: host::Counter = host::Counter::new("stream: write locks of textures the card writes (mode 2): nothing read back, no wait on the card");
 static WRITE_FAILED: host::Counter = host::Counter::new("stream: write-backs that failed (the card keeps its bytes)");
 
 /// gfx's hook: the texture at game address `at` (the real resource `res`, the game's
 /// description `game`, its last layout `at_layout`) is mapped by the processor. True when its
 /// console bytes are in the game's memory.
+// exe: X-704 (the lock's modes), X-480; X-722 (the write lock's filler), X-723 (the lock modes)
 pub fn texture_read(at: u64, res: &ID3D12Resource, game: &D3D12_RESOURCE_DESC, at_layout: u32, mode: u32) -> bool {
     // A lock that may write (X-704 mode 2; unknown as well): its bytes go back at the unmap.
     if mode != 1 {
@@ -60,6 +62,16 @@ pub fn texture_read(at: u64, res: &ID3D12Resource, game: &D3D12_RESOURCE_DESC, a
         if !w.contains(&at) {
             w.push(at);
         }
+    }
+    // A write lock (mode 2) reads nothing: the game fills the subresource it locked and the
+    // console's map is only its address (shared memory, no wait). The callers traced overwrite
+    // every byte of what they lock (the light grid clears its whole range, then writes cells;
+    // Bink writes whole planes), so the card's bytes are not wanted, and no wait on the card
+    // either (lanes1: this read-back stood 168 ms, then for good, behind the direct queue's
+    // work, which the game's map never waits for). Its bytes go back at the unmap.
+    if mode == 2 {
+        WRITE_LOCKS.hit();
+        return true;
     }
     let (Some(dev), Some(queue)) = (gfx::device(), gfx::direct_queue()) else {
         FAILED.hit();
@@ -342,6 +354,35 @@ mod tests {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::Win32::Graphics::Dxgi::*;
+
+    /// lanes1's door: the light grid's write lock (mode 2) of a texture the card writes gets its
+    /// address at once, with the game's memory as it was: nothing read back, nothing waited for
+    /// (no queue is asked; in this test there is none, which a read-back would fail on), and its
+    /// bytes marked to go back at the unmap.
+    #[test]
+    fn a_write_lock_reads_nothing_back_and_waits_for_nothing() {
+        let dev: ID3D12Device = unsafe {
+            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+            let mut d: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+            d.unwrap()
+        };
+        let pc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, Width: 32, Height: 32, DepthOrArraySize: 36, MipLevels: 1, Format: DXGI_FORMAT_R32_UINT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() };
+        let mut tex: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &pc, D3D12_RESOURCE_STATE_COMMON, None, &mut tex) }.unwrap();
+        let tex = tex.unwrap();
+        let game = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT(0x100), ..pc };
+        let mem: &'static mut [u8] = Box::leak(vec![0x5au8; 294_912].into_boxed_slice());
+        let at = mem.as_ptr() as u64;
+        let (reads, failed, locks) = (READ_BACKS.get(), FAILED.get(), WRITE_LOCKS.get());
+        assert!(texture_read(at, &tex, &game, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32, 2), "a write lock answers at once");
+        assert!(mem.iter().all(|&b| b == 0x5a), "the game's memory as it was");
+        assert_eq!((READ_BACKS.get(), FAILED.get(), WRITE_LOCKS.get()), (reads, failed, locks + 1), "nothing read back, nothing failed");
+        let mut w = WRITING.lock().unwrap();
+        let k = w.iter().position(|&a| a == at).expect("its bytes go back at the unmap");
+        w.swap_remove(k);
+    }
 
     #[test]
     fn an_unknown_layout_is_refused_by_name() {

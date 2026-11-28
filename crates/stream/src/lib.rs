@@ -34,6 +34,7 @@ mod swizzle;
 pub mod pool;
 pub mod readback;
 mod runs;
+mod submit;
 pub mod wire;
 mod watchdog;
 mod xg;
