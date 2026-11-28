@@ -3,6 +3,7 @@
 //!   shader-tool census <out>   the gate 0 census of those containers: markdown, and a .tsv beside it
 //!   shader-tool lift <out>     lift every container, compile with DXC on all threads, report
 //!   shader-tool dis <key>      one container: stage, instructions (offset, words, name), layout bytes
+//!   shader-tool show <key or name> [out]  one program to read and change: name, parameters, HLSL or listing
 
 use shader::pack::{Exe, Pack, Sites};
 use shader::store::{self, Store};
@@ -22,9 +23,25 @@ fn main() {
         Some("ps-attrs") if args.len() == 3 => ps_attrs(&args[2]),
         Some("sgpr-inputs") => sgpr_inputs(),
         Some("structure") if args.len() >= 3 => structure(&args[2..]),
+        Some("show") if args.len() >= 3 => shader::show::run(&args[2..]),
         Some("fssm-dump") if args.len() >= 3 => fssm_dump(&args[2..]),
         Some("fssm-check") => fssm_check(),
         Some("rectgs") => rectgs(),
+        // pick <layout> <container hash>...: the keys pipeline_keys gives the containers (from
+        // the cache's containers folder) for an input layout "slot,offset,dxgi;..."
+        Some("pick") if args.len() >= 4 => {
+            let dir = host::paths::cache_dir().join("shader").join("containers");
+            let layout: Vec<(u32, u32, u32)> = args[2].split(';').filter_map(|e| {
+                let v: Vec<u32> = e.split(',').filter_map(|x| x.parse().ok()).collect();
+                (v.len() == 3).then(|| (v[0], v[1], v[2]))
+            }).collect();
+            let cs: Vec<Vec<u8>> = args[3..].iter().map(|h| std::fs::read(dir.join(format!("{h}.dxbc"))).unwrap_or_default()).collect();
+            let refs: Vec<&[u8]> = cs.iter().map(|c| c.as_slice()).collect();
+            for (h, k) in args[3..].iter().zip(shader::cache::pipeline_keys(&refs, &layout)) {
+                println!("{h} -> {k:?} (candidates {:?})", shader::cache::keys_for(&cs[args[3..].iter().position(|x| x == h).unwrap()]));
+            }
+            Ok(())
+        }
         _ => Err("usage: shader-tool extract | census <out.md> | dis <key> | lift <out.md> | ps-inputs <out.md>".into()),
     };
     if let Err(e) = r {

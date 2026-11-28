@@ -12,6 +12,8 @@ pub mod isa_ops;
 pub mod layout;
 pub mod lift;
 pub mod mask;
+pub mod overrides;
+pub mod show;
 /// The combined vertex-and-primitive stage (lane B; lane D does not edit this folder).
 pub mod ngg;
 pub mod pack;

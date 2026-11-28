@@ -112,6 +112,11 @@ pub fn pipeline_keys(containers: &[&[u8]], layout: &[(u32, u32, u32)]) -> Vec<Op
     let mut cands: Vec<Vec<String>> = containers.iter().map(|c| keys_for(c)).collect();
     for (k, c) in containers.iter().enumerate() {
         if cands[k].len() > 1 && crate::container::kind(c).is_some_and(|x| x.0 == "vs") {
+            // Lane C: candidates with no fetch lines all "fit"; say so by name, not silently.
+            let has_f = |key: &String| std::fs::read_to_string(host::paths::cache_dir().join("shader").join("dxil").join(format!("{key}.bind"))).is_ok_and(|b| b.lines().any(|l| l.starts_with("f\t")));
+            if !cands[k].iter().any(has_f) {
+                host::log!("shader cache: vertex variants {} have no fetch lines in their .bind: the input layout cannot choose", cands[k].join(", "));
+            }
             let fit: Vec<String> = cands[k].iter().filter(|key| fits(key, layout)).cloned().collect();
             if !fit.is_empty() {
                 cands[k] = fit;
