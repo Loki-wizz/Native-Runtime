@@ -137,7 +137,19 @@ static MAPPED_FRAMES: host::Counter = host::Counter::new("stream: Bink planes co
 static NOT_BINK: host::Counter = host::Counter::new("stream: mapped textures that are no Bink plane (converted at their unmap only: a write after the unmap does not reach the card)");
 static MAPPED_GONE: host::Counter = host::Counter::new("stream: mapped textures no longer converted (their address's home is no longer theirs: released)");
 static GFX_ROWS: host::Counter = host::Counter::new("stream: XG row copies into a texture gfx made itself, put straight onto its resource");
+/// Whether a description at an address is of the texture already made there (card description
+/// `old`, the game's size, dimension and slices `game`): a view (slots 70, 71) describes the
+/// same texture with its own mips and a format of its family (typeless, X-349). Another size, a
+/// format of another family (gate4y: a BC1 texture described where a BC7 one of the same size
+/// was, error 28 then device removal) or more levels than were made is a new texture.
+fn same_texture(old: &D3D12_RESOURCE_DESC, game: (u64, u32, i32, u16), new_game: (u64, u32, i32, u16), d: &D3D12_RESOURCE_DESC1) -> bool {
+    let family = d.Format == old.Format || gfx::castable_formats(old.Format, false).contains(&d.Format);
+    game == new_game && family && (d.MipLevels == 0 || d.MipLevels <= old.MipLevels)
+}
+
+static REMADE: host::Counter = host::Counter::new("stream: textures made anew at an address whose texture was of another format family or fewer levels (the old one dropped)");
 static STREAMED_WRITES: host::Counter = host::Counter::new("stream: streamed textures the processor wrote, converted again from the pool's bytes at the unmap (the files' levels and the game's writes)");
+static CONVERTED_AT_MAP: host::Counter = host::Counter::new("stream: mapped textures converted at their first map (bytes written before it)");
 static MAPPED_WRITES: host::Counter = host::Counter::new("stream: levels of gfx-made textures converted after a processor map wrote them (X-393)");
 static TILES_FREED: host::Counter = host::Counter::new("stream: 64 KiB card tiles taken back from unmapped texture levels");
 
@@ -1045,11 +1057,12 @@ impl D3dCard {
             crate::ledger::made(va, crate::ledger::Route::CardWritten, desc_tuple(d), 0, crate::ledger::Proof::None);
             return Vec::new();
         }
-        // ponytail: a view (slots 70, 71) describes the same texture with its own mips and format
-        // (typeless, X-349), so size, dimension and slices tell a new texture at an address apart.
         let game = (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1));
-        if self.textures.get(&va).is_some_and(|t| t.game == game) {
+        if self.textures.get(&va).is_some_and(|t| same_texture(&t.desc, t.game, game, d)) {
             return Vec::new();
+        }
+        if self.textures.contains_key(&va) {
+            REMADE.hit();
         }
         self.drop_texture(va);
         let (w, h, arrays) = (d.Width as usize, d.Height as usize, d.DepthOrArraySize.max(1));
@@ -1389,6 +1402,8 @@ impl D3dCard {
         let done = self.convert_source(va, subs);
         if done {
             REWRITES.add(subs.len() as u64);
+            let len = self.textures.get(&va).map_or(0, |t| t.len);
+            note_fill(va, FILL_MAPPED, len);
         }
         done
     }
@@ -1465,6 +1480,7 @@ impl D3dCard {
             return false;
         }
         MAPPED_WRITES.add(subs.len() as u64);
+        note_fill(va, FILL_MAPPED, len as u64);
         true
     }
 
@@ -1486,6 +1502,13 @@ impl D3dCard {
         MAPPED.hit();
         crate::ledger::made(va, crate::ledger::Route::ProcessorMapped, desc_tuple(d), (shape.slice * shape.arrays as usize) as u64, proof(&shape));
         self.mapped.insert(va, Mapped { res: res.clone(), desc: *d, cpu, len: shape.slice * shape.arrays as usize, counted: false });
+        // What the game wrote before its first map (XG copies, gate4y: a 128x72 R32 texture
+        // filled by seven copies, then mapped, never converted) is converted now; later writes at
+        // each unmap or Bink decode. A streamed texture is not: its levels come from the files.
+        let streamed = self.textures.get(&va).is_some_and(|t| t.source.is_none());
+        if !streamed && self.processor_wrote(va, cpu, res, d) {
+            CONVERTED_AT_MAP.hit();
+        }
     }
 
     /// At an unmap of the texture at `only`: its bytes, written while it was held, are converted
@@ -1705,6 +1728,21 @@ impl D3dCard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// gate4y: a BC1 description where a BC7 texture of the same size was is a new texture; a
+    /// view in its own family with fewer levels is the same one.
+    #[test]
+    fn a_description_of_another_family_is_a_new_texture() {
+        let old = D3D12_RESOURCE_DESC { Width: 2048, Height: 2048, MipLevels: 10, Format: DXGI_FORMAT(99), ..Default::default() };
+        let g = (2048, 2048, 3, 1);
+        let d = |fmt, mips| D3D12_RESOURCE_DESC1 { Width: 2048, Height: 2048, MipLevels: mips, Format: DXGI_FORMAT(fmt), ..Default::default() };
+        assert!(same_texture(&old, g, g, &d(99, 10)));
+        assert!(same_texture(&old, g, g, &d(98, 4)), "BC7 unorm view of a BC7 srgb texture");
+        assert!(same_texture(&old, g, g, &d(99, 0)));
+        assert!(!same_texture(&old, g, g, &d(71, 10)), "BC1 where BC7 was");
+        assert!(!same_texture(&old, g, g, &d(99, 11)), "more levels than were made");
+        assert!(!same_texture(&old, g, (1024, 1024, 3, 1), &d(99, 10)));
+    }
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Dxgi::*;
 

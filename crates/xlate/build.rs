@@ -2,7 +2,8 @@
 //! (`victory-gpu`'s `shader_cache`): a rebuilt executable whose translator did
 //! not change keeps its cached translations. Also lists every `VICTORY_*`
 //! switch the translator reads, whose values join the key at run time.
-//! Reads only this crate's `src` folder; writes nothing but cargo directives.
+//! Reads only this crate's `src` folder, less its test files (`*_tests.rs`); writes nothing but
+//! cargo directives.
 
 use std::path::{Path, PathBuf};
 
@@ -14,7 +15,9 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
         let p = e.path();
         if p.is_dir() {
             files(&p, out);
-        } else if p.extension().is_some_and(|x| x == "rs") {
+        } else if p.extension().is_some_and(|x| x == "rs") && !p.file_stem().is_some_and(|s| s == "tests" || s.to_string_lossy().ends_with("_tests")) {
+            // (a test file, `*_tests.rs`, is not the translator: a change to one keeps the
+            // caches; a `#[cfg(test)]` block inside a translator file still counts)
             out.push(p);
         }
     }
