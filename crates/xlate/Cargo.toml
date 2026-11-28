@@ -1,0 +1,30 @@
+[package]
+name = "xlate"
+description = "The conversion engine (Decision 9): the console's shader containers to DXIL, offline. Source: the old layer's victory-shader at 4690d05b (upstream fork, GPL-3); private build only."
+version = "0.0.0"
+edition = "2024"
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[dependencies]
+# Cut from the old crate: blake3 (container names for the old native-RT lists: a local hash),
+# thiserror (written out), zlib-rs (host::inflate), windows-sys (the windows crate).
+host.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+# The archive reader for the bin (the pack, the exe's sites): native's own.
+shader.workspace = true
+
+[features]
+# Host D3D12 pipeline checks (`emit::host`).
+host = []
+# Debugging switches (emitted-module dumps and the like).
+diagnostics = []
