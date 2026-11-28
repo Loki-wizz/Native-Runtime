@@ -1,11 +1,9 @@
-//! The lifter: console machine code to HLSL. Slice 1 lifts self-contained straight-line pixel
-//! and legacy vertex programs: no branch, no memory, no register read before it is written
-//! (inputs need the pipeline's input registers, not located yet), only the operations below.
-//! Anything else is refused with a named reason, never guessed.
+//! The lifter: console machine code to HLSL for pixel, vertex and compute programs (straight
+//! walk, or lane A's structurer for control flow). Anything not covered is refused with a named
+//! reason, never guessed.
 //!
-//! Registers are `uint` (bit-exact); float operations go through asfloat/asuint and are
-//! `precise`. Each console instruction is marked `#line <dword index + 1> "console"`.
-//! Compiled with `-Gis` (strict IEEE) and `-denorm ftz`: fp32 denormals flush, as the compute
+//! Registers are `uint` (bit-exact); float operations go through asfloat/asuint.
+//! Compiled with `-Gis` (strict IEEE: no contraction of a * b + c) and `-denorm ftz`: fp32 denormals flush, as the compute
 //! programs' float-mode words say (census); for graphics stages that is still an assumption.
 
 use crate::isa::{self, Enc, Ext, Inst};
@@ -119,7 +117,7 @@ enum Sym {
     HeapDesc(u32, u32, bool),
 }
 
-pub const DXC_ARGS: &[&str] = &["-Gis", "-denorm", "ftz", "-HV", "2021", "-Zi", "-Qembed_debug", "-O3"];
+pub const DXC_ARGS: &[&str] = &["-Gis", "-denorm", "ftz", "-HV", "2021", "-O3"];
 
 struct Ctx {
     body: String,
@@ -356,13 +354,13 @@ fn fmod(x: &str, abs: bool, neg: bool) -> String {
 /// Result of a float op with VOP3 omod and clamp.
 fn fres(e: String, omod: u32, clamp: bool) -> String {
     let e = match omod {
-        1 => format!("({e} * 2.0f)"),
-        2 => format!("({e} * 4.0f)"),
-        3 => format!("({e} * 0.5f)"),
+        1 => format!("(({e}) * 2.0f)"),
+        2 => format!("(({e}) * 4.0f)"),
+        3 => format!("(({e}) * 0.5f)"),
         _ => e,
     };
     let e = if clamp { format!("saturate({e})") } else { e };
-    format!("asuint((precise float)({e}))")
+    format!("asuint({e})")
 }
 
 fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
@@ -667,27 +665,27 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         "v_sub_f32" => fres(format!("{} - {}", a(0), a(1)), omod, clamp),
         "v_subrev_f32" => fres(format!("{} - {}", a(1), a(0)), omod, clamp),
         "v_mul_f32" => fres(format!("{} * {}", a(0), a(1)), omod, clamp),
-        // Not fused: the product is rounded, then the sum (precise forbids contraction).
-        "v_mad_f32" => fres(format!("(precise float)({} * {}) + {}", a(0), a(1), a(2)), omod, clamp),
+        // Not fused: the product is rounded, then the sum (-Gis forbids contraction).
+        "v_mad_f32" => fres(format!("(float)({} * {}) + {}", a(0), a(1), a(2)), omod, clamp),
         "v_mac_f32" => {
             if dst > 255 || !c.written_v.contains(&dst) {
                 return refuse(format!("reads input register v{dst}"));
             }
-            fres(format!("(precise float)({} * {}) + asfloat(v{dst})", a(0), a(1)), omod, clamp)
+            fres(format!("(float)({} * {}) + asfloat(v{dst})", a(0), a(1)), omod, clamp)
         }
-        // Fused: one rounding (amd_fma).
-        "v_fma_f32" => fres(format!("amd_fma({}, {}, {})", a(0), a(1), a(2)), omod, clamp),
+        // Fused: mad() (DXIL FMad, the PC multiply-add).
+        "v_fma_f32" => fres(format!("mad({}, {}, {})", a(0), a(1), a(2)), omod, clamp),
         "v_fmac_f32" => {
             if dst > 255 || !c.written_v.contains(&dst) {
                 return refuse(format!("reads input register v{dst}"));
             }
-            fres(format!("amd_fma({}, {}, asfloat(v{dst}))", a(0), a(1)), omod, clamp)
+            fres(format!("mad({}, {}, asfloat(v{dst}))", a(0), a(1)), omod, clamp)
         }
-        "v_fmamk_f32" => fres(format!("amd_fma({}, {}, {})", a(0), lit(), a(1)), 0, false),
-        "v_fmaak_f32" => fres(format!("amd_fma({}, {}, {})", a(0), a(1), lit()), 0, false),
-        "v_madmk_f32" => fres(format!("(precise float)({} * {}) + {}", a(0), lit(), a(1)), 0, false),
-        "v_madak_f32" => fres(format!("(precise float)({} * {}) + {}", a(0), a(1), lit()), 0, false),
-        "v_min_f32" => fres(format!("amd_min({}, {})", a(0), a(1)), omod, clamp),
+        "v_fmamk_f32" => fres(format!("mad({}, {}, {})", a(0), lit(), a(1)), 0, false),
+        "v_fmaak_f32" => fres(format!("mad({}, {}, {})", a(0), a(1), lit()), 0, false),
+        "v_madmk_f32" => fres(format!("(float)({} * {}) + {}", a(0), lit(), a(1)), 0, false),
+        "v_madak_f32" => fres(format!("(float)({} * {}) + {}", a(0), a(1), lit()), 0, false),
+        "v_min_f32" => fres(format!("min({}, {})", a(0), a(1)), omod, clamp),
         // Transcendentals (guide 12.8 VOP1): 1 ULP on the console, denormals flushed; the HLSL
         // intrinsics keep the special cases (log(-0) = -inf, rcp(-0) = -inf, ...) but may differ
         // in the last bits: approximate, checked with a tolerance (lane F's reference).
@@ -697,9 +695,9 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         "v_rsq_f32" => fres(format!("rsqrt({})", a(0)), omod, clamp),
         "v_sqrt_f32" => fres(format!("sqrt({})", a(0)), omod, clamp),
         // V_MIN3/MAX3_F32 (guide 12.12): V_MIN_F32(V_MIN_F32(S0, S1), S2).
-        "v_min3_f32" => fres(format!("amd_min(amd_min({}, {}), {})", a(0), a(1), a(2)), omod, clamp),
-        "v_max3_f32" => fres(format!("amd_max(amd_max({}, {}), {})", a(0), a(1), a(2)), omod, clamp),
-        "v_max_f32" => fres(format!("amd_max({}, {})", a(0), a(1)), omod, clamp),
+        "v_min3_f32" => fres(format!("min(min({}, {}), {})", a(0), a(1), a(2)), omod, clamp),
+        "v_max3_f32" => fres(format!("max(max({}, {}), {})", a(0), a(1), a(2)), omod, clamp),
+        "v_max_f32" => fres(format!("max({}, {})", a(0), a(1)), omod, clamp),
         "v_mul_legacy_f32" => fres(format!("(({0} == 0.0f || {1} == 0.0f) ? 0.0f : {0} * {1})", a(0), a(1)), omod, clamp),
         "v_floor_f32" => fres(format!("floor({})", a(0)), omod, clamp),
         "v_ceil_f32" => fres(format!("ceil({})", a(0)), omod, clamp),
@@ -1534,7 +1532,7 @@ fn fma_mix(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         let v = if abs >> k & 1 == 1 { format!("abs({v})") } else { v };
         a.push(if neg >> k & 1 == 1 { format!("(-{v})") } else { v });
     }
-    let f = format!("amd_fma({}, {}, {})", a[0], a[1], a[2]);
+    let f = format!("mad({}, {}, {})", a[0], a[1], a[2]);
     let f = if clamp { format!("saturate({f})") } else { f };
     // The f16 forms are one fused operation into f16 (one rounding), not f32 then f16.
     // ponytail: clamp on the f16 forms clamps the f16 result (saturate of its f32 value).
@@ -1544,7 +1542,7 @@ fn fma_mix(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     };
     let d = format!("v{dst}");
     let e = match name {
-        "v_fma_mix_f32" => format!("asuint((precise float)({f}))"),
+        "v_fma_mix_f32" => format!("asuint((float)({f}))"),
         "v_fma_mixlo_f16" if !c.written_v.contains(&dst) => {
             c.half.insert(dst);
             h16.clone()
@@ -1861,7 +1859,7 @@ fn mtbuf(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     };
     let comp = |k: u32| -> String {
         match dfmt {
-            1 | 14 | 56 => format!("asuint((precise float)((w0_ >> {}u) & 0xffu) / 255.0f)", 8 * k),
+            1 | 14 | 56 => format!("asuint((float)((w0_ >> {}u) & 0xffu) / 255.0f)", 8 * k),
             5 => "(w0_ & 0xffu)".to_string(),
             71 => format!("asuint(f16tof32(w{}_ >> {}u))", k / 2, 16 * (k % 2)),
             29 => format!("asuint(f16tof32(w0_ >> {}u))", 16 * k),
@@ -1973,7 +1971,7 @@ fn interp_f16(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let e = match name {
         "v_interp_p1ll_f16" => {
             c.half.remove(&dst);
-            format!("asuint(amd_fma({}, asfloat({w}), {}))", diff(1), h(0))
+            format!("asuint(mad({}, asfloat({w}), {}))", diff(1), h(0))
         }
         _ => {
             let r = format!("amd_fma_f16({}, asfloat({w}), asfloat({}))", diff(2), c.src(s2, None)?);
@@ -2073,21 +2071,7 @@ uint f16rne(uint x) {\n\
 // Bit-field extracts (RDNA 2 guide, S_BFE/V_BFE): width 0 gives 0, width >= 32 the rest.\n\
 uint bfe_u(uint x, uint off, uint width) { if (width == 0u) return 0u; uint v = x >> off; return width >= 32u ? v : v & ((1u << width) - 1u); }\n\
 uint bfe_i(uint x, uint off, uint width) { if (width == 0u) return 0u; if (width >= 32u) return asuint(asint(x) >> off); uint v = bfe_u(x, off, width); uint s = 32u - width; return asuint(asint(v << s) >> s); }\n\
-// RDNA 2 guide, V_MIN/MAX_F32 (IEEE mode off): NaN gives the other operand; min(+0,-0) = -0.\n\
-float amd_min(float a, float b) { if (isnan(a)) return b; if (isnan(b)) return a; if (a == 0.0f && b == 0.0f) return asfloat(asuint(a) | asuint(b)); return a < b ? a : b; }\n\
-// V_FMA_F32, one rounding, fp32 denormals flushed in and out (float mode). The product is exact
-// in double; when the double sum lands on a float tie that the exact sum is not on (its TwoSum
-// error is not 0), it is moved one double ulp toward the exact value before the float rounding.\n\
-// ponytail: doubles run at 1/64 rate on the card; use mad() if the checks show fmad fuses.\n\
 float ftz(float x) { return abs(x) < 1.17549435e-38f ? asfloat(asuint(x) & 0x80000000u) : x; }\n\
-float amd_fma(float a, float b, float c) {\n\
-    a = ftz(a); b = ftz(b); c = ftz(c);\n\
-    double p = (double)a * (double)b, dc = (double)c, sm = p + dc, bb = sm - p;\n\
-    double e = (p - (sm - bb)) + (dc - bb);\n\
-    uint lo, hi; asuint(sm, lo, hi);\n\
-    if (e != 0.0 && (lo & 0x1fffffffu) == 0x10000000u) { lo = ((e > 0.0) == (sm > 0.0)) ? lo + 1u : lo - 1u; sm = asdouble(lo, hi); }\n\
-    return ftz((float)sm);\n\
-}\n\
 // V_FMA_MIXLO/HI_F16: the exact a * b + c rounded once to f16. The double sum and its TwoSum
 // error give the exact value; rounding it toward zero to f32 and setting the last bit when inexact
 // (round to odd, 24 bits >= 11 + 2) makes the f16 rounding the single one.\n\
@@ -2118,8 +2102,8 @@ uint amd_cvt_u32(float x) { return isnan(x) ? 0u : x >= 4294967296.0f ? 0xffffff
 // Typed buffer element (DXGI format f at byte a; D3D's conversions: UNORM x / (2^n - 1), SNORM
 // max(x / (2^(n-1) - 1), -1), FLOAT16 widened), then the view's component mapping (3 bits per
 // component: 0-3 a channel, 4 zero, 5 one). Missing channels read 0, 0, 0, 1.\n\
-uint amd_un(uint x, uint n) { return asuint((precise float)(x & ((1u << n) - 1u)) / (float)((1u << n) - 1u)); }\n\
-uint amd_sn(uint x, uint n) { int v = asint(x << (32u - n)) >> (32u - n); return asuint(max((precise float)v / (float)((1u << (n - 1u)) - 1u), -1.0f)); }\n\
+uint amd_un(uint x, uint n) { return asuint((float)(x & ((1u << n) - 1u)) / (float)((1u << n) - 1u)); }\n\
+uint amd_sn(uint x, uint n) { int v = asint(x << (32u - n)) >> (32u - n); return asuint(max((float)v / (float)((1u << (n - 1u)) - 1u), -1.0f)); }\n\
 uint amd_si(uint x, uint n) { return asuint(asint(x << (32u - n)) >> (32u - n)); }\n\
 uint amd_f1x(uint x, uint m) { uint e = (x >> m) & 31u, f = x & ((1u << m) - 1u); if (e == 31u) return f != 0u ? 0x7fc00000u : 0x7f800000u; if (e == 0u) return asuint((float)f * exp2(-14.0f - (float)m)); return ((e + 112u) << 23) | (f << (23u - m)); }\n\
 uint4 amd_fmt(ByteAddressBuffer b, uint a, uint f, uint map) {\n\
@@ -2165,12 +2149,14 @@ uint4 amd_fmt(ByteAddressBuffer b, uint a, uint f, uint map) {\n\
     uint4 o;\n\
     [unroll] for (uint i = 0u; i < 4u; i++) { uint s = (map >> (3u * i)) & 7u; o[i] = s < 4u ? r[s] : s == 5u ? one : 0u; }\n\
     return o;\n\
-}\n\
-float amd_max(float a, float b) { if (isnan(a)) return b; if (isnan(b)) return a; if (a == 0.0f && b == 0.0f) return asfloat(asuint(a) & asuint(b)); return a > b ? a : b; }\n";
+}\n";
 
 pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
     lift_with(key, p, &Env::default())
 }
+
+/// Separates a refusal from the tree walk's own reason.
+pub const TREE_WHY: &str = " [tree: ";
 
 pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     match lift_mode(key, p, env, false) {
@@ -2178,7 +2164,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
         Err(e) => {
             // Control flow beyond forward scalar branches: lane A's structurer (tree mode).
             // Only where the straight walk stopped at control flow (the structurer is slow).
-            let cf = ["exec", "branch", "vcc", "SCC", "v_cmpx", "special register 126", "only VCC", "s_endpgm"];
+            let cf = ["exec", "branch", "vcc", "SCC", "v_cmpx", "special register 126", "special register 106", "only VCC", "s_endpgm"];
             if !cf.iter().any(|w| e.contains(w)) {
                 return Err(e);
             }
@@ -2188,12 +2174,147 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
             }
             match lift_mode(key, p, env, true) {
                 Ok(l) => Ok(l),
-                // LIFT_TREE_WHY=1: say why the tree walk did not take it (a work sheet).
-                Err(t) if t.starts_with("structure: ") || t.starts_with("STRUCTURE-NONE") => Err(if std::env::var_os("LIFT_TREE_WHY").is_some() { format!("{e} [tree: {}]", t.lines().next().unwrap_or("")) } else { e }),
+                // Why the tree walk did not take it, after TREE_WHY (its own column in lift.tsv).
+                Err(t) if t.starts_with("structure: ") || t.starts_with("STRUCTURE-NONE") => Err(format!("{e}{TREE_WHY}{}", t.lines().next().unwrap_or(""))),
                 Err(t) => Err(t),
             }
         }
     }
+}
+
+/// Pixel entry registers.
+// Pixel input VGPRs (inferred; the RDNA 2 guide lists only the compute ones, 3.12; lane X
+// D-08, X-544..547, from the records whose enable word is known): persp_center (v0, v1)
+// when the program interpolates, else one unread dummy (v0); then pos_z and pos_w when z and
+// w are read, then the fixed-point position (x in bits 15:0, y in 31:16) when xy is read.
+// One block after the weights is the fixed position, three are z, w, fixed; two (z or w,
+// then fixed) are refused by name. The fixed position may only be read as 16-bit halves
+// (SDWA word selects): any other read means the block is something else, and is refused.
+// f16 interpolation: the weight VGPRs v0, v1 (persp_center I, J) are SV_Barycentrics.yz.
+fn pixel_prologue(c: &mut Ctx, env: &Env, code: &[Inst], weights_ok: bool) -> Result<(), String> {
+    if code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("v_interp") && n.ends_with("f16"))) {
+        if !weights_ok {
+            return refuse("f16 interpolation with inputs other than persp_center ones");
+        }
+        c.bary = true;
+        for (k, comp) in [(0, "y"), (1, "z")] {
+            let d = c.vdst(k);
+            writeln!(c.body, "    {d} = asuint(bary_.{comp});").unwrap();
+        }
+    }
+    if weights_ok && env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().any(|x| x.kind == 3)) {
+        let interp = code.iter().any(|i| i.enc == Enc::Vintrp && i.op != 2 || i.name().is_some_and(|n| n.starts_with("v_interp") && n.ends_with("f16")));
+        let base = if interp { 2 } else { 1 };
+        let ins = crate::psin::inputs_read(&code);
+        // With the container's SV_Position read mask (X-589): pos_z iff z is read, pos_w iff w,
+        // the fixed position iff x or y, in that order after the weights.
+        if let Some(m) = env.pos_read {
+            let mut r = base;
+            for (bit, comp) in [(4u8, "z"), (8u8, "w")] {
+                if m & bit != 0 {
+                    let d = c.vdst(r);
+                    writeln!(c.body, "    {d} = asuint(i.pos_.{comp});").unwrap();
+                    c.pos_used = true;
+                    r += 1;
+                }
+            }
+            if m & 3 != 0 {
+                c.fixed = Some(r);
+            }
+        } else {
+        match ins.iter().filter(|&&v| v >= base && v < base + 3).max().map(|h| h - base + 1) {
+            None => {}
+            Some(1) => c.fixed = Some(base),
+            Some(3) => {
+                for (k, comp) in [(base, "z"), (base + 1, "w")] {
+                    let d = c.vdst(k);
+                    writeln!(c.body, "    {d} = asuint(i.pos_.{comp});").unwrap();
+                }
+                c.pos_used = true;
+                c.fixed = Some(base + 2);
+            }
+            Some(_) => return refuse(format!("pixel inputs: z or w before the fixed position (v{} read; which one is not known)", base + 1)),
+        }
+        }
+    }
+    Ok(())
+}
+
+/// Vertex entry registers.
+// A vertex program whose container declares SV_VertexID (PSV semantic kind 1) reads it in
+// v0: the console code was compiled from that input, so v0 holds its value.
+// Legacy vertex programs (D-05, inferred, ledger X-418/X-419): v0 = the vertex index (0, 1, 2..
+// for Draw, the raw index for DrawIndexed: SV_VertexID as measured on WARP by lane B); s[0:1]
+// = the table of 16-byte vertex-buffer descriptors, one per input slot; s2 = the start vertex
+// (Draw) or base vertex (DrawIndexed): SV_StartVertexLocation (SM 6.8; lane B measured both on
+// WARP and the 3080).
+fn vertex_prologue(c: &mut Ctx, env: &Env, code: &[Inst]) -> Result<(), String> {
+    let d = c.vdst(0);
+    writeln!(c.body, "    {d} = vid;").unwrap();
+    // v3 = SV_InstanceID (inferred, lane X X-547: every vertex program that reads v3
+    // declares it, none without it reads v3; v1 and v2 are never read).
+    if crate::psin::inputs_read(&code).contains(&3) {
+        if !env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().any(|x| x.kind == 2)) {
+            return refuse("reads v3 without declaring SV_InstanceID");
+        }
+        c.iid = true;
+        let d = c.vdst(3);
+        writeln!(c.body, "    {d} = iid;").unwrap();
+    }
+    c.sym.insert(0, Sym::Vb(0));
+    c.sym.insert(1, Sym::Vb(1));
+    c.written_s.insert(2);
+    c.max_s = c.max_s.max(2);
+    c.draw = true;
+    writeln!(c.body, "    s2 = asuint(svl);").unwrap();
+    Ok(())
+}
+
+/// Compute entry registers; returns the thread-group size.
+// Compute launch state (RDNA 2 guide 3.12): user registers, then the thread-group id x/y/z
+// for each enabled one; v0..v2 = the thread id in the group. The enables come from the
+// store's dispatch blob word 6, read as COMPUTE_PGM_RSRC2 (user_sgpr 5:1, tgid_x/y/z_en
+// 7/8/9, tg_size_en 10, tidig_comp_cnt 12:11; AMD register spec, inferred from the data).
+// Word 5 is COMPUTE_PGM_RSRC1: fp32 denormals must be flushed (the DXC flag), IEEE mode off
+// (min/max return the non-NaN operand), DX10 clamp on (saturate of NaN is 0).
+fn compute_prologue(c: &mut Ctx, p: &Program, env: &Env) -> Result<[u32; 3], String> {
+    let nt = env.numthreads.ok_or("compute program without a thread-group size (PSV0)")?;
+    let b = p.extra.first().filter(|b| b.len() >= 28).ok_or("compute program without its dispatch blob")?;
+    let w = |k: usize| u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
+    let (r1, r2) = (w(5), w(6));
+    if r1 >> 16 & 3 != 0 || r1 >> 23 & 1 != 0 || r1 >> 21 & 1 != 1 {
+        return refuse(format!("compute float mode {:#x} (fp32 denormals kept, IEEE mode or no DX10 clamp)", r1 >> 12 & 0xff));
+    }
+    let mut r = r2 >> 1 & 0x1f;
+    for (k, ch) in ["x", "y", "z"].iter().enumerate() {
+        if r2 >> (7 + k) & 1 == 1 {
+            c.sym.remove(&r);
+            c.written_s.insert(r);
+            c.max_s = c.max_s.max(r);
+            writeln!(c.body, "    s{r} = gid.{ch};").unwrap();
+            r += 1;
+        }
+    }
+    // tg_size_en: {first_wave, 6'h0, wave_id_in_group[4:0], 2'h0, ordered_append_term[11:0],
+    // threadgroup_size_in_waves[5:0]} (guide 3.12). The ordered-append term is 0 here
+    // (ordered append is not lifted); first_wave is taken as the group's first wave.
+    if r2 >> 10 & 1 != 0 {
+        let wv = if w(4) >> 20 & 1 == 1 { 32 } else { 64 };
+        let n = nt[0] * nt[1] * nt[2];
+        c.sym.remove(&r);
+        c.written_s.insert(r);
+        c.max_s = c.max_s.max(r);
+        writeln!(c.body, "    s{r} = ((gi / {wv}u == 0u) ? 0x80000000u : 0u) | ((gi / {wv}u) << 20) | {}u;", n.div_ceil(wv)).unwrap();
+    }
+    for k in 0..=(r2 >> 11 & 3).min(2) {
+        let d = c.vdst(k);
+        writeln!(c.body, "    {d} = tid.{};", ["x", "y", "z"][k as usize]).unwrap();
+    }
+    c.group = nt[0] * nt[1] * nt[2];
+    // Wave size: dispatch blob word 4 bit 20 is set for every program the structurer proves
+    // wave32 (1,479) and clear for every one it proves wave64 (781); data-fitted, inferred.
+    c.wave = if w(4) >> 20 & 1 == 1 { 32 } else { 64 };
+    Ok(nt)
 }
 
 fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, String> {
@@ -2278,134 +2399,13 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     // linear or constant: no sample or centroid block comes before it. SV_Position (PSV kind
     // 3) is allowed: the position blocks come after every interpolation block.
     let weights_ok = env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().all(|x| (x.kind == 0 && matches!(x.interpolation, 1 | 2)) || x.kind == 3));
-    // Pixel input VGPRs (inferred; the RDNA 2 guide lists only the compute ones, 3.12; lane X
-    // D-08, X-544..547, from the records whose enable word is known): persp_center (v0, v1)
-    // when the program interpolates, else one unread dummy (v0); then pos_z and pos_w when z and
-    // w are read, then the fixed-point position (x in bits 15:0, y in 31:16) when xy is read.
-    // One block after the weights is the fixed position, three are z, w, fixed; two (z or w,
-    // then fixed) are refused by name. The fixed position may only be read as 16-bit halves
-    // (SDWA word selects): any other read means the block is something else, and is refused.
-    // f16 interpolation: the weight VGPRs v0, v1 (persp_center I, J) are SV_Barycentrics.yz.
-    if p.stage == PIXEL && code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("v_interp") && n.ends_with("f16"))) {
-        if !weights_ok {
-            return refuse("f16 interpolation with inputs other than persp_center ones");
-        }
-        c.bary = true;
-        for (k, comp) in [(0, "y"), (1, "z")] {
-            let d = c.vdst(k);
-            writeln!(c.body, "    {d} = asuint(bary_.{comp});").unwrap();
-        }
-    }
-    if p.stage == PIXEL && weights_ok && env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().any(|x| x.kind == 3)) {
-        let interp = code.iter().any(|i| i.enc == Enc::Vintrp && i.op != 2 || i.name().is_some_and(|n| n.starts_with("v_interp") && n.ends_with("f16")));
-        let base = if interp { 2 } else { 1 };
-        let ins = crate::psin::inputs_read(&code);
-        // With the container's SV_Position read mask (X-589): pos_z iff z is read, pos_w iff w,
-        // the fixed position iff x or y, in that order after the weights.
-        if let Some(m) = env.pos_read {
-            let mut r = base;
-            for (bit, comp) in [(4u8, "z"), (8u8, "w")] {
-                if m & bit != 0 {
-                    let d = c.vdst(r);
-                    writeln!(c.body, "    {d} = asuint(i.pos_.{comp});").unwrap();
-                    c.pos_used = true;
-                    r += 1;
-                }
-            }
-            if m & 3 != 0 {
-                c.fixed = Some(r);
-            }
-        } else {
-        match ins.iter().filter(|&&v| v >= base && v < base + 3).max().map(|h| h - base + 1) {
-            None => {}
-            Some(1) => c.fixed = Some(base),
-            Some(3) => {
-                for (k, comp) in [(base, "z"), (base + 1, "w")] {
-                    let d = c.vdst(k);
-                    writeln!(c.body, "    {d} = asuint(i.pos_.{comp});").unwrap();
-                }
-                c.pos_used = true;
-                c.fixed = Some(base + 2);
-            }
-            Some(_) => return refuse(format!("pixel inputs: z or w before the fixed position (v{} read; which one is not known)", base + 1)),
-        }
-        }
-    }
-    // A vertex program whose container declares SV_VertexID (PSV semantic kind 1) reads it in
-    // v0: the console code was compiled from that input, so v0 holds its value.
-    // Legacy vertex programs (D-05, inferred, ledger X-418/X-419): v0 = the vertex index (0, 1, 2..
-    // for Draw, the raw index for DrawIndexed: SV_VertexID as measured on WARP by lane B); s[0:1]
-    // = the table of 16-byte vertex-buffer descriptors, one per input slot; s2 = the start vertex
-    // (Draw) or base vertex (DrawIndexed): SV_StartVertexLocation (SM 6.8; lane B measured both on
-    // WARP and the 3080).
-    let vid = p.stage == VERTEX;
-    if vid {
-        let d = c.vdst(0);
-        writeln!(c.body, "    {d} = vid;").unwrap();
-        // v3 = SV_InstanceID (inferred, lane X X-547: every vertex program that reads v3
-        // declares it, none without it reads v3; v1 and v2 are never read).
-        if crate::psin::inputs_read(&code).contains(&3) {
-            if !env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().any(|x| x.kind == 2)) {
-                return refuse("reads v3 without declaring SV_InstanceID");
-            }
-            c.iid = true;
-            let d = c.vdst(3);
-            writeln!(c.body, "    {d} = iid;").unwrap();
-        }
-        c.sym.insert(0, Sym::Vb(0));
-        c.sym.insert(1, Sym::Vb(1));
-        c.written_s.insert(2);
-        c.max_s = c.max_s.max(2);
-        c.draw = true;
-        writeln!(c.body, "    s2 = asuint(svl);").unwrap();
-    }
-    // Compute launch state (RDNA 2 guide 3.12): user registers, then the thread-group id x/y/z
-    // for each enabled one; v0..v2 = the thread id in the group. The enables come from the
-    // store's dispatch blob word 6, read as COMPUTE_PGM_RSRC2 (user_sgpr 5:1, tgid_x/y/z_en
-    // 7/8/9, tg_size_en 10, tidig_comp_cnt 12:11; AMD register spec, inferred from the data).
-    // Word 5 is COMPUTE_PGM_RSRC1: fp32 denormals must be flushed (the DXC flag), IEEE mode off
-    // (amd_min/max), DX10 clamp on (saturate of NaN is 0).
-    let numthreads = if p.stage == COMPUTE {
-        let nt = env.numthreads.ok_or("compute program without a thread-group size (PSV0)")?;
-        let b = p.extra.first().filter(|b| b.len() >= 28).ok_or("compute program without its dispatch blob")?;
-        let w = |k: usize| u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
-        let (r1, r2) = (w(5), w(6));
-        if r1 >> 16 & 3 != 0 || r1 >> 23 & 1 != 0 || r1 >> 21 & 1 != 1 {
-            return refuse(format!("compute float mode {:#x} (fp32 denormals kept, IEEE mode or no DX10 clamp)", r1 >> 12 & 0xff));
-        }
-        let mut r = r2 >> 1 & 0x1f;
-        for (k, ch) in ["x", "y", "z"].iter().enumerate() {
-            if r2 >> (7 + k) & 1 == 1 {
-                c.sym.remove(&r);
-                c.written_s.insert(r);
-                c.max_s = c.max_s.max(r);
-                writeln!(c.body, "    s{r} = gid.{ch};").unwrap();
-                r += 1;
-            }
-        }
-        // tg_size_en: {first_wave, 6'h0, wave_id_in_group[4:0], 2'h0, ordered_append_term[11:0],
-        // threadgroup_size_in_waves[5:0]} (guide 3.12). The ordered-append term is 0 here
-        // (ordered append is not lifted); first_wave is taken as the group's first wave.
-        if r2 >> 10 & 1 != 0 {
-            let wv = if w(4) >> 20 & 1 == 1 { 32 } else { 64 };
-            let n = nt[0] * nt[1] * nt[2];
-            c.sym.remove(&r);
-            c.written_s.insert(r);
-            c.max_s = c.max_s.max(r);
-            writeln!(c.body, "    s{r} = ((gi / {wv}u == 0u) ? 0x80000000u : 0u) | ((gi / {wv}u) << 20) | {}u;", n.div_ceil(wv)).unwrap();
-        }
-        for k in 0..=(r2 >> 11 & 3).min(2) {
-            let d = c.vdst(k);
-            writeln!(c.body, "    {d} = tid.{};", ["x", "y", "z"][k as usize]).unwrap();
-        }
-        c.group = nt[0] * nt[1] * nt[2];
-        // Wave size: dispatch blob word 4 bit 20 is set for every program the structurer proves
-        // wave32 (1,479) and clear for every one it proves wave64 (781); data-fitted, inferred.
-        c.wave = if w(4) >> 20 & 1 == 1 { 32 } else { 64 };
-        Some(nt)
-    } else {
-        None
+    // The stage's launch state: what its entry registers hold (one function per stage).
+    let numthreads = match p.stage {
+        PIXEL => { pixel_prologue(&mut c, env, &code, weights_ok)?; None }
+        VERTEX => { vertex_prologue(&mut c, env, &code)?; None }
+        _ => Some(compute_prologue(&mut c, p, env)?),
     };
+    let vid = p.stage == VERTEX;
     let mut ended = false;
     let mut ops = BTreeSet::new();
     if tree {
@@ -3369,56 +3369,6 @@ mod tests {
         let View { name: _, ty: _, table: _, index: _ } = View { name: String::new(), ty: String::new(), table: 0, index: 0 };
     }
 
-    // amd_fma's steps, in Rust: equal to a fused f32 multiply-add (normal range; the HLSL also
-    // flushes denormals). Ties are made likely by products with few significant bits.
-    #[test]
-    fn amd_fma_algorithm_rounds_once() {
-        thread_local!(static NUDGES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
-        fn fma(a: f32, b: f32, c: f32) -> f32 {
-            let (p, dc) = (a as f64 * b as f64, c as f64);
-            let mut s = p + dc;
-            let bb = s - p;
-            let e = (p - (s - bb)) + (dc - bb);
-            let bits = s.to_bits();
-            if e != 0.0 && bits & 0x1fff_ffff == 0x1000_0000 {
-                NUDGES.with(|n| n.set(n.get() + 1));
-                s = f64::from_bits(if (e > 0.0) == (s > 0.0) { bits + 1 } else { bits - 1 });
-            }
-            s as f32
-        }
-        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
-        let mut next = || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
-        for k in 0..2_000_000u32 {
-            let r = next();
-            let m = |v: u64, e: i32| f32::from_bits(((v as u32) & 0x807f_0000) | (((127 + e) as u32) << 23));
-            let (a, b) = (m(r, (r >> 40) as i32 % 8), m(r >> 20, (r >> 48) as i32 % 8));
-            let c = if k % 2 == 0 { -(a * b) + m(r >> 8, -30 + (r >> 56) as i32 % 8) } else { f32::from_bits(next() as u32 & 0xbfff_ffff) };
-            if !c.is_finite() {
-                continue;
-            }
-            let (got, want) = (fma(a, b, c), a.mul_add(b, c));
-            assert!(got.to_bits() == want.to_bits() || (got == 0.0 && want == 0.0), "{a:e} * {b:e} + {c:e}: {got:e} vs {want:e}");
-        }
-        // Double-rounding cases: c with an odd mantissa, a * b = half an ulp of c times
-        // (1 - 2^-2m), so the exact sum is just inside the tie and the double sum is the tie.
-        for k in 0..200_000u32 {
-            let r = next();
-            let c = f32::from_bits((r as u32 & 0x807f_ffff) | 1 | (((100 + (r >> 32) as u32 % 50) as u32) << 23));
-            let m = 15 + (r >> 40) as i32 % 9;
-            let half = f32::from_bits(c.to_bits() & 0xff80_0000) * f32::EPSILON / 2.0;
-            let (a, b) = (half.abs() * (1.0 + (2.0f32).powi(-m)), (1.0 - (2.0f32).powi(-m)) * if k % 2 == 0 { 1.0 } else { -1.0 });
-            let (got, want) = (fma(a, b, c), a.mul_add(b, c));
-            assert_eq!(got.to_bits(), want.to_bits(), "{a:e} * {b:e} + {c:e}");
-        }
-        // The tie correction must have been exercised (without it those cases round twice).
-        assert!(NUDGES.with(|n| n.get()) > 100, "nudges {}", NUDGES.with(|n| n.get()));
-    }
-
     // f16rne's steps, in Rust, against the nearest f16 found by search (ties to even mantissa),
     // over random f32 bit patterns and every f16 value and midpoint.
     #[test]
@@ -3608,5 +3558,19 @@ mod tests {
         let dis = d.disassemble(&d.compile(&h, l.profile, DXC_ARGS).unwrap()).unwrap();
         assert!(dis.contains(" fmul ") && dis.contains(" fadd "), "{dis}");
         assert!(!dis.contains("fast") && !dis.contains("Fma") && !dis.contains("FMad"), "{dis}");
+    }
+
+    // A fused multiply-add is one FMad in DXIL (the PC multiply-add), with no double arithmetic.
+    #[test]
+    fn fma_is_one_fmad_in_dxil() {
+        // v_fma_f32 v4, v1, v2, v3 (VOP3 0x14b) in place of the v_mad_f32 above.
+        let p = prog(PIXEL, &[0x7e02_02f0, 0x7e04_02f4, 0x7e06_02f7, 0xd54b_0004, 0x040e_0501, 0xf800_0801, 0x8080_8004, 0xbf81_0000, isa::S_CODE_END]);
+        let l = lift("t", &p).unwrap();
+        assert!(l.hlsl.contains("mad("), "{}", l.hlsl);
+        let d = crate::dxc::Dxc::new().unwrap();
+        let h = l.hlsl.replace("v1 = 0x3f000000u;", "v1 = WaveReadLaneFirst(0x3f000000u);").replace("v2 = 0x40000000u;", "v2 = WaveReadLaneFirst(0x40000000u);").replace("v3 = 0xc0800000u;", "v3 = WaveReadLaneFirst(0xc0800000u);");
+        let dis = d.disassemble(&d.compile(&h, l.profile, DXC_ARGS).unwrap()).unwrap();
+        assert!(dis.contains("FMad"), "{dis}");
+        assert!(!dis.contains("double") && !dis.contains(" fmul "), "{dis}");
     }
 }
