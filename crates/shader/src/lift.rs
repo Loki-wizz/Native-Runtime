@@ -17,6 +17,8 @@ use std::fmt::Write as _;
 
 pub const PIXEL: u32 = 0;
 pub const VERTEX: u32 = 1;
+/// The combined vertex-and-primitive stage, lifted as a mesh shader through lane B's `ngg::emit`.
+pub const NGG: u32 = 2;
 pub const COMPUTE: u32 = 7;
 
 /// HLSL text, profile and DXC arguments for one program.
@@ -40,6 +42,9 @@ pub struct Env {
     pub psv_inputs: Option<Vec<crate::sig::Packed>>,
     /// A compute program's thread-group size (container PSV0).
     pub numthreads: Option<[u32; 3]>,
+    /// A mesh program's output limits (lane B, `ngg::emit::psv_mesh`): vertices, primitives,
+    /// topology.
+    pub mesh: Option<[u32; 3]>,
 }
 
 /// What a scalar register holds when it is not a number the HLSL computes.
@@ -145,6 +150,8 @@ struct Ctx {
     /// Vector registers with only their low half defined (v_fma_mixlo_f16 into a fresh
     /// register): reading them whole is refused until the high half is written.
     half: BTreeSet<u32>,
+    /// NGG (lane B's skeleton): what the program exported and asked for.
+    ngg: Option<crate::ngg::emit::State>,
 }
 
 /// A scalar register is about to take a number: it stops being a symbol or a known constant.
@@ -268,6 +275,7 @@ impl Ctx {
             // SCC as a source (VOP3 / SOP code 253): 0 or 1, when it is known data.
             253 if self.scc && !self.scc_junk => "scc".to_string(),
             106 | 107 => return refuse("vcc as an operand"),
+            124 if self.ngg.is_some() && self.written_s.contains(&124) => "s124".to_string(),
             124 => return refuse("m0 as an operand"),
             126 | 127 => return refuse("exec as an operand"),
             _ => return refuse(format!("source operand code {code}")),
@@ -748,10 +756,10 @@ fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             return Ok(());
         }
         // m0 carries the primitive's attribute offset for v_interp; HLSL inputs need none.
-        (Enc::Sop1, "s_mov_b32") if d == 124 => return Ok(()),
+        (Enc::Sop1, "s_mov_b32") if d == 124 && c.ngg.is_none() => return Ok(()),
         _ => {}
     }
-    if d > 105 {
+    if d > 105 && !(d == 124 && c.ngg.is_some()) {
         return refuse(format!("{name} writing special register {d}"));
     }
     // Each op: the result, and the SCC it sets (RDNA 2 guide, 12.1 SOP2, 12.2 SOPK, 12.3 SOP1,
@@ -1771,14 +1779,40 @@ fn vintrp(c: &mut Ctx, i: &Inst, weights_ok: bool) -> Result<(), String> {
     }
 }
 
+/// s_sendmsg in an NGG program (RDNA 2 guide 12.5.1): message type in SIMM16[3:0]; 9 is GS
+/// alloc req (lane B's skeleton). Others are refused by number.
+fn ngg_msg(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    let msg = i.f(3, 0);
+    if msg != 9 {
+        return refuse(format!("s_sendmsg {msg} in a mesh program"));
+    }
+    let m0 = c.src(124, None)?;
+    let t = crate::ngg::emit::alloc(c.ngg.as_mut().unwrap(), &m0)?;
+    c.body.push_str(&t);
+    Ok(())
+}
+
 fn export(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
-    if c.tree {
+    if c.tree && stage != NGG {
         writeln!(c.body, "    exp_ = true;").unwrap();
     }
     let en = i.f(3, 0);
     let target = i.f(9, 4);
     let compr = i.f(10, 10) == 1;
     let vs: Vec<u32> = (0..4).map(|k| i.f(39 + 8 * k, 32 + 8 * k)).collect();
+    if stage == NGG {
+        // Lane B's skeleton: sources as uint expressions, enabled ones only.
+        let mut srcs: [String; 4] = Default::default();
+        for k in 0..4 {
+            if en >> k & 1 == 1 {
+                srcs[k] = c.src(256 + vs[k], None)?;
+            }
+        }
+        let st = c.ngg.as_mut().unwrap();
+        let t = crate::ngg::emit::export(st, target, en, compr, i.f(11, 11) == 1, srcs)?;
+        c.body.push_str(&t);
+        return Ok(());
+    }
     let mut comp = Vec::new();
     for k in 0..4u32 {
         let on = if compr { en >> (k / 2 * 2) & 3 != 0 } else { en >> k & 1 == 1 };
@@ -1971,13 +2005,13 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
 }
 
 fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, String> {
-    if p.stage != PIXEL && p.stage != VERTEX && p.stage != COMPUTE {
+    if p.stage != PIXEL && p.stage != VERTEX && p.stage != COMPUTE && p.stage != NGG {
         return refuse(format!("stage {} is not in slice 1", crate::census::STAGES[p.stage as usize]));
     }
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
         sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), views: Vec::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
-        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), w64: false, cur: 0 };
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), w64: false, cur: 0, ngg: None };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
@@ -2105,6 +2139,11 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     } else {
         None
     };
+    if p.stage == NGG {
+        let nt = env.numthreads.ok_or("mesh program without a thread-group size (PSV0)")?;
+        let [v, pr, topo] = env.mesh.ok_or("mesh program without its output limits (PSV0)")?;
+        c.ngg = Some(crate::ngg::emit::State::new(nt[0] * nt[1] * nt[2], v, pr, topo)?);
+    }
     let mut ended = false;
     let mut ops = BTreeSet::new();
     if tree {
@@ -2137,6 +2176,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
             Enc::Sopp => match name {
                 "s_endpgm" if !c.cond.is_empty() => return refuse("s_endpgm inside a branch"),
                 "s_endpgm" => ended = true,
+                "s_sendmsg" if p.stage == NGG => ngg_msg(&mut c, i)?,
                 // A forward scalar branch skips to its target: the code between is an if block.
                 // RDNA 2 guide 12.5 SOPP: PC = PC + signext(SIMM16 * 4) + 4 when SCC is 0 / 1.
                 "s_cbranch_scc0" | "s_cbranch_scc1" => {
@@ -2185,7 +2225,10 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
         // Lane C's per-draw constants: per input slot (heap index, byte offset, stride, size).
         writeln!(h, "cbuffer lane_c_draw : register(b1, space{LANE_C_SPACE}) {{ uint4 lane_c_vb[16]; uint lane_c_s2; uint lane_c_v0_bias; uint2 lane_c_pad; }};").unwrap();
     }
-    let ins = if numthreads.is_some() {
+    let ngg_ins = c.ngg.as_ref().map(|st| format!("uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex, {}", crate::ngg::emit::params(st)));
+    let ins = if let Some(n) = ngg_ins {
+        n
+    } else if numthreads.is_some() {
         "uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex".to_string()
     } else if vid {
         "uint vid : SV_VertexID, int svl : SV_StartVertexLocation".to_string()
@@ -2210,6 +2253,11 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     }
     // A pixel program with no colour export (null export only) declares no colour output.
     let void = c.outs.is_empty();
+    if let Some(st) = &c.ngg {
+        h.push_str(&crate::ngg::emit::header(st));
+        let [x, y, z] = env.numthreads.unwrap();
+        writeln!(h, "[numthreads({x}, {y}, {z})]").unwrap();
+    }
     if let Some([x, y, z]) = numthreads {
         if c.exchange {
             writeln!(h, "groupshared uint lane_x[{}];", x * y * z).unwrap();
@@ -2247,14 +2295,22 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
             PIXEL if void => "    if (!exp_) discard;\n    return;",
             PIXEL => "    if (!exp_) discard;\n    return o;",
             COMPUTE => "    return;",
+            NGG => "",
             _ => return refuse("a vertex program in tree mode (not lifted yet)"),
         };
         c.body = c.body.replace("@@END@@", end);
     }
-    h.push_str(&c.body);
-    writeln!(h, "{}}}", if void { "" } else { "    return o;\n" }).unwrap();
+    if let Some(st) = &c.ngg {
+        h.push_str(&crate::ngg::emit::prologue(st, "gi"));
+        h.push_str(&c.body);
+        h.push_str(&crate::ngg::emit::epilogue(st, "gi")?);
+        h.push_str("}\n");
+    } else {
+        h.push_str(&c.body);
+        writeln!(h, "{}}}", if void { "" } else { "    return o;\n" }).unwrap();
+    }
     let outputs = c.outs.iter().map(|(decl, field)| (field.clone(), decl.clone())).collect();
-    Ok(Lifted { hlsl: h, profile: match p.stage { PIXEL => "ps_6_6", COMPUTE => "cs_6_6", _ => "vs_6_8" }, ops, void, outputs })
+    Ok(Lifted { hlsl: h, profile: match p.stage { PIXEL => "ps_6_6", COMPUTE => "cs_6_6", NGG => "ms_6_6", _ => "vs_6_8" }, ops, void, outputs })
 }
 
 /// One instruction other than a scalar branch or stop (SOPP), as either walk runs it.
@@ -2423,7 +2479,7 @@ fn tree_body(c: &mut Ctx, code: &[Inst], stage: u32, weights_ok: bool) -> Result
         }
         Node::If { test: Test::Wave(k), .. } => {
             conds.entry(k.at).or_default().insert(k.reg);
-            if !(stage == COMPUTE && !c.w64 && c.group % 32 == 0) {
+            if !(stage == COMPUTE && !c.w64 && c.group % 32 == 0) && !(stage == NGG && std::env::var("NGG_PROBE").is_ok()) {
                 bad = bad.clone().or(Some("a wave-level branch outside wave32 compute (not lifted yet)".into()));
             }
         }
@@ -2618,6 +2674,8 @@ fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], frames: &mu
                 }
                 return Ok(false);
             }
+            Node::End if stage == NGG && c.depth > 0 => return refuse("s_endpgm inside a branch in a mesh program (the epilogue is reached by the whole group)"),
+            Node::End if stage == NGG => return Ok(false),
             Node::End => {
                 writeln!(c.body, "@@END@@").unwrap();
                 return Ok(false);
@@ -2783,6 +2841,8 @@ fn tinst(c: &mut Ctx, code: &[Inst], k: usize, act: crate::structure::Act, stage
     if i.enc == Enc::Sopp {
         return match name {
             "s_endpgm" | "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_setprio" | "s_waitcnt_depctr" => Ok(()),
+            "s_sendmsg" if stage == NGG => ngg_msg(c, i),
+            "s_barrier" if stage == NGG && std::env::var("NGG_PROBE").is_ok() => Ok(()),
             _ if ops::branch(i).is_some() => Ok(()),
             _ => refuse(name.to_string()),
         };

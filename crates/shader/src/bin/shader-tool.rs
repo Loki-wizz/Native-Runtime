@@ -672,7 +672,8 @@ fn lift(out: &str) -> Result<(), String> {
         let rootsig = shader::container::chunk(&d, b"PRIV").and_then(|c| shader::rootsig::decode(c, tag).ok());
         let psv_inputs = shader::container::chunk(&d, b"PSV0").and_then(|c| shader::sig::psv(c).ok()).map(|p| p.inputs);
         let numthreads = shader::container::chunk(&d, b"PSV0").and_then(shader::sig::psv_numthreads);
-        envs.insert(f[0].to_string(), shader::lift::Env { rootsig, psv_inputs, numthreads });
+        let mesh = shader::container::chunk(&d, b"PSV0").and_then(shader::ngg::emit::psv_mesh);
+        envs.insert(f[0].to_string(), shader::lift::Env { rootsig, psv_inputs, numthreads, mesh });
         hash_of.insert(f[0].to_string(), f[6].to_string());
     }
     let no_env = shader::lift::Env::default();
