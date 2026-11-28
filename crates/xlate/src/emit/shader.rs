@@ -51,6 +51,13 @@ pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
 pub const SLOT_REMAP: u32 = SLOT_STRIDES_BYTES;
 /// The [`SLOT_STRIDES`] buffer's length with [`SLOT_REMAP`].
 pub const SLOT_REMAP_BYTES: u32 = SLOT_REMAP + SLOT_STRIDES_COUNT * 4;
+/// With [`slot_remap`] and raw twins ([`set_raw_views`], which must then be
+/// [`SLOT_STRIDES_COUNT`]): the raw twin of view index `i` is index `SLOT_STRIDES_COUNT + i`,
+/// remapped like any view by a second run of [`SLOT_STRIDES_COUNT`] dwords right after the
+/// first (the host slot of index `i`'s raw view, the null slot where none). The buffer is
+/// this long then. Without it the twins of a heap of 1,245,184 title slots would lie past any
+/// host heap.
+pub const SLOT_REMAP_TWIN_BYTES: u32 = SLOT_REMAP_BYTES + SLOT_STRIDES_COUNT * 4;
 
 #[cfg(test)]
 thread_local! {
@@ -71,8 +78,8 @@ thread_local! {
 /// `VICTORY_SLOT_REMAP=1` (off by default): a view picked from the heap by index reads the
 /// host slot the [`SLOT_REMAP`] table gives for that index, instead of the index clamped to
 /// the host heap's null slot, so title slots past NVIDIA's 1,000,000 views reach their views.
-/// Samplers, and raw twins of buffer views (whose index is a host slot already), are not
-/// remapped; strides and view addresses are still read at the shader's own index. Part of
+/// Samplers are not remapped; raw twins of buffer views are, through the table's second run
+/// ([`SLOT_REMAP_TWIN_BYTES`]); strides and view addresses are still read at the shader's own index. Part of
 /// the translation: the shader cache keys on it when set.
 pub fn slot_remap() -> bool {
     #[cfg(test)]
@@ -282,6 +289,11 @@ pub const USER_ROOT_MARK: u32 = 0x10a;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// (lane G) The root UAV `u<MESH_TWIN_UAV>` in [`ROOT_CBV_SPACE`] a mesh program's compute
+/// twin writes its outputs to ([`super::translate_mesh_as_compute`]): the two counts at byte 0,
+/// output row k of vertex i as 16 bytes at `16 + (i * rows + k) * 16`, primitive i's three
+/// indices at `16 + max_vertices * rows * 16 + 16 * i` and 1 at 12 bytes on where it is culled.
+pub const MESH_TWIN_UAV: u8 = 245;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
@@ -384,6 +396,32 @@ pub const USER_GROUP_BASE: u32 = 0x107;
 /// holds in its 16-bit float stand-in. Asked for by pixel programs only
 /// with [`e5_export`] on.
 pub const USER_E5_TARGETS: u32 = 0x108;
+/// `RootType::Other` code of a user-data dword the host sets at a draw: the low 32 bits of the
+/// draw's screen-door mask (the console's `PA_SC_AA_MASK`: 16 sample bits for each pixel of a
+/// 2x2 quad, pixel (x & 1, y & 1) at bit 16 * ((y & 1) * 2 + (x & 1)); all ones: no fade);
+/// [`USER_QUAD_MASK`] + 1: its bits from 32 up. Asked for by the quad-mask form of a pixel
+/// program ([`quad_mask`]), which writes its pixel's 16 bits as `SV_Coverage`.
+pub const USER_QUAD_MASK: u32 = 0x10c;
+
+thread_local! {
+    static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether pixel programs translated on this thread now take their quad-mask form
+/// ([`USER_QUAD_MASK`]). A second form, not a switch on every program: a pixel program that
+/// writes `SV_Coverage` loses early depth testing on the host, so only the title's faded draws
+/// should pay for it (the host picks the form where the draw's mask is not all ones).
+pub fn quad_mask() -> bool {
+    QUAD_MASK.get()
+}
+
+/// `f` with [`quad_mask`] on for this thread.
+pub fn with_quad_mask<T>(f: impl FnOnce() -> T) -> T {
+    let was = QUAD_MASK.replace(true);
+    let r = f();
+    QUAD_MASK.set(was);
+    r
+}
 // Host-computed codes that take two (lo, hi) must not meet another code.
 const _: () = assert!(
     USER_GROUP_BASE != USER_ROOT_ADDRESS + 1
@@ -593,6 +631,9 @@ pub(crate) struct Shader {
     pub mesh: Option<Mesh>,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
+    /// (lane G) A mesh shader made as its compute twin ([`super::translate_mesh_as_compute`]):
+    /// its output ops store to the root UAV `u<MESH_TWIN_UAV>` instead.
+    pub mesh_twin: bool,
     /// Dwords of user data the shader reads (0: no user-data buffer).
     pub user_data: u32,
     /// Immediate samplers, bound as `s0..` in [`SAMPLER_SPACE`].
@@ -700,6 +741,7 @@ impl Shader {
             prims: Vec::new(),
             mesh: None,
             geometry: None,
+            mesh_twin: false,
             user_data: 0,
             samplers: 0,
             cmp_samplers: 0,
@@ -758,6 +800,9 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        if self.mesh_twin && matches!(opcode, 168 | 169 | 171 | 172) {
+            return self.twin_store(block, name, opcode, args);
+        }
         // Lane H: the host's wave and quad operations, emulated over the group.
         if let Some(slot) = self.group_lanes
             && matches!(opcode, 110..=123 | 135)
@@ -979,11 +1024,12 @@ impl Shader {
         // (the raw twins of buffer views lie past it: such an index comes bounded)
         let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
-        let index = if !sampler && !bounded && slot_remap() {
+        let index = if !sampler && slot_remap() {
             // `VICTORY_SLOT_REMAP`: v = min(index, entries - 1), the host slot is the table's
             // dword v (the null slot where nothing is mapped, so no clamp is needed past it).
+            // A raw twin's index comes bounded in the second run ([`SLOT_REMAP_TWIN_BYTES`]).
             let i32t = self.t.i32;
-            let last = self.m.i32(SLOT_STRIDES_COUNT - 1);
+            let last = self.m.i32(if bounded { 2 * SLOT_STRIDES_COUNT - 1 } else { SLOT_STRIDES_COUNT - 1 });
             let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
             self.m.tag(v, super::bitcode::Tag::Clamp);
             let two = self.m.i32(2);
@@ -1058,7 +1104,67 @@ impl Shader {
     }
 
     /// The finished container.
+    /// (lane G) A mesh output op of the compute twin, as stores to [`MESH_TWIN_UAV`]
+    /// (`storePrimitiveOutput` is dropped: the layout has no primitive values).
+    fn twin_store(&mut self, block: usize, name: &str, opcode: u32, args: &[V]) -> V {
+        use super::bitcode::Bin;
+        let void = self.t.void;
+        let h = self.root_uav_handle(MESH_TWIN_UAV);
+        let rows = self.outputs.iter().filter_map(|e| e.row).max().map_or(0, |r| r + 1);
+        let max_vertices = self.mesh.map_or(0, |m| m.max_vertices);
+        let i32t = self.t.i32;
+        let iu = self.m.undef(i32t);
+        let align = self.m.i32(4);
+        let store = |s: &mut Self, at: V, vals: [V; 4], mask: u8, f32: bool| {
+            let mask = s.m.i8(mask);
+            let (name, ty) = if f32 { ("rawBufferStore.f32", s.t.f32) } else { ("rawBufferStore.i32", s.t.i32) };
+            let u = s.m.undef(ty);
+            let vals = vals.map(|v| if s.m.type_of(v) == ty { v } else { u });
+            s.op(block, name, super::bitcode::Attr::NoUnwind, void, 140, &[h, at, iu, vals[0], vals[1], vals[2], vals[3], mask, align]);
+        };
+        match opcode {
+            168 => {
+                let z = self.m.i32(0);
+                store(self, z, [args[0], args[1], iu, iu], 0b11, false);
+            }
+            169 => {
+                let base = self.m.i32(16 + max_vertices * rows * 16);
+                let k16 = self.m.i32(16);
+                let at = self.m.bin(block, Bin::Mul, args[0], k16);
+                let at = self.m.bin(block, Bin::Add, at, base);
+                let z = self.m.i32(0);
+                let a = self.m.bin(block, Bin::Or, args[1], args[2]);
+                let a = self.m.bin(block, Bin::Or, a, args[3]);
+                let culled = self.m.cmp(block, super::bitcode::pred::EQ, a, z);
+                let culled = self.m.cast(block, super::bitcode::Cast::ZExt, culled, i32t);
+                store(self, at, [args[1], args[2], args[3], culled], 0b1111, false);
+            }
+            171 => {
+                let id = self.m.int_value(args[0]).unwrap_or(0) as usize;
+                let col = self.m.int_value(args[2]).unwrap_or(0) as u32;
+                let row = self.outputs.get(id).and_then(|e| e.row).unwrap_or(0);
+                let n = self.m.i32(rows);
+                let at = self.m.bin(block, Bin::Mul, args[4], n);
+                let k = self.m.i32(row);
+                let at = self.m.bin(block, Bin::Add, at, k);
+                let k16 = self.m.i32(16);
+                let at = self.m.bin(block, Bin::Mul, at, k16);
+                let off = self.m.i32(16 + 4 * (u32::from(self.outputs.get(id).map_or(0, |e| e.col)) + col));
+                let at = self.m.bin(block, Bin::Add, at, off);
+                store(self, at, [args[3], iu, iu, iu], 1, name.ends_with(".f32"));
+            }
+            _ => {}
+        }
+        self.m.undef(void)
+    }
+
     pub fn finish(mut self) -> Vec<u8> {
+        if self.mesh_twin {
+            // the twin is a compute program of the mesh program's group
+            self.mesh = None;
+            self.outputs.clear();
+            self.prims.clear();
+        }
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.

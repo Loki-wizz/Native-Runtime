@@ -46,6 +46,31 @@ fn main() {
         }
         return;
     }
+    // `xlate dump <shaders.rpf> <dir>`: every container found, a digest seen before included,
+    // as <dir>\<n>.dxbc, with dump.tsv (n, digest, bytes, source, name).
+    if args.get(1).map(String::as_str) == Some("dump") && args.len() == 4 {
+        let r = containers(&args[2], true).and_then(|list| {
+            let dir = std::path::PathBuf::from(&args[3]);
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let t = char::from(9);
+            let mut tsv = format!("n{t}digest{t}bytes{t}source{t}name
+");
+            for (n, (src, name, d)) in list.iter().enumerate() {
+                std::fs::write(dir.join(format!("{n}.dxbc")), d).map_err(|e| e.to_string())?;
+                let digest: String = d[4..20].iter().map(|b| format!("{b:02x}")).collect();
+                tsv += &format!("{n}{t}{digest}{t}{}{t}{src}{t}{name}
+", d.len());
+            }
+            std::fs::write(dir.join("dump.tsv"), tsv).map_err(|e| e.to_string())?;
+            eprintln!("xlate dump: {} containers", list.len());
+            Ok(())
+        });
+        if let Err(e) = r {
+            eprintln!("xlate: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let r = match args.get(1).map(String::as_str) {
         Some("build") if args.len() >= 5 && args[3] == "--out" => {
             let num = |flag: &str, default: u32| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|t| t.parse().ok()).unwrap_or(default);
@@ -55,11 +80,21 @@ fn main() {
             // game slot to host slot map; on unless --no-slot-remap).
             xlate::emit::set_host_max_wave(num("--max-wave", 32));
             xlate::emit::set_view_heap_limit(num("--view-limit", 0));
-            xlate::emit::set_raw_views(num("--raw-views", 0));
-            if !args.iter().any(|a| a == "--no-slot-remap") {
+            let remap = !args.iter().any(|a| a == "--no-slot-remap");
+            if remap {
                 // SAFETY: set before any thread starts; the translator reads it once.
                 unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
             }
+            // Renderer port 5 (VICTORY_PORT_CBV=1) reads constant buffers through raw twins;
+            // under the slot remap those are the table's second run, so they start at its
+            // entry count (SLOT_REMAP_TWIN_BYTES) and no other place will do.
+            let twins = xlate::emit::SLOT_STRIDES_COUNT;
+            let raw = num("--raw-views", if remap && xlate::emit::constants_raw() { twins } else { 0 });
+            if remap && raw != 0 && raw != twins {
+                eprintln!("xlate: with the slot remap, --raw-views is {twins} or 0");
+                std::process::exit(1);
+            }
+            xlate::emit::set_raw_views(raw);
             build(&args[2], &args[4], num("--threads", 16) as usize)
         }
         // (lane G) `xlate meshfit <native shader cache> --out <cache folder>`: the mesh programs
@@ -110,7 +145,8 @@ fn list(path: &str) -> Result<(), String> {
 }
 
 /// Every distinct container: (where it came from, its name where the archive gives one, its bytes).
-fn containers(rpf: &str) -> Result<Vec<(String, String, Vec<u8>)>, String> {
+/// `all`: every one found, a digest seen before included (`xlate dump`).
+fn containers(rpf: &str, all: bool) -> Result<Vec<(String, String, Vec<u8>)>, String> {
     let sites = Sites::load(&host::paths::sites_dir().join("shader.pack.txt"))?;
     let exe_path = host::paths::exe();
     let exe = Exe::load(&exe_path)?;
@@ -125,15 +161,30 @@ fn containers(rpf: &str) -> Result<Vec<(String, String, Vec<u8>)>, String> {
             continue;
         }
         for (o, d) in shader::container::scan(&data, &wrap) {
-            if seen.insert(d[4..20].to_vec()) {
+            if seen.insert(d[4..20].to_vec()) || all {
                 out.push((format!("{rpf}@entry{i}+{o:#x}"), shader::container::name_before(&data, o).unwrap_or_default(), d));
             }
         }
     }
-    let raw = std::fs::read(&exe_path).map_err(|e| format!("{}: {e}", exe_path.display()))?;
-    for (o, d) in shader::container::scan_raw(&raw) {
-        if seen.insert(d[4..20].to_vec()) {
-            out.push((format!("exe+{o:#x}"), String::new(), d));
+    // The exe's own and the title's libraries' (XboxBvhBuilder.dll's structure builders, which
+    // the game dispatches: 34 of the programs the old layer's run bound came from there).
+    let mut files = vec![exe_path.clone()];
+    if let Some(dir) = exe_path.parent() {
+        let mut dlls: Vec<_> = std::fs::read_dir(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")))
+            .collect();
+        dlls.sort();
+        files.extend(dlls);
+    }
+    for path in files {
+        let raw = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = if path == exe_path { "exe".to_string() } else { path.file_name().unwrap_or_default().to_string_lossy().into_owned() };
+        for (o, d) in shader::container::scan_raw(&raw) {
+            if seen.insert(d[4..20].to_vec()) || all {
+                out.push((format!("{file}+{o:#x}"), String::new(), d));
+            }
         }
     }
     Ok(out)
@@ -193,12 +244,14 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     let out = std::path::PathBuf::from(out);
     let dxil_dir = out.join("dxil");
     std::fs::create_dir_all(&dxil_dir).map_err(|e| e.to_string())?;
-    let list = containers(rpf)?;
+    let list = containers(rpf, false)?;
     eprintln!("xlate: {} distinct containers ({:.0} s)", list.len(), t0.elapsed().as_secs_f64());
     let next = AtomicUsize::new(0);
     // (index row, stage, Ok or the reason)
     let rows: Mutex<Vec<(usize, String, String, Result<(), String>)>> = Mutex::new(Vec::new());
     let rects: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    // (pixel key, the quad-mask form's result)
+    let quads: Mutex<Vec<(String, Result<(), String>)>> = Mutex::new(Vec::new());
     std::fs::create_dir_all(out.join("rectgs")).map_err(|e| e.to_string())?;
     std::thread::scope(|sc| {
         for _ in 0..threads {
@@ -240,6 +293,28 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
                                 }),
                         },
                     };
+                    // A pixel program's quad-mask form (`xlate::emit::quad_mask`, the title's
+                    // screen-door fade): <key>.qm.dxil and .qm.bind, for draws whose mask is
+                    // not all ones; the plain form keeps early depth testing for the rest.
+                    if res.is_ok() && kind == "ps" {
+                        let q = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| xlate::emit::with_quad_mask(|| xlate::emit::translate(c))));
+                        let q = match q {
+                            Err(_) => Err("translator panic".to_string()),
+                            Ok(Err(e)) => Err(e.to_string()),
+                            Ok(Ok(mut h)) => match v.as_mut().map_err(|e| e.clone()).and_then(|v| v.validate(&mut h.dxil)) {
+                                Err(e) => Err(format!("validator: {}", e.lines().next().unwrap_or(""))),
+                                Ok(()) => std::fs::write(dxil_dir.join(format!("{key}.qm.dxil")), &h.dxil)
+                                    .and_then(|_| std::fs::write(dxil_dir.join(format!("{key}.qm.bind")), bind(&h, &h.dxil)))
+                                    .map_err(|e| e.to_string()),
+                            },
+                        };
+                        if q.is_err() {
+                            for ext in ["qm.dxil", "qm.bind"] {
+                                let _ = std::fs::remove_file(dxil_dir.join(format!("{key}.{ext}")));
+                            }
+                        }
+                        quads.lock().unwrap().push((key.clone(), q));
+                    }
                     if res.is_err() {
                         for ext in ["dxil", "bind"] {
                             let _ = std::fs::remove_file(dxil_dir.join(format!("{key}.{ext}")));
@@ -259,7 +334,7 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     let made = rects.iter().filter(|r| !r.1.starts_with('-')).count();
     std::fs::write(out.join("rectgs.tsv"), rects.iter().map(|(v, g)| format!("{v}{t}{g}\n")).collect::<String>()).map_err(|e| e.to_string())?;
     let [wave, limit, raw, rdna] = xlate::emit::host_settings();
-    let marker = format!("engine=container{t}xlate={}{t}source={}{t}max_wave={wave}{t}view_limit={limit}{t}raw_views={raw}{t}rdna={rdna}{t}slot_remap={}", xlate::TRANSLATOR_VERSION, env!("VICTORY_SHADER_SOURCE_HASH"), xlate::emit::slot_remap() as u8);
+    let marker = format!("engine=container{t}xlate={}{t}source={}{t}max_wave={wave}{t}view_limit={limit}{t}raw_views={raw}{t}rdna={rdna}{t}slot_remap={}{t}port_cbv={}", xlate::TRANSLATOR_VERSION, env!("VICTORY_SHADER_SOURCE_HASH"), xlate::emit::slot_remap() as u8, xlate::emit::constants_raw() as u8);
     let mut index = format!("{marker}\n");
     index += &format!("key{t}layout_hash{t}stage{t}kind{t}name{t}source{t}result\n");
     let mut misses = format!("key{t}stage{t}name{t}reason\n");
@@ -267,12 +342,21 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     let mut by_kind: std::collections::BTreeMap<String, [usize; 2]> = Default::default();
     // (lane G) mesh programs over D3D12's 32 KiB, made per pixel program (meshpairs.tsv): out of
     // the misses only when every pair the game's store gives them is made
-    let over: std::collections::BTreeMap<String, (String, Vec<u8>)> = rows
+    let mut by_lh: std::collections::HashMap<String, Vec<(String, Vec<u8>)>> = Default::default();
+    for (_, _, c) in &list {
+        if let Some(h) = shader::container::hash(c) {
+            by_lh.entry(hex(&h)).or_default().push((hex(&c[4..20]), c.clone()));
+        }
+    }
+    let over: std::collections::BTreeMap<String, (String, Vec<u8>, String)> = rows
         .iter()
         .filter(|(_, kind, _, res)| kind == "ms" && res.as_ref().is_err_and(|w| w.contains("greater than 32768")))
-        .map(|(k, _, key, _)| (key.clone(), (list[*k].1.clone(), list[*k].2.clone())))
+        .map(|(k, _, key, _)| {
+            let c = &list[*k].2;
+            (key.clone(), (list[*k].1.clone(), c.clone(), shader::container::hash(c).map_or(String::new(), |h| hex(&h))))
+        })
         .collect();
-    let (covered, pair_report) = match mesh_pairs(&host::paths::cache_dir().join("shader"), &out, &over) {
+    let (covered, pair_report) = match mesh_pairs(&host::paths::cache_dir().join("shader"), &out, &over, &by_lh) {
         Ok(r) => r,
         Err(e) => (Default::default(), format!("mesh pairs not made: {e}\n")),
     };
@@ -304,12 +388,32 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     }
     std::fs::write(out.join("index.tsv"), index).map_err(|e| e.to_string())?;
     std::fs::write(out.join("misses.tsv"), &misses).map_err(|e| e.to_string())?;
+    let mut quads = quads.into_inner().unwrap();
+    quads.sort_by(|a, b| a.0.cmp(&b.0));
+    let quad_made = quads.iter().filter(|q| q.1.is_ok()).count();
+    let mut quad_why: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut qtsv = format!("key{t}result\n");
+    for (key, q) in &quads {
+        let r = match q {
+            Ok(()) => "ok".to_string(),
+            Err(why) => {
+                *quad_why.entry(why.clone()).or_default() += 1;
+                why.replace(['\t', '\n'], " ")
+            }
+        };
+        qtsv += &format!("{key}{t}{r}\n");
+    }
+    std::fs::write(out.join("quadmask.tsv"), qtsv).map_err(|e| e.to_string())?;
     let mut report = format!("xlate build: {} containers in {:.0} s on {threads} threads\n{marker}\n", rows.len(), t0.elapsed().as_secs_f64());
     for (k, [n, ok]) in &by_kind {
         report += &format!("  {k}: {ok} of {n}\n");
     }
     report += &format!("rect geometry programs: {made} of {} vertex programs\n", rects.len());
     report += &pair_report;
+    report += &format!("quad-mask forms of pixel programs (quadmask.tsv): {quad_made} of {}\n", quads.len());
+    for (why, n) in &quad_why {
+        report += &format!("  {n:6}  {why}\n");
+    }
     report += "not converted:\n";
     for (why, (n, eg)) in &reasons {
         report += &format!("  {n:6}  {why}  (e.g. {eg})\n");
@@ -320,62 +424,64 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     Ok(missed)
 }
 
-/// (lane G) `xlate meshfit`: the pair step alone, on a cache `build` made.
+/// (lane G) `xlate meshfit`: the pair step alone, on a cache `build` made, the containers taken
+/// from the native cache (one per layout hash: a diagnostic, `build` is the bar).
 fn meshfit_cmd(cache: &str, out: &str) -> Result<(), String> {
     let out = std::path::PathBuf::from(out);
+    let cache = std::path::Path::new(cache);
     let t = char::from(9);
     let misses = std::fs::read_to_string(out.join("misses.tsv")).map_err(|e| e.to_string())?;
-    let over: std::collections::BTreeMap<String, String> = misses
+    let keys: std::collections::BTreeSet<String> = misses
         .lines()
         .skip(1)
         .filter_map(|l| {
             let f: Vec<&str> = l.split(t).collect();
-            (f.get(1) == Some(&"ms") && f.get(3).is_some_and(|w| w.contains("greater than 32768"))).then(|| (f[0].to_string(), f[2].to_string()))
+            (f.get(1) == Some(&"ms") && f.get(3).is_some_and(|w| w.contains("greater than 32768"))).then(|| f[0].to_string())
         })
         .collect();
-    let cache = std::path::Path::new(cache);
-    let mut found = cache_containers(cache, &over.keys().collect())?;
-    let over: std::collections::BTreeMap<String, (String, Vec<u8>)> =
-        over.into_iter().filter_map(|(k, n)| found.remove(&k).map(|c| (k, (n, c)))).collect();
-    std::fs::create_dir_all(out.join("dxil")).map_err(|e| e.to_string())?;
-    let (covered, report) = mesh_pairs(cache, &out, &over)?;
-    print!("{report}");
-    println!("covered: {} of {}", covered.len(), over.len());
-    Ok(())
-}
-
-/// (lane G) The native cache's containers (`containers.tsv`, layout hash in column 5) whose
-/// keys are in `keys`.
-fn cache_containers(cache: &std::path::Path, keys: &std::collections::BTreeSet<&String>) -> Result<std::collections::HashMap<String, Vec<u8>>, String> {
-    let t = char::from(9);
-    let mut out = std::collections::HashMap::new();
-    let list = std::fs::read_to_string(cache.join("containers.tsv")).map_err(|e| e.to_string())?;
-    for l in list.lines().skip(1) {
-        let Some(h) = l.split(t).nth(4) else { continue };
-        if let Ok(c) = std::fs::read(cache.join("containers").join(format!("{h}.dxbc"))) {
-            let k = xlate::meshfit::key(&c);
-            if keys.contains(&k) {
-                out.insert(k, c);
+    let index = std::fs::read_to_string(out.join("index.tsv")).map_err(|e| e.to_string())?;
+    let mut names = std::collections::HashMap::new();
+    let mut hashes = std::collections::BTreeSet::new();
+    for l in index.lines().skip(2) {
+        let f: Vec<&str> = l.split(t).collect();
+        if f.len() > 4 {
+            names.insert(f[0].to_string(), f[4].to_string());
+            hashes.insert(f[1].to_string());
+        }
+    }
+    let by_lh = xlate::meshfit::cache_containers(cache, &hashes);
+    let mut over = std::collections::BTreeMap::new();
+    for (lh, cs) in &by_lh {
+        for (k, c) in cs {
+            if keys.contains(k) {
+                over.insert(k.clone(), (names.get(k).cloned().unwrap_or_default(), c.clone(), lh.clone()));
             }
         }
     }
-    Ok(out)
+    std::fs::create_dir_all(out.join("dxil")).map_err(|e| e.to_string())?;
+    let (covered, report) = mesh_pairs(cache, &out, &over, &by_lh)?;
+    print!("{report}");
+    println!("covered: {} of {}", covered.len(), keys.len());
+    Ok(())
 }
 
-/// (lane G) The mesh programs `over` (key, name) made per pixel program (`xlate::meshfit`), from
-/// the native shader cache's store (`cache`): `out\meshpairs\<mesh>.<pixel>.{ms,ps}.{dxil,bind}`
-/// and `out\meshpairs.tsv` (mesh, pixel, form, bytes, fitted bytes; a `ps` file only where the
-/// pixel program is cut too). Returns the mesh programs all of whose pairs are made (with their
-/// pair count) and the report's lines.
+/// (lane G) The mesh programs `over` (key -> name, container, layout hash) made per pixel
+/// program the store's graphics records draw them with (`xlate::meshfit`), for every container
+/// of that pixel program's layout hash (`by_lh`): `out\meshpairs\<mesh>.<pixel>.{ms,ps}.{dxil,bind}`
+/// (`ps` only where the pixel program is cut too; pixel `none` for a record with no pixel
+/// program) and `out\meshpairs.tsv`. A mesh program no record names takes the packed form as
+/// its own `dxil\<key>`. Returns the mesh programs fully made (pair count; 0: packed) and the
+/// report's lines.
 fn mesh_pairs(
     cache: &std::path::Path,
     out: &std::path::Path,
-    over: &std::collections::BTreeMap<String, (String, Vec<u8>)>,
+    over: &std::collections::BTreeMap<String, (String, Vec<u8>, String)>,
+    by_lh: &std::collections::HashMap<String, Vec<(String, Vec<u8>)>>,
 ) -> Result<(std::collections::BTreeMap<String, usize>, String), String> {
-    use xlate::meshfit::{fit, pairs};
+    use xlate::meshfit::{Fit, Form, fit, fit_alone, packed, records};
     let t = char::from(9);
     let sites = Sites::load(&host::paths::sites_dir().join("shader.pack.txt"))?;
-    let (all, by_key) = pairs(cache, sites.get("store_magic")? as u32)?;
+    let rec = records(cache, sites.get("store_magic")? as u32)?;
     let dir = out.join("meshpairs");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut v = xlate::emit::validator::Validator::load(xlate::emit::validator::Validator::default_path().as_deref())?;
@@ -383,14 +489,13 @@ fn mesh_pairs(
     let mut table = String::new();
     let mut forms: std::collections::BTreeMap<String, usize> = Default::default();
     let mut covered = std::collections::BTreeMap::new();
-    for (mk, (name, ms)) in over {
-        let ps: Vec<&String> = all.iter().filter(|(m, _)| m == mk).map(|(_, p)| p).collect();
+    for (mk, (name, ms, mh)) in over {
         let mut row: std::collections::BTreeMap<String, usize> = Default::default();
-        let mut made = 0;
-        for pk in &ps {
-            let r = fit(ms, &by_key[*pk]).and_then(|mut f| {
-                if f.form == xlate::meshfit::Form::Pack {
-                    return Err(format!("needs the packed form ({} bytes cut)", f.fitted));
+        let (mut made, mut tried) = (0, 0);
+        let write = |pk: &str, r: Result<Fit, String>, v: &mut xlate::emit::validator::Validator, tsv: &mut String| -> String {
+            let r = r.and_then(|mut f| {
+                if f.form == Form::Pack {
+                    return Err(format!("needs the packed form with its pixel program ({} bytes cut)", f.fitted));
                 }
                 for (h, s) in [(&mut f.ms, "ms"), (&mut f.ps, "ps")] {
                     if let Some(h) = h {
@@ -401,23 +506,46 @@ fn mesh_pairs(
                 }
                 Ok(f)
             });
-            let form = match &r {
+            match r {
                 Ok(f) => {
-                    made += 1;
-                    tsv += &format!("{mk}{t}{pk}{t}{:?}{t}{}{t}{}\n", f.form, f.bytes, f.fitted);
+                    *tsv += &format!("{mk}{t}{pk}{t}{:?}{t}{}{t}{}\n", f.form, f.bytes, f.fitted);
                     format!("{:?}", f.form)
                 }
                 Err(e) => {
-                    tsv += &format!("{mk}{t}{pk}{t}error{t}{}{t}-\n", e.replace([t, '\n'], " "));
+                    *tsv += &format!("{mk}{t}{pk}{t}error{t}{}{t}-\n", e.replace([t, '\n'], " "));
                     "error".to_string()
                 }
-            };
-            *row.entry(form.clone()).or_default() += 1;
-            *forms.entry(form).or_default() += 1;
+            }
+        };
+        for (_, ph) in rec.pairs.iter().filter(|(m, _)| m == mh) {
+            match by_lh.get(ph) {
+                Some(cs) => {
+                    for (pk, ps) in cs {
+                        tried += 1;
+                        let form = write(pk, fit(ms, ps), &mut v, &mut tsv);
+                        made += usize::from(form != "error");
+                        *row.entry(form).or_default() += 1;
+                    }
+                }
+                None => {
+                    tried += 1;
+                    *row.entry("pixel container missing".into()).or_default() += 1;
+                }
+            }
         }
-        if ps.is_empty() {
-            // no graphics record pairs it: the packed form alone, as its own conversion
-            let r = xlate::meshfit::packed(ms).and_then(|(b, mut h)| {
+        if rec.alone.contains(mh) {
+            tried += 1;
+            let form = write("none", fit_alone(ms), &mut v, &mut tsv);
+            made += usize::from(form != "error");
+            *row.entry(format!("{form} (no pixel program)")).or_default() += 1;
+        }
+        let unjoined = rec.unjoined.get(mh).copied().unwrap_or(0);
+        if unjoined > 0 {
+            *row.entry("records whose pixel program is not indexed".into()).or_default() += unjoined;
+        }
+        if tried == 0 && unjoined == 0 {
+            // no graphics record names it: the packed form alone, as its own conversion
+            let r = packed(ms).and_then(|(b, mut h)| {
                 if b > xlate::meshfit::LIMIT {
                     return Err(format!("packed: {b} bytes"));
                 }
@@ -430,25 +558,28 @@ fn mesh_pairs(
                 Ok(b) => {
                     tsv += &format!("{mk}{t}-{t}Packed{t}-{t}{b}\n");
                     covered.insert(mk.clone(), 0);
-                    "Packed (no pair)".to_string()
+                    "Packed (no record)".to_string()
                 }
                 Err(e) => {
                     tsv += &format!("{mk}{t}-{t}error{t}{}{t}-\n", e.replace([t, '\n'], " "));
-                    "no pair, not packed".to_string()
+                    "no record, not packed".to_string()
                 }
             };
-            *row.entry(form.clone()).or_default() += 1;
-            *forms.entry(form).or_default() += 1;
-        } else if made == ps.len() {
+            *row.entry(form).or_default() += 1;
+        } else if made == tried && unjoined == 0 {
             covered.insert(mk.clone(), made);
         }
-        table += &format!("  {mk} {name}: {} pairs {row:?}\n", ps.len());
+        for (k, n) in &row {
+            *forms.entry(k.clone()).or_default() += n;
+        }
+        table += &format!("  {mk} {name}: {row:?}\n");
     }
     std::fs::write(out.join("meshpairs.tsv"), &tsv).map_err(|e| e.to_string())?;
     let report = format!(
-        "mesh programs over 32 KiB: {}, made for every pixel program the store pairs them with: {}; pairs by form {forms:?}\n{table}",
+        "mesh programs over 32 KiB: {}, made for every record of the store's that draws them (or packed, no record): {}; by form {forms:?}; records with a mesh program not indexed: {}\n{table}",
         over.len(),
-        covered.len()
+        covered.len(),
+        rec.unknown_mesh
     );
     Ok((covered, report))
 }

@@ -283,8 +283,10 @@ impl Lower<'_> {
             return Ok(());
         }
         // (lane F) The whole walk as one query (`crate::rtverify::query_stubs`): [structure
-        // address 0-1, origin, direction, tmin, extent, mask << 24 | ray flags, far] -> [the
-        // committed distance (the extent on a miss), hit (1/0), far]. Opaque triangles commit as
+        // address 0-1, origin, direction, tmin, extent, mask << 24 | ray flags, far, kind] ->
+        // [the committed distance (the extent on a miss), hit (1/0), far, kind (the committed
+        // triangle's hit kind, 0xFE facing the ray, 0xFF facing away; the kind in on a miss)].
+        // Opaque triangles commit as
         // the hardware's; a non-opaque one facing the ray is not committed and its distance goes
         // to far (the nearest such), one facing away is committed.
         if inst.name() == "victory_rt_query" {
@@ -329,6 +331,10 @@ impl Lower<'_> {
             let hit = self.s.m.cmp(after, pred::EQ, status, one);
             let ct = self.s.op(after, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[q]);
             let t_out = self.s.m.select(after, hit, ct, extent);
+            let facing = self.s.op(after, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[q]);
+            let (fe, ff) = (k(self, 0xFE), k(self, 0xFF));
+            let kind = self.s.m.select(after, facing, fe, ff);
+            let kind = self.s.m.select(after, hit, kind, x[12]);
             let hit = self.s.m.cast(after, super::Cast::ZExt, hit, i32t);
             self.s.m.terminate(after, Term::Br(done));
             self.cur = done;
@@ -340,8 +346,10 @@ impl Lower<'_> {
             }
             let h = self.s.m.phi(done, i32t);
             self.s.m.set_phi(h, vec![(hit, after), (zero, c)]);
+            let kd = self.s.m.phi(done, i32t);
+            self.s.m.set_phi(kd, vec![(kind, after), (x[12], c)]);
             let (t_bits, far_bits) = (self.as_int(out[0]), self.as_int(out[1]));
-            let r = self.end_guarded(gate, &[(t_bits, zero), (h, zero), (far_bits, zero)]);
+            let r = self.end_guarded(gate, &[(t_bits, zero), (h, zero), (far_bits, zero), (kd, zero)]);
             for (n, &v) in r.iter().enumerate() {
                 self.write(inst, Reg::V(dst + n as u8), v, guard);
             }

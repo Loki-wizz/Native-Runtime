@@ -440,3 +440,19 @@ fn a_game_virtual_free_forgets_the_region_and_its_homes() {
     assert!(region_at(base).is_none(), "the region goes at the release");
     assert!(home(base as u64 + 0x10000).is_none(), "and the home over it");
 }
+
+/// XMemVirtualQuery(process, address, info) as the header declares it: Windows' answer for the
+/// address, the class flags of our region, and 0 (no write) for a null buffer.
+#[test]
+fn virtual_query_answers_the_consoles_shape() {
+    let _serial = crate::serial();
+    let a = va(1 << 20, 0x20402000, 0x21, 0x4);
+    let mut i = std::mem::MaybeUninit::<crate::BasicInformation>::zeroed();
+    assert_eq!(crate::virtual_query(usize::MAX, a + 0x1234, i.as_mut_ptr()), 1);
+    let i = unsafe { i.assume_init() };
+    assert_eq!(i.allocation_base, a);
+    assert_eq!(i.base, a + 0x1000);
+    let flags = crate::state().regions.iter().find(|r| r.base == a).unwrap().flags;
+    assert_eq!((i.flags, i.tag_code, i.tag), (flags, 0, [0; 4]));
+    assert_eq!(crate::virtual_query(usize::MAX, a, std::ptr::null_mut()), 0);
+}

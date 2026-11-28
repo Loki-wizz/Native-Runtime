@@ -485,9 +485,9 @@ fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
 }
 
 /// One page per entry; a page of 0 (or no page array) unmaps that entry (exe: X-73).
-unsafe extern "system" fn map_physical_pages_scatter(vas: *const u64, count: u32, pages: *const u64) -> i32 {
+unsafe extern "system" fn map_physical_pages_scatter(vas: *const u64, count: usize, pages: *const u64) -> i32 {
     SCATTER_CALLS.hit();
-    let vas = unsafe { std::slice::from_raw_parts(vas, count as usize) };
+    let vas = unsafe { std::slice::from_raw_parts(vas, count) };
     let mut ev = Vec::new();
     let mut ok = true;
     let mut told = Vec::new();
@@ -609,15 +609,45 @@ extern "system" fn transfer_memory(dir: u32, bytes: u64) -> i32 {
     1
 }
 
-// XMemVirtualQuery(address, info, length) -> bytes written, as VirtualQuery: our memory is
-// Windows memory, so Windows' own answer is the PC one (XboxBvhBuilder.dll imports it; exe:
-// lane X's ANSWERS.tsv; the shape is VirtualQuery's, inferred from the name, to be validated).
-extern "system" fn virtual_query(addr: usize, info: *mut c_void, len: usize) -> usize {
+/// XMEM_BASIC_INFORMATION (kit xmem.h): Windows' MEMORY_BASIC_INFORMATION (its 0x30 bytes, the
+/// partition id in the console's padding), then the XMem flags and the tag.
+#[repr(C)]
+pub(crate) struct BasicInformation {
+    pub(crate) base: usize,
+    pub(crate) allocation_base: usize,
+    pub(crate) allocation_protect: u32,
+    pub(crate) region_size: usize,
+    pub(crate) state: u32,
+    pub(crate) protect: u32,
+    pub(crate) ty: u32,
+    pub(crate) flags: u64,
+    pub(crate) tag_code: u32,
+    pub(crate) tag: [u8; 4],
+}
+
+static QUERIED: host::Counter = host::Counter::new("mem: XMemVirtualQuery calls (committed memory outside our regions reported as graphics memory)");
+
+// XMemVirtualQuery(process, address, info) -> BOOL (kit xmem.h; XboxBvhBuilder.dll imports it,
+// asking about its own allocations). Windows' answer for the address, then the XMem flags: the
+// class flags of a region of ours, and for other committed memory graphics memory (3, the old
+// layer's answer: every page here is reachable by the card), no tag.
+extern "system" fn virtual_query(process: usize, addr: usize, info: *mut BasicInformation) -> i32 {
     #[link(name = "kernel32", kind = "raw-dylib")]
     extern "system" {
-        fn VirtualQuery(addr: usize, info: *mut c_void, len: usize) -> usize;
+        fn VirtualQueryEx(process: usize, addr: usize, info: *mut BasicInformation, len: usize) -> usize;
     }
-    unsafe { VirtualQuery(addr, info, len) }
+    const MEM_COMMIT: u32 = 0x1000;
+    const GRAPHICS: u64 = 3;
+    QUERIED.hit();
+    if info.is_null() || unsafe { VirtualQueryEx(process, addr, info, 0x30) } == 0 {
+        return 0;
+    }
+    let i = unsafe { &mut *info };
+    let ours = state().regions.iter().find(|r| addr >= r.base && addr < r.base + r.size).map(|r| r.flags);
+    i.flags = ours.unwrap_or(if i.state == MEM_COMMIT { GRAPHICS } else { 0 });
+    i.tag_code = 0;
+    i.tag = [0; 4];
+    1
 }
 
 macro_rules! export {
@@ -641,10 +671,10 @@ static EXPORTS: [host::Export; 15] = [
     export!("XMemGetWorkingSetStatistics", working_set_statistics as unsafe extern "system" fn(u32, *mut u64) -> i32),
     export!("XMemIsToolsMemAvailable", is_tools_mem_available as extern "system" fn() -> i32),
     export!("XMemMapPhysicalPages", map_physical_pages as unsafe extern "system" fn(usize, u64, *const u64) -> usize),
-    export!("XMemMapPhysicalPagesScatter", map_physical_pages_scatter as unsafe extern "system" fn(*const u64, u32, *const u64) -> i32),
+    export!("XMemMapPhysicalPagesScatter", map_physical_pages_scatter as unsafe extern "system" fn(*const u64, usize, *const u64) -> i32),
     export!("XMemTransferMemory", transfer_memory as extern "system" fn(u32, u64) -> i32),
     export!("XMemVirtualAlloc", virtual_alloc as extern "system" fn(usize, usize, u32, u64, u32) -> usize),
-    export!("XMemVirtualQuery", virtual_query as extern "system" fn(usize, *mut c_void, usize) -> usize),
+    export!("XMemVirtualQuery", virtual_query as extern "system" fn(usize, usize, *mut BasicInformation) -> i32),
 ];
 
 /// The console-only imports this crate answers (the 13 of xmem.dll), and its patch sites, for

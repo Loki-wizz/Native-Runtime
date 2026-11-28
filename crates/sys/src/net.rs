@@ -69,7 +69,7 @@ pub(crate) unsafe extern "system" fn security_result(_this: usize, block: *mut B
     (buf as *mut u32).write(TLS12_13);
     put(info, buf)
 }
-// Slot 14: XNetworkingVerifyServerCertificates(request, certificate chain): WinHTTP has validated
+// Slot 14: XNetworkingVerifyServerCertificate(request, certificate chain; lane X B-11): WinHTTP has validated
 // the chain against Windows' own trust store before the game's send callback asks.
 pub(crate) unsafe extern "system" fn verify_certificates(_this: usize, _request: usize, _chain: usize) -> i32 {
     S_OK
