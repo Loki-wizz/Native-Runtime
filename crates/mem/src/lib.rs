@@ -34,6 +34,7 @@ mod budget;
 mod card;
 mod homes;
 pub mod ledger;
+pub mod residency;
 mod honest;
 mod pages;
 mod residue;

@@ -634,6 +634,59 @@ fn card_memory_is_counted_by_owner_until_released() {
     assert_eq!(of(), (0, 0));
 }
 
+/// Over the budget the givers are asked for the excess and its margin, in order, until it is
+/// given; at or under the budget nobody is asked.
+#[test]
+fn over_the_budget_the_givers_are_asked_for_the_excess() {
+    let _serial = crate::serial();
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ASKED_FIRST: AtomicU64 = AtomicU64::new(0);
+    static ASKED_SECOND: AtomicU64 = AtomicU64::new(0);
+    residency::on_over_budget("test giver one", |want| {
+        ASKED_FIRST.store(want, Relaxed);
+        100 << 20
+    });
+    residency::on_over_budget("test giver two", |want| {
+        ASKED_SECOND.store(want, Relaxed);
+        u64::MAX
+    });
+    assert_eq!(residency::pressure(9000 << 20, 9000 << 20), 0);
+    assert_eq!(ASKED_FIRST.load(Relaxed), 0, "at the budget: nobody asked");
+    let given = residency::pressure(9500 << 20, 9000 << 20);
+    assert_eq!(ASKED_FIRST.load(Relaxed), (500 + 256) << 20, "the excess and the margin");
+    assert_eq!(ASKED_SECOND.load(Relaxed), (400 + 256) << 20, "the rest, from the next");
+    assert_eq!(given, (500 + 256) << 20, "never more than asked");
+}
+
+/// Streamed textures' memory (stream's, no buffers in it) gets low residency priority; the
+/// game's targets, the pool and any buffer keep the normal one.
+#[test]
+fn only_streamed_textures_are_marked_for_demotion_first() {
+    assert!(residency::streamed_texture("stream: tile heaps", true));
+    assert!(residency::streamed_texture("stream: textures", true));
+    assert!(!residency::streamed_texture("stream: buffers", false));
+    assert!(!residency::streamed_texture("stream: tile heaps", false), "a heap that can hold buffers");
+    assert!(!residency::streamed_texture("the game's resources", true));
+    use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_11_0, Direct3D12::*, Dxgi::*};
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&f.EnumWarpAdapter::<IDXGIAdapter>().unwrap(), D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    let lowered = || host::counters().into_iter().find(|c| c.0.contains("marked low residency priority")).map_or(0, |c| c.1);
+    let heap = |flags| {
+        let mut h: Option<ID3D12Heap> = None;
+        unsafe { dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: 1 << 20, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, Flags: flags, ..Default::default() }, &mut h) }.unwrap();
+        h.unwrap()
+    };
+    let before = lowered();
+    let (t, b) = (heap(D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES), heap(D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS));
+    ledger::heap("stream: tile heaps", &t);
+    ledger::heap("stream: tile heaps", &b);
+    assert_eq!(lowered(), before + 1, "the texture heap only");
+}
+
 /// VICTORY_MEM_POOL_IN_PC=1 on the software renderer, debug layer on (its own process: the pool is
 /// one per process; `cargo test -p mem pool_in_pc -- --ignored`): with the device there first, the
 /// pool is answered at once in PC memory (no fence, no driver wait), takes the game's
