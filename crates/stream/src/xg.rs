@@ -62,10 +62,11 @@ macro_rules! slot_stop {
 
 struct VTable([*const c_void; 16]);
 unsafe impl Sync for VTable {}
+unsafe impl Send for VTable {}
 
 // exe: X-391, X-392: +0x08 Release, +0x10 the layout, +0x40 and +0x48 copies into the layout,
 // +0x50 the tiling.
-static VTBL: VTable = VTable([
+const SLOTS: [*const c_void; 16] = [
     slot_stop!("xg: texture computer slot +0x00"),
     release as *const c_void,
     get_layout as *const c_void,
@@ -82,7 +83,17 @@ static VTBL: VTable = VTable([
     slot_stop!("xg: texture computer slot +0x68"),
     slot_stop!("xg: texture computer slot +0x70"),
     slot_stop!("xg: texture computer slot +0x78"),
-]);
+];
+
+/// The table through the call listener (`host::listen_table`).
+fn vtbl() -> &'static VTable {
+    static T: std::sync::OnceLock<VTable> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut u = SLOTS.map(|p| p as usize);
+        host::listen_table("xg texture computer", &mut u);
+        VTable(u.map(|p| p as *const c_void))
+    })
+}
 
 /// exe: X-377, X-390. `HRESULT (desc, computer** out)`.
 pub extern "system" fn create_texture_computer(d: *const c_void, out: *mut *mut c_void) -> Hr {
@@ -96,7 +107,7 @@ pub extern "system" fn create_texture_computer(d: *const c_void, out: *mut *mut 
         host::stop!("xg: a texture computer for a description whose layout is not read");
     };
     COMPUTERS.hit();
-    let c = Box::new(Computer { vtbl: &VTBL.0, shape, format: d.Format.0 as u32 });
+    let c = Box::new(Computer { vtbl: &vtbl().0, shape, format: d.Format.0 as u32 });
     unsafe { *out = Box::into_raw(c).cast() };
     S_OK
 }

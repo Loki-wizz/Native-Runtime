@@ -104,6 +104,13 @@ struct VTable([*const c_void; 16]);
 unsafe impl Sync for VTable {}
 unsafe impl Send for VTable {}
 
+/// A method table through the call listener (`host::listen_table`).
+fn listened(name: &str, v: [*const c_void; 16]) -> VTable {
+    let mut u = v.map(|p| p as usize);
+    host::listen_table(name, &mut u);
+    VTable(u.map(|p| p as *const c_void))
+}
+
 extern "system" fn query<T>(this: *mut c_void, _riid: *const Guid, out: *mut *mut c_void) -> Hr {
     host::stub!("stream: QueryInterface on a DirectStorage object (answered with itself)");
     unsafe {
@@ -139,7 +146,7 @@ static QUEUE_VT: OnceLock<VTable> = OnceLock::new();
 
 fn factory_vt() -> &'static VTable {
     FACTORY_VT.get_or_init(|| {
-        VTable([
+        listened("dstorage factory", [
             query::<Factory> as *const c_void,
             add_ref::<Factory> as *const c_void,
             release::<Factory> as *const c_void,
@@ -201,7 +208,7 @@ fn file_vt() -> &'static VTable {
         v[0] = query::<DsFile> as *const c_void;
         v[1] = add_ref::<DsFile> as *const c_void;
         v[2] = release::<DsFile> as *const c_void;
-        VTable(v)
+        listened("dstorage file", v)
     })
 }
 
@@ -262,7 +269,7 @@ fn status_vt() -> &'static VTable {
         v[2] = release::<Arc<StatusArray>> as *const c_void;
         v[3] = is_complete as *const c_void;
         v[4] = get_hresult as *const c_void;
-        VTable(v)
+        listened("dstorage status array", v)
     })
 }
 
@@ -324,7 +331,7 @@ fn queue_vt() -> &'static VTable {
         v[6] = submit as *const c_void;
         v[7] = slot_stop!("stream: DirectStorage queue slot +0x38");
         v[8] = close as *const c_void;
-        VTable(v)
+        listened("dstorage queue", v)
     })
 }
 
