@@ -19,8 +19,22 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 /// The console's descriptor record (X-241): game slots are this far apart.
 pub(crate) const RECORD: usize = 32;
-/// The driver's limit on a shader-visible view heap.
-const HOST_SLOTS: u32 = 1_000_000;
+/// The host heap's slots: what the card allows a shader-visible view heap (OPTIONS19), at most
+/// 2^21 (the engine slot table's reach); 1,000,000 (the tier's guaranteed floor) where the card
+/// does not say. The game's ring alone takes most of 1,000,000, so at that size the game's
+/// other slots share what is left with gfx's own views (gate5i ran out).
+pub(crate) fn host_slots() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+        let max = crate::device()
+            .filter(|d| unsafe { d.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &mut o as *mut _ as *mut _, std::mem::size_of_val(&o) as u32) }.is_ok())
+            .map_or(0, |_| o.MaxViewDescriptorHeapSize);
+        let n = max.clamp(1_000_000, 1 << 21);
+        host::log!("gfx: the card allows a view heap of {max} slots (0: not said); host heap of {n}");
+        n
+    })
+}
 
 pub(crate) struct Views {
     pub(crate) base: usize,
@@ -57,7 +71,7 @@ pub(crate) fn get() -> Option<&'static Views> {
 
 /// Make the host heap for the game's view table at `base` with `slots` game slots.
 pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::core::Result<&'static Views> {
-    let d = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: HOST_SLOTS, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
+    let d = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: host_slots(), Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
     let host: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&d) }?;
     mem::ledger::descriptors("gfx: the view table's heap", &host);
     let mirror: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, ..d }) }?;
@@ -86,12 +100,12 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
         ring: OnceLock::new(),
         slot_table,
         slot_ptr: slot_ptr as usize,
-        written: (0..HOST_SLOTS.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        written: (0..host_slots().div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     };
     if VIEWS.set(v).is_err() {
         host::stop!("gfx: a second placed view heap (the first kept: the second's handles reach no view)", ());
     }
-    host::log!("gfx: the game's view table at {base:#x}, {slots} slots, beside a host heap of {HOST_SLOTS}");
+    host::log!("gfx: the game's view table at {base:#x}, {slots} slots, beside a host heap of {}", host_slots());
     Ok(VIEWS.get().unwrap())
 }
 
@@ -100,7 +114,7 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
 pub fn set_view_ring(lo: usize, bytes: usize) {
     let Some(v) = get() else { return host::stop!("gfx: the view ring named before the view table exists (no ring)", ()) };
     let (a, b) = ((lo - v.base) / RECORD, (lo - v.base + bytes) / RECORD);
-    if b > v.slots || (b - a) as u32 > HOST_SLOTS || v.next.load(Relaxed) > HOST_SLOTS - (b - a) as u32 {
+    if b > v.slots || (b - a) as u32 > host_slots() || v.next.load(Relaxed) > host_slots() - (b - a) as u32 {
         host::log!("gfx: view ring slots [{a}, {b}) of {}; {} persistent host slots taken", v.slots, v.next.load(Relaxed));
         return host::stop!("gfx: the view ring does not fit the host heap (no ring: its slots get host slots one by one)", ());
     }
@@ -110,7 +124,7 @@ pub fn set_view_ring(lo: usize, bytes: usize) {
     for s in a..b {
         unsafe { *(v.slot_ptr as *mut u32).add(s) = v.in_ring(s).unwrap() };
     }
-    host::log!("gfx: view ring = game slots [{a}, {b}) -> host slots [{}, {HOST_SLOTS})", HOST_SLOTS - (b - a) as u32);
+    host::log!("gfx: view ring = game slots [{a}, {b}) -> host slots [{}, {})", host_slots() - (b - a) as u32, host_slots());
     mem::census::range("gfx: the game's view table ring", lo, bytes);
 }
 
@@ -119,7 +133,7 @@ impl Views {
         (game >= self.base && game < self.base + self.slots * RECORD).then(|| (game - self.base) / RECORD)
     }
     fn in_ring(&self, s: usize) -> Option<u32> {
-        self.ring.get().filter(|(a, b)| (*a..*b).contains(&s)).map(|(a, b)| HOST_SLOTS - (b - a) as u32 + (s - a) as u32)
+        self.ring.get().filter(|(a, b)| (*a..*b).contains(&s)).map(|(a, b)| host_slots() - (b - a) as u32 + (s - a) as u32)
     }
     /// The host slot of a game slot, given at its first use.
     fn host_slot(&self, s: usize) -> u32 {
@@ -131,7 +145,7 @@ impl Views {
             return m - 1;
         }
         let n = self.next.fetch_add(1, Relaxed);
-        let cap = HOST_SLOTS - self.ring.get().map_or(0, |(a, b)| (b - a) as u32);
+        let cap = host_slots() - self.ring.get().map_or(0, |(a, b)| (b - a) as u32);
         if n >= cap {
             // ponytail: one spill slot past the cap (views there overwrite each other); a second
             // host heap if the count is ever reached.
@@ -232,7 +246,7 @@ pub(crate) fn own_view(res: Option<&ID3D12Resource>, d: &D3D12_SHADER_RESOURCE_V
     let v = get()?;
     let dev = crate::device()?;
     let n = v.next.fetch_add(1, Relaxed);
-    let cap = HOST_SLOTS - v.ring.get().map_or(0, |(a, b)| (b - a) as u32);
+    let cap = host_slots() - v.ring.get().map_or(0, |(a, b)| (b - a) as u32);
     if n >= cap {
         return host::stop!("gfx: more live views than the driver's 1,000,000 host slots hold (none made)", None);
     }
@@ -250,7 +264,7 @@ impl Views {
     /// address, memdir.rs): over `res` from 4-byte element `first`, `n` of them; None: a null one.
     pub(crate) fn own_uav(&self, dev: &ID3D12Device, res: Option<(&ID3D12Resource, u64, u32)>) -> Option<u32> {
         let n = self.next.fetch_add(1, Relaxed);
-        let cap = HOST_SLOTS - self.ring.get().map_or(0, |(a, b)| (b - a) as u32);
+        let cap = host_slots() - self.ring.get().map_or(0, |(a, b)| (b - a) as u32);
         if n >= cap {
             return host::stop!("gfx: more live views than the driver's 1,000,000 host slots hold (none made) ", None);
         }
@@ -343,7 +357,7 @@ static REMAINDERS: OnceLock<Remainders> = OnceLock::new();
 pub(crate) fn make_remainders(dev: &ID3D12Device) -> windows::core::Result<()> {
     let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: HOST_SLOTS as u64 * 4, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: host_slots() as u64 * 4, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
         SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
     };
     let mut buf: Option<ID3D12Resource> = None;
@@ -351,14 +365,14 @@ pub(crate) fn make_remainders(dev: &ID3D12Device) -> windows::core::Result<()> {
     let buf = buf.unwrap();
     let mut ptr = std::ptr::null_mut();
     unsafe { buf.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut ptr)) }?;
-    unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, HOST_SLOTS as usize * 4) };
-    let fdesc = D3D12_RESOURCE_DESC { Width: HOST_SLOTS as u64 * FACT_WORDS as u64 * 4, ..desc };
+    unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, host_slots() as usize * 4) };
+    let fdesc = D3D12_RESOURCE_DESC { Width: host_slots() as u64 * FACT_WORDS as u64 * 4, ..desc };
     let mut facts: Option<ID3D12Resource> = None;
     unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &fdesc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut facts) }?;
     let facts = facts.unwrap();
     let mut fptr = std::ptr::null_mut();
     unsafe { facts.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut fptr)) }?;
-    unsafe { std::ptr::write_bytes(fptr as *mut u8, 0, HOST_SLOTS as usize * FACT_WORDS * 4) };
+    unsafe { std::ptr::write_bytes(fptr as *mut u8, 0, host_slots() as usize * FACT_WORDS * 4) };
     let _ = REMAINDERS.set(Remainders { buf, ptr: ptr as usize, facts, facts_ptr: fptr as usize });
     Ok(())
 }
