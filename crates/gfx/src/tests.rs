@@ -1264,7 +1264,7 @@ fn planar_depth_reads_are_views_of_their_texture() {
         return;
     }
     let errors = || d3d_ledger::rows_with("").iter().filter(|r| r.0 == "ERROR").map(|r| r.2).sum::<u64>();
-    for (tex, views) in [(DXGI_FORMAT_R32G8X24_TYPELESS, [(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, 0u32), (DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, 1)]), (DXGI_FORMAT_D24_UNORM_S8_UINT, [(DXGI_FORMAT_R24_UNORM_X8_TYPELESS, 0), (DXGI_FORMAT_X24_TYPELESS_G8_UINT, 1)])] {
+    for (tex, views) in [(DXGI_FORMAT_R32G8X24_TYPELESS, [(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, 0u32), (DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, 1)]), (DXGI_FORMAT_D24_UNORM_S8_UINT, [(DXGI_FORMAT_R24_UNORM_X8_TYPELESS, 0), (DXGI_FORMAT_X24_TYPELESS_G8_UINT, 1)]), (DXGI_FORMAT_D32_FLOAT_S8X24_UINT, [(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, 0), (DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, 1)])] {
         let d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: tex, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..Default::default() };
         let mut r: Option<ID3D12Resource> = None;
         unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_DEPTH_WRITE, None, &mut r) }.unwrap();
@@ -1284,7 +1284,7 @@ fn planar_depth_reads_are_views_of_their_texture() {
         }
         // Another family stays null.
         assert!(!viewcache::format_fits(r.as_raw(), DXGI_FORMAT_R8G8B8A8_UNORM));
-        assert!(!viewcache::format_fits(r.as_raw(), if tex.0 == 19 { DXGI_FORMAT_R24_UNORM_X8_TYPELESS } else { DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS }));
+        assert!(!viewcache::format_fits(r.as_raw(), if tex.0 <= 22 { DXGI_FORMAT_R24_UNORM_X8_TYPELESS } else { DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS }));
     }
 }
 
@@ -1310,7 +1310,7 @@ fn depth_twin_bytes_go_across_both_ways() {
     const H: u32 = 32;
     const SLICES: u32 = 2;
     // (depth texture format, its depth view's format, whether the depth plane has a twin)
-    for (f, dsv_format, depth_twin) in [(DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, true), (DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D24_UNORM_S8_UINT, false)] {
+    for (f, dsv_format, depth_twin) in [(DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, true), (DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D24_UNORM_S8_UINT, false), (DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, true)] {
         let was = errors();
         let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: W as u64, Height: H, DepthOrArraySize: SLICES as u16, MipLevels: 1, Format: f, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..Default::default() };
         let depth: ID3D12Resource = unsafe {
