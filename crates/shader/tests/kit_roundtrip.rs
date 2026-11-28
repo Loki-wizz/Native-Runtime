@@ -35,6 +35,11 @@ fn work() -> PathBuf {
     std::env::var("KIT_ROUNDTRIP").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(r"C:\Claude\tools\gdkx\2026.10\work\lanea"))
 }
 
+/// KIT_DEVICE=card: the run is on the card, not WARP.
+fn card() -> bool {
+    std::env::var("KIT_DEVICE").as_deref() == Ok("card")
+}
+
 fn kit_dxc() -> PathBuf {
     std::env::var("KIT_DXC").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(r"C:\Claude\tools\gdkx\2026.10\gxdk\Microsoft GDK\261000\GXDK\bin\Scarlett\dxc.exe"))
 }
@@ -106,7 +111,13 @@ impl Warp {
     fn new() -> Warp {
         unsafe {
             let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-            let a: IDXGIAdapter1 = f.EnumWarpAdapter().unwrap();
+            // KIT_DEVICE=card: the first hardware adapter (for the orchestrator, under its card
+            // run: programs that need a wave width WARP lacks); else WARP.
+            let a: IDXGIAdapter1 = if card() {
+                (0..).map_while(|i| f.EnumAdapters1(i).ok()).find(|a| a.GetDesc1().is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)).expect("no hardware adapter")
+            } else {
+                f.EnumWarpAdapter().unwrap()
+            };
             // The debug layer names why a pipeline or a list is refused.
             let mut d: Option<ID3D12Debug> = None;
             if D3D12GetDebugInterface(&mut d).is_ok() {
@@ -367,15 +378,22 @@ fn one(w: &mut Warp, pc_dxc: &shader::dxc::Dxc, path: &Path, stage: &str) -> (St
     };
     let a = match on_pc(w, &pc, &slots) {
         Ok(x) => x,
+        Err(e) if e.contains("maximum wave lane count for device is") => return ("card only".into(), "the PC program needs a wave width WARP lacks (run with KIT_DEVICE=card)".into()),
         Err(e) => return ("PC side did not run".into(), e),
     };
     let b = match on_engine(w, &hs, &slots, 0) {
         Ok(x) => x,
         Err(e) if e.contains("not in the harness yet") => return ("not in the harness yet".into(), e),
+        Err(e) if e.contains("maximum wave lane count for device is") => return ("card only".into(), format!("the engine's program needs a wave width WARP lacks (run with KIT_DEVICE=card): {}", e.split("CreateComputeShader: ").nth(1).unwrap_or(&e).split('.').next().unwrap_or(""))),
         Err(e) => return ("engine side did not run".into(), e),
     };
     if a.iter().all(|u| u.iter().all(|&x| x == 0)) {
         return ("writes nothing".into(), "the PC side's UAVs are all zero: the construct is not exercised".into());
+    }
+    if compare(&a, &b).0.is_some() {
+        // Both sides' UAVs beside the source, for the owning lane to read.
+        let _ = std::fs::write(path.with_extension("pc.out"), a.concat());
+        let _ = std::fs::write(path.with_extension("engine.out"), b.concat());
     }
     match compare(&a, &b) {
         // The control: the same program with its constants one higher must not agree (the
@@ -395,7 +413,7 @@ fn one(w: &mut Warp, pc_dxc: &shader::dxc::Dxc, path: &Path, stage: &str) -> (St
 #[ignore]
 fn kit_round_trip() {
     let card_run = host::paths::sites_dir().parent().map(|p| p.join("CARD-RUN"));
-    if let Some(c) = card_run.filter(|c| c.exists()) {
+    if let Some(c) = card_run.filter(|c| c.exists() && !card()) {
         eprintln!("SKIPPED: {} exists (a card run holds the machine; no software-renderer job meanwhile)", c.display());
         return;
     }
@@ -408,6 +426,8 @@ fn kit_round_trip() {
         files.extend(v.into_iter().map(|p| (stage.to_string(), p)));
     }
     assert!(!files.is_empty(), "no .hlsl under {}", dir.display());
+    // Translated as the engine cache is (its index's header: max_wave=32, the RTX 3080's).
+    xlate::emit::set_host_max_wave(32);
     let pc_dxc = shader::dxc::Dxc::new().unwrap();
     let mut w = Warp::new();
     let mut rows = vec![];
@@ -422,5 +442,5 @@ fn kit_round_trip() {
     }
     let t: Vec<String> = totals.iter().map(|(k, v)| format!("{v} {k}")).collect();
     eprintln!("kit round trip over {} sources: {}", files.len(), t.join(", "));
-    std::fs::write(dir.join("results.tsv"), format!("stage\tsource\tconstruct\tverdict\tdetail\n{}\n", rows.join("\n"))).unwrap();
+    std::fs::write(dir.join(if card() { "results-card.tsv" } else { "results.tsv" }), format!("stage\tsource\tconstruct\tverdict\tdetail\n{}\n", rows.join("\n"))).unwrap();
 }
