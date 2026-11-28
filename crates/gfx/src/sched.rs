@@ -298,6 +298,7 @@ unsafe fn cut(l: *mut c_void) -> bool {
     let pipeline = p.pc_pipeline.load(Relaxed);
     // The part after a cut runs in an ExecuteCommandLists of its own, where every buffer starts
     // in COMMON: this PC list returns them there, as at the game's close (lane S, states.rs).
+    crate::passes::cut(l);
     crate::states::close(l);
     let hr = unsafe { (v.Close)(r) };
     if hr.is_err() {

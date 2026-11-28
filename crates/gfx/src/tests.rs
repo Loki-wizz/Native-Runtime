@@ -15,7 +15,7 @@ type P = *mut c_void;
 /// Tests that read gfx's process-wide debug-error count, or make the debug layer report on
 /// purpose, hold this: D3D12 hands one device per adapter to a process, so every test's messages
 /// reach the same callback and count.
-static DEBUG_COUNT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static DEBUG_COUNT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 unsafe fn slot(obj: P, s: usize) -> usize {
     unsafe { *(*(obj as *const *const usize)).add(s) }

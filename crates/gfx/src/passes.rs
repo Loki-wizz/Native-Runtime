@@ -1,0 +1,574 @@
+//! Diag: the card's time per pass (`VICTORY_PASS_TIMES=1`), and the list records the
+//! indirect-argument census (`VICTORY_INDIRECT_LOG=1`, argcensus.rs) rides on. Never on in release
+//! builds; off, no record is made and nothing is written to any list.
+//!
+//! A record is one recording of one game list (kept by the game list: its recording may span
+//! several PC lists, cut at each memory wait and value write, sched.rs; the time the card stands
+//! at such a point is its own interval). On direct and
+//! compute lists (copy lists have no pipelines and are not timed): a timestamp at the start (the
+//! list's creation or reset), one at each draw or dispatch whose game pipeline is not the last
+//! one's, and one at the end, resolved at the close into the record's read-back pages (a closed
+//! list takes no commands, so "at submit" is at the close). The submission takes the records of
+//! its lists; once its fence value has passed, the timestamps become intervals: each logged for a
+//! submission over 100 ms on the card (its eight longest), and summed per pipeline into
+//! `<run>.passes.tsv` at the run's end. The stall report names each unfinished submission's
+//! pipelines in order with their calls (the record has them; the queries have no result yet).
+
+use crate::uses::Use;
+use crate::{pre, real_of, List};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D12::*;
+
+/// Timestamps a query page holds.
+const PER_PAGE: u32 = 512;
+/// A mark's pipeline before the list's first draw or dispatch.
+const UNSET: u64 = u64::MAX;
+/// A mark's pipeline from a cut (a memory wait or a value write, sched.rs) to the next draw or
+/// dispatch: the card's wait at a gate is in this interval, not in a pass's.
+const GATE: u64 = u64::MAX - 1;
+
+static PAGES: host::Counter = host::Counter::new("gfx: pass-time query pages made (512 timestamps each; VICTORY_PASS_TIMES)");
+static UNTIMED: host::Counter = host::Counter::new("gfx: pass-time recordings left untimed (a query page could not be made)");
+static SLOW: host::Counter = host::Counter::new("gfx: submissions over 100 ms on the card (their longest passes logged; VICTORY_PASS_TIMES)");
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: (pass times, indirect census) on this thread, over the environment.
+    pub(crate) static TEST: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Release builds: false at compile time, so every hook is gone there.
+fn switch(cell: &OnceLock<bool>, name: &str) -> bool {
+    cfg!(debug_assertions) && *cell.get_or_init(|| std::env::var(name).as_deref() == Ok("1"))
+}
+
+pub(crate) fn times_on() -> bool {
+    #[cfg(test)]
+    if let Some(t) = TEST.get() {
+        return t.0;
+    }
+    static S: OnceLock<bool> = OnceLock::new();
+    switch(&S, "VICTORY_PASS_TIMES")
+}
+
+pub(crate) fn census_on() -> bool {
+    #[cfg(test)]
+    if let Some(t) = TEST.get() {
+        return t.1;
+    }
+    static S: OnceLock<bool> = OnceLock::new();
+    switch(&S, "VICTORY_INDIRECT_LOG")
+}
+
+/// A record was ever made: every hook but `opened` acts only on records (a submit may run on a
+/// queue worker).
+static ANY: AtomicBool = AtomicBool::new(false);
+fn any() -> bool {
+    cfg!(debug_assertions) && ANY.load(Relaxed)
+}
+
+struct Page {
+    heap: ID3D12QueryHeap,
+    back: ID3D12Resource,
+}
+/// Pages of records that are gone (their submissions read or never made).
+static POOL: Mutex<Vec<Page>> = Mutex::new(Vec::new());
+
+fn page(dev: &ID3D12Device) -> Option<Page> {
+    if let Some(p) = POOL.lock().unwrap().pop() {
+        return Some(p);
+    }
+    let mut heap: Option<ID3D12QueryHeap> = None;
+    unsafe { dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: PER_PAGE, NodeMask: 0 }, &mut heap) }.ok()?;
+    let back = readback(dev, PER_PAGE as u64 * 8)?;
+    PAGES.hit();
+    Some(Page { heap: heap?, back })
+}
+
+/// A read-back buffer of `bytes` (copy destination for life).
+pub(crate) fn readback(dev: &ID3D12Device, bytes: u64) -> Option<ID3D12Resource> {
+    let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: bytes, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+    };
+    let mut r: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut r) }.ok()?;
+    r
+}
+
+/// The device a PC list was made on.
+pub(crate) fn device_of(r: *mut c_void) -> Option<ID3D12Device> {
+    let l = unsafe { List::from_raw_borrowed(&r) }?;
+    let mut d: Option<ID3D12Device> = None;
+    unsafe { l.GetDevice(&mut d) }.ok()?;
+    d
+}
+
+/// One interval: from its timestamp to the next, on one pipeline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Mark {
+    pub(crate) pipeline: u64,
+    pub(crate) draws: u32,
+    pub(crate) dispatches: u32,
+    pub(crate) indirect: u32,
+}
+
+pub(crate) struct Rec {
+    times: bool,
+    pages: Vec<Page>,
+    marks: Vec<Mark>,
+    /// Timestamps written: one per mark, then the end.
+    stamps: u32,
+    pub(crate) census: crate::argcensus::Copies,
+}
+
+impl Drop for Rec {
+    fn drop(&mut self) {
+        POOL.lock().unwrap_or_else(|e| e.into_inner()).append(&mut self.pages);
+    }
+}
+
+impl Rec {
+    /// A timestamp at this point of the PC list `(v, r)`; false (and the record untimed from here)
+    /// if no page could be had.
+    fn stamp(&mut self, v: &<List as Interface>::Vtable, r: *mut c_void) -> bool {
+        let (p, i) = ((self.stamps / PER_PAGE) as usize, self.stamps % PER_PAGE);
+        if p == self.pages.len() {
+            match device_of(r).and_then(|d| page(&d)) {
+                Some(pg) => self.pages.push(pg),
+                None => {
+                    UNTIMED.hit();
+                    self.times = false;
+                    return false;
+                }
+            }
+        }
+        unsafe { (v.EndQuery)(r, self.pages[p].heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, i) };
+        self.stamps += 1;
+        true
+    }
+
+    /// The timestamps, read back (the submission is done).
+    fn read(&self) -> Vec<u64> {
+        let mut t = Vec::with_capacity(self.stamps as usize);
+        for (k, pg) in self.pages.iter().enumerate() {
+            let n = (self.stamps - (k as u32 * PER_PAGE).min(self.stamps)).min(PER_PAGE) as usize;
+            let mut p = std::ptr::null_mut();
+            if unsafe { pg.back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: n * 8 }), Some(&mut p)) }.is_err() {
+                return Vec::new();
+            }
+            t.extend_from_slice(unsafe { std::slice::from_raw_parts(p as *const u64, n) });
+            unsafe { pg.back.Unmap(0, Some(&D3D12_RANGE::default())) };
+        }
+        t
+    }
+
+    /// Each interval with its milliseconds (`ms` a tick), in the list's order (as `report` reads them).
+    #[cfg(test)]
+    pub(crate) fn intervals(&self, ms: f64) -> Vec<(Mark, f64)> {
+        if !self.times {
+            return Vec::new();
+        }
+        self.read().windows(2).zip(&self.marks).map(|(w, m)| (*m, w[1].saturating_sub(w[0]) as f64 * ms)).collect()
+    }
+}
+
+enum Entry {
+    Open(Rec),
+    Closed(Arc<Rec>),
+}
+/// Records by game list.
+static LISTS: Mutex<Option<HashMap<usize, Entry>>> = Mutex::new(None);
+
+/// A list's open record, if it has one.
+pub(crate) fn with_open<R>(list: *mut c_void, f: impl FnOnce(&mut Rec) -> R) -> Option<R> {
+    if !any() {
+        return None;
+    }
+    match LISTS.lock().unwrap().as_mut()?.get_mut(&(list as usize)) {
+        Some(Entry::Open(r)) => Some(f(r)),
+        _ => None,
+    }
+}
+
+/// A list was created or reset (after the PC list's own reset): a new record, the old one left to
+/// its submissions.
+pub(crate) fn opened(list: *mut c_void) {
+    let (times, census) = (times_on(), census_on());
+    if !times && !census {
+        return;
+    }
+    let (v, r) = unsafe { crate::pc::<List>(list) };
+    if unsafe { (v.base__.GetType)(r) } == D3D12_COMMAND_LIST_TYPE_COPY {
+        return;
+    }
+    static HOOKED: std::sync::Once = std::sync::Once::new();
+    HOOKED.call_once(|| host::on_write(write));
+    ANY.store(true, Relaxed);
+    let mut rec = Rec { times, pages: Vec::new(), marks: vec![Mark { pipeline: UNSET, draws: 0, dispatches: 0, indirect: 0 }], stamps: 0, census: Default::default() };
+    if times {
+        rec.stamp(v, r);
+    }
+    LISTS.lock().unwrap().get_or_insert_with(Default::default).insert(list as usize, Entry::Open(rec));
+}
+
+/// The list's PC list ends here at a memory wait or a value write (sched.rs, before its close):
+/// a timestamp, and what follows until the next draw or dispatch is the gate's interval.
+pub(crate) fn cut(list: *mut c_void) {
+    with_open(list, |rec| {
+        let (v, r) = unsafe { crate::pc::<List>(list) };
+        if rec.times && rec.marks.last().unwrap().pipeline != GATE && rec.stamp(v, r) {
+            rec.marks.push(Mark { pipeline: GATE, draws: 0, dispatches: 0, indirect: 0 });
+        }
+    });
+}
+
+/// Pipeline number -> its programs (as the census names them).
+static NAMES: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
+
+/// A draw or dispatch the card will run (after every skip), with the list's current pipeline.
+pub(crate) fn call(list: *mut c_void, what: Use, indirect: bool) {
+    if !any() {
+        return;
+    }
+    if !matches!(what, Use::Dispatch) && census_on() {
+        crate::argcensus::draw_seen();
+    }
+    let p = pre(list).pipeline.load(Relaxed);
+    let n = if p.is_null() { 0 } else { pre(p).number.load(Relaxed) };
+    let named = with_open(list, |rec| {
+        if !rec.times {
+            return false;
+        }
+        let last = rec.marks.last().unwrap().pipeline;
+        let new = last != n;
+        if last == UNSET {
+            rec.marks.last_mut().unwrap().pipeline = n;
+        } else if new {
+            let (v, r) = unsafe { crate::pc::<List>(list) };
+            if rec.stamp(v, r) {
+                rec.marks.push(Mark { pipeline: n, draws: 0, dispatches: 0, indirect: 0 });
+            }
+        }
+        let m = rec.marks.last_mut().unwrap();
+        match what {
+            Use::Dispatch => m.dispatches += 1,
+            _ => m.draws += 1,
+        }
+        m.indirect += indirect as u32;
+        new
+    });
+    if named == Some(true) && !p.is_null() {
+        let mut g = NAMES.lock().unwrap();
+        g.get_or_insert_with(Default::default).entry(n).or_insert_with(|| pre(p).programs.get().cloned().unwrap_or_default());
+    }
+}
+
+/// At the list's close, before the PC list's: the end timestamp and the pages resolved.
+pub(crate) fn closing(list: *mut c_void) {
+    if !any() {
+        return;
+    }
+    let (v, r) = unsafe { crate::pc::<List>(list) };
+    let mut g = LISTS.lock().unwrap();
+    let Some(m) = g.as_mut() else { return };
+    match m.remove(&(list as usize)) {
+        Some(Entry::Open(mut rec)) => {
+            if rec.times && rec.stamp(v, r) {
+                for (k, pg) in rec.pages.iter().enumerate() {
+                    let n = (rec.stamps - k as u32 * PER_PAGE).min(PER_PAGE);
+                    unsafe { (v.ResolveQueryData)(r, pg.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, 0, n, pg.back.as_raw(), 0) };
+                }
+            }
+            m.insert(list as usize, Entry::Closed(Arc::new(rec)));
+        }
+        Some(other) => {
+            m.insert(list as usize, other);
+        }
+        None => {}
+    }
+}
+
+struct Sub {
+    fence: ID3D12Fence,
+    value: u64,
+    queue: String,
+    /// Milliseconds a tick of the queue's timestamps.
+    ms: f64,
+    lists: Vec<(String, Arc<Rec>)>,
+}
+unsafe impl Send for Sub {}
+static PENDING: Mutex<Vec<Sub>> = Mutex::new(Vec::new());
+
+/// Per pipeline: (total ms, calls, longest interval ms, intervals).
+static TOTALS: Mutex<Option<HashMap<u64, (f64, u64, f64, u64)>>> = Mutex::new(None);
+
+/// A submission of `lists` to the real queue `queue`, which signals `value` on `fence` after them.
+/// Submissions done by now are read first.
+pub(crate) fn submitted(queue: *mut c_void, fence: &ID3D12Fence, value: u64, lists: &[*mut c_void]) {
+    if !any() {
+        return;
+    }
+    collect(false);
+    let recs: Vec<(String, Arc<Rec>)> = {
+        let g = LISTS.lock().unwrap();
+        let Some(m) = g.as_ref() else { return };
+        lists.iter().filter_map(|&l| match m.get(&(l as usize)) {
+            Some(Entry::Closed(r)) => Some((crate::object_name(real_of(l)), r.clone())),
+            _ => None,
+        }).collect()
+    };
+    if recs.is_empty() {
+        return;
+    }
+    for (_, r) in &recs {
+        crate::argcensus::submitting(&r.census);
+    }
+    let ms = unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue) }.and_then(|q| unsafe { q.GetTimestampFrequency() }.ok()).filter(|&f| f != 0).map_or(0.0, |f| 1e3 / f as f64);
+    PENDING.lock().unwrap().push(Sub { fence: fence.clone(), value, queue: crate::object_name(queue), ms, lists: recs });
+}
+
+/// Every submission the card is past: its intervals and census copies read, reported, summed.
+/// `quiet`: try-locks only (the run's end and stall writers).
+pub(crate) fn collect(quiet: bool) {
+    let done: Vec<Sub> = {
+        let mut p = match PENDING.try_lock() {
+            Ok(p) => p,
+            Err(_) if quiet => return,
+            Err(_) => PENDING.lock().unwrap(),
+        };
+        let (done, waiting) = std::mem::take(&mut *p).into_iter().partition(|s| unsafe { s.fence.GetCompletedValue() } >= s.value);
+        *p = waiting;
+        done
+    };
+    for s in done {
+        report(&s, quiet);
+    }
+}
+
+fn report(s: &Sub, quiet: bool) {
+    let mut all: Vec<(&str, Mark, f64)> = Vec::new();
+    let (mut first, mut last) = (u64::MAX, 0u64);
+    for (name, rec) in &s.lists {
+        crate::argcensus::done(&rec.census, quiet);
+        if !rec.times {
+            continue;
+        }
+        let t = rec.read();
+        if let (Some(&a), Some(&b)) = (t.first(), t.last()) {
+            first = first.min(a);
+            last = last.max(b);
+        }
+        all.extend(t.windows(2).zip(&rec.marks).map(|(w, m)| (name.as_str(), *m, w[1].saturating_sub(w[0]) as f64 * s.ms)));
+    }
+    if all.is_empty() {
+        return;
+    }
+    if let Some(mut g) = if quiet { TOTALS.try_lock().ok() } else { Some(TOTALS.lock().unwrap()) } {
+        let t = g.get_or_insert_with(Default::default);
+        for (_, m, ms) in &all {
+            let e = t.entry(m.pipeline).or_default();
+            e.0 += ms;
+            e.1 += (m.draws + m.dispatches) as u64;
+            e.2 = e.2.max(*ms);
+            e.3 += 1;
+        }
+    }
+    let span = last.saturating_sub(first) as f64 * s.ms;
+    if span <= 100.0 {
+        return;
+    }
+    SLOW.hit();
+    host::log!("gfx: pass time: a submission of {span:.0} ms on the card: queue {}, signal {}, {} lists, {} passes; its longest:", s.queue, s.value, s.lists.len(), all.len());
+    all.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let names = if quiet { NAMES.try_lock().ok() } else { Some(NAMES.lock().unwrap()) };
+    for (list, m, ms) in all.iter().take(8) {
+        let programs = names.as_ref().and_then(|n| n.as_ref()).and_then(|n| n.get(&m.pipeline)).map_or("", |s| s.as_str());
+        host::log!("gfx: pass time: list {list} pipeline {} [{programs}] {ms:.2} ms, {} draws, {} dispatches, {} indirect", shown(m.pipeline), m.draws, m.dispatches, m.indirect);
+    }
+}
+
+fn shown(n: u64) -> String {
+    match n {
+        UNSET => "(no draw)".into(),
+        GATE => "(at a memory wait or value write)".into(),
+        _ => n.to_string(),
+    }
+}
+
+/// The stall report's lines for one queue (`fence` its own): each submission the card has not
+/// finished, its lists' pipelines in order with their calls, and its census samples as the card
+/// left them (returned). Try-locks only.
+pub(crate) fn stall(prefix: &str, fence: Option<&ID3D12Fence>) -> Vec<Vec<u32>> {
+    let mut seen = Vec::new();
+    let Some(f) = fence else { return seen };
+    if !any() {
+        return seen;
+    }
+    let Ok(p) = PENDING.try_lock() else {
+        host::log!("{prefix}:   pass records: the lock is held");
+        return seen;
+    };
+    let done = unsafe { f.GetCompletedValue() };
+    for s in p.iter().filter(|s| s.fence.as_raw() == f.as_raw() && s.value > done) {
+        for (name, rec) in &s.lists {
+            let passes: Vec<String> = rec.marks.iter().map(|m| format!("{} ({} draws, {} dispatches, {} indirect)", shown(m.pipeline), m.draws, m.dispatches, m.indirect)).collect();
+            host::log!("{prefix}:   not finished by the card: signal {}: list {name} ran pipelines {}", s.value, if rec.times { passes.join(", ") } else { "(not timed)".into() });
+            seen.extend(crate::argcensus::peek(prefix, &rec.census));
+        }
+    }
+    seen
+}
+
+/// `<run>.passes.tsv`: per pipeline, its card time over the run.
+fn write() {
+    collect(true);
+    let Some(run) = std::env::var_os("VICTORY_RUN") else { return };
+    let (Ok(t), Ok(n)) = (TOTALS.try_lock(), NAMES.try_lock()) else { return };
+    let mut rows: Vec<_> = t.as_ref().map(|t| t.iter().collect()).unwrap_or_default();
+    rows.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
+    let mut text = String::from("pipeline\tprograms\ttotal_ms\tcalls\tlongest_ms\tintervals\n");
+    for (p, (ms, calls, longest, k)) in rows {
+        let programs = n.as_ref().and_then(|n| n.get(p)).map_or("", |s| s.as_str());
+        text += &format!("{}\t{programs}\t{ms:.3}\t{calls}\t{longest:.3}\t{k}\n", shown(*p));
+    }
+    let mut path = host::paths::logs_dir().join(run);
+    path.as_mut_os_string().push(".passes.tsv");
+    let _ = std::fs::write(path, text);
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    //! On WARP with the debug layer: a list of three pipelines gives three intervals, each with its
+    //! calls, read once its submission is done; with the switch off the list gets no record (so no
+    //! query of ours is written into it).
+    use super::*;
+    use crate::{wrap, Kind};
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::core::s;
+
+    pub(crate) fn compute(dev: &ID3D12Device, src: &str) -> (ID3D12RootSignature, ID3D12PipelineState) {
+        let mut code: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        unsafe { D3DCompile(src.as_ptr() as *const c_void, src.len(), s!("passes-test"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None) }.unwrap();
+        let code = code.unwrap();
+        let p = D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV, Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL };
+        let d = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 1, pParameters: &p, ..Default::default() };
+        let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        unsafe { D3D12SerializeRootSignature(&d, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None) }.unwrap();
+        let b = blob.unwrap();
+        let rs: ID3D12RootSignature = unsafe { dev.CreateRootSignature(0, std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize())) }.unwrap();
+        let pso = unsafe {
+            dev.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&rs),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.GetBufferPointer(), BytecodeLength: code.GetBufferSize() },
+                ..Default::default()
+            })
+        }
+        .unwrap();
+        (rs, pso)
+    }
+
+    pub(crate) fn uav_buffer(dev: &ID3D12Device, bytes: u64) -> ID3D12Resource {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: bytes, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+        r.unwrap()
+    }
+
+    /// A game pipeline object of ours over `pso`, numbered `n`.
+    pub(crate) fn game_pipeline(pso: &ID3D12PipelineState, n: u64) -> *mut c_void {
+        let p = wrap(Kind::Pipeline, pso.clone()) as *mut c_void;
+        pre(p).number.store(n, Relaxed);
+        p
+    }
+
+    pub(crate) fn wait(q: &ID3D12CommandQueue, f: &ID3D12Fence, value: u64) {
+        unsafe {
+            q.Signal(f, value).unwrap();
+            while f.GetCompletedValue() < value {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    #[test]
+    fn three_pipelines_give_three_intervals_and_off_no_record_on_warp() {
+        let _one = crate::tests::DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        crate::use_warp();
+        let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| crate::make_device().unwrap()).unwrap().join().unwrap();
+        let errors = || crate::d3d_ledger::rows_with("").iter().filter(|r| r.0 == "ERROR").map(|r| r.2).sum::<u64>();
+        let was = errors();
+        // A direct list and a compute list (the game times both kinds of queue).
+        let mut game = Vec::new();
+        for ty in [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE] {
+            let q: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: ty, ..Default::default() }) }.unwrap();
+            let f: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+            let alloc: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(ty) }.unwrap();
+            let uav = uav_buffer(&dev, 4096);
+            let progs: Vec<_> = (0..3).map(|k| compute(&dev, &format!("RWStructuredBuffer<uint> u : register(u0);\n[numthreads(1,1,1)] void main(uint3 g : SV_GroupID) {{ u[{k} * 16 + g.x] = {k}; }}"))).collect();
+            game = progs.iter().zip(101..).map(|((_, p), n)| game_pipeline(p, n)).collect::<Vec<_>>();
+
+            TEST.set(Some((true, false)));
+            let real: List = unsafe { dev.CreateCommandList(0, ty, &alloc, None) }.unwrap();
+            let list = wrap(Kind::List, real.clone()) as *mut c_void;
+            opened(list);
+            unsafe {
+                for (k, ((rs, pso), &g)) in progs.iter().zip(&game).enumerate() {
+                    real.SetComputeRootSignature(rs);
+                    real.SetPipelineState(pso);
+                    real.SetComputeRootUnorderedAccessView(0, uav.GetGPUVirtualAddress());
+                    pre(list).pipeline.store(g, Relaxed);
+                    for _ in 0..=k {
+                        call(list, Use::Dispatch, k == 2);
+                        real.Dispatch(4, 1, 1);
+                    }
+                }
+                closing(list);
+                real.Close().unwrap();
+                q.ExecuteCommandLists(&[Some(real.cast().unwrap())]);
+            }
+            submitted(q.as_raw(), &f, 1, &[list]);
+            wait(&q, &f, 1);
+            let rec = match LISTS.lock().unwrap().as_ref().unwrap().get(&(list as usize)) {
+                Some(Entry::Closed(r)) => r.clone(),
+                _ => panic!("the list's record is closed at its close"),
+            };
+            let ms = 1e3 / unsafe { q.GetTimestampFrequency() }.unwrap() as f64;
+            let iv = rec.intervals(ms);
+            assert_eq!(rec.stamps, 4, "start, two changes, end");
+            let marks: Vec<Mark> = iv.iter().map(|x| x.0).collect();
+            assert_eq!(marks, [101, 102, 103].iter().zip(1..).map(|(&p, k)| Mark { pipeline: p, draws: 0, dispatches: k, indirect: if p == 103 { 3 } else { 0 } }).collect::<Vec<_>>());
+            assert!(iv.iter().all(|x| x.1 >= 0.0 && x.1 < 10_000.0), "{iv:?}");
+            drop(rec);
+            collect(false);
+            assert!(!PENDING.lock().unwrap().iter().any(|s| s.fence.as_raw() == f.as_raw()), "the done submission is read and gone");
+            let t = TOTALS.lock().unwrap();
+            assert!([101, 102, 103].iter().all(|p| t.as_ref().unwrap().contains_key(p)));
+            drop(t);
+        }
+
+        // Off: no record, so nothing of ours goes into the list.
+        TEST.set(Some((false, false)));
+        let alloc: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let real2: List = unsafe { dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.unwrap();
+        let list2 = wrap(Kind::List, real2.clone()) as *mut c_void;
+        opened(list2);
+        pre(list2).pipeline.store(game[0], Relaxed);
+        call(list2, Use::Dispatch, false);
+        closing(list2);
+        assert!(!LISTS.lock().unwrap().as_ref().unwrap().contains_key(&(list2 as usize)), "switch off: no record");
+        TEST.set(None);
+        unsafe { real2.Close() }.unwrap();
+        if crate::debug_layer_on() {
+            assert_eq!(errors(), was, "{:?}", crate::d3d_ledger::rows_with(""));
+        }
+    }
+}

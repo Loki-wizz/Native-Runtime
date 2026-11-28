@@ -41,6 +41,8 @@ mod roots;
 mod sched;
 mod stamps;
 mod states;
+mod passes;
+mod argcensus;
 mod textures;
 mod twin;
 mod uses;
@@ -438,6 +440,7 @@ fn queues_report(prefix: &str) {
                 }
             }
         }
+        let _ = passes::stall(prefix, p.fence.get()); // lane I2: their pipelines in order
     }
     drop(qs);
     if let Ok(rs) = REPORTS.try_lock() {
@@ -1610,6 +1613,7 @@ unsafe extern "system" fn dev_create_list_console(this: *mut c_void, desc: *cons
             opened(*out);
             sched::reset(*out, alloc);
             set_heaps(*out);
+            passes::opened(*out); // lane I2: diag pass times and indirect census
             if !pipeline.is_null() {
                 first_bind(pipeline);
                 pre(*out).pipeline.store(pipeline, Relaxed);
@@ -4682,6 +4686,9 @@ fn submit(this: usize, game: &[usize]) {
         // Diag: `VICTORY_SUBMITS_UPTO=<n>` executes the lists of the first n submissions only (the
         // signals still follow): a card hang bisected by submission.
         let upto = submits_upto();
+        // Lane I2 (diag): these lists' pass records go with the value signalled below; done ones
+        // are read first, before a list run again here can write over its last results.
+        passes::submitted(real_of(this), fence, q.signalled.load(Relaxed) + 1, game);
         let run = EXECUTED.fetch_add(1, Relaxed) < upto;
         if !run && first(&EXECUTED_NOT, 8) {
             host::log!("gfx: a submission's lists left out (VICTORY_SUBMITS_UPTO={upto})");
@@ -5023,6 +5030,7 @@ unsafe extern "system" fn list_type(this: *mut c_void) -> D3D12_COMMAND_LIST_TYP
 unsafe extern "system" fn list_close(this: *mut c_void) -> HRESULT {
     let _ours = crate::ours_at(57, "list_close");
     cursor_unmoved(this);
+    passes::closing(this); // lane I2
     resolve_stamps(this);
     states::close(this);
     unsafe {
@@ -5074,6 +5082,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     };
     if hr.is_ok() {
         set_heaps(this);
+        passes::opened(this); // lane I2
     }
     hr
 }
@@ -5412,6 +5421,7 @@ unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, f
     if first_draws(this, format_args!("draw of {verts} vertices x {insts}")) {
         return;
     }
+    passes::call(this, uses::Use::Draw, false); // lane I2
     check_targets(this);
     census(this, format_args!("draw of {verts} vertices x {insts}"));
     draw_constants(this, first, first);
@@ -5439,6 +5449,7 @@ unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: 
     if first_draws(this, format_args!("indexed draw of {idx} x {insts}")) {
         return;
     }
+    passes::call(this, uses::Use::Draw, false); // lane I2
     check_targets(this);
     census(this, format_args!("indexed draw of {idx} x {insts}"));
     draw_constants(this, base as u32, 0);
@@ -5466,6 +5477,7 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
     if first_draws(this, format_args!("dispatch {x}x{y}x{z}")) {
         return;
     }
+    passes::call(this, uses::Use::Dispatch, false); // lane I2
     census(this, format_args!("dispatch {x}x{y}x{z}"));
     label(this, true);
     // The PC dispatches at most 65,535 groups in each dimension: x runs in parts below (engine
@@ -5603,6 +5615,7 @@ unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, 
     if first_draws(this, format_args!("mesh dispatch {x}x{y}x{z}")) {
         return;
     }
+    passes::call(this, uses::Use::Mesh, false); // lane I2
     check_targets(this);
     census(this, format_args!("mesh dispatch {x}x{y}x{z}"));
     bound_views(this);

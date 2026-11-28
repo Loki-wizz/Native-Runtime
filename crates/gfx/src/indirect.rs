@@ -20,7 +20,7 @@ use std::ffi::c_void;
 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
 
 /// What a signature's one argument is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Shape {
     Draw,
     DrawIndexed,
@@ -108,6 +108,7 @@ pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void
     if crate::first_draws(this, format_args!("indirect {shape:?} of at most {max}")) {
         return;
     }
+    crate::passes::call(this, match shape { Shape::Draw | Shape::DrawIndexed => crate::uses::Use::Draw, Shape::Mesh => crate::uses::Use::Mesh, _ => crate::uses::Use::Dispatch }, true); // lane I2
     let (a, a_off, _) = crate::part_at(args, args_off);
     let (c, c_off, _) = if count.is_null() { (std::ptr::null_mut(), 0, 0) } else { crate::part_at(count, count_off) };
     // The draw constants a direct draw gets (the vertex-buffer table); the start or base vertex
@@ -125,6 +126,7 @@ pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void
     crate::states::read(this, c, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0);
     unsafe {
         let (v, r) = crate::pc::<crate::List>(this);
+        crate::argcensus::before(this, shape, a, a_off); // lane I2 (diag)
         (v.ExecuteIndirect)(r, crate::real_of(sig), max, a, a_off, c, c_off);
     }
 }
