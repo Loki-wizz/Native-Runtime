@@ -249,7 +249,10 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
         }
         list.Close()?;
         let q = typed::<ID3D12CommandQueue>(pr.queue);
-        if !crate::lists_left_out() {
+        // Diag `VICTORY_PRESENT_COPY=0`: the copy into the swap chain is left out (the present itself
+        // still goes): a card hang bisected between the present and the game's lists.
+        let copy_off = cfg!(debug_assertions) && std::env::var("VICTORY_PRESENT_COPY").as_deref() == Ok("0");
+        if !crate::lists_left_out() && !copy_off {
             q.ExecuteCommandLists(&[Some(list.cast()?)]);
         }
         // The system scales the shown part of the buffer to the window.

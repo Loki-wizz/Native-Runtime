@@ -70,6 +70,7 @@ dependencies = [
 name = "shader"
 version = "0.0.0"
 dependencies = [
+ "gfx",
  "host",
  "windows",
 ]

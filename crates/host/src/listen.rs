@@ -598,10 +598,18 @@ mod tests {
         a + b * 10 + c * 100 + d * 1000 + e * 10_000 + f * 100_000
     }
 
+    /// The listener tests run one at a time: they set the process's switches and run name
+    /// (`VICTORY_LISTEN`, `VICTORY_UNWRITTEN`, `VICTORY_RUN`), which name the files the others read.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static S: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        S.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Through a listened entry: the target gets every argument (stack ones too), its result
     /// comes back, and the file names the call.
     #[test]
     fn a_listened_call_comes_back_and_is_written() {
+        let _l = serial();
         std::env::set_var("VICTORY_LISTEN", "1");
         std::env::set_var("VICTORY_RUN", format!("listen-test-{}", std::process::id()));
         std::env::set_var("VICTORY_LOGS", std::env::temp_dir());
@@ -631,6 +639,7 @@ mod tests {
     /// caller goes on, and the file lists both with their callers and counts.
     #[test]
     fn a_gathering_run_goes_past_unwritten_calls_and_lists_them() {
+        let _l = serial();
         std::env::set_var("VICTORY_UNWRITTEN", "continue");
         std::env::set_var("VICTORY_LOGS", std::env::temp_dir());
         std::env::set_var("VICTORY_RUN", format!("gather-test-{}", std::process::id()));
@@ -664,6 +673,7 @@ mod tests {
     /// runs on and each outcome is counted against the call.
     #[test]
     fn a_checked_answer_is_judged_both_ways() {
+        let _l = serial();
         std::env::set_var("VICTORY_LISTEN", "1");
         #[link(name = "kernel32", kind = "raw-dylib")]
         #[allow(clashing_extern_declarations)]

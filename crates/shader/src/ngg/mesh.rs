@@ -28,18 +28,78 @@ pub(super) fn tree(c: &mut Ctx, code: &[Inst], body: &[Node], frames: &mut Vec<F
     c.written_v.insert(5);
     c.max_s = c.max_s.max(3);
     c.max_v = c.max_v.max(5);
-    for (seg, p) in &segs {
+    // Open group loops: (index of the LoopStart, body mark, head state, kept answers, tries).
+    // Like the lifter's own loops, a group loop's body is emitted from the state every
+    // iteration starts in: the entry merged with the end of the body, until it stays.
+    let mut open: Vec<(usize, usize, Snap, BTreeSet<usize>, u32)> = Vec::new();
+    let mut i = 0;
+    while i < segs.len() {
+        let (seg, p) = &segs[i];
         tnodes(c, code, seg, frames, NGG, weights_ok, conds)?;
         let seen = std::mem::take(&mut c.gl.seen);
         c.gl.settled.extend(seen);
-        if let Some(p) = p {
-            if c.depth != 0 {
-                return refuse("a group-level point below the top level");
-            }
-            let written = c.written_v.clone();
-            let t = group::point(p, "gi", "act_", &mut |v| written.contains(&v).then(|| format!("v{v}")), &mut |t| test(t));
-            c.body.push_str(&t);
+        let Some(p) = p else {
+            i += 1;
+            continue;
+        };
+        if c.depth != 0 {
+            return refuse("a group-level point below the top level");
         }
+        if let group::Point::LoopEnd { .. } = p {
+            let (start, mark, entry, settled, tries) = open.pop().ok_or("a group loop's end without its start")?;
+            let now = snap(c);
+            if now != entry {
+                if tries >= 8 {
+                    return refuse(format!("a group loop's iterations start from different scalar state ({})", snap_diff(&entry, &now)));
+                }
+                let w = c.written_s.clone();
+                merge(c, &[entry, now]);
+                let head = snap(c);
+                let poisoned: BTreeSet<u32> = w.difference(&c.written_s).copied().collect();
+                c.body.truncate(mark);
+                restore(c, &head);
+                for r in poisoned {
+                    c.written_s.remove(&r);
+                }
+                c.gl.settled = settled.clone();
+                open.push((start, mark, head, settled, tries + 1));
+                i = start + 1;
+                continue;
+            }
+        }
+        let written = c.written_v.clone();
+        let t = group::point(p, "gi", "act_", &mut |v| written.contains(&v).then(|| format!("v{v}")), &mut |t| test(t));
+        c.body.push_str(&t);
+        if let group::Point::LoopStart { .. } = p {
+            // What the loop writes is no known constant at its head.
+            let mut depth = 0;
+            for (ns, q) in &segs[i + 1..] {
+                fn writes(ns: &[Node], code: &[Inst], c: &mut Ctx) {
+                    for n in ns {
+                        match n {
+                            Node::Code(v) => v.iter().filter(|e| e.0 < code.len()).for_each(|&(k, _)| crate::sin::writes(&code[k]).iter().for_each(|r| {
+                                c.konst.remove(r);
+                            })),
+                            Node::If { then, els, .. } => {
+                                writes(then, code, c);
+                                writes(els, code, c);
+                            }
+                            Node::Block(b) | Node::Loop(b) => writes(b, code, c),
+                            _ => {}
+                        }
+                    }
+                }
+                writes(ns, code, c);
+                match q {
+                    Some(group::Point::LoopStart { .. }) => depth += 1,
+                    Some(group::Point::LoopEnd { .. }) if depth == 0 => break,
+                    Some(group::Point::LoopEnd { .. }) => depth -= 1,
+                    _ => {}
+                }
+            }
+            open.push((i, c.body.len(), snap(c), c.gl.settled.clone(), 0));
+        }
+        i += 1;
     }
     Ok(())
 }
@@ -58,7 +118,11 @@ pub(super) fn flag(c: &mut Ctx, code: &[Inst], k: usize) -> bool {
     if k < code.len() {
         return false;
     }
-    writeln!(c.body, "    t{k}_{} = true;", group::FLAG).unwrap();
+    if k & group::LOOP != 0 {
+        return true;
+    }
+    let (f, v) = if k & group::CLEAR != 0 { (k & !group::CLEAR, "false") } else { (k, "true") };
+    writeln!(c.body, "    t{f}_{} = {v};", group::FLAG).unwrap();
     true
 }
 
