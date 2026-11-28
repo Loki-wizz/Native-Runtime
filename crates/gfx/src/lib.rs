@@ -218,6 +218,28 @@ fn removal_report() {
     }
 }
 
+/// Tests: a test that fails on a removed device (the shared WARP one: all tests in the process
+/// see it) prints the removal reason and the card's record with its failure, once.
+#[cfg(test)]
+fn removal_on_panic() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let next = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            static REPORTED: AtomicBool = AtomicBool::new(false);
+            if let Some(dev) = device() {
+                if let Err(e) = unsafe { dev.GetDeviceRemovedReason() } {
+                    host::log!("gfx: test failed on a removed device: {e} (thread {:?})", std::thread::current().name());
+                    if !REPORTED.swap(true, Relaxed) {
+                        removal_report();
+                    }
+                }
+            }
+            next(info)
+        }));
+    });
+}
+
 /// At a stall (host's reporter): each queue's own fence, signalled against done, what it would
 /// wait on next, and the present fence.
 fn stall_report() {
@@ -236,12 +258,14 @@ fn stall_report() {
     }
 }
 
-fn make_device() -> windows::core::Result<ID3D12Device> {
-    let _ = host::STALL_HOOK.set(stall_report);
-    mem::set_release_later(|r| release_after_recorded(vec![r]));
-    unsafe {
-        // Diag builds and tests: the debug layer, its messages into our log (PLAN 16 A).
-        // `VICTORY_DEBUG_LAYER=0` leaves it off (for isolating a failure).
+/// Diag builds and tests: the debug layer, its messages into our log (PLAN 16 A), and the card's
+/// record for a removal (DRED), once, before any device: turning them on while a device exists
+/// removes it (every test in a process shares the one WARP device, so a test's own device made
+/// before another test's `make_device` was lost with DXGI_ERROR_DEVICE_RESET). Tests that make
+/// their own device call this first. `VICTORY_DEBUG_LAYER=0` leaves it off.
+pub(crate) fn debug_first() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
         if cfg!(debug_assertions) && std::env::var("VICTORY_DEBUG_LAYER").as_deref() != Ok("0") {
             // The card's own record of what it was executing, read if the device is removed.
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
@@ -267,6 +291,16 @@ fn make_device() -> windows::core::Result<ID3D12Device> {
                 Err(_) => host::log!("gfx: no debug layer"),
             }
         }
+    });
+}
+
+fn make_device() -> windows::core::Result<ID3D12Device> {
+    let _ = host::STALL_HOOK.set(stall_report);
+    #[cfg(test)]
+    removal_on_panic();
+    mem::set_release_later(|r| release_after_recorded(vec![r]));
+    debug_first();
+    unsafe {
         let mut dev: Option<ID3D12Device> = None;
         if WARP.load(Relaxed) || std::env::var_os("VICTORY_WARP").is_some() {
             let f: IDXGIFactory4 = step("DXGI factory", || CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)))?;
@@ -508,11 +542,22 @@ fn wrap(kind: Kind, real: impl Interface) -> *mut Obj {
     wrap_raw(kind, real.into_raw())
 }
 
+/// Lane B's object census (`VICTORY_CENSUS_OBJECTS=1`): what the game reads and writes in our
+/// objects' tails is watched from this offset of the game's pointer. Not from +0x18, where the
+/// tail starts: the watched part begins on a page, and the game's pointer and `Pre` stay 16-byte
+/// aligned only with the boundary at +0x20, so the tail's first 8 bytes go unwatched (the
+/// device's byte there is gfx's own, X-112).
+const CENSUS_SHOWN: usize = 0x20;
+
 fn wrap_raw(kind: Kind, real: *mut c_void) -> *mut Obj {
     unsafe {
-        let base = std::alloc::alloc_zeroed(layout(kind));
+        let lay = layout(kind);
+        let base = match mem::census::object(LISTEN_NAMES[kind as usize], PRE + CENSUS_SHOWN, CENSUS_SHOWN, lay.size() - PRE - CENSUS_SHOWN) {
+            Some(b) => b,
+            None => std::alloc::alloc_zeroed(lay),
+        };
         if base.is_null() {
-            std::alloc::handle_alloc_error(layout(kind));
+            std::alloc::handle_alloc_error(lay);
         }
         (base as *mut Pre).write(Pre::default());
         let p = base.add(PRE) as *mut Obj;
@@ -1017,7 +1062,10 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             let k = (*o).kind;
             let base = (o as *mut u8).sub(PRE);
             std::ptr::drop_in_place(base as *mut Pre);
-            std::alloc::dealloc(base, layout(k));
+            // The census's object memory is never given back (mem::census).
+            if !mem::census::objects_on() {
+                std::alloc::dealloc(base, layout(k));
+            }
         }
     }
     n
@@ -1255,6 +1303,8 @@ unsafe fn make_placed(this: *mut c_void, d: &D3D12_DESCRIPTOR_HEAP_DESC, base: u
     match views::make(unsafe { typed::<ID3D12Device>(this) }, base, d.NumDescriptors as usize) {
         Ok(v) => {
             let end = base + d.NumDescriptors as usize * views::RECORD;
+            // Lane B's writers census: every writer of the game's view records, by name.
+            mem::census::range("gfx: the game's view table", base, end - base);
             match RING_HINTS.lock().unwrap().iter().find(|&&a| (base..end).contains(&(a as usize))) {
                 Some(&a) => views::set_view_ring(a as usize, end - a as usize),
                 None => host::log!("gfx: no buffer marks the view table's ring yet"),
@@ -2096,8 +2146,10 @@ fn format_bytes(f: u32) -> Option<u64> {
     })
 }
 /// A shader-resource view's facts (views.rs, agreed with lane D) from its description and its
-/// resource's (either may be missing: a default view, a null view).
-fn srv_facts(r: Option<D3D12_RESOURCE_DESC>, v: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> [u32; FACT_WORDS] {
+/// resource's (either may be missing: a default view, a null view). Public for the shader
+/// compares, which fill the binding tables as gfx does. The layout: views.rs `FACT_WORDS`; the
+/// tables (starts b0, remainders t0, facts t1, slot table t2, in REMAINDER_SPACE): roots.rs.
+pub fn srv_facts(r: Option<D3D12_RESOURCE_DESC>, v: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> [u32; FACT_WORDS] {
     let Some(r) = r else { return [0; FACT_WORDS] };
     let format = v.map_or(r.Format.0 as u32, |v| v.Format.0 as u32);
     let map = v.map_or(0x1688, |v| v.Shader4ComponentMapping);
@@ -2117,8 +2169,8 @@ fn srv_facts(r: Option<D3D12_RESOURCE_DESC>, v: Option<&D3D12_SHADER_RESOURCE_VI
     let (most, levels) = v.map_or((0, r.MipLevels as u32), |v| unsafe { std::ptr::read_unaligned(&v.Anonymous as *const _ as *const (u32, u32)) });
     [2, format, r.Width as u32, r.Height, r.DepthOrArraySize as u32, if levels == u32::MAX { r.MipLevels as u32 - most } else { levels }, most, map]
 }
-/// An unordered-access view's facts (views.rs).
-fn uav_facts(r: Option<D3D12_RESOURCE_DESC>, v: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) -> [u32; FACT_WORDS] {
+/// An unordered-access view's facts (views.rs); public like `srv_facts`.
+pub fn uav_facts(r: Option<D3D12_RESOURCE_DESC>, v: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) -> [u32; FACT_WORDS] {
     let Some(r) = r else { return [0; FACT_WORDS] };
     let format = v.map_or(r.Format.0 as u32, |v| v.Format.0 as u32);
     if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {

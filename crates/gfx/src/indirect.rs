@@ -186,6 +186,7 @@ mod tests {
     #[test]
     fn indirect_draws_and_dispatches_through_the_games_shapes_on_warp() {
         let dev: ID3D12Device = unsafe {
+            crate::debug_first();
             let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
             let mut d: Option<ID3D12Device> = None;
             D3D12CreateDevice(&f.EnumWarpAdapter::<IDXGIAdapter>().unwrap(), D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
@@ -288,6 +289,7 @@ mod tests {
     /// (SV_StartVertexLocation, lane D). Run: `cargo test -p gfx --lib indirect::tests::card_vertex_ids -- --ignored --nocapture`.
     fn vertex_ids(warp: bool) {
         let dev: ID3D12Device = unsafe {
+            crate::debug_first();
             let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
             let a: IDXGIAdapter = if warp { f.EnumWarpAdapter().unwrap() } else { f.EnumAdapters(0).unwrap() };
             let mut d: Option<ID3D12Device> = None;

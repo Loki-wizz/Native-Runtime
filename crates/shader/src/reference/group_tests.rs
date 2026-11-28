@@ -201,3 +201,34 @@ fn a_d16_store_into_a_3d_surface_and_one_past_it() {
     assert_eq!(g.mem.dword(base).unwrap(), 0xc000_3800, "texel (0, 0, 0): 0.5, -2.0");
     assert!((1..7).all(|k| g.mem.dword(base + 4 * k).unwrap() == 0), "the store at z = 2 was dropped");
 }
+
+/// image_store with an NSA address (8.2.2): x in VADDR, y in the VGPR the next dword names.
+#[test]
+fn an_nsa_image_store_takes_its_addresses_from_the_named_vgprs() {
+    // image_store v4, [v0, v7], s[0:3] dmask:0x1 dim:2D r128 (NSA: one extra dword)
+    let words = [0xf000_0000 | 8 << 18 | 1 << 15 | 0x1 << 8 | 1 << 3 | 1 << 1, 0 << 16 | 4 << 8 | 0, 7, END];
+    let code = program(&words, &["image_store", "s_endpgm"]);
+    let base = 0x8000u64;
+    // T#: format 20 (32_UINT), 4 x 2, linear, 2D.
+    let t = [(base >> 8) as u32, 20 << 20 | 3 << 30, 0 | 1 << 14 | 1 << 31, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 9 << 28];
+    let mut w = Wave::new(32);
+    w.s[..4].copy_from_slice(&t);
+    (w.v[0][0], w.v[7][0], w.v[1][0], w.v[4][0]) = (2, 1, 0, 77);
+    w.set_mask(EXEC, 1);
+    let mut mem = Memory::default();
+    mem.map(base, vec![0; 32]);
+    let g = run_group(&code, vec![w], 0, mem, 10).unwrap();
+    assert_eq!(g.mem.dword(base + 4 * (4 + 2)).unwrap(), 77, "texel (2, 1), y from v7 not v1");
+}
+
+/// The mesh launch: two 64-lane waves of a 128-thread group, s3's TGsize and wave index, user
+/// data from the layout's registers, v5 the group's first thread.
+#[test]
+fn the_mesh_launch_state() {
+    let user: Vec<u32> = (0..20).map(|r| 100 + r).collect();
+    let ws = mesh_waves(64, 128, 3, &user).unwrap();
+    assert_eq!(ws.len(), 2);
+    assert_eq!((ws[1].s[3] >> 28, ws[1].s[3] >> 24 & 15, ws[0].s[3] >> 24 & 15), (2, 1, 0));
+    assert_eq!((ws[0].s[2], ws[0].s[16], ws[1].v[5][63]), (0, 116, 384));
+    assert_eq!(ws[0].exec(), u64::MAX);
+}

@@ -110,6 +110,7 @@ pub fn set_view_ring(lo: usize, bytes: usize) {
         unsafe { *(v.slot_ptr as *mut u32).add(s) = v.in_ring(s).unwrap() };
     }
     host::log!("gfx: view ring = game slots [{a}, {b}) -> host slots [{}, {HOST_SLOTS})", HOST_SLOTS - (b - a) as u32);
+    mem::census::range("gfx: the game's view table ring", lo, bytes);
 }
 
 impl Views {

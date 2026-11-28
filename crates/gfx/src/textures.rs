@@ -214,6 +214,7 @@ mod tests {
 
     fn warp() -> ID3D12Device10 {
         unsafe {
+            crate::debug_first();
             let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
             let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
             let mut d: Option<ID3D12Device> = None;
@@ -318,6 +319,7 @@ mod copies {
     #[test]
     fn unaligned_footprints_copy_both_ways_on_warp() {
         let dev = unsafe {
+            crate::debug_first();
             let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
             let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
             let mut d: Option<ID3D12Device> = None;

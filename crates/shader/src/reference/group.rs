@@ -607,10 +607,19 @@ fn image_store(w: &mut Wave, i: &Inst, name: &str, mem: &mut Memory) -> Result<(
     let (dmask, dim, r128, a16, d16) = (i.f(11, 8), i.f(5, 3), i.f(15, 15) == 1, i.f(62, 62) == 1, i.f(63, 63) == 1);
     // DIM 5, a 2D array: x, y, slice, the slices stored as 3D's (inferred, as `super::mimg`).
     let layered = dim == 2 || dim == 5;
-    if !(dim <= 2 || dim == 5) || layered && r128 || i.f(2, 1) > 0 {
-        return refuse(format!("an image store of dimension {dim} (1D, 2D, or 3D or a 2D array with a 256-bit T#), or an NSA address"));
+    if !(dim <= 2 || dim == 5) || layered && r128 {
+        return refuse(format!("an image store of dimension {dim} (1D, 2D, or 3D or a 2D array with a 256-bit T#)"));
     }
     let (vaddr, vdata, srsrc) = (i.f(39, 32) as usize, i.f(47, 40) as usize, i.f(52, 48) * 4);
+    // Address VGPRs: VADDR, then the NSA bytes (8.2.2), else consecutive.
+    let mut regs = vec![vaddr];
+    if i.f(2, 1) > 0 {
+        for &x in &i.w[2..] {
+            regs.extend((0..4).map(|k| (x >> (8 * k) & 0xff) as usize));
+        }
+    } else {
+        regs.extend((1..4).map(|k| vaddr + k));
+    }
     let t = |k: u32| w.s[(srsrc + k) as usize] as u64;
     let (q0, q1) = (t(0) | t(1) << 32, t(2) | t(3) << 32);
     let base = (q0 & 0xff_ffff_ffff) << 8;
@@ -632,7 +641,7 @@ fn image_store(w: &mut Wave, i: &Inst, name: &str, mem: &mut Memory) -> Result<(
     }
     let exec = w.exec();
     for lane in (0..w.lanes as usize).filter(|l| exec >> l & 1 == 1) {
-        let addr = |k: usize| if a16 { w.v[vaddr + k / 2][lane] >> (k % 2 * 16) & 0xffff } else { w.v[vaddr + k][lane] } as u64;
+        let addr = |k: usize| if a16 { w.v[regs[k / 2]][lane] >> (k % 2 * 16) & 0xffff } else { w.v[regs[k]][lane] } as u64;
         let (x, y, z) = (addr(0), if dim >= 1 { addr(1) } else { 0 }, if layered { addr(2) } else { 0 });
         if x >= width || y >= height || z >= depth {
             continue;
@@ -730,3 +739,34 @@ pub fn compute_waves(rsrc2: u32, wave_lanes: u32, numthreads: [u32; 3], group: [
 #[cfg(test)]
 #[path = "group_tests.rs"]
 mod tests;
+
+/// A mesh (ES+GS) group's waves as the console launches them (3.12.2, page 24): s0 and s1 the
+/// user data address, s2 the ordered wave id, s3 {TGsize 31:28, WaveInSubgroup 27:24, GSWaveID
+/// 23:16, GSPrimCount 15:8, ESVertCount 7:0}, user data after; EXEC a dummy non-zero value the
+/// program replaces (3.12.1 table 6). `user` holds s0.. as the layout places them (its tables
+/// from s16); s2 and s3 are set here.
+/// inferred (lane G's reading of the programs, lane B's): the waves are 64 lanes; GSWaveID, the
+/// counts and s2 are 0 (the programs take their counts from their records); v5 holds the
+/// group's first thread number, group x threads; EXEC is every lane.
+pub fn mesh_waves(wave_lanes: u32, threads: u32, group: u32, user: &[u32]) -> Result<Vec<Wave>, String> {
+    let waves = threads.div_ceil(wave_lanes);
+    if waves > 15 {
+        return refuse(format!("{waves} waves in a mesh group (TGsize holds 4 bits)"));
+    }
+    Ok((0..waves)
+        .map(|k| {
+            let mut w = Wave::new(wave_lanes);
+            w.s[M0 as usize] = u32::MAX;
+            for (r, &v) in user.iter().enumerate() {
+                w.s[r] = v;
+            }
+            w.s[2] = 0;
+            w.s[3] = waves << 28 | k << 24;
+            for lane in 0..wave_lanes as usize {
+                w.v[5][lane] = group * threads;
+            }
+            w.set_mask(EXEC, if wave_lanes == 64 { u64::MAX } else { u32::MAX as u64 });
+            w
+        })
+        .collect())
+}
