@@ -170,6 +170,12 @@ fn run(sites: Option<(usize, usize)>, luid: LUID) {
             minute = Some(std::time::Instant::now());
             host::meter::gauge("mem: card heaps that read like PC memory MB", crate::honest::check() as f64);
             host::log!("{}", line(&f, streamed, SYSTEM.load(Ordering::Relaxed), &info, w));
+            // Over the budget: the largest committed resources, to set beside the console's sizes.
+            if info.CurrentUsage > info.Budget {
+                for (i, (owner, bytes, what)) in crate::ledger::largest(20).iter().enumerate() {
+                    host::log!("mem: largest card resource {}: {} MB, {owner}, {what}", i + 1, bytes >> 20);
+                }
+            }
             let slow = crate::homes::slow_line();
             if !slow.is_empty() {
                 host::log!("mem: card bound PC memory (slow form) so far: {slow}");

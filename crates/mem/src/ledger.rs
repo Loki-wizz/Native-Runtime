@@ -13,6 +13,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 /// Bytes held by each owner, and how many objects.
 static OWNERS: Mutex<BTreeMap<&'static str, (i64, i64)>> = Mutex::new(BTreeMap::new());
+/// Each live committed resource's tag: its owner, bytes and description (the largest are listed).
+static LIVE: Mutex<BTreeMap<usize, (&'static str, i64, String)>> = Mutex::new(BTreeMap::new());
 
 const TAG: GUID = GUID::from_u128(0x5e1c0a7d_4b1e_4f0b_9a51_3c2d6e8f7a10);
 
@@ -42,6 +44,7 @@ unsafe extern "system" fn release(this: *mut core::ffi::c_void) -> u32 {
     let t = this as *mut Tag;
     let n = unsafe { &*t }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if n == 0 {
+        LIVE.lock().unwrap().remove(&(t as usize));
         let t = unsafe { Box::from_raw(t) };
         held(t.owner, -t.bytes);
     }
@@ -66,15 +69,19 @@ fn local(p: &D3D12_HEAP_PROPERTIES) -> bool {
 }
 
 /// Count `bytes` against `owner` until `obj` is destroyed.
-fn tag(obj: &ID3D12Object, owner: &'static str, bytes: u64) {
+fn tag(obj: &ID3D12Object, owner: &'static str, bytes: u64, what: Option<String>) {
     if bytes == 0 {
         return;
     }
     let t = Box::into_raw(Box::new(Tag { vtbl: &VTBL, refs: AtomicU32::new(1), owner, bytes: bytes as i64 }));
     held(owner, bytes as i64);
+    if let Some(w) = what {
+        LIVE.lock().unwrap().insert(t as usize, (owner, bytes as i64, w));
+    }
     // The object holds the tag's reference from here; ours goes with `u`.
     let u = unsafe { IUnknown::from_raw(t as *mut _) };
     if unsafe { obj.SetPrivateDataInterface(&TAG, &u) }.is_err() {
+        LIVE.lock().unwrap().remove(&(t as usize));
         held(owner, -(bytes as i64));
         std::mem::forget(u);
         drop(unsafe { Box::from_raw(t) });
@@ -96,9 +103,14 @@ pub fn resource(owner: &'static str, r: &ID3D12Resource) {
         return;
     }
     let Some(dev) = device_of(r) else { return };
-    let size = unsafe { dev.GetResourceAllocationInfo(0, &[r.GetDesc()]) }.SizeInBytes;
+    let d = unsafe { r.GetDesc() };
+    let size = unsafe { dev.GetResourceAllocationInfo(0, &[d]) }.SizeInBytes;
     if size != u64::MAX {
-        tag(&r.cast().unwrap(), owner, size);
+        let what = format!(
+            "dimension {} {}x{}x{} mips {} format {} samples {} flags {:#x}",
+            d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.SampleDesc.Count, d.Flags.0
+        );
+        tag(&r.cast().unwrap(), owner, size, Some(what));
     }
 }
 
@@ -106,7 +118,7 @@ pub fn resource(owner: &'static str, r: &ID3D12Resource) {
 pub fn heap(owner: &'static str, h: &ID3D12Heap) {
     let d = unsafe { h.GetDesc() };
     if local(&d.Properties) {
-        tag(&h.cast().unwrap(), owner, d.SizeInBytes);
+        tag(&h.cast().unwrap(), owner, d.SizeInBytes, None);
     }
 }
 
@@ -118,13 +130,21 @@ pub fn descriptors(owner: &'static str, h: &ID3D12DescriptorHeap) {
     }
     let Some(dev) = device_of(h) else { return };
     let size = unsafe { dev.GetDescriptorHandleIncrementSize(d.Type) } as u64 * d.NumDescriptors as u64;
-    tag(&h.cast().unwrap(), owner, size);
+    tag(&h.cast().unwrap(), owner, size, None);
 }
 
 /// Each owner's bytes and objects now, largest first.
 pub fn owners() -> Vec<(&'static str, i64, i64)> {
     let mut v: Vec<_> = OWNERS.lock().unwrap().iter().map(|(&o, &(b, n))| (o, b, n)).collect();
     v.sort_by_key(|x| -x.1);
+    v
+}
+
+/// The `n` largest live committed resources: (owner, bytes, description), largest first.
+pub fn largest(n: usize) -> Vec<(&'static str, i64, String)> {
+    let mut v: Vec<_> = LIVE.lock().unwrap().values().cloned().collect();
+    v.sort_by_key(|x| -x.1);
+    v.truncate(n);
     v
 }
 
