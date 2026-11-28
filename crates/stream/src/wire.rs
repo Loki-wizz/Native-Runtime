@@ -50,6 +50,9 @@ fn report(l: &mut Live) {
         for (range, gpu, len, ticket) in c.take_queued() {
             crate::dstorage::on_worker(Box::new(move || convert(range, gpu, len, ticket)));
         }
+        for (tile, gen, page, lo, hi) in c.take_page_queue() {
+            crate::dstorage::on_worker(Box::new(move || convert_page(tile, gen, page, lo, hi)));
+        }
     }
     mem::set_streamed(l.pool.system_pages * TILE, l.card.as_ref().map_or(0, |c| c.on_card));
     // From here the card reads only its copies: a processor write to these pages is residue
@@ -93,7 +96,16 @@ fn live(g: &mut Option<Live>) -> Option<&mut Live> {
     if l.card.is_none() {
         if let Some(dev) = gfx::device() {
             match D3dCard::new(dev, gfx::wait_before_next_submits) {
-                Ok(c) => l.card = Some(c),
+                Ok(mut c) => {
+                    if crate::card::window_on() {
+                        if let Err(e) = c.make_window(l.gpu, l.window) {
+                            host::log!("stream: the window buffer refused: {e}");
+                            host::stop!("stream: the streaming window's card buffer could not be made (VICTORY_WINDOW_BUFFER=0 keeps a copy per range)");
+                        }
+                    }
+                    l.pool.refill(&at, &mut c);
+                    l.card = Some(c);
+                }
                 Err(e) => host::log!("stream: the card's copy queue refused: {e}"),
             }
         }
@@ -212,6 +224,26 @@ fn convert(range: u64, gpu: u64, len: u64, ticket: u64) {
     let mut g = LIVE.lock().unwrap();
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
         c.finish(job);
+    }
+}
+
+/// A queued window copy, on a stream worker: staging made under the lock, the page's bytes
+/// copied in through mem's own view of the page without it, the copy recorded under it.
+fn convert_page(tile: u32, gen: u64, page: u32, lo: u64, hi: u64) {
+    let job = {
+        let mut g = LIVE.lock().unwrap();
+        live(&mut g).and_then(|l| l.card.as_mut()).and_then(|c| c.begin_page(tile, gen, lo, hi))
+    };
+    let Some(mut job) = job else { return };
+    let Some(at) = mem::pool_page_number(page).and_then(mem::page_bytes) else {
+        host::stub!("stream: a pool page with no view of mem's (window copy dropped)");
+        return;
+    };
+    // SAFETY: mem's view of the whole 64 KiB page; `hi` is at most the page's end.
+    job.fill(unsafe { std::slice::from_raw_parts(at.add(lo as usize), (hi - lo) as usize) });
+    let mut g = LIVE.lock().unwrap();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        c.finish_page(job);
     }
 }
 
