@@ -2111,6 +2111,12 @@ fn world(timing: bool) {
         }
     }
 
+    // a3: the frame's work reaches the totals at a present (other tests add too: at least ours).
+    tallies_to_meter();
+    for (k, least) in [(DISPATCH, 4), (INDIRECT, 5)] {
+        assert!(TALLIED[k].get() >= least, "{}: {}", TALLIED[k].name, TALLIED[k].get());
+    }
+
     if debug_layer_on() {
         assert_eq!(debug_errors(), errors_before, "no debug-layer errors");
     }
