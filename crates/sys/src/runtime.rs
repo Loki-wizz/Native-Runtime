@@ -283,10 +283,12 @@ pub(crate) unsafe extern "system" fn query_api(provider: *const u8, iface: *cons
         host::log!("sys: xgameruntime QueryApiImpl {} {}: {} of its methods written, the rest stop", key.0, key.1, n);
         let what = format!("xgameruntime {}", key.1);
         let known = written(&key.0, &key.1);
-        let table: Vec<usize> = (0..SLOTS).map(|i| match known.iter().find(|(s, _)| *s == i) {
+        let mut table: Vec<usize> = (0..SLOTS).map(|i| match known.iter().find(|(s, _)| *s == i) {
             Some(&(_, f)) => f,
             None => host::unwritten(&what, &format!("slot {i} (+{:#x})", 8 * i)) as usize,
         }).collect();
+        // The listener's table name is the interface the object answers (lane X's key).
+        host::listen_table(&key.1, &mut table);
         let own: &'static [u8; 16] = Box::leak(Box::new(*(iface as *const [u8; 16])));
         Box::leak(Box::new([guarded_table(&table), own as *const _ as usize])) as *const _ as usize
     });
@@ -409,14 +411,18 @@ pub(crate) unsafe extern "system" fn hdr_mode(_this: usize, preference: u32, inf
 /// XGameGetXboxTitleId(out): the title id from the game's own MicrosoftGame.config in its
 /// folder, where a PC GDK title's runtime reads it.
 static TITLE: host::Counter = host::Counter::new("sys: title id asked (answered from MicrosoftGame.config)");
-pub(crate) unsafe extern "system" fn title_id(_this: usize, out: *mut u32) -> i32 {
+/// The title id from the game folder's MicrosoftGame.config (read once).
+pub(crate) fn title() -> Option<u32> {
     static ID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    let id = *ID.get_or_init(|| {
+    *ID.get_or_init(|| {
         let dir = host::paths::game_dir();
         let text = std::fs::read_dir(&dir).ok()?.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case("MicrosoftGame.config")).and_then(|e| std::fs::read_to_string(e.path()).ok())?;
         title_in(&text)
-    });
-    let Some(id) = id else {
+    })
+}
+
+pub(crate) unsafe extern "system" fn title_id(_this: usize, out: *mut u32) -> i32 {
+    let Some(id) = title() else {
         host::log!("sys: XGameGetXboxTitleId: no <TitleId> in the game folder's MicrosoftGame.config");
         host::stop!("sys: the title id is not in MicrosoftGame.config");
     };

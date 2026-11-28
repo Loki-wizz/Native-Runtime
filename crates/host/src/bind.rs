@@ -158,7 +158,13 @@ extern "C" fn first_touch(t: &Thunk) -> usize {
 /// it into `slot` if one is given), or stops naming itself when `target` is 0.
 pub(crate) fn make_thunk(dll: &str, name: &str, target: usize, slot: usize) -> usize {
     // ponytail: thunks live in read-write-execute pages so one can be added while others
-    // run; a few hundred exist in a run.
+    // run; a few hundred exist in a run (thousands with the listener).
+    let info = Box::leak(Box::new(Thunk { dll: dll.into(), name: name.into(), target, slot, touched: AtomicBool::new(false) }));
+    emit_thunk(info as *const Thunk as usize, victory_thunk_common as *const () as usize)
+}
+
+/// A 24-byte thunk: `mov r11, info; jmp [rip]; common` (the listener's thunks too).
+pub(crate) fn emit_thunk(info: usize, common: usize) -> usize {
     const PAGE: usize = 0x10000;
     static NEXT: Mutex<(usize, usize)> = Mutex::new((0, 0));
     let mut page = NEXT.lock().unwrap_or_else(|e| e.into_inner());
@@ -169,14 +175,13 @@ pub(crate) fn make_thunk(dll: &str, name: &str, target: usize, slot: usize) -> u
         }
         *page = (p, 0);
     }
-    let info = Box::leak(Box::new(Thunk { dll: dll.into(), name: name.into(), target, slot, touched: AtomicBool::new(false) }));
     let at = page.0 + page.1;
     page.1 += 24;
     let mut code = [0u8; 24];
     code[..2].copy_from_slice(&[0x49, 0xbb]);
-    code[2..10].copy_from_slice(&(info as *const Thunk as u64).to_le_bytes());
+    code[2..10].copy_from_slice(&(info as u64).to_le_bytes());
     code[10..16].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
-    code[16..].copy_from_slice(&(victory_thunk_common as *const () as u64).to_le_bytes());
+    code[16..].copy_from_slice(&(common as u64).to_le_bytes());
     unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, 24) };
     at
 }
@@ -226,7 +231,7 @@ impl Host {
 
     fn resolve(&mut self, dll: &str, name: &str) -> (usize, Kind) {
         if let Some(&a) = self.ours.get(&(dll.to_string(), name.to_string())) {
-            return (a, Kind::Ours);
+            return (crate::listen::listen(&format!("{dll}!{name}"), 0, a), Kind::Ours);
         }
         if self.is_console(dll) {
             return (0, Kind::Unwritten);
@@ -496,6 +501,7 @@ unsafe extern "system" fn thread_notice(_: *mut c_void, reason: u32, _: *mut c_v
     }
     if reason == 0 {
         crate::meter::scorecard(); // the process ends through the game's own exit
+        crate::listen::write();
     }
     for m in live() {
         for &cb in &m.tls_callbacks {
@@ -848,6 +854,7 @@ pub(crate) fn run(tables: &[Exports]) -> ! {
         h.load(&name, &exe, img, Some(exe_tls)).unwrap_or_else(|e| crate::stop_now(&format!("host: {name}: {e}")))
     };
     EXE_BASE.store(exe_mod.img.base, Ordering::Release);
+    crate::listen::arm_file(exe_mod.img.base, exe_mod.img.size);
     if dry {
         log!("host: dry run: everything mapped and bound, no game code run");
         crate::stop_counts();
@@ -907,6 +914,13 @@ const OVERRIDES: &[(&str, fn() -> usize)] = &[
 
 /// `module+offset` for an address inside an image we mapped. Never waits: a crash may come
 /// while the binder holds its lock.
+/// The base of a mapped module by its file name (any case).
+pub(crate) fn module_base(name: &str) -> Option<usize> {
+    let n = name.to_ascii_lowercase();
+    let g = HOST.try_lock().ok()?;
+    g.as_ref()?.mods.iter().find(|m| m.name == n).map(|m| m.img.base)
+}
+
 pub(crate) fn mapped_place(a: usize) -> Option<String> {
     let find = |m: &Module| (a >= m.img.base && a < m.img.base + m.img.size).then(|| format!("{}+{:#x}", m.name, a - m.img.base));
     match HOST.try_lock() {
@@ -1198,7 +1212,7 @@ fn pc_path(p: *const u16) -> (Vec<u16>, bool) {
     if drive && !ours(&s) {
         // Any other drive is one the console names and we have not mapped, or a PC path we
         // never handed out: passing it on could read or write a real drive of the owner's.
-        log!("host: a path on an unmapped drive: {s}");
+        log!("host: a path on an unmapped drive: {s}, from {}", crate::crash::callers(6));
         crate::stop!("host: a file path on a drive not mapped to a PC folder (named just above)");
     }
     (s.encode_utf16().chain([0]).collect(), false)
