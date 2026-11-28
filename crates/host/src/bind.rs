@@ -896,6 +896,7 @@ unsafe extern "system" fn entry_thread(arg: *mut c_void) -> u32 {
     LIVE.store(true, Ordering::Release);
     start_pending();
     log!("host: calling the game's entry");
+    crate::meter::boot("the game's entry called");
     for &cb in &exe.tls_callbacks {
         std::mem::transmute::<usize, Notice>(cb)(exe.img.base, 1, 0);
     }
