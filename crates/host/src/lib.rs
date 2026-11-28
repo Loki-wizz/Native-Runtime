@@ -31,6 +31,7 @@ pub use overlay::place_game_window;
 mod pe;
 pub mod stills;
 mod timer;
+pub mod verdict;
 pub mod waits;
 
 /// One console-only import answered by a crate of ours.
@@ -103,6 +104,7 @@ pub fn stop_now(name: &str) -> ! {
 
 pub(crate) fn stop_counts() {
     listen::write();
+    verdict::write();
     for (n, c) in counters() {
         write_log(format_args!("  count {c:>12}  {n}"));
     }
@@ -112,6 +114,7 @@ pub(crate) fn stop_counts() {
 /// runtime's exit list belongs to a live game and must not run under it.
 pub(crate) fn exit(code: u32) -> ! {
     listen::write();
+    verdict::write();
     meter::scorecard();
     unsafe { pe::TerminateProcess(pe::GetCurrentProcess(), code) };
     std::process::abort()

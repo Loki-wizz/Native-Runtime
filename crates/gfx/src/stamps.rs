@@ -19,6 +19,8 @@ struct Slot {
     value: u64,
     /// What was submitted (the queue and its lists), for the slow-submission line.
     what: String,
+    /// Its game lists (their objects), whose call traces a stall report writes (trace.rs).
+    lists: Vec<usize>,
 }
 
 pub(crate) struct Stamps {
@@ -72,7 +74,7 @@ impl Stamps {
                 l.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, q + 1);
                 l.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, q, 2, &rb, 8 * q as u64);
             })?;
-            slots.push(Slot { begin, end, _alloc: alloc, value: 0, what: String::new() });
+            slots.push(Slot { begin, end, _alloc: alloc, value: 0, what: String::new(), lists: Vec::new() });
         }
         let ms = 1e3 / unsafe { q.GetTimestampFrequency() }? as f64;
         Ok(Some(Stamps { _heap: heap, _readback: rb, times: times as *const u64, ms, slots, open: None }))
@@ -105,16 +107,18 @@ impl Stamps {
         Some((s.begin.as_raw(), s.end.as_raw()))
     }
 
-    /// The timed submissions the card has not finished: (the value each signals, what it is).
-    pub(crate) fn in_flight(&self, completed: u64) -> Vec<(u64, String)> {
-        self.slots.iter().filter(|s| s.value != 0 && s.value > completed).map(|s| (s.value, s.what.clone())).collect()
+    /// The timed submissions the card has not finished: (the value each signals, what it is, its
+    /// game lists).
+    pub(crate) fn in_flight(&self, completed: u64) -> Vec<(u64, String, Vec<usize>)> {
+        self.slots.iter().filter(|s| s.value != 0 && s.value > completed).map(|s| (s.value, s.what.clone(), s.lists.clone())).collect()
     }
 
     /// The submission `bracket` timed signals `value`.
-    pub(crate) fn submitted(&mut self, value: u64, what: String) {
+    pub(crate) fn submitted(&mut self, value: u64, what: String, lists: Vec<usize>) {
         if let Some(i) = self.open.take() {
             self.slots[i].value = value;
             self.slots[i].what = what;
+            self.slots[i].lists = lists;
         }
     }
 }
