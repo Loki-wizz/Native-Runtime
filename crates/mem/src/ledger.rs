@@ -98,6 +98,11 @@ fn device_of(o: &impl Interface) -> Option<ID3D12Device> {
 /// `owner` made committed resource `r`: counted when it is in the card's memory (its allocation's
 /// size). Placed and reserved resources are not given here: their heap is counted.
 pub fn resource(owner: &'static str, r: &ID3D12Resource) {
+    // A reserved texture (64 KiB tiled layout) has no heap to ask: asking raises Direct3D error 901.
+    let l = unsafe { r.GetDesc() }.Layout;
+    if l == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE || l == D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE {
+        return;
+    }
     let (mut p, mut flags) = (D3D12_HEAP_PROPERTIES::default(), D3D12_HEAP_FLAGS::default());
     if unsafe { r.GetHeapProperties(Some(&mut p), Some(&mut flags)) }.is_err() || !local(&p) {
         return;
