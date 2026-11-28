@@ -16,9 +16,7 @@
 //! Skip mode (a pipeline lacking its programs): the call is skipped and counted as a draw or a
 //! dispatch; nothing of the argument buffer is read.
 
-use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
 
 /// What a signature's one argument is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,7 +46,6 @@ impl Shape {
 }
 
 /// The game's signatures: object -> (shape, stride).
-static SIGS: Mutex<Option<HashMap<usize, (Shape, u32)>>> = Mutex::new(None);
 
 pub(crate) static CALLS: host::Counter = host::Counter::new("gfx: ExecuteIndirect calls");
 static CONSOLE69: host::Counter = host::Counter::new("gfx: ExecuteIndirect with the console 0x69 signature (answered as a dispatch)");
@@ -63,11 +60,18 @@ pub(crate) fn signature_made(obj: *mut c_void, args: &[[u32; 4]], stride: u32) {
         host::log!("gfx: a command signature of {} arguments {args:x?}, stride {stride}", args.len());
         host::stop!("gfx: a command signature other than the game's one-argument five");
     };
-    SIGS.lock().unwrap().get_or_insert_with(HashMap::new).insert(obj as usize, (shape, stride));
+    // On the signature object itself: read at every ExecuteIndirect with no lock.
+    let k = [Shape::Draw, Shape::DrawIndexed, Shape::Dispatch, Shape::Mesh, Shape::Console69].iter().position(|&s| s == shape).unwrap() as u64;
+    crate::pre(obj).sig.store(k + 1 | (stride as u64) << 32, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn signature(obj: *mut c_void) -> Option<(Shape, u32)> {
-    SIGS.lock().unwrap().as_ref()?.get(&(obj as usize)).copied()
+    if obj.is_null() {
+        return None;
+    }
+    let w = crate::pre(obj).sig.load(std::sync::atomic::Ordering::Relaxed);
+    let shape = *[Shape::Draw, Shape::DrawIndexed, Shape::Dispatch, Shape::Mesh, Shape::Console69].get((w as u32 as usize).checked_sub(1)?)?;
+    Some((shape, (w >> 32) as u32))
 }
 
 // exe: X-118 (the five signatures), X-446..X-453 (slot 61, its arguments)

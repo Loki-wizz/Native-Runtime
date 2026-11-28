@@ -339,6 +339,86 @@ pub(crate) struct Fade {
 unsafe impl Send for Fade {}
 unsafe impl Sync for Fade {}
 
+/// A made pipeline's final stream with the input layout copied out of the game's memory (it may
+/// not outlive the call): (stream, names, elements), the stream pointing at the copies.
+fn owned_stream(s: &[u8]) -> (Vec<u8>, Vec<std::ffi::CString>, Vec<u8>) {
+    let mut stream = s.to_vec();
+    let w = |o: usize| u64::from_le_bytes(stream[o..o + 8].try_into().unwrap()) as usize;
+    let (p, n) = (w(0x268), u32::from_le_bytes(stream[0x270..0x274].try_into().unwrap()) as usize);
+    let mut elements = if p == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(p as *const u8, n * 32) }.to_vec() };
+    let names: Vec<std::ffi::CString> = (0..elements.len() / 32).map(|i| {
+        let at = u64::from_le_bytes(elements[i * 32..i * 32 + 8].try_into().unwrap()) as *const std::ffi::c_char;
+        if at.is_null() { std::ffi::CString::default() } else { unsafe { std::ffi::CStr::from_ptr(at) }.to_owned() }
+    }).collect();
+    for (i, nm) in names.iter().enumerate() {
+        elements[i * 32..i * 32 + 8].copy_from_slice(&(nm.as_ptr() as u64).to_le_bytes());
+    }
+    if p != 0 {
+        stream[0x268..0x270].copy_from_slice(&(elements.as_ptr() as u64).to_le_bytes());
+    }
+    (stream, names, elements)
+}
+
+/// A graphics pipeline's variants in other colour target formats (the old layer's row 83): the
+/// console draws into targets of formats its pipeline does not name (an R10G10B10A2 pipeline
+/// into R11G11B10); the PC needs them named (error 613). Made at the first draw that needs one.
+pub(crate) struct Variants {
+    stream: Vec<u8>,
+    _keep: Vec<Arc<[u8]>>,
+    _names: Vec<std::ffi::CString>,
+    _elements: Vec<u8>,
+    /// The root signature the stream names, held (the game may let go of it first).
+    _root: Option<ID3D12RootSignature>,
+    made: std::sync::Mutex<Vec<([u32; 8], Option<ID3D12PipelineState>)>>,
+}
+unsafe impl Send for Variants {}
+unsafe impl Sync for Variants {}
+
+static VARIANTS_MADE: host::Counter = host::Counter::new("gfx: pipeline variants in the target formats a draw binds (made at its first draw)");
+static VARIANTS_REFUSED: host::Counter = host::Counter::new("gfx: pipeline variants in bound target formats Direct3D 12 refused (those draws in the pipeline's own)");
+
+impl Variants {
+    pub(crate) fn new(s: &[u8], keep: &[Arc<[u8]>]) -> Variants {
+        let (stream, names, elements) = owned_stream(s);
+        let root = u64::from_le_bytes(stream[8..16].try_into().unwrap()) as *mut std::ffi::c_void;
+        let root = unsafe { ID3D12RootSignature::from_raw_borrowed(&root) }.cloned();
+        Variants { stream, _keep: keep.to_vec(), _names: names, _elements: elements, _root: root, made: Default::default() }
+    }
+    /// The pipeline with colour target formats `formats` (the PC's numbers; 0 keeps the
+    /// pipeline's own), made at the first ask.
+    // ponytail: made on the game's thread at the draw (a few ms, once per variant); queue on
+    // the workers like the fade form if a run shows many.
+    pub(crate) fn get(&self, formats: [u32; 8]) -> Option<ID3D12PipelineState> {
+        let mut m = self.made.lock().unwrap();
+        if let Some((_, p)) = m.iter().find(|v| v.0 == formats) {
+            return p.clone();
+        }
+        let mut s = self.stream.clone();
+        let n = u32::from_le_bytes(s[0x2a4..0x2a8].try_into().unwrap()).min(8) as usize;
+        for (i, &f) in formats.iter().enumerate().take(n) {
+            if f != 0 {
+                s[0x284 + 4 * i..0x288 + 4 * i].copy_from_slice(&f.to_le_bytes());
+            }
+        }
+        let made = crate::device().and_then(|d| d.cast::<ID3D12Device2>().ok()).and_then(|dev2| {
+            match crate::errors_expected(|| crate::pipelib::graphics(&mut s, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })) {
+                Ok(p) => {
+                    VARIANTS_MADE.hit();
+                    Some(p)
+                }
+                Err(e) => {
+                    if VARIANTS_REFUSED.hit() <= 4 {
+                        host::log!("gfx: a pipeline variant in target formats {formats:?} refused: {e} ({})", crate::last_debug_error());
+                    }
+                    None
+                }
+            }
+        });
+        m.push((formats, made.clone()));
+        made
+    }
+}
+
 /// What `stream` gives for a pipeline whose pixel program has a fade form.
 pub(crate) type FadePlan = (ID3D12RootSignature, Arc<Layout>, Arc<[u8]>);
 
@@ -350,23 +430,10 @@ impl Fade {
     /// root, and the input layout copied out of the game's memory (it may not outlive the call).
     pub(crate) fn new(s: &[u8], keep: &[Arc<[u8]>], plan: FadePlan) -> Fade {
         let (root, layout, dxil) = plan;
-        let mut stream = s.to_vec();
+        let (mut stream, names, elements) = owned_stream(s);
         stream[8..16].copy_from_slice(&(root.as_raw() as u64).to_le_bytes());
         stream[0x30..0x38].copy_from_slice(&(dxil.as_ptr() as u64).to_le_bytes());
         stream[0x38..0x40].copy_from_slice(&(dxil.len() as u64).to_le_bytes());
-        let w = |o: usize| u64::from_le_bytes(stream[o..o + 8].try_into().unwrap()) as usize;
-        let (p, n) = (w(0x268), u32::from_le_bytes(stream[0x270..0x274].try_into().unwrap()) as usize);
-        let mut elements = if p == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(p as *const u8, n * 32) }.to_vec() };
-        let names: Vec<std::ffi::CString> = (0..elements.len() / 32).map(|i| {
-            let at = u64::from_le_bytes(elements[i * 32..i * 32 + 8].try_into().unwrap()) as *const std::ffi::c_char;
-            if at.is_null() { std::ffi::CString::default() } else { unsafe { std::ffi::CStr::from_ptr(at) }.to_owned() }
-        }).collect();
-        for (i, nm) in names.iter().enumerate() {
-            elements[i * 32..i * 32 + 8].copy_from_slice(&(nm.as_ptr() as u64).to_le_bytes());
-        }
-        if p != 0 {
-            stream[0x268..0x270].copy_from_slice(&(elements.as_ptr() as u64).to_le_bytes());
-        }
         let mut keep = keep.to_vec();
         keep.push(dxil);
         Fade { stream, _keep: keep, _names: names, _elements: elements, root, layout, made: OnceLock::new(), queued: Default::default() }

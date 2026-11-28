@@ -715,6 +715,12 @@ struct Pre {
     fp16: AtomicU32,
     /// Pipelines: their colour target formats; lists: the formats of the targets bound.
     rt_formats: Mutex<[u32; 8]>,
+    /// Command signatures: their shape (indirect.rs) plus one, and their stride above.
+    sig: AtomicU64,
+    /// Graphics pipelines: their variants in other target formats (engine.rs Variants).
+    variants: OnceLock<Arc<engine::Variants>>,
+    /// Lists: the variant of the current pipeline on the PC list (null: the pipeline itself).
+    variant: AtomicPtr<c_void>,
     /// Lists (diag): the pipeline and root signature of the last marker.
     marked: AtomicUsize,
     /// Lists: the pipeline or the targets changed since the last draw's format check.
@@ -1271,6 +1277,11 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             if !(*o).real.is_null() {
                 if let Some(t) = ((*o).kind == Kind::Resource).then(|| twin::remove((*o).real as usize)).flatten() {
                     objs.push(t.into());
+                }
+                if (*o).kind == Kind::Resource && pre(this).at.load(Relaxed) != 0 {
+                    if let Some(s) = GFX_HOMES.write().unwrap().as_mut() {
+                        s.remove(&((*o).real as usize));
+                    }
                 }
                 objs.push(windows::core::IUnknown::from_raw((*o).real));
             }
@@ -2085,24 +2096,44 @@ unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, de
 
 /// Target views' formats by their real handle (0: a null view, whose writes go nowhere).
 static RTV_FORMATS: Mutex<Option<std::collections::HashMap<usize, u32>>> = Mutex::new(None);
-static TARGET_MISMATCHES: host::Counter = host::Counter::new("gfx: draws whose bound target formats differ from their pipeline's (the PC reads it as the pipeline's: error 613)");
+static TARGET_MISMATCHES: host::Counter = host::Counter::new("gfx: draws whose bound target formats differ from their pipeline's (drawn with its variant in the bound formats)");
 
 /// At a draw after the pipeline or the targets changed: the bound target formats against the
-/// pipeline's, counted and named where they differ.
-// ponytail: counted only; the PC form is a variant pipeline in the bound formats (the old layer's
-// row 83), built when a run shows one. Indirect draws are not checked.
+/// pipeline's; where they differ, the pipeline's variant in the bound formats on the PC list
+/// (made at the first such draw), the pipeline itself again where they agree.
+// ponytail: indirect draws are not checked; a fade-form draw takes the pipeline's own formats.
 fn check_targets(list: *mut c_void) {
     if !pre(list).rt_dirty.swap(false, Relaxed) {
         return;
     }
     let p = pre(list).pipeline.load(Relaxed);
-    if p.is_null() {
+    if p.is_null() || real_of(p).is_null() {
         return;
     }
     let (want, have) = (*pre(p).rt_formats.lock().unwrap(), *pre(list).rt_formats.lock().unwrap());
-    if (0..8).any(|i| want[i] != 0 && have[i] != 0 && want[i] != have[i]) && TARGET_MISMATCHES.hit() <= 16 {
-        host::log!("gfx: pipeline {} declares target formats {want:?}, the list binds {have:?}", pre(p).number.load(Relaxed));
+    let mut formats = [0u32; 8];
+    for i in 0..8 {
+        if want[i] != 0 && have[i] != 0 && want[i] != have[i] {
+            formats[i] = have[i];
+        }
     }
+    let variant = if formats == [0; 8] {
+        None
+    } else {
+        if TARGET_MISMATCHES.hit() <= 16 {
+            host::log!("gfx: pipeline {} declares target formats {want:?}, the list binds {have:?}", pre(p).number.load(Relaxed));
+        }
+        pre(p).variants.get().and_then(|v| v.get(formats))
+    };
+    let now = variant.as_ref().map_or(real_of(p), |v| v.as_raw());
+    if pre(list).pc_pipeline.swap(now, Relaxed) != now {
+        unsafe {
+            let (v, r) = pc::<List>(list);
+            (v.SetPipelineState)(r, now)
+        }
+    }
+    // The variant lives in the pipeline's Variants for the pipeline's life.
+    pre(list).variant.store(if variant.is_some() { now } else { std::ptr::null_mut() }, Relaxed);
 }
 unsafe extern "system" fn dev_create_dsv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_DEPTH_STENCIL_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours_at(15, "dev_create_dsv");
@@ -3036,6 +3067,9 @@ fn pipeline_made(o: *mut c_void, r: Result<ID3D12PipelineState, programs::Lacks>
     if let Some(f) = programs::take_fade() {
         let _ = pre(o).fade_form.set(f);
     }
+    if let Some(v) = programs::take_variants() {
+        let _ = pre(o).variants.set(v);
+    }
     if let Some(t) = programs::take_programs() {
         let _ = pre(o).programs.set(t);
     }
@@ -3273,7 +3307,7 @@ fn ready(list: *mut c_void) -> bool {
         return false;
     }
     let real = real_of(p);
-    if !real.is_null() && pre(list).pc_pipeline.load(Relaxed) != real && !pre(list).fade_on.load(Relaxed) {
+    if !real.is_null() && pre(list).pc_pipeline.load(Relaxed) != real && !pre(list).fade_on.load(Relaxed) && pre(list).variant.load(Relaxed).is_null() {
         pre(list).pc_pipeline.store(real, Relaxed);
         unsafe {
             let (v, r) = pc::<List>(list);
@@ -3765,6 +3799,11 @@ fn set_view_remainder(game: usize, rem: u32) {
 }
 
 static TWIN_LINES: AtomicU32 = AtomicU32::new(0);
+/// Card textures gfx made as their address's home (slot 133), told apart from stream's.
+static GFX_HOMES: std::sync::RwLock<Option<std::collections::HashSet<usize>>> = std::sync::RwLock::new(None);
+fn gfx_home(real: *mut c_void) -> bool {
+    GFX_HOMES.read().unwrap().as_ref().is_some_and(|s| s.contains(&(real as usize)))
+}
 static MADE_AT: host::Counter = host::Counter::new("gfx: resources made at a game address (slot 133)");
 
 // exe: X-210, X-212, X-214, X-216, X-217
@@ -3801,9 +3840,11 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
         // game makes several depth textures of different sizes at one address (128x128x6,
         // 512x512x1, 256x256x3 in gate4u), and taking the first for all of them put a view of six
         // slices on a twin of three (error 345, then the device was removed).
-        Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && {
+        // Only stream's own: a texture gfx made there for an earlier creation is the game's old
+        // texture (its barriers are the game's, its twin its own), not a streamed one.
+        Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && !gfx_home(h.resource.as_raw()) && {
             let t = unsafe { h.resource.GetDesc() };
-            t.Dimension == d.Dimension && (t.Width, t.Height, t.DepthOrArraySize) == (d.Width, d.Height, d.DepthOrArraySize)
+            t.Dimension == d.Dimension && (t.Width, t.Height, t.DepthOrArraySize, t.Format) == (d.Width, d.Height, d.DepthOrArraySize, d.Format)
         } => Some(h.resource),
         Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == d.Dimension => {
             OTHER_SHAPE.hit();
@@ -3849,6 +3890,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             if hr.is_ok() {
                 card_owned("the game's resources", real);
                 mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
+                GFX_HOMES.write().unwrap().get_or_insert_with(Default::default).insert(real as usize);
             }
             hr
         }
@@ -3885,6 +3927,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
                 if hr.is_ok() {
                     card_owned("the game's textures made in place", real);
                     mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
+                GFX_HOMES.write().unwrap().get_or_insert_with(Default::default).insert(real as usize);
                     own_home = len;
                 }
                 hr
@@ -4427,6 +4470,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     p.ceng.lock().unwrap().reset();
     p.marked.store(0, Relaxed);
     p.rt_dirty.store(true, Relaxed);
+    p.variant.store(std::ptr::null_mut(), Relaxed);
     p.fade_on.store(false, Relaxed);
     // Pages of a recording that was not submitted: not on the card, back to the pool.
     for (_, s) in std::mem::take(&mut *p.stamp_pages.lock().unwrap()) {
@@ -4603,9 +4647,11 @@ fn engine_apply(list: *mut c_void, compute: bool) {
                 FADED_SOLID.hit();
             }
             if pre(list).fade_on.swap(false, Relaxed) {
+                // Back to the pipeline, or its variant in the bound target formats.
+                let v = pre(list).variant.load(Relaxed);
                 unsafe {
-                    let (v, r) = pc::<List>(list);
-                    (v.SetPipelineState)(r, real_of(p));
+                    let (vt, r) = pc::<List>(list);
+                    (vt.SetPipelineState)(r, if v.is_null() { real_of(p) } else { v });
                 }
             }
             (root, layout)
@@ -4913,7 +4959,7 @@ unsafe extern "system" fn list_graphics_constant(this: *mut c_void, i: u32, valu
 /// GPU addresses, on the card in the list's order, from the source's home to the destination's
 /// (the texture readback helper copies into a processor buffer this way, then waits on its fence).
 /// Both must be buffers whose homes hold the whole copy: anything else is a named stop.
-static OTHER_SHAPE: host::Counter = host::Counter::new("gfx: textures made at an address that holds a texture of another shape (a resource of their own)");
+static OTHER_SHAPE: host::Counter = host::Counter::new("gfx: textures made at an address holding another texture (of another shape or format, or the game's own made earlier by gfx): a resource of their own");
 static TEXTURE_SOURCE_COPIES: host::Counter = host::Counter::new("gfx: memory copies out of a texture's home into a buffer, NOT copied (list slot 62: the readback gets stale bytes)");
 static MEMORY_COPIES: host::Counter = host::Counter::new("gfx: memory-to-memory copies between game addresses (list slot 62)");
 static TEXTURE_BYTES_COPIES: host::Counter = host::Counter::new("gfx: memory copies out of a texture's home (from the game's bytes under it)");
@@ -5279,6 +5325,7 @@ unsafe extern "system" fn list_set_pipeline(this: *mut c_void, p: *mut c_void) {
     let _ours = crate::ours_at(86, "list_set_pipeline");
     pre(this).pipeline.store(p, Relaxed);
     pre(this).fade_on.store(false, Relaxed);
+    pre(this).variant.store(std::ptr::null_mut(), Relaxed);
     pre(this).rt_dirty.store(true, Relaxed);
     // A pipeline with no real one (skip mode, or still being made) leaves the list's real
     // pipeline as it was: a pipeline made late is set at its first draw (`ready`).
