@@ -356,9 +356,18 @@ fn load<T>(key: u128, f: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows
     // A library busy storing or serializing is a miss (the pipeline is made), never a wait: the
     // game's threads do not stand behind the driver's work under the library's lock (gate4a's
     // 30-second stall stood in this lock while the driver compiled).
-    let Ok(g) = LIB.try_lock() else {
-        BUSY.hit();
-        return None;
+    // With pipelines made on workers (later.rs) only workers load: they wait their turn (a miss
+    // would compile what the library holds; c-async1: 100,007 busy misses with 16 workers).
+    let g = if crate::later::on() {
+        LIB.lock().unwrap()
+    } else {
+        match LIB.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                BUSY.hit();
+                return None;
+            }
+        }
     };
     let lib = g.as_ref().filter(|l| l.held.contains(&key)).map(|l| l.lib.clone())?;
     drop(g);
