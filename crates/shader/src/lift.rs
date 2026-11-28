@@ -1252,6 +1252,13 @@ fn mubuf_format(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     if lds || tfe {
         return refuse(format!("{name} with lds or tfe"));
     }
+    // Lane H: a descriptor from the view heap (bindless).
+    if let Some(Sym::HeapDesc(h, 0, false)) = c.sym.get(&srsrc).copied() {
+        if lds || tfe {
+            return refuse(format!("{name} with lds or tfe"));
+        }
+        return compute::heap_format_load(c, i, h);
+    }
     let Some(Sym::Desc(b, 0)) = c.sym.get(&srsrc).copied() else {
         return refuse(format!("{name} through s{srsrc} ({:?}), not a table view", c.sym.get(&srsrc)));
     };
@@ -2780,6 +2787,8 @@ fn mask_src(c: &mut Ctx, code: u32, lit: Option<u32>) -> Result<String, String> 
         128 => Ok("false".to_string()),
         193 => Ok("true".to_string()),
         255 if !c.w64 && lit == Some(u32::MAX) => Ok("true".to_string()),
+        // Lane H: other inline integers, bit by bit.
+        129..=192 | 194..=208 => Ok(compute::const_mask(c, code).unwrap()),
         _ => refuse(format!("a lane-mask operation on operand {code}")),
     }
 }
@@ -2989,7 +2998,7 @@ fn tinst(c: &mut Ctx, code: &[Inst], k: usize, act: crate::structure::Act, stage
         || matches!(i.enc, Enc::Sop1 | Enc::Sop2) && ops::sdst(i) == Some(106)
         || matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopc) && (is_mask_operand(c, ops::ssrc0(i)) || s1_used && is_mask_operand(c, ops::ssrc1(i)));
     if touches {
-        return mask_op(c, i);
+        return mask_op(c, i).map_err(|e| if e.starts_with("a lane-mask operation") { format!("{e} in {name}") } else { e });
     }
     step(c, i, stage, weights_ok)
 }

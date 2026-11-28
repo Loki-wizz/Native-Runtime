@@ -435,6 +435,19 @@ fn exchange_all(c: &mut Ctx, val: &str) -> Result<(), String> {
 /// of a wave64 mask. Ok(false): S0 is not a lane mask.
 pub(super) fn mask_count(c: &mut Ctx, i: &Inst) -> Result<bool, String> {
     let Some(name) = i.name() else { return Ok(false) };
+    // S_LSHL_B64 / S_LSHL_B32 (guide 12.1 SOP2: D = S0 << S1[5:0] or [4:0]) of the constant 1,
+    // in the wave's width, in tree mode: the mask of the one lane S1 names (programs build it
+    // from s_ff1 of exec to take one lane at a time). This thread's bit: its lane equals S1.
+    if c.tree && i.enc == Enc::Sop2 && (name == "s_lshl_b64" && c.wave == 64 || name == "s_lshl_b32" && c.wave == 32) && (i.w[0] & 0xff) == 129 {
+        let (d, s1) = (i.w[0] >> 16 & 0x7f, i.w[0] >> 8 & 0xff);
+        let x = c.src(s1, i.lit)?;
+        set_mask(c, d)?;
+        writeln!(c.body, "    m{d} = (gi & {0}u) == ({x} & {0}u); scc = 1u;", c.wave - 1).unwrap();
+        // SCC = result != 0, which a single set bit always is.
+        c.scc = true;
+        c.scc_junk = false;
+        return Ok(true);
+    }
     if i.enc != Enc::Sop1 || !matches!(name, "s_bcnt1_i32_b64" | "s_bcnt1_i32_b32" | "s_ff1_i32_b64" | "s_ff1_i32_b32" | "s_flbit_i32_b64" | "s_flbit_i32_b32") {
         return Ok(false);
     }
@@ -710,6 +723,55 @@ pub(super) fn buffer_store_format(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     }
     writeln!(c.body, "    {{ uint s_ = {slot}; uint4 f0_ = lane_c_facts.Load4(s_ * 32u); uint4 f1_ = lane_c_facts.Load4(s_ * 32u + 16u); if ((f0_.x & 0xffu) == 1u && {idx} < f0_.z) amd_fmt_st({buf}, {idx} * f0_.y + {off}{rem}, f1_.x, uint4({}), {d16}); }}", v.join(", ")).unwrap();
     Ok(())
+}
+
+/// BUFFER_LOAD_FORMAT_* through a buffer descriptor loaded from the view heap (bindless:
+/// hd{h} is lane C's host slot for the game's slot). As lane D's table form (guide 8.1 linear
+/// addressing, Table 35: an index at or past the element count reads 0), with the view's facts
+/// and remainder taken by host slot, an SRV (facts tag 1) or UAV (0x101) view; a slot holding
+/// neither reads 0.
+pub(super) fn heap_format_load(c: &mut Ctx, i: &Inst, h: u32) -> Result<(), String> {
+    let name = i.name().unwrap();
+    let n = name.rsplit('_').next().unwrap().len() as u32;
+    let (off12, offen, idxen) = (i.f(11, 0), i.f(12, 12) == 1, i.f(13, 13) == 1);
+    let (vaddr, vdata, soff) = (i.f(39, 32), i.f(47, 40), i.f(63, 56));
+    if name.contains("_d16_") {
+        return refuse(format!("{name} through a heap view (d16 not lifted yet)"));
+    }
+    c.facts = true;
+    c.h.rw_fmt = true;
+    let mark = "// lane H: views by host slot".to_string();
+    if !c.decls.contains(&mark) {
+        c.decls.push(mark);
+    }
+    let idx = if idxen { c.src(256 + vaddr, None)? } else { "0u".to_string() };
+    let mut off = format!("{off12}u");
+    if offen {
+        off = format!("{off} + {}", c.src(256 + vaddr + idxen as u32, None)?);
+    }
+    if soff != 0x7d {
+        off = format!("{off} + {}", c.src(soff, None)?);
+    }
+    writeln!(c.body, "    {{ uint s_ = hd{h}; uint4 r_ = 0u; if (s_ != 0xffffffffu) {{ uint4 f0_ = lane_c_facts.Load4(s_ * 32u); uint4 f1_ = lane_c_facts.Load4(s_ * 32u + 16u); uint a_ = {idx} * f0_.y + {off} + lane_c_rem.Load(s_ * 4u); if ({idx} < f0_.z) {{ if (f0_.x == 1u) {{ ByteAddressBuffer b_ = ResourceDescriptorHeap[s_]; r_ = amd_fmt(b_, a_, f1_.x, f1_.y); }} else if (f0_.x == 0x101u) {{ RWByteAddressBuffer b_ = ResourceDescriptorHeap[s_]; r_ = amd_fmt(b_, a_, f1_.x, f1_.y); }} }} }}").unwrap();
+    for j in 0..n {
+        let d = c.vdst(vdata + j);
+        writeln!(c.body, "      {d} = r_.{};", ["x", "y", "z", "w"][j as usize]).unwrap();
+    }
+    writeln!(c.body, "    }}").unwrap();
+    Ok(())
+}
+
+/// An inline integer constant (guide 6.2: 1..64, -1..-16, sign extended to 64 bits) as a lane
+/// mask: this thread's bit of it.
+pub(super) fn const_mask(c: &Ctx, code: u32) -> Option<String> {
+    let v: i64 = match code {
+        128..=192 => (code - 128) as i64,
+        193..=208 => -((code - 192) as i64),
+        _ => return None,
+    };
+    let (lo, hi) = (v as u32, (v >> 32) as u32);
+    let hi = if c.w64 { hi } else { 0 };
+    Some(format!("((((gi & {}u) < 32u ? 0x{lo:x}u : 0x{hi:x}u) >> (gi & 31u)) & 1u) != 0u", if c.w64 { 63 } else { 31 }))
 }
 
 /// The store-side conversion: a DXGI format's bytes from four 32-bit channels (float bits for
@@ -1076,6 +1138,25 @@ mod tests {
         let dis = d.disassemble(&d.compile(h, "cs_6_6", DXC_ARGS).unwrap()).unwrap();
         let ops: Vec<&str> = dis.lines().filter(|l| l.contains("@dx.op.atomicBinOp")).filter_map(|l| l.split(", i32 ").nth(1)).collect();
         assert!(ops.iter().any(|o| o.starts_with('4')) && ops.iter().any(|o| o.starts_with('5')), "{ops:?}");
+    }
+
+    /// A bindless typed load: s_load_dwordx4 s[8:11], s[4:5], 0 from the view heap (root
+    /// signature flag 0x400, its pointer in s4) ; buffer_load_format_x v1, v0, s[8:11] idxen ;
+    /// s_endpgm. Lifts and compiles, reading the facts and remainder by host slot.
+    #[test]
+    fn a_heap_typed_buffer_load_lifts_and_compiles() {
+        let words = [(0b111101 << 26) | (2 << 18) | (8 << 6) | 2, 0x7d << 25, (0b111000 << 26) | (1 << 13), (0x7d << 24) | (2 << 16) | (1 << 8), 0xbf81_0000, isa::S_CODE_END];
+        let rs = RootSig { flags: 0x400, params: vec![], samplers: vec![] };
+        let e = Env { numthreads: Some([64, 1, 1]), rootsig: Some(rs), ..Default::default() };
+        let l = lift_with("t", &cs(&words, 0), &e).unwrap();
+        for want in ["lane_c_slot.Load(", "lane_c_facts.Load4(s_ * 32u)", "lane_c_rem.Load(s_ * 4u)", "amd_fmt(b_"] {
+            assert!(l.hlsl.contains(want), "{want} missing:\n{}", l.hlsl);
+        }
+        // Keep the loaded value live so the whole path is compiled.
+        let h = l.hlsl.replacen("[numthreads", "RWByteAddressBuffer o_ : register(u0, space7);\n[numthreads", 1);
+        let at = h.rfind('}').unwrap();
+        let h = format!("{}    o_.Store(gi * 4u, v1);\n{}", &h[..at], &h[at..]);
+        crate::dxc::Dxc::new().unwrap().compile(&h, l.profile, DXC_ARGS).unwrap();
     }
 
     #[test]
