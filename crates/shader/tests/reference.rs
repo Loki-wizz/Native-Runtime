@@ -92,19 +92,12 @@ V main(uint id : SV_VertexID) {
 
 /// The lifted pixel stage with its `Out` reinterpreted as uint4 targets.
 fn pixel_stage(hlsl: &str, outs: &[(String, String)], has_in: bool) -> String {
-    let _ = has_in;
-    // The wrapper takes the lifted main's own parameters (the input struct, lane C's coverage
-    // output and position, whatever the lift declares) and passes them on by name.
-    let at = hlsl.find("Out main(").expect("a pixel main returning Out");
-    let close = at + hlsl[at..].find(')').unwrap();
-    let params = hlsl[at + "Out main(".len()..close].to_string();
-    let args: Vec<&str> = params.split(',').filter(|p| !p.trim().is_empty()).map(|p| p.split(':').next().unwrap().split_whitespace().last().unwrap()).collect();
-    let mut s = format!("{}Out lifted({params}{}", &hlsl[..at], &hlsl[close..]);
+    let mut s = hlsl.replace("Out main(In i)", "Out lifted(In i)").replace("Out main()", "Out lifted()");
     s += "struct OutU {\n";
     for (f, _) in outs {
         s += &format!("    uint4 {f} : SV_Target{};\n", &f[1..]);
     }
-    s += &format!("}};\nOutU main({params}) {{\n    Out o = lifted({});\n    OutU u;\n", args.join(", "));
+    s += &format!("}};\nOutU main({}) {{\n    Out o = lifted({});\n    OutU u;\n", if has_in { "In i" } else { "" }, if has_in { "i" } else { "" });
     for (f, _) in outs {
         s += &format!("    u.{f} = asuint(o.{f});\n");
     }
