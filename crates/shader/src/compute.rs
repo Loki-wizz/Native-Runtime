@@ -303,6 +303,15 @@ pub(super) fn wave_any(c: &mut Ctx, bit: &str) -> Result<String, String> {
     Ok(format!("(({lo} | {hi}) != 0u)"))
 }
 
+/// A lane mask read as a number (a mask register or its high word as an ordinary source): the
+/// console wave's mask, by ballot where the group is converged.
+pub(super) fn mask_value(c: &mut Ctx, code: u32) -> Result<String, String> {
+    let Some((bit, high)) = mask_of(c, code) else { return refuse(format!("lane mask s{code} used as data")) };
+    c.h.what = "a lane mask used as data";
+    let (lo, hi) = ballot(c, &bit)?;
+    Ok(if high { hi } else { lo })
+}
+
 /// The per-thread bit of a mask operand, and whether the operand is the mask's high word.
 fn mask_of(c: &mut Ctx, code: u32) -> Option<(String, bool)> {
     let exec = if c.tree { "act_" } else { "true" };
@@ -784,6 +793,19 @@ pub(super) fn heap_raw(c: &mut Ctx, h: u32) -> (String, String) {
 
 /// An inline integer constant (guide 6.2: 1..64, -1..-16, sign extended to 64 bits) as a lane
 /// mask: this thread's bit of it.
+/// A scalar register's value read as a lane mask (guide 3.1 state table: EXEC and VCC hold one bit per thread; a
+/// 64-lane mask is the register pair, the low register first): each thread takes its own bit,
+/// lane = gi mod the console wave size (as for exchanges). Exact whatever the value; no wave
+/// operation is needed.
+pub(super) fn data_mask(c: &mut Ctx, r: u32) -> Result<String, String> {
+    let lo = c.src(r, None)?;
+    if !(c.w64 || c.wave == 64) {
+        return Ok(format!("((({lo} >> (gi & 31u)) & 1u) != 0u)"));
+    }
+    let hi = c.src(r + 1, None)?;
+    Ok(format!("((((((gi & 63u) < 32u) ? {lo} : {hi}) >> (gi & 31u)) & 1u) != 0u)"))
+}
+
 pub(super) fn const_mask(c: &Ctx, code: u32) -> Option<String> {
     let v: i64 = match code {
         128..=192 => (code - 128) as i64,

@@ -350,7 +350,8 @@ impl Ctx {
                     return refuse(format!("s{code} holds {x:?}, used as a number"));
                 }
                 if self.masks.contains(&code) || code > 0 && self.masks.contains(&(code - 1)) {
-                    return refuse(format!("lane mask s{code} used as data"));
+                    // Lane H: the console wave's mask, asked of the group.
+                    return compute::mask_value(self, code);
                 }
                 if !self.written_s.contains(&code) {
                     return refuse(format!("reads input register s{code}"));
@@ -545,6 +546,9 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             // Lane H: in the straight walk too (exec is the whole group there, so a mask register is
             // this thread's bit as in tree mode).
             format!("m{mask}")
+        } else if mask < 106 {
+            // Lane H: a number as the mask, this thread's bit of it.
+            compute::data_mask(c, mask)?
         } else {
             return refuse(format!("v_cndmask_b32 with mask s{mask} (only VCC from a compare is lifted)"));
         };
@@ -3390,6 +3394,8 @@ fn mask_src(c: &mut Ctx, code: u32, lit: Option<u32>) -> Result<String, String> 
         r if c.ngg.is_some() && c.w64 && r < 105 => mesh::mask_data(c, r),
         // Lane H: other inline integers, bit by bit.
         129..=192 | 194..=208 => Ok(compute::const_mask(c, code).unwrap()),
+        // Lane H: a scalar value as a lane mask: each thread takes its own bit.
+        r if r < 106 => compute::data_mask(c, r),
         _ => refuse(format!("a lane-mask operation on operand {code}")),
     }
 }
