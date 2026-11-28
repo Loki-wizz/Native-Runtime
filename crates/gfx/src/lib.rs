@@ -6375,7 +6375,30 @@ static TWIN_BARRIER_LINES: AtomicU32 = AtomicU32::new(0);
 static DEPTH_WRITTEN: host::Counter = host::Counter::new("gfx: depth textures the console lets shaders write: unordered or target layouts taken as depth-write (the shader writes do not reach them yet)");
 static SYNC_NONE: host::Counter = host::Counter::new("gfx: enhanced barrier sides with sync NONE sent with SYNC_ALL (the PC bars other accesses in the same submission)");
 pub(crate) static PARKED_COMMON: host::Counter = host::Counter::new("gfx: texture barrier sides with no access in the common layout given the common access (the console's PRESENT park, legal on the PC)");
-static NO_ACCESS_KEPT: host::Counter = host::Counter::new("gfx: texture barrier sides with no access and sync NONE kept (a layout other than common: reused in one submission, error 1417)");
+static NO_ACCESS_KEPT: host::Counter = host::Counter::new("gfx: texture barrier sides with no access and sync NONE kept (undefined, or a layout with no access of its own: reused in one submission, error 1417)");
+static PARKED_IN_LAYOUT: host::Counter = host::Counter::new("gfx: texture barrier sides with no access in a layout other than common given that layout's own access and SYNC_ALL (error 1417's class, gate6a)");
+
+/// The access a texture layout allows by itself (enhanced barriers: each layout's compatible
+/// access), for a barrier side the console gives no access: sent with this and SYNC_ALL, so a
+/// later use in the same ExecuteCommandLists is not refused (1417), the layout as given.
+fn layout_access(l: u32) -> Option<D3D12_BARRIER_ACCESS> {
+    let l = D3D12_BARRIER_LAYOUT(l as i32);
+    Some(match l {
+        D3D12_BARRIER_LAYOUT_COMMON | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON => D3D12_BARRIER_ACCESS_COMMON,
+        D3D12_BARRIER_LAYOUT_GENERIC_READ | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ
+        | D3D12_BARRIER_LAYOUT_SHADER_RESOURCE | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE => D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        D3D12_BARRIER_LAYOUT_RENDER_TARGET => D3D12_BARRIER_ACCESS_RENDER_TARGET,
+        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS => D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE => D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ => D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ,
+        D3D12_BARRIER_LAYOUT_COPY_SOURCE | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE => D3D12_BARRIER_ACCESS_COPY_SOURCE,
+        D3D12_BARRIER_LAYOUT_COPY_DEST | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST => D3D12_BARRIER_ACCESS_COPY_DEST,
+        D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE => D3D12_BARRIER_ACCESS_RESOLVE_SOURCE,
+        D3D12_BARRIER_LAYOUT_RESOLVE_DEST => D3D12_BARRIER_ACCESS_RESOLVE_DEST,
+        D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE => D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE,
+        _ => return None,
+    })
+}
 static ENHANCED_BARRIERS: host::Counter =host::Counter::new("gfx: enhanced barriers (list slot 146)");
 
 /// Diag: once per resource and direction, a barrier with layout 31 on either side, as the game
@@ -6518,20 +6541,27 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
             // 1331, the merged build's boot: the list in error, its Reset failed, the game
             // trapped). The game's such sides are its frame-end park in PRESENT (31, the common
             // layout here) and the take-up from it, often in one submission (the logs' shapes):
-            // there the common access, which the common layout allows, and SYNC_ALL. Any other
-            // texture side with no access keeps NONE (counted: a 1417 if reused in the
-            // submission). A buffer has no layout: SYNC_ALL with its access as given.
+            // there the common access, which the common layout allows, and SYNC_ALL. A side with
+            // no access in another layout (gate6a: 1417 twice, a texture's two subresources)
+            // gets that layout's own access and SYNC_ALL the same way; one in an undefined
+            // layout, or one with no access of its own, keeps NONE (counted: a 1417 if reused in
+            // the submission). A buffer has no layout: SYNC_ALL with its access as given.
             for side in [0, 32] {
                 if (e[0] >> side) as u32 != 0 {
                     continue;
                 }
                 if ty == 1 && (e[1] >> side) as u32 == D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32 {
-                    if (e[2] >> side) as u32 != D3D12_BARRIER_LAYOUT_COMMON.0 as u32 {
+                    let layout = (e[2] >> side) as u32;
+                    let Some(access) = layout_access(layout) else {
                         NO_ACCESS_KEPT.hit();
                         continue;
+                    };
+                    e[1] = e[1] & !(0xffff_ffffu64 << side) | (access.0 as u32 as u64) << side;
+                    if layout == D3D12_BARRIER_LAYOUT_COMMON.0 as u32 {
+                        PARKED_COMMON.hit();
+                    } else {
+                        PARKED_IN_LAYOUT.hit();
                     }
-                    e[1] = e[1] & !(0xffff_ffffu64 << side) | (D3D12_BARRIER_ACCESS_COMMON.0 as u32 as u64) << side;
-                    PARKED_COMMON.hit();
                 }
                 e[0] |= (D3D12_BARRIER_SYNC_ALL.0 as u32 as u64) << side;
                 SYNC_NONE.hit();

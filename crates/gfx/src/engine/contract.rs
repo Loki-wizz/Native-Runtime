@@ -196,7 +196,13 @@ fn entries(c: &Ctx, st: &ListState, b: &Bind) {
 fn entry(c: &Ctx, game: usize, at: &str, e: Option<&super::Expect>) {
     match crate::views::written(game) {
         None => return c.fail(&ENTRY_OUTSIDE, at, "a slot of the view table", &format!("{game:#x}")),
-        Some(false) => return c.fail(&ENTRY_UNWRITTEN, at, "a view (real or null)", &format!("nothing made at {game:#x}")),
+        Some(false) => {
+            // The game's own bytes there: words written by a path gfx does not see (a copy site
+            // not patched) read non-zero; a table filled after the call is recorded reads zero or
+            // an older lap's.
+            let words: Option<[u32; 8]> = crate::readable(game, 32).then(|| unsafe { std::ptr::read_unaligned(game as *const [u32; 8]) });
+            return c.fail(&ENTRY_UNWRITTEN, at, "a view (real or null)", &format!("nothing made at {game:#x}, the game's words there {words:x?}"));
+        }
         Some(true) => {}
     }
     let Some(e) = e else { return };
