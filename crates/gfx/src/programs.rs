@@ -117,6 +117,19 @@ fn write_list(m: &[Missing]) {
     }
 }
 
+/// Bytes of a DXGI vertex format (the ones the lifter's fetch table has); None for others.
+fn format_bytes(f: u32) -> Option<u32> {
+    Some(match f {
+        2 => 16,
+        6 => 12,
+        10 | 16 => 8,
+        24 | 28 | 87 | 30 | 34 | 36 | 37 | 41 | 42 => 4,
+        49 => 2,
+        61 | 62 => 1,
+        _ => return None,
+    })
+}
+
 /// The game pipeline's own state: the work list rows of its missing programs.
 pub(crate) struct Lacks(pub Vec<usize>);
 
@@ -142,6 +155,15 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
             let e = unsafe { std::slice::from_raw_parts((p + k * 32) as *const u8, 32) };
             let u = |o: usize| u32::from_le_bytes(e[o..o + 4].try_into().unwrap());
             elems.push((u(16), u(20), u(12)));
+        }
+        // D3D12_APPEND_ALIGNED_ELEMENT: right after the slot's previous element (lane C's review).
+        let mut end = std::collections::HashMap::new();
+        for e in elems.iter_mut() {
+            if e.1 == u32::MAX {
+                e.1 = end.get(&e.0).copied().unwrap_or(u32::MAX);
+            }
+            let next = format_bytes(e.2).filter(|_| e.1 != u32::MAX).map_or(u32::MAX, |n| e.1 + n);
+            end.insert(e.0, next);
         }
     }
     let present: Vec<(usize, &'static str, &[u8])> = STAGES.iter().filter_map(|&(off, stage)| {
