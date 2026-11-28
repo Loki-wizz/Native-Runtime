@@ -614,6 +614,14 @@ pub(crate) fn start(dev: &ID3D12Device) {
         std::thread::sleep(std::time::Duration::from_secs(30));
         flush();
     });
+    // VICTORY_PIPELINE_WARMUP=0: no warm-up. With a prebuilt library its list is every pipeline
+    // of the game (154,414 rows in gate4s), all made and held on the card until the game asks:
+    // about 5 GB of card budget at the idle start screen, and the world load then went over the
+    // budget. The library still answers each pipeline the game asks for, on the workers.
+    if std::env::var("VICTORY_PIPELINE_WARMUP").as_deref() == Ok("0") {
+        host::log!("gfx: pipeline warm-up off (VICTORY_PIPELINE_WARMUP=0): {} rows left to the library", rows.len());
+        return;
+    }
     let n = rows.len();
     let dev = dev.clone();
     std::thread::spawn(move || {
