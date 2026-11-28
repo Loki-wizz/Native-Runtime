@@ -189,7 +189,7 @@ fn trees_match_the_wave() {
     let ps = programs(!all);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results = std::sync::Mutex::new(Vec::new());
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(16);
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(8);
     std::thread::scope(|sc| {
         for _ in 0..threads {
             // Deep trees recurse deeply: a big stack per thread.

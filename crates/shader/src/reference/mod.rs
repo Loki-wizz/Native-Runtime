@@ -634,22 +634,35 @@ fn global(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String
 /// Bilinear (S# mag and min filter both 1): the four texels around (u * size - 0.5), weighted by
 /// the fractions, in f64; the results are marked filtered (inferred: the guide names the filter,
 /// not its weight precision, so a filtered value is compared within a tolerance).
-/// Refused: aniso and mixed mag/min filters, bilinear compare (PCF), mip levels other than 0,
-/// other dimensions, offsets, bias, derivatives, A16 (but an image_load's), D16, TFE, LWE.
+/// 3D (DIM 2, "bits [3:1] of the resource type" read as type - 8; 256-bit T# only): address
+/// x, y, z (8.2.5 table 43); DEPTH is T# bits 140:128 (table 45), Z addressing S# bits 8:6.
+/// inferred: a linear 3D surface stores its slices one after another, each width x height.
+/// IMAGE_GATHER4_LZ (8.2 table 40: "four texels where each texel contains a single component"),
+/// 2D: the bilinear footprint's four texels, the one DMASK component of each (after dst_sel).
+/// inferred: the order is D3D's Gather order, (x0, y1), (x1, y1), (x1, y0), (x0, y0); the guide
+/// gives none.
+/// Refused: aniso and mixed mag/min filters, bilinear compare (PCF), filtered 3D, mip levels
+/// other than 0, other dimensions, offsets, bias, derivatives, A16 (but a 2D image_load's), D16,
+/// TFE, LWE.
 fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> {
     // image_load (guide 12.17): integer x, y at the surface's level 0, no sampler; with A16
     // (8.2 "A16 Instructions", PDF page 74) both are 16-bit UINT in one VGPR, x in 15:0.
     let load = name == "image_load";
+    let gather = name == "image_gather4_lz";
     let (pcf, lod) = match name {
-        "image_sample" | "image_sample_lz" | "image_load" => (false, false),
+        "image_sample" | "image_sample_lz" | "image_load" | "image_gather4_lz" => (false, false),
         "image_sample_l" => (false, true),
         "image_sample_c" | "image_sample_c_lz" => (true, false),
         _ => return refuse("not executed yet"),
     };
     let (dim, dmask, unrm, r128) = (i.f(5, 3), i.f(11, 8), i.f(12, 12) == 1, i.f(15, 15) == 1);
     let a16 = i.f(62, 62) == 1;
-    if dim != 1 || i.f(16, 16) == 1 || i.f(17, 17) == 1 || a16 && (!load || i.f(2, 1) > 0) || i.f(63, 63) == 1 {
-        return refuse("dimension other than 2D, or TFE, LWE, A16 (but an image_load's) or D16");
+    let three = dim == 2;
+    if !(dim == 1 || three && !r128 && !gather) || i.f(16, 16) == 1 || i.f(17, 17) == 1 || a16 && (!load || three || i.f(2, 1) > 0) || i.f(63, 63) == 1 {
+        return refuse(format!("dimension {dim} (2D, or 3D with a 256-bit T#), or TFE, LWE, A16 (but a 2D image_load's) or D16"));
+    }
+    if gather && dmask.count_ones() != 1 {
+        return refuse(format!("a gather with DMASK {dmask:#x}"));
     }
     let (vdata, srsrc, ssamp) = (i.f(47, 40) as usize, i.f(52, 48) * 4, i.f(57, 53) * 4);
     // Address VGPRs: VADDR, then the NSA bytes, else consecutive.
@@ -671,23 +684,26 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
     let height = (tq2 >> 14 & 0xffff) + 1;
     let dst_sel = [0, 3, 6, 9].map(|k| (tq2 >> (32 + k) & 7) as u32);
     let (base_level, last_level, sw_mode) = (tq2 >> 44 & 0xf, tq2 >> 48 & 0xf, tq2 >> 52 & 0x1f);
-    let _ = r128; // both sizes carry these fields in their first 128 bits
+    let depth = if three { (t(4) & 0x1fff) + 1 } else { 1 };
     if sw_mode != 0 || base_level != 0 {
         return refuse(format!("surface SW mode {sw_mode} or base level {base_level} (only linear, level 0)"));
     }
     // A load reads no sampler: its S# fields are left as point, wrap, no compare.
     let s = |k: u32| if load { 0 } else { w.s[(ssamp + k) as usize] as u64 };
     let (s0, s2) = (s(0) | s(1) << 32, s(2) | s(3) << 32);
-    let clamp = [s0 & 7, s0 >> 3 & 7];
+    let clamp = [s0 & 7, s0 >> 3 & 7, if three { s0 >> 6 & 7 } else { 0 }];
     let func = s0 >> 12 & 7;
     let unnorm = unrm || s0 >> 15 & 1 == 1;
     let (mag, min, mip) = (s2 >> 20 & 3, s2 >> 22 & 3, s2 >> 26 & 3);
     if mag != min || mag > 1 {
         return refuse(format!("filters mag {mag} min {min} (point or bilinear only)"));
     }
-    let bilinear = mag == 1 && !load;
+    let bilinear = mag == 1 && !load && !gather;
     if bilinear && pcf {
         return refuse("a filtered depth compare");
+    }
+    if bilinear && three {
+        return refuse("a filtered 3D sample");
     }
     if clamp.iter().any(|&c| c != 0 && c != 2) {
         return refuse(format!("addressing modes {clamp:?}"));
@@ -703,7 +719,7 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
         if lod || name == "image_sample" {
             // The level chosen must be 0: an explicit lod of 0, or no mip filtering, or one level.
             let one_level = mip == 0 || last_level == 0;
-            if lod && a(2) != 0.0 && !one_level || !lod && !one_level {
+            if lod && a(2 + three as usize) != 0.0 && !one_level || !lod && !one_level {
                 return refuse("a mip level other than 0 (computed or explicit)");
             }
         }
@@ -712,8 +728,8 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
             let x = if unnorm { u.floor() as i64 } else { (u * size as f32).floor() as i64 };
             wrap(x, size, mode)
         };
-        let texel = |x: i64, y: i64| -> Result<[u32; 4], String> {
-            let at = base + (y as u64 * width + x as u64) * texel_bytes;
+        let texel3 = |x: i64, y: i64, z: i64| -> Result<[u32; 4], String> {
+            let at = base + ((z as u64 * height + y as u64) * width + x as u64) * texel_bytes;
             let mut c = [0u32, 0, 0, if matches!(kind, Kind::Uint | Kind::Sint) { 1 } else { 0x3f80_0000 }];
             for k in 0..comps as u64 {
                 let b = at + k * bits as u64 / 8;
@@ -725,16 +741,56 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
             }
             Ok(c)
         };
-        let (x, y) = if load {
+        let (x, y, z) = if load {
             let (x, y) = if a16 { let v = w.v[addr[0]][lane]; (v & 0xffff, v >> 16) } else { (w.v[addr[0]][lane], w.v[addr[1]][lane]) };
-            // inferred: the guide gives no value for an address past the surface; refused.
-            if x as u64 >= width || y as u64 >= height {
-                return refuse(format!("an image_load at ({x}, {y}) outside the {width}x{height} surface"));
+            let z = if three { w.v[addr[2]][lane] } else { 0 };
+            // inferred: the guide gives no value for an address past the surface; it reads 0 in
+            // every component, D3D's rule for an out-of-bounds Load (the HLSL side's).
+            if x as u64 >= width || y as u64 >= height || z as u64 >= depth {
+                let mut v = vdata;
+                for k in 0..4 {
+                    if dmask >> k & 1 == 1 {
+                        w.v[v][lane] = 0;
+                        w.approx[v] &= !(1 << lane);
+                        w.filtered[v] &= !(1 << lane);
+                        v += 1;
+                    }
+                }
+                continue;
             }
-            (x as i64, y as i64)
+            (x as i64, y as i64, z as i64)
         } else {
-            (coord(a(0), width, clamp[0]), coord(a(1), height, clamp[1]))
+            (coord(a(0), width, clamp[0]), coord(a(1), height, clamp[1]), if three { coord(a(2), depth, clamp[2]) } else { 0 })
         };
+        let texel = |x: i64, y: i64| texel3(x, y, z);
+        let one = if matches!(kind, Kind::Uint | Kind::Sint) && !pcf { 1 } else { 0x3f80_0000 };
+        let swizzle = |c: [u32; 4]| -> Result<[u32; 4], String> {
+            let mut o = [0; 4];
+            for k in 0..4 {
+                o[k] = match dst_sel[k] {
+                    0 => 0,
+                    1 => one,
+                    s @ 4..=7 => c[(s - 4) as usize],
+                    s => return refuse(format!("dst_sel {s}")),
+                };
+            }
+            Ok(o)
+        };
+        if gather {
+            if !a(0).is_finite() || !a(1).is_finite() {
+                return refuse("a gather at a coordinate that is not finite");
+            }
+            let at = |u: f32, size: u64| (if unnorm { u as f64 } else { u as f64 * size as f64 } - 0.5).floor() as i64;
+            let (x0, y0) = (at(a(0), width), at(a(1), height));
+            let (xa, xb, ya, yb) = (wrap(x0, width, clamp[0]), wrap(x0 + 1, width, clamp[0]), wrap(y0, height, clamp[1]), wrap(y0 + 1, height, clamp[1]));
+            let comp = dmask.trailing_zeros() as usize;
+            for (n, (tx, ty)) in [(xa, yb), (xb, yb), (xb, ya), (xa, ya)].into_iter().enumerate() {
+                w.v[vdata + n][lane] = swizzle(texel(tx, ty)?)?[comp];
+                w.approx[vdata + n] &= !(1 << lane);
+                w.filtered[vdata + n] &= !(1 << lane);
+            }
+            continue;
+        }
         let mut c = texel(x, y)?;
         if bilinear {
             if matches!(kind, Kind::Uint | Kind::Sint) {
@@ -766,17 +822,11 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
             };
             c = [if pass { 0x3f80_0000 } else { 0 }; 4];
         }
-        let one = if matches!(kind, Kind::Uint | Kind::Sint) && !pcf { 1 } else { 0x3f80_0000 };
-        let sel = dst_sel.map(|s| match s {
-            0 => Ok(0),
-            1 => Ok(one),
-            4..=7 => Ok(c[(s - 4) as usize]),
-            s => refuse(format!("dst_sel {s}")),
-        });
+        let sel = swizzle(c)?;
         let mut v = vdata;
         for k in 0..4 {
             if dmask >> k & 1 == 1 {
-                w.v[v][lane] = sel[k].clone()?;
+                w.v[v][lane] = sel[k];
                 w.approx[v] &= !(1 << lane);
                 w.filtered[v] = w.filtered[v] & !(1 << lane) | (bilinear as u64) << lane;
                 v += 1;
@@ -954,6 +1004,33 @@ fn salu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                     let x = src(w, i, s0, 0)?;
                     sdst(w, d, if x == 0 { u32::MAX } else { x.trailing_zeros() })?
                 }
+                // S_FF1_I32_B64 (12.3 SOP1 opcode 20): the first one from the LSB, or -1.
+                "s_ff1_i32_b64" => {
+                    let x = src64(w, i, s0)?;
+                    sdst(w, d, if x == 0 { u32::MAX } else { x.trailing_zeros() })?
+                }
+                // S_ABS_I32 (opcode 52): D.i = S.i < 0 ? -S.i : S.i; SCC = D != 0. abs(0x80000000)
+                // stays 0x80000000 (the guide's example).
+                "s_abs_i32" => {
+                    let r = (src(w, i, s0, 0)? as i32).wrapping_abs() as u32;
+                    w.scc = r != 0;
+                    sdst(w, d, r)?
+                }
+                // S_BITREPLICATE_B64_B32 (opcode 59): D.u64[2i] = D.u64[2i + 1] = S0.u32[i].
+                "s_bitreplicate_b64_b32" => {
+                    let x = src(w, i, s0, 0)?;
+                    sdst64(w, d, (0..32).fold(0u64, |m, k| m | ((x >> k & 1) as u64 * 3) << (2 * k)))?
+                }
+                // S_BITSET0/1_B32/B64 (opcodes 27-30): D.u[S0.u[4:0]] (or D.u64[S0.u[5:0]]) = 0 or 1;
+                // the other bits of D are kept.
+                "s_bitset0_b32" | "s_bitset1_b32" => {
+                    let (b, old) = (src(w, i, s0, 0)? & 31, src(w, i, d, 0)?);
+                    sdst(w, d, if name == "s_bitset1_b32" { old | 1 << b } else { old & !(1 << b) })?
+                }
+                "s_bitset0_b64" | "s_bitset1_b64" => {
+                    let (b, old) = (src(w, i, s0, 0)? & 63, src64(w, i, d)?);
+                    sdst64(w, d, if name == "s_bitset1_b64" { old | 1 << b } else { old & !(1 << b) })?
+                }
                 // S_ANDN2_WREXEC_B32/B64: EXEC = S0 & ~EXEC; D = EXEC; SCC = EXEC != 0.
                 "s_andn2_wrexec_b32" | "s_andn2_wrexec_b64" => {
                     if name.ends_with("_b64") != wide {
@@ -1098,6 +1175,19 @@ fn salu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
 }
 
 // ---- floats ----
+
+/// The class V_CMP_CLASS tests (12.9): 0 signalling NaN, 1 quiet NaN, 2 -inf, 3 -normal, 4
+/// -denormal, 5 -0, 6 +0, 7 +denormal, 8 +normal, 9 +inf; `x` holds `e` exponent and `m`
+/// mantissa bits under its sign.
+fn fclass(x: u32, e: u32, m: u32) -> u32 {
+    let (ex, man, emax) = (x >> m & ((1 << e) - 1), x & ((1 << m) - 1), (1 << e) - 1);
+    if ex == emax && man != 0 {
+        return man >> (m - 1) & 1;
+    }
+    // Magnitude: 0 zero, 1 denormal, 2 normal, 3 infinity.
+    let k = if ex == emax { 3 } else if ex != 0 { 2 } else { (man != 0) as u32 };
+    if x >> (e + m) & 1 == 1 { 5 - k } else { 6 + k }
+}
 
 fn ftz(x: f32) -> f32 {
     if x.is_subnormal() { 0.0f32.copysign(x) } else { x }
@@ -1256,11 +1346,12 @@ fn f64_to_f16(x: f64) -> u32 {
 fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
     // SDWA (guide 13.3.7 table 88, PDF page 274-275) on VOP1/VOP2: the real SRC0 (VGPR, or SGPR
     // when S0), byte/word selects with sign or zero extension per source, and DST_SEL with
-    // DST_U (pad zeros, sign-extend, preserve). Refused: SDWAB (VOPC), clamp and omod, sub-dword
-    // selects on float operations, and DPP.
+    // DST_U (pad zeros, sign-extend, preserve). SDWAB (13.3.8 table 89, PDF pages 266-267) on
+    // VOPC: the same source fields, with SDST [46:40] and SD [47] (0 = VCC) in place of DST_SEL,
+    // DST_U, CLAMP and OMOD. Refused: clamp and omod, sub-dword selects on float operands.
     let sdwa = if i.ext == Ext::Sdwa {
-        if !matches!(i.enc, Enc::Vop1 | Enc::Vop2) || i.f(45, 45) == 1 || i.f(47, 46) != 0 {
-            return refuse("SDWA on a compare, or with clamp or omod");
+        if i.enc != Enc::Vopc && (!matches!(i.enc, Enc::Vop1 | Enc::Vop2) || i.f(45, 45) == 1 || i.f(47, 46) != 0) {
+            return refuse("SDWA with clamp or omod");
         }
         Some(i.f(63, 32))
     } else if i.ext == Ext::Dpp16 {
@@ -1282,7 +1373,10 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         Enc::Vopc => (0, vec![i.f(8, 0), 256 + i.f(16, 9)], 0, 0, 0, false, Some(VCC)),
         Enc::Vop3 if vop3b => (i.f(7, 0), vec![i.f(40, 32), i.f(49, 41), i.f(58, 50)], 0, i.f(63, 61), i.f(60, 59), i.f(15, 15) == 1, Some(i.f(14, 8))),
         Enc::Vop3 => {
-            if i.f(14, 11) != 0 {
+            // OPSEL (13.3.4 table 82): [11] src0, [12] src1 high half. Executed only for the
+            // 16-bit multiplies of V_MAD_U32_U16 / V_MAD_I32_I16.
+            let halves = matches!(name, "v_mad_u32_u16" | "v_mad_i32_i16");
+            if i.f(14, 11) != 0 && !(halves && i.f(14, 13) == 0) {
                 return refuse("with opsel");
             }
             (i.f(7, 0), vec![i.f(40, 32), i.f(49, 41), i.f(58, 50)], i.f(10, 8), i.f(63, 61), i.f(60, 59), i.f(15, 15) == 1, Some(i.f(7, 0)))
@@ -1355,11 +1449,30 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         Ok(if sext { ((v << (32 - bits)) as i32 >> (32 - bits)) as u32 } else { v })
     };
     let is_cmp = i.enc == Enc::Vopc || i.enc == Enc::Vop3 && i.op < 256;
+    let sd = match sdwa {
+        Some(d) if i.enc == Enc::Vopc && d >> 15 & 1 == 1 => Some(d >> 8 & 0x7f),
+        _ => sd,
+    };
+    let opsel = if i.enc == Enc::Vop3 && !vop3b { i.f(12, 11) } else { 0 };
+    let class = name.contains("_class_");
+    if let (true, Some(d)) = (is_cmp, sdwa) {
+        // A float operand takes no sub-dword select (the class mask in S1 is an integer).
+        let float_src = |k: u32| (name.ends_with("_f32") || name.ends_with("_f16")) && !(class && k == 1);
+        if (0..2).any(|k| float_src(k) && d >> (16 + 8 * k) & 7 != 6) {
+            return refuse("SDWA sub-dword select on a float compare operand");
+        }
+    }
+    if class && (abs >> 1 & 1 == 1 || neg >> 1 & 1 == 1) {
+        return refuse("abs or neg on the class mask");
+    }
     let float = name.ends_with("_f32") && !name.starts_with("v_cvt_f32_") && name != "v_cvt_pkrtz_f16_f32" || name.starts_with("v_cvt_u32_f32") || name.starts_with("v_cvt_i32_f32") || name == "v_cvt_pkrtz_f16_f32";
     // V_MOV_B32 and V_CNDMASK_B32 take abs and neg when their data are floats: sign bit
     // operations, no flush.
     let sign_ok = matches!(name, "v_mov_b32" | "v_cndmask_b32") && omod == 0 && !clamp;
-    if !float && !sign_ok && (abs != 0 || neg != 0 || omod != 0 || clamp) {
+    // Integer to float converts: a float result, so OMOD and CLAMP apply (13.3.4); inputs are
+    // integers, so no ABS or NEG.
+    let int_to_float = matches!(name, "v_cvt_f32_u32" | "v_cvt_f32_i32" | "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3");
+    if !float && !sign_ok && (abs != 0 || neg != 0 || (omod != 0 || clamp) && !int_to_float) {
         return refuse("integer operation with input or output modifiers");
     }
     if name == "v_readfirstlane_b32" {
@@ -1448,6 +1561,15 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             let base = name.trim_start_matches("v_cmpx_").trim_start_matches("v_cmp_");
             let (op, ty) = base.split_once('_').ok_or("compare form")?;
             let t = match ty {
+                // V_CMP_CLASS_F32 / _F16 (12.9 VOPC opcodes 136, 143, PDF page 164): true if S0 is
+                // any class S1.u selects. inferred: the raw value, not flushed (a class test
+                // reports denormals); ABS and NEG act on its sign bit.
+                "f32" | "f16" if op == "class" => {
+                    let (x, sign) = if ty == "f32" { (r(0)?, 31) } else { (r(0)? & 0xffff, 15) };
+                    let x = (x & !((abs & 1) << sign)) ^ ((neg & 1) << sign);
+                    let c = if ty == "f32" { fclass(x, 8, 23) } else { fclass(x, 5, 10) };
+                    r(1)? >> c & 1 == 1
+                }
                 "f32" => {
                     let (a, b) = (fa(0)?, fa(1)?);
                     match op {
@@ -1503,8 +1625,26 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                 let x = r(0)?;
                 if x == 0 { u32::MAX } else { x.trailing_zeros() }
             }
-            "v_cvt_f32_u32" => (r(0)? as f32).to_bits(),
-            "v_cvt_f32_i32" => (r(0)? as i32 as f32).to_bits(),
+            "v_cvt_f32_u32" => fres(r(0)? as f32),
+            "v_cvt_f32_i32" => fres(r(0)? as i32 as f32),
+            // V_CVT_F32_UBYTE0-3 (12.8 VOP1 opcodes 17-20): D.f = (float)S0.u[8n + 7:8n].
+            "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
+                let n = (name.as_bytes()[name.len() - 1] - b'0') as u32;
+                fres((r(0)? >> (8 * n) & 0xff) as f32)
+            }
+            // V_MUL_HI_I32 (12.12 opcode 364): D.i = (S0.i * S1.i) >> 32.
+            "v_mul_hi_i32" => ((r(0)? as i32 as i64 * r(1)? as i32 as i64) >> 32) as u32,
+            // V_MAD_U32_U16 / V_MAD_I32_I16 (opcodes 883, 885): D = S0.16 * S1.16 + S2.32, the
+            // halves by OPSEL.
+            "v_mad_u32_u16" | "v_mad_i32_i16" => {
+                let h = |x: u32, k: u32| if opsel >> k & 1 == 1 { x >> 16 } else { x & 0xffff };
+                let (a, b) = (h(r(0)?, 0), h(r(1)?, 1));
+                if name == "v_mad_u32_u16" {
+                    (a * b).wrapping_add(r(2)?)
+                } else {
+                    ((a as u16 as i16 as i32) * (b as u16 as i16 as i32)).wrapping_add(r(2)? as i32) as u32
+                }
+            }
             "v_cvt_u32_f32" => fa(0)? as u32,
             "v_cvt_i32_f32" => fa(0)? as i32 as u32,
             "v_and_b32" => r(0)? & r(1)?,
@@ -1640,7 +1780,9 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         return Ok(());
     }
     if let Some(d) = sdwa {
-        if float && (d >> 16 & 7 != 6 || d >> 24 & 7 != 6 || d >> 8 & 7 != 6) {
+        // A float to integer convert's result is an integer: its DST_SEL applies.
+        let int_out = matches!(name, "v_cvt_u32_f32" | "v_cvt_i32_f32");
+        if float && (d >> 16 & 7 != 6 || d >> 24 & 7 != 6 || !int_out && d >> 8 & 7 != 6) {
             return refuse("SDWA sub-dword select on a float operation");
         }
     }

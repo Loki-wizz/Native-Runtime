@@ -541,6 +541,13 @@ pub(crate) unsafe fn on_exception(code: u32, at: usize, ctx: usize) -> Option<i3
             } else if ACCEPTS.hit() <= 4 {
                 crate::log!("host: listener: accepted {label}");
             }
+            if !fail && orig != 0xcc {
+                // An ok site is judged once: it goes for good (some sit on polling paths, and
+                // each hit costs two exceptions).
+                crate::pe::wr(at, orig);
+                WATCHES.write().unwrap_or_else(|e| e.into_inner()).retain(|w| w.addr != at);
+                return Some(CONTINUE);
+            }
             if orig == 0xcc {
                 if gather() == Gather::Stop {
                     return None; // the game's own trap: it goes on to the crash report, named
@@ -579,8 +586,13 @@ mod tests {
         let f = listen("test table", 7, add as *const () as usize);
         assert_ne!(f, add as *const () as usize, "a thunk in front");
         let g: unsafe extern "system" fn(u64, u64, u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(f) };
+        // One call site, so one (table, slot, caller) row even when an optimized profile unrolls the loop.
+        #[inline(never)]
+        fn call(g: unsafe extern "system" fn(u64, u64, u64, u64, u64, u64) -> u64) -> u64 {
+            unsafe { std::hint::black_box(g)(1, 2, 3, 4, 5, 6) }
+        }
         for _ in 0..3 {
-            assert_eq!(unsafe { g(1, 2, 3, 4, 5, 6) }, 654_321);
+            assert_eq!(call(g), 654_321);
         }
         write();
         let text = std::fs::read_to_string(file()).unwrap();
@@ -660,10 +672,12 @@ mod tests {
             ANSWER.store(0, Ordering::SeqCst);
             assert_eq!(f(), 0);
             assert_eq!(f(), 0, "the watch was put back after the first hit");
+            ANSWER.store(5, Ordering::SeqCst);
+            assert_eq!(f(), 1, "an ok site, once judged, is gone");
             let sites = SITES.lock().unwrap();
             let s = sites.iter().find(|s| s.table == "check table").unwrap();
             let c = s.callers.lock().unwrap();
-            assert_eq!((c[0].calls, c[0].accepted, c[0].rejected), (3, 1, 2));
+            assert_eq!((c[0].calls, c[0].accepted, c[0].rejected), (4, 1, 2));
             assert_eq!(c[0].ret, ret);
             assert_eq!(label_at(code + 25).as_deref(), Some("check table:3_answer@ret=test"));
         }
