@@ -241,8 +241,34 @@ pub(super) fn caches() -> &'static [RefusalCache; 2] {
 /// gives blocks and ifs; exec is this thread's `act_` bit, vcc `vcc_l`, scc of a mask op
 /// `scc_l`, a saved mask `m{r}`. Loops, wave-level tests and predicated code (Act::Run) are
 /// refused by name for now.
+thread_local! {
+    /// Of the lane tests enclosing the node being emitted (`lane_depth`), how many give every
+    /// pixel of a 2x2 quad the same answer: a test of exec right after `s_wqm exec` (the
+    /// thread's bit is "a pixel of my quad is live") or a wave vote (one answer for the wave).
+    static QUAD_SAME: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The structurer's `quad_split` of the program being lifted.
+    static QUAD_SPLIT_AT: std::cell::RefCell<BTreeSet<usize>> = const { std::cell::RefCell::new(BTreeSet::new()) };
+}
+
+/// Every enclosing lane test keeps a pixel quad together: quad reads (QuadReadLaneAt) see all
+/// four pixels here, as at the top level.
+pub(super) fn quads_whole(c: &Ctx) -> bool {
+    c.lane_depth == QUAD_SAME.with(|q| q.get())
+}
+
+/// A test whose answer is the same for the four pixels of a quad (see QUAD_SAME).
+fn quad_same(code: &[Inst], test: &crate::structure::Test) -> bool {
+    use crate::structure::Test;
+    match test {
+        Test::Wave(_) => true,
+        Test::Lane(k) => k.reg == 126 && code.get(k.at).is_some_and(|i| i.enc == Enc::Sop1 && i.name().unwrap_or("").starts_with("s_wqm") && crate::structure::ops::sdst(i) == Some(126)),
+        Test::Uniform(_) => false,
+    }
+}
+
 pub(super) fn tree_body(c: &mut Ctx, code: &[Inst], stage: u32, weights_ok: bool) -> Result<(), String> {
     use crate::structure::{self, Node, Test};
+    QUAD_SAME.with(|q| q.set(0));
     // Wave size: compute from its dispatch word; graphics from the width of its exec writes
     // (64-bit exec ops only in wave64 code), all of one width or refused. 8 seeds per check
     // (lane A's corpus runs use 6).
@@ -257,6 +283,7 @@ pub(super) fn tree_body(c: &mut Ctx, code: &[Inst], stage: u32, weights_ok: bool
     // Lane G: in a mesh program each barrier is one place in the tree (activity decided at run
     // time there), so the group cut can put it at the top level.
     let st = if stage == NGG { crate::structure::structure_with(code, c.w64, SEEDS, crate::ngg::group::meets(code)).map_err(|e| format!("structure: {}", e.why))? } else { structured(code, c.w64, SEEDS)? };
+    QUAD_SPLIT_AT.with(|q| *q.borrow_mut() = st.quad_split.clone());
     c.tree = true;
     c.lane_scc = st.lane_scc.clone();
     // Lane tests read a register as it stood after an instruction: a copy taken there.
@@ -444,6 +471,8 @@ pub(super) fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], 
                 // A wave test proven never to skip is `if (true)`: every thread takes it together.
                 let lane = !matches!(test, Test::Uniform(_)) && !(c.never_skip && matches!(test, Test::Wave(_)));
                 c.lane_depth += lane as u32;
+                let quad = lane && quad_same(code, test);
+                QUAD_SAME.with(|q| q.set(q.get() + quad as u32));
                 let hk = compute::enter_if(c, test);
                 writeln!(c.body, "    if ({e}) {{").unwrap();
                 let u0 = c.uni.clone();
@@ -477,6 +506,7 @@ pub(super) fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], 
                 writeln!(c.body, "    }}").unwrap();
                 c.depth -= 1;
                 c.lane_depth -= lane as u32;
+                QUAD_SAME.with(|q| q.set(q.get() - quad as u32));
                 compute::leave_if(c, hk);
                 match (r1, r2) {
                     (true, true) => merge(c, &[s1, s2]),
@@ -791,8 +821,10 @@ pub(super) fn mask_op(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         // failing pixels removed with andn2, then s_wqm exec, sN). The thread stays on while any
         // pixel of its quad is live, so its neighbours' derivatives see its values; a dead one
         // is discarded at the end (the console's exec at the export leaves it out the same way).
-        // Quad reads need the whole quad here: top level only.
-        if c.lane_depth > 0 {
+        // Quad reads need the whole quad here: at the top level, under tests that keep quads
+        // together (an earlier discard's own test, wave votes), or where the check's runs as
+        // the console's wave had every present thread's quad present (not in `quad_split`).
+        if !quads_whole(c) && QUAD_SPLIT_AT.with(|q| q.borrow().contains(&c.cur)) {
             return refuse(format!("{name} from a mask under a lane test"));
         }
         let a = mask_src(c, s0, i.lit)?;

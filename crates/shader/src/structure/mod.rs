@@ -90,6 +90,11 @@ pub struct Structured {
     /// Opaque regions (first, last instruction index; `structure_opaque`): each sits in the
     /// tree as its first instruction, which stands for the whole region.
     pub opaque: Vec<(usize, usize)>,
+    /// Quad reads (`check::quad_read`: s_wqm of exec, quad_perm, implicit-derivative samples)
+    /// where a run of the tree as the console's wave had a thread present without the other
+    /// three of its 2x2 quad: the PC's quad reads there would see a missing pixel. Everywhere
+    /// else the tree keeps quads whole (shown on every seed compared).
+    pub quad_split: std::collections::BTreeSet<usize>,
     /// Which of the structurer's limits were reached, counted (none of them is silent).
     pub caps: Caps,
 }
