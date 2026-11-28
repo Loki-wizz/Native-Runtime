@@ -182,7 +182,9 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
     let mut r = base + rs.params.iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num as usize, _ => 2 }).sum::<usize>();
     for (flag, a) in [(0x400, 0xd000_0000u64), (0x800, 0xd800_0000)] {
         if rs.flags & flag != 0 {
-            mem.map(a, vec![0; 1 << 20]);
+            // The view heap as many records as the PC's slot table (SLOTS): an index past it is
+            // unmapped here (not checkable) instead of a slot the PC would read as slot 0.
+            mem.map(a, vec![0; if flag == 0x400 { SLOTS as usize * 32 } else { 1 << 20 }]);
             set(&mut user, r, a as u32)?;
             r += 1;
         }
@@ -468,6 +470,10 @@ struct Warp {
     value: u64,
     views: ID3D12DescriptorHeap,
     samplers: ID3D12DescriptorHeap,
+    /// SLOTS null raw-buffer views (not shader visible), copied over `views` before each
+    /// program: no slot keeps an earlier program's view or holds no descriptor (lane H's slot 0
+    /// for a "none" heap slot reads a null view, 0).
+    nulls: ID3D12DescriptorHeap,
 }
 
 fn buffer_desc(size: u64, uav: bool) -> D3D12_RESOURCE_DESC {
@@ -509,7 +515,13 @@ impl Warp {
                 let d = D3D12_SAMPLER_DESC { Filter: D3D12_FILTER_MIN_MAG_MIP_POINT, AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP, AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP, AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP, MaxAnisotropy: 1, MaxLOD: f32::MAX, ..Default::default() };
                 dev.CreateSampler(&d, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: samplers.GetCPUDescriptorHandleForHeapStart().ptr + k * step });
             }
-            Warp { dev, queue, alloc, list, fence, value: 0, views, samplers }
+            let nulls: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: SLOTS, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, NodeMask: 0 }).unwrap();
+            let vstep = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let null = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 1, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } } };
+            for k in 0..SLOTS as usize {
+                dev.CreateShaderResourceView(None, Some(&null), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: nulls.GetCPUDescriptorHandleForHeapStart().ptr + k * vstep });
+            }
+            Warp { dev, queue, alloc, list, fence, value: 0, views, samplers, nulls }
         }
     }
 
@@ -603,15 +615,16 @@ fn typed_views(l: &shader::lift::Lifted, env: &shader::lift::Env) -> Vec<(u32, u
 /// `extra`: bytes of a zeroed UAV bound at u0 space899 (the mesh compare's outputs), read back
 /// as address u64::MAX.
 fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store::Program, env: &shader::lift::Env, user: &[u32], binds: &[Bind], extra: Option<u64>) -> Result<Vec<(u64, Vec<u8>)>, String> {
-    if l.heap_by_index {
-        return Err("a computed heap index (not bound yet)".into());
-    }
+    // A computed heap index reads lane_c_slot, all "none" here: the lifted code reads 0 for it
+    // (its `s_ != 0xffffffffu` guard), as the console reads its zeroed heap record.
     let rs = env.rootsig.as_ref().ok_or("no root signature")?;
     let base = shader::layout::table_base(p.stage).ok_or("no table base")? as usize;
     let lay = shader::layout::parse(&p.layout);
     let tables: Vec<&Vec<(shader::rootsig::Range, u32)>> = rs.params.iter().filter_map(|x| if let Param::Table { ranges, .. } = x { Some(ranges) } else { None }).collect();
     let view_tables: Vec<usize> = (0..tables.len()).filter(|&t| !tables[t].iter().all(|r| r.0 == shader::rootsig::Range::Sampler)).collect();
     let mut keep: Vec<ID3D12Resource> = vec![];
+    // Every slot a null view first (the previous program's views gone).
+    unsafe { w.dev.CopyDescriptorsSimple(SLOTS, w.views.GetCPUDescriptorHandleForHeapStart(), w.nulls.GetCPUDescriptorHandleForHeapStart(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     let mut facts = vec![0u8; SLOTS as usize * 32];
     let mut uavs: Vec<(u64, *mut u8, usize)> = vec![];
     // The slots the program reaches: its table views, and the image helpers' slots
@@ -826,6 +839,9 @@ fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store:
         let pso: Result<ID3D12PipelineState, _> = w.dev.CreateComputePipelineState(&pd);
         drop(std::mem::ManuallyDrop::into_inner(pd.pRootSignature));
         let pso = pso.map_err(|e| format!("pipeline refused: {e}"))?;
+        if std::env::var_os("VICTORY_COMPARE_TRACE").is_some() {
+            eprintln!("  pipeline made ({} bytes of DXIL)", cs.len());
+        }
         w.list.SetDescriptorHeaps(&[Some(w.views.clone()), Some(w.samplers.clone())]);
         w.list.SetComputeRootSignature(&root);
         w.list.SetPipelineState(&pso);
@@ -930,6 +946,9 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
             Ok(c) => c,
             Err(e) => { no(format!("dxc: {}", reason(e.lines().next().unwrap_or("")))); continue }
         };
+        if std::env::var_os("VICTORY_COMPARE_TRACE").is_some() {
+            eprintln!("on WARP: {key}");
+        }
         let pc = match on_warp(&mut w, &cs, &l, &p, env, &user, &binds, None) {
             Ok(x) => x,
             Err(e) => { no(e); continue }
@@ -1001,4 +1020,276 @@ fn dump_one_lifted_program() {
     let p = shader::store::Program::from_bytes(&b).unwrap();
     let l = shader::lift::lift_with(&key, &p, &envs[&key]).unwrap();
     std::fs::write(out, &l.hlsl).unwrap();
+}
+
+/// A lifted mesh program (lane G's ms_6_6 form) as a compute shader WARP can run and read back:
+/// its output section stores to `ngg_out` (u0 space899) instead: the SetMeshOutputCounts pair at
+/// byte 0, vertex i's NggVertex float4 fields at 16 + (i * fields + k) * 16, primitive i's
+/// indices at `tri0` + 16 i and its cull flag 12 bytes on. Returns (HLSL, vertex field names,
+/// vertex and primitive array sizes).
+fn mesh_as_compute(h: &str) -> Result<(String, Vec<String>, u32, u32), String> {
+    let st = h.find("struct NggVertex {").ok_or("no NggVertex struct")?;
+    let body = &h[st..st + h[st..].find("};").ok_or("NggVertex struct end")?];
+    let mut fields = vec![];
+    for line in body.lines().skip(1) {
+        let t = line.trim().trim_start_matches("nointerpolation ").trim();
+        if t.is_empty() {
+            continue;
+        }
+        let rest = t.strip_prefix("float4 ").ok_or_else(|| format!("a vertex field not float4: {t}"))?;
+        fields.push(rest.split_whitespace().next().unwrap_or("").to_string());
+    }
+    let sig_at = h.find(", out vertices NggVertex ngg_verts[").ok_or("no mesh signature")?;
+    let close = sig_at + h[sig_at..].find(") {").ok_or("mesh signature end")?;
+    let sig = &h[sig_at..close];
+    let size = |name: &str| sig.split(name).nth(1).and_then(|x| x.split(']').next()).and_then(|x| x.parse::<u32>().ok());
+    let (nv, np) = (size("ngg_verts[").ok_or("vertex array size")?, size("ngg_tris[").ok_or("primitive array size")?);
+    let s = format!("{}{}", &h[..sig_at], &h[close..]).replace("[outputtopology(\"triangle\")]\n", "RWByteAddressBuffer ngg_out : register(u0, space899);\n");
+    let nf = fields.len() as u32;
+    let tri0 = 16 + nv * nf * 16;
+    let mut out = String::new();
+    for line in s.lines() {
+        let t = line.trim_start();
+        if let Some(a) = t.strip_prefix("SetMeshOutputCounts(") {
+            out += &format!("    if (gi == 0u) ngg_out.Store2(0u, uint2({}));\n", a.strip_suffix(");").ok_or("SetMeshOutputCounts form")?);
+        } else if let Some(at) = t.find("ngg_verts[gi] = ngg_v;") {
+            let stores: Vec<String> = fields.iter().enumerate().map(|(k, f)| format!("ngg_out.Store4(16u + (gi * {nf}u + {k}u) * 16u, asuint(ngg_v.{f}));")).collect();
+            out += &format!("    {}{{ {} }}\n", &t[..at], stores.join(" "));
+        } else if let Some(a) = t.strip_prefix("ngg_tris[gi] = ") {
+            out += &format!("        ngg_out.Store3({tri0}u + gi * 16u, {});\n", a.strip_suffix(';').ok_or("index form")?);
+        } else if let Some(a) = t.strip_prefix("ngg_prims[gi].cull = ") {
+            out += &format!("        ngg_out.Store({tri0}u + gi * 16u + 12u, ({}) ? 1u : 0u);\n", a.strip_suffix(';').ok_or("cull form")?);
+        } else {
+            out += line;
+            out.push('\n');
+        }
+    }
+    if ["ngg_verts", "ngg_tris", "ngg_prims", "SetMeshOutputCounts"].iter().any(|x| out.contains(x)) {
+        return Err("mesh outputs written outside the output section".into());
+    }
+    Ok((out, fields, nv, np))
+}
+
+/// The mesh compare (lane G's two-wave frame): each scene mesh program that lifts, one group
+/// (group 0, 128 threads, two 64-lane console waves) through the group runner and
+/// `mesh_outputs`, and its lifted HLSL, with the output section stored to a buffer
+/// (`mesh_as_compute`), on WARP from the same inputs; counts, positions, ATTR n (pN fields,
+/// inferred to be export 32 + N) and primitives compared bit for bit. Reports lift, compile,
+/// runs to its end, compared, agrees, within 4 ulps, disagrees.
+///
+/// WARP's compiler crashes the process on some very large programs, so the sweep runs in a
+/// child process that journals each key (VICTORY_MESH_JOURNAL); the parent starts it again past
+/// a key it died on, which is tallied "WARP crashed the process".
+#[test]
+fn the_scene_sets_mesh_programs_agree_on_warp() {
+    let keys = scene("mesh");
+    if keys.is_empty() || !shader::programs_dir().is_dir() {
+        eprintln!("SKIPPED: no scene-programs.tsv or no extracted programs");
+        return;
+    }
+    const ULPS: u32 = 4;
+    let journal = std::env::var_os("VICTORY_MESH_JOURNAL");
+    if journal.is_none() && std::env::var_os("VICTORY_COMPUTE_KEY").is_none() {
+        return mesh_parent(keys.len(), ULPS);
+    }
+    let done: std::collections::BTreeSet<String> = journal.as_ref().and_then(|j| std::fs::read_to_string(j).ok()).unwrap_or_default().lines().filter_map(|x| x.split('\t').next().map(str::to_string)).collect();
+    let jot = |line: String| {
+        if let Some(j) = &journal {
+            use std::io::Write;
+            writeln!(std::fs::OpenOptions::new().create(true).append(true).open(j).unwrap(), "{line}").unwrap();
+        }
+    };
+    let envs = envs();
+    let dxc = shader::dxc::Dxc::new().unwrap();
+    let mut w = Warp::new();
+    let one = std::env::var("VICTORY_COMPUTE_KEY").ok();
+    let only: Option<usize> = std::env::var("VICTORY_COMPUTE_LIMIT").ok().and_then(|v| v.parse().ok());
+    let (mut lifted, mut compiled, mut ran) = (0usize, 0usize, 0usize);
+    let (mut agree, mut near, mut disagree, mut unchecked): (Vec<String>, Vec<(String, String)>, Vec<(String, String)>, BTreeMap<String, Vec<String>>) = Default::default();
+    for key in keys.iter().filter(|k| one.as_ref().is_none_or(|o| o == *k) && !done.contains(*k)).take(only.unwrap_or(usize::MAX)) {
+        // Journal: "key\tstage reached (0 none, 1 lifted, 2 compiled, 3 ran)\tverdict\tdetail".
+        let mut stage = 0;
+        let mut no = |r: String, stage: u32| {
+            jot(format!("{key}\t{stage}\tno\t{r}"));
+            unchecked.entry(r).or_default().push(key.clone())
+        };
+        let Ok(b) = std::fs::read(shader::programs_dir().join(format!("{key}.prog"))) else { no("no extracted program".into(), stage); continue };
+        let p = shader::store::Program::from_bytes(&b).unwrap();
+        let Some(env) = envs.get(key) else { no("no container".into(), stage); continue };
+        let Some(nt) = env.numthreads else { no("no thread-group size".into(), stage); continue };
+        let l = match shader::lift::lift_with(key, &p, env) {
+            Ok(l) => l,
+            Err(e) => { no(format!("lift: {}", reason(&e)), stage); continue }
+        };
+        lifted += 1;
+        stage = 1;
+        let (hlsl, fields, nv, np) = match mesh_as_compute(&l.hlsl) {
+            Ok(x) => x,
+            Err(e) => { no(format!("as compute: {e}"), stage); continue }
+        };
+        let cs = match dxc.compile(&hlsl, "cs_6_6", shader::lift::DXC_ARGS) {
+            Ok(c) => c,
+            Err(e) => { no(format!("dxc: {}", reason(e.lines().next().unwrap_or(""))), stage); continue }
+        };
+        compiled += 1;
+        stage = 2;
+        let Ok(code) = shader::isa::decode(&p.code) else { no("decode".into(), stage); continue };
+        let typed = typed_views(&l, env);
+        let mut got = None;
+        for ints in [false, true] {
+            let Ok((user, mem, binds)) = inputs(&p, env, 48, ints, &typed) else { break };
+            let Ok(waves) = group::mesh_waves(64, nt[0] * nt[1] * nt[2], 0, &user) else { break };
+            match group::run_group(&code, waves, MESH_LDS, mem, 2_000_000) {
+                Ok(g) => {
+                    got = Some((g, user, binds));
+                    break;
+                }
+                Err(e) if ["unmapped memory", "past num_records", "outside the"].iter().any(|x| e.contains(x)) => {}
+                Err(e) => {
+                    if one.is_some() {
+                        eprintln!("{key}: {e}");
+                    }
+                    break;
+                }
+            }
+        }
+        let Some((g, user, binds)) = got else { no("the group runner stops".into(), stage); continue };
+        let c = match group::mesh_outputs(&g) {
+            Ok(c) => c,
+            Err(e) => { no(format!("mesh outputs: {}", reason(&e)), stage); continue }
+        };
+        ran += 1;
+        stage = 3;
+        let nf = fields.len() as u64;
+        let bytes = 16 + nv as u64 * nf * 16 + np as u64 * 16;
+        if std::env::var_os("VICTORY_COMPARE_TRACE").is_some() {
+            eprintln!("on WARP: {key}");
+        }
+        jot(format!("{key}\tstarted"));
+        let pc = match on_warp(&mut w, &cs, &l, &p, env, &user, &binds, Some(bytes)) {
+            Ok(x) => x,
+            Err(e) => { no(e, stage); continue }
+        };
+        let out = &pc.iter().find(|x| x.0 == u64::MAX).unwrap().1;
+        let word = |at: u64| u32::from_le_bytes(out[at as usize..at as usize + 4].try_into().unwrap());
+        // (what, console, PC) for every compared word.
+        let mut words: Vec<(String, u32, u32)> = vec![("vertex count".into(), c.verts.min(nv), word(0)), ("primitive count".into(), c.prims.min(np), word(4))];
+        if (c.verts.min(nv), c.prims.min(np)) == (word(0), word(4)) {
+            for (k, f) in fields.iter().enumerate() {
+                let console = if f == "pos" { Some(&c.pos) } else { f.strip_prefix('p').and_then(|n| n.parse::<u32>().ok()).map(|n| c.params.get(&n)).unwrap_or(None) };
+                let Some(console) = console else {
+                    if f == "pos" || f.strip_prefix('p').is_some_and(|n| n.parse::<u32>().is_ok()) {
+                        words.push((format!("{f} (no console export)"), 0, 1));
+                    }
+                    continue;
+                };
+                for i in 0..c.verts.min(nv) as u64 {
+                    for j in 0..4u64 {
+                        words.push((format!("vertex {i} {f}.{}", ["x", "y", "z", "w"][j as usize]), console[i as usize][j as usize], word(16 + (i * nf + k as u64) * 16 + 4 * j)));
+                    }
+                }
+            }
+            for (n, _) in c.params.iter().filter(|(n, _)| !fields.contains(&format!("p{n}"))) {
+                words.push((format!("parameter {n} exported, no p{n} field"), 0, 1));
+            }
+            let tri0 = 16 + nv as u64 * nf * 16;
+            for i in 0..c.prims.min(np) as u64 {
+                let (ix, cull) = c.tris[i as usize];
+                for j in 0..3u64 {
+                    words.push((format!("primitive {i} index {j}"), ix[j as usize], word(tri0 + 16 * i + 4 * j)));
+                }
+                words.push((format!("primitive {i} cull"), cull as u32, word(tri0 + 16 * i + 12)));
+            }
+        }
+        // The game's own UAV buffers too.
+        for (addr, bytes) in pc.iter().filter(|x| x.0 != u64::MAX) {
+            for (k, b) in bytes.chunks(4).enumerate() {
+                words.push((format!("UAV at {addr:#x} dword {k}"), g.mem.dword(addr + 4 * k as u64).unwrap_or(0), u32::from_le_bytes(b.try_into().unwrap())));
+            }
+        }
+        let (mut first, mut count, mut widest) = (None, 0usize, 0u32);
+        for (what, y, x) in &words {
+            if !same(*x, *y) {
+                first.get_or_insert_with(|| format!("{what}: console {y:#010x}, WARP {x:#010x}"));
+                count += 1;
+                let finite = |v: u32| v >> 23 & 0xff != 0xff;
+                widest = widest.max(if x >> 31 == y >> 31 && finite(*x) && finite(*y) && !what.contains("count") && !what.contains("primitive") { x.abs_diff(*y) } else { u32::MAX });
+            }
+        }
+        if one.is_some() {
+            eprintln!("{key}: console {} vertices {} primitives, fields {fields:?}, params {:?}", c.verts, c.prims, c.params.keys().collect::<Vec<_>>());
+        }
+        match first {
+            None => {
+                jot(format!("{key}\t3\tagree\t-"));
+                agree.push(key.clone())
+            }
+            Some(d) if widest <= ULPS => {
+                let d = format!("{d} ({count} words, at most {widest} ulps)");
+                jot(format!("{key}\t3\tnear\t{d}"));
+                near.push((key.clone(), d))
+            }
+            Some(d) => {
+                let d = format!("{d} ({count} words)");
+                jot(format!("{key}\t3\tdisagree\t{d}"));
+                disagree.push((key.clone(), d))
+            }
+        }
+    }
+    let compared = agree.len() + near.len() + disagree.len();
+    eprintln!("mesh compare over {} scene mesh programs: lift {lifted}, compile as compute {compiled}, runs to its end {ran}, compared {compared}, agrees {}, within {ULPS} ulps {}, disagrees {}", keys.len(), agree.len(), near.len(), disagree.len());
+    for (k, d) in &near {
+        eprintln!("  within {ULPS} ulps {k}: {d}");
+    }
+    for (k, d) in &disagree {
+        eprintln!("  disagrees {k}: {d}");
+    }
+    let mut v: Vec<_> = unchecked.iter().collect();
+    v.sort_by_key(|(_, k)| std::cmp::Reverse(k.len()));
+    for (r, k) in v.iter().take(25) {
+        eprintln!("  {:5}  not checkable: {r}  (e.g. {})", k.len(), k[0]);
+    }
+}
+
+/// The mesh sweep's parent: runs the child (this test with VICTORY_MESH_JOURNAL) until it ends
+/// cleanly, a key the child died on journaled "WARP crashed the process", then tallies.
+fn mesh_parent(total: usize, ulps: u32) {
+    let j = std::env::temp_dir().join(format!("victory-mesh-journal-{}.tsv", std::process::id()));
+    let _ = std::fs::remove_file(&j);
+    for _ in 0..200 {
+        let st = std::process::Command::new(std::env::current_exe().unwrap()).args(["the_scene_sets_mesh_programs_agree_on_warp", "--exact", "--nocapture", "--test-threads=1"]).env("VICTORY_MESH_JOURNAL", &j).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap();
+        if st.success() {
+            break;
+        }
+        let text = std::fs::read_to_string(&j).unwrap_or_default();
+        let Some(last) = text.lines().last().filter(|l| l.ends_with("\tstarted")) else { panic!("the mesh sweep's child failed ({st}) outside a WARP run") };
+        let key = last.split('\t').next().unwrap().to_string();
+        let mut f = std::fs::OpenOptions::new().append(true).open(&j).unwrap();
+        use std::io::Write;
+        writeln!(f, "{key}\t3\tno\tWARP crashed the process ({st})").unwrap();
+    }
+    let text = std::fs::read_to_string(&j).unwrap();
+    let rows: Vec<Vec<&str>> = text.lines().map(|l| l.split('\t').collect::<Vec<_>>()).filter(|r| r.len() == 4).collect();
+    let at_least = |n: &str| rows.iter().filter(|r| r[1] >= n).count();
+    let of = |v: &str| rows.iter().filter(|r| r[2] == v).collect::<Vec<_>>();
+    let (agree, near, disagree) = (of("agree"), of("near"), of("disagree"));
+    eprintln!("mesh compare over {total} scene mesh programs: lift {}, compile as compute {}, runs to its end {}, compared {}, agrees {}, within {ulps} ulps {}, disagrees {}", at_least("1"), at_least("2"), at_least("3") , agree.len() + near.len() + disagree.len(), agree.len(), near.len(), disagree.len());
+    for r in &near {
+        eprintln!("  within {ulps} ulps {}: {}", r[0], r[3]);
+    }
+    for r in &disagree {
+        eprintln!("  disagrees {}: {}", r[0], r[3]);
+    }
+    let mut why: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for r in of("no") {
+        why.entry(r[3].to_string()).or_default().push(r[0]);
+    }
+    let mut v: Vec<_> = why.iter().collect();
+    v.sort_by_key(|(_, k)| std::cmp::Reverse(k.len()));
+    for (r, k) in v.iter().take(25) {
+        eprintln!("  {:5}  not checkable: {r}  (e.g. {})", k.len(), k[0]);
+    }
+    if let Ok(out) = std::env::var("VICTORY_MESH_JOURNAL_OUT") {
+        std::fs::copy(&j, out).unwrap();
+    }
 }
