@@ -477,14 +477,16 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let sdesc = [0x2b0u64, stream.as_ptr() as u64];
     let mut lacking_pipe: P = std::ptr::null_mut();
     assert!(call!(dev, 86, fn(*const [u64; 2], *const GUID, *mut P) -> HRESULT, &sdesc, &NO_IID, &mut lacking_pipe).is_ok());
-    // Made on a worker (later.rs): the game's object is back at once, made a moment later.
-    let t = std::time::Instant::now();
-    while pre(lacking_pipe).pending.load(Acquire) {
-        assert!(t.elapsed().as_secs() < 30, "a pipeline still being made after 30 s");
-        std::thread::yield_now();
-    }
-    assert!(real_of(lacking_pipe).is_null() && pre(lacking_pipe).lacks.get().is_some());
-    assert_eq!(programs::MISSING_PIPELINES.get(), 1);
+    // Recorded (later.rs): the game's object is back at once, made only at its first bind.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(pre(lacking_pipe).pending.load(Acquire), "not made before a list binds it");
+    assert_eq!(programs::MISSING_PIPELINES.get(), 0);
+    // The same description released unbound: never made.
+    let mut unbound: P = std::ptr::null_mut();
+    let forgotten = later::FORGOTTEN.get();
+    assert!(call!(dev, 86, fn(*const [u64; 2], *const GUID, *mut P) -> HRESULT, &sdesc, &NO_IID, &mut unbound).is_ok());
+    assert_eq!(call!(unbound, 2, fn() -> u32,), 0, "released: no hold left");
+    assert_eq!(later::FORGOTTEN.get(), forgotten + 1);
 
     let mut stamp = Box::new(0u64);
     let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
@@ -499,6 +501,19 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     for frame in 1..=2u64 {
         assert!(call!(alloc, 8, fn() -> HRESULT,).is_ok());
         assert!(call!(list, 10, fn(P, P) -> HRESULT, alloc, std::ptr::null_mut()).is_ok());
+        if frame == 1 {
+            // Its first bind (slot 25): made on a worker, at the front.
+            call!(list, 25, fn(P), lacking_pipe);
+            call!(list, 25, fn(P), std::ptr::null_mut());
+            let t = std::time::Instant::now();
+            while pre(lacking_pipe).pending.load(Acquire) {
+                assert!(t.elapsed().as_secs() < 30, "a pipeline still being made 30 s after its bind");
+                std::thread::yield_now();
+            }
+            assert!(real_of(lacking_pipe).is_null() && pre(lacking_pipe).lacks.get().is_some());
+            assert_eq!(programs::MISSING_PIPELINES.get(), 1, "the unbound one was never made");
+            assert_eq!(MADE_AT_BIND.get(), 1);
+        }
         if frame == 2 {
             call!(list, 34, fn(P), root_table);
             call!(list, 36, fn(u32, u64), 0, ring as u64);

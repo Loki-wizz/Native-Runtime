@@ -738,6 +738,10 @@ struct Pre {
     targets: Mutex<Vec<Target>>,
     /// Pipelines: being made on a worker (later.rs).
     pending: AtomicBool,
+    /// Pipelines: the game's description's key (pipelib::game_*_key; 0: none).
+    game_key: OnceLock<u128>,
+    /// Pipelines: a list has bound it this run.
+    bound: AtomicBool,
     /// Lists: the plain real pipeline on the PC list (a pipeline made late is set at its draw).
     pc_pipeline: AtomicPtr<c_void>,
     /// Lists in engine runs: the title's root arguments, kept for the draws (engine.rs).
@@ -1274,6 +1278,16 @@ unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
 unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     let o = this as *mut Obj;
     let n = unsafe { (*o).refs.fetch_sub(1, AcqRel) } - 1;
+    // Only the workers' hold left on a pipeline not made yet: the game is done with it unbound,
+    // and it is never made (a worker that took it already releases it when made).
+    if n == 1 && unsafe { (*o).kind } == Kind::Pipeline && pre(this).pending.load(Acquire) && later::on() {
+        if let Some(work) = later::forget(this as usize) {
+            drop(work);
+            if pre(this).pending.swap(false, AcqRel) {
+                return unsafe { release(this) };
+            }
+        }
+    }
     if n == 0 {
         unsafe {
             // The real object (and a split resource's parts) outlive every list recorded so far:
@@ -1487,7 +1501,8 @@ unsafe extern "system" fn dev_create_list_console(this: *mut c_void, desc: *cons
     unsafe {
         let dev = typed::<ID3D12Device>(this);
         let a = typed::<ID3D12CommandAllocator>(alloc);
-        let p = (!pipeline.is_null()).then(|| typed::<ID3D12PipelineState>(pipeline));
+        // A pipeline still being made: none yet on the PC list (set at the first draw, `ready`).
+        let p = (!real_of(pipeline).is_null()).then(|| typed::<ID3D12PipelineState>(pipeline));
         let r: windows::core::Result<ID3D12GraphicsCommandList> = dev.CreateCommandList(0, pcrange::list_type(D3D12_COMMAND_LIST_TYPE(w[0] as i32)), a, p);
         let hr = give(Kind::List, r, out, "a command list");
         if hr.is_ok() {
@@ -1497,6 +1512,11 @@ unsafe extern "system" fn dev_create_list_console(this: *mut c_void, desc: *cons
             }
             opened(*out);
             set_heaps(*out);
+            if !pipeline.is_null() {
+                first_bind(pipeline);
+                pre(*out).pipeline.store(pipeline, Relaxed);
+                pre(*out).pc_pipeline.store(real_of(pipeline), Relaxed);
+            }
         }
         hr
     }
@@ -3118,7 +3138,7 @@ unsafe extern "system" fn dev_create_pipeline(this: *mut c_void, desc: *const [u
         let o = later_pipeline();
         *pre(o).rt_formats.lock().unwrap() = formats;
         let at = o as usize;
-        later::push(at, Box::new(move || {
+        later_or_at_bind(o, pipelib::game_graphics_key(stream, key), Box::new(move || {
             let _keep = keep;
             let r = programs::make(&dev, owned.bytes(), root_raw(&_keep), key);
             pipeline_made(at as *mut c_void, r);
@@ -3140,6 +3160,38 @@ fn later_pipeline() -> *mut c_void {
     pre(o as *mut c_void).pending.store(true, Release);
     unsafe { (*o).refs.fetch_add(1, AcqRel) };
     o as *mut c_void
+}
+
+static AHEAD: host::Counter = host::Counter::new("gfx: pipelines made ahead (an earlier run bound their description)");
+static MADE_AT_BIND: host::Counter = host::Counter::new("gfx: pipelines made at their first bind (moved to the front of the workers)");
+static BOUND_MADE: host::Counter = host::Counter::new("gfx: pipelines first bound already made (made ahead)");
+
+/// A pipeline the workers make (`o`, its description's key `k`): ahead if an earlier run bound
+/// the description, else at its first bind (`first_bind`).
+fn later_or_at_bind(o: *mut c_void, k: u128, work: Box<dyn FnOnce() + Send>) {
+    let _ = pre(o).game_key.set(k);
+    if pipelib::bound_before(k) {
+        AHEAD.hit();
+        later::push(o as usize, work);
+    } else {
+        later::park(o as usize, work);
+    }
+}
+
+/// A list binds pipeline `p` (slot 86 SetPipelineState, a list's reset or creation): its first
+/// bind this run is recorded for the next run, and one not made yet goes to the workers' front.
+fn first_bind(p: *mut c_void) {
+    if p.is_null() || kind_of(p) != Some(Kind::Pipeline) || pre(p).bound.swap(true, Relaxed) {
+        return;
+    }
+    if let Some(&k) = pre(p).game_key.get() {
+        pipelib::bound_now(k);
+    }
+    if pre(p).pending.load(Acquire) && later::urge(p as usize) {
+        MADE_AT_BIND.hit();
+    } else {
+        BOUND_MADE.hit();
+    }
 }
 
 fn root_raw(r: &Option<ID3D12RootSignature>) -> *mut c_void {
@@ -3363,10 +3415,11 @@ unsafe extern "system" fn dev_create_compute(this: *mut c_void, desc: *const D3D
     let dev = unsafe { typed::<ID3D12Device>(this) }.clone();
     let key = root_key(root_obj);
     if later::on() {
+        let k = pipelib::game_compute_key(cs, key);
         let cs = cs.to_vec();
         let o = later_pipeline();
         let at = o as usize;
-        later::push(at, Box::new(move || {
+        later_or_at_bind(o, k, Box::new(move || {
             let r = programs::make_compute(&dev, &cs, real_root, key);
             pipeline_made(at as *mut c_void, r);
         }));
@@ -4637,6 +4690,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     // A reset ends the last recording: submitted (its holds went to the queue) or discarded.
     p.held.lock().unwrap().clear();
     p.compute_root.store(std::ptr::null_mut(), Relaxed);
+    first_bind(pipeline);
     p.pipeline.store(pipeline, Relaxed);
     p.pc_pipeline.store(real_of(pipeline), Relaxed);
     {
@@ -5564,6 +5618,7 @@ unsafe extern "system" fn list_stencil_ref(this: *mut c_void, s: u32) {
 }
 unsafe extern "system" fn list_set_pipeline(this: *mut c_void, p: *mut c_void) {
     let _ours = crate::ours_at(86, "list_set_pipeline");
+    first_bind(p);
     pre(this).pipeline.store(p, Relaxed);
     pre(this).fade_on.store(false, Relaxed);
     pre(this).variant.store(std::ptr::null_mut(), Relaxed);

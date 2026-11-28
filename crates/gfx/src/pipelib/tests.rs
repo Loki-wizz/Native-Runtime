@@ -248,3 +248,40 @@ fn recorded_descriptions_read_back_for_the_prebuild() {
     assert_eq!(rows[1].root_key, 0xcc);
     assert_eq!((stage_place("VS"), stage_place("GS"), stage_place("CS")), (Some(0x10), Some(0x70), None));
 }
+
+#[test]
+fn a_games_description_key_names_its_containers_not_their_addresses() {
+    // Two containers with digests, and the same bytes again elsewhere.
+    let c = |tag: u8| {
+        let mut v = b"DXBC".to_vec();
+        v.extend([tag; 16]);
+        v.extend([0u8; 40]);
+        v
+    };
+    let (vs, ps) = (c(1), c(2));
+    let (vs2, ps2) = (vs.clone(), ps.clone());
+    let name = CString::new("POSITION").unwrap();
+    let name2 = CString::new("POSITION").unwrap();
+    let (e, e2) = (element(&name), element(&name2));
+    let raw = |vs: &[u8], ps: &[u8], e: &[u8]| {
+        let mut s = vec![0u8; 0x2b0];
+        let mut put = |o: usize, v: u64| s[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        put(0x08, 0x1234);
+        put(0x18, vs.as_ptr() as u64);
+        put(0x20, vs.len() as u64);
+        put(0x30, ps.as_ptr() as u64);
+        put(0x38, ps.len() as u64);
+        put(0x268, e.as_ptr() as u64);
+        s[0x270] = 1;
+        s
+    };
+    let k = game_graphics_key(&raw(&vs, &ps, &e), 7);
+    assert_eq!(k, game_graphics_key(&raw(&vs2, &ps2, &e2), 7), "pointers moved: the same key");
+    assert_ne!(k, game_graphics_key(&raw(&vs, &ps, &e), 8), "another root");
+    assert_ne!(k, game_graphics_key(&raw(&ps, &vs, &e), 7), "programs swapped");
+    assert_ne!(game_compute_key(&vs, 7), game_compute_key(&ps, 7));
+    assert_eq!(game_compute_key(&vs, 7), game_compute_key(&vs2, 7));
+    // A first bind is written for the next run.
+    bound_now(k);
+    assert!(bound(|b| b.all.contains(&k) && !b.before.contains(&k)), "kept for bound.tsv, not made ahead this run");
+}
