@@ -376,6 +376,7 @@ thread_local! {
     static LAST_ENGINE: std::cell::Cell<Option<(ID3D12RootSignature, std::sync::Arc<crate::engine::Layout>)>> = const { std::cell::Cell::new(None) };
     static LAST_FADE: std::cell::Cell<Option<std::sync::Arc<crate::engine::Fade>>> = const { std::cell::Cell::new(None) };
     static LAST_THREADS: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0; 3]) };
+    static LAST_BOUNDED: std::cell::Cell<Option<std::sync::Arc<crate::engine::Bounded>>> = const { std::cell::Cell::new(None) };
     static LAST_VARIANTS: std::cell::Cell<Option<std::sync::Arc<crate::engine::Variants>>> = const { std::cell::Cell::new(None) };
     static LAST_PROGRAMS: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
     static LAST_FP16: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -392,6 +393,11 @@ pub(crate) fn take_programs() -> Option<String> {
 
 pub(crate) fn take_variants() -> Option<std::sync::Arc<crate::engine::Variants>> {
     LAST_VARIANTS.take()
+}
+
+/// The made compute pipeline's bounded (.tc) form, if its program has one.
+pub(crate) fn take_bounded() -> Option<std::sync::Arc<crate::engine::Bounded>> {
+    LAST_BOUNDED.take()
 }
 
 /// The made compute pipeline's group size ([0; 3]: none known).
@@ -556,6 +562,7 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
                     crate::cbwatch::made(p.as_raw() as usize, &hex(&h), &layout);
                 }
                 LAST_ENGINE.set(Some((root, layout)));
+                LAST_BOUNDED.set(crate::engine::Bounded::of(cs));
                 LAST_PROGRAMS.set(Some(format!("CS {} ({} bytes)", hex(&entry[0].1), cs.len())));
                 Ok(p)
             }

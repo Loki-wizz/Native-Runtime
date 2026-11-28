@@ -715,6 +715,76 @@ pub(crate) fn compute(dev: &ID3D12Device, cs: &[u8]) -> Result<(ID3D12RootSignat
     Ok((root, layout, p.dxil.clone()))
 }
 
+static BOUNDED_FORMS: host::Counter = host::Counter::new("gfx: bounded (.tc) forms of compute pipelines made (DispatchX in threads with a partial last group)");
+static BOUNDED_REFUSED: host::Counter = host::Counter::new("gfx: bounded (.tc) forms refused (those dispatches run their last group whole)");
+
+/// Lane D's bounded form of a compute program (`<key>.tc.dxil` and `.tc.bind`: the DispatchX
+/// thread counts as user data, `Other(271)`, and threads past them do nothing, as the console
+/// masks them): made at its first partial dispatch, on a worker.
+pub(crate) struct Bounded {
+    dxil: Arc<[u8]>,
+    bind: Bind,
+    made: OnceLock<Option<(ID3D12PipelineState, ID3D12RootSignature, Arc<Layout>)>>,
+    queued: std::sync::atomic::AtomicBool,
+}
+unsafe impl Send for Bounded {}
+unsafe impl Sync for Bounded {}
+
+impl Bounded {
+    /// The bounded form of `cs`'s engine program, if lane D made one.
+    pub(crate) fn of(cs: &[u8]) -> Option<Arc<Bounded>> {
+        let key = shader::overrides::digest(cs)?;
+        let d = dir().join("dxil");
+        let dxil = std::fs::read(d.join(format!("{key}.tc.dxil"))).ok()?;
+        let bind = parse(&std::fs::read_to_string(d.join(format!("{key}.tc.bind"))).ok()?).ok()?;
+        Some(Arc::new(Bounded { dxil: dxil.into(), bind, made: OnceLock::new(), queued: Default::default() }))
+    }
+    /// Its pipeline, root and layout (None: refused, or not made yet: queued at the first ask).
+    pub(crate) fn pipeline(self: &Arc<Self>) -> Option<&(ID3D12PipelineState, ID3D12RootSignature, Arc<Layout>)> {
+        if let Some(p) = self.made.get() {
+            return p.as_ref();
+        }
+        if crate::later::on() {
+            if !self.queued.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let b = self.clone();
+                crate::later::push(Arc::as_ptr(self) as usize, Box::new(move || {
+                    b.make();
+                }));
+            }
+            crate::later::urge(Arc::as_ptr(self) as usize);
+            return None;
+        }
+        self.make()
+    }
+    fn make(&self) -> Option<&(ID3D12PipelineState, ID3D12RootSignature, Arc<Layout>)> {
+        self.made.get_or_init(|| {
+            let dev = crate::device()?;
+            let made = root_signature(&dev, &[(D3D12_SHADER_VISIBILITY_ALL, &self.bind)]).and_then(|(root, layout)| {
+                let d = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: self.dxil.as_ptr() as *const _, BytecodeLength: self.dxil.len() },
+                    ..Default::default()
+                };
+                let r = crate::errors_expected(|| crate::pipelib::compute(&d, &self.dxil, |d| unsafe { dev.CreateComputePipelineState::<ID3D12PipelineState>(d) }));
+                let _ = std::mem::ManuallyDrop::into_inner(d.pRootSignature);
+                r.map(|p| (p, root, layout)).map_err(|e| e.to_string())
+            });
+            match made {
+                Ok(m) => {
+                    BOUNDED_FORMS.hit();
+                    Some(m)
+                }
+                Err(e) => {
+                    if BOUNDED_REFUSED.hit() <= 4 {
+                        host::log!("gfx: a bounded compute form refused: {e}");
+                    }
+                    None
+                }
+            }
+        }).as_ref()
+    }
+}
+
 /// Whether the console exports a colour target of this title format as FP16_ABGR (lane X's
 /// export-format table, X-692: the class never depends on blend or alpha to coverage).
 pub(crate) fn fp16_export(f: u32) -> bool {
@@ -842,6 +912,8 @@ pub(crate) struct ListState {
     pub program: u32,
     /// The thread counts of the DispatchX being made (UserKind::DispatchThreads; all MAX: none).
     pub threads: [u32; 3],
+    /// The DispatchX being made runs the pipeline's bounded form (`Bounded`).
+    pub bounded: bool,
 }
 
 impl ListState {
