@@ -44,6 +44,7 @@ static KIT: Mutex<Option<Kit>> = Mutex::new(None);
 /// Textures mapped by a lock that may write (mode not 1): written back at their unmap.
 static WRITING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static WRITE_BACKS: host::Counter = host::Counter::new("stream: write-backs of card-written textures the processor wrote through a map (console bytes onto the card at the unmap)");
+static UNKNOWN_LAYOUT: host::Counter = host::Counter::new("stream: read-backs and write-backs refused because gfx did not know the texture's layout");
 static WRITE_FAILED: host::Counter = host::Counter::new("stream: write-backs that failed (the card keeps its bytes)");
 
 /// gfx's hook: the texture at game address `at` (the real resource `res`, the game's
@@ -119,10 +120,22 @@ pub fn texture_unmapped(at: u64, res: &ID3D12Resource, game: &D3D12_RESOURCE_DES
     }
 }
 
+/// gfx hands `u32::MAX` when it does not know the texture's layout. A barrier from a guessed
+/// layout (COMMON) is an error on the card (gate5v: ERROR 1334 on a volume made UNORDERED_ACCESS),
+/// so the copy is refused by name instead.
+fn known(at_layout: u32) -> Result<(), String> {
+    if at_layout == u32::MAX {
+        UNKNOWN_LAYOUT.hit();
+        return Err("gfx does not know the texture's layout (not guessed as COMMON; no copy made)".into());
+    }
+    Ok(())
+}
+
 /// `console` (the whole texture in `game`'s console layout) converted to rows in an upload
 /// buffer and copied into every subresource of `res` on `queue`, from its layout and back;
 /// waited for.
 fn write_from(dev: &ID3D12Device, queue: &ID3D12CommandQueue, res: &ID3D12Resource, game: &D3D12_RESOURCE_DESC1, at_layout: u32, console: &[u8]) -> Result<(), String> {
+    known(at_layout)?;
     let e = |e: windows::core::Error| e.to_string();
     let pc = unsafe { res.GetDesc() };
     let subs = pc.MipLevels as u32 * if pc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { pc.DepthOrArraySize as u32 };
@@ -224,6 +237,7 @@ fn console_layout(d: &D3D12_RESOURCE_DESC1) -> u32 {
 /// into `console` (the whole texture in the console layout of `game`). Microseconds on the card
 /// and converting.
 fn read_into(dev: &ID3D12Device, queue: &ID3D12CommandQueue, res: &ID3D12Resource, game: &D3D12_RESOURCE_DESC1, at_layout: u32, console: &mut [u8]) -> Result<(u64, u64), String> {
+    known(at_layout)?;
     let e = |e: windows::core::Error| e.to_string();
     let t0 = Instant::now();
     let pc = unsafe { res.GetDesc() };
@@ -319,6 +333,13 @@ mod tests {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::Win32::Graphics::Dxgi::*;
+
+    #[test]
+    fn an_unknown_layout_is_refused_by_name() {
+        let r = known(u32::MAX).unwrap_err();
+        assert!(r.contains("does not know the texture's layout") && r.contains("not guessed as COMMON"), "{r}");
+        assert!(known(D3D12_BARRIER_LAYOUT_COMMON.0 as u32).is_ok());
+    }
 
     /// On WARP (no card, no game): an unordered-access texture with mips, filled from known rows,
     /// read back through `read_into` from the unordered layout, gives the console bytes
