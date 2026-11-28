@@ -2491,6 +2491,8 @@ fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
             flags &= !D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0;
         }
     }
+    // Alignment: the driver's (the console's 4 KiB and other modes are its own layouts').
+    let d = &D3D12_RESOURCE_DESC1 { Alignment: 0, ..*d };
     // Samples: at least one; the console's quality numbers are its own (the PC's standard 0).
     let samples = windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: d.SampleDesc.Count.max(1), Quality: 0 };
     D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(flags), Layout: pc_layout(d.Dimension, d.Layout), SampleDesc: samples, ..*d }
@@ -5144,6 +5146,9 @@ unsafe extern "system" fn list_set_pipeline(this: *mut c_void, p: *mut c_void) {
     }
 }
 /// Slot 26, ResourceBarrier: the barriers with their resources replaced by the real ones.
+static LEGACY_ALIASING: host::Counter = host::Counter::new("gfx: legacy aliasing barriers made for every resource (the PC refuses committed ones)");
+static LEGACY_SAME: host::Counter = host::Counter::new("gfx: legacy transitions left out (the same state once the PC's flags are applied)");
+
 unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D12_RESOURCE_BARRIER) -> u64 {
     let _ours = crate::ours();
     for k in 0..n as usize {
@@ -5180,9 +5185,33 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
         }
         w[1] = real_of(w[1] as *mut c_void) as usize;
         if aliasing {
-            w[2] = real_of(w[2] as *mut c_void) as usize;
+            // Most of ours are committed resources, which the PC refuses in an aliasing barrier
+            // (Close fails): the barrier for every resource instead.
+            LEGACY_ALIASING.hit();
+            (w[1], w[2]) = (0, 0);
+        }
+        let desc = (w[1] != 0 && !aliasing).then(|| unsafe { ID3D12Resource::from_raw_borrowed(&(w[1] as *mut c_void)) }.map(|r| unsafe { r.GetDesc() })).flatten();
+        if let Some(d) = desc.filter(|d| d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            let uav = w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_UAV.0 as u32;
+            if uav && d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+                // A depth texture's shader writes are its twin's; another without the flag
+                // takes none (the barrier for every resource).
+                w[1] = twin::of(w[1]).map_or(0, |t| t.as_raw() as usize);
+            } else if !uav {
+                let before = pcrange::legal_for((w[2] >> 32) as u32 as i32, d.Flags.0, false);
+                let after = pcrange::legal_for(w[3] as u32 as i32, d.Flags.0, false);
+                if before == after {
+                    LEGACY_SAME.hit();
+                    continue;
+                }
+                w[2] = w[2] & 0xffff_ffff | (before as u32 as usize) << 32;
+                w[3] = w[3] & !0xffff_ffff | after as u32 as usize;
+            }
         }
         raw.push(w);
+    }
+    if raw.is_empty() {
+        return 0;
     }
     unsafe {
         let (v, r) = pc::<List>(this);

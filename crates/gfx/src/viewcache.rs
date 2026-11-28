@@ -13,6 +13,7 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 const CHUNK: u32 = 1 << 16;
 
@@ -113,10 +114,46 @@ fn one_plane(res: *mut c_void) -> bool {
     unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() }).is_none_or(|d| d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && !crate::planar(d.Format))
 }
 
+static NO_FORMAT: host::Counter = host::Counter::new("gfx: texture views with no format, given the texture's");
+static OUT_OF_CLASS: host::Counter = host::Counter::new("gfx: texture views in a format outside the texture's cast class (counted: the PC may refuse them)");
+static DENIED: host::Counter = host::Counter::new("gfx: shader-resource views of a texture made to deny them (null)");
+
+/// A texture view's format as the PC takes it: none is the texture's own; a depth format read by
+/// a shader is its colour reading (R32_FLOAT, R16_UNORM, the depth plane of the two-plane ones);
+/// an sRGB one written by a shader is its linear twin (the PC writes no sRGB views). A format
+/// outside the texture's cast class is counted and named.
+fn texture_view_format(res: *mut c_void, f: DXGI_FORMAT, srv: bool) -> DXGI_FORMAT {
+    let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&res) }).map(|r| unsafe { r.GetDesc() }).filter(|r| r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) else { return f };
+    let f = match f.0 {
+        0 => {
+            NO_FORMAT.hit();
+            r.Format
+        }
+        40 if srv => DXGI_FORMAT(41),
+        55 if srv => DXGI_FORMAT(56),
+        20 if srv => DXGI_FORMAT(21),
+        45 if srv => DXGI_FORMAT(46),
+        29 if !srv => DXGI_FORMAT(28),
+        91 if !srv => DXGI_FORMAT(87),
+        93 if !srv => DXGI_FORMAT(88),
+        _ => f,
+    };
+    if f != r.Format && !crate::textures::castable_formats(r.Format, r.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0).contains(&f) && OUT_OF_CLASS.hit() <= 16 {
+        host::log!("gfx: a {} view in format {} of a texture in format {}", if srv { "shader-resource" } else { "unordered-access" }, f.0, r.Format.0);
+    }
+    f
+}
+
 /// A shader-resource view (None: the resource's default view).
 pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    // A texture made to deny shader reads (the console's hint) takes no view: a null one.
+    let denied = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.is_some_and(|r| unsafe { r.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0);
+    if denied {
+        DENIED.hit();
+    }
     let d = d.map(|d| {
-        let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: crate::packed_view(res, crate::pcrange::format(d.Format, "a shader-resource view")), ..*d };
+        let f = crate::packed_view(res, crate::pcrange::format(d.Format, "a shader-resource view"));
+        let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: if d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER { f } else { texture_view_format(res, f, true) }, ..*d };
         // A second plane asked of a texture with one (the console's stencil views: error 344).
         if one_plane(res) {
             unsafe {
@@ -133,6 +170,7 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
         crate::pcrange::buffer_view_flags(unsafe { v.Anonymous.Buffer }.Flags.0, "a shader-resource view");
     }
     let d = d.as_ref();
+    let res = if denied && d.is_some() { std::ptr::null_mut() } else { res };
     let key = (0, res as usize, 0, words(d));
     view(dev, key, res, std::ptr::null_mut(), dest, |at| unsafe {
         MAKING.set(Some((res as usize, "a shader-resource view", words(d))));
@@ -243,7 +281,8 @@ pub(crate) fn target_fits(res: *mut c_void, view: i32, depth: bool) -> bool {
 /// An unordered-access view (None: the resource's default view).
 pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let d = d.map(|d| {
-        let mut d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: crate::packed_view(res, crate::pcrange::format(d.Format, "an unordered-access view")), ..*d };
+        let f = crate::packed_view(res, crate::pcrange::format(d.Format, "an unordered-access view"));
+        let mut d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: if d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER { f } else { texture_view_format(res, f, false) }, ..*d };
         if one_plane(res) {
             unsafe {
                 if d.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D {
