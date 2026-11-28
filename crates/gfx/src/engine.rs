@@ -104,6 +104,9 @@ pub(crate) enum UserKind {
     /// The colour targets the console exports as FP16_ABGR, bit n for target n (the engine's
     /// 0x10e, lane D's X-680 round-toward-zero).
     Fp16Targets,
+    /// Lane D's USER_DISPATCH_THREADS (0x10f): `in_param` 0..2 the thread counts of a DispatchX
+    /// in threads (X-699), u32::MAX for any other dispatch (all run).
+    DispatchThreads,
 }
 
 /// A program's `.bind`.
@@ -150,6 +153,7 @@ pub(crate) fn parse(text: &str) -> Result<Bind, String> {
                     Some("Other(268)") => UserKind::QuadMask { high: false },
                     Some("Other(269)") => UserKind::QuadMask { high: true },
                     Some("Other(270)") => UserKind::Fp16Targets,
+                    Some("Other(271)") => UserKind::DispatchThreads,
                     Some("Other(256)") => UserKind::MemoryBase,
                     other => return Err(format!("user data of kind {other:?}")),
                 };
@@ -836,6 +840,8 @@ pub(crate) struct ListState {
     pub memory: Option<(u64, u64, u32)>,
     /// The pipeline's number, the tag title-memory faults carry (k=2, under 2^30).
     pub program: u32,
+    /// The thread counts of the DispatchX being made (UserKind::DispatchThreads; all MAX: none).
+    pub threads: [u32; 3],
 }
 
 impl ListState {
@@ -933,6 +939,7 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
                 UserKind::GroupBase => st.group_base,
                 UserKind::QuadMask { high } => if high { (st.quad_mask >> 32) as u32 } else { st.quad_mask as u32 },
                 UserKind::Fp16Targets => st.fp16,
+                UserKind::DispatchThreads => st.threads.get(u.in_param as usize).copied().unwrap_or(u32::MAX),
                 UserKind::MemoryBase => match u.in_param {
                     0 => crate::memdir::BASE,
                     1 => st.memory.map_or(0, |m| m.2),

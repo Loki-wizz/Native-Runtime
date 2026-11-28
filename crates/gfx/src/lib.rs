@@ -5021,12 +5021,21 @@ unsafe extern "system" fn list_dispatch_x(this: *mut c_void, x: u32, y: u32, z: 
             host::stop!("gfx: a DispatchX in threads on a pipeline whose group size gfx does not know");
         }
         THREAD_DISPATCHES.hit();
+        // Lane D's ask: how many programs need the bounded (.tc) form at all.
+        if (x % size[0] != 0 || y % size[1] != 0 || z % size[2] != 0) && PARTIAL_GROUPS.hit() <= 32 {
+            host::log!("gfx: DispatchX of {x}x{y}x{z} threads, group {size:?}: a partial last group (pipeline {} [{}])", pre(p).number.load(Relaxed), pre(p).programs.get().map_or("", |s| s.as_str()));
+        }
         let g = |n: u32, s: u32| n.div_ceil(s);
-        return unsafe { list_dispatch(this, g(x, size[0]), g(y, size[1]), g(z, size[2])) };
+        // The counts for lane D's bounded programs (UserKind::DispatchThreads), this dispatch only.
+        pre(this).ceng.lock().unwrap().threads = [x, y, z];
+        unsafe { list_dispatch(this, g(x, size[0]), g(y, size[1]), g(z, size[2])) };
+        pre(this).ceng.lock().unwrap().threads = [u32::MAX; 3];
+        return;
     }
     unsafe { list_dispatch(this, x, y, z) }
 }
 
+static PARTIAL_GROUPS: host::Counter = host::Counter::new("gfx: DispatchX calls in threads whose last group is partial (the console masks its extra threads; the PC runs them until lane D's bounded form is bound)");
 static THREAD_DISPATCHES: host::Counter = host::Counter::new("gfx: DispatchX calls in threads (flag 0x20), made groups of the program's size (the last group runs whole)");
 
 // exe: kit d3d12_xs.h (ID3D12GraphicsCommandList6::DispatchMesh)

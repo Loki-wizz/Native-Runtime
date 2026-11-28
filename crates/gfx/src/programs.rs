@@ -537,6 +537,7 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
                     crate::cbwatch::made(p.as_raw() as usize, &hex(&h), &layout);
                 }
                 LAST_ENGINE.set(Some((root, layout)));
+                LAST_PROGRAMS.set(Some(format!("CS {} ({} bytes)", hex(&entry[0].1), cs.len())));
                 Ok(p)
             }
             Err(why) => {
