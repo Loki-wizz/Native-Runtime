@@ -230,7 +230,8 @@ fn live(g: &mut Option<Live>) -> Option<&mut Live> {
                     if crate::card::window_on() {
                         if let Err(e) = c.make_window(l.gpu, l.window) {
                             host::log!("stream: the window buffer refused: {e}");
-                            host::stop!("stream: the streaming window's card buffer could not be made (VICTORY_WINDOW_BUFFER=0 keeps a copy per range)");
+                            // Goes on with a card copy per range, as VICTORY_WINDOW_BUFFER=0.
+                            host::stop!("stream: the streaming window's card buffer could not be made (VICTORY_WINDOW_BUFFER=0 keeps a copy per range)", ());
                         }
                     }
                     l.pool.refill(&at, &mut c);

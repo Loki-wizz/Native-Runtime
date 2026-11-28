@@ -555,7 +555,6 @@ pub fn chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> Option<(Ve
 /// A volume's tail in a 4 KiB thick block (the kit XG's offsets, lane E's oracle test): its
 /// k-th level (k = 0 the largest) at byte `TAIL_SLOT_3D[TAIL_ROOM_3D - 1 - k]` of the block.
 const TAIL_SLOT_3D: [usize; 5] = [0, 256, 512, 768, 2048];
-const TAIL_ROOM_3D: usize = 5;
 /// The same in a 64 KiB thick block (kit XG: a BC1 64x32x16 volume's seven levels at 0x8000,
 /// 0x4000, 0x1000, 0xa00, 0x900, 0x800, 0x300; the lowest three slots inferred from the 4 KiB
 /// block's).

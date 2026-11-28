@@ -58,8 +58,9 @@ struct Computer {
 
 macro_rules! slot_stop {
     ($name:literal) => {{
+        // Goes on as E_NOTIMPL (a slot of the interface no call of the game's has reached).
         extern "system" fn f() -> Hr {
-            host::stop!($name)
+            host::stop!($name, 0x8000_4001u32 as Hr)
         }
         f as *const c_void
     }};
@@ -107,10 +108,19 @@ pub extern "system" fn create_texture_computer(d: *const c_void, out: *mut *mut 
         return E_INVALIDARG;
     }
     let d = unsafe { desc(d) };
-    let Some(shape) = shape(&d) else {
-        NOT_READ.hit();
-        host::log!("xg: computer for dim {} {}x{}x{} levels {} format {} layout {:#x} samples {}: not read", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0, d.SampleDesc.Count);
-        host::stop!("xg: a texture computer for a description whose layout is not read");
+    let shape = match shape(&d) {
+        Some(s) => s,
+        None => {
+            NOT_READ.hit();
+            host::log!("xg: computer for dim {} {}x{}x{} levels {} format {} layout {:#x} samples {}: not read", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0, d.SampleDesc.Count);
+            // Goes on answering as the linear layout of the same texture (its sizes and offsets
+            // are wrong for the console's mode, so its bytes show wrong): named in the ledger.
+            let linear = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT(0x100), SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..d };
+            let Some(s) = host::stop!("xg: a texture computer for a description whose layout is not read", shape(&linear)) else {
+                return E_INVALIDARG;
+            };
+            s
+        }
     };
     COMPUTERS.hit();
     let c = Box::new(Computer { vtbl: &vtbl().0, refs: AtomicU32::new(1), shape, format: d.Format.0 as u32 });
@@ -296,7 +306,7 @@ extern "system" fn copy_into(p: *mut c_void, base: *mut u8, plane: u32, sub: u32
     let c = unsafe { this(p) };
     let Some((level, off)) = place(&c.shape, sub).filter(|_| plane == 0) else {
         host::log!("xg: copy of plane {plane} subresource {sub} into a texture of {} levels x {} slices", c.shape.mips, c.shape.arrays);
-        host::stop!("xg: a copy into a plane or subresource the texture does not have");
+        return host::stop!("xg: a copy into a plane or subresource the texture does not have", E_INVALIDARG);
     };
     // ponytail: the console bytes are still written into the game's memory, since a texture
     // whose view comes later, or a processor map of it, converts from them; drop the write once
@@ -318,11 +328,11 @@ extern "system" fn copy_level(p: *mut c_void, dst: *mut u8, plane: u32, sub: u32
     let c = unsafe { this(p) };
     let Some((level, off)) = place(&c.shape, sub).filter(|_| plane == 0) else {
         host::log!("xg: read of plane {plane} subresource {sub} from a texture of {} levels x {} slices", c.shape.mips, c.shape.arrays);
-        host::stop!("xg: a read of a plane or subresource the texture does not have");
+        return host::stop!("xg: a read of a plane or subresource the texture does not have", E_INVALIDARG);
     };
     if sample != 0 {
         host::log!("xg: read of subresource {sub} sample {sample}");
-        host::stop!("xg: a read of one sample of a multisampled texture (not read yet)");
+        return host::stop!("xg: a read of one sample of a multisampled texture (not read yet)", E_NOTIMPL);
     }
     let s = &c.shape;
     let l = &level_of(s, level);
@@ -348,7 +358,7 @@ extern "system" fn tiling(p: *mut c_void, total: *mut u32, packed: *mut D3D12_PA
     let pat = s.pattern;
     if pat.block_bytes() != 64 << 10 {
         host::log!("xg: tiling asked of a texture with {}-byte blocks", pat.block_bytes());
-        host::stop!("xg: a tiling of a texture whose blocks are not 64 KiB");
+        return host::stop!("xg: a tiling of a texture whose blocks are not 64 KiB", E_INVALIDARG);
     }
     TILINGS.hit();
     let tiles = |bytes: usize| (bytes >> 16) as u32;
