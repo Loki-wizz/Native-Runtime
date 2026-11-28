@@ -98,6 +98,9 @@ pub(crate) enum UserKind {
     /// The list's screen-door mask (slot 142; the engine's quad mask, 0x10c low dword, 0x10d
     /// high), read by the fade form of a pixel program.
     QuadMask { high: bool },
+    /// The colour targets the console exports as FP16_ABGR, bit n for target n (the engine's
+    /// 0x10e, lane D's X-680 round-toward-zero).
+    Fp16Targets,
 }
 
 /// A program's `.bind`.
@@ -139,6 +142,7 @@ pub(crate) fn parse(text: &str) -> Result<Bind, String> {
                     Some("Other(258)") => UserKind::ViewAddress { high: true },
                     Some("Other(268)") => UserKind::QuadMask { high: false },
                     Some("Other(269)") => UserKind::QuadMask { high: true },
+                    Some("Other(270)") => UserKind::Fp16Targets,
                     // ponytail: 0x100, the host's copies of title memory by address (the ray
                     // tracing structure builder's programs: a directory at t254 and copies in the
                     // heap): not made; those pipelines are refused by name.
@@ -690,6 +694,9 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
                 UserKind::Constants => st.consts.get(&(u.param as u32)).and_then(|c| c.get(u.in_param as usize)).copied().unwrap_or(0),
                 UserKind::GroupBase => st.group_base,
                 UserKind::QuadMask { high } => if high { (st.quad_mask >> 32) as u32 } else { st.quad_mask as u32 },
+                // ponytail: 0 (every target exported as the PC rounds, today's picture) until lane
+                // X's console format -> export variant table names the FP16 ones.
+                UserKind::Fp16Targets => 0,
                 UserKind::ViewAddress { high } => {
                     let a = table().map_or(0, |h| crate::views::address(h as usize + u.in_param as usize * 4));
                     if high { (a >> 32) as u32 } else { a as u32 }
