@@ -204,7 +204,7 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
     // three-vertex rect into a four-vertex strip.
     match crate::pcrange::stream(&mut s, &elems.iter().map(|e| e.2).collect::<Vec<_>>()) {
         Ok(false) => {}
-        Ok(true) => match vs_key.as_deref().and_then(rect_gs) {
+        Ok(true) => match vs_key.as_deref().and_then(shader::cache::rect_gs) {
             Some(gs) => {
                 s[0x78..0x80].copy_from_slice(&(gs.as_ptr() as u64).to_le_bytes());
                 s[0x80..0x88].copy_from_slice(&(gs.len() as u64).to_le_bytes());
@@ -252,27 +252,6 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
 
 static RECT_GS: host::Counter = host::Counter::new("gfx: rect-list pipelines given their geometry program (the 4th corner)");
 static RECT_NO_GS: host::Counter = host::Counter::new("gfx: rect-list pipelines with no geometry program (one triangle per rect)");
-
-/// Lane D's rect-list geometry program for a vertex program (`shader-tool rectgs`: rectgs.tsv
-/// maps the vertex program's key to the geometry program's, rectgs\<key>.dxil).
-fn rect_gs(vs_key: &str) -> Option<std::sync::Arc<[u8]>> {
-    use std::collections::HashMap;
-    static MAP: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
-    static DXIL: Mutex<Option<HashMap<String, std::sync::Arc<[u8]>>>> = Mutex::new(None);
-    let dir = host::paths::cache_dir().join("shader");
-    let map = MAP.get_or_init(|| {
-        std::fs::read_to_string(dir.join("rectgs.tsv")).unwrap_or_default().lines().filter_map(|l| l.split_once(char::from(9))).map(|(v, g)| (v.to_string(), g.to_string())).collect()
-    });
-    let gs = map.get(vs_key)?;
-    let mut c = DXIL.lock().unwrap();
-    let c = c.get_or_insert_with(HashMap::new);
-    if let Some(d) = c.get(gs) {
-        return Some(d.clone());
-    }
-    let d: std::sync::Arc<[u8]> = std::fs::read(dir.join("rectgs").join(format!("{gs}.dxil"))).ok()?.into();
-    c.insert(gs.clone(), d.clone());
-    Some(d)
-}
 
 thread_local! {
     static LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
