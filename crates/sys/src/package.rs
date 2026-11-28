@@ -122,6 +122,13 @@ pub(crate) unsafe extern "system" fn mount_path(_this: usize, _m: usize, size: u
     S_OK
 }
 
+// Slot 34 (package identifier) -> bool: false sends the game straight to its finished path (100%).
+// The GDK's order puts XPackageUninstallPackage here: nothing is uninstalled (exe: read by lane B,
+// to be validated (B-11)).
+pub(crate) unsafe extern "system" fn uninstall_package(_this: usize, _id: *const i8) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
