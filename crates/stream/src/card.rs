@@ -90,7 +90,7 @@ pub struct D3dCard {
     uploads: Runs,
     upload_chunks: Vec<(ID3D12Resource, usize)>,
     /// Runs given back once the copy queue passes a value: (value, tiles or uploads, run).
-    retire: VecDeque<(u64, bool, Run)>,
+    retire: VecDeque<(u64, gfx::CardMark, bool, Run)>,
 }
 
 /// A run of a `Runs`: (chunk, start, length).
@@ -400,8 +400,8 @@ impl D3dCard {
     /// Runs of tiles and staging whose last use the copy queue has passed go back.
     fn reclaim(&mut self) {
         let done = unsafe { self.fence.GetCompletedValue() };
-        while self.retire.front().is_some_and(|r| r.0 <= done) {
-            let (_, tile, (c, s, n)) = self.retire.pop_front().unwrap();
+        while self.retire.front().is_some_and(|r| r.0 <= done && r.1.passed()) {
+            let (_, _, tile, (c, s, n)) = self.retire.pop_front().unwrap();
             if tile {
                 self.tiles.give(c, s, n);
             } else {
@@ -410,10 +410,18 @@ impl D3dCard {
         }
     }
 
-    /// A run given back once the next submission has passed (the game may still read tiles
-    /// through lists in flight; a staging run's copy is the one just submitted).
+    /// A run given back once the copy queue's next submission has passed (a staging run's copy
+    /// is the one just submitted) and the card is past every list of the game's recorded so far
+    /// (it may still read the tiles through them).
     fn retire_run(&mut self, tile: bool, run: Run) {
-        self.retire.push_back((self.value + 1, tile, run));
+        self.retire.push_back((self.value + 1, gfx::card_mark(), tile, run));
+    }
+
+    /// A card resource of ours let go: kept to the copy queue's next fence (`dropped`) and until
+    /// every game list recorded so far has run (gfx's deferred release).
+    fn let_go(&mut self, r: ID3D12Resource) {
+        gfx::release_after_recorded(vec![r.clone()]);
+        self.dropped.push(r.into());
     }
 
     /// The pool's lock held: the objects queued send `ticket` needs, made (the card copy of a
@@ -645,7 +653,7 @@ impl D3dCard {
             host::stub!("stream: a streamed texture whose layout or format is not read (an empty card texture is its home)");
             if let Ok(t) = self.committed(&desc) {
                 mem::set_home(va as usize, 1, &t, 0);
-                self.dropped.push(t.into());
+                self.let_go(t);
             }
             return Vec::new();
         };
@@ -732,7 +740,7 @@ impl D3dCard {
             self.forgotten.push(id);
         }
         mem::clear_home(va as usize, t.len as usize);
-        self.dropped.push(t.res.into());
+        self.let_go(t.res);
         for run in t.heaps.into_values().chain(t.packed_heap) {
             self.retire_run(true, run);
         }
@@ -1136,8 +1144,8 @@ impl D3dCard {
             if at == 0 {
                 mem::clear_home(gpu as usize, len as usize);
             }
-            // The game may still have lists in flight that read it: keep it to the next fence.
-            self.dropped.push(buf.into());
+            // The game may still have lists in flight that read it.
+            self.let_go(buf);
         }
     }
 }

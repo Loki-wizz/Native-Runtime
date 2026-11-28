@@ -38,6 +38,25 @@ pub struct GpuHome {
 
 #[derive(Clone)]
 struct Res(ID3D12Resource);
+
+/// Where a registration's resource goes when the registration is dropped (a home replaced or
+/// cleared, an opened heap let go): gfx holds it until every list recorded so far has run
+/// (`gfx::release_after_recorded`), so card memory a queued list may still read is never given
+/// back under it. Unset (tests, before the device): released at once.
+static RELEASE_LATER: std::sync::OnceLock<fn(ID3D12Resource)> = std::sync::OnceLock::new();
+
+/// gfx's deferred release, for every registration's resource (set once, at device creation).
+pub fn set_release_later(f: fn(ID3D12Resource)) {
+    let _ = RELEASE_LATER.set(f);
+}
+
+impl Drop for Res {
+    fn drop(&mut self) {
+        if let Some(f) = RELEASE_LATER.get() {
+            f(self.0.clone());
+        }
+    }
+}
 unsafe impl Send for Res {}
 unsafe impl Sync for Res {}
 
@@ -191,8 +210,10 @@ pub fn gpu_address(game: u64) -> Option<u64> {
 }
 
 fn at(r: &ID3D12Resource, offset: u64, contiguous: u64) -> GpuHome {
-    let e = Entry::new(0, r, 0);
-    GpuHome { resource: e.res.0, offset, gpu: if e.gpu != 0 { e.gpu + offset } else { 0 }, contiguous }
+    // No Entry here: dropping one hands its resource to the deferred release (a lookup lets go of nothing).
+    let buffer = unsafe { r.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+    let gpu = if buffer { unsafe { r.GetGPUVirtualAddress() } } else { 0 };
+    GpuHome { resource: r.clone(), offset, gpu: if gpu != 0 { gpu + offset } else { 0 }, contiguous }
 }
 
 fn find(va: usize, access: Access) -> Option<GpuHome> {
