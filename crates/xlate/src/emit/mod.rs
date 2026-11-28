@@ -136,8 +136,8 @@ pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, TABLE_UAVS_ALL, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_REMAP, SLOT_REMAP_BYTES, SLOT_REMAP_TWIN_BYTES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_E5_TARGETS, USER_QUAD_MASK, quad_mask, with_quad_mask, USER_GROUP_BASE, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constants_raw, set_constants_raw, set_slot_remap, e5_export, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    SLOT_REMAP, SLOT_REMAP_BYTES, SLOT_REMAP_TWIN_BYTES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_E5_TARGETS, USER_FP16_TARGETS, USER_QUAD_MASK, quad_mask, with_quad_mask, USER_GROUP_BASE, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    constants_raw, set_constants_raw, set_slot_remap, fp16_rtz, set_fp16_rtz, e5_export, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
     slot_remap, count_unmade, SLOT_UNMADE, UNMADE_BIT, bvh_census, SLOT_BVH_CENSUS, CENSUS_DWORDS, CENSUS_WHAT, CENSUS_LOOP_CAP, page_marks, SLOT_PAGE_MARKS, PAGE_MARK_BYTES, page_marks_root, PAGE_MARKS_ROOT_FLAG, USER_ROOT_MARK, read_marks, SLOT_READ_MARKS, READ_MARK_BITS,
     SLOT_RT_TABLE, RT_VERIFY_RAYS, RT_VERIFY_T, RT_VERIFY_HIT, RT_COUNT_NATIVE, RT_COUNT_CONSOLE, RT_COUNT_TRACES, RT_DWORDS,
     RT_VERIFY_BY_PROGRAM, RT_VERIFY_PROGRAMS, RT_VERIFY_EACH, RT_AFTERHIT_BY_PROGRAM, RT_COUNT_REDIRECTED, RT_COUNT_NOT_REDIRECTED, RT_REDIRECT_MISS,
@@ -4139,6 +4139,128 @@ mod barycentric_tests {
                 assert_eq!(texel[0], want, "mask {mask:#x} pixel ({x}, {y})");
             }
         }
+    }
+
+    /// `VICTORY_FP16_RTZ` (X-680): a colour export to a target the console exports as FP16 is
+    /// the console's round-toward-zero 16-bit float of each channel where the draw's
+    /// `USER_FP16_TARGETS` bit for it is set, and the exported value as it is where not. The
+    /// reference is the largest 16-bit float (all of them decoded) at most the value's
+    /// magnitude, of its sign; the values cover ties and just past them, the denormals, 65,504
+    /// to past 65,520, infinities, NaN, signed zeros and random ones. Drawn into an RGBA32F
+    /// target (the exported f32 read exactly). WARP only (never the card).
+    #[test]
+    #[cfg(windows)]
+    fn fp16_targets_take_the_round_toward_zero_value() {
+        use super::bitcode::{Attr, Term};
+        use super::host::{Draw, Host, Root};
+        use super::shader::{Shader, TEST_FP16_RTZ, USER_FP16_TARGETS};
+        // v_interp_mov_f32 v<3+c>, p0, attr0.<c> for each channel; then the export
+        let mut words: Vec<u32> = (0..4).map(|c| 0xC800_0000 | (3 + c) << 18 | 2 << 16 | c << 8 | 2).collect();
+        words.extend([0xF800_180F, 0x0605_0403]); // exp mrt0 v3, v4, v5, v6 done vm
+        words.push(0xBF81_0000);
+        let inputs = [element("TEXCOORD", 0, 0)];
+        let asks = |h: &HostShader| h.user_data.iter().any(|u| u.root == RootType::Other(USER_FP16_TARGETS));
+        assert!(!asks(&pixel_with_inputs(&words, PERSP_CENTER, &inputs).unwrap()));
+        TEST_FP16_RTZ.set(true);
+        let ps = pixel_with_inputs(&words, PERSP_CENTER, &inputs);
+        TEST_FP16_RTZ.set(false);
+        let ps = ps.unwrap();
+        assert!(asks(&ps));
+        validate(&ps);
+        // A vertex program passing POSITION through as SV_Position and TEXCOORD as it is.
+        let mut s = Shader::new(false);
+        s.inputs = vec![element("POSITION", 0, 0), element("TEXCOORD", 0, 1)];
+        s.inputs[0].usage = 15;
+        s.inputs[1].usage = 15;
+        s.outputs = vec![element("TEXCOORD", 0, 0), element("SV_Position", 3, 1)];
+        s.outputs[0].usage = 15;
+        s.outputs[1].usage = 15;
+        s.outputs[1].interp = 4;
+        for (input, output) in [(0u32, 1u32), (1, 0)] {
+            for col in 0..4 {
+                let args = [s.m.i32(input), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+                let v = s.op(s.entry, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+                let args = [s.m.i32(output), s.m.i32(0), s.m.i8(col), v];
+                s.op(s.entry, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+            }
+        }
+        s.m.terminate(s.entry, Term::Ret);
+        let vs = HostShader {
+            stage: HwStage::Vs,
+            dxil: s.finish(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            written_root_uavs: Vec::new(),
+            written_table_uavs: vec![crate::emit::TABLE_UAVS_ALL],
+            root_indexed_views: Vec::new(),
+        };
+        validate(&vs);
+        // Every positive finite 16-bit float, as f32, in order.
+        let halves: Vec<f32> = (0u32..0x7c00)
+            .map(|h| {
+                let (e, m) = ((h >> 10) as i32, (h & 0x3ff) as f32);
+                if e == 0 { m * 2f32.powi(-24) } else { (1024.0 + m) * 2f32.powi(e - 25) }
+            })
+            .collect();
+        let reference = |x: f32| -> f32 {
+            if x.is_nan() || x.is_infinite() {
+                return x;
+            }
+            let k = halves.partition_point(|&h| h <= x.abs());
+            halves[k - 1].copysign(x)
+        };
+        let p = |e: i32| 2f32.powi(e);
+        let mut values = vec![
+            1.0, 1.0 + p(-11), 1.0 + p(-11) + p(-20), 1.0 + 3.0 * p(-11), -(1.0 + p(-11) + p(-20)), 65504.0, 65519.0, 65520.0, 65535.0, 1.0e6,
+            -1.0e6, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -0.0, 0.0, p(-14), p(-14) * (1.0 - p(-20)), p(-24), 1.5 * p(-24), p(-25), 0.99 * p(-24),
+            -0.99 * p(-24), 3.14159, -2.71828, 1.0e-5, -1.0e-5, 1.0e-7, 0.1, -0.1, 1000.1, 6.1e-5,
+        ];
+        let mut r = 0x1234_5678u32;
+        for _ in 0..64 {
+            r = r.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let e = 100 + (r >> 8) % 46; // 2^-27 to 2^18: the 16-bit floats' range and either side
+            values.push(f32::from_bits((r & 0x8000_0000) | e << 23 | (r.rotate_left(13) & 0x7f_ffff)));
+        }
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(true) else {
+            eprintln!("no WARP device; skipped");
+            return;
+        };
+        let (root, pso) = host.pipeline(&vs, &ps).expect("the pipeline");
+        let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan();
+        let mut rounded = 0;
+        for four in values.chunks(4) {
+            let mut t = [0.0f32; 4];
+            t[..four.len()].copy_from_slice(four);
+            let mut vertices = Vec::new();
+            for xy in [[-1.0, 1.0], [-1.0, -3.0], [3.0, 1.0]] {
+                vertices.extend([xy[0], xy[1], 0.5, 1.0]);
+                vertices.extend(t);
+            }
+            for bit in [0u32, 1] {
+                let mut k = vec![0u32; ps.user_data_dwords().max(1) as usize];
+                for u in &ps.user_data {
+                    if u.root == RootType::Other(USER_FP16_TARGETS) {
+                        k[u.index as usize] = bit;
+                    }
+                }
+                let out = host
+                    .draw(&root, &pso, &Draw { roots: vec![(1, Root::Constants(k))], textures: &[], samplers: &[], vertices: &vertices, stride: 32, size: (2, 2), mesh_groups: 0 })
+                    .expect("the draw");
+                for (ch, &x) in four.iter().enumerate() {
+                    let want = if bit == 1 { reference(x) } else { x };
+                    let got = out[0][ch];
+                    assert!(same(got, want), "bit {bit}: {x:e} ({:#010x}) exported as {got:e} ({:#010x}), not {want:e} ({:#010x})", x.to_bits(), got.to_bits(), want.to_bits());
+                    rounded += usize::from(bit == 0 && !same(x, reference(x)));
+                }
+            }
+        }
+        // (the control: values the round toward zero changes, exported as they are without it)
+        assert!(rounded > 40, "{rounded} values the round changes");
     }
 
     #[test]

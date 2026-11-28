@@ -14362,6 +14362,44 @@ impl<'a> Lower<'a> {
         Ok(out)
     }
 
+    /// For `VICTORY_FP16_RTZ` (`super::shader::fp16_rtz`): the bits of f32 `x` rounded toward
+    /// zero to a 16-bit float, as the console's `v_cvt_pkrtz_f16_f32` makes them, held as the f32
+    /// of that value (so the host's own rounding to its 16-bit target is exact). NaN and
+    /// infinity as they are; a finite value past 65,504 is 65,504 of its sign; below, the
+    /// mantissa bits under the 16-bit float's step at that exponent cleared: 13 for its normals
+    /// (2^-14 up), more for its denormals (step 2^-24), all of it below 2^-24 (a signed zero).
+    fn fp16_rtz_bits(&mut self, x: V) -> V {
+        let c = self.cur;
+        let m = &mut self.s.m;
+        let (magnitude, sign_bit) = (m.i32(0x7fff_ffff), m.i32(0x8000_0000));
+        let a = m.bin(c, Bin::And, x, magnitude);
+        let sign = m.bin(c, Bin::And, x, sign_bit);
+        let k23 = m.i32(23);
+        let e = m.bin(c, Bin::LShr, a, k23);
+        // n = 126 - e, the bits under the step, in [13, 24] (24: nothing left)
+        let k126 = m.i32(126);
+        let n = m.bin(c, Bin::Sub, k126, e);
+        let (k13, k24) = (m.i32(13), m.i32(24));
+        let low = m.cmp(c, pred::SLT, n, k13);
+        let n = m.select(c, low, k13, n);
+        let high = m.cmp(c, pred::SGT, n, k24);
+        let n = m.select(c, high, k24, n);
+        let one = m.i32(1);
+        let step = m.bin(c, Bin::Shl, one, n);
+        let zero = m.i32(0);
+        let keep = m.bin(c, Bin::Sub, zero, step);
+        let kept = m.bin(c, Bin::And, a, keep);
+        let gone = m.cmp(c, pred::IUGE, n, k24);
+        let kept = m.select(c, gone, zero, kept);
+        let top = m.i32(0x477f_e000); // 65,504.0
+        let over = m.cmp(c, pred::IUGT, a, top);
+        let kept = m.select(c, over, top, kept);
+        let r = m.bin(c, Bin::Or, sign, kept);
+        let inf = m.i32(0x7f80_0000);
+        let special = m.cmp(c, pred::IUGE, a, inf);
+        m.select(c, special, x, r)
+    }
+
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
@@ -14560,6 +14598,19 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
+        // `VICTORY_FP16_RTZ`: whether the draw's target is one the console exports as FP16.
+        let fp16 = match e.target {
+            Target::Color(n) if self.s.pixel && !mesh && halves.is_none() && super::shader::fp16_rtz() => {
+                let mask = self.host_word(RootType::Other(super::shader::USER_FP16_TARGETS), 0, 0);
+                let c = self.cur;
+                let m = &mut self.s.m;
+                let (shift, one, zero) = (m.i32(u32::from(n)), m.i32(1), m.i32(0));
+                let bit = m.bin(c, Bin::LShr, mask, shift);
+                let bit = m.bin(c, Bin::And, bit, one);
+                Some(m.cmp(c, pred::NE, bit, zero))
+            }
+            _ => None,
+        };
         let (name, opcode) = match (mesh, primitive) {
             (false, _) => ("storeOutput", 5),
             (true, false) => ("storeVertexOutput", 171),
@@ -14594,6 +14645,15 @@ impl<'a> Lower<'a> {
                     (".f32", f)
                 }
                 _ => (".i32", x),
+            };
+            let x = match fp16 {
+                Some(here) if suffix == ".f32" => {
+                    let bits = self.as_int(x);
+                    let r = self.fp16_rtz_bits(bits);
+                    let r = self.s.m.select(self.cur, here, r, bits);
+                    self.as_float(r)
+                }
+                _ => x,
             };
             // (`quad_mask`: the program's own coverage, less what the draw's mask leaves out)
             let coverage = !mesh && elements(self, primitive)[id].kind == 14;
