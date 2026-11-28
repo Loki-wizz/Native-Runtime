@@ -715,3 +715,29 @@ fn sixteen_bit_mads_refuse_clamp_and_inline_float_sources() {
     let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
     assert!(run(&code, w, &Memory::default(), 10).err().unwrap().contains("inline float"));
 }
+
+#[test]
+fn a_packed_2_10_10_10_vertex_reads_its_four_fields() {
+    let mtbuf = |n: &str, dfmt: u32, vdata: u32, vaddr: u32, srsrc: u32| {
+        let o = op(Enc::Mtbuf, n);
+        [0xe800_0000 | dfmt << 19 | (o & 7) << 16 | 1 << 13, 128 << 24 | (o >> 3) << 21 | (srsrc / 4) << 16 | vdata << 8 | vaddr]
+    };
+    let mut p = vec![];
+    p.extend(mtbuf("tbuffer_load_format_xyzw", 50, 1, 0, 4)); // UNORM
+    p.extend(mtbuf("tbuffer_load_format_xyzw", 55, 5, 0, 4)); // SINT
+    p.push(sopp("s_endpgm", 0));
+    let mut w = Wave::new(32);
+    w.set_mask(EXEC, 1);
+    w.s[4..8].copy_from_slice(&[0x3000, 4 << 16, 1, 0]);
+    // x 1023, y 0, z 512, w 2: 1023 | 512 << 20 | 2 << 30.
+    let d = 1023u32 | 512 << 20 | 2 << 30;
+    let mut mem = Memory::default();
+    mem.map(0x3000, d.to_le_bytes().to_vec());
+    let mut words = p.clone();
+    words.push(isa::S_CODE_END);
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let r = run(&code, w, &mem, 100).unwrap().wave;
+    let f = |x: f64| (x as f32).to_bits();
+    assert_eq!([r.v[1][0], r.v[2][0], r.v[3][0], r.v[4][0]], [f(1.0), 0, f(512.0 / 1023.0), f(2.0 / 3.0)]);
+    assert_eq!([r.v[5][0], r.v[6][0], r.v[7][0], r.v[8][0]], [(-1i32) as u32, 0, (-512i32) as u32, (-2i32) as u32], "fields sign-extended");
+}

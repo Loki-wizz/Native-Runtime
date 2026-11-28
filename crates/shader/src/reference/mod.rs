@@ -403,6 +403,19 @@ enum Kind {
     Float,
 }
 
+/// The packed 2_10_10_10 formats (table 47: 50 UNORM, 51 SNORM, 54 UINT, 55 SINT), as (0, 4,
+/// kind): one dword. inferred: AMD's names list the widths from the most significant bit, so x
+/// is bits 9:0 and w bits 31:30 (DXGI's R10G10B10A2); the guide names the formats, not the order.
+fn packed(f: u32) -> Option<(u32, u32, Kind)> {
+    Some((0, 4, match f {
+        50 => Kind::Unorm,
+        51 => Kind::Snorm,
+        54 => Kind::Uint,
+        55 => Kind::Sint,
+        _ => return None,
+    }))
+}
+
 /// A data format (guide 8.2.8 table 47): (bits per component, components, kind). Formats not
 /// listed are refused.
 fn format(f: u32) -> Option<(u32, u32, Kind)> {
@@ -498,7 +511,7 @@ fn vmem_buffer(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), S
             let fcode = if i.enc == Enc::Mtbuf { i.f(25, 19) } else { v.format };
             // An all-zero V# is unbound and reads 0 whatever its (INVALID) format says.
             let unbound = (0..4).all(|k| w.s[(srsrc + k) as usize] == 0);
-            let f = if unbound { (32, 4, Kind::Uint) } else { format(fcode).ok_or_else(|| format!("data format {fcode} not executed yet"))? };
+            let f = if unbound { (32, 4, Kind::Uint) } else { format(fcode).or(packed(fcode)).ok_or_else(|| format!("data format {fcode} not executed yet"))? };
             let sel = if i.enc == Enc::Mtbuf { identity(f.1) } else { v.dst_sel };
             (comps, Some(f), sel)
         }
@@ -535,6 +548,28 @@ fn vmem_buffer(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), S
             None => {
                 for (k, o) in out.iter_mut().enumerate().take(n) {
                     *o = if unbound || !in_range(4 * k as u64, 4) { 0 } else { mem.dword((addr + 4 * k as u64) & !3)? };
+                }
+            }
+            Some((0, _, kind)) => {
+                // A packed 2_10_10_10 dword (`packed`): x 9:0, y 19:10, z 29:20, w 31:30.
+                let ok = !unbound && in_range(0, 4);
+                let mut c = [0u32; 4];
+                if ok {
+                    if addr & 3 != 0 {
+                        return refuse("a packed format at an unaligned address");
+                    }
+                    let d = mem.dword(addr)?;
+                    for (k, (sh, bits)) in [(0, 10), (10, 10), (20, 10), (30, 2)].into_iter().enumerate() {
+                        c[k] = convert(d >> sh & ((1 << bits) - 1), bits, kind);
+                    }
+                }
+                for k in 0..n {
+                    out[k] = match sel[k] {
+                        0 => 0,
+                        1 => if matches!(kind, Kind::Uint | Kind::Sint) { 1 } else { 0x3f80_0000 },
+                        s @ 4..=7 => if ok { c[(s - 4) as usize] } else { 0 },
+                        s => return refuse(format!("dst_sel {s}")),
+                    };
                 }
             }
             Some((bits, comps, kind)) => {
