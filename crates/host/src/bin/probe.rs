@@ -17,6 +17,12 @@ unsafe extern "system" fn present() {
     host::meter::count("probe pipelines made", 1, false);
     host::meter::gauge("probe level", 7.0);
     host::meter::present();
+    // The call-to-screen meter: the frame was issued from the end of the last present to this
+    // one (the test exe's pace); shown at the compositor's first blank after it.
+    let k = host::frames::present_called();
+    host::frames::presented(k, 0);
+    host::frames::no_dxgi_stats();
+    host::frames::issuing();
 }
 
 unsafe extern "system" fn hook2(ret: usize, _a: usize, _b: usize, _c: usize, _d: usize) {
