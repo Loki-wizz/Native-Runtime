@@ -2216,3 +2216,70 @@ fn a_thread_stops_at_its_step_budget_however_its_loops_nest() {
         assert_eq!(&out[0][..32], &[want; 32][..], "{outer} x {inner}");
     }
 }
+
+/// (lane G) No LDS access leaves the group's LDS whatever its address: with 512 bytes of LDS,
+/// each of 64 threads (two console waves) writes 100 + id at 4 x id and 999 at 512 + 4 x id (past the end: dropped),
+/// then reads both (past the end: 0) and stores their sum, 100 + id, on WARP.
+#[test]
+fn an_lds_access_past_the_programs_lds_reads_0_and_writes_nothing() {
+    let mut body = vec![
+        0x7E14_0300, // v_mov_b32 v10, v0 (the store's thread index)
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x4A04_02FF,
+        0x0000_0200, // v_add_nc_u32 v2, 0x200, v1 (past the 512 bytes)
+        0x4A06_00FF,
+        0x0000_0064, // v_add_nc_u32 v3, 100, v0
+        0x7E08_02FF,
+        0x0000_03E7, // v_mov_b32 v4, 999
+    ];
+    body.extend_from_slice(&ds(DS_WRITE_B32, 0, 1, 3)); // ds_write_b32 v1, v3
+    body.extend_from_slice(&ds(DS_WRITE_B32, 0, 2, 4)); // ds_write_b32 v2, v4 (dropped)
+    body.extend_from_slice(&[0xBF8C_C07F]); // s_waitcnt lgkmcnt(0) (each thread reads its own dwords)
+    body.extend_from_slice(&ds(DS_READ_B32, 5, 1, 0)); // ds_read_b32 v5, v1
+    body.extend_from_slice(&ds(DS_READ_B32, 6, 2, 0)); // ds_read_b32 v6, v2 (0)
+    body.extend_from_slice(&[0xBF8C_C07F, 0x4A00_0D05]); // s_waitcnt; v_add_nc_u32 v0, v5, v6
+    let mut native = scalar_loop_program(&body, false, 64);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    let shader = super::intersect_tests::build_compute_shader(&native).expect("lowers").0;
+    match validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        Ok(mut v) => v.validate(&mut shader.dxil.clone()).expect("DXIL validation"),
+        Err(e) => eprintln!("no validator: {e:?}"),
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(true) else {
+        eprintln!("no SM 6.6 WARP device; skipped");
+        return;
+    };
+    let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    let out = host
+        .dispatch(&root, &pso, &Dispatch { roots: vec![(0, Root::Constants(ud))], views: &[View::RawUav(64)], samplers: &[], groups: [1, 1, 1] })
+        .expect("dispatch");
+    let want: Vec<u32> = (0..64).map(|t| 100 + t).collect();
+    assert_eq!(&out[0][..64], &want[..]);
+    // WARP drops such accesses itself (unbounded, the test above passes there too): the program
+    // must not rely on it. Every LDS place is a constant inside the 128 dwords, or a pick of
+    // the address's dword where it is below 128 and 0 where not.
+    let Ok(dxc) = ::shader::dxc::Dxc::new() else {
+        eprintln!("no dxc; the program's form not checked");
+        return;
+    };
+    let dis = dxc.disassemble(&shader.dxil).expect("disassembles");
+    let def = |v: &str| dis.lines().find(|l| l.trim_start().starts_with(&format!("{v} = "))).unwrap_or_default().to_string();
+    let mut places = 0;
+    for l in dis.lines().filter(|l| l.contains("getelementptr") && l.contains("@lds")) {
+        places += 1;
+        let index = l.rsplit("i32 ").next().unwrap().trim_end_matches(|c: char| !c.is_ascii_alphanumeric()).to_string();
+        if let Ok(k) = index.parse::<u32>() {
+            assert!(k < 128, "a constant place past the LDS: {l}");
+            continue;
+        }
+        let pick = def(&index);
+        assert!(pick.contains(" select i1 ") && pick.trim_end().ends_with("i32 0"), "an LDS place not picked: {l} <- {pick}");
+        let cond = pick.split("select i1 ").nth(1).unwrap().split(',').next().unwrap().trim().to_string();
+        assert!(def(&cond).contains("icmp ult") && def(&cond).trim_end().ends_with(", 128"), "picked by {}", def(&cond));
+    }
+    assert!(places >= 2, "{places} LDS places");
+}

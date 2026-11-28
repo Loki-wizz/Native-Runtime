@@ -1668,6 +1668,81 @@ fn a_root_views_accesses_stay_within_the_bytes_behind_it_on_warp() {
     }
 }
 
+/// (lane G) A title root constant buffer is read within the bytes behind it, as a real CBV and
+/// read as a root SRV (renderer port 5): `s_buffer_load_dword` at a byte the user data gives,
+/// from a view holding 512 bytes whose limit says 256; byte 16 reads its word, byte 300 reads 0
+/// (not the word there). WARP only (never the card).
+#[test]
+fn a_root_constant_buffer_is_read_within_the_bytes_behind_it_on_warp() {
+    use super::USER_ROOT_LIMIT;
+    let words: [u32; 18] = [
+        0xBE88_0300, // s_mov_b32 s8, s0
+        0xBE89_0301, // s_mov_b32 s9, s1
+        0xBE8A_03C1, // s_mov_b32 s10, -1
+        0xBE8B_03FF,
+        0x1101_4FAC, // s_mov_b32 s11, 0x11014fac
+        0xBE8C_0302, // s_mov_b32 s12, s2
+        0xBE8D_0303, // s_mov_b32 s13, s3
+        0xBE8E_03C1, // s_mov_b32 s14, -1
+        0xBE8F_03FF,
+        0x1101_4FAC, // s_mov_b32 s15, 0x11014fac
+        0xF420_0404,
+        0x0800_0000, // s_buffer_load_dword s16, s[8:11], s4
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E02_0210, // v_mov_b32 v1, s16
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+        0xE070_1000,
+        0x8003_0102, // buffer_store_dword v1, v2, s[12:15], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let root = |slot: u8, user: u8| RootParam { root: RootType::Descriptor, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: user, slot };
+    let used = |kind, slot: u8, user: u8, stride| UsedResource { kind, root: RootType::Descriptor, table_offset_dwords: 0, lower_bound: 0, stride, dwords: 4, user_data: user, slot };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![
+            root(0, 0),
+            root(1, 2),
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 2 },
+        ],
+        used: vec![used(ResourceType::Cbv, 0, 0, 0), used(ResourceType::Uav, 1, 2, 1)],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [THREADS, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let held: Vec<u32> = (0..128).map(|k| 500 + k).collect();
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for port5 in [false, true] {
+        let was = super::shader::CONSTANTS_RAW_HERE.replace(Some(port5));
+        let made = build_compute_shader(&native);
+        super::shader::CONSTANTS_RAW_HERE.set(was);
+        let shader = made.expect("the program lowers").0;
+        assert!(shader.user_data.iter().any(|u| u.root == RootType::Other(USER_ROOT_LIMIT) && u.slot == 0), "port 5 {port5}: {:?}", shader.user_data);
+        let Ok(host) = Host::new(true) else {
+            eprintln!("no SM 6.6 WARP device; not run");
+            return;
+        };
+        let (rs, pso) = host.compute_pipeline(&shader).unwrap_or_else(|e| panic!("WARP: compute_pipeline failed: {e}"));
+        for (at, want) in [(16u32, 504u32), (300, 0)] {
+            let mut constants = vec![0; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                constants[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Other(USER_ROOT_LIMIT), 0) => 256,
+                    (RootType::Other(USER_ROOT_LIMIT), 1) => 4 * THREADS,
+                    (RootType::Constants, 2) => at,
+                    _ => 0,
+                };
+            }
+            // (root views by register then kind: b0, then u1)
+            let view = if port5 { Root::View { srv: true, data: held.clone() } } else { Root::View { srv: false, data: held.clone() } };
+            let out = host
+                .dispatch(&rs, &pso, &Dispatch { roots: vec![(0, Root::Constants(constants)), (1, view), (2, Root::Uav(THREADS))], views: &[], samplers: &[], groups: [1, 1, 1] })
+                .unwrap_or_else(|e| panic!("WARP: dispatch failed: {e}"));
+            assert_eq!(out[0][0], want, "port 5 {port5}: byte {at}");
+        }
+    }
+}
+
 /// `VICTORY_PAGE_MARKS_ROOT=1`: stores through a root UAV of the title's mark the 64 KiB pages
 /// they reach in `u<SLOT_PAGE_MARKS>`, from the title address the host gives for the view's byte
 /// 0 (`USER_ROOT_MARK`), and the shader says all its root-UAV stores are marked
