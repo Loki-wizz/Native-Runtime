@@ -4024,7 +4024,16 @@ unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, value:
     let page = pages.len() - 1;
     let s = &mut pages.last_mut().unwrap().1;
     let i = s.outs.len() as u32;
-    s.outs.push(at);
+    // Into PC memory the card writes (the game's address is those bytes): resolved there by the
+    // card, as the console writes it. Else copied by the processor before the game's signal.
+    match (at % 8 == 0).then(|| mem::home(at as u64)).flatten().filter(|h| h.pc != 0 && h.gpu != 0 && h.contiguous >= 8 && card_writes(&h.resource)) {
+        Some(h) => {
+            GPU_STAMPS.hit();
+            s.outs.push(0);
+            s.gpu.push((i, h.resource, h.offset));
+        }
+        None => s.outs.push(at),
+    }
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if first(&N, 32) {
         host::log!("gfx: list slot 72: timestamp {i} of page {page} on list {this:p} to {at:#x}");
@@ -4042,7 +4051,19 @@ fn resolve_stamps(this: *mut c_void) {
     let (v, r) = unsafe { pc::<List>(this) };
     for (_, s) in pages.iter() {
         unsafe { (v.ResolveQueryData)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, 0, s.outs.len() as u32, s.back.as_raw(), 0) };
+        for (i, res, off) in &s.gpu {
+            unsafe {
+                (v.ResolveQueryData)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, *i, 1, res.as_raw(), *off);
+                copied_into(v, r, std::ptr::null_mut(), res.as_raw());
+            }
+        }
     }
+}
+
+/// A home's buffer the card may write (not an upload heap's).
+fn card_writes(r: &ID3D12Resource) -> bool {
+    let mut p = D3D12_HEAP_PROPERTIES::default();
+    unsafe { r.GetHeapProperties(Some(&mut p), None) }.is_ok() && p.Type != D3D12_HEAP_TYPE_UPLOAD
 }
 
 /// Timestamp pages not in use: made once, back here after their submission is delivered.
@@ -4055,7 +4076,10 @@ const STAMPS_PER_PAGE: u32 = 64;
 struct StampPage {
     heap: ID3D12QueryHeap,
     back: ID3D12Resource,
+    /// Each timestamp's game address (0: the card writes it, `gpu`).
     outs: Vec<usize>,
+    /// Timestamps the card resolves into their address's home: (index, home buffer, offset).
+    gpu: Vec<(u32, ID3D12Resource, u64)>,
 }
 
 impl StampPage {
@@ -4070,6 +4094,7 @@ impl StampPage {
     /// Back to the pool, empty.
     fn put(mut self) {
         self.outs.clear();
+        self.gpu.clear();
         STAMP_POOL.lock().unwrap().push(self);
     }
 
@@ -4085,11 +4110,13 @@ impl StampPage {
         let mut back: Option<ID3D12Resource> = None;
         unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back) }.ok()?;
         STAMP_PAGES.hit();
-        Some(StampPage { heap: heap?, back: back?, outs: Vec::new() })
+        Some(StampPage { heap: heap?, back: back?, outs: Vec::new(), gpu: Vec::new() })
     }
 }
 
 static STAMP_PAGES: host::Counter = host::Counter::new("gfx: timestamp pages made (list slot 72)");
+static GPU_STAMPS: host::Counter = host::Counter::new("gfx: timestamps the card resolves into their address's home (PC memory it writes)");
+static HELD_FOR_STAMPS: host::Counter = host::Counter::new("gfx: game signals held until the timestamps before them reached their addresses (nothing of ours writes after the game's fence)");
 static STAMPS_DELIVERED: host::Counter = host::Counter::new("gfx: timestamps copied to their game address after their submission");
 
 /// Copy the timestamps of every completed submission of this queue to their game addresses.
@@ -4107,7 +4134,7 @@ fn deliver_stamps(q: &Pre) {
         let mut p = std::ptr::null_mut();
         let n = s.outs.len();
         if unsafe { s.back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: n * 8 }), Some(&mut p)) }.is_ok() {
-            for (i, &at) in s.outs.iter().enumerate() {
+            for (i, &at) in s.outs.iter().enumerate().filter(|x| *x.1 != 0) {
                 unsafe { std::ptr::write_unaligned(at as *mut u64, std::ptr::read((p as *const u64).add(i))) };
             }
             unsafe { s.back.Unmap(0, Some(&D3D12_RANGE::default())) };
@@ -4487,17 +4514,27 @@ static COPIES_OUT_FAILED: host::Counter = host::Counter::new("gfx: copies out of
 
 /// On the queue's worker: the card past `value` on the queue's own fence (10 s at most), then
 /// each copy out made.
-fn copy_outs_then(q: *mut c_void, value: u64, outs: Vec<CopyOut>) {
+/// On a queue's worker: until the queue's own fence reaches `value` (at most 10 s, then `late`).
+fn wait_queue(q: *mut c_void, value: u64, late: &'static str) {
     let fence = pre(q).fence.get().unwrap();
     unsafe {
         if fence.GetCompletedValue() < value {
             let ev = windows::Win32::System::Threading::CreateEventW(None, false, false, None).unwrap_or_default();
             if fence.SetEventOnCompletion(value, ev).is_err() || windows::Win32::System::Threading::WaitForSingleObject(ev, 10_000) != WAIT_OBJECT_0 {
-                host::go_on("gfx: copies out of a texture's home: the card not past their submission in 10 s (made anyway)");
+                host::go_on(late);
             }
             let _ = CloseHandle(ev);
         }
     }
+}
+
+/// Timestamps on the queue the processor still has to copy to the game's memory.
+fn has_cpu_stamps(q: &Pre) -> bool {
+    q.stamp_pages.lock().unwrap().iter().any(|(_, s)| s.outs.iter().any(|&a| a != 0))
+}
+
+fn copy_outs_then(q: *mut c_void, value: u64, outs: Vec<CopyOut>) {
+    wait_queue(q, value, "gfx: copies out of a texture's home: the card not past their submission in 10 s (made anyway)");
     for c in outs {
         if !textures::read_back(c.tex as *mut c_void) {
             COPIES_OUT_FAILED.hit();
@@ -4774,12 +4811,21 @@ unsafe extern "system" fn queue_signal(this: *mut c_void, fence: *mut c_void, va
     // Copies out of a texture's home submitted before this signal: made on the queue's worker
     // once the card is past them, then the signal (later work on the queue follows in order).
     // (Taken in order: behind a held submit they are queued when it runs.)
-    let hold = !pre(this).copy_outs.lock().unwrap().is_empty();
+    // Timestamps (slot 72) the processor copies to their addresses: the same, so nothing of ours
+    // writes into the game's memory after its fence says the work is done (a later write landed
+    // in memory the game had freed and reused).
+    let hold = !pre(this).copy_outs.lock().unwrap().is_empty() || has_cpu_stamps(pre(this));
     in_order(this, hold, move || unsafe {
         let outs = std::mem::take(&mut *pre(q as *mut c_void).copy_outs.lock().unwrap());
         let at = outs.iter().map(|o| o.0).max().unwrap_or(0);
         if !outs.is_empty() {
             copy_outs_then(q as *mut c_void, at, outs.into_iter().map(|o| o.1).collect());
+        }
+        let stamps_at = pre(q as *mut c_void).stamp_pages.lock().unwrap().iter().filter(|(_, s)| s.outs.iter().any(|&a| a != 0)).map(|(v, _)| *v).max();
+        if let Some(at) = stamps_at {
+            HELD_FOR_STAMPS.hit();
+            wait_queue(q as *mut c_void, at, "gfx: timestamps to the game's addresses: the card not past their submission in 10 s (copied anyway)");
+            deliver_stamps(pre(q as *mut c_void));
         }
         let (v, r) = pc::<ID3D12CommandQueue>(q as *mut c_void);
         if value == u64::MAX {

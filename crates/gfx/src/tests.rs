@@ -620,6 +620,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         call!(list, 126, fn(u32, *const [u32; 2]), 0, &[0u32, 0]);
         call!(list, 128, fn(*const [u32; 2]), &[1u32, 0]);
         // Slot 72 (X-439): an end-of-pipe timestamp to a game address, there once the card is past.
+        unsafe { std::ptr::write_volatile(&mut *stamp, 0) };
         call!(list, 72, fn(usize, u64, u32, u32), &mut *stamp as *mut u64 as usize, 0, 0, 1);
         assert!(call!(list, 9, fn() -> HRESULT,).is_ok());
 
@@ -654,6 +655,9 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         assert!(call!(fence, 9, fn(u64, HANDLE) -> HRESULT, frame, event).is_ok());
         unsafe { WaitForSingleObject(event, INFINITE) };
         assert_eq!(call!(fence, 8, fn() -> u64,), frame);
+        // The timestamp is at its address once the game's fence says the frame is done (the signal
+        // was held until it was copied), not at some later call.
+        assert_ne!(unsafe { std::ptr::read_volatile(&*stamp) }, 0, "frame {frame}'s slot-72 timestamp absent when its fence signalled");
         if frame == 1 {
             let r = real_resource(readback).unwrap();
             let mut p = std::ptr::null_mut();
@@ -663,8 +667,12 @@ fn the_game_start_runs_through_our_tables_on_warp() {
             assert!(got[16..80].iter().all(|&b| b == 0x5a), "slot 62 copied the upload into the read-back buffer");
         }
     }
-    // Frame 1's timestamp reached its address at frame 2's submit (after frame 1 completed).
-    assert_ne!(unsafe { std::ptr::read_volatile(&*stamp) }, 0, "the slot-72 timestamp was not copied to its address");
+    // Nothing of ours writes there after the fence: the game may free or reuse it (a later copy
+    // landed in a freed block Direct3D had taken back, and the next submit read it as a pointer).
+    unsafe { std::ptr::write_volatile(&mut *stamp, 0x5a5a_5a5a) };
+    drain();
+    assert_eq!(unsafe { std::ptr::read_volatile(&*stamp) }, 0x5a5a_5a5a, "a timestamp written after its fence");
+    assert!(HELD_FOR_STAMPS.get() >= 2);
     let mut freq = 0u64;
     assert!(call!(queue, 18, fn(*mut u64) -> HRESULT, &mut freq).is_ok());
     assert!(freq > 0);
