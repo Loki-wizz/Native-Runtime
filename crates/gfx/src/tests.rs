@@ -1953,6 +1953,26 @@ fn world(timing: bool) {
     wait(2);
     assert_eq!(read(rb_out, 64)[60..64], [1000, 1001, 1002, 1003], "run once the gate opened");
 
+    // Slot 146 as the console has it: a buffer barrier ending its use (SyncAfter NONE, no
+    // access), then one taking it up again in the same submission, then a copy from it. The PC
+    // refuses an access after SyncAfter NONE in one ExecuteCommandLists (error 1417, gate5j).
+    let eb = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf(256, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON);
+    let w = |sb: D3D12_BARRIER_SYNC, sa: D3D12_BARRIER_SYNC, ab: D3D12_BARRIER_ACCESS, aa: D3D12_BARRIER_ACCESS| {
+        [sb.0 as u32 as u64 | (sa.0 as u32 as u64) << 32, ab.0 as u32 as u64 | (aa.0 as u32 as u64) << 32, eb as u64, 0, u64::MAX]
+    };
+    let enhanced = |e: [u64; 5]| call!(list, 146, fn(u32, *const [u64; 2]), 1, &[2u64 | 1 << 32, e.as_ptr() as u64]);
+    let sync_none = SYNC_NONE.get();
+    open();
+    enhanced(w(D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_COPY_DEST));
+    call!(list, 15, fn(P, u64, P, u64, u64), eb, 0, args, 0, 256);
+    enhanced(w(D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_NO_ACCESS));
+    enhanced(w(D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE));
+    call!(list, 15, fn(P, u64, P, u64, u64), rb, 40960, eb, 0, 256);
+    submit(3);
+    wait(3);
+    assert_eq!(SYNC_NONE.get(), sync_none + 3);
+    assert_eq!(read(rb, 10240 + 3)[10240..10243], [3, 1, 0], "the copy after the barrier pair ran");
+
     if timing {
         // Each family N times through gfx's table, then the same call on the PC objects.
         const N: usize = 4000;
@@ -2024,8 +2044,8 @@ fn world(timing: bool) {
         }
         let ours = t.elapsed().as_secs_f64() * 1e6 / 256.0;
         let (qv, ql) = unsafe { pc::<ID3D12CommandQueue>(queue) };
-        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 3).is_ok());
-        wait(3);
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 4).is_ok());
+        wait(4);
         let t = std::time::Instant::now();
         // The same work straight: the list between two timing lists, then a fence signal.
         let f2: ID3D12Fence = unsafe { dev12.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
@@ -2036,8 +2056,8 @@ fn world(timing: bool) {
         }
         let raw = t.elapsed().as_secs_f64() * 1e6 / 256.0;
         rows.push(("execute (queue 35)", ours, raw));
-        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 4).is_ok());
-        wait(4);
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 5).is_ok());
+        wait(5);
         println!("call costs on WARP, debug layer {}: microseconds a call (ours through the table, the same call straight, ours less straight)", if debug_layer_on() { "on" } else { "off" });
         for (name, ours, raw) in rows {
             println!("  {ours:>9.2} {raw:>9.2} {:>9.2}  {name}", ours - raw);

@@ -538,7 +538,7 @@ unsafe extern "system" fn create_device(_adapter: *mut c_void, _params: *const c
         Ok(d) => d,
         Err(e) => {
             host::log!("gfx: device creation failed: {e}");
-            return e.code();
+            return failed!(e.code());
         }
     };
     // The pipeline library opens and the last run's pipelines are rebuilt while the game loads.
@@ -574,7 +574,7 @@ unsafe extern "system" fn configure_virtual_memory(desc: *const u32) -> HRESULT 
         Ok(_) => S_OK,
         Err(e) => {
             host::log!("gfx: device creation at ConfigureVirtualMemoryX failed: {e}");
-            e.code()
+            failed!(e.code())
         }
     }
 }
@@ -589,7 +589,7 @@ static DEVICE_IID: GUID = ID3D12Device::IID;
 /// with a 1.0 description is logged and serialized as 1.0, as the PC call does.
 unsafe extern "system" fn serialize_root_signature_1_0(desc: *const D3D12_ROOT_SIGNATURE_DESC, version: D3D_ROOT_SIGNATURE_VERSION, blob: *mut Option<ID3DBlob>, err: *mut Option<ID3DBlob>) -> HRESULT {
     if desc.is_null() || blob.is_null() {
-        return E_INVALIDARG;
+        return failed!(E_INVALIDARG);
     }
     if version != D3D_ROOT_SIGNATURE_VERSION_1_0 {
         host::log!("gfx: a 1.0 root signature asked as version {:#x}: serialized as 1.0", version.0);
@@ -603,7 +603,7 @@ unsafe extern "system" fn serialize_root_signature(desc: *const D3D12_VERSIONED_
         Ok(()) => S_OK,
         Err(e) => {
             host::log!("gfx: root signature serialization failed: {e}");
-            e.code()
+            failed!(e.code())
         }
     }
 }
@@ -813,6 +813,26 @@ fn wrap_raw(kind: Kind, real: *mut c_void) -> *mut Obj {
 }
 
 /// Write a new object to the game's out pointer, or hand back the failure.
+/// A failing HRESULT gfx hands the game: counted, and logged once per site (the game may read a
+/// failure as a lost device: gate5j).
+macro_rules! failed {
+    ($hr:expr) => {
+        crate::handed($hr, concat!(file!(), ":", line!()))
+    };
+}
+pub(crate) use failed;
+static HANDED_FAILURES: host::Counter = host::Counter::new("gfx: failing HRESULTs handed to the game (each site logged once)");
+pub(crate) fn handed(hr: HRESULT, site: &'static str) -> HRESULT {
+    if hr.is_err() {
+        HANDED_FAILURES.hit();
+        static SEEN: Mutex<Option<std::collections::HashSet<&'static str>>> = Mutex::new(None);
+        if SEEN.lock().unwrap().get_or_insert_with(Default::default).insert(site) {
+            host::log!("gfx: a failing HRESULT {hr:?} handed to the game at {site} (present {})", host::meter::presents());
+        }
+    }
+    hr
+}
+
 unsafe fn give<T: Interface>(kind: Kind, r: windows::core::Result<T>, out: *mut *mut c_void, what: &str) -> HRESULT {
     match r {
         Ok(t) => {
@@ -821,7 +841,7 @@ unsafe fn give<T: Interface>(kind: Kind, r: windows::core::Result<T>, out: *mut 
         }
         Err(e) => {
             host::log!("gfx: {what} failed: {e}");
-            e.code()
+            failed!(e.code())
         }
     }
 }
@@ -1457,7 +1477,7 @@ unsafe fn make_queue(this: *mut c_void, mut d: D3D12_COMMAND_QUEUE_DESC, out: *m
             }
             Err(e) => {
                 host::log!("gfx: a queue's own fence: {e}");
-                return e.code();
+                return failed!(e.code());
             }
         }
         let mut qs = QUEUES.lock().unwrap();
@@ -1636,7 +1656,7 @@ unsafe fn make_placed(this: *mut c_void, d: &D3D12_DESCRIPTOR_HEAP_DESC, base: u
         }
         Err(e) => {
             host::log!("gfx: the host view heap failed: {e}");
-            e.code()
+            failed!(e.code())
         }
     }
 }
@@ -2790,7 +2810,7 @@ unsafe extern "system" fn dev_create_committed3(this: *mut c_void, props: *const
     p.VisibleNodeMask = 0;
     let dev: ID3D12Device10 = match unsafe { typed::<ID3D12Device>(this) }.cast() {
         Ok(d) => d,
-        Err(e) => return e.code(),
+        Err(e) => return failed!(e.code()),
     };
     let mut real = std::ptr::null_mut();
     let ours = casts(&d);
@@ -4080,7 +4100,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     let layout = D3D12_BARRIER_LAYOUT(console_layout(layout.0 as u32) as i32);
     let dev: ID3D12Device10 = match unsafe { typed::<ID3D12Device>(this) }.cast() {
         Ok(d) => d,
-        Err(e) => return e.code(),
+        Err(e) => return failed!(e.code()),
     };
     let len = game_len(&dev.cast().unwrap(), unsafe { (*desc).Format }, &d);
     if let Some(&(lo, hi, f)) = GPU_USE.get() {
@@ -4188,7 +4208,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
                     parts = Some(ps);
                     S_OK
                 }
-                Err(e) => e.code(),
+                Err(e) => failed!(e.code()),
             },
             // A texture over game memory mem keeps in place (the write-only pool: targets the
             // game makes there): a card texture of ours as the address's home, gone at release.
@@ -5913,6 +5933,7 @@ pub(crate) fn texture_layout(o: *mut c_void) -> Option<u32> {
 static FLAGLESS_LAYOUTS: host::Counter = host::Counter::new("gfx: barriers into or out of a target or unordered layout on a texture whose flag for it the card refused (the common layout there)");
 static TWIN_BARRIER_LINES: AtomicU32 = AtomicU32::new(0);
 static DEPTH_WRITTEN: host::Counter = host::Counter::new("gfx: depth textures the console lets shaders write: unordered or target layouts taken as depth-write (the shader writes do not reach them yet)");
+static SYNC_NONE: host::Counter = host::Counter::new("gfx: enhanced barrier sides with sync NONE sent with SYNC_ALL (the PC bars other accesses in the same submission)");
 static ENHANCED_BARRIERS: host::Counter = host::Counter::new("gfx: enhanced barriers (list slot 146)");
 
 /// Diag: once per resource and direction, a barrier with layout 31 on either side, as the game
@@ -6045,6 +6066,16 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 }
                 if gb == 31 || ga == 31 {
                     layout31_log(o, &e, gb, ga);
+                }
+            }
+            // Sync NONE: on the console the barrier's own; on the PC SyncAfter NONE bars every
+            // later access to the resource in the same ExecuteCommandLists, and SyncBefore NONE
+            // any earlier one (error 1417, gate5i and gate5j: the submission dropped, the game's
+            // fence never reached, its removal trap). SYNC_ALL there, the accesses as given.
+            for side in [0, 32] {
+                if (e[0] >> side) as u32 == 0 {
+                    e[0] |= (D3D12_BARRIER_SYNC_ALL.0 as u32 as u64) << side;
+                    SYNC_NONE.hit();
                 }
             }
             v.extend_from_slice(&e);
@@ -6427,7 +6458,7 @@ unsafe extern "system" fn create_root_signature_deserializer(data: *const c_void
     let _ours = crate::ours_at(106, "create_root_signature_deserializer");
     match unsafe { D3D12CreateRootSignatureDeserializer(data, bytes, riid, out) } {
         Ok(()) => S_OK,
-        Err(e) => e.code(),
+        Err(e) => failed!(e.code()),
     }
 }
 

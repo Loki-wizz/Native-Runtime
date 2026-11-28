@@ -207,7 +207,7 @@ fn present_now(queue: *mut c_void, surface: *mut c_void, rect: RECT, k: u64) -> 
             Ok(pr) => *guard = Some(pr),
             Err(e) => {
                 host::log!("gfx: swap chain failed: {e}");
-                return e.code();
+                return crate::failed!(e.code());
             }
         }
     }
@@ -216,7 +216,7 @@ fn present_now(queue: *mut c_void, surface: *mut c_void, rect: RECT, k: u64) -> 
         host::stop!("gfx: a present on a second queue: the swap chain is on the first (shown there)", ());
     }
     let layout = crate::texture_layout(surface).unwrap_or(0);
-    unsafe { show(pr, res, rect, layout, k) }.unwrap_or_else(|e| e.code())
+    unsafe { show(pr, res, rect, layout, k) }.unwrap_or_else(|e| crate::failed!(e.code()))
 }
 
 unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32, k: u64) -> windows::core::Result<HRESULT> {
