@@ -2258,6 +2258,8 @@ unsafe extern "system" fn dev_removal_step(_this: *mut c_void, step: u32) {
 unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, desc: *const D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, clear: *const D3D12_CLEAR_VALUE, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let _ours = crate::ours();
     note(Kind::Resource, riid);
+    let clear_pc = pc_clear(clear);
+    let clear = clear_pc.as_ref().map_or(std::ptr::null(), |c| c as *const D3D12_CLEAR_VALUE);
     let mut real = std::ptr::null_mut();
     let pd = unsafe { *desc };
     let game = GameDesc(pd);
@@ -2288,6 +2290,12 @@ unsafe extern "system" fn dev_create_fence(this: *mut c_void, value: u64, flags:
     let _ours = crate::ours();
     note(Kind::Fence, riid);
     unsafe { give(Kind::Fence, typed::<ID3D12Device>(this).CreateFence::<ID3D12Fence>(value, pcrange::fence_flags(flags)), out, "a fence") }
+}
+
+/// A clear value with its format as the PC names it (the console's D16S8 numbers, 118..120,
+/// are refused there: errors 816 and 817, and the game traps on the failed creation).
+fn pc_clear(c: *const D3D12_CLEAR_VALUE) -> Option<D3D12_CLEAR_VALUE> {
+    unsafe { c.as_ref() }.map(|c| D3D12_CLEAR_VALUE { Format: pcrange::format(c.Format, "a clear value"), ..*c })
 }
 
 // exe: C-01#14, X-654
@@ -2396,6 +2404,8 @@ fn pc_layout(dim: D3D12_RESOURCE_DIMENSION, l: D3D12_TEXTURE_LAYOUT) -> D3D12_TE
 unsafe extern "system" fn dev_create_committed3(this: *mut c_void, props: *const D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, desc: *const D3D12_RESOURCE_DESC1, layout: D3D12_BARRIER_LAYOUT, clear: *const D3D12_CLEAR_VALUE, session: *mut c_void, ncast: u32, cast: *const windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let _ours = crate::ours();
     note(Kind::Resource, riid);
+    let clear_pc = pc_clear(clear);
+    let clear = clear_pc.as_ref().map_or(std::ptr::null(), |c| c as *const D3D12_CLEAR_VALUE);
     let game = GameDesc::of1(unsafe { &*desc });
     let d = pc_desc1(unsafe { &*desc });
     let (flags, layout) = (pcrange::heap_flags(flags), D3D12_BARRIER_LAYOUT(console_layout(layout.0 as u32) as i32));
@@ -3512,6 +3522,8 @@ static MADE_AT: host::Counter = host::Counter::new("gfx: resources made at a gam
 unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const D3D12_RESOURCE_DESC1, layout: D3D12_BARRIER_LAYOUT, clear: *const D3D12_CLEAR_VALUE, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let _ours = crate::ours();
     note(Kind::Resource, riid);
+    let clear_pc = pc_clear(clear);
+    let clear = clear_pc.as_ref().map_or(std::ptr::null(), |c| c as *const D3D12_CLEAR_VALUE);
     MADE_AT.hit();
     let d = pc_desc1(unsafe { &*desc });
     let layout = D3D12_BARRIER_LAYOUT(console_layout(layout.0 as u32) as i32);
