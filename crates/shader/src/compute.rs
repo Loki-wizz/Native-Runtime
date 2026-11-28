@@ -38,14 +38,87 @@ pub(super) struct State {
     st_fmt: bool,
     /// The instruction asking the wave, for refusals.
     what: &'static str,
+    /// SCC branches (instruction index) whose condition is the same for every console wave of the
+    /// group (`group_uniform_branches`); every other branch may differ between waves.
+    uniform: std::collections::BTreeSet<usize>,
 }
 
 /// Compute launch: the LDS allocation from the dispatch blob's word 6 (read as
 /// COMPUTE_PGM_RSRC2), bits 23:15 in 512-byte units (exe: X-587, from the data; request H-01 to
 /// lane X): the 480 compute programs that use LDS memory all have it non-zero, the 2,204 others
 /// zero; no DS immediate offset reaches the end it gives, and 210 programs pass half of it.
-pub(super) fn setup(c: &mut Ctx, rsrc2: u32) {
+pub(super) fn setup(c: &mut Ctx, rsrc2: u32, code: &[u8]) {
     c.h.lds_words = (rsrc2 >> 15 & 0x1ff) * 128;
+    c.h.uniform = crate::isa::decode(code).map(|code| group_uniform_branches(&code, rsrc2)).unwrap_or_default();
+}
+
+/// The SCC branches whose condition is the same for every console wave of one group. Every wave of a group starts with the same user registers and group ids (guide 3.12);
+/// a scalar value differs between waves only through a wave's own data: a vector value read
+/// into a scalar (readfirstlane, readlane, a compare's mask, a carry), exec or vcc read as data,
+/// hardware state (s_getreg, the clocks, messages), the group-info word (it holds the wave's
+/// index), or a scalar load whose address depends on one of those. Flow-insensitive: a register
+/// varying anywhere counts as varying everywhere. SCC at a branch is that of the scalar
+/// instructions back to its last writer in the same straight run (a jump target in between
+/// counts as varying).
+fn group_uniform_branches(code: &[Inst], rsrc2: u32) -> std::collections::BTreeSet<usize> {
+    use crate::isa::Enc;
+    let mut v = [false; 128];
+    if rsrc2 >> 10 & 1 == 1 {
+        let r = (rsrc2 >> 1 & 0x1f) + (rsrc2 >> 7 & 1) + (rsrc2 >> 8 & 1) + (rsrc2 >> 9 & 1);
+        v[r as usize] = true;
+    }
+    let targets: std::collections::BTreeSet<u32> = code.iter().filter(|i| i.enc == Enc::Sopp && (2..=9).contains(&i.op)).map(|i| (i.off as i64 + 4 + 4 * (i.w[0] as u16 as i16 as i64)) as u32).collect();
+    // Scalar ALU instructions that leave SCC as it was (guide 12.1-12.4, the SCC column).
+    let keeps = |n: &str| ["s_mov", "s_cmov", "s_movk", "s_cmovk", "s_cselect", "s_mul_i32", "s_mul_hi", "s_mulk", "s_bfm", "s_brev", "s_getpc", "s_sext", "s_bitset", "s_movrel", "s_setreg", "s_getreg", "s_version", "s_call"].iter().any(|p| n.starts_with(p)) && !n.contains("saveexec");
+    let reads_scc = |n: &str| ["s_cselect", "s_cmov", "s_addc", "s_subb", "s_cbranch_scc"].iter().any(|p| n.starts_with(p));
+    let salu = |i: &Inst| matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopc | Enc::Sopk);
+    let scc_at = |k: usize, v: &[bool; 128]| -> bool {
+        let mut j = k;
+        while j > 0 {
+            if targets.contains(&code[j].off) {
+                return true;
+            }
+            j -= 1;
+            let i = &code[j];
+            let n = i.name().unwrap_or("");
+            if !salu(i) || keeps(n) {
+                continue;
+            }
+            // A writer that also reads SCC (s_addc, s_subb) is taken as varying.
+            return crate::sin::reads(i).iter().any(|&r| r >= 106 || v[r as usize]) || reads_scc(n);
+        }
+        true
+    };
+    loop {
+        let mut changed = false;
+        for (k, i) in code.iter().enumerate() {
+            let n = i.name().unwrap_or("");
+            let w = crate::sin::writes(i);
+            if w.is_empty() {
+                continue;
+            }
+            let vec_src = !salu(i) && i.enc != Enc::Smem;
+            let hw = n.starts_with("s_getreg") || n.starts_with("s_memtime") || n.starts_with("s_memrealtime") || n.starts_with("s_sendmsg");
+            let from = vec_src || hw || crate::sin::reads(i).iter().any(|&r| r >= 106 || v[r as usize]) || (reads_scc(n) && scc_at(k, &v));
+            if from {
+                for r in w {
+                    if r < 128 && !v[r as usize] {
+                        v[r as usize] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    code.iter().enumerate().filter(|(k, i)| i.name().is_some_and(|n| n.starts_with("s_cbranch_scc")) && !scc_at(*k, &v)).map(|(k, _)| k).collect()
+}
+
+/// A wave-uniform branch whose test is the same for every wave of the group.
+fn group_uniform(c: &Ctx, t: &crate::structure::Test) -> bool {
+    matches!(t, crate::structure::Test::Uniform(k) if c.h.uniform.contains(k))
 }
 
 /// Groupshared declarations and helpers for the top of the HLSL (after the lane exchange array).
@@ -127,7 +200,7 @@ pub(super) fn enter_if(c: &mut Ctx, t: &crate::structure::Test) -> (bool, bool) 
         crate::structure::Test::Lane(k) => Some((format!("t{}_{}", k.at, k.reg), false)),
         _ => None,
     });
-    let group = !lane && multi(c);
+    let group = !lane && multi(c) && !group_uniform(c, t);
     c.h.ldepth += lane as u32;
     c.h.gdepth += group as u32;
     (lane, group)
@@ -162,20 +235,19 @@ pub(super) fn enter_frame(c: &mut Ctx, is_loop: bool, body: &[crate::structure::
         c.h.partial_end = true;
     }
     let m = multi(c);
-    let g = is_loop && m;
-    c.h.gdepth += g as u32;
-    c.h.frames.push(if g { 4 } else { 0 });
+    // A loop's count per wave follows its exits: tests the waves may answer differently split
+    // the group (below); a loop left only under group-uniform tests runs alike in every wave.
+    c.h.frames.push(0);
     c.h.open.push(None);
     // A loop left by a break (or continued) under a splitting test runs its whole body on fewer
     // threads from the second iteration on, not only after the jump.
     if is_loop {
-        let f = c.h.frames.last_mut().unwrap();
-        if body.iter().any(|n| jumps(n, false, m, true)) {
-            *f |= 1;
+        if body.iter().any(|n| jumps(c, n, false, m, true)) {
+            *c.h.frames.last_mut().unwrap() |= 1;
             c.h.ldepth += 1;
         }
-        if m && body.iter().any(|n| jumps(n, false, m, false)) {
-            *f |= 2;
+        if m && body.iter().any(|n| jumps(c, n, false, m, false)) {
+            *c.h.frames.last_mut().unwrap() |= 2;
             c.h.gdepth += 1;
         }
     }
@@ -185,19 +257,22 @@ pub(super) fn leave_frame(c: &mut Ctx) {
     let f = c.h.frames.pop().unwrap_or(0);
     c.h.open.pop();
     c.h.ldepth -= (f & 1) as u32;
-    c.h.gdepth -= (f >> 1 & 1) as u32 + (f >> 2 & 1) as u32;
+    c.h.gdepth -= (f >> 1 & 1) as u32;
 }
 
 /// Before node `n` of the innermost frame's body: a break or continue under a test in `n`
 /// leaves the rest of the frame to fewer threads.
 pub(super) fn frame_node(c: &mut Ctx, n: &crate::structure::Node) {
     let m = multi(c);
-    let Some(f) = c.h.frames.last_mut() else { return };
-    if *f & 1 == 0 && jumps(n, false, m, true) {
+    let Some(&f) = c.h.frames.last() else { return };
+    let l = f & 1 == 0 && jumps(c, n, false, m, true);
+    let g = f & 2 == 0 && m && jumps(c, n, false, m, false);
+    let f = c.h.frames.last_mut().unwrap();
+    if l {
         *f |= 1;
         c.h.ldepth += 1;
     }
-    if *f & 2 == 0 && m && jumps(n, false, m, false) {
+    if g {
         *f |= 2;
         c.h.gdepth += 1;
     }
@@ -205,19 +280,19 @@ pub(super) fn frame_node(c: &mut Ctx, n: &crate::structure::Node) {
 
 /// Whether `n` holds a break or continue under a test that splits the group (a lane test; with
 /// several waves per group (`multi`) and not `lane_only`, any test).
-fn jumps(n: &crate::structure::Node, under: bool, multi: bool, lane_only: bool) -> bool {
+fn jumps(c: &Ctx, n: &crate::structure::Node, under: bool, multi: bool, lane_only: bool) -> bool {
     use crate::structure::{Node, Test};
     match n {
         Node::Break(_) | Node::Continue(_) => under,
         Node::If { test, then, els } => {
             let split = match test {
                 Test::Lane(_) => true,
-                _ => !lane_only && multi,
+                _ => !lane_only && multi && !group_uniform(c, test),
             };
             let u = under || split;
-            then.iter().chain(els.iter()).any(|x| jumps(x, u, multi, lane_only))
+            then.iter().chain(els.iter()).any(|x| jumps(c, x, u, multi, lane_only))
         }
-        Node::Block(b) | Node::Loop(b) => b.iter().any(|x| jumps(x, under, multi, lane_only)),
+        Node::Block(b) | Node::Loop(b) => b.iter().any(|x| jumps(c, x, under, multi, lane_only)),
         _ => false,
     }
 }
@@ -230,7 +305,16 @@ pub(super) fn end(c: &mut Ctx) {
 }
 
 /// S_BARRIER (guide 12.5 SOPP, 4.3): every wave of the group waits for the others.
+/// Under nothing but lane ifs, the barrier is taken with the ifs closed: s_barrier is a scalar
+/// instruction every wave runs whatever its exec, and a wave cannot be branched around a barrier
+/// the other waves still reach (the group would never meet), so every thread of the group is at
+/// it on the console; where all waves skip it alike, the extra sync orders nothing new.
 pub(super) fn barrier(c: &mut Ctx) -> Result<(), String> {
+    if let Some((_, reopen)) = split(c, true)? {
+        writeln!(c.body, "    GroupMemoryBarrierWithGroupSync();").unwrap();
+        c.body.push_str(&reopen);
+        return Ok(());
+    }
     converged(c, "s_barrier")?;
     writeln!(c.body, "    GroupMemoryBarrierWithGroupSync();").unwrap();
     Ok(())
@@ -240,8 +324,10 @@ pub(super) fn barrier(c: &mut Ctx) -> Result<(), String> {
 /// word is "0u" in wave32. Every thread sets its bit in its 32-lane word of bal_ between barriers.
 fn ballot(c: &mut Ctx, bit: &str) -> Result<(String, String), String> {
     let what = format!("{} (the console wave's mask of {bit})", c.h.what);
-    // Inside lane ifs only, of an exec bit: asked with the ifs closed (see split).
-    let exec = bit == "act_" || bit.starts_with('t') && bit.ends_with("_126");
+    // Inside lane ifs only, of an exec bit or of a lane mask read as data: asked with the ifs
+    // closed (see split), of the threads present only, as the structurer's check takes a mask
+    // read as data (check.rs: the bits of the threads at that point).
+    let exec = bit == "act_" || bit.starts_with('t') && bit.ends_with("_126") || bit.starts_with('m') || bit == "vcc_l";
     let (bit, reopen) = match split(c, exec)? {
         Some((conds, reopen)) => (format!("({conds} && {bit})"), reopen),
         None => {
@@ -1285,11 +1371,16 @@ mod tests {
         let d = crate::dxc::Dxc::new().unwrap();
         d.compile(&l.hlsl, l.profile, DXC_ARGS).unwrap();
         // s_mov_b32 s0, 1 ; s_cmp_eq_u32 s0, 1 ; s_cbranch_scc0 +1 ; s_barrier ; s_endpgm: the
-        // barrier under a wave-uniform branch is group-uniform for one wave per group only.
+        // branch's test is a constant, the same in every wave, so the barrier under it is
+        // group-uniform for one wave per group and for two.
         let br = [0xbe80_0381, 0xbf06_8100, 0xbf84_0001, 0xbf8a_0000, 0xbf81_0000, isa::S_CODE_END];
         assert!(lift_with("t", &cs(&br, 0), &env).is_ok());
         let two = Env { numthreads: Some([128, 1, 1]), ..Default::default() };
-        assert!(lift_with("t", &cs(&br, 0), &two).err().unwrap().contains("group of several waves"));
+        assert!(lift_with("t", &cs(&br, 0), &two).is_ok());
+        // The test from a wave's own lane (v_readfirstlane_b32 s0, v0 first): two waves may
+        // branch differently, refused.
+        let brw = [0x7e00_0500, 0xbf06_8100, 0xbf84_0001, 0xbf8a_0000, 0xbf81_0000, isa::S_CODE_END];
+        assert!(lift_with("t", &cs(&brw, 0), &two).err().unwrap().contains("group of several waves"));
         // A loop the threads leave one by one (exec narrowed each pass, wave-level back branch):
         // v_mov_b32 v1, 0 ; L: s_barrier ; v_add_nc_u32 v1, 1, v1 ; v_cmpx_gt_u32 v0, v1 ;
         // s_cbranch_execnz L ; s_endpgm. The barrier heads the body but runs on fewer threads
@@ -1299,6 +1390,21 @@ mod tests {
         assert!(r.as_ref().err().is_some_and(|e| e.contains("s_barrier under a lane test")), "{:?}", r.as_ref().map(|l| l.hlsl.clone()));
         // The same code with no LDS allocation is refused by name.
         assert!(lift_with("t", &cs(&words, 0), &env).err().unwrap().contains("no LDS allocation"));
+    }
+
+    #[test]
+    fn a_barrier_in_a_loop_counted_alike_by_every_wave_lifts() {
+        // s_add_u32 s0, 0, 0 ; L: s_barrier ; s_add_u32 s0, s0, 1 ; s_cmp_lt_u32 s0, 4 ;
+        // s_cbranch_scc1 L ; s_endpgm: two console waves per group, the same count in each.
+        let same = [0x8000_8080, 0xbf8a_0000, 0x8000_8100, 0xbf0a_8400, 0xbf85_fffc, 0xbf81_0000, isa::S_CODE_END];
+        let two = Env { numthreads: Some([128, 1, 1]), ..Default::default() };
+        let l = lift_with("t", &cs(&same, 0), &two);
+        assert!(l.as_ref().is_ok_and(|l| l.hlsl.contains("GroupMemoryBarrierWithGroupSync")), "{:?}", l.err());
+        // The count from a wave's own lane (v_readfirstlane_b32 s1, v0 ; s_cmp_lt_u32 s0, s1):
+        // the waves may go round different numbers of times, so the barrier is refused.
+        let wave = [0x8000_8080, 0x7e02_0500, 0xbf8a_0000, 0x8000_8100, 0xbf0a_0100, 0xbf85_fffc, 0xbf81_0000, isa::S_CODE_END];
+        let r = lift_with("t", &cs(&wave, 0), &two);
+        assert!(r.as_ref().err().is_some_and(|e| e.contains("several waves")), "{:?}", r.as_ref().map(|l| l.hlsl.clone()));
     }
 
 }
