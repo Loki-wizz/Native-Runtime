@@ -169,6 +169,12 @@ struct Row {
 /// A graphics stream's key and row, with the programs to keep. `None`: the root is unknown.
 fn graphics_key(s: &[u8]) -> Option<(u128, Row, Vec<(u128, Vec<u8>)>)> {
     let root = root_of(word(s, ROOT_PTR) as usize)?;
+    Some(keyed(s, root, &hash, true))
+}
+
+/// A stream's key with its root's key `root`, each program named by `ident`; its programs kept
+/// when `keep`.
+fn keyed(s: &[u8], root: u128, ident: &dyn Fn(&[u8]) -> u128, keep: bool) -> (u128, Row, Vec<(u128, Vec<u8>)>) {
     let mut canon = s.to_vec();
     canon[ROOT_PTR..ROOT_PTR + 8].fill(0);
     if canon.len() >= 0x2b0 {
@@ -185,11 +191,13 @@ fn graphics_key(s: &[u8]) -> Option<(u128, Row, Vec<(u128, Vec<u8>)>)> {
         canon[f..f + 8].fill(0);
         if p != 0 && len != 0 {
             let b = unsafe { std::slice::from_raw_parts(p as *const u8, len) };
-            let k = hash(b);
+            let k = ident(b);
             h.feed(&(f as u64).to_le_bytes());
             h.feed(&k.to_le_bytes());
             stages.push((f, k));
-            programs.push((k, b.to_vec()));
+            if keep {
+                programs.push((k, b.to_vec()));
+            }
         }
     }
     let mut layout = Vec::new();
@@ -208,7 +216,78 @@ fn graphics_key(s: &[u8]) -> Option<(u128, Row, Vec<(u128, Vec<u8>)>)> {
         }
     }
     h.feed(&canon);
-    Some((h.finish(), Row { compute: false, root, stages, layout, stream: canon }, programs))
+    (h.finish(), Row { compute: false, root, stages, layout, stream: canon }, programs)
+}
+
+// ---- the game's descriptions and the bound list ----
+
+/// A console container's name: its digest (the 16 bytes after its magic) and length; the
+/// whole content for one without a digest.
+fn container_name(c: &[u8]) -> u128 {
+    match c.get(4..20) {
+        Some(d) if d.iter().any(|&b| b != 0) => u128::from_le_bytes(d.try_into().unwrap()) ^ (c.len() as u128) << 64,
+        _ => hash(c),
+    }
+}
+
+/// The key of a graphics description as the game gave it (slot 86: its stream, root key
+/// `root`): the same across runs, named by its containers (no conversion needed).
+pub(crate) fn game_graphics_key(s: &[u8], root: u64) -> u128 {
+    keyed(s, root as u128, &container_name, false).0
+}
+
+/// The same for a compute description (slot 62).
+pub(crate) fn game_compute_key(cs: &[u8], root: u64) -> u128 {
+    let mut h = Hasher::new();
+    h.feed(b"game compute");
+    h.feed(&root.to_le_bytes());
+    h.feed(&container_name(cs).to_le_bytes());
+    h.finish()
+}
+
+/// The descriptions lists bound: (an earlier run's, this run's and theirs, changed since the
+/// last write). `bound.tsv` beside `warm.tsv`.
+struct Bound {
+    before: HashSet<u128>,
+    all: HashSet<u128>,
+    dirty: bool,
+}
+static BOUND: Mutex<Option<Bound>> = Mutex::new(None);
+
+fn bound<T>(f: impl FnOnce(&mut Bound) -> T) -> T {
+    let mut g = BOUND.lock().unwrap();
+    let b = g.get_or_insert_with(|| {
+        let before: HashSet<u128> = if files_on() {
+            std::fs::read_to_string(dir().join("bound.tsv")).unwrap_or_default().lines().skip(1).filter_map(unhex).collect()
+        } else {
+            HashSet::new()
+        };
+        Bound { all: before.clone(), before, dirty: false }
+    });
+    f(b)
+}
+
+/// An earlier run bound the description `key`: it is made ahead.
+pub(crate) fn bound_before(key: u128) -> bool {
+    bound(|b| b.before.contains(&key))
+}
+
+/// A list bound the description `key` (its first bind this run).
+pub(crate) fn bound_now(key: u128) {
+    bound(|b| {
+        if b.all.insert(key) {
+            b.dirty = true;
+        }
+    })
+}
+
+fn bound_text() -> Option<String> {
+    let mut g = BOUND.try_lock().ok()?;
+    let b = g.as_mut().filter(|b| b.dirty)?;
+    b.dirty = false;
+    let mut keys: Vec<u128> = b.all.iter().copied().collect();
+    keys.sort_unstable();
+    Some(std::iter::once("key".to_string()).chain(keys.into_iter().map(hex)).map(|l| l + "\n").collect())
 }
 
 fn compute_key(root: u128, cs: &[u8]) -> (u128, Row) {
@@ -555,10 +634,12 @@ pub(crate) fn flush() {
         w.dirty = false;
         warm_text(w)
     }));
-    if let Some(t) = text {
-        let tmp = d.join("warm.tsv.tmp");
-        if std::fs::write(&tmp, t).is_ok() {
-            let _ = std::fs::rename(&tmp, d.join("warm.tsv"));
+    for (name, t) in [("warm.tsv", text), ("bound.tsv", bound_text())] {
+        if let Some(t) = t {
+            let tmp = d.join(name).with_extension("tsv.tmp");
+            if std::fs::write(&tmp, t).is_ok() {
+                let _ = std::fs::rename(&tmp, d.join(name));
+            }
         }
     }
     if let Ok(mut g) = LIB.try_lock() {
