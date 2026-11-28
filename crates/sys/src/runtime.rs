@@ -329,7 +329,7 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
 /// installs here. At the other, it skips the chunk-selector walk that picks its region and
 /// language flags, and keeps the build's defaults.
 static PACKAGED: host::Counter = host::Counter::new("sys: XPackage asked whether packaged (answered: no)");
-unsafe extern "system" fn is_packaged() -> bool {
+unsafe extern "system" fn is_packaged(_this: usize) -> bool {
     if PACKAGED.hit() == 1 {
         host::log!("sys: XPackageIsPackagedProcess: no (the game's content is its folder)");
     }

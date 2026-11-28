@@ -332,9 +332,8 @@ pub(crate) unsafe extern "system" fn set_process_queue(_this: usize, q: usize) {
     }
 }
 
-// Slot 29: called with no arguments, not even the object, before every queue call (the thread
-// check; the forwarder passes none, cpcheck). Nothing to do.
-pub(crate) unsafe extern "system" fn ensure() -> i32 {
+// Slot 29: called with only the object before every queue call (the thread check). Nothing to do.
+pub(crate) unsafe extern "system" fn ensure(_this: usize) -> i32 {
     S_OK
 }
 
