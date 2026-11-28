@@ -164,6 +164,16 @@ fn main() {
             xlate::emit::set_raw_views(raw);
             build(&args[2], &args[4], num("--threads", 16) as usize)
         }
+        // (lane H) `xlate contract <shaders.rpf> --out <tsv> [--threads N]`: the compute
+        // programs' contract table (CONTRACTS.md), translated as `build` translates them.
+        Some("contract") if args.len() >= 5 && args[3] == "--out" => {
+            let num = |flag: &str, default: u32| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|t| t.parse().ok()).unwrap_or(default);
+            xlate::emit::set_host_max_wave(32);
+            // SAFETY: set before any thread starts; the translator reads it once.
+            unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
+            xlate::emit::set_raw_views(if xlate::emit::constants_raw() { xlate::emit::SLOT_STRIDES_COUNT } else { 0 });
+            contract(&args[2], &args[4], num("--threads", 8) as usize).map(|_| 0)
+        }
         // (lane G) `xlate meshfit <native shader cache> --out <cache folder>`: the mesh programs
         // `build` left in misses.tsv for their outputs' size, made per pixel program
         // (`xlate::meshfit`): meshpairs\<mesh>.<pixel>.{ms,ps}.{dxil,bind}, meshpairs.tsv.
@@ -580,4 +590,177 @@ fn mesh_pairs(
         rec.unknown_mesh
     );
     Ok((covered, report))
+}
+
+// ---- Lane H: `xlate contract` (CONTRACTS.md, the compute programs' table) ----
+
+/// `xlate contract <shaders.rpf> --out <tsv> [--threads N]`: for every compute container, what
+/// the console program expects (its own code: wave, thread group, LDS, each kind of memory access
+/// and atomic, title memory, ray walks) against what the translation gives (its wave form, the
+/// DXIL thread group, the `.bind` lines), one row each. Translated as `build` does (wave 32, the
+/// slot remap, raw views as the build's marker), not validated (the build validates).
+fn contract(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
+    let t0 = std::time::Instant::now();
+    let list: Vec<(String, String, Vec<u8>)> = containers(rpf, false)?.into_iter().filter(|(_, _, c)| shader::container::kind(c).is_some_and(|k| k.0 == "cs")).collect();
+    eprintln!("xlate contract: {} compute containers ({:.0} s)", list.len(), t0.elapsed().as_secs_f64());
+    let next = AtomicUsize::new(0);
+    let rows: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| loop {
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                let Some((src, name, c)) = list.get(k) else { break };
+                let row = contract_row(src, name, c);
+                rows.lock().unwrap().push((k, row));
+            });
+        }
+    });
+    let mut rows = rows.into_inner().unwrap();
+    rows.sort_by_key(|r| r.0);
+    let t = char::from(9);
+    let head = [
+        "key", "name", "console_wave", "console_threads", "lds_bytes", "translated", "form", "dxil_threads", "threads_status", "wave_status", "lds_status",
+        "buffer_loads", "buffer_stores", "buffer_atomics", "computed_buffer_offsets", "largest_buffer_imm_offset", "image_reads", "image_stores", "image_atomics",
+        "lds_ops", "lds_atomics", "global_loads", "global_stores", "global_atomics", "scalar_buffer_loads", "barriers", "bvh_tests",
+        "title_memory", "rt_registry", "root_srvs", "root_uavs", "table_uav_writes", "root_views", "user_dwords", "error",
+    ];
+    let mut text = head.join(&t.to_string()) + "\n";
+    for (_, r) in &rows {
+        text += r;
+        text.push('\n');
+    }
+    std::fs::write(out, text).map_err(|e| format!("{out}: {e}"))?;
+    eprintln!("xlate contract: {} rows to {out} in {:.0} s", rows.len(), t0.elapsed().as_secs_f64());
+    Ok(rows.len())
+}
+
+fn contract_row(_src: &str, name: &str, c: &[u8]) -> String {
+    let t = char::from(9);
+    let key = hex(&c[4..20]);
+    let err = |e: String| format!("{key}{t}{name}{}{t}{}", format!("{t}-").repeat(33), e.replace(['\t', '\n'], " "));
+    let native = match xlate::Container::parse(c).map_err(|e| e.to_string()).and_then(|ct| {
+        let part = ct.part(xlate::FourCC::DXIL).or(ct.part(xlate::FourCC::ACCC)).ok_or("no DXIL part".to_string())?;
+        xlate::native_programs(part.data).map_err(|e| e.to_string())
+    }) {
+        Ok(v) => match v.into_iter().find(|p| p.stage == xlate::HwStage::Cs) {
+            Some(p) => p,
+            None => return err("no compute program".into()),
+        },
+        Err(e) => return err(e),
+    };
+    let (rsrc2, cthreads) = match &native.io {
+        xlate::native::StageIo::Cs(io) => (io.rsrc2, io.threads),
+        _ => (0, [0, 0, 0]),
+    };
+    let lds = (rsrc2 >> 15 & 0x1ff) * 512;
+    // The console code's accesses, by kind (the IR's instructions, every block).
+    let mut n = std::collections::BTreeMap::<&str, u64>::new();
+    let mut imm = 0u32;
+    if let Ok(p) = xlate::ir::build(&native.code, native.wave64, native.vgprs) {
+        for b in &p.blocks {
+            for i in &b.insts {
+                let m = i.name();
+                let atomic = m.contains("atomic");
+                let kind = if m.starts_with("buffer_") || m.starts_with("tbuffer_") {
+                    if let xlate::gfx10::Fields::Buffer { offset, offen, idxen, .. } = &i.fields {
+                        imm = imm.max(*offset as u32);
+                        if *offen || *idxen {
+                            *n.entry("computed_buffer_offsets").or_default() += 1;
+                        }
+                    }
+                    if atomic { "buffer_atomics" } else if m.contains("store") { "buffer_stores" } else { "buffer_loads" }
+                } else if m.starts_with("image_bvh") {
+                    "bvh_tests"
+                } else if m.starts_with("image_") {
+                    if atomic { "image_atomics" } else if m.contains("store") { "image_stores" } else { "image_reads" }
+                } else if m.starts_with("ds_") {
+                    let read_write = ["ds_read", "ds_write", "ds_load", "ds_store", "ds_swizzle", "ds_permute", "ds_bpermute", "ds_nop"];
+                    if read_write.iter().any(|x| m.starts_with(x)) { "lds_ops" } else { "lds_atomics" }
+                } else if m.starts_with("global_") || m.starts_with("flat_") {
+                    if atomic { "global_atomics" } else if m.contains("store") { "global_stores" } else { "global_loads" }
+                } else if m.starts_with("s_buffer_load") {
+                    "scalar_buffer_loads"
+                } else if m == "s_barrier" {
+                    "barriers"
+                } else {
+                    continue;
+                };
+                *n.entry(kind).or_default() += 1;
+            }
+        }
+    }
+    // The translation: its form and its .bind lines.
+    let _ = xlate::emit::take_form();
+    let made = std::panic::catch_unwind(|| xlate::emit::translate(c));
+    let form = xlate::emit::take_form();
+    let (translated, bindtext, error) = match made {
+        Ok(Ok(h)) => ("ok", bind(&h, &h.dxil), String::new()),
+        Ok(Err(e)) => ("refused", String::new(), e.to_string()),
+        Err(_) => ("panic", String::new(), "translator panic".into()),
+    };
+    let lines: Vec<Vec<&str>> = bindtext.lines().map(|l| l.split('\t').collect()).collect();
+    let field = |k: &str| lines.iter().filter(|l| l[0] == k).map(|l| l[1..].join(",")).collect::<Vec<_>>();
+    let dthreads = field("threads").first().cloned().unwrap_or_default();
+    let product = |s: &str| s.split(',').filter_map(|x| x.parse::<u32>().ok()).product::<u32>();
+    let cprod: u32 = cthreads.iter().product();
+    let threads_status = if translated != "ok" {
+        "MISMATCH"
+    } else if product(&dthreads) == cprod {
+        "MATCH"
+    } else if product(&dthreads) * 2 == cprod && form.starts_with("two lanes per host lane") {
+        "MATCH (two console lanes per host lane)"
+    } else {
+        "MISMATCH"
+    };
+    let wave_status = if translated != "ok" {
+        "MISMATCH"
+    } else if form.contains("APPROXIMATE") {
+        "MISMATCH"
+    } else if native.wave64 && form.is_empty() {
+        "UNKNOWN"
+    } else {
+        "MATCH"
+    };
+    // Direct3D 12: 32 KiB of group shared memory a thread group (the console: 64 KiB).
+    let lds_status = if lds <= 32768 { "MATCH" } else { "MISMATCH" };
+    let srvs = field("root_srv");
+    let get = |k: &str| *n.get(k).unwrap_or(&0);
+    let cols: Vec<String> = vec![
+        key.clone(),
+        name.to_string(),
+        (if native.wave64 { 64 } else { 32 }).to_string(),
+        format!("{}x{}x{}", cthreads[0], cthreads[1], cthreads[2]),
+        lds.to_string(),
+        translated.to_string(),
+        if form.is_empty() { "-".into() } else { form.clone() },
+        if dthreads.is_empty() { "-".into() } else { dthreads.replace(',', "x") },
+        threads_status.into(),
+        wave_status.into(),
+        lds_status.into(),
+        get("buffer_loads").to_string(),
+        get("buffer_stores").to_string(),
+        get("buffer_atomics").to_string(),
+        get("computed_buffer_offsets").to_string(),
+        imm.to_string(),
+        get("image_reads").to_string(),
+        get("image_stores").to_string(),
+        get("image_atomics").to_string(),
+        get("lds_ops").to_string(),
+        get("lds_atomics").to_string(),
+        get("global_loads").to_string(),
+        get("global_stores").to_string(),
+        get("global_atomics").to_string(),
+        get("scalar_buffer_loads").to_string(),
+        get("barriers").to_string(),
+        get("bvh_tests").to_string(),
+        (if field("memory").is_empty() { "no" } else { "yes" }).into(),
+        (if srvs.iter().any(|s| s == "249") { "yes" } else { "no" }).into(),
+        srvs.join(" "),
+        field("root_uav").join(" "),
+        field("table_uav_write").len().to_string(),
+        field("root_view").len().to_string(),
+        field("user_dwords").first().cloned().unwrap_or_default(),
+        error.replace(['\t', '\n'], " "),
+    ];
+    cols.join(&t.to_string())
 }
