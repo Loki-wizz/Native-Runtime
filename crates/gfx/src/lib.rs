@@ -40,6 +40,7 @@ mod roots;
 mod stamps;
 mod textures;
 mod twin;
+mod uses;
 pub use textures::{castable_formats, on_processor_textures};
 mod views;
 pub use roots::CONSTANT_SPACE;
@@ -4902,6 +4903,7 @@ unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, f
     if !ready(this) {
         return;
     }
+    uses::count(this, uses::Use::Draw); // lane H: <run>.pipeline-uses.tsv
     if let Some(l) = lacking(this) {
         return programs::skipped(l, false);
     }
@@ -4925,6 +4927,7 @@ unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: 
     if !ready(this) {
         return;
     }
+    uses::count(this, uses::Use::Draw); // lane H: <run>.pipeline-uses.tsv
     if let Some(l) = lacking(this) {
         return programs::skipped(l, false);
     }
@@ -4948,6 +4951,7 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
     if !ready(this) {
         return;
     }
+    uses::count(this, uses::Use::Dispatch); // lane H: <run>.pipeline-uses.tsv
     if let Some(l) = lacking(this) {
         return programs::skipped(l, true);
     }
@@ -5011,6 +5015,7 @@ unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, 
     if !ready(this) {
         return;
     }
+    uses::count(this, uses::Use::Mesh); // lane H: <run>.pipeline-uses.tsv
     if let Some(l) = lacking(this) {
         return programs::skipped(l, false);
     }
