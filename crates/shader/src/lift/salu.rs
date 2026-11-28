@@ -185,6 +185,12 @@ pub(super) fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
                 "s_mov_b32" => (Some(a), None),
                 "s_not_b32" => (Some(format!("(~{a})")), Some(format!("(~{a}) != 0u ? 1u : 0u"))),
                 "s_brev_b32" => (Some(format!("reversebits({a})")), None),
+                // S_BITSET0/1_B32 (guide 12.3): D.u[S0.u[4:0]] = 0 / 1, the other bits of D kept.
+                "s_bitset0_b32" | "s_bitset1_b32" => {
+                    let o = old(c)?;
+                    let e = if name == "s_bitset0_b32" { format!("({o} & ~(1u << ({a} & 31u)))") } else { format!("({o} | (1u << ({a} & 31u)))") };
+                    (Some(e), None)
+                }
                 "s_bcnt1_i32_b32" => (Some(format!("countbits({a})")), Some(format!("{a} != 0u ? 1u : 0u"))),
                 "s_bcnt0_i32_b32" => (Some(format!("countbits(~{a})")), Some(format!("~{a} != 0u ? 1u : 0u"))),
                 "s_ff1_i32_b32" => (Some(format!("firstbitlow({a})")), None),
