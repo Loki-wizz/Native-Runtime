@@ -163,7 +163,7 @@ fn alloc_goes_to_default_then_through_the_hooks() {
     assert_eq!([SEEN[0].load(Ordering::Relaxed), SEEN[1].load(Ordering::Relaxed), SEEN[2].load(Ordering::Relaxed)], [0x4000, 0xf0814000, 0x6000_0000]);
 }
 
-/// Both PC homes open as Direct3D 12 heaps in place, on the software renderer.
+/// Both PC-memory homes (the slow form) open as Direct3D 12 heaps, on the software renderer.
 #[test]
 fn commits_and_sections_open_as_d3d12_heaps() {
     let _serial = crate::serial();
@@ -187,7 +187,7 @@ fn commits_and_sections_open_as_d3d12_heaps() {
     assert_eq!(unsafe { h.GetDesc() }.SizeInBytes, 16 * PAGE as u64);
 }
 
-/// The card reads a game address's bytes at the address `home` gives: a commit opened in place
+/// The card reads a game address's bytes at the address `home` gives: a commit opened as a heap
 /// and a page in a placeholder, each copied on WARP into a read-back buffer and compared.
 #[test]
 fn the_card_reads_game_addresses_at_their_homes() {

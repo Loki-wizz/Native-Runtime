@@ -1,14 +1,15 @@
 //! Where the card reads a game GPU address: the Direct3D 12 buffer and offset holding its bytes.
 //!
-//! On the console a GPU address is the processor address of the same bytes. Here each region's
-//! home is found at the first lookup and kept:
+//! A game GPU address is the processor address of the same bytes. Each region's home is found at
+//! the first lookup and kept:
 //! - homes registered by a higher crate (`set_home`: e.g. `stream`'s card copy at arrival, or a
 //!   `gfx` resource made over the placeholder area) come first;
 //! - the write-only pool: its GPU upload heaps;
-//! - a commit (coherent pools and the rest): the PC memory itself, opened in place as a heap
-//!   (`OpenExistingHeapFromAddress`) with one buffer over it;
-//! - a page in a placeholder: its section opened as a heap (`OpenExistingHeapFromFileMapping`)
-//!   with one buffer over it, so a home runs only as far as the view (`contiguous`).
+//! - the slow form, every bind counted (`home_for`): a commit's PC memory opened as a heap
+//!   (`OpenExistingHeapFromAddress`), or a placeholder page's section opened as a heap
+//!   (`OpenExistingHeapFromFileMapping`), each with one buffer over it (a section's home runs
+//!   only as far as the view, `contiguous`). By kind: the coherent pools are read-back memory
+//!   (the card writes, the processor reads); anything else here is a gap, named by its count.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -37,7 +38,7 @@ unsafe impl Send for Res {}
 struct Homes {
     /// Registered by higher crates: va -> (len, buffer, offset in it).
     set: BTreeMap<usize, (usize, Res, u64)>,
-    /// Commits opened in place, by region base.
+    /// Commits opened as heaps for the card (slow form), by region base.
     regions: HashMap<usize, Res>,
     /// Sections opened as heaps, by section id.
     sections: HashMap<usize, Res>,

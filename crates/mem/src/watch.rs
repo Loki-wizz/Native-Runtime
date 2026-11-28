@@ -1,8 +1,9 @@
 //! A measuring switch (`VICTORY_MEM_WATCH=1`): how much the processor reads and writes the
 //! graphics heap's three parts the card reads as one buffer (tables and constants,
 //! write-combined, cached; exe: X-416), per frame, split by who: the game's own code, ours, or
-//! anything else (drivers, the system). It decides which parts may move onto card memory, where
-//! processor reads run at 12-51 MB/s (orchestrator, 2026-11-27: reads well under 1 MB a frame).
+//! anything else (drivers, the system). An instrument, deleted once a run has named each reader:
+//! the heap lives in card memory, where processor reads run at 12-51 MB/s, so a reader there is
+//! a cost to find (orchestrator, 2026-11-27: reads well under 1 MB a frame).
 //!
 //! Every view mapped into a part is made inaccessible. The first access to a 4 KiB page faults
 //! once: a read is counted and leaves the page readable (so a later write still faults and is

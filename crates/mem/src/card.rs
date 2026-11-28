@@ -3,9 +3,9 @@
 //! The game takes its pool at boot and keeps whatever address it is given. That boot runs from
 //! the first C++ static initializer, long before the game creates its device (exe: X-77), and
 //! calls D3D12ConfigureVirtualMemoryX just before the pools (X-74). So unless `gfx` makes the real
-//! device at that call, a stand-in must hold the address first. So the address is chosen
-//! at the call, at the top of the window [4 GiB, 2^37) on the 2 MiB line, and PC memory stands
-//! there until `gfx` hands down the device. Then the pool moves onto processor-writable card
+//! device at that call, a fallback must hold the address first. So the address is chosen
+//! at the call, at the top of the window [4 GiB, 2^37) on the 2 MiB line, with PC memory there as the
+//! fallback until `gfx` hands down the device (in the game the device comes first). Then the pool moves onto processor-writable card
 //! heaps (GPU upload heaps) mapped end to end at that same address: every other free range large
 //! enough to take a heap is reserved for the moment of the mapping (the fence), so the driver's
 //! only choice is ours. Bytes the game wrote meanwhile are carried over once. If the card cannot
@@ -29,8 +29,8 @@ const MAX_HEAP: usize = 2 << 30;
 const SLACK: usize = 0;
 
 static ON_CARD: host::Counter = host::Counter::new("mem: write-only pool moved onto GPU upload heaps (card memory)");
-static ON_UPLOAD: host::Counter = host::Counter::new("mem: write-only pool moved onto upload heaps in PC memory (no GPU upload heaps)");
-static STAYS_PC: host::Counter = host::Counter::new("mem: write-only pool stays in PC memory (card heaps not placed)");
+static ON_UPLOAD: host::Counter = host::Counter::new("mem: write-only pool moved onto upload heaps in PC memory (no GPU upload heaps: slow form)");
+static STAYS_PC: host::Counter = host::Counter::new("mem: write-only pool stays in PC memory (card heaps not placed: slow form)");
 static CARRIED: host::Counter = host::Counter::new("mem: write-only pool 64 KiB blocks carried over to the card");
 
 struct Dev(ID3D12Device);
@@ -75,7 +75,7 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
     if base == 0 {
         return 0;
     }
-    // Only the address is needed when the card takes the pool at once: no stand-in, nothing to carry.
+    // Only the address is needed when the card takes the pool at once: no fallback, nothing to carry.
     if dev.is_none() && unsafe { VirtualAlloc(Some(base as _), size, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
         release(base);
         return 0;
@@ -91,7 +91,7 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
 /// any XMem call (exe: X-74, X-77); the write-only pool then goes onto the card at its own call.
 /// Called after the pool, it moves the pool onto the card now.
 ///
-/// Hazard: between freeing the stand-in and the driver's mapping, another thread's allocation of
+/// Hazard: between freeing the fallback PC memory and the driver's mapping, another thread's allocation of
 /// a heap's size or more fails (the fence), and one that lands in the freed range makes the
 /// placement fail (then the pool stays in PC memory). Best called before the game starts its
 /// worker threads.

@@ -2,8 +2,9 @@
 //!
 //! Every region the game asks for is homed at its own call, from the class it declares
 //! (allocation type, flags, protection), and kept in one table with its kind and its home:
-//! - processor-only reservations and commits, and the coherent pools, are plain Windows memory,
-//!   committed whole, so a Direct3D 12 heap can later be opened over them in place;
+//! - processor-only reservations and commits, and the coherent pools (read-back memory: the card
+//!   writes, the processor reads), are plain Windows memory, committed whole; the write-only
+//!   uncached commit is a GPU upload heap from the start (`card::commit_on_card`);
 //! - every region that takes physical pages later is a real Windows placeholder, and physical
 //!   pages are pages of a section, mapped as views exactly where the game maps them (`pages`);
 //! - the write-only pool sits in the window [4 GiB, 2^37) and moves onto two processor-writable

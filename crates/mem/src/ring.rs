@@ -1,3 +1,7 @@
+//! Off by default (`VICTORY_MEM_RING=1`) and to be deleted: with the graphics heap on the card
+//! (`resources::graphics_heap_mapped`) nothing is copied per submission. It goes once a card
+//! run passes without it (audit C-2, with lane C).
+//!
 //! The per-submission ring for the graphics heap (PLAN section 5). The game hands out chunks of
 //! the heap's tables-and-constants part from its own allocator (no interface call: a patch at
 //! its refill function calls `chunk_handed`). Each chunk gets its place in processor-writable
@@ -8,8 +12,8 @@
 //! and a new block is made when none is free (counted). Agreed with lane C.
 //!
 //! The ring carries only chunks (exe: X-304). The descriptor-slot parts the processor writes
-//! directly (free list, raw views, table fills) are not fed through it: they stay coherent PC
-//! memory, read in place through `mem::home`, so every such write is seen without a copy.
+//! directly (free list, raw views, table fills) are not fed through it: they are read where the
+//! game writes them, through `mem::home`, so every such write is seen without a copy.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;

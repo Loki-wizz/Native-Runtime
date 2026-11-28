@@ -32,8 +32,9 @@ pub enum ResourceHome {
     /// It lives in this GPU upload heap from `offset` (textures may be placed in it), seen
     /// whole by `buffer`; the game's address shows the same bytes.
     Upload { heap: ID3D12Heap, buffer: ID3D12Resource, offset: u64 },
-    /// Not in the placeholder area (or the card could not take it): its home is `mem::home`.
-    InPlace,
+    /// PC memory read by the card (the slow form; every bind counted by `mem::home_for`): not in a
+    /// range of ours on the card, or the card could not take it. Its home is `mem::home`.
+    PcMemory,
 }
 
 /// A piece of a split resource (`resource_spans`): `len` bytes from `offset` in the game's resource.
@@ -41,26 +42,19 @@ pub enum ResourceHome {
 pub struct Span {
     pub offset: u64,
     pub len: u64,
-    /// `InPlace` (PC memory, `mem::home`; chunks of the tables and constants: `mem::ring_home`)
-    /// or `Card` (shader-written only: gfx makes a default-heap resource and registers it).
+    /// `PcMemory` (`mem::home`, the slow form) or `Card` (gfx makes a default-heap resource and
+    /// registers it).
     pub home: ResourceHome,
 }
 
-/// The graphics heap's write-combined part on a card-only heap: right only if the processor
-/// never touches it (exe: X-366..X-373 infer so; `watch` checks it). Off: coherent PC memory.
-const PARTS_ON_CARD: bool = false;
-
 static SPLIT: host::Counter = host::Counter::new("mem: game resources split over several parts");
 
-/// One game resource laid over several parts of ours with different homes (the graphics heap's
-/// device resource over its tables-and-constants, write-combined and cached parts), for `gfx`
-/// when `resource_made` answers `InPlace`: one resource per span behind the one game object,
-/// views and binds resolved by offset. Every part stays PC memory, read and written by both
-/// sides as on the console (the tables and constants' chunks reach the card through the ring).
-/// The cached part is processor-written every frame (exe: X-366..X-373), so it stays processor-
-/// visible; the write-combined part may be card-only, which one watched run settles
-/// (`PARTS_ON_CARD`, `VICTORY_MEM_WATCH`, request B-04). `None` when the range lies in one part (or is not all ours).
-/// Spans are in address order and cover the range.
+/// One game resource laid over several regions of ours with different homes, for `gfx` when
+/// `resource_made` answers `PcMemory`: one resource per span behind the one game object, views
+/// and binds resolved by offset. The graphics heap is one card home (`graphics_heap_mapped`), so
+/// a resource over it is not split; this remains only for the fallback with the heap in PC
+/// memory (`VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=0`). `None` when one home covers the range (or it
+/// is not all ours). Spans are in address order and cover the range.
 pub fn resource_spans(va: u64, len: u64) -> Option<Vec<Span>> {
     let (va, len) = (va as usize, len as usize);
     // One home already covers it (the graphics heap on the card, or laid out by address in the
@@ -83,8 +77,7 @@ pub fn resource_spans(va: u64, len: u64) -> Option<Vec<Span>> {
             return None; // a gap no part of ours covers
         }
         let end = (r.base + r.size).min(va + len);
-        let on_card = PARTS_ON_CARD && r.what == "graphics heap part (write-combined)";
-        let home = if on_card { ResourceHome::Card } else { ResourceHome::InPlace };
+        let home = ResourceHome::PcMemory;
         spans.push(Span { offset: (at - va) as u64, len: (end - at) as u64, home });
         at = end;
     }
@@ -96,7 +89,7 @@ pub fn resource_spans(va: u64, len: u64) -> Option<Vec<Span>> {
         "mem: a resource of {} KiB at {va:#x} split over {} parts: {}",
         len >> 10,
         spans.len(),
-        spans.iter().map(|s| format!("+{:#x} {} KiB {}", s.offset, s.len >> 10, if matches!(s.home, ResourceHome::Card) { "card" } else { "in place" })).collect::<Vec<_>>().join(", ")
+        spans.iter().map(|s| format!("+{:#x} {} KiB {}", s.offset, s.len >> 10, if matches!(s.home, ResourceHome::Card) { "card" } else { "PC memory (slow form)" })).collect::<Vec<_>>().join(", ")
     );
     Some(spans)
 }
@@ -128,8 +121,8 @@ static TO_CARD: host::Counter = host::Counter::new("mem: placeholder-area resour
 static IN_PIECE: host::Counter = host::Counter::new("mem: placeholder-area resources homed in a piece on the card");
 static PIECES_MOVED: host::Counter = host::Counter::new("mem: placeholder-area pieces moved onto GPU upload heaps");
 pub(crate) static BYTES_CARRIED: host::Counter = host::Counter::new("mem: placeholder-area bytes carried onto the card");
-static UPLOAD_FAILED: host::Counter = host::Counter::new("mem: placeholder-area pieces the card could not take (resources stay in place)");
-static STRADDLES: host::Counter = host::Counter::new("mem: placeholder-area resources reaching past a moved piece (stay in place)");
+static UPLOAD_FAILED: host::Counter = host::Counter::new("mem: placeholder-area pieces the card could not take (their resources stay in PC memory: slow form)");
+static STRADDLES: host::Counter = host::Counter::new("mem: placeholder-area resources reaching past a moved piece (left in PC memory: slow form)");
 static SHARED: host::Counter = host::Counter::new("mem: placeholder-area resources sharing addresses with a live one");
 static MAPS_UNDER: host::Counter = host::Counter::new("mem: page maps and unmaps under a live placeholder-area resource (theory: 0)");
 
@@ -150,7 +143,7 @@ pub fn resource_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> Resource
                     IN_PIECE.hit();
                     piece_home(p, b, va)
                 }
-                None => ResourceHome::InPlace,
+                None => ResourceHome::PcMemory,
             };
         }
     };
@@ -181,8 +174,13 @@ pub fn resource_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> Resource
         }
         if pieces.range(va..va + len).next().is_some() || pieces.range(..va).next_back().is_some_and(|(&b, p)| b + p.len > va) {
             STRADDLES.hit();
-            host::stub!("mem: a placeholder-area resource reaches past a moved piece (stays in place)");
-            return ResourceHome::InPlace;
+            // A limit of ours: pieces cannot merge, since a released heap's address comes back
+            // only some time later (the driver's deferred free); moving whole regions instead
+            // would cost card memory for space the game never uses.
+            if STRADDLES.get() <= 16 {
+                host::log!("mem: a placeholder-area resource of {} KiB at {va:#x} reaches past a moved piece: PC memory (slow form)", len >> 10);
+            }
+            return ResourceHome::PcMemory;
         }
     }
     // Move the pieces it touches, as one heap.
@@ -200,9 +198,9 @@ pub fn resource_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> Resource
         }
         Err(why) => {
             if UPLOAD_FAILED.hit() <= 16 {
-                host::log!("mem: placeholder-area piece of {} MiB at {lo:#x} stays in place: {why}", (hi - lo) >> 20);
+                host::log!("mem: placeholder-area piece of {} MiB at {lo:#x} stays in PC memory (slow form): {why}", (hi - lo) >> 20);
             }
-            ResourceHome::InPlace
+            ResourceHome::PcMemory
         }
     }
 }
@@ -503,6 +501,6 @@ mod probe {
         // A dropped target leaves no trace.
         resource_released((ph + 2 * BIG) as u64);
         assert!(!on_card(ph + 2 * BIG, PAGE));
-        assert!(matches!(resource_made(0x1234_0000, PAGE as u64, D3D12_RESOURCE_FLAG_NONE), ResourceHome::InPlace));
+        assert!(matches!(resource_made(0x1234_0000, PAGE as u64, D3D12_RESOURCE_FLAG_NONE), ResourceHome::PcMemory));
     }
 }
