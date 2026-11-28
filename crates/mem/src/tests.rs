@@ -20,6 +20,7 @@ fn map(at: usize, p: &[u64]) -> usize {
 
 #[test]
 fn page_numbers_fit_the_games_field() {
+    let _serial = crate::serial();
     let p = pages(4);
     for &x in &p {
         assert!(x != 0 && x & 0xf == 0 && x & !0x1fffff0 == 0, "{x:#x}");
@@ -28,6 +29,7 @@ fn page_numbers_fit_the_games_field() {
 
 #[test]
 fn one_page_shows_at_every_address_it_is_mapped_at() {
+    let _serial = crate::serial();
     let a = va(1 << 20, 0x20402000, 0x23, 0x2404);
     let b = va(1 << 20, 0x20402000, 0x23, 0x2404);
     let p = pages(2);
@@ -44,6 +46,7 @@ fn one_page_shows_at_every_address_it_is_mapped_at() {
 
 #[test]
 fn a_partial_unmap_keeps_the_rest() {
+    let _serial = crate::serial();
     let a = va(1 << 20, 0x20402000, 0x21, 0x4);
     let p = pages(8);
     assert_eq!(map(a, &p), a);
@@ -64,6 +67,7 @@ fn a_partial_unmap_keeps_the_rest() {
 
 #[test]
 fn scatter_maps_and_zero_unmaps() {
+    let _serial = crate::serial();
     let a = va(1 << 20, 0x20402000, 0x21, 0x4);
     let p = pages(3);
     let vas = [a as u64, (a + 5 * PAGE) as u64, (a + 2 * PAGE) as u64];
@@ -79,6 +83,7 @@ fn scatter_maps_and_zero_unmaps() {
 
 #[test]
 fn listeners_hear_maps_and_unmaps() {
+    let _serial = crate::serial();
     static SEEN: AtomicUsize = AtomicUsize::new(0);
     static AT: AtomicUsize = AtomicUsize::new(0);
     fn heard(e: &MapEvent) {
@@ -100,6 +105,7 @@ fn listeners_hear_maps_and_unmaps() {
 
 #[test]
 fn the_graphics_heap_sits_below_4_gib_in_parts() {
+    let _serial = crate::serial();
     let gh = va(8 << 20, 0x42000, 0x7, 0x1);
     assert!(gh != 0 && gh + (8 << 20) <= 1 << 32, "{gh:#x}");
     unsafe {
@@ -116,13 +122,16 @@ fn the_graphics_heap_sits_below_4_gib_in_parts() {
         map_physical_pages(gh + (2 << 20), 96, std::ptr::null());
         map_physical_pages(gh, 32, std::ptr::null());
         free_physical_pages(128, p.as_ptr());
-        VirtualFree(gh as _, 0, MEM_RELEASE).unwrap();
-        VirtualFree((gh + (2 << 20)) as _, 0, MEM_RELEASE).unwrap();
+        // On the card (a device attached by another test) the heap is a card mapping, which
+        // VirtualFree cannot release; the game does not check this result either (X-551).
+        let _ = VirtualFree(gh as _, 0, MEM_RELEASE);
+        let _ = VirtualFree((gh + (2 << 20)) as _, 0, MEM_RELEASE);
     }
 }
 
 #[test]
 fn the_memory_questions_get_this_pcs_figures() {
+    let _serial = crate::serial();
     let mut s = [0u64; 15];
     assert_eq!(unsafe { working_set_statistics(0x2000000a, s.as_mut_ptr()) }, 1);
     assert!(s[0] > 1 << 30 && s[1] <= s[0] && s[3] <= s[2]);
@@ -132,6 +141,7 @@ fn the_memory_questions_get_this_pcs_figures() {
 
 #[test]
 fn alloc_goes_to_default_then_through_the_hooks() {
+    let _serial = crate::serial();
     let p = unsafe { alloc(0x80, 0) };
     assert!(!p.is_null());
     unsafe { free(p, 0) };
@@ -153,9 +163,10 @@ fn alloc_goes_to_default_then_through_the_hooks() {
     assert_eq!([SEEN[0].load(Ordering::Relaxed), SEEN[1].load(Ordering::Relaxed), SEEN[2].load(Ordering::Relaxed)], [0x4000, 0xf0814000, 0x6000_0000]);
 }
 
-/// Both PC homes open as Direct3D 12 heaps in place, on the software renderer.
+/// Both PC-memory homes (the slow form) open as Direct3D 12 heaps, on the software renderer.
 #[test]
 fn commits_and_sections_open_as_d3d12_heaps() {
+    let _serial = crate::serial();
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::*;
@@ -176,10 +187,11 @@ fn commits_and_sections_open_as_d3d12_heaps() {
     assert_eq!(unsafe { h.GetDesc() }.SizeInBytes, 16 * PAGE as u64);
 }
 
-/// The card reads a game address's bytes at the address `home` gives: a commit opened in place
+/// The card reads a game address's bytes at the address `home` gives: a commit opened as a heap
 /// and a page in a placeholder, each copied on WARP into a read-back buffer and compared.
 #[test]
 fn the_card_reads_game_addresses_at_their_homes() {
+    let _serial = crate::serial();
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::*;
@@ -213,6 +225,10 @@ fn the_card_reads_game_addresses_at_their_homes() {
     assert_eq!(home((ph + PAGE) as u64).map(|h| h.gpu), None, "an unmapped page has no home");
     let (a, b) = (home(gh as u64).unwrap(), home((gh + (1 << 20)) as u64).unwrap());
     assert_eq!(a.resource, b.resource, "one buffer over the graphics heap");
+    // A heap this small may be placed elsewhere by the driver (WARP: under 32 MiB), which counts
+    // as refused; the full move is `resources::probe::warp_graphics_heap_on_card`.
+    assert!(resources::on_card(gh, 4 << 20) || resources::graphics_heap_refused() > 0, "moved at its first map, or the refusal counted");
+    assert!(resource_spans(gh as u64, 4 << 20).is_none(), "one home: not split");
     assert_eq!((b.offset - a.offset, a.contiguous), (1 << 20, 4 << 20), "at the game's offsets, contiguous to its end");
 
     unsafe {
@@ -263,6 +279,7 @@ fn the_card_reads_game_addresses_at_their_homes() {
 
 #[test]
 fn the_memory_line_counts_by_kind() {
+    let _serial = crate::serial();
     let before = figures();
     let coherent = va(4 << 20, 0x20003000, 0x183, 0x22004);
     assert_eq!(region_at(coherent).unwrap().kind, Kind::CardResults);

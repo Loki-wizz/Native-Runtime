@@ -10,7 +10,7 @@ use crate::{log, paths, Exports};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// Console-only DLLs: never loaded from Windows even where this PC has a DLL of that name
@@ -74,6 +74,26 @@ struct Host {
 }
 
 static HOST: Mutex<Option<Host>> = Mutex::new(None);
+
+/// Exports of the game's own DLLs that a crate of ours wraps: (DLL, name, our function, where
+/// the real address goes).
+static WRAPS: Mutex<Vec<(String, String, usize, &'static AtomicUsize)>> = Mutex::new(Vec::new());
+
+pub(crate) fn wrap_game_export(dll: &str, name: &str, wrapper: usize, real: &'static AtomicUsize) {
+    WRAPS.lock().unwrap_or_else(|e| e.into_inner()).push((norm(dll), name.to_string(), wrapper, real));
+}
+
+/// The wrapper an import of game DLL `dll`'s `name` binds to, its real address `a` (forwards
+/// followed) kept for it; None when nothing wraps it or the export is missing.
+fn wrapped(dll: &str, name: &str, a: usize) -> Option<usize> {
+    if a == 0 {
+        return None;
+    }
+    let w = WRAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let &(_, _, wrapper, real) = w.iter().find(|(d, n, ..)| d == dll && n == name)?;
+    real.store(a, Ordering::Release);
+    Some(wrapper)
+}
 
 fn host() -> std::sync::MutexGuard<'static, Option<Host>> {
     HOST.lock().unwrap_or_else(|e| e.into_inner())
@@ -218,7 +238,7 @@ impl Host {
             return (a(), Kind::Host);
         }
         if let Some(path) = Self::is_game_dll(dll) {
-            return match self.map_dll(dll, &path) {
+            let (a, kind) = match self.map_dll(dll, &path) {
                 Ok(m) => match m.img.export(name) {
                     Some(Ok(a)) => (a, Kind::Game),
                     Some(Err(fwd)) => match fwd.split_once('.') {
@@ -228,6 +248,10 @@ impl Host {
                     None => (0, Kind::WindowsMissing),
                 },
                 Err(e) => crate::stop_now(&format!("host: map {dll}: {e}")),
+            };
+            return match wrapped(dll, name, a) {
+                Some(w) => (w, Kind::Host),
+                None => (a, kind),
             };
         }
         let h = self.windows(dll);
@@ -1064,6 +1088,7 @@ unsafe extern "system" fn get_proc_address(m: usize, name: *const u8) -> usize {
             },
             None => 0,
         };
+        let a = wrapped(&md.name, &name_s, a).unwrap_or(a);
         (md.name.clone(), a)
     } else if let Some((dll, _)) = h.pseudo.iter().find(|(_, &v)| v == m).map(|(d, v)| (d.clone(), *v)) {
         let a = h.resolve(&dll, &name_s).0;
@@ -1316,6 +1341,36 @@ unsafe extern "system" fn reg_close_key(key: usize) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wrapped export of a game DLL: the import binds to the wrapper and the real address is
+    /// kept; other exports of that DLL and other DLLs are untouched. With the game's folder, a
+    /// real one: Bink2Scarlett.dll's BinkDoFrameAsyncWait through the binder itself.
+    #[test]
+    fn a_wrapped_game_export_binds_to_the_wrapper() {
+        static REAL: AtomicUsize = AtomicUsize::new(0);
+        wrap_game_export("Test-Wrap.DLL", "F", 0x1234, &REAL);
+        assert_eq!(wrapped("test-wrap.dll", "F", 0x5678), Some(0x1234));
+        assert_eq!(REAL.load(Ordering::Acquire), 0x5678);
+        assert_eq!(wrapped("test-wrap.dll", "G", 0x9), None, "another export of the DLL");
+        assert_eq!(wrapped("other.dll", "F", 0x9), None, "another DLL");
+        assert_eq!(wrapped("test-wrap.dll", "F", 0), None, "a missing export is not wrapped");
+        let dll = "bink2scarlett.dll";
+        if Host::is_game_dll(dll).is_none() {
+            eprintln!("SKIPPED the binder half: no {dll} in the game folder");
+            return;
+        }
+        static BINK: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn wrapper() {}
+        wrap_game_export(dll, "BinkDoFrameAsyncWait", wrapper as *const () as usize, &BINK);
+        let mut h = Host { census: false, ours: HashMap::new(), mods: Vec::new(), pending: Vec::new(), tail: None, windows: HashMap::new(), pseudo: HashMap::new(), made: HashMap::new() };
+        let (a, kind) = h.resolve(dll, "BinkDoFrameAsyncWait");
+        assert!(a == wrapper as *const () as usize && kind == Kind::Host, "the import lands on the wrapper");
+        let real = BINK.load(Ordering::Acquire);
+        let m = h.mods.iter().find(|m| m.name == dll).unwrap();
+        assert_eq!(Some(Ok(real)), m.img.export("BinkDoFrameAsyncWait"), "the real address is the DLL's export");
+        let (other, kind) = h.resolve(dll, "BinkNextFrame");
+        assert!(kind == Kind::Game && other != 0, "another Bink export is the DLL's own, not a console stub");
+    }
 
     #[test]
     fn names_are_normalised() {

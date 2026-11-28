@@ -169,7 +169,7 @@ pub fn scalar(r: &mut Regs, i: &Inst, k: usize, seed: u64) -> Done {
                     "mov" => write(r, d, a, ka, wd),
                     "cmov" => {
                         if r.scc {
-                            write(r, d, a, ka && r.scc_known, wd)
+                            write(r, d, a, ka, wd)
                         }
                     }
                     "not" => {
@@ -179,7 +179,9 @@ pub fn scalar(r: &mut Regs, i: &Inst, k: usize, seed: u64) -> Done {
                     }
                     "cselect" => {
                         let x = if r.scc { a } else { b };
-                        let kx = r.scc_known && if r.scc { ka } else { kb };
+                        // The choice is made (scc has a value either way): the result is the
+                        // chosen value, known when it is.
+                        let kx = if r.scc { ka } else { kb };
                         write(r, d, x, kx, wd);
                     }
                     "bcnt0_i32" | "bcnt1_i32" if ka => {
@@ -411,6 +413,17 @@ thread_local! {
     pub static WAVE_PATH: std::cell::RefCell<Vec<(u32, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// STRUCTURE_TRACE=lane,reg: print that lane's bit of reg and of exec before each
+/// instruction, in the wave ("W") and per thread ("T"), for finding where they part.
+pub fn trace_at() -> Option<(u32, u32)> {
+    static P: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        let v = std::env::var("STRUCTURE_TRACE").ok()?;
+        let (a, b) = v.split_once(',')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    })
+}
+
 /// The console's run: one wave of `lanes` lanes from full exec.
 pub fn wave(code: &[Inst], lanes: u32, seed: u64, cap: usize) -> (Vec<Trace>, Ending) {
     let index: std::collections::HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.off, k)).collect();
@@ -433,6 +446,9 @@ pub fn wave(code: &[Inst], lanes: u32, seed: u64, cap: usize) -> (Vec<Trace>, En
             WAVE_PATH.with(|p| p.borrow_mut().push((pc as u32, ex)));
         }
         let active = |r: &Regs, l: u32| bit(r, EXEC, l);
+        if let Some((l, reg)) = trace_at() {
+            eprintln!("W {:x} {} {}", i.off, bit(&r, reg, l) as u8, bit(&r, EXEC, l) as u8);
+        }
         if ends(i) {
             return (traces, Ending::Ended);
         }

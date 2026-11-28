@@ -1,0 +1,94 @@
+//! Runs of units (card tiles, upload bytes) taken from chunks that are made as they are needed:
+//! first fit, aligned, and given back with neighbours merged. Stream's card memory and
+//! staging are sub-allocated from a few large pieces instead of made one small piece at a time.
+
+/// Free runs over chunks: (chunk, start, length), kept in order.
+pub struct Runs {
+    /// The size of a new chunk (one that a larger request needs is made its size).
+    chunk: u64,
+    sizes: Vec<u64>,
+    free: Vec<(usize, u64, u64)>,
+}
+
+impl Runs {
+    pub fn new(chunk: u64) -> Runs {
+        Runs { chunk, sizes: Vec::new(), free: Vec::new() }
+    }
+
+    /// A run of `len` units starting at a multiple of `align`: (chunk, start). None when no
+    /// chunk has room: make one of `chunk_for(len)` units and `add` it.
+    pub fn take(&mut self, len: u64, align: u64) -> Option<(usize, u64)> {
+        let k = self.free.iter().position(|&(_, s, l)| s.next_multiple_of(align) + len <= s + l)?;
+        let (c, s, l) = self.free.remove(k);
+        let at = s.next_multiple_of(align);
+        let mut i = k;
+        if at > s {
+            self.free.insert(i, (c, s, at - s));
+            i += 1;
+        }
+        if at + len < s + l {
+            self.free.insert(i, (c, at + len, s + l - at - len));
+        }
+        Some((c, at))
+    }
+
+    pub fn chunk_for(&self, len: u64) -> u64 {
+        self.chunk.max(len)
+    }
+
+    /// A new chunk of `size` units, all free: its index.
+    pub fn add(&mut self, size: u64) -> usize {
+        self.sizes.push(size);
+        self.free.push((self.sizes.len() - 1, 0, size));
+        self.sizes.len() - 1
+    }
+
+    /// A run given back; merged with the free runs beside it.
+    pub fn give(&mut self, chunk: usize, start: u64, len: u64) {
+        let k = self.free.partition_point(|&(c, s, _)| (c, s) < (chunk, start));
+        self.free.insert(k, (chunk, start, len));
+        if k + 1 < self.free.len() && self.free[k + 1].0 == chunk && start + len == self.free[k + 1].1 {
+            self.free[k].2 += self.free.remove(k + 1).2;
+        }
+        if k > 0 && self.free[k - 1].0 == chunk && self.free[k - 1].1 + self.free[k - 1].2 == start {
+            self.free[k - 1].2 += self.free.remove(k).2;
+        }
+    }
+
+    /// Units free in all chunks (tests).
+    #[cfg(test)]
+    pub fn free_units(&self) -> u64 {
+        self.free.iter().map(|r| r.2).sum()
+    }
+
+    /// Units in all chunks.
+    #[cfg(test)]
+    pub fn total(&self) -> u64 {
+        self.sizes.iter().sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runs_are_taken_aligned_and_merged_when_given_back() {
+        let mut r = Runs::new(100);
+        assert_eq!(r.take(10, 1), None, "no chunk yet");
+        let c = r.add(r.chunk_for(10));
+        assert_eq!(r.take(10, 1), Some((c, 0)));
+        assert_eq!(r.take(5, 16), Some((c, 16)), "aligned, the gap kept");
+        assert_eq!(r.take(6, 1), Some((c, 10)), "the gap is used");
+        assert_eq!(r.free_units(), 100 - 21);
+        assert_eq!(r.take(200, 1), None);
+        let big = r.add(r.chunk_for(200));
+        assert_eq!(r.take(200, 1), Some((big, 0)), "a request larger than a chunk gets its own");
+        r.give(c, 10, 6);
+        r.give(c, 0, 10);
+        r.give(c, 16, 5);
+        r.give(big, 0, 200);
+        assert_eq!(r.free_units(), r.total(), "every run back");
+        assert_eq!(r.take(100, 1), Some((c, 0)), "merged into one run again");
+    }
+}

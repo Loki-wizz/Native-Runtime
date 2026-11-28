@@ -105,10 +105,6 @@ impl Pattern {
     }
 }
 
-/// Levels at or above this many bytes are converted on several threads, a band of block rows
-/// each.
-const SPLIT_BYTES: usize = 4 << 20;
-
 /// A level from console layout (`src`, `level_bytes` long) to row-major `dst` with `pitch`
 /// bytes a row of elements.
 pub fn detile(p: &Pattern, src: &[u8], w: usize, h: usize, dst: &mut [u8], pitch: usize) {
@@ -128,34 +124,15 @@ pub fn tile(p: &Pattern, src: &[u8], w: usize, h: usize, pitch: usize, dst: &mut
     }
 }
 
-/// Runs `put(row, x, at(x, y))` for every element, row band by row band; bands of block rows
-/// go to separate threads when the level is large.
+/// Runs `put(row, x, at(x, y))` for every element, row by row, on the calling thread: levels
+/// are spread over stream's workers, never one level over many threads.
 fn convert(p: &Pattern, w: usize, h: usize, pitch: usize, dst: &mut [u8], at: impl Fn(usize, usize) -> usize + Sync, put: impl Fn(&mut [u8], usize, usize) + Sync) {
     assert!(w > 0 && h > 0 && pitch >= w * p.bpe && dst.len() >= (h - 1) * pitch + w * p.bpe);
-    let band = p.bh * pitch;
-    let rows_of = |first: usize, bytes: &mut [u8]| {
-        for (r, row) in bytes.chunks_mut(pitch).enumerate() {
-            let y = first + r;
-            if y >= h {
-                break;
-            }
-            for x in 0..w {
-                put(row, x, at(x, y));
-            }
+    for (y, row) in dst.chunks_mut(pitch).take(h).enumerate() {
+        for x in 0..w {
+            put(row, x, at(x, y));
         }
-    };
-    let total = p.level_bytes(w, h);
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    if total < SPLIT_BYTES || threads == 1 {
-        return rows_of(0, dst);
     }
-    let bands_per = h.div_ceil(p.bh).div_ceil(threads);
-    std::thread::scope(|s| {
-        for (k, chunk) in dst.chunks_mut(band * bands_per).enumerate() {
-            let rows_of = &rows_of;
-            s.spawn(move || rows_of(k * bands_per * p.bh, chunk));
-        }
-    });
 }
 
 /// addrlib's RB+ (GFX10.3) rows for the thin S and D swizzles of a 4 KiB block, from address

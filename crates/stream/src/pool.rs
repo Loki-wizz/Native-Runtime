@@ -222,10 +222,34 @@ impl Pool {
         for t in self.tiles_of(gpu, len) {
             self.by_tile.entry(t).or_default().push(id);
         }
-        // ponytail: ranges and by_tile only grow; drop a range at its resource's release once
-        // gfx reports releases.
+        // ponytail: a texture's ranges go when it is replaced (`forget`); a buffer range stays
+        // until the window is one card buffer (audit A4), and at a resource's release once gfx
+        // reports releases.
         self.ranges.insert(id, Range { gpu, len, sent: false, remapped: false });
         self.try_send(id, cpu_view, card);
+    }
+
+    /// The pool pages under each tile of a span, in order; None if a tile has none.
+    pub fn pages_of(&self, gpu: u64, len: u64) -> Option<Vec<u32>> {
+        self.tiles_of(gpu, len).map(|t| Some(self.tiles[t as usize].page).filter(|&p| p != NONE)).collect()
+    }
+
+    /// Range `id` is gone (its texture was replaced or released): nothing of it is kept.
+    pub fn forget(&mut self, id: u64) {
+        let Some(r) = self.ranges.remove(&id) else { return };
+        for t in self.tiles_of(r.gpu, r.len) {
+            if let Some(v) = self.by_tile.get_mut(&t) {
+                v.retain(|&x| x != id);
+                if v.is_empty() {
+                    self.by_tile.remove(&t);
+                }
+            }
+        }
+    }
+
+    /// Ranges described now (tests and the scorecard).
+    pub fn ranges(&self) -> usize {
+        self.ranges.len()
     }
 
     /// Every 4 KiB block of the span is in the GPU view and has its bytes.
@@ -252,7 +276,7 @@ impl Pool {
         self.ranges.get_mut(&id).unwrap().sent = true;
         self.sends += 1;
         self.sent_bytes += len;
-        // The card copy is made from the processor's bytes before `send` returns.
+        // The card reads its copy from here on (made from these bytes by a stream worker).
         for t in self.tiles_of(gpu, len) {
             let tile = self.tiles[t as usize];
             let all_sent = self.by_tile.get(&t).into_iter().flatten().all(|r| self.ranges.get(r).is_some_and(|r| r.sent));
@@ -370,5 +394,12 @@ mod tests {
         assert!(pool.take_sent_pages().is_empty(), "no range over the new blocks: nothing sent, nothing reported");
         pool.arrived(&[1], 15 * BLOCK, BLOCK, &view, &mut card);
         assert_eq!(pool.take_sent_pages(), [1]);
+        // A forgotten range is gone from its tiles: a new arrival there sends only the others.
+        pool.forget(2);
+        assert_eq!(pool.ranges(), 2);
+        let sends = card.0.len();
+        pool.arrived(&[1], 0, TILE, &view, &mut card);
+        assert_eq!(card.0.len(), sends + 2, "ranges 1 and 3, not 2");
+        assert!(card.0.iter().skip(sends).all(|l| !l.starts_with("send 2 ")));
     }
 }
