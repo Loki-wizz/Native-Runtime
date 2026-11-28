@@ -163,8 +163,12 @@ extern "system" fn copy_into(p: *mut c_void, base: *mut u8, plane: u32, sub: u32
         host::log!("xg: copy of plane {plane} subresource {sub} into a texture of {} levels x {} slices", c.shape.mips, c.shape.arrays);
         host::stop!("xg: a copy into a plane or subresource the texture does not have");
     };
+    // ponytail: the console bytes are still written into the game's memory, since a texture
+    // whose view comes later, or a processor map of it, converts from them; drop the write once
+    // every conversion of a written texture takes rows, or lane X shows nothing reads them.
     write(&c.shape, level, unsafe { base.add(off) }, src, row_pitch as usize, slice_pitch as usize);
-    crate::wire::xg_wrote(base as u64, &[sub]);
+    // SAFETY: the game's source holds the level at its pitches for the call.
+    unsafe { crate::wire::xg_rows(base as u64, sub, src, row_pitch as usize, slice_pitch as usize) };
     S_OK
 }
 
@@ -266,7 +270,7 @@ mod tests {
         }
         let at = |o: usize| u64::from_le_bytes(lay[o..o + 8].try_into().unwrap());
         let level = |i: usize, f: usize| PLANE + LEVEL + i * LEVEL_BYTES + f;
-        let (levels, slice) = layout::chain(layout::console(5, 8).unwrap(), 64, 64, 9).unwrap();
+        let (levels, slice) = layout::chain(layout::console(5, 8).unwrap(), 64, 64, false, 9).unwrap();
         assert_eq!(at(PLANE + 0x10), slice as u64);
         for (i, l) in levels.iter().enumerate() {
             assert_eq!((at(level(i, 0)), at(level(i, 8))), (l.len as u64, l.start as u64), "level {i}");

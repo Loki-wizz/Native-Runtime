@@ -12,11 +12,12 @@ use crate::isa::{self, Enc, Ext, Inst};
 use crate::layout::{self, Binding};
 use crate::rootsig::{Param, Range, RootSig};
 use crate::store::Program;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 pub const PIXEL: u32 = 0;
 pub const VERTEX: u32 = 1;
+pub const COMPUTE: u32 = 7;
 
 /// HLSL text, profile and DXC arguments for one program.
 pub struct Lifted {
@@ -37,6 +38,8 @@ pub struct Lifted {
 pub struct Env {
     pub rootsig: Option<RootSig>,
     pub psv_inputs: Option<Vec<crate::sig::Packed>>,
+    /// A compute program's thread-group size (container PSV0).
+    pub numthreads: Option<[u32; 3]>,
 }
 
 /// What a scalar register holds when it is not a number the HLSL computes.
@@ -53,6 +56,14 @@ enum Sym {
     RootW1(u32, u32),
     /// The 32-bit pointer of a directly indexed heap (true: the sampler heap).
     Heap(bool),
+    /// Half h of the legacy vertex program's vertex-buffer table pointer (s0:s1; D-05, inferred).
+    Vb(u32),
+    /// Dword k of input slot n's vertex-buffer descriptor, loaded from that table.
+    VbDesc(u32, u32),
+    /// Step k of the raw-view rewrite of binding b's buffer descriptor (see desc_part): 1 the
+    /// stride, 2 max(1, stride), 3 records in bytes, 4 dword 3 with OOB_SELECT cleared, 5 dword 3
+    /// with OOB_SELECT 3, 6 dword 1 with stride 0. Only good as a descriptor dword again.
+    DescPart(usize, u8),
     /// Dword k of descriptor number n loaded from a heap (HLSL index variable hd{n}).
     HeapDesc(u32, u32, bool),
 }
@@ -77,6 +88,8 @@ struct Ctx {
     /// Constant-buffer tables in parameter order (index into `tables`), for lane C's
     /// per-table host starts at b0 space900.
     cb_tables: Vec<usize>,
+    /// Table views declared at the top of main, from the view heap by table position.
+    views: Vec<String>,
     /// Pixel inputs: attribute -> (read interpolated, read flat).
     attrs: std::collections::BTreeMap<u32, (bool, bool)>,
     /// A v_interp_p1 waiting for its p2: destination -> (attribute, channel).
@@ -97,6 +110,40 @@ struct Ctx {
     slot_remap: bool,
     /// Vertex parameter exports written (attribute numbers).
     vparams: BTreeSet<u32>,
+    /// The program exchanges values between threads through groupshared lane_x (DPP, permlane).
+    exchange: bool,
+    /// The root signature's static samplers.
+    statics: Vec<crate::rootsig::Sampler>,
+    /// Threads in a compute group (0 for other stages): lane exchange needs whole rows.
+    group: u32,
+    /// The compute program's wave size (32 or 64; 0 unknown).
+    wave: u32,
+    /// VCC holds a lane mask from a vector compare: each thread's own bit is the HLSL bool vcc_l.
+    vcc: bool,
+    /// The program reads lane C's per-draw constants (b1 space900).
+    draw: bool,
+    /// SCC was last set by an op on a descriptor part: its value is not known.
+    scc_junk: bool,
+    /// Pixel: v2 may hold the fixed-point position (see the pixel setup); word_ok lets the
+    /// current source read it, pos_used records that one did.
+    fixed: Option<u32>,
+    /// Vertex: v3 is SV_InstanceID.
+    iid: bool,
+    word_ok: bool,
+    pos_used: bool,
+    /// Tree mode (lane A's structurer): nesting depth of the current code, lane-mask registers
+    /// held as this thread's bit (`m{r}`), and the structurer's lane-scc instructions.
+    tree: bool,
+    /// Tree mode: enclosing lane-divergent constructs (lane or wave ifs, blocks and loops left
+    /// by a break under one): implicit derivatives are refused inside them.
+    lane_depth: u32,
+    /// The program reads lane C's view facts (t1 space900).
+    facts: bool,
+    depth: u32,
+    masks: BTreeSet<u32>,
+    lane_scc: BTreeSet<usize>,
+    w64: bool,
+    cur: usize,
     /// Vector registers with only their low half defined (v_fma_mixlo_f16 into a fresh
     /// register): reading them whole is refused until the high half is written.
     half: BTreeSet<u32>,
@@ -110,6 +157,10 @@ fn clobber(c: &mut Ctx, r: u32) -> Result<(), String> {
     }
     c.sym.remove(&r);
     c.konst.remove(&r);
+    c.masks.remove(&r);
+    if r > 0 {
+        c.masks.remove(&(r - 1));
+    }
     Ok(())
 }
 
@@ -136,9 +187,38 @@ fn konst_of(c: &Ctx, code: u32, lit: Option<u32>) -> Option<u32> {
     }
 }
 
-/// Lane C's spaces for constant buffers (game bN spaceS -> ByteAddressBuffer tN space S+1000)
-/// and for the remainder table and the per-table starts (space 900).
-const CONSTANT_SPACE: u32 = 1000;
+/// One step of the raw-view rewrite of a buffer descriptor (Sym::DescPart), or None.
+fn desc_part(c: &Ctx, name: &str, s0: u32, s1: u32, lit: Option<u32>) -> Option<Sym> {
+    let g = |r: u32| if r <= 105 { c.sym.get(&r).copied() } else { None };
+    let k = |r: u32| if r <= 105 && c.sym.contains_key(&r) { None } else { konst_of(c, r, lit) };
+    let either = |f: &dyn Fn(Option<Sym>, Option<u32>) -> Option<Sym>| f(g(s0), k(s1)).or_else(|| f(g(s1), k(s0)));
+    match name {
+        "s_bfe_u32" => match (g(s0), k(s1)) {
+            (Some(Sym::Desc(b, 1)), Some(0xe0010)) => Some(Sym::DescPart(b, 1)),
+            _ => None,
+        },
+        "s_max_u32" => either(&|x, y| match (x, y) {
+            (Some(Sym::DescPart(b, 1)), Some(1)) => Some(Sym::DescPart(b, 2)),
+            _ => None,
+        }),
+        "s_mul_i32" => match (g(s0), g(s1)) {
+            (Some(Sym::Desc(b, 2)), Some(Sym::DescPart(e, 2))) | (Some(Sym::DescPart(e, 2)), Some(Sym::Desc(b, 2))) if b == e => Some(Sym::DescPart(b, 3)),
+            _ => None,
+        },
+        "s_and_b32" => either(&|x, y| match (x, y) {
+            (Some(Sym::Desc(b, 3)), Some(0xcfffffff)) => Some(Sym::DescPart(b, 4)),
+            (Some(Sym::Desc(b, 1)), Some(0xc000ffff)) => Some(Sym::DescPart(b, 6)),
+            _ => None,
+        }),
+        "s_or_b32" => either(&|x, y| match (x, y) {
+            (Some(Sym::DescPart(b, 4)), Some(0x30000000)) => Some(Sym::DescPart(b, 5)),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+/// Lane C's space for the remainder table, the per-table starts and the per-draw constants.
 const LANE_C_SPACE: u32 = 900;
 
 fn refuse<T>(why: impl Into<String>) -> Result<T, String> {
@@ -158,6 +238,9 @@ impl Ctx {
                 if let Some(x) = self.sym.get(&code) {
                     return refuse(format!("s{code} holds {x:?}, used as a number"));
                 }
+                if self.masks.contains(&code) || code > 0 && self.masks.contains(&(code - 1)) {
+                    return refuse(format!("lane mask s{code} used as data"));
+                }
                 if !self.written_s.contains(&code) {
                     return refuse(format!("reads input register s{code}"));
                 }
@@ -172,11 +255,20 @@ impl Ctx {
                 if self.half.contains(&v) {
                     return refuse(format!("reads v{v} with only its low half written"));
                 }
+                if self.fixed == Some(v) && !self.written_v.contains(&v) {
+                    if !self.word_ok {
+                        return refuse(format!("reads input v{v} (the fixed-point position, inferred) other than as a 16-bit half"));
+                    }
+                    self.pos_used = true;
+                    return Ok("pos_fixed_".to_string());
+                }
                 if !self.written_v.contains(&v) {
                     return refuse(format!("reads input register v{v}"));
                 }
                 format!("v{v}")
             }
+            // SCC as a source (VOP3 / SOP code 253): 0 or 1, when it is known data.
+            253 if self.scc && !self.scc_junk => "scc".to_string(),
             106 | 107 => return refuse("vcc as an operand"),
             124 => return refuse("m0 as an operand"),
             126 | 127 => return refuse("exec as an operand"),
@@ -219,14 +311,153 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     // SDWA (VOP1/VOP2): the extension dword selects a byte or word of each source (zero or sign
     // extended) and where the result goes (RDNA 2 guide, SDWA fields).
     let sdwa = i.ext == Ext::Sdwa && matches!(i.enc, Enc::Vop1 | Enc::Vop2);
-    if i.ext != Ext::None && !sdwa {
+    let dpp = i.ext == Ext::Dpp16 && matches!(i.enc, Enc::Vop1 | Enc::Vop2);
+    if i.ext != Ext::None && !sdwa && !dpp {
         return refuse(format!("{name} with {:?}", i.ext));
     }
     if sdwa && matches!(name, "v_mac_f32" | "v_fmac_f32") {
         return refuse(format!("{name} with Sdwa"));
     }
+    // V_LSHRREV_B64 / V_LSHLREV_B64 (RDNA 2 guide 12.12): D.u64 = S1.u64 >> (or <<) S0.u[5:0];
+    // VOP3 only, no modifiers. A 64-bit source is a register pair or an inline integer (sign
+    // extended); a literal is refused.
+    // V_PERMLANE16_B32 / V_PERMLANEX16_B32 (RDNA 2 guide 12.12): lanesel = {S2, S1}; lane i of a
+    // row takes S0 from lane lanesel[4i+3:4i] of the same row (X16: of the other row of the
+    // pair). OP_SEL[0]/[1] are FI and BOUND_CTRL, which change nothing when all lanes are present.
+    if matches!(name, "v_permlane16_b32" | "v_permlanex16_b32") && i.enc == Enc::Vop3 {
+        if i.f(14, 13) != 0 || i.f(10, 8) != 0 || i.f(63, 59) != 0 || i.f(15, 15) != 0 {
+            return refuse(format!("{name} with modifiers"));
+        }
+        let (dst, s0, s1, s2) = (i.f(7, 0), i.f(40, 32), i.f(49, 41), i.f(58, 50));
+        if s0 < 256 {
+            return refuse(format!("{name} with a scalar first source"));
+        }
+        let (v, a, b) = (c.src(s0, None)?, c.src(s1, i.lit)?, c.src(s2, i.lit)?);
+        let x16 = name == "v_permlanex16_b32";
+        exchange(c, name, &v, if x16 { 32 } else { 16 })?;
+        let sel = format!("((((gi & 15u) < 8u) ? {a} : {b}) >> ((gi & 7u) * 4u) & 15u)");
+        let base = if x16 { "((gi & ~31u) | (~gi & 16u))" } else { "(gi & ~15u)" };
+        let d = c.vdst(dst);
+        writeln!(c.body, "    {d} = lane_x[{base} | {sel}];").unwrap();
+        return Ok(());
+    }
+    if name.starts_with("v_cmp") && i.enc == Enc::Vop3 {
+        return vopc(c, i);
+    }
+    // V_READFIRSTLANE_B32 (guide 12.8 VOP1): the SGPR takes S0 of the first lane set in exec.
+    // Wave32 compute in groups of whole waves: the 32-lane PC wave's first active lane
+    // (inferred, as for wave tests). ponytail: assumes 32-lane PC waves in flat order (RTX 3080).
+    if name == "v_readfirstlane_b32" && i.enc == Enc::Vop1 && i.ext == Ext::None {
+        if !(c.wave == 32 && c.group % 32 == 0 && c.group > 0) {
+            return refuse("v_readfirstlane_b32 outside wave32 compute");
+        }
+        let (d, s0) = (i.f(24, 17), i.f(8, 0));
+        if d > 105 {
+            return refuse(format!("v_readfirstlane_b32 into s{d}"));
+        }
+        let v = c.src(s0, i.lit)?;
+        clobber(c, d)?;
+        c.written_s.insert(d);
+        c.max_s = c.max_s.max(d);
+        writeln!(c.body, "    s{d} = WaveReadLaneFirst({v});").unwrap();
+        return Ok(());
+    }
+    // V_CNDMASK_B32 (RDNA 2 guide 12.7): D = VCC ? S1 : S0; in VOP3 the mask is S2 (here only
+    // VCC, held as the thread's own bit vcc_l).
+    // Its VOP3 abs and neg on S0/S1 (guide 12.7, PDF page 139: float modifiers are valid when the
+    // sources are 32-bit floats, to negate or take the absolute value): the sign bit cleared, then
+    // flipped. Opsel, clamp, omod and modifiers on the mask are refused.
+    if name == "v_cndmask_b32" && i.ext == Ext::None {
+        let (dst, s0, s1, mask, abs, neg) = match i.enc {
+            Enc::Vop2 => (i.f(24, 17), i.f(8, 0), 256 + i.f(16, 9), 106, 0, 0),
+            _ => {
+                if i.f(15, 11) != 0 || i.f(60, 59) != 0 || i.f(10, 10) != 0 || i.f(63, 63) != 0 {
+                    return refuse("v_cndmask_b32 with opsel, clamp, omod or a mask modifier");
+                }
+                (i.f(7, 0), i.f(40, 32), i.f(49, 41), i.f(58, 50), i.f(9, 8), i.f(62, 61))
+            }
+        };
+        let m = if mask == 106 && c.vcc {
+            "vcc_l".to_string()
+        } else if c.tree && c.masks.contains(&mask) {
+            format!("m{mask}")
+        } else {
+            return refuse(format!("v_cndmask_b32 with mask s{mask} (only VCC from a compare is lifted)"));
+        };
+        let sign = |x: String, k: u32| {
+            let x = if abs >> k & 1 == 1 { format!("({x} & 0x7fffffffu)") } else { x };
+            if neg >> k & 1 == 1 { format!("({x} ^ 0x80000000u)") } else { x }
+        };
+        let (a, b) = (sign(c.src(s0, i.lit)?, 0), sign(c.src(s1, i.lit)?, 1));
+        let d = c.vdst(dst);
+        writeln!(c.body, "    {d} = {m} ? {b} : {a};").unwrap();
+        return Ok(());
+    }
+    // V_SWAP_B32 (RDNA 2 guide 12.8): tmp = D; D = S0; S0 = tmp (S0 a VGPR).
+    if name == "v_swap_b32" && i.enc == Enc::Vop1 && i.ext == Ext::None {
+        let (dst, s0) = (i.f(24, 17), i.f(8, 0));
+        if s0 < 256 {
+            return refuse("v_swap_b32 with a scalar source");
+        }
+        let (a, b) = (c.src(256 + dst, None)?, c.src(s0, None)?);
+        let (d0, d1) = (c.vdst(dst), c.vdst(s0 - 256));
+        writeln!(c.body, "    {{ uint t_ = {a}; {d0} = {b}; {d1} = t_; }}").unwrap();
+        return Ok(());
+    }
+    if name == "v_readfirstlane_b32" {
+        return readfirstlane(c, i, None);
+    }
+    // V_READLANE_B32 (RDNA 2 guide 12.12): an SGPR takes S0 of lane S1 mod the wave size,
+    // whatever exec holds. Through the lane exchange: the wave's first thread is gi rounded down
+    // to the wave size.
+    if name == "v_readlane_b32" && i.enc == Enc::Vop3 {
+        if i.f(15, 8) != 0 || i.f(63, 59) != 0 {
+            return refuse(format!("{name} with modifiers"));
+        }
+        let (d, s0, s1) = (i.f(7, 0), i.f(40, 32), i.f(49, 41));
+        if s0 < 256 || d > 105 {
+            return refuse(format!("{name} from a non-VGPR or into a special register"));
+        }
+        if c.wave == 0 || c.group % c.wave != 0 {
+            return refuse(format!("{name}: wave size unknown or the group is not whole waves"));
+        }
+        let (v, l) = (c.src(s0, None)?, c.src(s1, i.lit)?);
+        let wv = c.wave;
+        exchange(c, name, &v, wv)?;
+        clobber(c, d)?;
+        c.written_s.insert(d);
+        c.max_s = c.max_s.max(d);
+        writeln!(c.body, "    s{d} = lane_x[(gi & ~{}u) | ({l} & {}u)];", wv - 1, wv - 1).unwrap();
+        return Ok(());
+    }
+    if matches!(name, "v_lshrrev_b64" | "v_lshlrev_b64") && i.enc == Enc::Vop3 {
+        if i.f(15, 8) != 0 || i.f(63, 59) != 0 {
+            return refuse(format!("{name} with modifiers or opsel"));
+        }
+        let (dst, s0, s1) = (i.f(7, 0), i.f(40, 32), i.f(49, 41));
+        let sh = c.src(s0, i.lit)?;
+        let (lo, hi) = match s1 {
+            0..=105 | 256..=511 => (c.src(s1, None)?, c.src(s1 + 1, None)?),
+            128..=192 => (format!("{}u", s1 - 128), "0u".to_string()),
+            193..=208 => (format!("{}u", (-((s1 - 192) as i32)) as u32), "0xffffffffu".to_string()),
+            _ => return refuse(format!("{name} with 64-bit source {s1}")),
+        };
+        let op = if name == "v_lshrrev_b64" { ">>" } else { "<<" };
+        let (d0, d1) = (c.vdst(dst), c.vdst(dst + 1));
+        writeln!(c.body, "    {{ uint64_t x_ = (((uint64_t){hi}) << 32 | (uint64_t){lo}) {op} ({sh} & 63u); {d0} = (uint)x_; {d1} = (uint)(x_ >> 32); }}").unwrap();
+        return Ok(());
+    }
     // Operands as (dst vgpr, [src codes], abs, neg, omod, clamp).
     let (dst, srcs, abs, neg, omod, clamp): (u32, Vec<u32>, u32, u32, u32, bool) = match i.enc {
+        // DPP16 fields (RDNA 2 guide 13.3.9 Table 90): src0 39:32, ctrl 48:40, FI 50, BC 51,
+        // src0 neg/abs 52/53, src1 neg/abs 54/55, bank mask 59:56, row mask 63:60.
+        _ if dpp => {
+            let mut v = vec![256 + i.f(39, 32)];
+            if i.enc == Enc::Vop2 {
+                v.push(256 + i.f(16, 9));
+            }
+            (i.f(24, 17), v, i.f(53, 53) | i.f(55, 55) << 1, i.f(52, 52) | i.f(54, 54) << 1, 0, false)
+        }
         _ if sdwa => {
             let s0 = if i.f(55, 55) == 1 { i.f(39, 32) } else { 256 + i.f(39, 32) };
             let mut v = vec![s0];
@@ -245,25 +476,64 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         }
         _ => unreachable!(),
     };
-    let float_ops = ["v_add_f32", "v_sub_f32", "v_subrev_f32", "v_mul_f32", "v_mac_f32", "v_mad_f32", "v_madmk_f32", "v_madak_f32", "v_min_f32", "v_max_f32", "v_mul_legacy_f32", "v_floor_f32", "v_ceil_f32", "v_trunc_f32", "v_fract_f32", "v_rndne_f32", "v_fma_f32", "v_fmac_f32", "v_fmamk_f32", "v_fmaak_f32"];
+    let float_ops = ["v_add_f32", "v_sub_f32", "v_subrev_f32", "v_mul_f32", "v_mac_f32", "v_mad_f32", "v_madmk_f32", "v_madak_f32", "v_min_f32", "v_max_f32", "v_mul_legacy_f32", "v_floor_f32", "v_ceil_f32", "v_trunc_f32", "v_fract_f32", "v_rndne_f32", "v_fma_f32", "v_fmac_f32", "v_fmamk_f32", "v_fmaak_f32", "v_min3_f32", "v_max3_f32", "v_log_f32", "v_exp_f32", "v_rcp_f32", "v_rsq_f32", "v_sqrt_f32"];
     let is_float = float_ops.contains(&name);
     if !is_float && (abs != 0 || neg != 0 || omod != 0 || clamp) {
         return refuse(format!("{name} with input or output modifiers"));
     }
     let mut s = Vec::new();
     let nsrc = match (i.enc, name) {
-        (_, "v_mov_b32" | "v_bfrev_b32" | "v_not_b32" | "v_floor_f32" | "v_ceil_f32" | "v_trunc_f32" | "v_fract_f32" | "v_rndne_f32" | "v_cvt_f32_u32" | "v_cvt_f32_i32") => 1,
-        (_, "v_mad_f32" | "v_fma_f32") => 3,
+        (_, "v_mov_b32" | "v_bfrev_b32" | "v_not_b32" | "v_floor_f32" | "v_ceil_f32" | "v_trunc_f32" | "v_fract_f32" | "v_rndne_f32" | "v_cvt_f32_u32" | "v_cvt_f32_i32" | "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_log_f32" | "v_exp_f32" | "v_rcp_f32" | "v_rsq_f32" | "v_sqrt_f32") => 1,
+        (_, "v_mad_f32" | "v_fma_f32" | "v_lshl_add_u32" | "v_lshl_or_b32" | "v_and_or_b32" | "v_or3_b32" | "v_xor3_b32" | "v_bfe_u32" | "v_bfe_i32" | "v_bfi_b32" | "v_min3_f32" | "v_max3_f32" | "v_mad_u32_u16") => 3,
         (_, "v_mac_f32" | "v_fmac_f32") => 2,
         _ => 2,
     };
     // A VOP1 has one source whatever the name; unknown names are refused below.
     for k in 0..nsrc.min(srcs.len()) {
         let code = srcs[k];
-        s.push(c.src(code, i.lit)?);
+        c.word_ok = sdwa && k < 2 && matches!(if k == 0 { i.f(50, 48) } else { i.f(58, 56) }, 4 | 5);
+        let r = c.src(code, i.lit);
+        c.word_ok = false;
+        s.push(r?);
     }
     if s.len() < nsrc {
         return refuse(format!("{name} not lifted yet"));
+    }
+    // DPP16: src0 comes from another lane of the row (Table 91, DPP_CTRL). Out of the row (row
+    // shifts), BOUND_CTRL 1 reads 0 and 0 leaves the destination unwritten.
+    let mut dpp_keep: Option<String> = None;
+    if dpp {
+        if matches!(name, "v_mac_f32" | "v_fmac_f32") {
+            return refuse(format!("{name} with Dpp16"));
+        }
+        if i.f(63, 60) != 0xf || i.f(59, 56) != 0xf {
+            return refuse(format!("{name}: DPP row or bank mask"));
+        }
+        let (ctrl, bc) = (i.f(48, 40), i.f(51, 51) == 1);
+        let k = ctrl & 15;
+        let (from, valid) = match ctrl {
+            0x000..=0x0ff => (format!("((gi & ~3u) | ({ctrl}u >> ((gi & 3u) * 2u) & 3u))"), None),
+            0x101..=0x10f => (format!("(gi + {k}u)"), Some(format!("((gi & 15u) < {}u)", 16 - k))),
+            0x111..=0x11f => (format!("(gi - {k}u)"), Some(format!("((gi & 15u) >= {k}u)"))),
+            0x121..=0x12f => (format!("(((gi & 15u) >= {k}u) ? gi - {k}u : gi + {}u)", 16 - k), None),
+            0x140 => ("((gi & ~15u) | (15u - (gi & 15u)))".to_string(), None),
+            0x141 => ("((gi & ~7u) | (7u - (gi & 7u)))".to_string(), None),
+            _ => return refuse(format!("{name}: DPP control {ctrl:#x}")),
+        };
+        let v0 = s[0].clone();
+        exchange(c, name, &v0, 16)?;
+        let fetch = match &valid {
+            Some(ok) => format!("({ok} ? lane_x[{from}] : 0u)"),
+            None => format!("lane_x[{from}]"),
+        };
+        writeln!(c.body, "    {{ uint dpp_ = {fetch};").unwrap();
+        s[0] = "dpp_".to_string();
+        if let (Some(ok), false) = (valid, bc) {
+            if !c.written_v.contains(&dst) {
+                return refuse(format!("{name}: DPP leaves v{dst} unwritten out of the row, and it has no value"));
+            }
+            dpp_keep = Some(ok);
+        }
     }
     if sdwa {
         for k in 0..s.len() {
@@ -286,11 +556,41 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         "v_lshrrev_b32" => format!("({} >> ({} & 31u))", s[1], s[0]),
         "v_ashrrev_i32" => format!("asuint(asint({}) >> ({} & 31u))", s[1], s[0]),
         "v_add_nc_u32" => format!("({} + {})", s[0], s[1]),
+        "v_lshl_add_u32" => format!("(({} << ({} & 31u)) + {})", s[0], s[1], s[2]),
+        // Guide 12.12 VOP3: V_LSHL_OR_B32, V_AND_OR_B32, V_OR3_B32.
+        "v_lshl_or_b32" => format!("(({} << ({} & 31u)) | {})", s[0], s[1], s[2]),
+        "v_and_or_b32" => format!("(({} & {}) | {})", s[0], s[1], s[2]),
+        "v_or3_b32" => format!("({} | {} | {})", s[0], s[1], s[2]),
+        // V_XOR3_B32 (guide 12.12 VOP3, opcode 376): bitwise XOR of three inputs.
+        "v_xor3_b32" => format!("({} ^ {} ^ {})", s[0], s[1], s[2]),
+        // Guide 12.12 VOP3 V_BFE_U32 / V_BFE_I32: the field at S1[4:0], S2[4:0] bits wide (0
+        // gives 0). The guide's V_BFE_I32 line shows no sign extension; S_BFE_I32's does, and
+        // the signed form is the compiler's signed extract: sign extended (inferred).
+        "v_bfe_u32" => format!("bfe_u({}, {} & 31u, {} & 31u)", s[0], s[1], s[2]),
+        "v_bfe_i32" => format!("bfe_i({}, {} & 31u, {} & 31u)", s[0], s[1], s[2]),
+        // V_BFI_B32: D = (S0 & S1) | (~S0 & S2).
+        "v_bfi_b32" => format!("(({0} & {1}) | (~{0} & {2}))", s[0], s[1], s[2]),
         "v_mul_lo_u32" => format!("({} * {})", s[0], s[1]),
+        // Guide 12.12 VOP3, PDF page 182: V_MUL_HI_U32, D.u = (S0.u * S1.u) >> 32 (the 64-bit
+        // product's high half).
+        "v_mul_hi_u32" => format!("(uint)(((uint64_t){} * (uint64_t){}) >> 32)", s[0], s[1]),
+        // Guide 12.12 VOP3, PDF page 193: V_MAD_U32_U16, D.u32 = S0.u16 * S1.u16 + S2.u32 (the
+        // low halves; opsel, which picks high halves, is refused above).
+        "v_mad_u32_u16" => format!("((({} & 0xffffu) * ({} & 0xffffu)) + {})", s[0], s[1], s[2]),
         "v_sub_nc_u32" => format!("({} - {})", s[0], s[1]),
         "v_subrev_nc_u32" => format!("({} - {})", s[1], s[0]),
+        // V_CNDMASK_B32 with SDWA (VOP2: the mask is VCC): D = VCC ? S1 : S0.
+        "v_cndmask_b32" if i.enc == Enc::Vop2 && c.vcc => format!("(vcc_l ? {} : {})", s[1], s[0]),
         "v_cvt_f32_u32" => format!("asuint((float){})", s[0]),
         "v_cvt_f32_i32" => format!("asuint((float)asint({}))", s[0]),
+        // Guide 12.8 VOP1 V_CVT_I32_F32 / V_CVT_U32_F32: truncate; out of range (and infinity)
+        // saturates, NaN gives 0.
+        "v_cvt_i32_f32" => format!("amd_cvt_i32(asfloat({}))", s[0]),
+        "v_cvt_u32_f32" => format!("amd_cvt_u32(asfloat({}))", s[0]),
+        // Guide 12.7 VOP2 V_MUL_U32_U24 / V_MUL_HI_U32_U24: the 48-bit product of the low 24 bits,
+        // its low or high 32 bits.
+        "v_mul_u32_u24" => format!("(({} & 0xffffffu) * ({} & 0xffffffu))", s[0], s[1]),
+        "v_mul_hi_u32_u24" => format!("(uint)(((uint64_t)({} & 0xffffffu) * ({} & 0xffffffu)) >> 32)", s[0], s[1]),
         "v_add_f32" => fres(format!("{} + {}", a(0), a(1)), omod, clamp),
         "v_sub_f32" => fres(format!("{} - {}", a(0), a(1)), omod, clamp),
         "v_subrev_f32" => fres(format!("{} - {}", a(1), a(0)), omod, clamp),
@@ -316,6 +616,17 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         "v_madmk_f32" => fres(format!("(precise float)({} * {}) + {}", a(0), lit(), a(1)), 0, false),
         "v_madak_f32" => fres(format!("(precise float)({} * {}) + {}", a(0), a(1), lit()), 0, false),
         "v_min_f32" => fres(format!("amd_min({}, {})", a(0), a(1)), omod, clamp),
+        // Transcendentals (guide 12.8 VOP1): 1 ULP on the console, denormals flushed; the HLSL
+        // intrinsics keep the special cases (log(-0) = -inf, rcp(-0) = -inf, ...) but may differ
+        // in the last bits: approximate, checked with a tolerance (lane F's reference).
+        "v_log_f32" => fres(format!("log2({})", a(0)), omod, clamp),
+        "v_exp_f32" => fres(format!("exp2({})", a(0)), omod, clamp),
+        "v_rcp_f32" => fres(format!("(1.0f / {})", a(0)), omod, clamp),
+        "v_rsq_f32" => fres(format!("rsqrt({})", a(0)), omod, clamp),
+        "v_sqrt_f32" => fres(format!("sqrt({})", a(0)), omod, clamp),
+        // V_MIN3/MAX3_F32 (guide 12.12): V_MIN_F32(V_MIN_F32(S0, S1), S2).
+        "v_min3_f32" => fres(format!("amd_min(amd_min({}, {}), {})", a(0), a(1), a(2)), omod, clamp),
+        "v_max3_f32" => fres(format!("amd_max(amd_max({}, {}), {})", a(0), a(1), a(2)), omod, clamp),
         "v_max_f32" => fres(format!("amd_max({}, {})", a(0), a(1)), omod, clamp),
         "v_mul_legacy_f32" => fres(format!("(({0} == 0.0f || {1} == 0.0f) ? 0.0f : {0} * {1})", a(0), a(1)), omod, clamp),
         "v_floor_f32" => fres(format!("floor({})", a(0)), omod, clamp),
@@ -347,8 +658,15 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             _ => return refuse(format!("{name}: SDWA dst_unused {unused} (sign extend)")),
         }
     };
+    let expr = match dpp_keep {
+        Some(ok) => format!("({ok} ? {expr} : v{dst})"),
+        None => expr,
+    };
     let d = c.vdst(dst);
     writeln!(c.body, "    {d} = {expr};").unwrap();
+    if dpp {
+        writeln!(c.body, "    }}").unwrap();
+    }
     Ok(())
 }
 
@@ -380,20 +698,72 @@ fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         (Enc::Sop1, "s_wqm_b64") if s0 == EXEC && d == EXEC => return Ok(()),
         (Enc::Sop1, "s_mov_b64") if d == EXEC && c.exec_saves.contains(&s0) => return Ok(()),
         (Enc::Sop2, "s_and_b64") if d == EXEC && ((s0 == EXEC && c.exec_saves.contains(&s1)) || (s1 == EXEC && c.exec_saves.contains(&s0))) => return Ok(()),
+        (Enc::Sop1, "s_mov_b64") if d < 104 && s0 < 104 && matches!((c.sym.get(&s0), c.sym.get(&(s0 + 1))), (Some(Sym::Vb(0)), Some(Sym::Vb(1)))) => {
+            set_sym(c, d, Sym::Vb(0))?;
+            set_sym(c, d + 1, Sym::Vb(1))?;
+            return Ok(());
+        }
+        // The compiler's raw-view rewrite of a loaded buffer descriptor (guide 8.1.8 Table 35/37:
+        // STRIDE dword 1 29:16, NUM_RECORDS dword 2, OOB_SELECT dword 3 29:28): stride = max(1,
+        // dword1[29:16]); dword 2 *= stride; OOB_SELECT = 3 (raw, bytes); dword 1 stride = 0. The
+        // range is the same bytes, and lane C's view is raw already: the parts stay the binding.
+        (Enc::Sop2, _) if d <= 105 && desc_part(c, name, s0, s1, i.lit).is_some() => {
+            let part = desc_part(c, name, s0, s1, i.lit).unwrap();
+            set_sym(c, d, part)?;
+            c.scc_junk = true;
+            return Ok(());
+        }
+        // The program masks the table pointer's high half to its 40-bit address: still the pointer.
+        (Enc::Sop2, "s_bfe_u32") if d <= 105 && matches!(c.sym.get(&s0), Some(Sym::Vb(1))) && konst_of(c, s1, i.lit).is_some_and(|b| b & 31 == 0 && (b >> 16 & 0x7f) >= 8) => {
+            set_sym(c, d, Sym::Vb(1))?;
+            c.scc = true;
+        c.scc_junk = false;
+            writeln!(c.body, "    scc = 1u;").unwrap();
+            return Ok(());
+        }
         (Enc::Sop1, "s_mov_b64") if d < 104 => {
             // A data pair: two 32-bit moves (64-bit inline integers sign-extend).
             let (lo, hi) = match s0 {
                 0..=104 => (c.src(s0, None)?, c.src(s0 + 1, None)?),
                 128..=192 => (format!("{}u", s0 - 128), "0u".to_string()),
                 193..=208 => (format!("{}u", (-((s0 - 192) as i32)) as u32), "0xffffffffu".to_string()),
+                // RDNA 2 guide 6.2.1, literal expansion to 64 bits: zero extended for unsigned,
+                // sign extended for signed operands; both agree below 0x80000000 (B64 is
+                // neither, so larger literals are refused).
+                255 if i.lit.is_some_and(|l| l < 0x8000_0000) => (format!("0x{:08x}u", i.lit.unwrap()), "0u".to_string()),
                 _ => return refuse(format!("s_mov_b64 from operand {s0}")),
+            };
+            let consts = match s0 {
+                128..=192 => Some((s0 - 128, 0)),
+                193..=208 => Some(((-((s0 - 192) as i32)) as u32, u32::MAX)),
+                255 => i.lit.map(|l| (l, 0)),
+                _ => None,
             };
             for (k, e) in [(d, lo), (d + 1, hi)] {
                 clobber(c, k)?;
+                if let (Some((l, h)), true) = (consts, c.cond.is_empty()) {
+                    c.konst.insert(k, if k == d { l } else { h });
+                }
                 c.written_s.insert(k);
                 c.max_s = c.max_s.max(k);
                 writeln!(c.body, "    s{k} = {e};").unwrap();
             }
+            return Ok(());
+        }
+        // S_BFM_B64 (guide 12.1 SOP2, PDF page 113): D.u64 = ((1 << S0.u[5:0]) - 1) << S1.u[5:0],
+        // from two 32-bit sources into a pair; SCC is not written.
+        (Enc::Sop2, "s_bfm_b64") if d < 104 => {
+            let (a, b) = (c.src(s0, i.lit)?, c.src(s1, i.lit)?);
+            let k = konst_of(c, s0, i.lit).zip(konst_of(c, s1, i.lit)).map(|(a, b)| ((1u64 << (a & 63)).wrapping_sub(1)) << (b & 63));
+            for r in [d, d + 1] {
+                clobber(c, r)?;
+                if let (Some(m), true) = (k, c.cond.is_empty()) {
+                    c.konst.insert(r, if r == d { m as u32 } else { (m >> 32) as u32 });
+                }
+                c.written_s.insert(r);
+                c.max_s = c.max_s.max(r);
+            }
+            writeln!(c.body, "    {{ uint64_t m_ = (((uint64_t)1 << ({a} & 63u)) - 1) << ({b} & 63u); s{d} = (uint)m_; s{} = (uint)(m_ >> 32); }}", d + 1).unwrap();
             return Ok(());
         }
         // A copy of a table pointer or a descriptor dword stays symbolic.
@@ -409,6 +779,7 @@ fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             let bits = konst_of(c, s1, i.lit).filter(|&b| b != 0).ok_or("s_or_b32 of a root address with a non-constant or zero")?;
             set_sym(c, d, Sym::RootW1(p, bits))?;
             c.scc = true;
+        c.scc_junk = false;
             writeln!(c.body, "    scc = 1u;").unwrap();
             return Ok(());
         }
@@ -423,7 +794,7 @@ fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     // 12.4 SOPC pseudocode, read 2026-11-27). S_BFE widths >= 32: not stated, taken as all bits.
     let simm = w as u16 as i16 as i32 as u32;
     let old = |c: &mut Ctx| c.src(d, None);
-    let need_scc = |c: &Ctx| if c.scc { Ok(()) } else { refuse(format!("{name} reads SCC before it is set")) };
+    let need_scc = |c: &Ctx| if c.scc_junk { refuse(format!("{name} reads SCC set by a descriptor op")) } else if c.scc { Ok(()) } else { refuse(format!("{name} reads SCC before it is set")) };
     let (expr, scc): (Option<String>, Option<String>) = match i.enc {
         Enc::Sopc => {
             let (a, b) = (c.src(s0, i.lit)?, c.src(s1, i.lit)?);
@@ -477,6 +848,7 @@ fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
                 };
                 let e = if signed { format!("(asint({o}) {op} asint({imm}u))") } else { format!("({o} {op} {imm}u)") };
                 c.scc = true;
+        c.scc_junk = false;
                 writeln!(c.body, "    scc = {e} ? 1u : 0u;").unwrap();
                 return Ok(());
             }
@@ -570,12 +942,14 @@ fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let Some(expr) = expr else {
         if let Some(e) = scc {
             c.scc = true;
+        c.scc_junk = false;
             writeln!(c.body, "    scc = {e};").unwrap();
         }
         return Ok(());
     };
     let expr = if let Some(e) = scc {
         c.scc = true;
+        c.scc_junk = false;
         clobber(c, d)?;
         writeln!(c.body, "    {{ uint r_ = {expr}; scc = {e}; s{d} = r_; }}").unwrap();
         c.written_s.insert(d);
@@ -587,9 +961,21 @@ fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     clobber(c, d)?;
     c.written_s.insert(d);
     c.max_s = c.max_s.max(d);
-    if name == "s_mov_b32" && c.cond.is_empty() {
-        if let Some(k) = konst_of(c, s0, i.lit) {
-            c.konst.insert(d, k);
+    // Constants fold through the moves and bit-field ops that build descriptors in registers
+    // (a static sampler's S#, for one). Semantics as emitted above.
+    if c.cond.is_empty() {
+        let (a, b) = (konst_of(c, s0, i.lit), konst_of(c, s1, i.lit));
+        let v = match (i.enc, name) {
+            (Enc::Sop1, "s_mov_b32") => a,
+            (Enc::Sopk, "s_movk_i32") => Some(simm),
+            (Enc::Sop2, "s_bfm_b32") => a.zip(b).map(|(a, b)| ((1u32 << (a & 31)).wrapping_sub(1)) << (b & 31)),
+            (Enc::Sop2, "s_or_b32") => a.zip(b).map(|(a, b)| a | b),
+            (Enc::Sop2, "s_and_b32") => a.zip(b).map(|(a, b)| a & b),
+            (Enc::Sop2, "s_lshl_b32") => a.zip(b).map(|(a, b)| a << (b & 31)),
+            _ => None,
+        };
+        if let Some(v) = v {
+            c.konst.insert(d, v);
         }
     }
     writeln!(c.body, "    s{d} = {expr};").unwrap();
@@ -621,6 +1007,15 @@ fn smem(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     if name.starts_with("s_load_dword") {
         if let Some(Sym::Heap(samp)) = c.sym.get(&base).copied() {
             return heap_load(c, name, samp, sdata, n, imm, soff);
+        }
+        if let Some(Sym::Vb(0)) = c.sym.get(&base).copied() {
+            if soff != 0x7d || imm % 16 != 0 || n > 4 || imm / 16 >= 16 {
+                return refuse(format!("{name} from the vertex-buffer table at {imm:#x} ({n} dwords)"));
+            }
+            for j in 0..n {
+                set_sym(c, sdata + j, Sym::VbDesc(imm / 16, j))?;
+            }
+            return Ok(());
         }
         let Some(Sym::Table(t)) = c.sym.get(&base).copied() else {
             return refuse(format!("{name} from s{base}, not a user table"));
@@ -714,31 +1109,43 @@ fn raw_view(c: &mut Ctx, r: u32, name: &str) -> Result<(String, String), String>
 }
 
 /// Lane C's raw view of a buffer descriptor loaded from a user table, and its remainder.
+/// View `at` of table k by table position, the console's only key (lane C: view i of table k is
+/// ResourceDescriptorHeap[starts[k] + i]), declared once at the top of main. The program's own
+/// embedded root signature names registers that the game's runtime one need not share.
+/// Returns (name, k, at, first use).
+fn heap_view(c: &mut Ctx, bind: &Binding, want: Range, ty: &str, prefix: &str) -> Result<(String, usize, usize, bool), String> {
+    let (t, _, at) = range_of(c, bind, want)?;
+    let k = c.cb_tables.iter().position(|&x| x == t).ok_or("a view in a sampler table")?;
+    // The console reads the view at the layout's dword offset (8 dwords a view); the position
+    // in the embedded table must name the same slot.
+    if bind.dword % 8 != 0 || at as u32 != bind.dword / 8 {
+        return refuse(format!("table {k}: range position {at} but layout dword {}", bind.dword));
+    }
+    let n = format!("{prefix}{k}_{at}");
+    let decl = format!("    {ty} {n} = ResourceDescriptorHeap[lane_c_start({k}) + {at}u];");
+    if c.views.contains(&decl) {
+        return Ok((n, k, at, false));
+    }
+    if c.views.iter().any(|d| d.contains(&format!(" {n} ="))) {
+        return refuse(format!("table {k} view {at} used as two types"));
+    }
+    writeln!(c.pre, "{decl}").unwrap();
+    c.views.push(decl);
+    Ok((n, k, at, true))
+}
+
 fn table_view(c: &mut Ctx, b: usize, name: &str) -> Result<(String, String), String> {
     {
         let bind = c.bindings[b].clone();
         // Constant buffers (0x302) are raw views at tN space S+1000; SRV buffers (0x300) raw
         // views at their own register (lane C: every buffer view raw, remainder per slot).
-        let (buf, decl, (t, _, at)) = match bind.kind {
-            0x302 => {
-                let r = range_of(c, &bind, Range::Cbv)?;
-                let buf = format!("cb{}_{}", bind.register, r.1);
-                let decl = format!("ByteAddressBuffer {buf} : register(t{}, space{});", bind.register, r.1 + CONSTANT_SPACE);
-                (buf, decl, r)
-            }
-            0x300 => {
-                let r = range_of(c, &bind, Range::Srv)?;
-                let buf = format!("tb{}_{}", bind.register, r.1);
-                let decl = format!("ByteAddressBuffer {buf} : register(t{}, space{});", bind.register, r.1);
-                (buf, decl, r)
-            }
+        let want = match bind.kind {
+            0x302 => Range::Cbv,
+            0x300 => Range::Srv,
             k => return refuse(format!("{name} through a kind {k:#x} descriptor")),
         };
-        // lane C: one start per view table (sampler-only tables have none), in parameter order.
-        c.cb_tables = (0..c.tables.len()).filter(|&x| !c.tables[x].1.iter().all(|r| r.0 == Range::Sampler)).collect();
-        let k = c.cb_tables.iter().position(|&x| x == t).ok_or("a buffer in a sampler table")?;
-        if !c.decls.contains(&decl) {
-            c.decls.push(decl);
+        let (buf, k, at, new) = heap_view(c, &bind, want, "ByteAddressBuffer", "tv")?;
+        if new {
             // At the top of main: the first use may be inside a branch.
             writeln!(c.pre, "    uint {buf}_rem = lane_c_rem.Load((lane_c_start({k}) + {at}u) * 4u);").unwrap();
         }
@@ -757,12 +1164,41 @@ fn mubuf(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         "buffer_load_dwordx2" => 2,
         "buffer_load_dwordx3" => 3,
         "buffer_load_dwordx4" => 4,
+        "buffer_load_format_x" | "buffer_load_format_xy" | "buffer_load_format_xyz" | "buffer_load_format_xyzw" => return mubuf_format(c, i),
         _ => return refuse(format!("memory: {name} (not lifted yet)")),
     };
     let (off12, offen, idxen, lds) = (i.f(11, 0), i.f(12, 12) == 1, i.f(13, 13) == 1, i.f(16, 16) == 1);
     let (vaddr, vdata, srsrc, tfe, soff) = (i.f(39, 32), i.f(47, 40), i.f(52, 48) * 4, i.f(55, 55) == 1, i.f(63, 56));
-    if idxen || lds || tfe {
-        return refuse(format!("{name} with idxen, lds or tfe"));
+    if lds || tfe {
+        return refuse(format!("{name} with lds or tfe"));
+    }
+    // A vertex fetch: input slot n's buffer through lane C's raw heap view (guide 8.1, linear
+    // addressing: index * stride + offset; Table 35: an index at or past num_records = size /
+    // stride reads 0).
+    if let Some(Sym::VbDesc(slot, 0)) = c.sym.get(&srsrc).copied() {
+        if !idxen {
+            return refuse(format!("{name} from a vertex buffer without an index"));
+        }
+        let idx = c.src(256 + vaddr, None)?;
+        let mut off = format!("{off12}u");
+        if offen {
+            off = format!("{off} + {}", c.src(256 + vaddr + 1, None)?);
+        }
+        if soff != 0x7d {
+            off = format!("{off} + {}", c.src(soff, None)?);
+        }
+        let (ty, ld) = if n == 1 { ("uint".to_string(), "Load".to_string()) } else { (format!("uint{n}"), format!("Load{n}")) };
+        writeln!(c.body, "    {{ uint4 vb_ = lane_c_vb[{slot}]; {ty} r_ = ({ty})0; if ({idx} < (vb_.z == 0u ? vb_.w : vb_.w / vb_.z)) {{ ByteAddressBuffer b_ = ResourceDescriptorHeap[vb_.x]; r_ = b_.{ld}(vb_.y + {idx} * vb_.z + {off}); }}").unwrap();
+        for j in 0..n {
+            let d = c.vdst(vdata + j);
+            let f = if n == 1 { String::new() } else { format!(".{}", ["x", "y", "z", "w"][j as usize]) };
+            writeln!(c.body, "      {d} = r_{f};").unwrap();
+        }
+        writeln!(c.body, "    }}").unwrap();
+        return Ok(());
+    }
+    if idxen {
+        return refuse(format!("{name} with idxen"));
     }
     let (buf, rem) = raw_view(c, srsrc, name)?;
     let mut addr = format!("{off12}u");
@@ -783,6 +1219,48 @@ fn mubuf(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     Ok(())
 }
 
+/// BUFFER_LOAD_FORMAT_X..XYZW (RDNA 2 guide 13.6 MUBUF fields; 8.1 linear addressing, index *
+/// stride + offset; Table 35, an index at or past num_records reads 0) through a typed buffer
+/// view from a user table. The console descriptor is the driver's build of the game's view, so
+/// its stride, records, format and swizzle are that view's: lane C's facts (element bytes,
+/// element count, DXGI format, component mapping), converted as D3D converts the format
+/// (inferred). An unknown format reads 0.
+fn mubuf_format(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    let name = i.name().unwrap();
+    let n = name.len() as u32 - "buffer_load_format_".len() as u32;
+    let (off12, offen, idxen, lds) = (i.f(11, 0), i.f(12, 12) == 1, i.f(13, 13) == 1, i.f(16, 16) == 1);
+    let (vaddr, vdata, srsrc, tfe, soff) = (i.f(39, 32), i.f(47, 40), i.f(52, 48) * 4, i.f(55, 55) == 1, i.f(63, 56));
+    if lds || tfe {
+        return refuse(format!("{name} with lds or tfe"));
+    }
+    let Some(Sym::Desc(b, 0)) = c.sym.get(&srsrc).copied() else {
+        return refuse(format!("{name} through s{srsrc} ({:?}), not a table view", c.sym.get(&srsrc)));
+    };
+    if c.bindings[b].kind != 0x300 {
+        return refuse(format!("{name} through a kind {:#x} view", c.bindings[b].kind));
+    }
+    let (buf, rem) = table_view(c, b, name)?;
+    let bind = c.bindings[b].clone();
+    let (t, _, at) = range_of(c, &bind, Range::Srv)?;
+    let k = c.cb_tables.iter().position(|&x| x == t).ok_or("a view in a sampler table")?;
+    c.facts = true;
+    let idx = if idxen { c.src(256 + vaddr, None)? } else { "0u".to_string() };
+    let mut off = format!("{off12}u");
+    if offen {
+        off = format!("{off} + {}", c.src(256 + vaddr + idxen as u32, None)?);
+    }
+    if soff != 0x7d {
+        off = format!("{off} + {}", c.src(soff, None)?);
+    }
+    writeln!(c.body, "    {{ uint s_ = lane_c_start({k}) + {at}u; uint4 f0_ = lane_c_facts.Load4(s_ * 32u); uint4 f1_ = lane_c_facts.Load4(s_ * 32u + 16u); uint4 r_ = 0u; if (f0_.x == 1u && {idx} < f0_.z) r_ = amd_fmt({buf}, {idx} * f0_.y + {off}{rem}, f1_.x, f1_.y);").unwrap();
+    for j in 0..n {
+        let d = c.vdst(vdata + j);
+        writeln!(c.body, "      {d} = r_.{};", ["x", "y", "z", "w"][j as usize]).unwrap();
+    }
+    writeln!(c.body, "    }}").unwrap();
+    Ok(())
+}
+
 /// RDNA 2 guide 13.7 (MIMG fields; DIM 0-7), 8.2.4 Table 43 and 8.2.5 (address order {offset}
 /// {bias} {z-compare} {derivatives} {body}, the level last in the body). Image sampling: image_sample (implicit derivatives, pixel programs), _lz (level 0), _l
 /// (explicit level), _b (bias). Addresses are the vector registers from vaddr, or the NSA list;
@@ -797,6 +1275,9 @@ fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
         "image_sample_lz" => (false, Some(false)),
         "image_sample_l" => (false, Some(true)),
         "image_sample_b" if stage == PIXEL => (true, None),
+        // Gather of one component (the DMASK bit) of the 2x2 texels at level 0; texel order as
+        // D3D's Gather (not in the guide; inferred: the console compiles HLSL Gather to it).
+        "image_gather4_lz" => (false, Some(false)),
         _ => return refuse(format!("memory: {name} (not lifted yet)")),
     };
     if unorm | r128 | tfe | lwe | a16 | d16 != 0 {
@@ -826,25 +1307,34 @@ fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
     let t = match c.sym.get(&srsrc).copied() {
         Some(Sym::Desc(b, 0)) if c.bindings[b].kind == 0x300 => {
             let bind = c.bindings[b].clone();
-            let (_, space, _) = range_of(c, &bind, Range::Srv)?;
-            let n = format!("tx{}_{}", bind.register, space);
-            let decl = format!("{tex}<float4> {n} : register(t{}, space{space});", bind.register);
-            if c.decls.iter().any(|d| d.ends_with(&format!(" {n} : register(t{}, space{space});", bind.register)) && *d != decl) {
-                return refuse(format!("{name}: t{} space{space} used as two image types", bind.register));
-            }
-            if !c.decls.contains(&decl) {
-                c.decls.push(decl);
-            }
-            n
+            heap_view(c, &bind, Range::Srv, &format!("{tex}<float4>"), "tx")?.0
         }
         Some(Sym::HeapDesc(h, 0, false)) => format!("(({tex}<float4>)ResourceDescriptorHeap[hd{h}])"),
         x => return refuse(format!("{name}: image descriptor s{srsrc} is {x:?}")),
     };
     let q = match c.sym.get(&ssamp).copied() {
-        Some(Sym::HeapDesc(h, 0, true)) => format!("hd{h}"),
-        x => return refuse(format!("{name}: sampler s{ssamp} is {x:?} (static samplers not lifted yet)")),
+        Some(Sym::HeapDesc(h, 0, true)) => format!("SamplerDescriptorHeap[hd{h}]"),
+        None if (0..4).all(|k| c.konst.contains_key(&(ssamp + k))) => {
+            let w: Vec<u32> = (0..4).map(|k| c.konst[&(ssamp + k)]).collect();
+            let st = static_sampler(&c.statics, &w).map_err(|e| format!("{name}: {e}"))?;
+            let n = format!("ss{}_{}", st.reg, st.space);
+            let decl = format!("SamplerState {n} : register(s{}, space{});", st.reg, st.space);
+            if !c.decls.contains(&decl) {
+                c.decls.push(decl);
+            }
+            n
+        }
+        x => return refuse(format!("{name}: sampler s{ssamp} is {x:?}")),
     };
+    let gather = name == "image_gather4_lz";
+    if gather && dmask.count_ones() != 1 {
+        return refuse(format!("{name} with DMASK {dmask:#x}"));
+    }
+    if (c.lane_depth > 0 || !c.cond.is_empty()) && lod.is_none() && !gather {
+        return refuse(format!("{name}: implicit derivatives inside a branch"));
+    }
     let call = match (bias, lod) {
+        _ if gather => format!("Gather{}(q_, {uv})", ["Red", "Green", "Blue", "Alpha"][dmask.trailing_zeros() as usize]),
         (false, None) => format!("Sample(q_, {uv})"),
         (true, None) => format!("SampleBias(q_, {uv}, {})", a[0]),
         (_, Some(false)) => format!("SampleLevel(q_, {uv}, 0.0f)"),
@@ -854,9 +1344,66 @@ fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
     // zeros: the sample runs only for a real host slot.
     let heap = t.starts_with("((").then(|| t[t.find("hd").unwrap()..t.len() - 2].to_string());
     match &heap {
-        Some(hd) => writeln!(c.body, "    {{ float4 r_ = 0.0f; if ({hd} != 0xffffffffu) {{ {tex}<float4> t_ = ResourceDescriptorHeap[{hd}]; SamplerState q_ = SamplerDescriptorHeap[{q}]; r_ = t_.{call}; }}").unwrap(),
-        None => writeln!(c.body, "    {{ SamplerState q_ = SamplerDescriptorHeap[{q}]; float4 r_ = {t}.{call};").unwrap(),
+        Some(hd) => writeln!(c.body, "    {{ float4 r_ = 0.0f; if ({hd} != 0xffffffffu) {{ {tex}<float4> t_ = ResourceDescriptorHeap[{hd}]; SamplerState q_ = {q}; r_ = t_.{call}; }}").unwrap(),
+        None => writeln!(c.body, "    {{ SamplerState q_ = {q}; float4 r_ = {t}.{call};").unwrap(),
     }
+    let mut k = 0;
+    for ch in 0..4 {
+        if gather || dmask >> ch & 1 == 1 {
+            let d = c.vdst(vdata + k);
+            writeln!(c.body, "      {d} = asuint(r_.{});", ["x", "y", "z", "w"][ch]).unwrap();
+            k += 1;
+        }
+    }
+    writeln!(c.body, "    }}").unwrap();
+    Ok(())
+}
+
+/// IMAGE_LOAD (RDNA 2 guide 12.17: the element at the view's largest mip level, converted as the
+/// resource's format says; no sampler). Unsigned integer address x, y, z or slice by DIM;
+/// DMASK picks the components returned to consecutive VGPRs.
+/// ponytail: read as float4, right for float and normalized formats (see mimg_store).
+fn mimg_load(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    let name = i.name().unwrap();
+    let (nsa, dim, dmask) = (i.f(2, 1), i.f(5, 3), i.f(11, 8));
+    let (r128, tfe, lwe) = (i.f(15, 15), i.f(16, 16), i.f(17, 17));
+    let (vaddr, vdata, srsrc, a16, d16) = (i.f(39, 32), i.f(47, 40), i.f(52, 48) * 4, i.f(62, 62), i.f(63, 63));
+    if r128 | tfe | lwe | d16 != 0 || a16 == 1 && nsa != 0 {
+        let bits: Vec<&str> = [(r128, "r128"), (tfe, "tfe"), (lwe, "lwe"), (a16, "a16"), (d16, "d16"), (nsa.min(1), "nsa")].iter().filter(|b| b.0 != 0).map(|b| b.1).collect();
+        return refuse(format!("{name} with {} (dim {dim}, dmask {dmask:#x})", bits.join("+")));
+    }
+    let (tex, n) = match dim {
+        0 => ("Texture1D", 1),
+        1 => ("Texture2D", 2),
+        2 => ("Texture3D", 3),
+        4 => ("Texture1DArray", 2),
+        5 => ("Texture2DArray", 3),
+        _ => return refuse(format!("{name} of dimension {dim}")),
+    };
+    let a = load_address(c, i, vaddr, n, nsa, a16 == 1)?;
+    let at = format!("int{}({}, 0)", n + 1, a.join(", "));
+    let t = match c.sym.get(&srsrc).copied() {
+        Some(Sym::Desc(b, 0)) if c.bindings[b].kind == 0x300 => {
+            let bind = c.bindings[b].clone();
+            let n = heap_view(c, &bind, Range::Srv, &format!("{tex}<float4>"), "tx")?.0;
+            writeln!(c.body, "    {{ float4 r_ = {n}.Load({at});").unwrap();
+            n
+        }
+        Some(Sym::HeapDesc(h, 0, false)) => {
+            writeln!(c.body, "    {{ float4 r_ = 0.0f; if (hd{h} != 0xffffffffu) {{ {tex}<float4> t_ = ResourceDescriptorHeap[hd{h}]; r_ = t_.Load({at}); }}").unwrap();
+            String::new()
+        }
+        // A load from a UAV (layout kind 0x303): the RW view's element at the address.
+        Some(Sym::Desc(b, 0)) if c.bindings[b].kind == 0x303 => {
+            let bind = c.bindings[b].clone();
+            let u = heap_view(c, &bind, Range::Uav, &format!("RW{tex}<float4>"), "ux")?.0;
+            let ua = if n == 1 { a[0].replace("int(", "uint(") } else { format!("uint{n}({})", a.iter().map(|x| x.replace("int(", "uint(")).collect::<Vec<_>>().join(", ")) };
+            writeln!(c.body, "    {{ float4 r_ = {u}[{ua}];").unwrap();
+            u
+        }
+        x => return refuse(format!("{name}: image descriptor s{srsrc} is {x:?}")),
+    };
+    let _ = t;
     let mut k = 0;
     for ch in 0..4 {
         if dmask >> ch & 1 == 1 {
@@ -867,6 +1414,25 @@ fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
     }
     writeln!(c.body, "    }}").unwrap();
     Ok(())
+}
+
+/// An image op's integer address components (no sampler): one VGPR each, at VADDR on (or the
+/// NSA list); with A16 (guide 8.2 "A16 Instructions", PDF page 74, and table 41) 16-bit UINT
+/// components, two a VGPR, the first in bits 15:0 and the next in 31:16 (NSA refused with it).
+fn load_address(c: &mut Ctx, i: &Inst, vaddr: u32, n: u32, nsa: u32, a16: bool) -> Result<Vec<String>, String> {
+    let mut a = Vec::new();
+    if a16 {
+        for k in 0..n {
+            let v = c.src(256 + vaddr + k / 2, None)?;
+            a.push(format!("int(({v} >> {}u) & 0xffffu)", 16 * (k % 2)));
+        }
+        return Ok(a);
+    }
+    let regs: Vec<u32> = if nsa == 0 { (0..n).map(|k| vaddr + k).collect() } else { std::iter::once(vaddr).chain((0..n - 1).map(|k| i.w[2 + k as usize / 4] >> (8 * (k % 4)) & 0xff)).collect() };
+    for r in regs {
+        a.push(format!("int({})", c.src(256 + r, None)?));
+    }
+    Ok(a)
 }
 
 /// V_FMA_MIX_F32 / V_FMA_MIXLO_F16 / V_FMA_MIXHI_F16 (RDNA 2 guide, 12.10 VOP3P): a fused
@@ -880,8 +1446,18 @@ fn fma_mix(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let neg = i.f(63, 61);
     let mut a = Vec::new();
     for k in 0..3 {
-        let x = c.src(i.f(40 + 9 * k, 32 + 9 * k), i.lit)?;
-        let v = if hi >> k & 1 == 1 { format!("f16tof32({x} >> {}u)", 16 * (opsel >> k & 1)) } else { format!("ftz(asfloat({x}))") };
+        let code = i.f(40 + 9 * k, 32 + 9 * k);
+        let x = c.src(code, i.lit)?;
+        // Guide 6.2 (operands 240-248): inline floats are half-precision values for an f16
+        // source (OPSEL then has nothing to select; inferred).
+        const HALF: [u32; 9] = [0x3800, 0xb800, 0x3c00, 0xbc00, 0x4000, 0xc000, 0x4400, 0xc400, 0x3118];
+        let v = if hi >> k & 1 == 1 && (240..=248).contains(&code) {
+            format!("f16tof32(0x{:04x}u)", HALF[(code - 240) as usize])
+        } else if hi >> k & 1 == 1 {
+            format!("f16tof32({x} >> {}u)", 16 * (opsel >> k & 1))
+        } else {
+            format!("ftz(asfloat({x}))")
+        };
         let v = if abs >> k & 1 == 1 { format!("abs({v})") } else { v };
         a.push(if neg >> k & 1 == 1 { format!("(-{v})") } else { v });
     }
@@ -910,6 +1486,355 @@ fn fma_mix(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     }
     let d = c.vdst(dst);
     writeln!(c.body, "    {d} = {e};").unwrap();
+    Ok(())
+}
+
+/// The root signature's static sampler an S# built from constants stands for: the one whose
+/// address modes, filters, reduction and comparison match (RDNA 2 guide 8.2.7 Table 46 for the
+/// S#; D3D12_STATIC_SAMPLER_DESC for the other side). Exactly one must match.
+fn static_sampler<'a>(st: &'a [crate::rootsig::Sampler], w: &[u32]) -> Result<&'a crate::rootsig::Sampler, String> {
+    let clamp = |k: u32| w[0] >> (3 * k) & 7;
+    let (unnorm, cmp, reduction) = (w[0] >> 15 & 1, w[0] >> 12 & 7, w[0] >> 29 & 3);
+    let (mag, min, mip) = (w[2] >> 20 & 3, w[2] >> 22 & 3, w[2] >> 26 & 3);
+    if unnorm != 0 {
+        return refuse("an S# with unnormalized coordinates");
+    }
+    let ok = |s: &crate::rootsig::Sampler| {
+        // D3D12_TEXTURE_ADDRESS_MODE 1..5 -> S# clamp: wrap 0, mirror 1, clamp 2, border 6, mirror once 3.
+        let addr = |m: u32| match m { 1 => 0, 2 => 1, 3 => 2, 4 => 6, 5 => 3, _ => 99 };
+        let f = s.filter;
+        let aniso = f & 0x40 != 0;
+        let lin = |b: u32| if aniso { 3 } else if f >> b & 1 == 1 { 1 } else { 0 };
+        let d3d_red = f >> 7 & 3; // 0 standard, 1 comparison, 2 minimum, 3 maximum
+        let red_ok = match d3d_red { 0 | 1 => reduction == 0, 2 => reduction == 1, _ => reduction == 2 };
+        let cmp_ok = if d3d_red == 1 { s.compare >= 1 && cmp == s.compare - 1 } else { true };
+        // LODs: S# min/max lod u4.8 (word 1 bits 11:0, 23:12), bias s6.8 (word 2 bits 13:0).
+        let u48 = |x: f32| (x.clamp(0.0, 4095.0 / 256.0) * 256.0) as u32;
+        let bias = ((w[2] & 0x3fff) << 18) as i32 >> 18;
+        (0..3).all(|k| clamp(k) == addr(s.address[k as usize]))
+            && (w[1] & 0xfff) == u48(s.min_lod)
+            && (w[1] >> 12 & 0xfff) == u48(s.max_lod)
+            && bias == (s.mip_bias * 256.0) as i32
+            && mag == lin(2)
+            && min == lin(4)
+            && mip == if f & 1 == 1 { 2 } else { 1 }
+            && red_ok
+            && cmp_ok
+    };
+    let m: Vec<&crate::rootsig::Sampler> = st.iter().filter(|s| ok(s)).collect();
+    // Several matches that differ only in their register are the same sampler: take the first.
+    let same = |a: &crate::rootsig::Sampler, b: &crate::rootsig::Sampler| (a.filter, a.address, a.compare, a.anisotropy, a.border, a.mip_bias, a.min_lod, a.max_lod) == (b.filter, b.address, b.compare, b.anisotropy, b.border, b.mip_bias, b.min_lod, b.max_lod);
+    match m[..] {
+        [one, ..] if m.iter().all(|x| same(x, one)) => Ok(one),
+        _ => refuse(format!("an S# from constants ({:08x} {:08x} {:08x} {:08x}) matches {} of {} static samplers", w[0], w[1], w[2], w[3], m.len(), st.len())),
+    }
+}
+
+/// IMAGE_STORE (RDNA 2 guide 12.17 and 8.2: store to the largest mip of the view; address as
+/// unsigned integers x, y, z or slice by DIM; DMASK picks which components come from consecutive
+/// VGPRs, missing components get 0). The view is a UAV from a user table or the view heap.
+/// ponytail: the data goes out as float4, right for float and normalized formats; an integer
+/// format would need uint4 (the format is the view's, known only to gfx at run time).
+fn mimg_store(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    let name = i.name().unwrap();
+    let (nsa, dim, dmask) = (i.f(2, 1), i.f(5, 3), i.f(11, 8));
+    let (r128, tfe, lwe) = (i.f(15, 15), i.f(16, 16), i.f(17, 17));
+    let (vaddr, vdata, srsrc, a16, d16) = (i.f(39, 32), i.f(47, 40), i.f(52, 48) * 4, i.f(62, 62), i.f(63, 63));
+    if r128 | tfe | lwe | a16 | d16 != 0 {
+        let bits: Vec<&str> = [(r128, "r128"), (tfe, "tfe"), (lwe, "lwe"), (a16, "a16"), (d16, "d16")].iter().filter(|b| b.0 != 0).map(|b| b.1).collect();
+        return refuse(format!("{name} with {} (dim {dim}, dmask {dmask:#x})", bits.join("+")));
+    }
+    let (tex, n) = match dim {
+        0 => ("RWTexture1D", 1),
+        1 => ("RWTexture2D", 2),
+        2 => ("RWTexture3D", 3),
+        4 => ("RWTexture1DArray", 2),
+        5 => ("RWTexture2DArray", 3),
+        _ => return refuse(format!("{name} of dimension {dim}")),
+    };
+    let regs: Vec<u32> = if nsa == 0 { (0..n).map(|k| vaddr + k).collect() } else { std::iter::once(vaddr).chain((0..n - 1).map(|k| i.w[2 + k as usize / 4] >> (8 * (k % 4)) & 0xff)).collect() };
+    let mut a = Vec::new();
+    for r in regs {
+        a.push(c.src(256 + r, None)?);
+    }
+    let at = if n == 1 { a[0].clone() } else { format!("uint{n}({})", a.join(", ")) };
+    let mut comp = Vec::new();
+    let mut k = 0;
+    for ch in 0..4 {
+        if dmask >> ch & 1 == 1 {
+            comp.push(format!("asfloat({})", c.src(256 + vdata + k, None)?));
+            k += 1;
+        } else {
+            comp.push("0.0f".to_string());
+        }
+    }
+    let val = format!("float4({})", comp.join(", "));
+    match c.sym.get(&srsrc).copied() {
+        Some(Sym::Desc(b, 0)) if c.bindings[b].kind == 0x303 => {
+            let bind = c.bindings[b].clone();
+            let u = heap_view(c, &bind, Range::Uav, &format!("{tex}<float4>"), "ux")?.0;
+            writeln!(c.body, "    {u}[{at}] = {val};").unwrap();
+        }
+        Some(Sym::HeapDesc(h, 0, false)) => {
+            writeln!(c.body, "    if (hd{h} != 0xffffffffu) {{ {tex}<float4> u_ = ResourceDescriptorHeap[hd{h}]; u_[{at}] = {val}; }}").unwrap();
+        }
+        x => return refuse(format!("{name}: image descriptor s{srsrc} is {x:?}")),
+    }
+    Ok(())
+}
+
+/// Lane exchange: every thread of the group writes `val` at its flat index and reads lane
+/// `from` (an HLSL expression of gi). The console's lanes are the flat thread index mod the wave
+/// size (threads fill waves in flat order; inferred, the standard layout), and the 16-lane rows
+/// DPP16 and permlane work in never cross a wave, so wave32 and wave64 agree. Needs every thread
+/// present: outside branches, in a compute group of whole rows.
+fn exchange(c: &mut Ctx, name: &str, val: &str, row: u32) -> Result<(), String> {
+    if c.group == 0 || c.group % row != 0 {
+        return refuse(format!("{name}: lane exchange outside a compute group of whole {row}-lane rows"));
+    }
+    if !c.cond.is_empty() || c.depth > 0 {
+        return refuse(format!("{name}: lane exchange inside a branch"));
+    }
+    c.exchange = true;
+    writeln!(c.body, "    GroupMemoryBarrierWithGroupSync(); lane_x[gi] = {val}; GroupMemoryBarrierWithGroupSync();").unwrap();
+    Ok(())
+}
+
+/// V_READFIRSTLANE_B32 (RDNA 2 guide 12.8 VOP1, PDF page 137; the same opcode in VOP3): an
+/// SGPR takes S0 of lane FindFirst1fromLSB(exec), lane 0 when exec is zero, whatever exec
+/// says of that lane. A scalar or constant S0 is the value itself. Straight code (exec is every
+/// live thread): in compute with a known wave size of whole waves, the wave's first thread
+/// through the lane exchange (exact); elsewhere WaveReadLaneFirst. Tree mode (`active` is this
+/// thread's exec bit): every thread takes part, a ballot of the bits picks the lane, so the
+/// SGPR reaches inactive threads too, as on the console.
+/// inferred: outside known-size compute the PC wave may be smaller than the console's, so the
+/// lane is the first of the PC wave: exact for a wave-uniform value and for the one-value-at-a-
+/// time loops the instruction is used in; a different value for a non-uniform one in waves
+/// over the PC wave's size. ponytail: helper pixels, which the console's exec holds, take no
+/// part in HLSL's wave operations.
+fn readfirstlane(c: &mut Ctx, i: &Inst, active: Option<&str>) -> Result<(), String> {
+    let name = "v_readfirstlane_b32";
+    if i.ext != Ext::None {
+        return refuse(format!("{name} with {:?}", i.ext));
+    }
+    let (d, s0) = match i.enc {
+        Enc::Vop1 => (i.f(24, 17), i.f(8, 0)),
+        Enc::Vop3 if i.f(15, 8) == 0 && i.f(63, 59) == 0 => (i.f(7, 0), i.f(40, 32)),
+        _ => return refuse(format!("{name} with modifiers")),
+    };
+    if d > 105 {
+        return refuse(format!("{name} into s{d} (a special register)"));
+    }
+    let v = c.src(s0, i.lit)?;
+    let e = if s0 < 256 {
+        v
+    } else if let Some(a) = active {
+        writeln!(c.body, "    {{ uint4 b_ = WaveActiveBallot({a}); uint l_ = b_.x != 0u ? firstbitlow(b_.x) : b_.y != 0u ? 32u + firstbitlow(b_.y) : b_.z != 0u ? 64u + firstbitlow(b_.z) : b_.w != 0u ? 96u + firstbitlow(b_.w) : WaveReadLaneFirst(WaveGetLaneIndex()); rfl_ = WaveReadLaneAt({v}, l_); }}").unwrap();
+        if !c.pre.contains("uint rfl_") {
+            writeln!(c.pre, "    uint rfl_ = 0u;").unwrap();
+        }
+        "rfl_".to_string()
+    } else if c.wave != 0 && c.group != 0 && c.group % c.wave == 0 && c.cond.is_empty() && c.depth == 0 {
+        let wv = c.wave;
+        exchange(c, name, &v, wv)?;
+        format!("lane_x[gi & ~{}u]", wv - 1)
+    } else {
+        format!("WaveReadLaneFirst({v})")
+    };
+    clobber(c, d)?;
+    c.written_s.insert(d);
+    c.max_s = c.max_s.max(d);
+    writeln!(c.body, "    s{d} = {e};").unwrap();
+    Ok(())
+}
+
+/// Vector compares into VCC (RDNA 2 guide 12.6 VOPC, 12.12 in VOP3): D[threadId] = the test;
+/// the result is each thread's own bit, the HLSL bool vcc_l. V_CMPX (writes exec), other
+/// destinations and the 16-bit compares other than CLASS are refused.
+fn vopc(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    let name = i.name().unwrap();
+    if i.ext != Ext::None {
+        return refuse(format!("{name} with {:?}", i.ext));
+    }
+    let (s0, s1, abs, neg) = match i.enc {
+        Enc::Vopc => (i.f(8, 0), 256 + i.f(16, 9), 0, 0),
+        _ => {
+            let cmpx = name.starts_with("v_cmpx");
+            if !(i.f(7, 0) == 106 || cmpx && c.tree || c.tree && i.f(7, 0) < 104) || i.f(15, 15) != 0 || i.f(14, 11) != 0 {
+                return refuse(format!("{name} into s{} (only VCC is lifted)", i.f(7, 0)));
+            }
+            (i.f(40, 32), i.f(49, 41), i.f(10, 8), i.f(63, 61))
+        }
+    };
+    let parts: Vec<&str> = name.split('_').collect();
+    // V_CMPX (guide 12.6): the result goes to EXEC: per thread, the thread's act bit (tree
+    // mode, active code only).
+    let cmpx = parts.get(1) == Some(&"cmpx");
+    if parts.len() != 4 || !(parts[1] == "cmp" || cmpx && c.tree) {
+        return refuse(format!("{name} not lifted yet"));
+    }
+    let dst = if cmpx {
+        "act_".to_string()
+    } else if i.enc == Enc::Vop3 && i.f(7, 0) != 106 {
+        let r = i.f(7, 0);
+        set_mask(c, r)?;
+        format!("m{r}")
+    } else {
+        "vcc_l".to_string()
+    };
+    let (op, ty) = (parts[2], parts[3]);
+    if ty == "f16" && op == "class" && matches!(s0, 240..=248) {
+        return refuse(format!("{name} with an inline float constant (f16 value)"));
+    }
+    let (a, b) = (c.src(s0, i.lit)?, c.src(s1, i.lit)?);
+    if (abs | neg) != 0 && ty != "f32" {
+        return refuse(format!("{name} with modifiers"));
+    }
+    let (fa, fb) = (fmod(&a, abs & 1 == 1, neg & 1 == 1), fmod(&b, abs >> 1 & 1 == 1, neg >> 1 & 1 == 1));
+    let e = match (ty, op) {
+        (_, "f") => "false".to_string(),
+        (_, "t" | "tru") => "true".to_string(),
+        ("f32", "lt") => format!("({fa} < {fb})"),
+        ("f32", "eq") => format!("({fa} == {fb})"),
+        ("f32", "le") => format!("({fa} <= {fb})"),
+        ("f32", "gt") => format!("({fa} > {fb})"),
+        ("f32", "lg") => format!("({fa} < {fb} || {fa} > {fb})"),
+        ("f32", "ge") => format!("({fa} >= {fb})"),
+        ("f32", "o") => format!("(!isnan({fa}) && !isnan({fb}))"),
+        ("f32", "u") => format!("(isnan({fa}) || isnan({fb}))"),
+        ("f32", "nge") => format!("!({fa} >= {fb})"),
+        ("f32", "nlg") => format!("!({fa} < {fb} || {fa} > {fb})"),
+        ("f32", "ngt") => format!("!({fa} > {fb})"),
+        ("f32", "nle") => format!("!({fa} <= {fb})"),
+        ("f32", "neq") => format!("!({fa} == {fb})"),
+        ("f32", "nlt") => format!("!({fa} < {fb})"),
+        ("f32", "class") => format!("amd_class32({a}, {b})"),
+        ("f16", "class") => format!("amd_class16({a} & 0xffffu, {b})"),
+        ("i32" | "u32", _) => {
+            let (x, y) = if ty == "i32" { (format!("asint({a})"), format!("asint({b})")) } else { (a.clone(), b.clone()) };
+            let o = match op {
+                "lt" => "<",
+                "eq" => "==",
+                "le" => "<=",
+                "gt" => ">",
+                "ne" => "!=",
+                "ge" => ">=",
+                _ => return refuse(format!("{name} not lifted yet")),
+            };
+            format!("({x} {o} {y})")
+        }
+        _ => return refuse(format!("{name} not lifted yet")),
+    };
+    if dst == "vcc_l" {
+        use_vcc(c);
+    }
+    writeln!(c.body, "    {dst} = {e};").unwrap();
+    Ok(())
+}
+
+fn use_vcc(c: &mut Ctx) {
+    if !c.vcc {
+        c.vcc = true;
+        writeln!(c.pre, "    bool vcc_l = false;").unwrap();
+    }
+}
+
+/// Register r (and its pair half in wave64) now holds this thread's bit of a lane mask: `m{r}`.
+fn set_mask(c: &mut Ctx, r: u32) -> Result<(), String> {
+    if r >= 104 || c.w64 && r % 2 == 1 {
+        return refuse(format!("a lane mask into s{r}"));
+    }
+    clobber(c, r)?;
+    if c.w64 {
+        clobber(c, r + 1)?;
+    }
+    c.written_s.remove(&r);
+    c.written_s.remove(&(r + 1));
+    if c.masks.insert(r) {
+        let decl = format!("    bool m{r} = false;");
+        if !c.pre.contains(&decl) {
+            writeln!(c.pre, "{decl}").unwrap();
+        }
+    }
+    Ok(())
+}
+
+/// TBUFFER_LOAD_FORMAT_X..XYZW through a vertex-buffer slot (RDNA 2 guide 13.6 MTBUF fields:
+/// DFMT 25:19 in Table 47's numbering; 8.1 linear addressing; Table 35 index range). The element
+/// is converted per its format; components the format lacks read 0 (x, y, z) or 1 (w), the
+/// canonical expansion of 8.2.5. UNORM is x / (2^n - 1), correctly rounded (inferred).
+fn mtbuf(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    let name = i.name().unwrap();
+    let n: u32 = match name {
+        "tbuffer_load_format_x" => 1,
+        "tbuffer_load_format_xy" => 2,
+        "tbuffer_load_format_xyz" => 3,
+        "tbuffer_load_format_xyzw" => 4,
+        _ => return refuse(format!("memory: {name} (not lifted yet)")),
+    };
+    let (off12, offen, idxen, dfmt) = (i.f(11, 0), i.f(12, 12) == 1, i.f(13, 13) == 1, i.f(25, 19));
+    let (vaddr, vdata, srsrc, tfe, soff) = (i.f(39, 32), i.f(47, 40), i.f(52, 48) * 4, i.f(55, 55) == 1, i.f(63, 56));
+    if tfe {
+        return refuse(format!("{name} with tfe"));
+    }
+    // (component count, decode of component k from dwords w0_/w1_, the default for w).
+    let (comps, float): (u32, bool) = match dfmt {
+        1 | 5 => (1, dfmt == 1),
+        14 => (2, true),
+        56 => (4, true),
+        71 => (4, true),
+        20 | 22 => (1, dfmt == 22),
+        29 => (2, true),
+        64 => (2, true),
+        74 => (3, true),
+        77 => (4, true),
+        _ => return refuse(format!("{name} with data format {dfmt}")),
+    };
+    let comp = |k: u32| -> String {
+        match dfmt {
+            1 | 14 | 56 => format!("asuint((precise float)((w0_ >> {}u) & 0xffu) / 255.0f)", 8 * k),
+            5 => "(w0_ & 0xffu)".to_string(),
+            71 => format!("asuint(f16tof32(w{}_ >> {}u))", k / 2, 16 * (k % 2)),
+            29 => format!("asuint(f16tof32(w0_ >> {}u))", 16 * k),
+            20 | 22 => "w0_".to_string(),
+            _ => format!("w{k}_"),
+        }
+    };
+    let Some(Sym::VbDesc(slot, 0)) = c.sym.get(&srsrc).copied() else {
+        return refuse(format!("{name} through s{srsrc}, not a vertex-buffer slot"));
+    };
+    if !idxen {
+        return refuse(format!("{name} from a vertex buffer without an index"));
+    }
+    let idx = c.src(256 + vaddr, None)?;
+    let mut off = format!("{off12}u");
+    if offen {
+        off = format!("{off} + {}", c.src(256 + vaddr + 1, None)?);
+    }
+    if soff != 0x7d {
+        off = format!("{off} + {}", c.src(soff, None)?);
+    }
+    // Dwords the element needs: 1 for formats up to 4 bytes, else one per 32-bit component
+    // (16_16_16_16 is two).
+    let words = match dfmt {
+        71 | 64 => 2,
+        74 => 3,
+        77 => 4,
+        _ => 1,
+    };
+    let mut loads = String::new();
+    for k in 0..words {
+        write!(loads, " w{k}_ = vb_bytes(b_, a_ + {}u);", 4 * k).unwrap();
+    }
+    writeln!(c.body, "    {{ uint4 vb_ = lane_c_vb[{slot}]; uint w0_ = 0u, w1_ = 0u, w2_ = 0u, w3_ = 0u; bool in_ = {idx} < (vb_.z == 0u ? vb_.w : vb_.w / vb_.z); if (in_) {{ ByteAddressBuffer b_ = ResourceDescriptorHeap[vb_.x]; uint a_ = vb_.y + {idx} * vb_.z + {off};{loads} }}").unwrap();
+    let one = if float { "0x3f800000u" } else { "1u" };
+    for k in 0..n {
+        let d = c.vdst(vdata + k);
+        let v = if k < comps { comp(k) } else if k == 3 { one.to_string() } else { "0u".to_string() };
+        // Out of range: the whole element reads 0 (guide Table 35 note 1).
+        writeln!(c.body, "      {d} = in_ ? {v} : 0u;").unwrap();
+    }
+    writeln!(c.body, "    }}").unwrap();
     Ok(())
 }
 
@@ -948,6 +1873,9 @@ fn vintrp(c: &mut Ctx, i: &Inst, weights_ok: bool) -> Result<(), String> {
 }
 
 fn export(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
+    if c.tree {
+        writeln!(c.body, "    exp_ = true;").unwrap();
+    }
     let en = i.f(3, 0);
     let target = i.f(9, 4);
     let compr = i.f(10, 10) == 1;
@@ -1048,6 +1976,72 @@ uint amd_fma_f16(float a, float b, float c) {\n\
     if ((double)f != sm || e != 0.0) f = asfloat(asuint(f) | 1u);\n\
     return f16rne(asuint(f));\n\
 }\n\
+// V_CMP_CLASS (guide 12.6): bit 0 signaling NaN, 1 quiet NaN, 2 -inf, 3 -normal, 4 -denormal,
+// 5 -0, 6 +0, 7 +denormal, 8 +normal, 9 +inf; tested on the raw bits.\n\
+bool amd_class(uint s, uint e, uint f, uint emax, uint quiet, uint m) {\n\
+    uint k;\n\
+    if (e == emax) k = f != 0u ? ((f & quiet) != 0u ? 1u : 0u) : (s != 0u ? 2u : 9u);\n\
+    else if (e == 0u) k = f == 0u ? (s != 0u ? 5u : 6u) : (s != 0u ? 4u : 7u);\n\
+    else k = s != 0u ? 3u : 8u;\n\
+    return (m >> k & 1u) != 0u;\n\
+}\n\
+bool amd_class32(uint x, uint m) { return amd_class(x >> 31, (x >> 23) & 0xffu, x & 0x7fffffu, 0xffu, 0x400000u, m); }\n\
+bool amd_class16(uint x, uint m) { return amd_class((x >> 15) & 1u, (x >> 10) & 0x1fu, x & 0x3ffu, 0x1fu, 0x200u, m); }\n\
+// 32 bits starting at any byte address of a raw view (vertex data need not be dword aligned).\n\
+uint vb_bytes(ByteAddressBuffer b, uint a) { uint s = (a & 3u) * 8u; uint lo = b.Load(a & ~3u); if (s == 0u) return lo; return (lo >> s) | (b.Load((a & ~3u) + 4u) << (32u - s)); }\n\
+uint amd_cvt_i32(float x) { return isnan(x) ? 0u : x >= 2147483648.0f ? 0x7fffffffu : x < -2147483648.0f ? 0x80000000u : asuint((int)x); }\n\
+uint amd_cvt_u32(float x) { return isnan(x) ? 0u : x >= 4294967296.0f ? 0xffffffffu : x <= 0.0f ? 0u : (uint)x; }\n\
+// Typed buffer element (DXGI format f at byte a; D3D's conversions: UNORM x / (2^n - 1), SNORM
+// max(x / (2^(n-1) - 1), -1), FLOAT16 widened), then the view's component mapping (3 bits per
+// component: 0-3 a channel, 4 zero, 5 one). Missing channels read 0, 0, 0, 1.\n\
+uint amd_un(uint x, uint n) { return asuint((precise float)(x & ((1u << n) - 1u)) / (float)((1u << n) - 1u)); }\n\
+uint amd_sn(uint x, uint n) { int v = asint(x << (32u - n)) >> (32u - n); return asuint(max((precise float)v / (float)((1u << (n - 1u)) - 1u), -1.0f)); }\n\
+uint amd_si(uint x, uint n) { return asuint(asint(x << (32u - n)) >> (32u - n)); }\n\
+uint amd_f1x(uint x, uint m) { uint e = (x >> m) & 31u, f = x & ((1u << m) - 1u); if (e == 31u) return f != 0u ? 0x7fc00000u : 0x7f800000u; if (e == 0u) return asuint((float)f * exp2(-14.0f - (float)m)); return ((e + 112u) << 23) | (f << (23u - m)); }\n\
+uint4 amd_fmt(ByteAddressBuffer b, uint a, uint f, uint map) {\n\
+    uint w0 = vb_bytes(b, a), w1 = 0u, w2 = 0u, w3 = 0u;\n\
+    uint4 r = uint4(0u, 0u, 0u, 0x3f800000u);\n\
+    bool ints = false;\n\
+    if (f >= 2u && f <= 4u) { w1 = vb_bytes(b, a + 4u); w2 = vb_bytes(b, a + 8u); w3 = vb_bytes(b, a + 12u); r = uint4(w0, w1, w2, w3); ints = f != 2u; }\n\
+    else if (f >= 6u && f <= 8u) { w1 = vb_bytes(b, a + 4u); w2 = vb_bytes(b, a + 8u); r.xyz = uint3(w0, w1, w2); ints = f != 6u; }\n\
+    else if (f >= 16u && f <= 18u) { w1 = vb_bytes(b, a + 4u); r.xy = uint2(w0, w1); ints = f != 16u; }\n\
+    else if (f >= 41u && f <= 43u) { r.x = w0; ints = f != 41u; }\n\
+    else if (f >= 10u && f <= 14u) { w1 = vb_bytes(b, a + 4u); uint4 h = uint4(w0 & 0xffffu, w0 >> 16, w1 & 0xffffu, w1 >> 16);\n\
+        if (f == 10u) r = uint4(asuint(f16tof32(h.x)), asuint(f16tof32(h.y)), asuint(f16tof32(h.z)), asuint(f16tof32(h.w)));\n\
+        else if (f == 11u) r = uint4(amd_un(h.x, 16u), amd_un(h.y, 16u), amd_un(h.z, 16u), amd_un(h.w, 16u));\n\
+        else if (f == 12u) { r = h; ints = true; }\n\
+        else if (f == 13u) r = uint4(amd_sn(h.x, 16u), amd_sn(h.y, 16u), amd_sn(h.z, 16u), amd_sn(h.w, 16u));\n\
+        else { r = uint4(amd_si(h.x, 16u), amd_si(h.y, 16u), amd_si(h.z, 16u), amd_si(h.w, 16u)); ints = true; } }\n\
+    else if (f >= 34u && f <= 38u) { uint2 h = uint2(w0 & 0xffffu, w0 >> 16);\n\
+        if (f == 34u) r.xy = uint2(asuint(f16tof32(h.x)), asuint(f16tof32(h.y)));\n\
+        else if (f == 35u) r.xy = uint2(amd_un(h.x, 16u), amd_un(h.y, 16u));\n\
+        else if (f == 36u) { r.xy = h; ints = true; }\n\
+        else if (f == 37u) r.xy = uint2(amd_sn(h.x, 16u), amd_sn(h.y, 16u));\n\
+        else { r.xy = uint2(amd_si(h.x, 16u), amd_si(h.y, 16u)); ints = true; } }\n\
+    else if (f >= 54u && f <= 59u && f != 55u) { uint h = w0 & 0xffffu;\n\
+        if (f == 54u) r.x = asuint(f16tof32(h)); else if (f == 56u) r.x = amd_un(h, 16u); else if (f == 57u) { r.x = h; ints = true; }\n\
+        else if (f == 58u) r.x = amd_sn(h, 16u); else { r.x = amd_si(h, 16u); ints = true; } }\n\
+    else if ((f >= 28u && f <= 32u && f != 29u) || f == 87u) { uint4 q = uint4(w0 & 0xffu, (w0 >> 8) & 0xffu, (w0 >> 16) & 0xffu, w0 >> 24);\n\
+        if (f == 87u) q = q.zyxw;\n\
+        if (f == 28u || f == 87u) r = uint4(amd_un(q.x, 8u), amd_un(q.y, 8u), amd_un(q.z, 8u), amd_un(q.w, 8u));\n\
+        else if (f == 30u) { r = q; ints = true; }\n\
+        else if (f == 31u) r = uint4(amd_sn(q.x, 8u), amd_sn(q.y, 8u), amd_sn(q.z, 8u), amd_sn(q.w, 8u));\n\
+        else { r = uint4(amd_si(q.x, 8u), amd_si(q.y, 8u), amd_si(q.z, 8u), amd_si(q.w, 8u)); ints = true; } }\n\
+    else if (f >= 49u && f <= 52u) { uint2 q = uint2(w0 & 0xffu, (w0 >> 8) & 0xffu);\n\
+        if (f == 49u) r.xy = uint2(amd_un(q.x, 8u), amd_un(q.y, 8u)); else if (f == 50u) { r.xy = q; ints = true; }\n\
+        else if (f == 51u) r.xy = uint2(amd_sn(q.x, 8u), amd_sn(q.y, 8u)); else { r.xy = uint2(amd_si(q.x, 8u), amd_si(q.y, 8u)); ints = true; } }\n\
+    else if (f >= 61u && f <= 64u) { uint q = w0 & 0xffu;\n\
+        if (f == 61u) r.x = amd_un(q, 8u); else if (f == 62u) { r.x = q; ints = true; } else if (f == 63u) r.x = amd_sn(q, 8u); else { r.x = amd_si(q, 8u); ints = true; } }\n\
+    else if (f == 24u) r = uint4(amd_un(w0, 10u), amd_un(w0 >> 10, 10u), amd_un(w0 >> 20, 10u), amd_un(w0 >> 30, 2u));\n\
+    else if (f == 25u) { r = uint4(w0 & 0x3ffu, (w0 >> 10) & 0x3ffu, (w0 >> 20) & 0x3ffu, w0 >> 30); ints = true; }\n\
+    else if (f == 26u) r.xyz = uint3(amd_f1x(w0 & 0x7ffu, 6u), amd_f1x((w0 >> 11) & 0x7ffu, 6u), amd_f1x(w0 >> 22, 5u));\n\
+    else return uint4(0u, 0u, 0u, 0u);\n\
+    uint one = ints ? 1u : 0x3f800000u;\n\
+    if (ints && r.w == 0x3f800000u && !(f == 3u || f == 4u || f == 12u || f == 14u || f == 25u || f == 30u || f == 32u)) r.w = 1u;\n\
+    uint4 o;\n\
+    [unroll] for (uint i = 0u; i < 4u; i++) { uint s = (map >> (3u * i)) & 7u; o[i] = s < 4u ? r[s] : s == 5u ? one : 0u; }\n\
+    return o;\n\
+}\n\
 float amd_max(float a, float b) { if (isnan(a)) return b; if (isnan(b)) return a; if (a == 0.0f && b == 0.0f) return asfloat(asuint(a) & asuint(b)); return a > b ? a : b; }\n";
 
 pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
@@ -1055,16 +2049,42 @@ pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
 }
 
 pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
-    if p.stage != PIXEL && p.stage != VERTEX {
+    match lift_mode(key, p, env, false) {
+        Ok(l) => Ok(l),
+        Err(e) => {
+            // Control flow beyond forward scalar branches: lane A's structurer (tree mode).
+            // Only where the straight walk stopped at control flow (the structurer is slow).
+            let cf = ["exec", "branch", "vcc", "SCC", "v_cmpx", "special register 126", "only VCC", "s_endpgm"];
+            if !cf.iter().any(|w| e.contains(w)) {
+                return Err(e);
+            }
+            let Ok(code) = isa::decode(&p.code) else { return Err(e) };
+            if !code.iter().any(|i| crate::structure::ops::branch(i).is_some() || crate::structure::ops::writes_exec(i)) {
+                return Err(e);
+            }
+            match lift_mode(key, p, env, true) {
+                Ok(l) => Ok(l),
+                // LIFT_TREE_WHY=1: say why the tree walk did not take it (a work sheet).
+                Err(t) if t.starts_with("structure: ") || t.starts_with("STRUCTURE-NONE") => Err(if std::env::var_os("LIFT_TREE_WHY").is_some() { format!("{e} [tree: {}]", t.lines().next().unwrap_or("")) } else { e }),
+                Err(t) => Err(t),
+            }
+        }
+    }
+}
+
+fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, String> {
+    if p.stage != PIXEL && p.stage != VERTEX && p.stage != COMPUTE {
         return refuse(format!("stage {} is not in slice 1", crate::census::STAGES[p.stage as usize]));
     }
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
-        sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
-        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new() };
+        sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), views: Vec::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: None, iid: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), w64: false, cur: 0 };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
+        // lane C: one start per view table (sampler-only tables have none), in parameter order.
+        c.cb_tables = (0..c.tables.len()).filter(|&x| !c.tables[x].1.iter().all(|r| r.0 == Range::Sampler)).collect();
         if let Some(base) = layout::table_base(p.stage) {
             for b in &lay.bindings {
                 c.sym.insert(base + b.table, Sym::Table(b.table));
@@ -1072,13 +2092,23 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
         }
         c.bindings = lay.bindings.clone();
         c.params = rs.params.clone();
+        c.statics = rs.samplers.clone();
         // Root descriptors (layout kind 0x100): the 64-bit address of the root SRV or UAV whose
         // register is w3, in user registers base + byte 2 of w5 and the next.
+        // A parameter's first user register: the sizes of the parameters before it (a table one,
+        // root constants one per dword, a root descriptor two). The layout records name the
+        // parameter by index (w5 byte 2; lane X, X-541..543: the index in all 13,022 constant
+        // records, the register offset in only 590).
+        let size = |x: &Param| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 };
+        let first = |idx: usize| rs.params[..idx.min(rs.params.len())].iter().map(size).sum::<u32>();
         if let Some(base) = layout::table_base(p.stage) {
             for w in lay.other.iter().filter(|w| w[1] == 0x100) {
                 let m: Vec<usize> = rs.params.iter().enumerate().filter(|(_, x)| matches!(x, Param::Srv { reg, .. } | Param::Uav { reg, .. } if *reg == w[3])).map(|(k, _)| k).collect();
                 let [pi] = m[..] else { return refuse(format!("root descriptor record for register {}: {} root parameters match", w[3], m.len())) };
-                let r = base + (w[5] >> 16 & 0xff);
+                if (w[5] >> 16 & 0xff) as usize != pi {
+                    return refuse(format!("root descriptor record for register {} names parameter {}, the register is parameter {pi}", w[3], w[5] >> 16 & 0xff));
+                }
+                let r = base + first(pi);
                 c.sym.insert(r, Sym::Root(pi as u32, 0));
                 c.sym.insert(r + 1, Sym::Root(pi as u32, 1));
             }
@@ -1086,7 +2116,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
             // pointers follow the root parameters' user registers (a table takes one, root
             // constants one per dword, a root descriptor two), the view heap first. Fitted on
             // the corpus: the indexed loads of every graphics stage come from these registers.
-            let mut r = base + rs.params.iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 }).sum::<u32>();
+            let mut r = base + first(rs.params.len());
             for (bit, samp) in [(0x400, false), (0x800, true)] {
                 if rs.flags & bit != 0 {
                     c.sym.entry(r).or_insert(Sym::Heap(samp));
@@ -1096,8 +2126,14 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
         }
         // Root constants arrive in user registers: dword j of root constant bR in base + off + j.
         if let Some(base) = layout::table_base(p.stage) {
-            for &(reg, off) in &lay.constants {
-                let Some(num) = rs.params.iter().find_map(|x| if let Param::Constants { reg: r, num } = x { (*r == reg).then_some(*num) } else { None }) else { continue };
+            for &(reg, idx) in &lay.constants {
+                let Some(&Param::Constants { reg: r0, num }) = rs.params.get(idx as usize) else {
+                    return refuse(format!("root constants b{reg}: parameter {idx} is not root constants"));
+                };
+                if r0 != reg {
+                    return refuse(format!("root constants b{reg}: parameter {idx} is b{r0}"));
+                }
+                let off = first(idx as usize);
                 let names: Vec<String> = (0..num).map(|j| format!("rc{reg}_{j}")).collect();
                 c.decls.push(format!("cbuffer rc{reg} : register(b{reg}, space0) {{ uint {}; }};", names.join(", ")));
                 for j in 0..num {
@@ -1114,16 +2150,116 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     // linear or constant: no sample or centroid block comes before it. SV_Position (PSV kind
     // 3) is allowed: the position blocks come after every interpolation block.
     let weights_ok = env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().all(|x| (x.kind == 0 && matches!(x.interpolation, 1 | 2)) || x.kind == 3));
+    // Pixel input VGPRs (inferred; the RDNA 2 guide lists only the compute ones, 3.12; lane X
+    // D-08, X-544..547, from the records whose enable word is known): persp_center (v0, v1)
+    // when the program interpolates, else one unread dummy (v0); then pos_z and pos_w when z and
+    // w are read, then the fixed-point position (x in bits 15:0, y in 31:16) when xy is read.
+    // One block after the weights is the fixed position, three are z, w, fixed; two (z or w,
+    // then fixed) are refused by name. The fixed position may only be read as 16-bit halves
+    // (SDWA word selects): any other read means the block is something else, and is refused.
+    if p.stage == PIXEL && weights_ok && env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().any(|x| x.kind == 3)) {
+        let interp = code.iter().any(|i| i.enc == Enc::Vintrp && i.op != 2 || i.name().is_some_and(|n| n.starts_with("v_interp") && n.ends_with("f16")));
+        let base = if interp { 2 } else { 1 };
+        let ins = crate::psin::inputs_read(&code);
+        match ins.iter().filter(|&&v| v >= base && v < base + 3).max().map(|h| h - base + 1) {
+            None => {}
+            Some(1) => c.fixed = Some(base),
+            Some(3) => {
+                for (k, comp) in [(base, "z"), (base + 1, "w")] {
+                    let d = c.vdst(k);
+                    writeln!(c.body, "    {d} = asuint(i.pos_.{comp});").unwrap();
+                }
+                c.pos_used = true;
+                c.fixed = Some(base + 2);
+            }
+            Some(_) => return refuse(format!("pixel inputs: z or w before the fixed position (v{} read; which one is not known)", base + 1)),
+        }
+    }
     // A vertex program whose container declares SV_VertexID (PSV semantic kind 1) reads it in
     // v0: the console code was compiled from that input, so v0 holds its value.
-    let vid = p.stage == VERTEX && env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().any(|x| x.kind == 1));
+    // Legacy vertex programs (D-05, inferred, ledger X-418/X-419): v0 = the vertex index (0, 1, 2..
+    // for Draw, the raw index for DrawIndexed: SV_VertexID as measured on WARP by lane B); s[0:1]
+    // = the table of 16-byte vertex-buffer descriptors, one per input slot; s2 = the start vertex
+    // (Draw) or base vertex (DrawIndexed): SV_StartVertexLocation (SM 6.8; lane B measured both on
+    // WARP and the 3080).
+    let vid = p.stage == VERTEX;
     if vid {
         let d = c.vdst(0);
         writeln!(c.body, "    {d} = vid;").unwrap();
+        // v3 = SV_InstanceID (inferred, lane X X-547: every vertex program that reads v3
+        // declares it, none without it reads v3; v1 and v2 are never read).
+        if crate::psin::inputs_read(&code).contains(&3) {
+            if !env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().any(|x| x.kind == 2)) {
+                return refuse("reads v3 without declaring SV_InstanceID");
+            }
+            c.iid = true;
+            let d = c.vdst(3);
+            writeln!(c.body, "    {d} = iid;").unwrap();
+        }
+        c.sym.insert(0, Sym::Vb(0));
+        c.sym.insert(1, Sym::Vb(1));
+        c.written_s.insert(2);
+        c.max_s = c.max_s.max(2);
+        c.draw = true;
+        writeln!(c.body, "    s2 = asuint(svl);").unwrap();
     }
+    // Compute launch state (RDNA 2 guide 3.12): user registers, then the thread-group id x/y/z
+    // for each enabled one; v0..v2 = the thread id in the group. The enables come from the
+    // store's dispatch blob word 6, read as COMPUTE_PGM_RSRC2 (user_sgpr 5:1, tgid_x/y/z_en
+    // 7/8/9, tg_size_en 10, tidig_comp_cnt 12:11; AMD register spec, inferred from the data).
+    // Word 5 is COMPUTE_PGM_RSRC1: fp32 denormals must be flushed (the DXC flag), IEEE mode off
+    // (amd_min/max), DX10 clamp on (saturate of NaN is 0).
+    let numthreads = if p.stage == COMPUTE {
+        let nt = env.numthreads.ok_or("compute program without a thread-group size (PSV0)")?;
+        let b = p.extra.first().filter(|b| b.len() >= 28).ok_or("compute program without its dispatch blob")?;
+        let w = |k: usize| u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
+        let (r1, r2) = (w(5), w(6));
+        if r1 >> 16 & 3 != 0 || r1 >> 23 & 1 != 0 || r1 >> 21 & 1 != 1 {
+            return refuse(format!("compute float mode {:#x} (fp32 denormals kept, IEEE mode or no DX10 clamp)", r1 >> 12 & 0xff));
+        }
+        let mut r = r2 >> 1 & 0x1f;
+        for (k, ch) in ["x", "y", "z"].iter().enumerate() {
+            if r2 >> (7 + k) & 1 == 1 {
+                c.sym.remove(&r);
+                c.written_s.insert(r);
+                c.max_s = c.max_s.max(r);
+                writeln!(c.body, "    s{r} = gid.{ch};").unwrap();
+                r += 1;
+            }
+        }
+        // tg_size_en: {first_wave, 6'h0, wave_id_in_group[4:0], 2'h0, ordered_append_term[11:0],
+        // threadgroup_size_in_waves[5:0]} (guide 3.12). The ordered-append term is 0 here
+        // (ordered append is not lifted); first_wave is taken as the group's first wave.
+        if r2 >> 10 & 1 != 0 {
+            let wv = if w(4) >> 20 & 1 == 1 { 32 } else { 64 };
+            let n = nt[0] * nt[1] * nt[2];
+            c.sym.remove(&r);
+            c.written_s.insert(r);
+            c.max_s = c.max_s.max(r);
+            writeln!(c.body, "    s{r} = ((gi / {wv}u == 0u) ? 0x80000000u : 0u) | ((gi / {wv}u) << 20) | {}u;", n.div_ceil(wv)).unwrap();
+        }
+        for k in 0..=(r2 >> 11 & 3).min(2) {
+            let d = c.vdst(k);
+            writeln!(c.body, "    {d} = tid.{};", ["x", "y", "z"][k as usize]).unwrap();
+        }
+        c.group = nt[0] * nt[1] * nt[2];
+        // Wave size: dispatch blob word 4 bit 20 is set for every program the structurer proves
+        // wave32 (1,479) and clear for every one it proves wave64 (781); data-fitted, inferred.
+        c.wave = if w(4) >> 20 & 1 == 1 { 32 } else { 64 };
+        Some(nt)
+    } else {
+        None
+    };
     let mut ended = false;
     let mut ops = BTreeSet::new();
-    for i in &code {
+    if tree {
+        for i in &code {
+            ops.insert(i.name().ok_or_else(|| format!("{:?} opcode {} (undocumented)", i.enc, i.op))?);
+        }
+        tree_body(&mut c, &code, p.stage, weights_ok)?;
+        ended = true;
+    }
+    for i in code.iter().filter(|_| !tree) {
         if ended {
             return refuse("code after s_endpgm");
         }
@@ -1142,17 +2278,15 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
         }
         writeln!(c.body, "#line {} \"console\"", i.off / 4 + 1).unwrap();
         match i.enc {
-            Enc::Smem => smem(&mut c, i)?,
             Enc::Vintrp if !c.cond.is_empty() => return refuse("interpolation inside a branch"),
-            Enc::Vintrp => vintrp(&mut c, i, weights_ok)?,
             Enc::Sopp => match name {
                 "s_endpgm" if !c.cond.is_empty() => return refuse("s_endpgm inside a branch"),
                 "s_endpgm" => ended = true,
                 // A forward scalar branch skips to its target: the code between is an if block.
                 // RDNA 2 guide 12.5 SOPP: PC = PC + signext(SIMM16 * 4) + 4 when SCC is 0 / 1.
                 "s_cbranch_scc0" | "s_cbranch_scc1" => {
-                    if !c.scc {
-                        return refuse(format!("{name} before SCC is set"));
+                    if !c.scc || c.scc_junk {
+                        return refuse(format!("{name} before SCC is set (or set by a descriptor op)"));
                     }
                     let t = (i.off as i64 + 4 + 4 * (i.w[0] as u16 as i16 as i64)) as u32;
                     if t <= i.off || c.cond.last().is_some_and(|&o| t > o) {
@@ -1164,20 +2298,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
                 "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_setprio" | "s_waitcnt_depctr" => {}
                 _ => return refuse(format!("{name}")),
             },
-            Enc::Sopk if matches!(name, "s_waitcnt_vscnt" | "s_waitcnt_vmcnt" | "s_waitcnt_expcnt" | "s_waitcnt_lgkmcnt") => {}
-            Enc::Vop3 if name == "v_nop" => {} // carries the program's hash in its fields
-            Enc::Vop1 if name == "v_nop" => {}
-            Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc => salu(&mut c, i)?,
-            Enc::Vop1 | Enc::Vop2 | Enc::Vop3 => valu(&mut c, i)?,
-            Enc::Exp => export(&mut c, i, p.stage)?,
-            Enc::Vopc => return refuse("vector compare (writes vcc or exec)"),
-            Enc::Mubuf => mubuf(&mut c, i)?,
-            Enc::Mimg => mimg(&mut c, i, p.stage)?,
-            Enc::Mtbuf | Enc::Ds | Enc::Flat | Enc::Global | Enc::Scratch => {
-                return refuse(format!("memory: {name} (resource layout not lifted yet)"))
-            }
-            Enc::Vop3p if name.starts_with("v_fma_mix") => fma_mix(&mut c, i)?,
-            Enc::Vop3p => return refuse(format!("{name} (packed math not lifted yet)")),
+            _ => step(&mut c, i, p.stage, weights_ok)?,
         }
     }
     if !ended {
@@ -1189,7 +2310,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     let mut h = String::new();
     writeln!(h, "// Lifted from console program {key} ({}). #line = console dword index + 1.", crate::census::STAGES[p.stage as usize]).unwrap();
     h.push_str(PKRTZ);
-    if !c.decls.is_empty() {
+    if !c.decls.is_empty() || !c.views.is_empty() {
         writeln!(h, "ByteAddressBuffer lane_c_rem : register(t0, space{LANE_C_SPACE});").unwrap();
         writeln!(h, "cbuffer lane_c_starts : register(b0, space{LANE_C_SPACE}) {{ uint4 lane_c_start4[{}]; }};", c.cb_tables.len().div_ceil(4).max(1)).unwrap();
         writeln!(h, "#define lane_c_start(k) lane_c_start4[(k) / 4][(k) % 4]").unwrap();
@@ -1197,18 +2318,29 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
             writeln!(h, "{d}").unwrap();
         }
     }
+    if c.facts {
+        // Lane C's view facts, 8 words per host slot: buffers [1, element bytes, elements, bytes,
+        // DXGI format, component mapping, flags, 0].
+        writeln!(h, "ByteAddressBuffer lane_c_facts : register(t1, space{LANE_C_SPACE});").unwrap();
+    }
     if c.slot_remap {
         writeln!(h, "ByteAddressBuffer lane_c_slot : register(t2, space{LANE_C_SPACE});").unwrap();
     }
-    let ins = if vid {
-        "uint vid : SV_VertexID".to_string()
-    } else if c.attrs.is_empty() {
+    if c.draw {
+        // Lane C's per-draw constants: per input slot (heap index, byte offset, stride, size).
+        writeln!(h, "cbuffer lane_c_draw : register(b1, space{LANE_C_SPACE}) {{ uint4 lane_c_vb[16]; uint lane_c_s2; uint lane_c_v0_bias; uint2 lane_c_pad; }};").unwrap();
+    }
+    let ins = if numthreads.is_some() {
+        "uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex".to_string()
+    } else if vid {
+        format!("uint vid : SV_VertexID, int svl : SV_StartVertexLocation{}", if c.iid { ", uint iid : SV_InstanceID" } else { "" })
+    } else if c.attrs.is_empty() && !c.pos_used {
         String::new()
     } else {
         // The same order as the vertex side's outputs (SV_Position, then ATTR N and ATTRFLAT N
         // for every N up to the highest read), so the stages link register for register.
         writeln!(h, "struct In {{\n    float4 pos_ : SV_Position;").unwrap();
-        for a in 0..=*c.attrs.keys().last().unwrap() {
+        for a in 0..c.attrs.keys().last().map_or(0, |l| l + 1) {
             writeln!(h, "    float4 a{a} : ATTR{a};\n    nointerpolation float4 af{a} : ATTRFLAT{a};").unwrap();
         }
         writeln!(h, "}};").unwrap();
@@ -1223,6 +2355,12 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     }
     // A pixel program with no colour export (null export only) declares no colour output.
     let void = c.outs.is_empty();
+    if let Some([x, y, z]) = numthreads {
+        if c.exchange {
+            writeln!(h, "groupshared uint lane_x[{}];", x * y * z).unwrap();
+        }
+        writeln!(h, "[numthreads({x}, {y}, {z})]").unwrap();
+    }
     if void {
         writeln!(h, "void main({ins}) {{").unwrap();
     } else {
@@ -1245,11 +2383,622 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
     if c.scc {
         writeln!(h, "    uint scc = 0u;").unwrap();
     }
+    if c.pos_used {
+        writeln!(h, "    uint pos_fixed_ = (uint(i.pos_.x) & 0xffffu) | (uint(i.pos_.y) << 16);").unwrap();
+    }
     h.push_str(&c.pre);
+    if c.tree {
+        let end = match p.stage {
+            PIXEL if void => "    if (!exp_) discard;\n    return;",
+            PIXEL => "    if (!exp_) discard;\n    return o;",
+            COMPUTE => "    return;",
+            _ => return refuse("a vertex program in tree mode (not lifted yet)"),
+        };
+        c.body = c.body.replace("@@END@@", end);
+    }
     h.push_str(&c.body);
     writeln!(h, "{}}}", if void { "" } else { "    return o;\n" }).unwrap();
     let outputs = c.outs.iter().map(|(decl, field)| (field.clone(), decl.clone())).collect();
-    Ok(Lifted { hlsl: h, profile: if p.stage == PIXEL { "ps_6_6" } else { "vs_6_6" }, ops, void, outputs })
+    Ok(Lifted { hlsl: h, profile: match p.stage { PIXEL => "ps_6_6", COMPUTE => "cs_6_6", _ => "vs_6_8" }, ops, void, outputs })
+}
+
+/// One instruction other than a scalar branch or stop (SOPP), as either walk runs it.
+fn step(c: &mut Ctx, i: &Inst, stage: u32, weights_ok: bool) -> Result<(), String> {
+    let name = i.name().unwrap();
+    match i.enc {
+        Enc::Smem => smem(c, i)?,
+        Enc::Vintrp => vintrp(c, i, weights_ok)?,
+        Enc::Sopp => return refuse(format!("{name}")),
+        Enc::Sopk if matches!(name, "s_waitcnt_vscnt" | "s_waitcnt_vmcnt" | "s_waitcnt_expcnt" | "s_waitcnt_lgkmcnt") => {}
+        Enc::Vop3 if name == "v_nop" => {} // carries the program's hash in its fields
+        Enc::Vop1 if name == "v_nop" => {}
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc => salu(c, i)?,
+        Enc::Vop1 | Enc::Vop2 | Enc::Vop3 => valu(c, i)?,
+        Enc::Exp => export(c, i, stage)?,
+        Enc::Vopc => vopc(c, i)?,
+        Enc::Mubuf => mubuf(c, i)?,
+        Enc::Mtbuf => mtbuf(c, i)?,
+        Enc::Mimg if name == "image_store" => mimg_store(c, i)?,
+        Enc::Mimg if name == "image_load" => mimg_load(c, i)?,
+        Enc::Mimg => mimg(c, i, stage)?,
+        Enc::Ds | Enc::Flat | Enc::Global | Enc::Scratch => return refuse(format!("memory: {name} (resource layout not lifted yet)")),
+        Enc::Vop3p if name.starts_with("v_fma_mix") => fma_mix(c, i)?,
+        Enc::Vop3p => return refuse(format!("{name} (packed math not lifted yet)")),
+    }
+    Ok(())
+}
+
+/// An open block or loop of the tree: whether it is a loop, and the scalar state of every
+/// break out of it and continue to it.
+struct Frame {
+    is_loop: bool,
+    /// A node of this frame's body broke or continued under a lane test: the rest is divergent.
+    diverged: bool,
+    breaks: Vec<Snap>,
+    conts: Vec<Snap>,
+}
+
+/// The scalar state a join must agree on (tree mode): every path into it leaves the same.
+#[derive(Clone, PartialEq)]
+struct Snap {
+    sym: HashMap<u32, Sym>,
+    konst: HashMap<u32, u32>,
+    masks: BTreeSet<u32>,
+    half: BTreeSet<u32>,
+    exec_saves: BTreeSet<u32>,
+    scc: bool,
+    scc_junk: bool,
+}
+
+/// The state after a join: what every path agrees on. A register that is a descriptor or a lane
+/// mask on one path and something else on another is poisoned (its data counts as unwritten),
+/// so any later read is refused; constants that differ are only forgotten (both paths assigned
+/// the HLSL variable).
+fn merge(c: &mut Ctx, states: &[Snap]) {
+    let mut m = states[0].clone();
+    let mut poison = BTreeSet::new();
+    for x in &states[1..] {
+        for (k, v) in m.sym.clone() {
+            if x.sym.get(&k) != Some(&v) {
+                m.sym.remove(&k);
+                poison.insert(k);
+            }
+        }
+        poison.extend(x.sym.keys().filter(|k| m.sym.get(k).is_none()));
+        m.konst.retain(|k, v| x.konst.get(k) == Some(v));
+        for r in m.masks.clone() {
+            if !x.masks.contains(&r) {
+                m.masks.remove(&r);
+                poison.insert(r);
+            }
+        }
+        poison.extend(x.masks.difference(&m.masks));
+        m.half.extend(x.half.iter().copied());
+        m.exec_saves.extend(x.exec_saves.iter().copied());
+        m.scc &= x.scc;
+        m.scc_junk |= x.scc_junk;
+    }
+    for r in &poison {
+        m.sym.remove(r);
+        m.masks.remove(r);
+        m.konst.remove(r);
+    }
+    restore(c, &m);
+    for r in poison {
+        c.written_s.remove(&r);
+        c.written_s.remove(&(r + 1));
+    }
+}
+
+/// The first difference between two states, for a refusal.
+fn snap_diff(a: &Snap, b: &Snap) -> String {
+    let keys: BTreeSet<u32> = a.sym.keys().chain(b.sym.keys()).copied().collect();
+    if let Some(k) = keys.iter().find(|k| a.sym.get(k) != b.sym.get(k)) {
+        return format!("s{k}: {:?} / {:?}", a.sym.get(k), b.sym.get(k));
+    }
+    let keys: BTreeSet<u32> = a.konst.keys().chain(b.konst.keys()).copied().collect();
+    if let Some(k) = keys.iter().find(|k| a.konst.get(k) != b.konst.get(k)) {
+        return format!("constant s{k}: {:?} / {:?}", a.konst.get(k), b.konst.get(k));
+    }
+    if a.masks != b.masks {
+        return format!("masks {:?} / {:?}", a.masks, b.masks);
+    }
+    if a.half != b.half || a.exec_saves != b.exec_saves {
+        return "half-written or exec copies".to_string();
+    }
+    format!("scc known {} / {}, junk {} / {}", a.scc, b.scc, a.scc_junk, b.scc_junk)
+}
+
+fn snap(c: &Ctx) -> Snap {
+    Snap { sym: c.sym.clone(), konst: c.konst.clone(), masks: c.masks.clone(), half: c.half.clone(), exec_saves: c.exec_saves.clone(), scc: c.scc, scc_junk: c.scc_junk }
+}
+
+fn restore(c: &mut Ctx, s: &Snap) {
+    c.sym = s.sym.clone();
+    c.konst = s.konst.clone();
+    c.masks = s.masks.clone();
+    c.half = s.half.clone();
+    c.exec_saves = s.exec_saves.clone();
+    c.scc = s.scc;
+    c.scc_junk = s.scc_junk;
+}
+
+/// Tree mode: lane A's structurer (structure/, checked lane for lane on synthetic lanes)
+/// gives blocks and ifs; exec is this thread's `act_` bit, vcc `vcc_l`, scc of a mask op
+/// `scc_l`, a saved mask `m{r}`. Loops, wave-level tests and predicated code (Act::Run) are
+/// refused by name for now.
+fn tree_body(c: &mut Ctx, code: &[Inst], stage: u32, weights_ok: bool) -> Result<(), String> {
+    use crate::structure::{self, Node, Test};
+    // Wave size: compute from its dispatch word; graphics when exactly one size structures.
+    let st = if stage == COMPUTE {
+        c.w64 = c.wave == 64;
+        structure::structure(code, c.w64, 64).map_err(|e| format!("structure: {}", e.why))?
+    } else {
+        match (structure::structure(code, true, 64), structure::structure(code, false, 64)) {
+            (Ok(t), Err(_)) => {
+                c.w64 = true;
+                t
+            }
+            (Err(_), Ok(t)) => t,
+            (Ok(_), Ok(_)) => return refuse("structure: both wave sizes structure (size unknown)"),
+            (Err(e), Err(_)) => return refuse(format!("structure: {}", e.why)),
+        }
+    };
+    c.tree = true;
+    c.lane_scc = st.lane_scc.clone();
+    // Lane tests read a register as it stood after an instruction: a copy taken there.
+    let mut conds: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
+    fn walk(ns: &[Node], f: &mut dyn FnMut(&Node)) {
+        for n in ns {
+            f(n);
+            match n {
+                Node::If { then, els, .. } => {
+                    walk(then, f);
+                    walk(els, f);
+                }
+                Node::Block(b) | Node::Loop(b) => walk(b, f),
+                _ => {}
+            }
+        }
+    }
+    let mut bad: Option<String> = None;
+    walk(&st.body, &mut |n| match n {
+        Node::If { test: Test::Lane(k), .. } => {
+            conds.entry(k.at).or_default().insert(k.reg);
+        }
+        Node::If { test: Test::Wave(k), .. } => {
+            conds.entry(k.at).or_default().insert(k.reg);
+            if !(stage == COMPUTE && !c.w64 && c.group % 32 == 0) {
+                bad = bad.clone().or(Some("a wave-level branch outside wave32 compute (not lifted yet)".into()));
+            }
+        }
+        _ => {}
+    });
+    if let Some(b) = bad {
+        return refuse(b);
+    }
+    writeln!(c.pre, "    bool act_ = true;\n    bool scc_l = false;\n    uint jt = 0;").unwrap();
+    if stage == PIXEL {
+        writeln!(c.pre, "    bool exp_ = false;").unwrap();
+    }
+    for (at, regs) in &conds {
+        for r in regs {
+            writeln!(c.pre, "    bool t{at}_{r} = false;").unwrap();
+        }
+    }
+    let mut frames: Vec<Frame> = Vec::new();
+    tnodes(c, code, &st.body, &mut frames, stage, weights_ok, &conds)?;
+    Ok(())
+}
+
+/// Emit nodes; Ok(true) when control falls off the end.
+fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], frames: &mut Vec<Frame>, stage: u32, weights_ok: bool, conds: &BTreeMap<usize, BTreeSet<u32>>) -> Result<bool, String> {
+    use crate::structure::{ops, Node, Test};
+    fn lane_jump(ns: &[Node], under: bool) -> bool {
+        ns.iter().any(|n| match n {
+            Node::Break(_) | Node::Continue(_) => under,
+            Node::If { test, then, els } => {
+                let u = under || !matches!(test, Test::Uniform(_));
+                lane_jump(then, u) || lane_jump(els, u)
+            }
+            Node::Block(b) | Node::Loop(b) => lane_jump(b, under),
+            _ => false,
+        })
+    }
+    for n in ns {
+        // After a node that leaves this frame (or an outer one) under a lane test, the rest of
+        // the frame's body runs on fewer threads.
+        if let Some(f) = frames.last_mut() {
+            if !f.diverged && lane_jump(std::slice::from_ref(n), false) {
+                f.diverged = true;
+                c.lane_depth += 1;
+            }
+        }
+        match n {
+            Node::Code(v) => {
+                for &(k, act) in v {
+                    tinst(c, code, k, act, stage, weights_ok)?;
+                    if let Some(regs) = conds.get(&k) {
+                        for &r in regs {
+                            let b = mask_bit(c, r)?;
+                            writeln!(c.body, "    t{k}_{r} = {b};").unwrap();
+                        }
+                    }
+                }
+            }
+            Node::If { test, then, els } => {
+                let e = match test {
+                    Test::Lane(k) => format!("t{}_{}", k.at, k.reg),
+                    Test::Uniform(k) => {
+                        let b = &code[*k];
+                        if !c.scc || c.scc_junk {
+                            return refuse("a uniform branch on scc that is not known data");
+                        }
+                        match ops::branch(b).map(|x| x.0) {
+                            Some(ops::SCC0) => "(scc == 0u)".to_string(),
+                            Some(ops::SCC1) => "(scc != 0u)".to_string(),
+                            _ => return refuse(format!("uniform branch {} (not lifted yet)", ops::name(b))),
+                        }
+                    }
+                    // The console wave's answer (any thread present has its bit): wave32 compute on
+                    // a 32-lane PC wave, lanes the flat index mod 32 (inferred, as for exchange).
+                    // ponytail: assumes the card's waves are 32 lanes in flat order (RTX 3080).
+                    Test::Wave(k) => format!("WaveActiveAnyTrue(t{}_{})", k.at, k.reg),
+                };
+                let s0 = snap(c);
+                c.depth += 1;
+                let lane = !matches!(test, Test::Uniform(_));
+                c.lane_depth += lane as u32;
+                writeln!(c.body, "    if ({e}) {{").unwrap();
+                let r1 = tnodes(c, code, then, frames, stage, weights_ok, conds)?;
+                let s1 = snap(c);
+                restore(c, &s0);
+                writeln!(c.body, "    }} else {{").unwrap();
+                let r2 = tnodes(c, code, els, frames, stage, weights_ok, conds)?;
+                let s2 = snap(c);
+                writeln!(c.body, "    }}").unwrap();
+                c.depth -= 1;
+                c.lane_depth -= lane as u32;
+                match (r1, r2) {
+                    (true, true) => merge(c, &[s1, s2]),
+                    (true, false) => restore(c, &s1),
+                    (false, true) => {}
+                    (false, false) => return Ok(false),
+                }
+            }
+            Node::Block(b) | Node::Loop(b) => {
+                let is_loop = matches!(n, Node::Loop(_));
+                if is_loop {
+                    // Every iteration starts from the same scalar state: what the body writes
+                    // is not a known constant at the head.
+                    let mut w = BTreeSet::new();
+                    fn writes(ns: &[Node], code: &[Inst], w: &mut BTreeSet<u32>) {
+                        for n in ns {
+                            match n {
+                                Node::Code(v) => v.iter().for_each(|&(k, _)| w.extend(crate::sin::writes(&code[k]))),
+                                Node::If { then, els, .. } => {
+                                    writes(then, code, w);
+                                    writes(els, code, w);
+                                }
+                                Node::Block(b) | Node::Loop(b) => writes(b, code, w),
+                                _ => {}
+                            }
+                        }
+                    }
+                    writes(b, code, &mut w);
+                    for r in &w {
+                        c.konst.remove(r);
+                    }
+                }
+                // A loop's body is emitted from the state every iteration starts in: the entry
+                // merged with every continue, repeated until it no longer changes.
+                let mark = c.body.len();
+                let mut tries = 0;
+                let (r, f) = loop {
+                    let entry = snap(c);
+                    frames.push(Frame { is_loop, diverged: false, breaks: Vec::new(), conts: Vec::new() });
+                    c.depth += 1;
+                    writeln!(c.body, "    {}", if is_loop { "[loop] for (;;) {" } else { "do {" }).unwrap();
+                    let r = tnodes(c, code, b, frames, stage, weights_ok, conds)?;
+                    if is_loop && r {
+                        writeln!(c.body, "    break;").unwrap();
+                    }
+                    writeln!(c.body, "    {}", if is_loop { "}" } else { "} while (false);" }).unwrap();
+                    c.depth -= 1;
+                    let f = frames.pop().unwrap();
+                    if f.conts.iter().all(|x| *x == entry) {
+                        break (r, f);
+                    }
+                    tries += 1;
+                    if tries > 8 {
+                        return refuse(format!("a loop's iterations start from different scalar state ({})", snap_diff(&entry, f.conts.iter().find(|x| **x != entry).unwrap())));
+                    }
+                    let w = c.written_s.clone();
+                    let mut all = vec![entry];
+                    all.extend(f.conts);
+                    merge(c, &all);
+                    let head = snap(c);
+                    let poisoned: BTreeSet<u32> = w.difference(&c.written_s).copied().collect();
+                    c.body.truncate(mark);
+                    restore(c, &head);
+                    for r in poisoned {
+                        c.written_s.remove(&r);
+                    }
+                };
+                if f.diverged {
+                    c.lane_depth -= 1;
+                }
+                let mut states = f.breaks;
+                if r {
+                    states.push(snap(c));
+                }
+                if states.is_empty() {
+                    return Ok(false);
+                }
+                merge(c, &states);
+                // A jump aimed further out: this frame's parent takes it or passes it on.
+                if let Some(parent) = frames.last() {
+                    let level = frames.len() - 1;
+                    let cont = if parent.is_loop { format!("if (jt == {}u) {{ jt = 0u; continue; }} ", level * 2 + 3) } else { String::new() };
+                    writeln!(c.body, "    if (jt != 0u) {{ if (jt == {}u) {{ jt = 0u; break; }} {cont}break; }}", level * 2 + 2).unwrap();
+                }
+            }
+            Node::Break(m) | Node::Continue(m) => {
+                let cont = matches!(n, Node::Continue(_));
+                let t = frames.len().checked_sub(1 + *m as usize).ok_or("a jump out of no frame")?;
+                if cont && !frames[t].is_loop {
+                    return refuse("a continue to a block");
+                }
+                let st = snap(c);
+                if cont {
+                    frames[t].conts.push(st);
+                } else {
+                    frames[t].breaks.push(st);
+                }
+                let kw = if cont { "continue" } else { "break" };
+                if *m == 0 {
+                    writeln!(c.body, "    {kw};").unwrap();
+                } else {
+                    writeln!(c.body, "    jt = {}u; break;", t * 2 + 2 + cont as usize).unwrap();
+                }
+                return Ok(false);
+            }
+            Node::End => {
+                writeln!(c.body, "@@END@@").unwrap();
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// This thread's bit of mask register r now (exec, vcc, scc of a mask op, or a saved mask).
+fn mask_bit(c: &mut Ctx, r: u32) -> Result<String, String> {
+    Ok(match r {
+        126 => "act_".to_string(),
+        106 => {
+            use_vcc(c);
+            "vcc_l".to_string()
+        }
+        253 => "scc_l".to_string(),
+        r if c.masks.contains(&r) => format!("m{r}"),
+        r => return refuse(format!("a lane test on s{r}, not a lane mask")),
+    })
+}
+
+/// A mask operand: exec, vcc, a mask register, or the constants 0 and all ones.
+fn mask_src(c: &mut Ctx, code: u32, lit: Option<u32>) -> Result<String, String> {
+    match code {
+        126 | 106 => mask_bit(c, code),
+        r if r < 106 && c.masks.contains(&r) => Ok(format!("m{r}")),
+        128 => Ok("false".to_string()),
+        193 => Ok("true".to_string()),
+        255 if !c.w64 && lit == Some(u32::MAX) => Ok("true".to_string()),
+        _ => refuse(format!("a lane-mask operation on operand {code}")),
+    }
+}
+
+fn is_mask_operand(c: &Ctx, code: u32) -> bool {
+    code == 126 || code == 106 && c.vcc || code < 106 && c.masks.contains(&code)
+}
+
+/// Exec writers and operations on lane masks, per thread (RDNA 2 guide 12.3 SOP1 saveexec and
+/// wrexec forms, 12.2 SOP2 bit-wise ops, 12.4 SOPC; the structurer's per-thread model).
+fn mask_op(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    use crate::structure::ops;
+    let name = i.name().unwrap();
+    let w = ops::wide(i);
+    if w != c.w64 {
+        return refuse(format!("{name}: a lane-mask op of the other wave width"));
+    }
+    let (s0, s1) = (ops::ssrc0(i), ops::ssrc1(i));
+    let f = |op: &str, a: &str, b: &str| -> Option<String> {
+        Some(match op {
+            "and" => format!("({a} && {b})"),
+            "or" => format!("({a} || {b})"),
+            "xor" => format!("({a} != {b})"),
+            "andn2" => format!("({a} && !{b})"),
+            "orn2" => format!("({a} || !{b})"),
+            "andn1" => format!("(!{a} && {b})"),
+            "orn1" => format!("(!{a} || {b})"),
+            "nand" => format!("!({a} && {b})"),
+            "nor" => format!("!({a} || {b})"),
+            "xnor" => format!("({a} == {b})"),
+            _ => return None,
+        })
+    };
+    let base = name.trim_start_matches("s_");
+    let op = base.split('_').next().unwrap_or("");
+    if i.enc == Enc::Sopc {
+        // s_cmp_lg/eq of a mask with 0 whose scc is the thread's bit (lane_scc).
+        let m = if s1 == 128 { s0 } else if s0 == 128 { s1 } else { return refuse(format!("{name} of two lane masks")) };
+        if !c.lane_scc.contains(&c.cur) {
+            return refuse(format!("{name}: a wave-level test of a lane mask"));
+        }
+        let b = mask_src(c, m, i.lit)?;
+        let lg = name.contains("_lg_");
+        writeln!(c.body, "    scc_l = {}{b};", if lg { "" } else { "!" }).unwrap();
+        c.scc_junk = true;
+        return Ok(());
+    }
+    let d = ops::sdst(i).ok_or_else(|| format!("{name} on a lane mask"))?;
+    let (dst_val, exec_val): (Option<String>, Option<String>) = if name.contains("saveexec") {
+        let a = mask_src(c, s0, i.lit)?;
+        (Some("act_".to_string()), Some(f(op, &a, "act_").ok_or_else(|| format!("{name} not lifted yet"))?))
+    } else if name.contains("wrexec") {
+        let a = mask_src(c, s0, i.lit)?;
+        let e = f(op, &a, "act_").ok_or_else(|| format!("{name} not lifted yet"))?;
+        (Some("act_".to_string()), Some(e)) // D takes the new exec: written after exec below
+    } else if i.enc == Enc::Sop1 && name.starts_with("s_wqm") && d == 126 && s0 == 126 {
+        // Whole quad mode: this thread's own bit is kept (its helpers are the runtime's).
+        return Ok(());
+    } else if i.enc == Enc::Sop1 && name.starts_with("s_mov") {
+        (Some(mask_src(c, s0, i.lit)?), None)
+    } else if i.enc == Enc::Sop1 && name.starts_with("s_not") {
+        (Some(format!("!{}", mask_src(c, s0, i.lit)?)), None)
+    } else if i.enc == Enc::Sop2 && name.starts_with("s_cselect") {
+        // S_CSELECT (guide 12.2): D = SCC ? S0 : S1, scc being wave-uniform data here.
+        if !c.scc || c.scc_junk {
+            return refuse(format!("{name} on scc that is not known data"));
+        }
+        let (a, b) = (mask_src(c, s0, i.lit)?, mask_src(c, s1, i.lit)?);
+        (Some(format!("((scc != 0u) ? {a} : {b})")), None)
+    } else if i.enc == Enc::Sop2 {
+        let (a, b) = (mask_src(c, s0, i.lit)?, mask_src(c, s1, i.lit)?);
+        (Some(f(op, &a, &b).ok_or_else(|| format!("{name} on a lane mask"))?), None)
+    } else {
+        return refuse(format!("{name} on a lane mask"));
+    };
+    let wrexec = name.contains("wrexec");
+    let assign = |c: &mut Ctx, r: u32, v: &str| -> Result<(), String> {
+        let t = match r {
+            126 => "act_".to_string(),
+            106 => {
+                use_vcc(c);
+                "vcc_l".to_string()
+            }
+            r => {
+                set_mask(c, r)?;
+                format!("m{r}")
+            }
+        };
+        writeln!(c.body, "    {t} = {v};").unwrap();
+        Ok(())
+    };
+    match (exec_val, wrexec) {
+        (Some(e), false) => {
+            // saveexec: D = old exec, then exec = op.
+            writeln!(c.body, "    {{ bool old_ = act_; act_ = {e};").unwrap();
+            assign(c, d, "old_")?;
+            writeln!(c.body, "    }}").unwrap();
+            writeln!(c.body, "    scc_l = act_;").unwrap();
+        }
+        (Some(e), true) => {
+            writeln!(c.body, "    act_ = {e};").unwrap();
+            assign(c, d, "act_")?;
+            writeln!(c.body, "    scc_l = act_;").unwrap();
+        }
+        (None, _) => {
+            let v = dst_val.unwrap();
+            writeln!(c.body, "    {{ bool r_ = {v};").unwrap();
+            assign(c, d, "r_")?;
+            // S_MOV and S_CSELECT leave SCC; the bit-wise ops set it from the result.
+            let sets = !name.starts_with("s_mov") && !name.starts_with("s_cselect");
+            writeln!(c.body, "    {}}}", if sets { "scc_l = r_; " } else { "" }).unwrap();
+        }
+    }
+    // scc as data (the wave's "any lane") is not known per thread.
+    if !name.starts_with("s_mov") && !name.starts_with("s_cselect") {
+        c.scc_junk = true;
+        c.scc = true;
+    }
+    Ok(())
+}
+
+/// One instruction of a tree's code, active (On) or not (Off).
+fn tinst(c: &mut Ctx, code: &[Inst], k: usize, act: crate::structure::Act, stage: u32, weights_ok: bool) -> Result<(), String> {
+    use crate::structure::{ops, sim, Act};
+    let i = &code[k];
+    let name = i.name().ok_or_else(|| format!("{:?} opcode {} (undocumented)", i.enc, i.op))?;
+    if i.via_pc {
+        return refuse("code reached by computed jump");
+    }
+    c.cur = k;
+    writeln!(c.body, "#line {} \"console\"", i.off / 4 + 1).unwrap();
+    if i.enc == Enc::Sopp {
+        return match name {
+            "s_endpgm" | "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_setprio" | "s_waitcnt_depctr" => Ok(()),
+            _ if ops::branch(i).is_some() => Ok(()),
+            _ => refuse(name.to_string()),
+        };
+    }
+    // A wave-level read: every thread takes part, with its own exec bit.
+    if name == "v_readfirstlane_b32" {
+        let a = match act {
+            Act::Off => "false",
+            Act::On => "true",
+            Act::Run => "act_",
+        };
+        return readfirstlane(c, i, Some(a));
+    }
+    if sim::vector(i) {
+        if act == Act::Off {
+            // An inactive thread: a mask written per lane gets this thread's bit 0.
+            return match sim::vmask_dst(i) {
+                Some(126) => Ok(()),
+                Some(r) => {
+                    let t = match r {
+                        106 => {
+                            use_vcc(c);
+                            "vcc_l".to_string()
+                        }
+                        r => {
+                            set_mask(c, r)?;
+                            format!("m{r}")
+                        }
+                    };
+                    writeln!(c.body, "    {t} = false;").unwrap();
+                    Ok(())
+                }
+                None if matches!(name, "v_nop") => Ok(()),
+                None => refuse(format!("{name} on an inactive thread")),
+            };
+        }
+        if act == Act::Run {
+            // Predicated: the instruction runs where the thread's act bit is set; a lane mask it
+            // writes gets bit 0 elsewhere.
+            c.depth += 1;
+            writeln!(c.body, "    if (act_) {{").unwrap();
+            step(c, i, stage, weights_ok)?;
+            match sim::vmask_dst(i) {
+                Some(126) | None => {}
+                Some(106) => writeln!(c.body, "    }} else {{ vcc_l = false;").unwrap(),
+                Some(r) => {
+                    set_mask(c, r)?;
+                    writeln!(c.body, "    }} else {{ m{r} = false;").unwrap();
+                }
+            }
+            writeln!(c.body, "    }}").unwrap();
+            c.depth -= 1;
+            return Ok(());
+        }
+        return step(c, i, stage, weights_ok);
+    }
+    let lane_copy = c.lane_scc.contains(&k) && i.enc == Enc::Sop1;
+    if lane_copy {
+        let d = ops::sdst(i).unwrap();
+        set_mask(c, d)?;
+        writeln!(c.body, "    m{d} = scc_l;").unwrap();
+        return Ok(());
+    }
+    let s1_used = matches!(i.enc, Enc::Sop2 | Enc::Sopc);
+    let touches = ops::writes_exec(i)
+        || matches!(i.enc, Enc::Sop1 | Enc::Sop2) && ops::sdst(i) == Some(106)
+        || matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopc) && (is_mask_operand(c, ops::ssrc0(i)) || s1_used && is_mask_operand(c, ops::ssrc1(i)));
+    if touches {
+        return mask_op(c, i);
+    }
+    step(c, i, stage, weights_ok)
 }
 
 #[cfg(test)]
@@ -1278,6 +3027,49 @@ mod tests {
         // v_mov_b32 v0, v5 reads v5 before any write.
         let q = prog(PIXEL, &[0x7e00_0305, 0xbf81_0000, isa::S_CODE_END]);
         assert_eq!(lift("t", &q).err().unwrap(), "reads input register v5");
+    }
+
+    /// Lane E's emitters (guide pages in each arm): each lifts and compiles, with its semantics.
+    #[test]
+    fn lane_e_emitters_lift() {
+        let exp = [0xf800_180f, 0x0303_0303, 0xbf81_0000, isa::S_CODE_END];
+        let d = crate::dxc::Dxc::new().unwrap();
+        let lifts = |words: &[u32], want: &[&str]| {
+            let w: Vec<u32> = words.iter().chain(exp.iter()).copied().collect();
+            let l = lift("t", &prog(PIXEL, &w)).unwrap();
+            for x in want {
+                assert!(l.hlsl.contains(x), "{x} missing in
+{}", l.hlsl);
+            }
+            d.compile(&l.hlsl, l.profile, DXC_ARGS).unwrap();
+        };
+        // v_mul_hi_u32 v3, -1, -1 (VOP3 op 362)
+        lifts(&[0xd56a_0003, 0x0001_82c1], &["v3 = (uint)(((uint64_t)4294967295u * (uint64_t)4294967295u) >> 32);"]);
+        // v_mad_u32_u16 v3, 3, 5, 7 (VOP3 op 883)
+        lifts(&[0xd773_0003, 0x021d_0a83], &["v3 = (((3u & 0xffffu) * (5u & 0xffffu)) + 7u);"]);
+        // v_mov v2, 2 ; v_cmp_eq_u32 vcc, 1, v2 ; v_cndmask_b32 v3, |-1.0|, -(2.0), vcc (VOP3 op 257)
+        lifts(&[0x7e04_0282, 0x7d84_0481, 0xd501_0103, 0x41a9_e8f3], &["v3 = vcc_l ? (0x40000000u ^ 0x80000000u) : (0xbf800000u & 0x7fffffffu);"]);
+        // s_bfm_b64 s[4:5], 8, 4 ; v_mov_b32 v3, s5 ; v_mov_b32 v3, s4
+        lifts(&[0x9284_8488, 0x7e06_0205, 0x7e06_0204], &["uint64_t m_ = (((uint64_t)1 << (8u & 63u)) - 1) << (4u & 63u); s4 = (uint)m_; s5 = (uint)(m_ >> 32);"]);
+    }
+
+    // Tree mode, polarity: v_mov v2, 2 ; v_cmp_eq_u32 vcc, 1, v2 ; s_and_saveexec_b64 s[0:1], vcc ;
+    // s_cbranch_execz +1 ; v_mov v3, 1.0 (the body) ; s_mov_b64 exec, s[0:1] ; exp mrt0 v3 x4 ;
+    // s_endpgm. The body must sit under the thread's compare bit, the export after the join.
+    #[test]
+    fn tree_mode_puts_the_body_under_the_compare_bit() {
+        let p = prog(PIXEL, &[0x7e04_0282, 0x7d84_0481, 0xbe80_246a, 0xbf88_0001, 0x7e06_02f2, 0xbefe_0400, 0xf800_180f, 0x0303_0303, 0xbf81_0000, isa::S_CODE_END]);
+        let l = lift("t", &p).unwrap();
+        let h = &l.hlsl;
+        let at = |x: &str| h.find(x).unwrap_or_else(|| panic!("{x} missing in
+{h}"));
+        assert!(at("vcc_l = (1u == v2);") < at("act_ = (vcc_l && act_);"), "{h}");
+        assert!(at("t2_126 = act_;") < at("if (t2_126) {"), "{h}");
+        let body = at("v3 = 0x3f800000u;");
+        assert!(at("if (t2_126) {") < body && body < at("} else {"), "{h}");
+        assert!(at("{ bool r_ = m0;") < at("} else {"), "{h}");
+        assert!(at("} while (false);") < at("o.o0 ="), "{h}");
+        crate::dxc::Dxc::new().unwrap().compile(h, l.profile, DXC_ARGS).unwrap();
     }
 
     // amd_fma's steps, in Rust: equal to a fused f32 multiply-add (normal range; the HLSL also

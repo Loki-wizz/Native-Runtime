@@ -84,7 +84,13 @@ pub struct Refusal {
 
 /// The structured program, checked on synthetic lanes (`seeds` runs that ended).
 pub fn structure(code: &[Inst], w64: bool, seeds: u32) -> Result<Structured, Refusal> {
-    match check::check(code, w64, seeds) {
+    structure_with(code, w64, seeds, Default::default())
+}
+
+/// The same, with the thread's activity decided at run time at the instructions in `merge`:
+/// every thread's path meets there at one node of the tree.
+pub fn structure_with(code: &[Inst], w64: bool, seeds: u32, merge: std::collections::HashSet<usize>) -> Result<Structured, Refusal> {
+    match check::check_with(code, w64, seeds, merge) {
         Ok((t, _)) => Ok(t),
         Err(e) => {
             let at = e.split("(at ").nth(1).and_then(|x| u32::from_str_radix(x.trim_start_matches("0x").trim_end_matches(')'), 16).ok()).unwrap_or(0);

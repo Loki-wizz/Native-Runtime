@@ -36,6 +36,80 @@ extern "system" {
     fn RtlVirtualUnwind(kind: u32, base: u64, pc: u64, entry: usize, ctx: *mut Context, data: *mut usize, frame: *mut u64, ptrs: usize) -> usize;
     fn Sleep(ms: u32);
     fn RtlCaptureContext(ctx: *mut Context);
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+    fn Thread32First(snap: isize, e: *mut ThreadEntry) -> i32;
+    fn Thread32Next(snap: isize, e: *mut ThreadEntry) -> i32;
+    fn OpenThread(access: u32, inherit: i32, tid: u32) -> isize;
+    fn SuspendThread(h: isize) -> u32;
+    fn ResumeThread(h: isize) -> u32;
+    fn GetThreadContext(h: isize, ctx: *mut Context) -> i32;
+    #[link_name = "GetCurrentProcessId"]
+    fn current_pid() -> u32;
+    #[link_name = "CloseHandle"]
+    fn close(h: isize) -> i32;
+}
+
+#[repr(C)]
+struct ThreadEntry {
+    size: u32,
+    usage: u32,
+    tid: u32,
+    pid: u32,
+    pri: i32,
+    delta: i32,
+    flags: u32,
+}
+
+/// The stall reporter: once the game has presented, 30 s with no further present writes every
+/// thread's stack to the log (the place each one waits), then the counters. The run goes on; a
+/// stall that ends and comes back reports again. A run that waits names what it waits on.
+unsafe extern "system" fn stall_watch(_: *mut c_void) -> u32 {
+    let (mut last, mut still) = (0u64, 0u32);
+    loop {
+        Sleep(1000);
+        let p = crate::meter::presents();
+        if p != last {
+            (last, still) = (p, 0);
+            continue;
+        }
+        still += 1;
+        // After a present: 30 s without the next. Before the first: 150 s (the start-up and the
+        // driver's one-time waits take about two minutes).
+        if still != if p == 0 { 150 } else { 30 } {
+            continue;
+        }
+        log!("STALL no present for {still} s after present {p}: every thread's stack follows");
+        let (snap, me) = (CreateToolhelp32Snapshot(4, 0), GetCurrentThreadId());
+        if snap == 0 || snap == -1 {
+            log!("STALL the thread list could not be taken (the system is short of memory?)");
+            crate::stop_counts();
+            continue;
+        }
+        let mut e = ThreadEntry { size: 28, usage: 0, tid: 0, pid: 0, pri: 0, delta: 0, flags: 0 };
+        let mut more = Thread32First(snap, &mut e);
+        while more != 0 {
+            if e.pid == current_pid() && e.tid != me {
+                // Suspend only for the register read: nothing of ours is called while it is held.
+                let h = OpenThread(0x1a, 0, e.tid); // suspend/resume, get context, query
+                let mut ctx = Context([0; 1232]);
+                wr(ctx.0.as_mut_ptr() as usize + 0x30, 0x10_000bu32); // CONTEXT_FULL
+                let ok = h != 0 && SuspendThread(h) != u32::MAX && {
+                    let ok = GetThreadContext(h, &mut ctx) != 0;
+                    ResumeThread(h);
+                    ok
+                };
+                if h != 0 {
+                    close(h);
+                }
+                if ok {
+                    log!("  thread {}: {}", e.tid, walk(&mut ctx, 12).into_iter().map(place).collect::<Vec<_>>().join(" <- "));
+                }
+            }
+            more = Thread32Next(snap, &mut e);
+        }
+        close(snap);
+        crate::stop_counts();
+    }
 }
 
 static REQUEST: AtomicUsize = AtomicUsize::new(0);
@@ -57,6 +131,7 @@ pub(crate) fn install() {
         OUR_IMAGE.store(me, Ordering::Relaxed);
         OUR_SIZE.store(rd::<u32>(me + rd::<u32>(me + 0x3c) as usize + 24 + 56) as usize, Ordering::Relaxed);
         CreateThread(0, 1 << 20, reporter, std::ptr::null_mut(), 0, std::ptr::null_mut());
+        CreateThread(0, 1 << 20, stall_watch, std::ptr::null_mut(), 0, std::ptr::null_mut());
         SetUnhandledExceptionFilter(Some(unhandled));
         AddVectoredExceptionHandler(1, first_chance);
     }

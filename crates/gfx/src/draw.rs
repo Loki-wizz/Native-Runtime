@@ -100,7 +100,7 @@ pub(crate) fn constants(list: *mut c_void, st: &mut DrawState, s2: u32, v0_bias:
         if vb.size == 0 || vb.addr == 0 {
             continue;
         }
-        let Some(h) = mem::home(vb.addr) else { continue };
+        let Some(h) = mem::home_for(vb.addr, mem::Access::Read) else { continue };
         let Some((i, base)) = view_for(&h.resource, h.offset) else { continue };
         let size = (vb.size as u64).min(h.contiguous).min(WINDOW - (h.offset - base)) as u32;
         words[n * 4..n * 4 + 4].copy_from_slice(&[i, (h.offset - base) as u32, vb.stride, size]);

@@ -21,6 +21,7 @@ fn main() {
         Some("containers") if args.len() == 3 => containers(&args[2]),
         Some("ps-attrs") if args.len() == 3 => ps_attrs(&args[2]),
         Some("sgpr-inputs") => sgpr_inputs(),
+        Some("structure") if args.len() >= 3 => structure(&args[2..]),
         _ => Err("usage: shader-tool extract | census <out.md> | dis <key> | lift <out.md> | ps-inputs <out.md>".into()),
     };
     if let Err(e) = r {
@@ -577,6 +578,44 @@ fn link(out: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Lane A's structurer on each program, as wave32 and as wave64: one line per key.
+fn structure(keys: &[String]) -> Result<(), String> {
+    for key in keys {
+        let b = std::fs::read(shader::programs_dir().join(format!("{key}.prog"))).map_err(|e| e.to_string())?;
+        let code = shader::isa::decode(&store::Program::from_bytes(&b)?.code).map_err(|e| format!("{e:?}"))?;
+        fn shape(ns: &[shader::structure::Node], o: &mut String) {
+            use shader::structure::{Act, Node, Test};
+            for n in ns {
+                match n {
+                    Node::Code(v) => o.push_str(if v.iter().any(|x| x.1 == Act::Run) { "R" } else if v.iter().any(|x| x.1 == Act::Off) { "c" } else { "C" }),
+                    Node::If { test, then, els } => {
+                        o.push_str(match test { Test::Lane(_) => "L(", Test::Uniform(_) => "U(", Test::Wave(_) => "W(" });
+                        shape(then, o);
+                        o.push('|');
+                        shape(els, o);
+                        o.push(')');
+                    }
+                    Node::Block(b) => { o.push('['); shape(b, o); o.push(']'); }
+                    Node::Loop(b) => { o.push('{'); shape(b, o); o.push('}'); }
+                    Node::Break(_) => o.push('b'),
+                    Node::Continue(_) => o.push('k'),
+                    Node::End => o.push('E'),
+                }
+            }
+        }
+        let r = |w64| match shader::structure::structure(&code, w64, 64) {
+            Ok(t) => {
+                let mut o = String::new();
+                shape(&t.body, &mut o);
+                format!("ok {o}")
+            }
+            Err(e) => e.why,
+        };
+        println!("{key}	w32: {}	w64: {}", r(false), r(true));
+    }
+    Ok(())
+}
+
 fn dis(key: &str) -> Result<(), String> {
     let b = std::fs::read(shader::programs_dir().join(format!("{key}.prog"))).map_err(|e| e.to_string())?;
     let p = store::Program::from_bytes(&b)?;
@@ -614,7 +653,12 @@ fn dis(key: &str) -> Result<(), String> {
 fn lift(out: &str) -> Result<(), String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
-    let progs = load_programs()?;
+    let mut progs = load_programs()?;
+    // LIFT_ONLY=key,key: lift just those, print each outcome, write no report or table.
+    let only = std::env::var("LIFT_ONLY").ok();
+    if let Some(o) = &only {
+        progs.retain(|(k, _)| o.split(',').any(|x| x == k));
+    }
     let dir = host::paths::cache_dir().join("shader");
     // Each program's root signature and packed input signature, from its container (joined
     // by layout hash).
@@ -627,7 +671,8 @@ fn lift(out: &str) -> Result<(), String> {
         let Ok(d) = std::fs::read(dir.join("containers").join(format!("{}.dxbc", f[6]))) else { continue };
         let rootsig = shader::container::chunk(&d, b"PRIV").and_then(|c| shader::rootsig::decode(c, tag).ok());
         let psv_inputs = shader::container::chunk(&d, b"PSV0").and_then(|c| shader::sig::psv(c).ok()).map(|p| p.inputs);
-        envs.insert(f[0].to_string(), shader::lift::Env { rootsig, psv_inputs });
+        let numthreads = shader::container::chunk(&d, b"PSV0").and_then(shader::sig::psv_numthreads);
+        envs.insert(f[0].to_string(), shader::lift::Env { rootsig, psv_inputs, numthreads });
         hash_of.insert(f[0].to_string(), f[6].to_string());
     }
     let no_env = shader::lift::Env::default();
@@ -639,7 +684,7 @@ fn lift(out: &str) -> Result<(), String> {
     let results: Mutex<Vec<(usize, Result<bool, String>)>> = Mutex::new(Vec::new());
     let used: Mutex<std::collections::BTreeMap<&'static str, usize>> = Mutex::new(Default::default());
     let voids = AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let threads = std::env::var("LIFT_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get().min(8)));
     std::thread::scope(|sc| {
         for _ in 0..threads {
             sc.spawn(|| {
@@ -648,6 +693,10 @@ fn lift(out: &str) -> Result<(), String> {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     let Some((key, p)) = progs.get(k) else { break };
                     let env = envs.get(key.as_str()).unwrap_or(&no_env);
+                    let trace = std::env::var_os("LIFT_TRACE").is_some();
+                    if trace {
+                        eprintln!("start {key}");
+                    }
                     let r = shader::lift::lift_with(key, p, env).and_then(|l| {
                         for o in &l.ops {
                             *used.lock().unwrap().entry(o).or_default() += 1;
@@ -662,6 +711,9 @@ fn lift(out: &str) -> Result<(), String> {
                         std::fs::write(dir.join("dxil").join(format!("{key}.dxil")), obj).map_err(|e| e.to_string())?;
                         Ok(signed)
                     });
+                    if trace {
+                        eprintln!("end {key}");
+                    }
                     results.lock().unwrap().push((k, r));
                 }
             });
@@ -669,6 +721,12 @@ fn lift(out: &str) -> Result<(), String> {
     });
     let mut results = results.into_inner().unwrap();
     results.sort_by_key(|r| r.0);
+    if only.is_some() {
+        for (k, r) in &results {
+            println!("{}	{:?}", progs[*k].0, r);
+        }
+        return Ok(());
+    }
     let mut reasons: std::collections::BTreeMap<String, Vec<&str>> = Default::default();
     let mut lifted = 0;
     // per stage: (programs, compiled, validated)

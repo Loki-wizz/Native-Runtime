@@ -18,6 +18,7 @@
 //! hand until the lifter gives the live-out list.
 
 mod emit;
+pub mod lds;
 pub use emit::{emit, Region, DECLS};
 
 use crate::isa::{Enc, Inst};
@@ -190,12 +191,12 @@ pub fn walk_loops(code: &[Inst]) -> Vec<(u32, u32)> {
 }
 
 /// The walk-only instructions (the intersects and the LDS stack operations the walk keeps its
-/// stack with: DS opcode 90 and the two the decoder names ds_gws_sema_v/p) found outside every
+/// stack with: DS opcodes 26, 28 and 90, undocumented on the console) found outside every
 /// walk loop. The reference executor never executes a walk, only the program around it, so
 /// each of these is a program it cannot check.
 pub fn walk_ops_outside(code: &[Inst], spans: &[(u32, u32)]) -> Vec<u32> {
     code.iter()
-        .filter(|i| is_bvh(i) || i.enc == Enc::Ds && matches!(i.op, 90 | 26 | 28))
+        .filter(|i| is_bvh(i) || i.enc == Enc::Ds && matches!(i.op, 13 | 14 | 45) /* DS write, write2, read-exchange after the decoder fix (X-536) */)
         .filter(|i| !spans.iter().any(|&(t, b)| (t..=b).contains(&i.off)))
         .map(|i| i.off)
         .collect()
@@ -381,7 +382,7 @@ mod tests {
 
     /// Every walk program in the extracted containers (lane D's `shader-tool extract`); fails,
     /// never skips, when they are missing.
-    fn walk_programs() -> Vec<(String, Vec<Inst>)> {
+    pub(crate) fn walk_programs() -> Vec<(String, Vec<Inst>)> {
         let dir = crate::programs_dir();
         let census = std::fs::read_to_string(host::paths::sites_dir().parent().unwrap().join("shader-census.tsv")).expect("lane D's census");
         let head: Vec<&str> = census.lines().next().unwrap().split('\t').collect();
@@ -470,3 +471,4 @@ mod tests {
         assert_eq!(rays, 377);
     }
 }
+

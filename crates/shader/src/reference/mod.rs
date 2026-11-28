@@ -3,9 +3,9 @@
 //! vcc, branches and exports. Each converted program is checked against it: the same inputs
 //! through this and through the converted HLSL on WARP, outputs compared (plan 7's check).
 //!
-//! What it does not know it refuses by name, never guesses. Not yet: flat and scratch memory, stores, atomics, LDS, filtered or mipmapped sampling, 16-bit interpolation,
-//! interpolation, packed math, SDWA/DPP, transcendentals (rcp, rsq, sqrt, exp, log: the console
-//! approximates them, so they need an error bound, not a bit compare).
+//! What it does not know it refuses by name, never guesses. Not yet: flat and scratch memory,
+//! stores, atomics, LDS, filtered or mipmapped sampling, 16-bit interpolation, and packed math
+//! other than the fma_mix forms.
 //!
 //! Source of every meaning: AMD's "RDNA 2 Instruction Set Architecture Reference Guide"
 //! (2020-11-30), chapter 12, the instruction of each match arm's name (PDF pages: SOP2 111-115,
@@ -254,6 +254,7 @@ pub fn run_regions(code: &[Inst], mut w: Wave, mem: &Memory, regions: &[WalkRegi
             Enc::Vop1 | Enc::Vop3 if name == "v_nop" => {}
             Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc => salu(&mut w, i, name).map_err(at_err)?,
             Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vopc => valu(&mut w, i, name).map_err(at_err)?,
+            Enc::Vop3p => vop3p(&mut w, i, name).map_err(at_err)?,
             Enc::Exp => exports.push(export(&w, i)),
             Enc::Vintrp => vintrp(&mut w, i, name, mem).map_err(at_err)?,
             Enc::Smem => smem(&mut w, i, name, mem).map_err(at_err)?,
@@ -621,15 +622,19 @@ fn global(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String
 /// Refused: bilinear and aniso filters (their weight precision is not in the guide), mip
 /// levels other than 0, other dimensions, offsets, bias, derivatives, A16, D16, TFE, LWE.
 fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> {
+    // image_load (guide 12.17): integer x, y at the surface's level 0, no sampler; with A16
+    // (8.2 "A16 Instructions", PDF page 74) both are 16-bit UINT in one VGPR, x in 15:0.
+    let load = name == "image_load";
     let (pcf, lod) = match name {
-        "image_sample" | "image_sample_lz" => (false, false),
+        "image_sample" | "image_sample_lz" | "image_load" => (false, false),
         "image_sample_l" => (false, true),
         "image_sample_c" | "image_sample_c_lz" => (true, false),
         _ => return refuse("not executed yet"),
     };
     let (dim, dmask, unrm, r128) = (i.f(5, 3), i.f(11, 8), i.f(12, 12) == 1, i.f(15, 15) == 1);
-    if dim != 1 || i.f(16, 16) == 1 || i.f(17, 17) == 1 || i.f(62, 62) == 1 || i.f(63, 63) == 1 {
-        return refuse("dimension other than 2D, or TFE, LWE, A16 or D16");
+    let a16 = i.f(62, 62) == 1;
+    if dim != 1 || i.f(16, 16) == 1 || i.f(17, 17) == 1 || a16 && (!load || i.f(2, 1) > 0) || i.f(63, 63) == 1 {
+        return refuse("dimension other than 2D, or TFE, LWE, A16 (but an image_load's) or D16");
     }
     let (vdata, srsrc, ssamp) = (i.f(47, 40) as usize, i.f(52, 48) * 4, i.f(57, 53) * 4);
     // Address VGPRs: VADDR, then the NSA bytes, else consecutive.
@@ -655,7 +660,8 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
     if sw_mode != 0 || base_level != 0 {
         return refuse(format!("surface SW mode {sw_mode} or base level {base_level} (only linear, level 0)"));
     }
-    let s = |k: u32| w.s[(ssamp + k) as usize] as u64;
+    // A load reads no sampler: its S# fields are left as point, wrap, no compare.
+    let s = |k: u32| if load { 0 } else { w.s[(ssamp + k) as usize] as u64 };
     let (s0, s2) = (s(0) | s(1) << 32, s(2) | s(3) << 32);
     let clamp = [s0 & 7, s0 >> 3 & 7];
     let func = s0 >> 12 & 7;
@@ -686,7 +692,16 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
             let x = if unnorm { u.floor() as i64 } else { (u * size as f32).floor() as i64 };
             if mode == 0 { x.rem_euclid(size as i64) } else { x.clamp(0, size as i64 - 1) }
         };
-        let (x, y) = (coord(a(0), width, clamp[0]), coord(a(1), height, clamp[1]));
+        let (x, y) = if load {
+            let (x, y) = if a16 { let v = w.v[addr[0]][lane]; (v & 0xffff, v >> 16) } else { (w.v[addr[0]][lane], w.v[addr[1]][lane]) };
+            // inferred: the guide gives no value for an address past the surface; refused.
+            if x as u64 >= width || y as u64 >= height {
+                return refuse(format!("an image_load at ({x}, {y}) outside the {width}x{height} surface"));
+            }
+            (x as i64, y as i64)
+        } else {
+            (coord(a(0), width, clamp[0]), coord(a(1), height, clamp[1]))
+        };
         let at = base + (y as u64 * width + x as u64) * texel_bytes;
         let mut c = [0u32, 0, 0, if matches!(kind, Kind::Uint | Kind::Sint) { 1 } else { 0x3f80_0000 }];
         for k in 0..comps as u64 {
@@ -1099,6 +1114,99 @@ pub fn f16_to_f32(h: u32) -> u32 {
         (0x1f, _) => s | 0x7fc0_0000 | m << 13,
         _ => s | (e + 112) << 23 | m << 13,
     }
+}
+
+/// V_FMA_MIX_F32, V_FMA_MIXLO_F16, V_FMA_MIXHI_F16 (guide 12.10 VOP3P opcodes 32-34, PDF pages
+/// 174-175; fields 13.3.5, page 272-273): "a single MAD operation on a mixture of 16- and 32-bit
+/// inputs" (6.7). Per source, {OPSEL_HI, OPSEL}: 0 or 1 = the 32-bit value, 2 = an f16 in bits
+/// 15:0, 3 = an f16 in bits 31:16. NEG negates a source; for the mix forms NEG_HI is an absolute
+/// value. CLMP clamps the result to [0, 1].
+/// inferred: OPSEL_HI's bits by field name (bit 59 source 0, bit 60 source 1, OPSEL_HI2 bit 14
+/// source 2; the table's description line names them otherwise and reads garbled); the sum is
+/// fused, rounded once to the result's size, to nearest even; f16 denormals are kept, f32
+/// sources and results flushed as elsewhere; MIXLO/MIXHI keep the other half of the
+/// destination.
+fn vop3p(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
+    let out = match name {
+        "v_fma_mix_f32" => 0,
+        "v_fma_mixlo_f16" => 1,
+        "v_fma_mixhi_f16" => 2,
+        _ => return refuse("not executed yet"),
+    };
+    let (dst, neg_hi, opsel, clamp, neg) = (i.f(7, 0) as usize, i.f(10, 8), i.f(13, 11), i.f(15, 15) == 1, i.f(63, 61));
+    let opsel_hi = i.f(59, 59) | i.f(60, 60) << 1 | i.f(14, 14) << 2;
+    let srcs = [i.f(40, 32), i.f(49, 41), i.f(58, 50)];
+    let exec = w.exec();
+    let mut tainted = 0u64;
+    for &c in &srcs {
+        if c >= 256 {
+            tainted |= w.approx[(c - 256) as usize];
+        }
+    }
+    for lane in 0..w.lanes as usize {
+        if exec >> lane & 1 == 0 {
+            continue;
+        }
+        let mut x = [0f64; 3];
+        for k in 0..3 {
+            let raw = src(w, i, srcs[k], lane)?;
+            let v = if opsel_hi >> k & 1 == 0 {
+                ftz(f32::from_bits(raw))
+            } else {
+                if (240..=248).contains(&srcs[k]) {
+                    // Operands 240-248 are "single, double, or half-precision inline floats"
+                    // (6.2, page 51); 1/(2*PI) as a half is 0x3118. inferred: an f16 source takes
+                    // the half form (the guide says the forms exist, not which applies), and
+                    // OPSEL does not apply to a constant.
+                    const HALF: [u32; 9] = [0x3800, 0xb800, 0x3c00, 0xbc00, 0x4000, 0xc000, 0x4400, 0xc400, 0x3118];
+                    f32::from_bits(f16_to_f32(HALF[(srcs[k] - 240) as usize]))
+                } else {
+                    f32::from_bits(f16_to_f32(if opsel >> k & 1 == 1 { raw >> 16 } else { raw & 0xffff }))
+                }
+            } as f64;
+            let v = if neg_hi >> k & 1 == 1 { v.abs() } else { v };
+            x[k] = if neg >> k & 1 == 1 { -v } else { v };
+        }
+        // The product of two values of at most 24 significant bits is exact in f64.
+        // ponytail: the f64 sum can round before the final rounding (a double rounding on rare
+        // ties); exact sum via two-sum if a disagreement ever points here.
+        let mut r = x[0] * x[1] + x[2];
+        if clamp {
+            if r.is_nan() {
+                return refuse("clamp of a NaN");
+            }
+            r = r.clamp(0.0, 1.0);
+        }
+        let d = &mut w.v[dst][lane];
+        *d = match out {
+            0 => ftz(r as f32).to_bits(),
+            1 => *d & 0xffff_0000 | f64_to_f16(r),
+            _ => *d & 0xffff | f64_to_f16(r) << 16,
+        };
+    }
+    w.approx[dst] = (w.approx[dst] & !exec) | (tainted & exec);
+    Ok(())
+}
+
+/// f64 to f16, rounding to nearest even; f16 subnormals kept, overflow to infinity.
+fn f64_to_f16(x: f64) -> u32 {
+    let s = if x.is_sign_negative() { 0x8000 } else { 0 };
+    let a = x.abs();
+    if a.is_nan() {
+        return s | 0x7e00;
+    }
+    if a < 2f64.powi(-14) {
+        return s | (a * 2f64.powi(24)).round_ties_even() as u32; // 0x400 is the smallest normal
+    }
+    let mut e = ((a.to_bits() >> 52) as i32) - 1023;
+    let mut m = ((a / 2f64.powi(e) - 1.0) * 1024.0).round_ties_even() as u32;
+    if m == 1024 {
+        (e, m) = (e + 1, 0);
+    }
+    if e > 15 {
+        return s | 0x7c00;
+    }
+    s | ((e + 15) as u32) << 10 | m
 }
 
 fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {

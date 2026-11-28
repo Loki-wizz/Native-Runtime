@@ -400,7 +400,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     // part on its home's buffer at the home's offset; the card home goes with the resource.
     let made_va = 0x5200_0000_0000u64;
     mem::set_home(made_va as usize, 4096, &parts[1], 512);
-    let spans = [mem::Span { offset: 0, len: 4096, home: mem::ResourceHome::InPlace }, mem::Span { offset: 4096, len: 8192, home: mem::ResourceHome::Card }];
+    let spans = [mem::Span { offset: 0, len: 4096, home: mem::ResourceHome::PcMemory }, mem::Span { offset: 4096, len: 8192, home: mem::ResourceHome::Card }];
     let dev10: ID3D12Device10 = device().unwrap().cast().unwrap();
     let ps = make_parts(&dev10, made_va, &D3D12_RESOURCE_DESC1 { Width: 12288, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..rb }, D3D12_BARRIER_LAYOUT_UNDEFINED, &spans).unwrap();
     assert_eq!((ps[0].res.as_raw(), ps[0].res_off, ps[0].card), (parts[1].as_raw(), 512, false));
@@ -429,6 +429,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert!(real_of(lacking_pipe).is_null() && pre(lacking_pipe).lacks.get().is_some());
     assert_eq!(programs::MISSING_PIPELINES.get(), 1);
 
+    let mut stamp = Box::new(0u64);
     let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
     for frame in 1..=2u64 {
         assert!(call!(alloc, 8, fn() -> HRESULT,).is_ok());
@@ -493,6 +494,12 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         call!(list, 22, fn(u32, *const RECT), 1, &sc);
         let b = [transition(surface, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON)];
         call!(list, 26, fn(u32, *const [usize; 4]), 1, b.as_ptr());
+        // Slots 126/128 (X-521, X-522): the default shading rate (1X1, both combiners passthrough),
+        // and the console's group record, counted.
+        call!(list, 126, fn(u32, *const [u32; 2]), 0, &[0u32, 0]);
+        call!(list, 128, fn(*const [u32; 2]), &[1u32, 0]);
+        // Slot 72 (X-439): an end-of-pipe timestamp to a game address, there once the card is past.
+        assert!(call!(list, 72, fn(usize, usize, usize, u32) -> HRESULT, &mut *stamp as *mut u64 as usize, 0, 0, 1).is_ok());
         assert!(call!(list, 9, fn() -> HRESULT,).is_ok());
 
         // The submission thread's order: a token, the lists, a signal, the frame wait, the present.
@@ -527,6 +534,8 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         unsafe { WaitForSingleObject(event, INFINITE) };
         assert_eq!(call!(fence, 8, fn() -> u64,), frame);
     }
+    // Frame 1's timestamp reached its address at frame 2's submit (after frame 1 completed).
+    assert_ne!(unsafe { std::ptr::read_volatile(&*stamp) }, 0, "the slot-72 timestamp was not copied to its address");
     let mut freq = 0u64;
     assert!(call!(queue, 18, fn(*mut u64) -> HRESULT, &mut freq).is_ok());
     assert!(freq > 0);
@@ -546,6 +555,25 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     unsafe { pr.as_ref().unwrap().swap.GetSourceSize(&mut sw, &mut sh) }.unwrap();
     assert_eq!((sw as i32, sh as i32), (shown_w, shown_h));
     drop(pr);
+
+    // Format caps: a 16-bit colour texture the console lets shaders write keeps its flag through
+    // a same-size cast (sized with its castable list, no debug-layer error); a stencil family,
+    // which no cast can write, loses it.
+    {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_B5G5R5A1_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() };
+        let pd = pc_desc1(&d);
+        assert_ne!(pd.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0, 0, "B5G5R5A1 lost unordered access");
+        assert!(allocation_of(&device().unwrap(), &[pd]).SizeInBytes > 0);
+        let s = pc_desc1(&D3D12_RESOURCE_DESC1 { Format: DXGI_FORMAT_R32G8X24_TYPELESS, ..d });
+        assert_eq!(s.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0, 0, "a stencil family kept unordered access");
+    }
+
+    // The heap-wide view watch (X-506..508) fires on a view of 256 MiB or more.
+    let before = HEAP_WIDE_VIEWS.get();
+    let _ = raw_span(0, 1 << 30, 1 << 28);
+    assert_eq!(HEAP_WIDE_VIEWS.get(), before + 1);
 
     // Prove the zero: no debug-layer error so far, and the counter fires on a real one.
     if debug_layer_on() {
@@ -568,8 +596,11 @@ fn every_unwritten_slot_is_a_distinct_named_stop() {
     let mut seen: Vec<usize> = t.to_vec();
     seen.sort();
     seen.dedup();
-    // Two list slots share one answer (131 and 132).
-    assert_eq!(seen.len(), SLOTS - 1);
+    // Shared answers: 131 and 132 by name; 41/43 and 42/44 (root constant buffers bound as raw
+    // root shader-resource views, roots.rs) have identical bodies the linker may fold.
+    let shared: Vec<(usize, usize)> = (0..SLOTS).flat_map(|i| (i + 1..SLOTS).map(move |j| (i, j))).filter(|&(i, j)| t[i] == t[j]).collect();
+    assert!(shared.iter().all(|p| [(41, 43), (42, 44), (131, 132)].contains(p)), "list slots sharing a function: {shared:?}");
+    assert!(shared.contains(&(131, 132)));
     let d = unsafe { std::slice::from_raw_parts(table(Kind::Device), SLOTS) };
     assert_ne!(d[200], t[200]);
 }
@@ -580,4 +611,256 @@ fn device_creation_fits_the_games_stack() {
     use_warp();
     let ok = std::thread::Builder::new().stack_size(1 << 20).spawn(|| make_device().is_ok()).unwrap().join().unwrap();
     assert!(ok);
+}
+
+/// PLAN 6 and 17.1's theory, tried before the world runs: translating at the call is cheap enough
+/// on the game's threads. Synthetic frames at the world's call counts per present (the plan's
+/// census), made through our tables exactly as the game calls them, on trivial programs and
+/// tiny resources so the card's own work is near zero. Per frame: milliseconds inside gfx on the
+/// calling thread by method family (the calls do nothing but enter gfx), and the card's time.
+/// Mesh dispatches (about 290 a present) are not in it: no console list slot for them is known.
+///
+/// Run alone (one device a process), in release for honest numbers (no debug layer, optimized):
+///   cargo test -p gfx --release --offline load_probe_warp -- --ignored --nocapture
+///   cargo test -p gfx --release --offline load_probe_card -- --ignored --nocapture
+fn load_probe(warp: bool) {
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    if warp {
+        use_warp();
+    }
+    let _window = hidden_window();
+    let vm: unsafe extern "system" fn(*const u32) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
+    assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let mut queue: P = std::ptr::null_mut();
+    assert!(call!(dev, 8, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[0u32, 0, 0, 1], &NO_IID, &mut queue).is_ok());
+    let (mut alloc, mut list): (P, P) = (std::ptr::null_mut(), std::ptr::null_mut());
+    assert!(call!(dev, 9, fn(u32, *const GUID, *mut P) -> HRESULT, 0, &NO_IID, &mut alloc).is_ok());
+    assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[0u32, 2, 1, 0], alloc, std::ptr::null_mut(), &NO_IID, &mut list).is_ok());
+    assert!(call!(list, 9, fn() -> HRESULT,).is_ok());
+    let mut fence: P = std::ptr::null_mut();
+    assert!(call!(dev, 36, fn(u64, u32, *const GUID, *mut P) -> HRESULT, 0, 0, &NO_IID, &mut fence).is_ok());
+    let mut dispatch_sig: P = std::ptr::null_mut();
+    {
+        let arg = [2u32, 0, 0, 0];
+        #[repr(C)]
+        struct Sig(u32, u32, *const [u32; 4], u32);
+        assert!(call!(dev, 41, fn(*const Sig, P, *const GUID, *mut P) -> HRESULT, &Sig(12, 1, &arg, 0), std::ptr::null_mut(), &NO_IID, &mut dispatch_sig).is_ok());
+    }
+
+    // The game's view table (placed heap, ring at its end) and a buffer at a game address.
+    let slots = 1_245_184usize;
+    let table = unsafe { windows::Win32::System::Memory::VirtualAlloc(None, slots * 32, windows::Win32::System::Memory::MEM_RESERVE | windows::Win32::System::Memory::MEM_COMMIT, windows::Win32::System::Memory::PAGE_READWRITE) } as usize;
+    let ring = table + (slots - 262_144) * 32;
+    RING_HINTS.lock().unwrap().push(ring as u64);
+    let mut vheap: P = std::ptr::null_mut();
+    let vd = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: slots as u32, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 1 };
+    assert!(unsafe { make_placed(dev, &vd, table, &mut vheap) }.is_ok());
+    let buf = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 1 << 16, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+    };
+    let upload = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf, D3D12_RESOURCE_STATE_GENERIC_READ);
+    let fake = 0x5000_0000_0000usize;
+    mem::set_home(fake, 1 << 16, &real_resource(upload).unwrap(), 0);
+    let mut p: *mut u32 = std::ptr::null_mut();
+    assert!(call!(upload, 8, fn(u32, *const D3D12_RANGE, *mut *mut u32) -> HRESULT, 0, std::ptr::null(), &mut p).is_ok());
+    unsafe { std::slice::from_raw_parts_mut(p, 4).copy_from_slice(&[1, 1, 1, 0]) };
+    let null_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+    };
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), std::ptr::null_mut(), &null_srv, table + 7 * 32);
+
+    // A root signature as the game's: a three-view table, four root constants, a root view.
+    let ser: unsafe extern "system" fn(*const D3D12_VERSIONED_ROOT_SIGNATURE_DESC, *mut Option<ID3DBlob>, *mut Option<ID3DBlob>) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12SerializeVersionedRootSignature").unwrap().addr) };
+    let range = D3D12_DESCRIPTOR_RANGE1 { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 3, ..Default::default() };
+    let ps = [
+        D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, Anonymous: D3D12_ROOT_PARAMETER1_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: &range } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+        D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+        D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV, Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 0, RegisterSpace: 1, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+    ];
+    let rs = D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_1, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: 3, pParameters: ps.as_ptr(), ..Default::default() } } };
+    let mut blob: Option<ID3DBlob> = None;
+    assert!(unsafe { ser(&rs, &mut blob, std::ptr::null_mut()) }.is_ok());
+    let blob = blob.unwrap();
+    let mut root: P = std::ptr::null_mut();
+    assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob.GetBufferPointer(), blob.GetBufferSize(), &NO_IID, &mut root).is_ok());
+    // Two trivial compute pipelines over it (made directly: their creation is not per frame).
+    let src = "[numthreads(1,1,1)] void main() {}";
+    let mut code: Option<ID3DBlob> = None;
+    assert!(unsafe { D3DCompile(src.as_ptr() as *const c_void, src.len(), windows::core::s!("probe"), None, None, windows::core::s!("main"), windows::core::s!("cs_5_1"), 0, 0, &mut code, None) }.is_ok());
+    let code = code.unwrap();
+    let pipelines: Vec<P> = (0..2)
+        .map(|_| {
+            let d = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(unsafe { typed::<ID3D12RootSignature>(root) }.clone())),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: unsafe { code.GetBufferPointer() }, BytecodeLength: unsafe { code.GetBufferSize() } },
+                ..Default::default()
+            };
+            let p: ID3D12PipelineState = unsafe { device().unwrap().CreateComputePipelineState(&d) }.unwrap();
+            let _ = std::mem::ManuallyDrop::into_inner(d.pRootSignature);
+            wrap(Kind::Pipeline, p) as P
+        })
+        .collect();
+
+    // The card's time: two timestamps of the probe's own around each frame's commands.
+    let dev12 = device().unwrap();
+    let mut qh: Option<ID3D12QueryHeap> = None;
+    unsafe { dev12.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut qh) }.unwrap();
+    let qh = qh.unwrap();
+    let rb = D3D12_RESOURCE_DESC { Width: 16, ..buf };
+    let mut back: Option<ID3D12Resource> = None;
+    unsafe { dev12.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &rb, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back) }.unwrap();
+    let back = back.unwrap();
+    let mut freq = 0u64;
+    assert!(call!(queue, 18, fn(*mut u64) -> HRESULT, &mut freq).is_ok());
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SrvAt(D3D12_SHADER_RESOURCE_VIEW_DESC, u64, u32, u64, u32);
+    let buf_at = D3D12_RESOURCE_DESC { Width: 256, ..buf };
+    let srv_at = |k: usize| {
+        SrvAt(
+            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 64, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+            },
+            (fake + 0x100 * (k % 64)) as u64,
+            0x40,
+            0,
+            0,
+        )
+    };
+    // One global barrier group: compute writes to compute reads (sync 0x80, access UAV 0x10).
+    let barrier = [0x80u32, 0x80, 0x10, 0x10];
+    let group = [1u64 << 32, barrier.as_ptr() as u64];
+    let consts = [1u32, 2, 3, 4];
+    let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+
+    // Per present, the world's census (PLAN): family, calls.
+    const FAMILIES: [(&str, usize); 13] = [
+        ("graphics root-table binds", 3400),
+        ("ExecuteIndirect", 1450),
+        ("root views", 1400),
+        ("root-constant sets", 1400),
+        ("pipeline sets", 1040),
+        ("compute root-table binds", 670),
+        ("dispatches", 300),
+        ("enhanced barriers", 170),
+        ("views made at an address", 3700),
+        ("constant-buffer views", 1600),
+        ("descriptor copies", 950),
+        ("fence polls", 1500),
+        ("list open, heaps, close, submit, signal", 1),
+    ];
+    let frames = 60;
+    let mut totals = [0f64; FAMILIES.len()];
+    let mut card = 0f64;
+    for frame in 0..frames + 5 {
+        let mut ms = [0f64; FAMILIES.len()];
+        let t = std::time::Instant::now();
+        assert!(call!(alloc, 8, fn() -> HRESULT,).is_ok());
+        assert!(call!(list, 10, fn(P, P) -> HRESULT, alloc, std::ptr::null_mut()).is_ok());
+        let heaps = [vheap];
+        call!(list, 32, fn(u32, *const P), 1, heaps.as_ptr());
+        call!(list, 33, fn(P), root);
+        call!(list, 34, fn(P), root);
+        ms[12] += t.elapsed().as_secs_f64() * 1e3;
+        unsafe {
+            let (v, r) = pc::<List>(list);
+            (v.EndQuery)(r, qh.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        }
+        for (f, &(_, n)) in FAMILIES.iter().enumerate().take(12) {
+            let t = std::time::Instant::now();
+            for k in 0..n {
+                match f {
+                    0 => call!(list, 36, fn(u32, u64), 0, (ring + 32 * (k % 4096)) as u64),
+                    1 => call!(list, 61, fn(P, u32, P, u64, P, u64), dispatch_sig, 1, upload, 0, std::ptr::null_mut(), 0),
+                    2 => call!(list, 44, fn(u32, u64), 2, (fake + 0x100 * (k % 64)) as u64),
+                    3 => call!(list, 40, fn(u32, u32, *const u32, u32), 1, 4, consts.as_ptr(), 0),
+                    4 => call!(list, 25, fn(P), pipelines[k % 2]),
+                    5 => call!(list, 35, fn(u32, u64), 0, (ring + 32 * (k % 4096)) as u64),
+                    6 => call!(list, 14, fn(u32, u32, u32), 1, 1, 1),
+                    7 => call!(list, 146, fn(u32, *const [u64; 2]), 1, &group),
+                    8 => call!(dev, 70, fn(*const D3D12_RESOURCE_DESC, *const SrvAt, usize), &buf_at, &srv_at(k), ring + 32 * (8192 + k % 4096)),
+                    9 => call!(dev, 17, fn(*const (u64, u32), usize), &((fake + 0x100 * (k % 64)) as u64, 256u32), ring + 32 * (16384 + k % 4096)),
+                    10 => call!(dev, 24, fn(u32, usize, usize, u32), 1, ring + 32 * (24576 + k % 4096), table + 7 * 32, 0),
+                    _ => {
+                        call!(fence, 8, fn() -> u64,);
+                    }
+                }
+            }
+            ms[f] += t.elapsed().as_secs_f64() * 1e3;
+        }
+        let t = std::time::Instant::now();
+        unsafe {
+            let (v, r) = pc::<List>(list);
+            (v.EndQuery)(r, qh.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            (v.ResolveQueryData)(r, qh.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, back.as_raw(), 0);
+        }
+        assert!(call!(list, 9, fn() -> HRESULT,).is_ok());
+        let lists = [list];
+        call!(queue, 35, fn(u32, *const P, u64, u32), 1, lists.as_ptr(), 0, 0);
+        let value = frame as u64 + 1;
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, value).is_ok());
+        ms[12] += t.elapsed().as_secs_f64() * 1e3;
+        assert!(call!(fence, 9, fn(u64, HANDLE) -> HRESULT, value, event).is_ok());
+        unsafe { WaitForSingleObject(event, INFINITE) };
+        let mut q = std::ptr::null_mut();
+        unsafe { back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 16 }), Some(&mut q)) }.unwrap();
+        let s = unsafe { std::slice::from_raw_parts(q as *const u64, 2) };
+        let card_ms = s[1].saturating_sub(s[0]) as f64 * 1e3 / freq as f64;
+        unsafe { back.Unmap(0, Some(&D3D12_RANGE::default())) };
+        if frame >= 5 {
+            for (a, b) in totals.iter_mut().zip(ms) {
+                *a += b;
+            }
+            card += card_ms;
+        }
+    }
+    let per = |x: f64| x / frames as f64;
+    println!("load probe on {} ({frames} frames after 5 warm-up), per frame:", if warp { "WARP" } else { "the card" });
+    let sum: f64 = totals.iter().sum();
+    for (k, &(name, n)) in FAMILIES.iter().enumerate() {
+        println!("  {:>8.3} ms  {:>5} calls  {:>7.3} us a call  {name}", per(totals[k]), n, per(totals[k]) * 1e3 / n as f64);
+    }
+    println!("  {:>8.3} ms  inside gfx on the calling thread, all families", per(sum));
+    // The driver's own share of a view: the same raw buffer view made straight into a
+    // processor-only heap, 3,700 times, not through gfx.
+    let cpu: ID3D12DescriptorHeap = unsafe { dev12.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 4096, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, NodeMask: 0 }) }.unwrap();
+    let start = unsafe { cpu.GetCPUDescriptorHandleForHeapStart() }.ptr;
+    let incr = unsafe { dev12.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+    let raw = real_resource(upload).unwrap();
+    let t = std::time::Instant::now();
+    for k in 0..3700 {
+        unsafe { dev12.CreateShaderResourceView(&raw, Some(&srv_at(k).0), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + (k % 4096) * incr }) };
+    }
+    let base = t.elapsed().as_secs_f64() * 1e3;
+    println!("  {:>8.3} ms   3700 calls  {:>7.3} us a call  driver baseline: the same view made directly (not through gfx), once", base, base * 1e3 / 3700.0);
+    // And a descriptor copy (what a cached view costs): one made view copied 3,700 times.
+    let t = std::time::Instant::now();
+    for k in 0..3700 {
+        unsafe { dev12.CopyDescriptorsSimple(1, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + (1 + k % 4095) * incr }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start }, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    }
+    let copy = t.elapsed().as_secs_f64() * 1e3;
+    println!("  {:>8.3} ms   3700 calls  {:>7.3} us a call  driver baseline: a descriptor copy", copy, copy * 1e3 / 3700.0);
+    println!("  {:>8.3} ms  card time (timestamps around the frame's commands)", per(card));
+    assert!(sum > 0.0);
+}
+
+#[test]
+#[ignore]
+fn load_probe_warp() {
+    load_probe(true)
+}
+
+#[test]
+#[ignore]
+fn load_probe_card() {
+    load_probe(false)
 }

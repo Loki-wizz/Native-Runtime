@@ -25,8 +25,8 @@ pub struct Layout {
     pub bindings: Vec<Binding>,
     /// 0x41 records of other kinds (vertex inputs 0x401, 0x100, 0x002): kept raw, not read yet.
     pub other: Vec<[u32; 8]>,
-    /// Root constants (0x41 kind 0x002): (HLSL register, first user register offset from the
-    /// table base = w5 byte 2). Dword j of the constants is in user register base + offset + j.
+    /// Root constants (0x41 kind 0x002): (HLSL register, root parameter index = w5 byte 2;
+    /// lane X X-541: the index, not a register offset).
     pub constants: Vec<(u32, u32)>,
     /// 0x42 records, raw.
     pub resources: Vec<[u32; 8]>,
@@ -34,10 +34,14 @@ pub struct Layout {
 
 pub fn parse(b: &[u8]) -> Layout {
     let mut l = Layout::default();
-    if b.len() < 16 || b[12] != 0x40 {
-        return l;
-    }
-    for c in b[16..].chunks_exact(32) {
+    // The 0x40 record header follows a 12-byte header in graphics blobs (kind 2) and a 20-byte
+    // one in compute blobs (kind 0x403); data-fitted.
+    let start = match (b.get(12), b.get(20)) {
+        (Some(0x40), _) => 16,
+        (_, Some(0x40)) if b.len() >= 24 => 24,
+        _ => return l,
+    };
+    for c in b[start..].chunks_exact(32) {
         let w: [u32; 8] = std::array::from_fn(|k| u32::from_le_bytes(c[4 * k..4 * k + 4].try_into().unwrap()));
         match w[0] {
             0x41 if matches!(w[1], 0x300 | 0x302 | 0x303) => l.bindings.push(Binding {
@@ -63,6 +67,9 @@ pub fn table_base(stage: u32) -> Option<u32> {
     match stage {
         0 | 1 => Some(8),
         2 => Some(16),
+        // Compute: the first table in s4 (the program's first user registers s0..s3 are not
+        // named by any layout record; data-fitted on the corpus).
+        7 => Some(4),
         _ => None,
     }
 }

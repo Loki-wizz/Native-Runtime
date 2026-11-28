@@ -105,10 +105,6 @@ impl Pattern {
     }
 }
 
-/// Levels at or above this many bytes are converted on several threads, a band of block rows
-/// each.
-const SPLIT_BYTES: usize = 4 << 20;
-
 /// A level from console layout (`src`, `level_bytes` long) to row-major `dst` with `pitch`
 /// bytes a row of elements.
 pub fn detile(p: &Pattern, src: &[u8], w: usize, h: usize, dst: &mut [u8], pitch: usize) {
@@ -128,34 +124,15 @@ pub fn tile(p: &Pattern, src: &[u8], w: usize, h: usize, pitch: usize, dst: &mut
     }
 }
 
-/// Runs `put(row, x, at(x, y))` for every element, row band by row band; bands of block rows
-/// go to separate threads when the level is large.
+/// Runs `put(row, x, at(x, y))` for every element, row by row, on the calling thread: levels
+/// are spread over stream's workers, never one level over many threads.
 fn convert(p: &Pattern, w: usize, h: usize, pitch: usize, dst: &mut [u8], at: impl Fn(usize, usize) -> usize + Sync, put: impl Fn(&mut [u8], usize, usize) + Sync) {
     assert!(w > 0 && h > 0 && pitch >= w * p.bpe && dst.len() >= (h - 1) * pitch + w * p.bpe);
-    let band = p.bh * pitch;
-    let rows_of = |first: usize, bytes: &mut [u8]| {
-        for (r, row) in bytes.chunks_mut(pitch).enumerate() {
-            let y = first + r;
-            if y >= h {
-                break;
-            }
-            for x in 0..w {
-                put(row, x, at(x, y));
-            }
+    for (y, row) in dst.chunks_mut(pitch).take(h).enumerate() {
+        for x in 0..w {
+            put(row, x, at(x, y));
         }
-    };
-    let total = p.level_bytes(w, h);
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    if total < SPLIT_BYTES || threads == 1 {
-        return rows_of(0, dst);
     }
-    let bands_per = h.div_ceil(p.bh).div_ceil(threads);
-    std::thread::scope(|s| {
-        for (k, chunk) in dst.chunks_mut(band * bands_per).enumerate() {
-            let rows_of = &rows_of;
-            s.spawn(move || rows_of(k * bands_per * p.bh, chunk));
-        }
-    });
 }
 
 /// addrlib's RB+ (GFX10.3) rows for the thin S and D swizzles of a 4 KiB block, from address
@@ -192,7 +169,19 @@ fn mode_shape(mode: u32) -> Option<(usize, bool)> {
     })
 }
 
+/// Linear (mode 0): rows of elements on 256-byte lines, as a pattern of one 256-byte row a
+/// block (every bit an x bit), so a level's offset is `y * pitch + x * bytes`. The 256-byte
+/// line is the source's word for the console (counted for streamed textures); a texture the
+/// game writes through our XG agrees with it whatever the console's is.
+fn linear_bits(bpe: usize) -> Option<Vec<Bit>> {
+    let n = (256 / bpe).trailing_zeros() as u8;
+    bpe.is_power_of_two().then(|| (0..n).map(Bit::X).collect())
+}
+
 fn gfx10_bits(mode: u32, bpe: usize) -> Option<Vec<Bit>> {
+    if mode == 0 {
+        return linear_bits(bpe);
+    }
     let (blog, d) = mode_shape(mode)?;
     let le = bpe.trailing_zeros() as usize;
     if !bpe.is_power_of_two() || le > 4 {
@@ -282,10 +271,11 @@ const TAIL_SLOT: [usize; 12] = [0, 256, 512, 768, 1024, 1280, 1536, 2048, 4096, 
 /// levels from the smallest to level 0, each in whole blocks. Sizes in elements. Returns the
 /// levels and the chain's bytes (one slice of an array). None for a 256-byte mode with mips
 /// (its chain is laid out otherwise; not read here).
-pub fn chain(p: &Pattern, w: usize, h: usize, mips: u32) -> Option<(Vec<Level>, usize)> {
+pub fn chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> Option<(Vec<Level>, usize)> {
     let block = p.block_bytes();
-    let size = |i: u32| (w.max(1).div_ceil(1 << i), h.max(1).div_ceil(1 << i));
+    let size = |i: u32| level_elements(w, h, bc, i);
     if mips <= 1 {
+        let (w, h) = size(0);
         let len = p.level_bytes(w, h);
         return Some((vec![Level { w, h, d: 1, start: 0, len, tail: None }], len));
     }
@@ -313,6 +303,30 @@ pub fn chain(p: &Pattern, w: usize, h: usize, mips: u32) -> Option<(Vec<Level>, 
         levels[i as usize].tail = Some(p.at(TAIL_SLOT[room - 1 - (i - tail_from) as usize]));
     }
     Some((levels, at))
+}
+
+/// Level `i`'s elements of a `w` x `h`-pixel texture: its pixels as Direct3D sizes a level
+/// (halved, rounded down, at least 1), then 4x4 blocks rounded up for a block format.
+fn level_elements(w: usize, h: usize, bc: bool, i: u32) -> (usize, usize) {
+    let (w, h) = ((w >> i).max(1), (h >> i).max(1));
+    if bc { (w.div_ceil(4), h.div_ceil(4)) } else { (w, h) }
+}
+
+/// A linear mip chain: level 0 first, each level's rows on the pattern's lines, the next level
+/// at the next line (the source's word for the console's linear chains, counted for streamed
+/// textures).
+fn linear_chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> (Vec<Level>, usize) {
+    let mut at = 0;
+    let levels = (0..mips)
+        .map(|i| {
+            let (lw, lh) = level_elements(w, h, bc, i);
+            let len = p.level_bytes(lw, lh);
+            let l = Level { w: lw, h: lh, d: 1, start: at, len, tail: None };
+            at += len;
+            l
+        })
+        .collect();
+    (levels, at)
 }
 
 /// A level of a console texture from `src` (that level's own span, `Level::start..+len`) to
@@ -351,11 +365,13 @@ pub fn tile_level(p: &Pattern, l: &Level, src: &[u8], pitch: usize, slice_pitch:
     }
 }
 
-static UNCHECKED: host::Counter = host::Counter::new("stream: textures in a layout taken on the source's word (rows not checked against the game's textures; the first of each logged)");
+static UNCHECKED: host::Counter = host::Counter::new("stream: streamed textures in a layout taken on the source's word (rows not checked against the game's textures; the first of each logged)");
 
 /// The rows checked against the game's own textures: 4KB_S at 4, 8 and 16 bytes an element
 /// (level 0 searched blind for 4 and 8; every level's content for 8 and 16; the chain's sizes
-/// for about 990 textures). Every other mode and size is the source's word, counted.
+/// for about 990 textures). Every other mode and size is the source's word, counted for the
+/// textures whose bytes come from the game's files (streamed): a texture the game writes itself
+/// goes through our own XG computer, so its layout agrees with ours whatever the rows are.
 fn checked(mode: u32, bpe: usize, dim: i32) {
     if mode == 5 && matches!(bpe, 4 | 8 | 16) && dim == 3 {
         return;
@@ -384,9 +400,17 @@ pub struct Shape {
     pub arrays: u32,
     /// Elements are 4x4 blocks.
     pub bc: bool,
+    /// The swizzle mode, bytes an element and dimension its rows are chosen by.
+    rows: (u32, usize, i32),
 }
 
 impl Shape {
+    /// The layout is about to read bytes from the game's files: rows not checked against the
+    /// game's textures are counted (the first of each logged).
+    pub fn reading_files(&self) {
+        checked(self.rows.0, self.rows.1, self.rows.2);
+    }
+
     /// From the description's fields (`dim` as D3D12_RESOURCE_DIMENSION: 2 1D, 3 2D, 4 3D;
     /// `layout` = 0x100 | the swizzle mode; for a volume, `arrays` is its depth); None for what
     /// this engine does not read: multisampling, formats without a size here, modes without a
@@ -409,14 +433,12 @@ impl Shape {
             let pattern = console_3d(mode, bpe)?;
             let d = arrays.max(1) as usize;
             let len = pattern.volume_bytes(ew, eh, d);
-            checked(mode, bpe, dim);
-            return Some(Shape { pattern, levels: vec![Level { w: ew, h: eh, d, start: 0, len, tail: None }], slice: len, mips: 1, arrays: 1, bc });
+            return Some(Shape { pattern, levels: vec![Level { w: ew, h: eh, d, start: 0, len, tail: None }], slice: len, mips: 1, arrays: 1, bc, rows: (mode, bpe, dim) });
         }
         let mips = if mips == 0 { w.max(h).max(1).ilog2() + 1 } else { mips as u32 };
         let pattern = console(mode, bpe)?;
-        let (levels, slice) = chain(pattern, ew, eh, mips)?;
-        checked(mode, bpe, dim);
-        Some(Shape { pattern, levels, slice, mips, arrays: arrays.max(1) as u32, bc })
+        let (levels, slice) = if mode == 0 { linear_chain(pattern, w, h, bc, mips) } else { chain(pattern, w, h, bc, mips)? };
+        Some(Shape { pattern, levels, slice, mips, arrays: arrays.max(1) as u32, bc, rows: (mode, bpe, dim) })
     }
 
     /// The bytes of a row of level `i` in the console layout: outside the tail, the level's
@@ -500,7 +522,7 @@ mod tests {
         assert_eq!((&q.xterm, &q.yterm), (&p.xterm, &p.yterm));
         assert!(Pattern::new(16, &[X(0), X(0), Y(0)]).is_none());
         assert!(Pattern::new(16, &[X(1), Y(0)]).is_none());
-        assert!(console(0, 4).is_none() && console(21, 4).is_none());
+        assert!(console(21, 4).is_none() && console(3, 4).is_none());
     }
 
     /// addrlib's own figures for a chain: a 256 x 256 BC1 texture (64 x 64 elements of 8 bytes)
@@ -511,7 +533,7 @@ mod tests {
     fn a_chain_as_addrlib_lays_it_out() {
         let p = console(5, 8).unwrap();
         assert_eq!((p.bw, p.bh), (32, 16));
-        let (ls, total) = chain(p, 64, 64, 9).unwrap();
+        let (ls, total) = chain(p, 64, 64, false, 9).unwrap();
         assert_eq!(total, 4096 + 8192 + 32768);
         assert_eq!(ls[0], Level { w: 64, h: 64, d: 1, start: 4096 + 8192, len: 32768, tail: None });
         assert_eq!(ls[1], Level { w: 32, h: 32, d: 1, start: 4096, len: 8192, tail: None });
@@ -519,8 +541,8 @@ mod tests {
         assert_eq!(corners, [(16, 0), (8, 8), (0, 12), (0, 8), (8, 4), (8, 0), (0, 4)]);
         assert!(ls[2..].iter().all(|l| l.start == 0 && l.len == 4096));
         // One level: whole blocks, no tail. A 256-byte mode with mips is not read.
-        assert_eq!(chain(p, 40, 20, 1).unwrap().1, 2 * 2 * 4096);
-        assert!(chain(console(1, 8).unwrap(), 8, 8, 3).is_none());
+        assert_eq!(chain(p, 40, 20, false, 1).unwrap().1, 2 * 2 * 4096);
+        assert!(chain(console(1, 8).unwrap(), 8, 8, false, 3).is_none());
     }
 
     /// A volume round-trips through the thick 4KB_S pattern (8 x 16 x 8 elements of 4 bytes a
@@ -556,14 +578,35 @@ mod tests {
         assert_eq!(console_size(2, 256, 1, 1, 1, 29, 0x105, 1), console_size(3, 256, 1, 1, 1, 29, 0x105, 1));
         assert_eq!(console_size(2, 256, 1, 1, 1, 29, 0x105, 1), Some((8 * 4096, 4096)), "32 x 32-element blocks, a row of 8");
         assert_eq!(console_size(3, 256, 256, 1, 9, 71, 0x10a, 1).map(|s| s.1), Some(65536));
-        assert!(console_size(3, 4, 4, 1, 1, 28, 0x100, 1).is_none(), "linear: not read");
+        assert!(console_size(3, 4, 4, 1, 1, 28, 0x103, 1).is_none(), "an R mode: not read");
+    }
+
+    /// Linear (0x100): rows on 256-byte lines, levels from level 0 up; round-trips.
+    #[test]
+    fn linear_reads_as_rows() {
+        let s = Shape::of(3, 300, 5, 1, 3, 65, 0x100, 1).unwrap();
+        let p = s.pattern;
+        assert_eq!((p.bw, p.bh, p.block_bytes()), (256, 1, 256));
+        assert_eq!(p.offset(300, 7, 2), 2 * 512 + 7, "pitch 512 for 300 one-byte elements");
+        assert_eq!(s.levels.iter().map(|l| (l.start, l.len)).collect::<Vec<_>>(), [(0, 512 * 5), (2560, 256 * 2), (3072, 256)], "levels 150 x 2 and 75 x 1, as Direct3D sizes them");
+        let l = &s.levels[0];
+        let lin: Vec<u8> = (0..300 * 5).map(|i| (i % 253) as u8).collect();
+        let mut tiled = vec![0u8; l.len];
+        tile_level(p, l, &lin, 300, 0, &mut tiled);
+        assert_eq!(tiled[512 + 299], lin[300 + 299]);
+        let mut back = vec![0u8; 300 * 5];
+        detile_level(p, l, &tiled, &mut back, 300, 0);
+        assert_eq!(back, lin);
+        assert_eq!(console_size(3, 2048, 2048, 1, 1, 65, 0x100, 1), Some((2048 * 2048, 256)), "c-warp63's A8 2048 x 2048");
     }
 
     /// A texture in a row not checked against the game's textures (64KB_D BC1) is counted.
     #[test]
     fn rows_not_checked_are_counted() {
         let before = UNCHECKED.get();
-        assert!(Shape::of(3, 256, 256, 1, 9, 71, 0x10a, 1).is_some());
+        let s = Shape::of(3, 256, 256, 1, 9, 71, 0x10a, 1).unwrap();
+        assert_eq!(UNCHECKED.get(), before, "not counted until bytes from the files are read");
+        s.reading_files();
         assert!(UNCHECKED.get() > before);
     }
 
