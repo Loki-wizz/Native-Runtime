@@ -977,3 +977,118 @@ fn a_walk_query_keeps_facing_non_opaque_hits_as_far_on_warp() {
     assert!((kept[0] == n && kept[1] == 0) || (kept[0] == 0 && kept[1] == n), "one winding faces the ray on every ray, the other on none: {kept:?} of {n}");
     eprintln!("walk query ok on {n} rays: facing kept as far {kept:?}, facing away committed");
 }
+
+/// (lane F) The kit's own walk, compiled by the console compiler from a probe of ours
+/// (`XLATE_KIT_PROBE=<container>`: `XboxRayQuery` over the ShortStack or HT traversal header, a
+/// Proceed loop that commits a non-opaque candidate when `Alpha[geometry + contribution] & 1`,
+/// then stores (status, t, primitive, instance) a thread for the ray from (x, 0, -3) along +z).
+/// With `VICTORY_NATIVE_RT` on, the title's walk runs as compiled over the images in title
+/// memory (read through the directory) and its marker nodes are answered from a ray query over
+/// the host's structure. Kit output stays out of the tree: the path comes from the environment.
+#[test]
+fn the_kits_own_walk_over_images_finds_the_closest_accepted_triangle_on_the_card() {
+    use super::{MEMORY_FAULTS, MEMORY_PAGES, USER_MEMORY_BASE, USER_VIEW_ADDRESS};
+    let Some(path) = std::env::var_os("XLATE_KIT_PROBE") else { return };
+    let bytes = std::fs::read(&path).expect("the probe");
+    let scene = scene();
+    let (memory, _) = title_memory(&scene);
+    super::TEST_NATIVE_RT.set(Some(true));
+    let h = super::translate(&bytes).expect("translates");
+    super::TEST_NATIVE_RT.set(None);
+    let mut shader = h;
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil).expect("DXIL validation");
+    }
+    let mut srvs = shader.root_srvs.clone();
+    srvs.sort_unstable();
+    assert_eq!(srvs, vec![super::SLOT_RT_TABLE, super::SLOT_MEMORY]);
+    assert_eq!(shader.root_uavs, vec![super::SLOT_FAULTS]);
+    // Heap: t0 (read only as its address), t1 Alpha, u0 Out, the TLAS, then the memory copies.
+    const ACCEL: u32 = 3;
+    const COPIES: u32 = 4;
+    for alpha in [[1u32, 0], [1, 1]] {
+        let mut constants = vec![0; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            constants[u.index as usize] = match (u.root, u.slot, u.dword) {
+                (RootType::Table, _, _) => 0,
+                (RootType::Other(USER_VIEW_ADDRESS), 0, 0) => TLAS_AT as u32,
+                (RootType::Other(a), 0, 0) if a == USER_VIEW_ADDRESS + 1 => (TLAS_AT >> 32) as u32,
+                (RootType::Other(USER_MEMORY_BASE), _, 0) => COPIES,
+                (RootType::Other(USER_MEMORY_BASE), _, 1) => 1,
+                _ => 0,
+            };
+        }
+        let mut directory = vec![0u32; 2 * MEMORY_PAGES as usize];
+        let p0 = (TLAS_AT >> 16) as usize;
+        for k in 0..memory.len().div_ceil(0x4000) {
+            directory[2 * (p0 + k)] = 1;
+            directory[2 * (p0 + k) + 1] = 0x1_0000 * k as u32;
+        }
+        let mut table = vec![0u32; 4 + 16];
+        table[0] = 1;
+        table[4] = TLAS_AT as u32;
+        table[5] = (TLAS_AT >> 32) as u32;
+        table[6] = ACCEL;
+        table[7] = scene.instances.len() as u32;
+        table[8] = TLAS_AT as u32;
+        table[9] = (TLAS_AT >> 32) as u32;
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // The kit's walks are 32 lanes wide: WARP's waves are 4, so this needs the card
+        // (`VICTORY_CARD=1`, outside a card run).
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no card allowed (VICTORY_CARD=1); skipped");
+            return;
+        };
+        if !inline_rays(&host) {
+            eprintln!("no DXR 1.1 on the device; skipped");
+            return;
+        }
+        let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(constants)),
+                        (1, Root::View { srv: true, data: table }),
+                        (2, Root::Uav(2 * MEMORY_FAULTS + 4096)),
+                        (3, Root::View { srv: true, data: directory }),
+                    ],
+                    views: &[
+                        View::Buffer { data: &[0; 4], stride: Stride::Raw },
+                        View::Buffer { data: &alpha, stride: Stride::Raw },
+                        View::RawUav(4 * THREADS),
+                        View::Accel(&scene),
+                        View::RawUav(4),
+                        View::RawUavData(&memory),
+                    ],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .expect("dispatch");
+        // Results: the view UAVs in order (Out first), then the root UAV.
+        let got = &out[0];
+        // The reference: instance 0 (the only one at y 0); triangle p of geometry g centred at
+        // x = 3 (its index across both), z 5 + that index; geometry 0 opaque, geometry 1
+        // committed only where Alpha says.
+        for x in 0..THREADS {
+            let r = &got[4 * x as usize..4 * x as usize + 4];
+            let want = match x {
+                0 | 3 | 6 => Some((x / 3, 5.0 + (x / 3) as f32 + 3.0, x / 3)),
+                9 | 12 if alpha[1] & 1 != 0 => Some((x / 3, 5.0 + (x / 3) as f32 + 3.0, x / 3 - 3)),
+                _ => None,
+            };
+            match want {
+                Some((_, t, p)) => {
+                    assert_eq!(r[0], 1, "lane {x} alpha {alpha:?}: a triangle hit, {r:x?}");
+                    assert!((f32::from_bits(r[1]) - t).abs() < 1e-4, "lane {x} alpha {alpha:?}: t {r:x?}");
+                    assert_eq!([r[2], r[3]], [p, 0], "lane {x} alpha {alpha:?}: primitive and instance");
+                }
+                None => assert_eq!(r[0], 0, "lane {x} alpha {alpha:?}: a miss, {r:x?}"),
+            }
+        }
+        eprintln!("kit walk over images ok with alpha {alpha:?}");
+    }
+}
