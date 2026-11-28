@@ -53,6 +53,9 @@ static EXPORTS: &[host::Export] = &[
     host::Export { dll: "d3d12_xs.dll", name: "D3D12XboxCreateDevice", addr: create_device as *const c_void },
     host::Export { dll: "d3d12_xs.dll", name: "D3D12ConfigureVirtualMemoryX", addr: configure_virtual_memory as *const c_void },
     host::Export { dll: "d3d12_xs.dll", name: "D3D12SerializeVersionedRootSignature", addr: serialize_root_signature as *const c_void },
+    host::Export { dll: "d3d12_xs.dll", name: "D3D12SerializeRootSignature", addr: serialize_root_signature_1_0 as *const c_void },
+    // A data import: the game reads the id at this address (kit d3d12_xs.h: the PC's id).
+    host::Export { dll: "d3d12_xs.dll", name: "IID_ID3D12Device", addr: &DEVICE_IID as *const GUID as *const c_void },
     // The shipped upscaler DLL imports it from the console runtime (lane X, ANSWERS shipped DLL).
     host::Export { dll: "d3d12_xs.dll", name: "D3D12CreateRootSignatureDeserializer", addr: create_root_signature_deserializer as *const c_void },
     // exe: X-241. The six inlined descriptor copies (sites in gfx.patches.txt).
@@ -552,6 +555,22 @@ unsafe extern "system" fn configure_virtual_memory(desc: *const u32) -> HRESULT 
 // exe: C-01#20
 /// The PC's own serializer (PLAN section 7): the game builds standard descriptions, which gfx
 /// changes for constant buffers as raw views first (roots.rs).
+static DEVICE_IID: GUID = ID3D12Device::IID;
+
+/// D3D12SerializeRootSignature(1.0 description, version, blob, errors): the 1.0 description
+/// through the versioned path, so gfx's parameters are added the same way. Any version but 1.0
+/// with a 1.0 description is logged and serialized as 1.0, as the PC call does.
+unsafe extern "system" fn serialize_root_signature_1_0(desc: *const D3D12_ROOT_SIGNATURE_DESC, version: D3D_ROOT_SIGNATURE_VERSION, blob: *mut Option<ID3DBlob>, err: *mut Option<ID3DBlob>) -> HRESULT {
+    if desc.is_null() || blob.is_null() {
+        return E_INVALIDARG;
+    }
+    if version != D3D_ROOT_SIGNATURE_VERSION_1_0 {
+        host::log!("gfx: a 1.0 root signature asked as version {:#x}: serialized as 1.0", version.0);
+    }
+    let v = D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_0, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_0: unsafe { *desc } } };
+    unsafe { serialize_root_signature(&v, blob, err) }
+}
+
 unsafe extern "system" fn serialize_root_signature(desc: *const D3D12_VERSIONED_ROOT_SIGNATURE_DESC, blob: *mut Option<ID3DBlob>, err: *mut Option<ID3DBlob>) -> HRESULT {
     match unsafe { roots::serialize(&*desc, blob, err) } {
         Ok(()) => S_OK,

@@ -675,6 +675,24 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     }
 }
 
+/// The unversioned serializer gives a blob the device-free deserializer reads as 1.0, and the
+/// device id export holds the id.
+#[test]
+fn the_unversioned_serializer_and_the_device_id() {
+    let find = |n: &str| exports().iter().find(|e| e.name == n).unwrap().addr;
+    let ser: unsafe extern "system" fn(*const D3D12_ROOT_SIGNATURE_DESC, D3D_ROOT_SIGNATURE_VERSION, *mut Option<ID3DBlob>, *mut Option<ID3DBlob>) -> HRESULT = unsafe { transmute(find("D3D12SerializeRootSignature")) };
+    let d = D3D12_ROOT_SIGNATURE_DESC { Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, ..Default::default() };
+    let mut blob: Option<ID3DBlob> = None;
+    assert!(unsafe { ser(&d, D3D_ROOT_SIGNATURE_VERSION_1_0, &mut blob, std::ptr::null_mut()) }.is_ok());
+    let blob = blob.unwrap();
+    let mut de: Option<ID3D12RootSignatureDeserializer> = None;
+    unsafe { D3D12CreateRootSignatureDeserializer(blob.GetBufferPointer(), blob.GetBufferSize(), &ID3D12RootSignatureDeserializer::IID, &mut de as *mut _ as *mut *mut c_void) }.unwrap();
+    let back = unsafe { &*de.unwrap().GetRootSignatureDesc() };
+    assert!(back.Flags.contains(d.Flags), "the game's flags kept (gfx adds its own)");
+    assert!(unsafe { ser(std::ptr::null(), D3D_ROOT_SIGNATURE_VERSION_1_0, &mut None, std::ptr::null_mut()) }.is_err());
+    assert_eq!(unsafe { *(find("IID_ID3D12Device") as *const GUID) }, ID3D12Device::IID);
+}
+
 #[test]
 fn every_unwritten_slot_is_a_distinct_named_stop() {
     let t = unsafe { std::slice::from_raw_parts(table(Kind::List), SLOTS) };
