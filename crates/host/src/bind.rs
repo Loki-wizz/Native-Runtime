@@ -914,6 +914,7 @@ pub(crate) fn run(tables: &[Exports]) -> ! {
     }
     let _ = std::env::set_current_dir(exe.parent().unwrap_or(Path::new(".")));
     EXE_BASE.store(exe_mod.img.base, Ordering::Relaxed);
+    crate::loadwatch::start(exe_mod.img.base);
     let stack = exe_mod.img.stack_reserve().max(1 << 20);
     let t = unsafe { CreateThread(0, stack, entry_thread, exe_mod as *const Module as *mut c_void, 0x10000, std::ptr::null_mut()) };
     if t == 0 {
