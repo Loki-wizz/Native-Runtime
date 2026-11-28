@@ -2570,7 +2570,7 @@ fn pc_clear(c: *const D3D12_CLEAR_VALUE, d: &D3D12_RESOURCE_DESC1) -> Option<D3D
 /// 0x20000 seen, X-213, are dropped and logged once per pattern), its format and layout.
 fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
     // The PC format first: the caps below are the PC format's (the console's D16S8 is made as
-    // D24S8, which takes no unordered access).
+    // D32S8, which takes no unordered access).
     let d = &D3D12_RESOURCE_DESC1 { Format: pcrange::format(d.Format, "a resource"), ..*d };
     let mut flags = pcrange::resource_flags(d.Flags.0);
     let d = &D3D12_RESOURCE_DESC1 { Format: packed_form(d.Format, d.Dimension, flags), ..*d };
