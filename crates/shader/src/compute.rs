@@ -961,10 +961,10 @@ pub(super) fn image_load(c: &mut Ctx, i: &Inst, tex: &str, a: &[String], dmask: 
 
 /// IMAGE_STORE to a typed view (guide 12.16, 8.2): DMASK picks the channels taken from
 /// consecutive VGPRs; the others are 0.
-pub(super) fn image_store(c: &mut Ctx, i: &Inst, tex: &str, regs: &[u32], dmask: u32, d16: bool) -> Result<(), String> {
+/// `a`: the address components as uint expressions (lift.rs's mimg_addr).
+pub(super) fn image_store(c: &mut Ctx, i: &Inst, tex: &str, a: &[String], dmask: u32, d16: bool) -> Result<(), String> {
     let name = i.name().unwrap();
     let s = image_slot(c, i.f(52, 48) * 4, true, name)?;
-    let a: Vec<String> = regs.iter().map(|&r| c.src(256 + r, None)).collect::<Result<_, _>>()?;
     let at = if a.len() == 1 { a[0].clone() } else { format!("uint{}({})", a.len(), a.join(", ")) };
     let mut comp = Vec::new();
     let mut k = 0;
@@ -1026,8 +1026,8 @@ pub(super) fn vop3p(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         Ok(match name {
             "v_pk_add_f16" => fin(format!("{} + {}", fl(0), fl(1))),
             "v_pk_mul_f16" => fin(format!("{} * {}", fl(0), fl(1))),
-            "v_pk_min_f16" => fin(format!("amd_min({}, {})", fl(0), fl(1))),
-            "v_pk_max_f16" => fin(format!("amd_max({}, {})", fl(0), fl(1))),
+            "v_pk_min_f16" => fin(format!("min({}, {})", fl(0), fl(1))),
+            "v_pk_max_f16" => fin(format!("max({}, {})", fl(0), fl(1))),
             "v_pk_fma_f16" if clamp => format!("f16rne(asuint(saturate(f16tof32(amd_fma_f16({}, {}, {})))))", fl(0), fl(1), fl(2)),
             "v_pk_fma_f16" => format!("amd_fma_f16({}, {}, {})", fl(0), fl(1), fl(2)),
             "v_pk_add_u16" | "v_pk_add_i16" => format!("({} + {})", h(0), h(1)),
@@ -1196,7 +1196,7 @@ pub(super) fn valu_more(name: &str, s: &[String], a: &dyn Fn(usize) -> String, r
 /// HLSL helpers valu_more's expressions use (at the top of every lifted program).
 pub(super) const VALU_HELPERS: &str = "uint med3_u(uint x, uint y, uint z) { uint m = max(max(x, y), z); return m == x ? max(y, z) : m == y ? max(x, z) : max(x, y); }
 int med3_i(int x, int y, int z) { int m = max(max(x, y), z); return m == x ? max(y, z) : m == y ? max(x, z) : max(x, y); }
-float med3_f(float x, float y, float z) { if (isnan(x) || isnan(y) || isnan(z)) return amd_min(amd_min(x, y), z); float m = amd_max(amd_max(x, y), z); return m == x ? amd_max(y, z) : m == y ? amd_max(x, z) : amd_max(x, y); }
+float med3_f(float x, float y, float z) { if (isnan(x) || isnan(y) || isnan(z)) return min(min(x, y), z); float m = max(max(x, y), z); return m == x ? max(y, z) : m == y ? max(x, z) : max(x, y); }
 ";
 
 #[cfg(test)]

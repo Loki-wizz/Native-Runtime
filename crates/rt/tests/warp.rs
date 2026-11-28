@@ -672,7 +672,7 @@ fn build_refit_compact_rehydrate_and_query_agree_with_the_processor() {
     eprintln!("step 6 ok: rehydrates counted found 2, not found 1");
     assert_eq!(count("rt: rehydrates whose geometry was not found"), missing + 1);
     let bad = game.rehydrate(&g, &rd[..1], &[0u64]);
-    assert!(bad.is_err(), "a missing blob is refused as the console builder refuses it");
+    assert!(bad.is_err(), "a request without its stored blob is refused");
     inst[0].AccelerationStructure = R + 256;
     inst[1].AccelerationStructure = R;
     unsafe { std::ptr::copy_nonoverlapping(bytes(&inst).as_ptr(), ip, inst.len() * 64) };

@@ -106,6 +106,8 @@ struct Thunk {
     target: usize,
     slot: usize,
     touched: AtomicBool,
+    /// A method of an interface nobody has written (`host::unwritten`), not an import.
+    method: bool,
 }
 
 static TOUCHES: AtomicU64 = AtomicU64::new(0);
@@ -124,6 +126,8 @@ std::arch::global_asm!(
     ".seh_endprologue",
     "movdqu [rsp+0x20], xmm0", "movdqu [rsp+0x30], xmm1", "movdqu [rsp+0x40], xmm2", "movdqu [rsp+0x50], xmm3",
     "mov rcx, r11",
+    "mov rdx, [rsp+0x88]", // the game's return address
+    "lea r8, [rsp+0x68]",  // r9 r8 rdx rcx as pushed
     "call {ft}",
     "movdqu xmm0, [rsp+0x20]", "movdqu xmm1, [rsp+0x30]", "movdqu xmm2, [rsp+0x40]", "movdqu xmm3, [rsp+0x50]",
     "add rsp, 0x68",
@@ -136,13 +140,17 @@ extern "C" {
     fn victory_thunk_common();
 }
 
-extern "C" fn first_touch(t: &Thunk) -> usize {
+extern "C" fn first_touch(t: &Thunk, ret: usize, regs: &[u64; 4]) -> usize {
     let err = unsafe { GetLastError() };
     if !t.touched.swap(true, Ordering::AcqRel) && CENSUS.load(Ordering::Relaxed) {
         let n = TOUCHES.fetch_add(1, Ordering::Relaxed) + 1;
         log!("census {n:>5} {}!{}", t.dll, t.name);
     }
     if t.target == 0 {
+        if let Some(answer) = crate::listen::unwritten_hit(&t.dll, &t.name, t.method, ret, &[regs[3], regs[2], regs[1], regs[0]]) {
+            unsafe { SetLastError(if t.method { err } else { 120 }) }; // ERROR_CALL_NOT_IMPLEMENTED
+            return answer;
+        }
         // The thunk has unwind information, so the walk goes through it into the caller.
         log!("  called from {}", crate::crash::callers(10));
         crate::stop_now(&format!("unwritten import {}!{}", t.dll, t.name));
@@ -157,8 +165,19 @@ extern "C" fn first_touch(t: &Thunk) -> usize {
 /// A generated thunk: logs its first touch in the census, then jumps to `target` (and writes
 /// it into `slot` if one is given), or stops naming itself when `target` is 0.
 pub(crate) fn make_thunk(dll: &str, name: &str, target: usize, slot: usize) -> usize {
+    make_thunk_as(dll, name, target, slot, false)
+}
+
+/// `make_thunk`, saying whether it stands for a method of an interface.
+pub(crate) fn make_thunk_as(dll: &str, name: &str, target: usize, slot: usize, method: bool) -> usize {
     // ponytail: thunks live in read-write-execute pages so one can be added while others
-    // run; a few hundred exist in a run.
+    // run; a few hundred exist in a run (thousands with the listener).
+    let info = Box::leak(Box::new(Thunk { dll: dll.into(), name: name.into(), target, slot, touched: AtomicBool::new(false), method }));
+    emit_thunk(info as *const Thunk as usize, victory_thunk_common as *const () as usize)
+}
+
+/// A 24-byte thunk: `mov r11, info; jmp [rip]; common` (the listener's thunks too).
+pub(crate) fn emit_thunk(info: usize, common: usize) -> usize {
     const PAGE: usize = 0x10000;
     static NEXT: Mutex<(usize, usize)> = Mutex::new((0, 0));
     let mut page = NEXT.lock().unwrap_or_else(|e| e.into_inner());
@@ -169,14 +188,13 @@ pub(crate) fn make_thunk(dll: &str, name: &str, target: usize, slot: usize) -> u
         }
         *page = (p, 0);
     }
-    let info = Box::leak(Box::new(Thunk { dll: dll.into(), name: name.into(), target, slot, touched: AtomicBool::new(false) }));
     let at = page.0 + page.1;
     page.1 += 24;
     let mut code = [0u8; 24];
     code[..2].copy_from_slice(&[0x49, 0xbb]);
-    code[2..10].copy_from_slice(&(info as *const Thunk as u64).to_le_bytes());
+    code[2..10].copy_from_slice(&(info as u64).to_le_bytes());
     code[10..16].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
-    code[16..].copy_from_slice(&(victory_thunk_common as *const () as u64).to_le_bytes());
+    code[16..].copy_from_slice(&(common as u64).to_le_bytes());
     unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, 24) };
     at
 }
@@ -226,7 +244,7 @@ impl Host {
 
     fn resolve(&mut self, dll: &str, name: &str) -> (usize, Kind) {
         if let Some(&a) = self.ours.get(&(dll.to_string(), name.to_string())) {
-            return (a, Kind::Ours);
+            return (crate::listen::listen(&format!("{dll}!{name}"), 0, a), Kind::Ours);
         }
         if self.is_console(dll) {
             return (0, Kind::Unwritten);
@@ -496,6 +514,7 @@ unsafe extern "system" fn thread_notice(_: *mut c_void, reason: u32, _: *mut c_v
     }
     if reason == 0 {
         crate::meter::scorecard(); // the process ends through the game's own exit
+        crate::listen::write();
     }
     for m in live() {
         for &cb in &m.tls_callbacks {
@@ -848,6 +867,7 @@ pub(crate) fn run(tables: &[Exports]) -> ! {
         h.load(&name, &exe, img, Some(exe_tls)).unwrap_or_else(|e| crate::stop_now(&format!("host: {name}: {e}")))
     };
     EXE_BASE.store(exe_mod.img.base, Ordering::Release);
+    crate::listen::arm_file(exe_mod.img.base, exe_mod.img.size);
     if dry {
         log!("host: dry run: everything mapped and bound, no game code run");
         crate::stop_counts();
@@ -907,6 +927,13 @@ const OVERRIDES: &[(&str, fn() -> usize)] = &[
 
 /// `module+offset` for an address inside an image we mapped. Never waits: a crash may come
 /// while the binder holds its lock.
+/// The base of a mapped module by its file name (any case).
+pub(crate) fn module_base(name: &str) -> Option<usize> {
+    let n = name.to_ascii_lowercase();
+    let g = HOST.try_lock().ok()?;
+    g.as_ref()?.mods.iter().find(|m| m.name == n).map(|m| m.img.base)
+}
+
 pub(crate) fn mapped_place(a: usize) -> Option<String> {
     let find = |m: &Module| (a >= m.img.base && a < m.img.base + m.img.size).then(|| format!("{}+{:#x}", m.name, a - m.img.base));
     match HOST.try_lock() {
@@ -1126,7 +1153,7 @@ unsafe extern "system" fn get_proc_address(m: usize, name: *const u8) -> usize {
 static FILES: AtomicBool = AtomicBool::new(false);
 static G_PATHS: crate::Counter = crate::Counter::new("host: G: paths translated to the game folder");
 static G_WRITES: crate::Counter = crate::Counter::new("host: writes to G: refused (read-only, as on the console)");
-static OTHER_DRIVES: crate::Counter = crate::Counter::new("host: paths on another console drive, passed as given");
+static T_PATHS: crate::Counter = crate::Counter::new("host: T: paths translated to the temporary folder");
 const FILE_OVERRIDES: &[(&str, fn() -> usize)] = &[
     ("CreateFileW", || create_file_w as *const () as usize),
     ("GetFileAttributesW", || get_file_attributes_w as *const () as usize),
@@ -1154,7 +1181,21 @@ extern "system" {
     fn MoveFileExW(a: *const u16, b: *const u16, f: u32) -> i32;
 }
 
-/// A path as this PC names it: G:\x becomes <game folder>\x. Returns (path, on G:).
+/// Whether `s` lies in a PC folder of ours (we hand those out: storage, the game folder).
+fn ours(s: &str) -> bool {
+    static ROOTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let roots = ROOTS.get_or_init(|| {
+        [paths::game_dir(), paths::storage_dir(), paths::cache_dir(), paths::logs_dir(), std::env::temp_dir().join("victory-t")]
+            .iter()
+            .map(|p| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase())
+            .collect()
+    });
+    let s = s.to_ascii_lowercase().replace('/', "\\");
+    roots.iter().any(|r| s.strip_prefix(r.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\')))
+}
+
+/// A path as this PC names it: G:\x becomes <game folder>\x, T:\x a temporary folder; a PC
+/// path of ours passes; any other drive stops. Returns (path, on G:).
 fn pc_path(p: *const u16) -> (Vec<u16>, bool) {
     if p.is_null() {
         return (vec![0], false);
@@ -1170,8 +1211,22 @@ fn pc_path(p: *const u16) -> (Vec<u16>, bool) {
         pc.push_str(&s[2..]);
         return (pc.encode_utf16().chain([0]).collect(), true);
     }
-    if drive && !b[0].eq_ignore_ascii_case(&b'C') && OTHER_DRIVES.hit() <= 8 {
-        log!("host: a path on console drive {}: {s}", &s[..2]);
+    if drive && b[0].eq_ignore_ascii_case(&b'T') {
+        // The console's temporary drive: a folder of ours.
+        let t = std::env::temp_dir().join("victory-t");
+        if T_PATHS.hit() == 1 {
+            let _ = std::fs::create_dir_all(&t);
+            log!("host: T: (the console's temporary drive) is {}", t.display());
+        }
+        let mut pc = t.into_os_string().to_string_lossy().into_owned();
+        pc.push_str(&s[2..]);
+        return (pc.encode_utf16().chain([0]).collect(), false);
+    }
+    if drive && !ours(&s) {
+        // Any other drive is one the console names and we have not mapped, or a PC path we
+        // never handed out: passing it on could read or write a real drive of the owner's.
+        log!("host: a path on an unmapped drive: {s}, from {}", crate::crash::callers(6));
+        crate::stop!("host: a file path on a drive not mapped to a PC folder (named just above)");
     }
     (s.encode_utf16().chain([0]).collect(), false)
 }
@@ -1340,6 +1395,21 @@ unsafe extern "system" fn reg_close_key(key: usize) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn console_drives_map_to_pc_folders_and_our_paths_pass() {
+        let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let text = |v: Vec<u16>| String::from_utf16_lossy(&v[..v.len() - 1]);
+        let (g, on_g) = super::pc_path(w(r"G:\data\a.pak").as_ptr());
+        assert!(on_g && text(g).ends_with(r"\data\a.pak"));
+        let (t, on_g) = super::pc_path(w(r"T:\x.tmp").as_ptr());
+        assert!(!on_g && text(t) == std::env::temp_dir().join("victory-t").to_string_lossy() + r"\x.tmp");
+        let ours = super::paths::storage_dir().join("local").join("f.bin");
+        assert!(super::ours(&ours.to_string_lossy().to_uppercase().replace('\\', "/")));
+        assert!(!super::ours(r"E:\owners\files"));
+        let near = super::paths::storage_dir().to_string_lossy().into_owned() + "-other\\f";
+        assert!(!super::ours(&near), "a sibling folder with the same prefix is not ours");
+    }
+
     use super::*;
 
     /// A wrapped export of a game DLL: the import binds to the wrapper and the real address is

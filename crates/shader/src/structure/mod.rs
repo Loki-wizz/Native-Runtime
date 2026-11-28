@@ -73,6 +73,27 @@ pub struct Structured {
     /// mask, `WaveActiveBallot` of the thread's bit (a bit count is WaveActiveCountBits, the
     /// first set bit the first such lane).
     pub mask_data: std::collections::BTreeSet<(usize, u32)>,
+    /// Which of the structurer's limits were reached, counted (none of them is silent).
+    pub caps: Caps,
+}
+
+/// The structurer's limits and how often each was met for one program.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Caps {
+    /// Seeds whose wave runs ended and were compared lane for lane.
+    pub seeds_compared: u32,
+    /// Seeds whose wave run reached the 60,000-step cap (not compared).
+    pub seeds_capped: u32,
+    /// Structuring rounds (a round merges active and inactive copies where they must meet).
+    pub rounds: u32,
+    /// Past the round cap (4 for cycles, 8 for votes) every instruction was decided at run
+    /// time (`Act::Run` everywhere).
+    pub all_run: bool,
+    /// Instructions the tree runs as `Act::Run` (the thread's bit decided at run time).
+    pub run_instructions: u32,
+    /// Searches for "the thread stays off until the branch target" cut at 4,000 steps (a wave
+    /// test was taken instead).
+    pub skip_searches_cut: u32,
 }
 
 /// Why a program is not structured, by name, and where.
@@ -91,6 +112,19 @@ pub fn structure(code: &[Inst], w64: bool, seeds: u32) -> Result<Structured, Ref
 /// every thread's path meets there at one node of the tree.
 pub fn structure_with(code: &[Inst], w64: bool, seeds: u32, merge: std::collections::HashSet<usize>) -> Result<Structured, Refusal> {
     match check::check_with(code, w64, seeds, merge) {
+        Ok((t, _)) => Ok(t),
+        Err(e) => {
+            let at = e.split("(at ").nth(1).and_then(|x| u32::from_str_radix(x.trim_start_matches("0x").trim_end_matches(')'), 16).ok()).unwrap_or(0);
+            Err(Refusal { why: e, at })
+        }
+    }
+}
+
+/// A wave64 program structured and checked as it runs on a 32-wide card: the console's
+/// 64-lane wave against the tree run as two independent 32-thread waves (each PC wave's votes
+/// and ballots see only its own threads). Ok means the 32-wide form is the console's.
+pub fn structure_pc32(code: &[Inst], seeds: u32) -> Result<Structured, Refusal> {
+    match check::check_in(code, true, seeds, Default::default(), 32) {
         Ok((t, _)) => Ok(t),
         Err(e) => {
             let at = e.split("(at ").nth(1).and_then(|x| u32::from_str_radix(x.trim_start_matches("0x").trim_end_matches(')'), 16).ok()).unwrap_or(0);

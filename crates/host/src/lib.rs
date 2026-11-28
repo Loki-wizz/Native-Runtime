@@ -14,6 +14,10 @@ use std::sync::Mutex;
 
 mod bind;
 mod crash;
+pub use crash::STALL_HOOK;
+mod listen;
+pub use crash::place;
+pub use listen::{listen, listen_table, on_write, run_name};
 pub mod inflate;
 pub mod meter;
 pub mod paths;
@@ -91,6 +95,7 @@ pub fn stop_now(name: &str) -> ! {
 }
 
 pub(crate) fn stop_counts() {
+    listen::write();
     for (n, c) in counters() {
         write_log(format_args!("  count {c:>12}  {n}"));
     }
@@ -99,6 +104,7 @@ pub(crate) fn stop_counts() {
 /// End the process at once. Not `process::exit`: once game code has run, the shared C
 /// runtime's exit list belongs to a live game and must not run under it.
 pub(crate) fn exit(code: u32) -> ! {
+    listen::write();
     meter::scorecard();
     unsafe { pe::TerminateProcess(pe::GetCurrentProcess(), code) };
     std::process::abort()
@@ -124,7 +130,7 @@ macro_rules! stub {
 /// called (and shows in the census at its first touch): for methods of interfaces nobody has
 /// written yet, handed out where the game expects a table of functions.
 pub fn unwritten(what: &str, name: &str) -> *const c_void {
-    bind::make_thunk(what, name, 0, 0) as *const c_void
+    bind::make_thunk_as(what, name, 0, 0, true) as *const c_void
 }
 
 /// Bind every import of `name` from the game's own DLL `dll` to `wrapper` instead, and store

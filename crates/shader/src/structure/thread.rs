@@ -171,6 +171,8 @@ pub struct GNode {
     pub act: Act,
     /// The instructions whose states the node covers (branches included).
     pub states: Vec<usize>,
+    /// The thread's activity at each of those.
+    pub state_acts: Vec<Act>,
 }
 
 #[derive(Debug)]
@@ -194,6 +196,12 @@ pub struct Graph {
     /// `s_add_u32 s, s[mask], -1`, a compare other than with 0): the input is the wave's whole
     /// mask (WaveActiveBallot of the thread's bit), not the thread's bit.
     pub mask_data: std::collections::BTreeSet<(usize, u32)>,
+    /// `inactive_until` searches cut at their step cap while building this graph.
+    pub skip_searches_cut: u32,
+}
+
+thread_local! {
+    static CUT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 pub type Refuse = (&'static str, u32);
@@ -212,11 +220,24 @@ pub fn build(code: &[Inst], w64: bool) -> Result<Graph, Refuse> {
 
 /// The same, with the thread's activity decided at run time at the instructions in `merge`.
 pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<usize>) -> Result<Graph, Refuse> {
+    let prof = std::env::var_os("STRUCTURE_TIME").is_some();
+    let t0 = std::time::Instant::now();
     let index: HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.off, k)).collect();
     let target = |k: usize| -> Result<usize, Refuse> {
         index.get(&code[k].branch_target().unwrap()).copied().ok_or(("branch into no instruction", code[k].off))
     };
     let live = liveness(code, &index);
+    // The same skip question is asked each time the fixpoint revisits a branch: answer once.
+    let skips: std::cell::RefCell<HashMap<(usize, usize, Abs), bool>> = Default::default();
+    let skip = |on: usize, off: usize, a0: &Abs| -> bool {
+        let key = (on, off, a0.clone());
+        if let Some(&v) = skips.borrow().get(&key) {
+            return v;
+        }
+        let v = inactive_until(code, &index, on, off, a0, w64, &live);
+        skips.borrow_mut().insert(key, v);
+        v
+    };
     // One abstract state per (instruction, active): a fixpoint that joins what incoming paths
     // disagree on into unknowns (sound: the lifter evaluates an unknown bit at run time).
     let step_of = |k: usize, a: &Abs| -> Result<(Option<(usize, Act)>, IExit), Refuse> {
@@ -261,7 +282,7 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
                         let b = a.resolve(b);
                         let mut a0 = a.clone();
                         a0.assume(b, false);
-                        let safe = b == B::One || inactive_until(code, &index, on, off, &a0, w64, &live);
+                        let safe = b == B::One || skip(on, off, &a0);
                         match b {
                             B::One => (None, IExit::Goto(on, a.clone())),
                             B::Zero if safe => (None, IExit::Goto(off, a.clone())),
@@ -313,9 +334,11 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
     let mut s0 = Abs { act: Act::On, bits: BTreeMap::new(), scc: None, facts: BTreeMap::new(), mixed: Default::default() };
     normalise(&mut s0, live.get(0));
     state.insert((0, Act::On), s0);
-    let mut work = vec![(0usize, Act::On)];
+    // In program order: paths join before they are carried on (fewer visits than last-in
+    // first-out).
+    let mut work: std::collections::BTreeSet<(usize, Act)> = std::collections::BTreeSet::from([(0usize, Act::On)]);
     let mut rounds = 0usize;
-    while let Some(key) = work.pop() {
+    while let Some(key) = work.pop_first() {
         rounds += 1;
         if rounds > MAX_STATES * 20 {
             return Err(("per-thread states do not settle", 0));
@@ -339,11 +362,10 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
                 }
             };
             state.insert(kk, new);
-            if !work.contains(&kk) {
-                work.push(kk);
-            }
+            work.insert(kk);
         }
     }
+    let t_fix = t0.elapsed().as_secs_f64();
     let mut keys: Vec<(usize, Act)> = state.keys().copied().collect();
     keys.sort();
     let idx: HashMap<(usize, Act), usize> = keys.iter().enumerate().map(|(n, &k)| (k, n)).collect();
@@ -363,6 +385,7 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
         };
         step.push(Some((inst, IExit::Done(ex))));
     }
+    let t_steps = t0.elapsed().as_secs_f64();
     // Chains of single-successor, single-predecessor states become one node.
     let succ = |id: usize| -> Vec<usize> {
         match &step[id].as_ref().unwrap().1 {
@@ -396,11 +419,13 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
     for &h in &heads {
         let mut insts = Vec::new();
         let mut states = Vec::new();
+        let mut state_acts = Vec::new();
         let mut id = h;
         let exit = loop {
             let (inst, ex) = step[id].as_ref().unwrap();
             insts.extend(*inst);
             states.push(at[id].0);
+            state_acts.push(at[id].1.act);
             match ex {
                 IExit::Done(IExit2::Goto(t)) if !node_of.contains_key(t) => id = *t,
                 IExit::Done(IExit2::Goto(t)) => break Exit::Goto(node_of[t]),
@@ -410,7 +435,7 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
                 _ => break Exit::End,
             }
         };
-        nodes.push(GNode { insts, exit, act: at[h].1.act, states });
+        nodes.push(GNode { insts, exit, act: at[h].1.act, states, state_acts });
     }
     let e = node_of[&entry];
     if e != 0 {
@@ -442,6 +467,7 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
         }
     }
     // Where scc carries a lane bit rather than data.
+    let t_nodes = t0.elapsed().as_secs_f64();
     let mut lane_scc = std::collections::BTreeSet::new();
     let mut wave_scc = std::collections::BTreeSet::new();
     let mut mask_data = std::collections::BTreeSet::new();
@@ -453,7 +479,9 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
         // masks give masks; saveexec forms write exec; mask compares with 0 are lane tests).
         if matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopc) && !whole_wave(i) && !quad_helpers(i) {
             let base = n.trim_start_matches("s_").rsplit_once('_').map(|x| x.0).unwrap_or("");
-            let masky = matches!(base, "and" | "or" | "xor" | "andn2" | "orn2" | "andn1" | "orn1" | "nand" | "nor" | "xnor" | "mov" | "not" | "cselect" | "cmov" | "wqm" | "quadmask")
+            // An op narrower than the wave (b32 in wave64) reads a mask's half as data.
+            let width_ok = i.enc == Enc::Sopc || wide(i) == w64 || ssrc0(i) == SCC;
+            let masky = width_ok && matches!(base, "and" | "or" | "xor" | "andn2" | "orn2" | "andn1" | "orn1" | "nand" | "nor" | "xnor" | "mov" | "not" | "cselect" | "cmov" | "wqm" | "quadmask")
                 || n.contains("saveexec")
                 || n.contains("wrexec")
                 || i.enc == Enc::Sopc && (n.starts_with("s_cmp_lg_") || n.starts_with("s_cmp_eq_")) && (ssrc0(i) == 128 || ssrc1(i) == 128)
@@ -504,8 +532,13 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
     }
     // Each wave test's register comes from the nearest writers back from the test.
     let mut wave_votes = std::collections::BTreeSet::new();
-    for node in &nodes {
-        let Exit::Wave { cond, .. } = &node.exit else { continue };
+    // One search per (test, register), however many copies of the test the graph holds.
+    let tests: std::collections::BTreeSet<(usize, u32)> = nodes.iter().filter_map(|node| match &node.exit {
+        Exit::Wave { cond, .. } => Some((cond.at, cond.reg)),
+        _ => None,
+    }).collect();
+    for &(at, reg) in &tests {
+        let cond = Cond { reg, at };
         let mut seen = std::collections::HashSet::new();
         let mut work = vec![cond.at];
         while let Some(k) = work.pop() {
@@ -519,7 +552,17 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
             }
         }
     }
-    Ok(Graph { nodes, lane_scc, wave_scc, wave_any_at, wave_votes, mask_data })
+    if prof {
+        eprintln!(
+            "BUILD liveness+fixpoint {t_fix:.2} s ({rounds} visits, {} states, {} skip searches), steps {:.2} s, nodes {:.2} s, sets {:.2} s",
+            state.len(),
+            skips.borrow().len(),
+            t_steps - t_fix,
+            t_nodes - t_steps,
+            t0.elapsed().as_secs_f64() - t_nodes
+        );
+    }
+    Ok(Graph { nodes, lane_scc, wave_scc, wave_any_at, wave_votes, mask_data, skip_searches_cut: CUT.with(|c| c.replace(0)) })
 }
 
 enum IExit {
@@ -636,9 +679,17 @@ fn transfer(a: &mut Abs, i: &Inst, k: usize, w64: bool) -> Result<Option<Option<
             let (b0, b1) = (src(a, ssrc0(i)), src(a, ssrc1(i)));
             let is_mask_op = wide == w64 || ssrc0(i) == SCC;
             if quad_helpers(i) {
-                let old = a.get(EXEC).unwrap();
-                a.scc = Some(old);
-                return Ok(None);
+                if ssrc0(i) == EXEC {
+                    let old = a.get(EXEC).unwrap();
+                    a.scc = Some(old);
+                    return Ok(None);
+                }
+                // `s_wqm exec, s`: the thread is on where s has its bit (helpers aside).
+                let new = b0.unwrap_or(B::Var(kk, false));
+                a.renew(kk);
+                let new = if new == B::Top { B::Var(kk, false) } else { new };
+                a.scc = Some(new);
+                return Ok(set_exec(a, new));
             }
             if whole_wave(i) {
                 let old = a.get(EXEC).unwrap();
@@ -710,7 +761,11 @@ fn transfer(a: &mut Abs, i: &Inst, k: usize, w64: bool) -> Result<Option<Option<
                 }
                 None => {
                     wr_data(a, d, if dst_wide(i) { 2 } else { 1 });
-                    if !matches!(base, "mov" | "cselect" | "cmov") {
+                    // Only what writes scc (the guide: SOP2 but S_CSELECT, S_BFM, S_PACK, S_MUL_I32,
+                    // S_MUL_HI; SOP1 S_NOT, S_WQM, S_BCNT, S_QUADMASK, S_ABS) clears it.
+                    let sop2_keeps = matches!(base, "cselect" | "bfm" | "mul" | "mul_hi") || base.starts_with("pack");
+                    let sop1_sets = matches!(base, "not" | "wqm" | "bcnt0_i32" | "bcnt1_i32" | "quadmask" | "abs");
+                    if i.enc == Enc::Sop2 && !sop2_keeps || i.enc == Enc::Sop1 && sop1_sets {
                         a.scc = None;
                     }
                 }
@@ -893,7 +948,11 @@ fn inactive_until(code: &[Inst], index: &HashMap<u32, usize>, start: usize, goal
             continue;
         }
         steps += 1;
-        if steps > 4000 || st.act != Act::Off {
+        if steps > 4000 {
+            CUT.with(|c| c.set(c.get() + 1));
+            return false;
+        }
+        if st.act != Act::Off {
             return false;
         }
         if !seen.insert(k) {

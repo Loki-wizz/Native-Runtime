@@ -281,6 +281,7 @@ pub(crate) fn commit_on_card(size: usize, below_4g: bool) -> Option<usize> {
 /// `fresh`: the range is only reserved (nothing written yet, nothing to carry over).
 fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
     let (base, size) = (pool.base, pool.size);
+    crate::census::opening(base, size);
     let ty = upload_heap_type(dev);
     if ty != D3D12_HEAP_TYPE_GPU_UPLOAD {
         host::log!("mem: write-only pool: this adapter has no GPU upload heaps; upload heaps in PC memory");
@@ -365,6 +366,7 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
         for (off, b) in &blocks {
             unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (base + off) as *mut u8, b.len()) };
         }
+        crate::census::remade(base, size);
         STAYS_PC.hit();
         host::log!("mem: write-only pool: {why}; stays in PC memory at {base:#x}");
         return;
@@ -375,6 +377,7 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
     if !blocks.is_empty() {
         CARRIED.add(blocks.len() as u64);
     }
+    crate::census::remade(base, size);
     if ty == D3D12_HEAP_TYPE_GPU_UPLOAD { ON_CARD.hit() } else { ON_UPLOAD.hit() };
     host::log!(
         "mem: write-only pool {} MiB at {base:#x}: {} {} heaps end to end, {} blocks carried over",
