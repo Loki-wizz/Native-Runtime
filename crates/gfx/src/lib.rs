@@ -1441,9 +1441,24 @@ fn still_home(o: *mut c_void, what: &str) {
     if home.as_ref().is_some_and(|h| h.resource.as_raw() == real_of(o)) {
         return;
     }
-    host::log!("gfx: {what} of the resource at {at:#x} (its own card home), whose home there is now {}", home.map_or("none".to_string(), |h| format!("{:p} at offset {:#x}", h.resource.as_raw(), h.offset)));
+    let now = home.map_or("none".to_string(), |h| format!("{:p} at offset {:#x}", h.resource.as_raw(), h.offset));
+    // A gathering run (VICTORY_LISTEN=1, VICTORY_UNWRITTEN=continue or ok) counts it, logs it once
+    // per address with both resources, and goes on: the run is for everything after it too.
+    static GATHERING: OnceLock<bool> = OnceLock::new();
+    let gathering = *GATHERING.get_or_init(|| std::env::var("VICTORY_LISTEN").as_deref() == Ok("1") || matches!(std::env::var("VICTORY_UNWRITTEN").as_deref(), Ok("continue" | "ok")));
+    if gathering {
+        STALE_HOMES.hit();
+        static SEEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+        if SEEN.lock().unwrap().get_or_insert_with(Default::default).insert(at) {
+            host::log!("gfx: {what} of the resource at {at:#x} ({:p}, its own card home), whose home there is now {now} (gathering run: counted, the run goes on)", real_of(o));
+        }
+        return;
+    }
+    host::log!("gfx: {what} of the resource at {at:#x} ({:p}, its own card home), whose home there is now {now}", real_of(o));
     host::stop!("gfx: a resource used after another took its address's home (a barrier, view or copy that no longer reaches what the game's views read)");
 }
+
+static STALE_HOMES: host::Counter = host::Counter::new("gfx: barriers, views and copies of a resource after another took its address's home (gathering runs; a stop otherwise)");
 
 unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours();
