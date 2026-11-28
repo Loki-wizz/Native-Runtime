@@ -4491,6 +4491,9 @@ unsafe extern "system" fn queue_signal(this: *mut c_void, fence: *mut c_void, va
     let (q, f) = (this as usize, fence as usize);
     in_order(this, false, move || unsafe {
         let (v, r) = pc::<ID3D12CommandQueue>(q as *mut c_void);
+        if value == u64::MAX {
+            host::log!("gfx: the game signals a fence with all ones on a queue (callers {})", host::callers(6));
+        }
         let hr = (v.Signal)(r, real_of(f as *mut c_void), value);
         if hr.is_err() {
             host::log!("gfx: a queue signal failed {hr:?}");
@@ -4554,6 +4557,10 @@ unsafe extern "system" fn fence_value_cell(this: *mut c_void) -> *mut u64 {
                 let v = unsafe { fence.GetCompletedValue() };
                 at(v);
                 if v == u64::MAX {
+                    // The game takes this value as device removed and traps (gate5j: no Direct3D
+                    // message came with it), so say which it is: a removal, with the reason, or
+                    // a signal of all ones (reason Ok).
+                    host::log!("gfx: a fence the game reads (slot 12) completed at all ones: device removal reason {:?}", device().map(|d| unsafe { d.GetDeviceRemovedReason() }));
                     // ponytail: removal ends the watch; the game reads -1 and takes its removal path.
                     return;
                 }
@@ -4572,6 +4579,9 @@ struct Line([u64; 8]);
 unsafe extern "system" fn fence_signal(this: *mut c_void, value: u64) -> HRESULT {
     let _ours = crate::ours_at(50, "fence_signal");
     unsafe {
+        if value == u64::MAX {
+            host::log!("gfx: the game signals a fence with all ones directly (callers {})", host::callers(6));
+        }
         let (v, r) = pc::<ID3D12Fence>(this);
         (v.Signal)(r, value)
     }
