@@ -117,7 +117,9 @@ pub(crate) unsafe extern "system" fn list_copy_texture_region_85(this: *mut c_vo
     unsafe {
         let (d, s) = (real_location(dst), real_location(src));
         let (v, r) = pc::<List>(this);
-        (v.CopyTextureRegion)(r, &d, x, y, z, &s, bx);
+        if !crate::copy_unlike(&d, &s) {
+            (v.CopyTextureRegion)(r, &d, x, y, z, &s, bx);
+        }
         // The locations hold the real resources without a reference of their own.
         std::mem::forget(d);
         std::mem::forget(s);
@@ -130,6 +132,9 @@ pub(crate) unsafe extern "system" fn list_copy_resource_86(this: *mut c_void, ds
     WHOLE.hit();
     if pre(dst).parts.get().is_some() || pre(src).parts.get().is_some() {
         host::stop!("gfx: a whole-resource copy of a resource in parts");
+    }
+    if crate::resources_unlike(real_of(dst), real_of(src)) {
+        return;
     }
     unsafe {
         let (v, r) = pc::<List>(this);
