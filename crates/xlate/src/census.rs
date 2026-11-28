@@ -8,8 +8,9 @@
 //! - kind: `raw`, `typed:<fmt>` (`typed:desc`: the descriptor's), `struct` (stride in
 //!   the descriptor), `cbuf`, `tex1d` `tex2d` `tex3d` `cube` `tex1darr` `tex2darr` `msaa`
 //!   `msaaarr`, `bvh`, `smp`, or for `mem` the instruction class `smem`/`global`;
-//! - place: where the descriptor (for `mem`, the address) comes from: `root:<param>` (a
-//!   root view: built around a root address), `table:<param>:<byte>` / `table:<param>:dyn`
+//! - place (by root parameter slot, as the bind file numbers them): where the descriptor (for
+//!   `mem`, the address) comes from: `root:<param>` (a
+//!   root view: built around a root address), `table:<param>:<entry>` / `table:<param>:dyn`
 //!   (a heap pick, static or computed), `heap:<byte>` / `heap:dyn` (SM 6.6 heap),
 //!   `user:<param>` (root constants), `memory`, `code`, `const`, `lanes` (per lane);
 //! - access: `r`, `w`, `rw`, `atomic`;
@@ -208,7 +209,7 @@ fn lines(p: &Program, layout: &[RootParam], res: &Resources) -> Vec<String> {
             "use mem {class} {} {} {bytes} {} {:#x}",
             address_place(a, layout),
             access(i.name()),
-            computed(a, res),
+            computed(a, res, layout),
             i.machine.offset
         ));
     }
@@ -245,29 +246,33 @@ fn access(n: &str) -> &'static str {
 /// Bytes one access names from its constant offset, and what offset it computes.
 fn range(i: &Inst) -> (String, &'static str) {
     let n = i.name();
-    let width = width(n);
-    match &i.fields {
-        Fields::Buffer { offset, offen, idxen, soffset, .. } => {
-            let computed = if *offen || *idxen {
-                "vgpr"
-            } else if !is_zero(soffset) {
-                "sgpr"
-            } else {
-                "-"
-            };
-            (format!("{}..{}", offset, *offset as u32 + width), computed)
-        }
-        Fields::Smem { offset, soffset, .. } => {
-            let computed = if is_zero(soffset) { "-" } else { "sgpr" };
-            (format!("{}..{}", offset, *offset as i64 + width as i64), computed)
-        }
-        Fields::Flat { offset, .. } => (format!("{}..{}", offset, *offset as i64 + width as i64), "vgpr"),
-        _ => ("-".into(), "-"),
-    }
+    let width = width(n) as i64;
+    // a constant `soffset` (none, an inline constant or a literal) is part of the range
+    let (lo, computed) = match &i.fields {
+        Fields::Buffer { offset, offen, idxen, soffset, .. } => match constant(soffset) {
+            _ if *offen || *idxen => (*offset as i64 + constant(soffset).unwrap_or(0), "vgpr"),
+            Some(c) => (*offset as i64 + c, "-"),
+            None => (*offset as i64, "sgpr"),
+        },
+        Fields::Smem { offset, soffset, .. } => match constant(soffset) {
+            Some(c) => (*offset as i64 + c, "-"),
+            None => (*offset as i64, "sgpr"),
+        },
+        Fields::Flat { offset, addr, .. } => (*offset as i64, if addr.is_some() { "vgpr" } else { "-" }),
+        _ => return ("-".into(), "-"),
+    };
+    (format!("{lo}..{}", lo + width), computed)
 }
 
-fn is_zero(o: &Operand) -> bool {
-    matches!(o, Operand::Scalar { code: NULL, .. } | Operand::Const(128))
+/// The value of a constant operand: `null`, an inline integer or a literal.
+fn constant(o: &Operand) -> Option<i64> {
+    match o {
+        Operand::Scalar { code: NULL, .. } => Some(0),
+        Operand::Const(c @ 128..=192) => Some(*c as i64 - 128),
+        Operand::Const(c @ 193..=208) => Some(192 - *c as i64),
+        Operand::Literal(v) => Some(*v as i64),
+        _ => None,
+    }
 }
 
 /// Bytes moved by a memory instruction, from its name.
@@ -298,52 +303,51 @@ fn place(s: &Source, res: &Resources, layout: &[RootParam]) -> String {
             Some((_, a)) => descriptor_place(a, layout),
             None => "memory".into(),
         },
-        Source::Built { address, .. } => match address.param {
-            MEMORY => "memory".into(),
-            CODE => "code".into(),
-            p => format!("root:{p}"),
-        },
+        Source::Built { address, .. } => address_place(address, layout),
         Source::Constant(_) => "const".into(),
-        Source::Fetched { .. } => "lanes".into(),
         _ => "lanes".into(),
     }
 }
 
-/// Where a descriptor loaded from `a` sits.
+/// Where a descriptor loaded from `a` sits: a table's entry (32 bytes each), by root parameter
+/// slot as the bind file numbers them.
 fn descriptor_place(a: &Address, layout: &[RootParam]) -> String {
-    let at = |t: &str| if a.dynamic.is_some() { format!("{t}dyn") } else { format!("{t}{}", a.offset) };
+    let at = |t: String| if a.dynamic.is_some() { format!("{t}dyn") } else { format!("{t}{}", a.offset / 32) };
     match a.param {
         MEMORY => "memory".into(),
         CODE => "code".into(),
-        p => match layout.get(p).map(|r| r.root) {
-            Some(RootType::Table) => at(&format!("table:{p}:")),
-            Some(RootType::ResourceHeap) | Some(RootType::SamplerHeap) => at("heap:"),
-            Some(RootType::Descriptor) => at(&format!("rootmem:{p}:")),
-            Some(RootType::Constants) => format!("user:{p}"),
-            _ => format!("other:{p}"),
+        p => match layout.get(p) {
+            Some(r) if r.root == RootType::Table => at(format!("table:{}:", r.slot)),
+            Some(r) if matches!(r.root, RootType::ResourceHeap | RootType::SamplerHeap) => at("heap:".into()),
+            Some(r) if r.root == RootType::Descriptor => at(format!("rootmem:{}:", r.slot)),
+            Some(r) if r.root == RootType::Constants => format!("user:{}", r.slot),
+            Some(r) => format!("other:{}", r.slot),
+            None => format!("other:{p}"),
         },
     }
 }
 
+/// Where an address (a built descriptor's, or a scalar or global access's) points.
 fn address_place(a: &Address, layout: &[RootParam]) -> String {
     match a.param {
         MEMORY => "memory".into(),
         CODE => "code".into(),
-        p => match layout.get(p).map(|r| r.root) {
-            Some(RootType::Descriptor) => format!("root:{p}"),
-            Some(RootType::Table) => format!("table:{p}"),
-            Some(RootType::ResourceHeap) | Some(RootType::SamplerHeap) => "heap".into(),
-            Some(RootType::Constants) => format!("user:{p}"),
-            _ => format!("other:{p}"),
+        p => match layout.get(p) {
+            Some(r) if r.root == RootType::Descriptor => format!("root:{}", r.slot),
+            Some(r) if r.root == RootType::Table => format!("table:{}", r.slot),
+            Some(r) if matches!(r.root, RootType::ResourceHeap | RootType::SamplerHeap) => "heap".into(),
+            Some(r) if r.root == RootType::Constants => format!("user:{}", r.slot),
+            Some(r) => format!("other:{}", r.slot),
+            None => format!("other:{p}"),
         },
     }
 }
 
-fn computed(a: &Address, res: &Resources) -> String {
+fn computed(a: &Address, res: &Resources, layout: &[RootParam]) -> String {
     match a.dynamic {
         None => "-".into(),
         Some(v) => match res.params.iter().find(|x| x.0 == v) {
-            Some((_, p, d)) => format!("user:{p}:{d}"),
+            Some((_, p, d)) => format!("user:{}:{d}", layout.get(*p).map_or(*p, |r| r.slot as usize)),
             None => "data".into(),
         },
     }

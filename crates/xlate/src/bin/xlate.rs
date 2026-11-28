@@ -586,16 +586,19 @@ fn mesh_pairs(
     for (mk, (name, ms, mh)) in over {
         let mut row: std::collections::BTreeMap<String, usize> = Default::default();
         let (mut made, mut tried) = (0, 0);
-        let write = |pk: &str, r: Result<Fit, String>, v: &mut xlate::emit::validator::Validator, tsv: &mut String| -> String {
+        // (lane D) the view and table lines of each program (`xlate::census::contract`)
+        let ms_contract = xlate::census::contract(ms).unwrap_or_default();
+        let write = |pk: &str, pc: &[u8], r: Result<Fit, String>, v: &mut xlate::emit::validator::Validator, tsv: &mut String| -> String {
             let r = r.and_then(|mut f| {
                 if f.form == Form::Pack {
                     return Err(format!("needs the packed form with its pixel program ({} bytes cut)", f.fitted));
                 }
                 for (h, s) in [(&mut f.ms, "ms"), (&mut f.ps, "ps")] {
                     if let Some(h) = h {
+                        let contract = if s == "ms" { ms_contract.clone() } else { xlate::census::contract(pc).unwrap_or_default() };
                         v.validate(&mut h.dxil).map_err(|e| format!("{s} validator: {}", e.lines().next().unwrap_or("")))?;
                         std::fs::write(dir.join(format!("{mk}.{pk}.{s}.dxil")), &h.dxil).map_err(|e| e.to_string())?;
-                        std::fs::write(dir.join(format!("{mk}.{pk}.{s}.bind")), bind(h, &h.dxil)).map_err(|e| e.to_string())?;
+                        std::fs::write(dir.join(format!("{mk}.{pk}.{s}.bind")), bind(h, &h.dxil) + &contract).map_err(|e| e.to_string())?;
                     }
                 }
                 Ok(f)
@@ -616,7 +619,7 @@ fn mesh_pairs(
                 Some(cs) => {
                     for (pk, ps) in cs {
                         tried += 1;
-                        let form = write(pk, fit(ms, ps), &mut v, &mut tsv);
+                        let form = write(pk, ps, fit(ms, ps), &mut v, &mut tsv);
                         made += usize::from(form != "error");
                         *row.entry(form).or_default() += 1;
                     }
@@ -629,7 +632,7 @@ fn mesh_pairs(
         }
         if rec.alone.contains(mh) {
             tried += 1;
-            let form = write("none", fit_alone(ms), &mut v, &mut tsv);
+            let form = write("none", &[], fit_alone(ms), &mut v, &mut tsv);
             made += usize::from(form != "error");
             *row.entry(format!("{form} (no pixel program)")).or_default() += 1;
         }
@@ -645,7 +648,7 @@ fn mesh_pairs(
                 }
                 v.validate(&mut h.dxil).map_err(|e| format!("packed validator: {}", e.lines().next().unwrap_or("")))?;
                 std::fs::write(out.join("dxil").join(format!("{mk}.dxil")), &h.dxil).map_err(|e| e.to_string())?;
-                std::fs::write(out.join("dxil").join(format!("{mk}.bind")), bind(&h, &h.dxil)).map_err(|e| e.to_string())?;
+                std::fs::write(out.join("dxil").join(format!("{mk}.bind")), bind(&h, &h.dxil) + &ms_contract).map_err(|e| e.to_string())?;
                 Ok(b)
             });
             let form = match &r {

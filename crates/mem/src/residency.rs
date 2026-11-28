@@ -48,13 +48,19 @@ pub fn on_over_budget(name: &'static str, give: fn(u64) -> u64) {
 
 /// The budget loop's ask: card `used` against `budget`; the bytes given back.
 pub(crate) fn pressure(used: u64, budget: u64) -> u64 {
+    let givers = GIVERS.lock().unwrap().clone();
+    ask(&givers, used, budget)
+}
+
+/// `pressure` over the given givers. Nothing else happens over the budget: no eviction, no
+/// MakeResident, no stop (Windows itself demotes what is over, lowest priority first).
+pub(crate) fn ask(givers: &[(&'static str, fn(u64) -> u64)], used: u64, budget: u64) -> u64 {
     if used <= budget {
         return 0;
     }
-    let mut want = used - budget + MARGIN;
+    let mut want = (used - budget).saturating_add(MARGIN);
     let mut given = 0;
-    let givers = GIVERS.lock().unwrap().clone();
-    for (name, give) in givers {
+    for &(name, give) in givers {
         if want == 0 {
             break;
         }
