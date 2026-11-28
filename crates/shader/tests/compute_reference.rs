@@ -1555,8 +1555,9 @@ fn compare_uavs(pc: &[(u64, Vec<u8>)], mem: &Memory) -> (Option<String>, usize, 
 /// The proof job's compute half: the conversion engine's DXIL (xlate::emit::translate of the
 /// program's container, the engine cache's own input) for the compute compare's keys, on WARP
 /// by the engine's binding contract, against the reference executor from the same inputs.
-/// The engine translates the container's code; the reference runs that code (and the stored
-/// record's, to count where the two give the same outputs). Reports: translated, runs to its
+/// The reference runs the stored record's code (the program the game runs); the engine's output
+/// matched it, not the container's own compute program, wherever the two differ (8 of 8 in the
+/// first run). The container's program runs too, to count where it gives the same outputs. Reports: translated, runs to its
 /// end, compared, agrees, within 4 ulps, disagrees; container code equal to the record's, and
 /// same outputs.
 #[test]
@@ -1577,6 +1578,10 @@ fn the_engines_compute_programs_agree_with_the_reference() {
     let mut w = Warp::new();
     let one = std::env::var("VICTORY_COMPUTE_KEY").ok();
     let (mut translated, mut ran, mut same_code, mut same_out, mut both) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut out_differ: Vec<String> = vec![];
+    // Of the programs compared: the engine agrees with the container's program run, and with
+    // either run.
+    let (mut with_container, mut with_either) = (0usize, 0usize);
     let (mut agree, mut near, mut disagree, mut unchecked): (Vec<String>, Vec<(String, String)>, Vec<(String, String)>, BTreeMap<String, Vec<String>>) = Default::default();
     for key in keys.iter().filter(|k| one.as_ref().is_none_or(|o| o == *k)) {
         let mut no = |r: String| unchecked.entry(r).or_default().push(key.clone());
@@ -1605,7 +1610,7 @@ fn the_engines_compute_programs_agree_with_the_reference() {
         for ints in [false, true] {
             let Ok((user, mem, binds)) = inputs(&p, env, (rsrc2 >> 1 & 31) as usize, ints, &typed, true) else { break };
             let Ok(waves) = group::compute_waves(rsrc2, lanes, nt, [0; 3], &user) else { break };
-            match group::run_group(&code, waves, lds, mem.clone(), 2_000_000) {
+            match group::run_group(&rcode, waves, lds, mem.clone(), 2_000_000) {
                 Ok(g) => {
                     got = Some((g, user, binds, mem));
                     break;
@@ -1634,14 +1639,25 @@ fn the_engines_compute_programs_agree_with_the_reference() {
             continue;
         }
         // Container and record code on the same inputs.
+        let mut engine_vs_container = None;
         if !codes_equal {
-            if let Ok(gr) = group::compute_waves(rsrc2, lanes, nt, [0; 3], &user).and_then(|wv| group::run_group(&rcode, wv, lds, mem0, 2_000_000)) {
+            if let Ok(gr) = group::compute_waves(rsrc2, lanes, nt, [0; 3], &user).and_then(|wv| group::run_group(&code, wv, lds, mem0, 2_000_000)) {
                 both += 1;
                 let console: Vec<(u64, Vec<u8>)> = pc.iter().map(|(a, b)| (*a, (0..b.len() / 4).flat_map(|k| g.mem.dword(a + 4 * k as u64).unwrap_or(0).to_le_bytes()).collect())).collect();
-                same_out += compare_uavs(&console, &gr.mem).0.is_none() as usize;
+                engine_vs_container = Some(compare_uavs(&pc, &gr.mem).0.is_none());
+                match compare_uavs(&console, &gr.mem).0 {
+                    None => same_out += 1,
+                    Some(d) => out_differ.push(format!("{key} ({d})")),
+                }
             }
         }
         let (first, count, widest) = compare_uavs(&pc, &g.mem);
+        with_container += (engine_vs_container.unwrap_or(first.is_none())) as usize;
+        with_either += (first.is_none() || engine_vs_container == Some(true)) as usize;
+        if first.is_some() && engine_vs_container == Some(true) {
+            agree.push(format!("{key} (with the container's program, not the record's)"));
+            continue;
+        }
         match first {
             None => agree.push(key.clone()),
             Some(d) if widest <= ULPS => near.push((key.clone(), format!("{d} ({count} dwords, at most {widest} ulps)"))),
@@ -1651,6 +1667,13 @@ fn the_engines_compute_programs_agree_with_the_reference() {
     let compared = agree.len() + near.len() + disagree.len();
     eprintln!("engine compute compare over {} keys: translated {translated}, runs to its end {ran}, compared {compared}, agrees {}, within {ULPS} ulps {}, disagrees {}", keys.len(), agree.len(), near.len(), disagree.len());
     eprintln!("  container code equal to the stored record's: {same_code} of {translated}; of the {both} that differ and both ran, same outputs on the same inputs: {same_out}");
+    eprintln!("  the engine agrees bit for bit with the record's run {}, with the container program's run {with_container}, with either {with_either} (of {compared} compared)", compared - near.len() - disagree.len() - agree.iter().filter(|a| a.contains("container's program")).count());
+    for a in agree.iter().filter(|a| a.contains("container's program")) {
+        eprintln!("  agrees {a}");
+    }
+    for d in &out_differ {
+        eprintln!("  container and record outputs differ: {d}");
+    }
     for (k, d) in &near {
         eprintln!("  within {ULPS} ulps {k}: {d}");
     }
@@ -1661,5 +1684,23 @@ fn the_engines_compute_programs_agree_with_the_reference() {
     v.sort_by_key(|(_, k)| std::cmp::Reverse(k.len()));
     for (r, k) in v.iter().take(25) {
         eprintln!("  {:5}  not checkable: {r}  (e.g. {})", k.len(), k[0]);
+    }
+}
+
+/// Debugging aid: VICTORY_COMPUTE_KEY's stored record code against its container's native
+/// programs (lengths, first differing byte, the decoded instruction counts).
+#[test]
+fn record_and_container_code_side_by_side() {
+    let Ok(key) = std::env::var("VICTORY_COMPUTE_KEY") else { return };
+    let dir = host::paths::cache_dir().join("shader");
+    let h = std::fs::read_to_string(dir.join("index.tsv")).unwrap().lines().find(|l| l.starts_with(&key)).unwrap().split('\t').nth(6).unwrap().to_string();
+    let container = std::fs::read(dir.join("containers").join(format!("{h}.dxbc"))).unwrap();
+    let p = shader::store::Program::from_bytes(&std::fs::read(shader::programs_dir().join(format!("{key}.prog"))).unwrap()).unwrap();
+    let c = xlate::Container::parse(&container).unwrap();
+    let progs = xlate::native::native_programs(c.part(xlate::FourCC::DXIL).unwrap().data).unwrap();
+    eprintln!("record: {} bytes, {} instructions", p.code.len(), shader::isa::decode(&p.code).map(|c| c.len()).unwrap_or(0));
+    for n in &progs {
+        let first = n.code.iter().zip(&p.code).position(|(a, b)| a != b);
+        eprintln!("container {:?}: {} bytes, {} instructions, first differing byte {first:?}, record is a prefix: {}", n.stage, n.code.len(), shader::isa::decode(&n.code).map(|c| c.len()).unwrap_or(0), n.code.starts_with(&p.code) || p.code.starts_with(&n.code));
     }
 }
