@@ -1477,6 +1477,12 @@ pub fn emit(
     }
 
     let original = emit_program(c, native, p, st, io, res);
+    if native.wave64 && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+        match &original {
+            Ok((_, wave)) => eprintln!("WAVE64-FIRST wave {wave:?}"),
+            Err(e) => eprintln!("WAVE64-FIRST {e}"),
+        }
+    }
     // `VICTORY_WAVE_TWO_PER_LANE`: a console wave64 program that would take a retry form (level
     // 1), or also one whose first form exchanges (level 2), takes two console lanes per host
     // lane, if it can; never one that runs as two plain halves or needs no lane order at all
@@ -1784,13 +1790,7 @@ pub(super) fn two_per_lane_try(
             // lowered: where the wave-wide paths leave a join open, the console lanes' own paths
             // say which edge the lanes that read it came by; a sampler built inside an `execz`
             // skip, CS_AlphTransmissionPrefilterMip)
-            let res = match resource::track(p, &native.layout, native.stage, Some(&st)) {
-                Ok(res) => res,
-                Err(e) => structure::structure(p)
-                    .ok()
-                    .and_then(|own| resource::track(p, &native.layout, native.stage, Some(&own)).ok())
-                    .ok_or(e)?,
-            };
+            let res = track_own_paths(p, native, &st)?;
             if !res.waterfall.compares.is_empty() || !res.waterfall.reads.is_empty() {
                 return Err(ShaderError::Unsupported { offset: 0, what: "a waterfall loop with two console lanes per host lane" });
             }
@@ -1837,7 +1837,7 @@ fn widen(
     loop {
         let st = structure::structure_wide(p, &wide)?;
         let io = io::raise(p, native)?;
-        let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+        let res = track_own_paths(p, native, &st)?;
         lower::take_needs();
         let r = emit_program(c, native, p, &st, &io, &res);
         let needs = lower::take_needs();
@@ -1876,6 +1876,22 @@ fn widen(
             return r;
         }
         wide.extend(more);
+    }
+}
+
+/// Lane H: the resources of `p` lowered with branches taken wave-wide (`st`), and where those
+/// paths leave a descriptor open (a join's edge they cannot rule out, a per-lane copy they cannot
+/// show every reading lane ran), on the program's own paths: which descriptor a console lane
+/// reads does not depend on how its branches are lowered, and the lowering keeps EXEC's effect
+/// per lane (a sampler built inside an `execz` skip in CS_AlphTransmissionPrefilterMip, a
+/// waterfall's descriptor in ProjDecalResolve_Scalarized).
+fn track_own_paths(p: &ir::Program, native: &NativeProgram, st: &structure::Structured) -> Result<resource::Resources, ShaderError> {
+    match resource::track(p, &native.layout, native.stage, Some(st)) {
+        Ok(res) => Ok(res),
+        Err(e) => structure::structure(p)
+            .ok()
+            .and_then(|own| resource::track(p, &native.layout, native.stage, Some(&own)).ok())
+            .ok_or(e),
     }
 }
 
