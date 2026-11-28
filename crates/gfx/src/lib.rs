@@ -614,10 +614,15 @@ pub fn on_gpu_use(lo: u64, hi: u64, f: fn(GpuUse)) {
 }
 
 /// Every queue waits for `fence` to reach `value` at its next execute, before the game's lists
-/// (stream's uploads on its own queue). Nothing on the processor waits.
+/// (stream's texture uploads on its own queue). Nothing on the processor waits. A fence's
+/// values only grow, so each queue keeps one wait per fence, at the largest value asked.
 pub fn wait_before_next_submits(fence: &ID3D12Fence, value: u64) {
     for &q in QUEUES.lock().unwrap().iter() {
-        pre(q as *mut c_void).waits.lock().unwrap().push((fence.clone(), value));
+        let mut w = pre(q as *mut c_void).waits.lock().unwrap();
+        match w.iter_mut().find(|(f, _)| f == fence) {
+            Some((_, v)) => *v = (*v).max(value),
+            None => w.push((fence.clone(), value)),
+        }
     }
 }
 
@@ -1258,7 +1263,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     }
     // exe: X-416. Constants in the graphics heap stay at the game's offsets in its one home (lane
     // B): shaders address that buffer by view offset, so no ring place of their own.
-    let Some(home) = mem::home(addr) else {
+    let Some(home) = mem::home_for(addr, mem::Access::Read) else {
         host::log!("gfx: constant buffer at {addr:#x} ({bytes} bytes) has no home");
         host::stop!("gfx: a constant buffer at an address with no home");
     };
@@ -1302,6 +1307,11 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
             set_view_remainder(game, rem);
             return viewcache::srv(dev, real, Some(&raw_srv(first, n)), h);
         }
+        if let (Some(d), Some(t)) = (desc.as_ref(), (kind_of(res) == Some(Kind::Resource)).then(|| typed::<ID3D12Resource>(res))) {
+            if !view_fits(t, d.ViewDimension.0, false, pre(res).at.load(Relaxed)) {
+                return viewcache::srv(dev, std::ptr::null_mut(), Some(&D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format(d.Format), ..*d }), h);
+            }
+        }
         viewcache::srv(dev, real_of(res), desc.as_ref(), h)
     }
 }
@@ -1331,6 +1341,11 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
             let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
             set_view_remainder(game, rem);
             return viewcache::uav(dev, real, std::ptr::null_mut(), Some(&raw_uav(first, n)), h);
+        }
+        if let (Some(d), Some(t)) = (desc.as_ref(), (kind_of(res) == Some(Kind::Resource)).then(|| typed::<ID3D12Resource>(res))) {
+            if !view_fits(t, d.ViewDimension.0, true, pre(res).at.load(Relaxed)) {
+                return viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(d.Format), ..*d }), h);
+            }
         }
         viewcache::uav(dev, real_of(res), real_of(counter), desc.as_ref(), h)
     }
@@ -1904,13 +1919,13 @@ static NULL_TEXTURE_VIEWS: host::Counter = host::Counter::new("gfx: texture view
 
 /// The home of a view at a game address, given the description of what lies there (lane E is
 /// told first for the streaming window).
-fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64) -> AtHome {
+fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64, access: mem::Access) -> AtHome {
     if VIEWS_AT_LOGGED.fetch_add(1, Relaxed) < 16 {
         host::log!("gfx: view at {addr:#x}: resource dim {} {}x{}x{} format {} flags {:#x}", r.Dimension.0, r.Width, r.Height, r.DepthOrArraySize, r.Format.0, r.Flags.0);
     }
     if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         tell_gpu_use(GpuUse::Buffer { va: addr, len: r.Width });
-        return match mem::home(addr) {
+        return match mem::home_for(addr, access) {
             Some(h) => AtHome::Buffer(h),
             None => {
                 host::log!("gfx: a view at {addr:#x} ({} bytes) has no home", r.Width);
@@ -1930,11 +1945,11 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64) -> AtHome {
     // Outside the streaming window too (a texture the processor writes, console tiled): stream
     // makes the card texture and its home (agreed with lane E).
     if let Some(&(lo, hi, f)) = GPU_USE.get() {
-        if !(lo..hi).contains(&addr) && !in_texture(&mem::home(addr)) {
+        if !(lo..hi).contains(&addr) && !in_texture(&mem::home_for(addr, access)) {
             f(GpuUse::Texture { va: addr, desc: desc1 });
         }
     }
-    match mem::home(addr) {
+    match mem::home_for(addr, access) {
         Some(h) if h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == r.Dimension => AtHome::Texture(h.resource),
         h => {
             host::log!("gfx: a texture view at {addr:#x} (dim {} {}x{}x{} levels {} format {} layout {:#x}): home (offset, dim, contiguous) {:?}", r.Dimension.0, r.Width, r.Height, r.DepthOrArraySize, r.MipLevels, r.Format.0, r.Layout.0, h.map(|h| (h.offset, unsafe { h.resource.GetDesc() }.Dimension.0, h.contiguous)));
@@ -1990,7 +2005,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
     let (r, v) = unsafe { (*res, *view) };
     views::set_facts(game, srv_facts(Some(r), Some(&v)));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
-    match home_at(&r, addr) {
+    match home_at(&r, addr, mem::Access::Read) {
         AtHome::Buffer(home) => {
             let b = unsafe { v.Anonymous.Buffer };
             let elem = srv_elem(&v);
@@ -2020,7 +2035,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
     r.Flags.0 &= 0x5ff; // the console's 0x20000 (X-213) has no PC meaning
     views::set_facts(game, uav_facts(Some(r), Some(&v)));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
-    match home_at(&r, addr) {
+    match home_at(&r, addr, mem::Access::Write) {
         AtHome::Buffer(home) => {
             let b = unsafe { v.Anonymous.Buffer };
             if b.CounterOffsetInBytes != 0 {
@@ -3126,7 +3141,7 @@ fn card_address(addr: u64) -> u64 {
     if addr == 0 {
         return 0;
     }
-    match mem::home(addr) {
+    match mem::home_for(addr, mem::Access::Read) {
         Some(h) => h.gpu,
         None => {
             host::log!("gfx: a buffer bound at {addr:#x} has no home");
@@ -3678,11 +3693,11 @@ unsafe extern "system" fn list_graphics_table(this: *mut c_void, root: u32, h: u
 }
 
 /// A root constant buffer's address: its home's card address (the parameter is a raw root SRV).
-fn root_view_address(addr: u64) -> u64 {
+fn root_view_address(addr: u64, access: mem::Access) -> u64 {
     if addr == 0 {
         return 0;
     }
-    let Some(home) = mem::home(addr) else {
+    let Some(home) = mem::home_for(addr, access) else {
         host::log!("gfx: root constant buffer at {addr:#x} has no home");
         host::stop!("gfx: a root constant buffer at an address with no home");
     };
@@ -3698,28 +3713,28 @@ unsafe extern "system" fn list_compute_root_srv(this: *mut c_void, root: u32, ad
     let _ours = crate::ours();
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetComputeRootShaderResourceView)(r, root, root_view_address(addr))
+        (v.SetComputeRootShaderResourceView)(r, root, root_view_address(addr, mem::Access::Read))
     }
 }
 unsafe extern "system" fn list_graphics_root_srv(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetGraphicsRootShaderResourceView)(r, root, root_view_address(addr))
+        (v.SetGraphicsRootShaderResourceView)(r, root, root_view_address(addr, mem::Access::Read))
     }
 }
 unsafe extern "system" fn list_compute_root_uav(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetComputeRootUnorderedAccessView)(r, root, root_view_address(addr))
+        (v.SetComputeRootUnorderedAccessView)(r, root, root_view_address(addr, mem::Access::Write))
     }
 }
 unsafe extern "system" fn list_graphics_root_uav(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetGraphicsRootUnorderedAccessView)(r, root, root_view_address(addr))
+        (v.SetGraphicsRootUnorderedAccessView)(r, root, root_view_address(addr, mem::Access::Write))
     }
 }
 /// Slots 41/42, SetCompute/GraphicsRootConstantBufferView(root, address): raw root SRVs (roots.rs).
@@ -3727,14 +3742,14 @@ unsafe extern "system" fn list_compute_root_cbv(this: *mut c_void, root: u32, ad
     let _ours = crate::ours();
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetComputeRootShaderResourceView)(r, root, root_view_address(addr))
+        (v.SetComputeRootShaderResourceView)(r, root, root_view_address(addr, mem::Access::Read))
     }
 }
 unsafe extern "system" fn list_graphics_root_cbv(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetGraphicsRootShaderResourceView)(r, root, root_view_address(addr))
+        (v.SetGraphicsRootShaderResourceView)(r, root, root_view_address(addr, mem::Access::Read))
     }
 }
 
