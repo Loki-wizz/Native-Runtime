@@ -122,10 +122,11 @@ pub(crate) unsafe extern "system" fn handle_open(_this: usize, out: *mut usize) 
 }
 pub(crate) unsafe extern "system" fn handle_close(_this: usize, _h: usize) {}
 
-// 1b339674 slot 3 (user handle, out handle): a failure stops the game (its error path does not
-// return); a handle of ours (exe: read by lane B, to be validated (B-11)).
-pub(crate) unsafe extern "system" fn user_handle(_this: usize, _user: usize, out: *mut usize) -> i32 {
-    put(out, &DEFERRAL as *const u8 as usize)
+// 1b339674 slot 3 (user, URI): a launch of a URI. Nothing launches URIs for the game here (no
+// store, browser or console app); not supported, and the game goes on (the old layer's answer,
+// called once on its way into the world). The second argument is the game's text, never written.
+pub(crate) unsafe extern "system" fn launch_uri(_this: usize, _user: usize, _uri: *const i8) -> i32 {
+    E_NOT_SUPPORTED
 }
 
 /// XSystemAnalyticsInfo: OS version, hosting OS version (each four u16: major, minor, build,
@@ -155,23 +156,60 @@ pub(crate) unsafe extern "system" fn analytics_info(_this: usize, out: *mut Anal
     out
 }
 
-// 22e672d7 slot 5 (user, 252-byte status): the game keeps only whether it succeeded; nothing is
-// broadcasting or capturing (exe: read by lane B, to be validated (B-11)).
-pub(crate) unsafe extern "system" fn capture_status(_this: usize, _user: usize, _status: *mut u8) -> i32 {
-    S_OK
+// 22e672d7 slot 5 (user, result): XAppCapture's screenshot. None is taken: not supported (the
+// old layer's answer); the result is left as the game gave it.
+pub(crate) unsafe extern "system" fn take_screenshot(_this: usize, _user: usize, _result: *mut u8) -> i32 {
+    E_NOT_SUPPORTED
 }
 
 const E_NOT_SUPPORTED: i32 = 0x8007_0032u32 as i32;
-// eaf669df slots 7, 8, 17, 18, 19: the console's package service, which a PC install has none of.
-// The begins (7, 17) fail and the game takes its own logged failure path; their results are then
-// never asked for (exe: read by lane B, to be validated (B-11)).
-pub(crate) unsafe extern "system" fn package_service(_this: usize) -> i32 {
-    E_NOT_SUPPORTED
+// eaf669df: XGameUI. Slots 7 and 8, the player profile card (block, user, xuid) and its result:
+// nothing to show, done. Slots 17, 18 and 19, text entry (block, title, description, default
+// text, input scope, most characters) with its result size and result: no keyboard comes up on
+// a PC, so it ends cancelled (E_ABORT), which the game takes as the player backing out and goes
+// on; any other failure it treats as an error. (Shapes: B-11 §4; the old layer's reading.)
+static PROFILE: u8 = 0;
+static TEXT: u8 = 0;
+const E_ABORT: i32 = 0x8000_4004u32 as i32;
+pub(crate) unsafe extern "system" fn profile_card_async(_this: usize, block: *mut Block, _user: usize, _xuid: u64) -> i32 {
+    asyncs::finish(block, &PROFILE, S_OK, Vec::new())
+}
+pub(crate) unsafe extern "system" fn profile_card_result(_this: usize, block: *mut Block) -> i32 {
+    asyncs::take(block, &PROFILE, &mut [])
+}
+pub(crate) unsafe extern "system" fn text_entry_async(_this: usize, block: *mut Block, _title: *const i8, _description: *const i8, _default: *const i8, _scope: u32, _most: u32) -> i32 {
+    asyncs::finish(block, &TEXT, E_ABORT, Vec::new())
+}
+pub(crate) unsafe extern "system" fn text_entry_size(_this: usize, block: *mut Block, out: *mut u32) -> i32 {
+    match asyncs::get_status(0, block, false) {
+        S_OK => put(out, 0u32),
+        hr => hr,
+    }
+}
+pub(crate) unsafe extern "system" fn text_entry_result(_this: usize, block: *mut Block, _size: u32, _buf: *mut i8, _used: *mut u32) -> i32 {
+    asyncs::take(block, &TEXT, &mut [])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_ends_shown_or_cancelled_and_launches_nothing() {
+        unsafe {
+            let b = Box::leak(Box::new(Block { queue: 0, context: std::ptr::null_mut(), callback: None, internal: [0; 4] }));
+            assert_eq!(profile_card_async(0, b, 0, 7), S_OK);
+            assert_eq!(profile_card_result(0, b), S_OK, "the profile card is done");
+            let t = Box::leak(Box::new(Block { queue: 0, context: std::ptr::null_mut(), callback: None, internal: [0; 4] }));
+            assert_eq!(text_entry_async(0, t, std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, 0x400), S_OK);
+            let mut n = 9u32;
+            assert_eq!(text_entry_size(0, t, &mut n), E_ABORT, "text entry ends cancelled");
+            assert_eq!(text_entry_result(0, t, 0, std::ptr::null_mut(), std::ptr::null_mut()), E_ABORT);
+            // The URI is the game's text: read-only memory stays unwritten.
+            assert_eq!(launch_uri(0, 0, c"https://example".as_ptr()), E_NOT_SUPPORTED);
+            assert_eq!(take_screenshot(0, 0, std::ptr::null_mut()), E_NOT_SUPPORTED);
+        }
+    }
 
     #[test]
     fn small_answers() {

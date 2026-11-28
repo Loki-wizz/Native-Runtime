@@ -158,6 +158,45 @@ static HOOKS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 pub(crate) static GROWTH: host::Counter = host::Counter::new("mem: table growth");
 static REGIONS: host::Counter = host::Counter::new("mem: regions made");
 static GONE_UNSEEN: host::Counter = host::Counter::new("mem: regions the game released with its own VirtualFree");
+static FREED: host::Counter = host::Counter::new("mem: game VirtualFree calls over memory of ours (regions and homes forgotten at once)");
+static FREED_HOMES: host::Counter = host::Counter::new("mem: homes and opened heaps forgotten at a game VirtualFree");
+
+/// The game's own `VirtualFree(addr, size, kind)`, before host passes it to Windows (the address
+/// can come back at once): what mem holds there goes now, not when a new region lands on it.
+/// A release (0x8000) forgets the regions in the range (size 0: the region at `addr`) and every
+/// home over it; a decommit (0x4000) forgets the homes over the range (the bytes are gone), the
+/// region stays. Placeholder splits and joins (0x1, 0x2) change nothing of ours.
+pub fn freed(addr: usize, size: usize, kind: u32) {
+    const COALESCE: u32 = 0x1;
+    const PRESERVE: u32 = 0x2;
+    const DECOMMIT: u32 = 0x4000;
+    const RELEASE: u32 = 0x8000;
+    if kind & (COALESCE | PRESERVE) != 0 || addr == 0 {
+        return;
+    }
+    if kind & (RELEASE | DECOMMIT) == 0 {
+        return;
+    }
+    // The state lock and the homes' locks are taken one after the other, never nested (the
+    // homes' lookups take the state lock under theirs).
+    let (len, regions_gone) = {
+        let mut s = state();
+        let len = match (kind & RELEASE != 0, size) {
+            (true, 0) => s.regions.iter().filter(|r| r.base == addr).map(|r| r.size).max().unwrap_or(0),
+            _ => size,
+        };
+        let before = s.regions.len();
+        if kind & RELEASE != 0 && len != 0 {
+            s.regions.retain(|o| o.base + o.size <= addr || o.base >= addr + len);
+        }
+        (len, before - s.regions.len())
+    };
+    if len == 0 || (regions_gone == 0 && !homes::any_over(addr, len)) {
+        return;
+    }
+    FREED.hit();
+    FREED_HOMES.add(homes::forget_range(addr, len) as u64);
+}
 static PAGE_SIZE_ASKED: host::Counter = host::Counter::new("mem: commits asked on large or 64 KiB pages, served on 4 KiB pages");
 static MAP_CALLS: host::Counter = host::Counter::new("mem: XMemMapPhysicalPages calls");
 static SHOWN_ON_CARD: host::Counter = host::Counter::new("mem: pages mapped into card ranges, their bytes copied in");
@@ -615,9 +654,9 @@ pub fn exports() -> host::Exports {
     &EXPORTS
 }
 
-/// What mem knows of `va`, for host's diag probes: its region, the page shown there, and in the
+/// What mem knows of `va` (host's diag probes, other crates' logs): its region, the page shown there, and in the
 /// shared streaming window the tile's book (views mapping it, the page they map).
-fn describe(va: usize) -> String {
+pub fn describe(va: usize) -> String {
     let region = region_at(va).map_or("in no region of ours".to_string(), |r| format!("{} at {:#x} ({} KiB, {:?})", r.what, r.base, r.size >> 10, r.home));
     let page = page_at(va).map_or("no page mapped".to_string(), |(sec, off)| {
         let pool = streaming::pool_windows().filter(|w| w.section == sec).map_or(String::new(), |_| format!(", pool page {}", off / PAGE as u64));
