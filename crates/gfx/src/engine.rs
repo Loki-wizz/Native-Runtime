@@ -692,12 +692,41 @@ mod tests {
 // (the PC list holds the engine root signature of the pipeline that draws): they are kept per
 // list, and every draw writes them into its pipeline's layout.
 
+static PARAMS_PAST_64: host::Counter = host::Counter::new("gfx: title root arguments at a parameter past 63 (a root signature has at most 64: dropped)");
+
+/// Values by title root parameter (a root signature has at most 64), with the set ones' bits.
+struct Params {
+    set: u64,
+    v: [u64; 64],
+}
+impl Default for Params {
+    fn default() -> Self {
+        Params { set: 0, v: [0; 64] }
+    }
+}
+
+fn set(m: &mut Params, param: u32, v: u64) {
+    if param >= 64 {
+        PARAMS_PAST_64.hit();
+        return;
+    }
+    m.set |= 1 << param;
+    m.v[param as usize] = v;
+}
+
+fn get(m: &Params, param: u32) -> Option<u64> {
+    (param < 64 && m.set >> param & 1 != 0).then(|| m.v[param as usize])
+}
+
 /// A list's title root arguments (graphics).
 #[derive(Default)]
 pub(crate) struct ListState {
-    tables: HashMap<u32, u64>,
-    consts: HashMap<u32, Vec<u32>>,
-    views: HashMap<u32, u64>,
+    /// By title root parameter (a root signature has at most 64): set bits, then the values.
+    tables: Params,
+    consts: Vec<Vec<u32>>,
+    views: Params,
+    /// The last draw's user data, its buffers kept for the next (`before_draw`).
+    pub user_buf: Vec<(u32, Vec<u32>)>,
     /// The engine root signature on the PC list now (its pointer; 0: none).
     root: usize,
     /// The dispatch part's first group in x (UserKind::GroupBase).
@@ -714,17 +743,23 @@ pub(crate) struct ListState {
 
 impl ListState {
     pub(crate) fn reset(&mut self) {
-        *self = ListState::default();
+        let (mut consts, user_buf) = (std::mem::take(&mut self.consts), std::mem::take(&mut self.user_buf));
+        consts.iter_mut().for_each(Vec::clear);
+        *self = ListState { consts, user_buf, ..ListState::default() };
     }
     pub(crate) fn table(&mut self, param: u32, h: u64) {
-        self.tables.insert(param, h);
+        set(&mut self.tables, param, h);
     }
     /// The game handle of the table the title bound at root parameter `param`.
     pub(crate) fn table_of(&self, param: u32) -> Option<u64> {
-        self.tables.get(&param).copied()
+        get(&self.tables, param)
     }
     pub(crate) fn constants(&mut self, param: u32, n: u32, src: *const u32, off: u32) {
-        let v = self.consts.entry(param).or_default();
+        let p = param as usize;
+        if self.consts.len() <= p {
+            self.consts.resize_with(p + 1, Vec::new);
+        }
+        let v = &mut self.consts[p];
         let end = (off + n) as usize;
         if v.len() < end {
             v.resize(end, 0);
@@ -732,13 +767,11 @@ impl ListState {
         v[off as usize..end].copy_from_slice(unsafe { std::slice::from_raw_parts(src, n as usize) });
     }
     pub(crate) fn view(&mut self, param: u32, addr: u64) {
-        self.views.insert(param, addr);
+        set(&mut self.views, param, addr);
     }
     /// The census: each root view the title bound, its game address and first four words.
     pub(crate) fn views_text(&self) -> String {
-        let mut v: Vec<_> = self.views.iter().collect();
-        v.sort();
-        v.iter().map(|&(&p, &a)| {
+        (0..64u32).filter_map(|p| get(&self.views, p).map(|a| (p, a))).map(|(p, a)| {
             let words = if crate::readable(a as usize, 16) { format!(" {:?}", unsafe { std::ptr::read_unaligned(a as *const [f32; 4]) }) } else { String::new() };
             format!("root {p} at {a:#x}{words}")
         }).collect::<Vec<_>>().join(", ")
@@ -782,16 +815,21 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
         st.root = root.as_raw() as usize;
         root.clone()
     });
-    let user = layout.user.iter().map(|(param, users, n)| {
-        let mut vals = vec![0u32; *n as usize];
+    let mut bufs = std::mem::take(&mut st.user_buf);
+    bufs.resize_with(layout.user.len(), Default::default);
+    let mut user = bufs;
+    for ((param, users, n), (p, vals)) in layout.user.iter().zip(user.iter_mut()) {
+        *p = *param;
+        vals.clear();
+        vals.resize(*n as usize, 0);
         for u in users {
-            let table = || st.tables.get(&(u.param as u32)).copied().or_else(|| {
+            let table = || get(&st.tables, u.param as u32).or_else(|| {
                 TABLES_UNSET.hit();
                 None
             });
             let v = match u.kind {
                 UserKind::Table => table().map_or(0, table_value),
-                UserKind::Constants => st.consts.get(&(u.param as u32)).and_then(|c| c.get(u.in_param as usize)).copied().unwrap_or(0),
+                UserKind::Constants => st.consts.get(u.param as usize).and_then(|c| c.get(u.in_param as usize)).copied().unwrap_or(0),
                 UserKind::GroupBase => st.group_base,
                 UserKind::QuadMask { high } => if high { (st.quad_mask >> 32) as u32 } else { st.quad_mask as u32 },
                 UserKind::Fp16Targets => st.fp16,
@@ -809,10 +847,9 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
                 *x = v;
             }
         }
-        (*param, vals)
-    }).collect();
-    let views = layout.views.iter().filter_map(|&(gp, kind, i)| match st.views.get(&(gp as u32)) {
-        Some(&a) => Some((i, kind, a)),
+    }
+    let views = layout.views.iter().filter_map(|&(gp, kind, i)| match get(&st.views, gp as u32) {
+        Some(a) => Some((i, kind, a)),
         None => {
             VIEWS_UNSET.hit();
             None
