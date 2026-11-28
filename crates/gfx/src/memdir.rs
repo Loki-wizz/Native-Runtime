@@ -251,6 +251,20 @@ pub(crate) fn rt_table() -> u64 {
     RT_TABLE.load(Relaxed)
 }
 
+/// (lane F) The registry a tracing program reads before rt made one: its count 0, so every
+/// lookup finds nothing and no ray is traced. A root SRV has no bounds and an unset one is
+/// whatever the card reads at address 0 (a page fault, the device removed); this is what t249
+/// names until the first build. 64 KiB of zeros: the lookup reads bytes 0-40.
+pub(crate) fn empty_rt_table() -> Option<u64> {
+    // Kept for the run (the resource is never released).
+    static EMPTY: OnceLock<Option<u64>> = OnceLock::new();
+    *EMPTY.get_or_init(|| empty_registry(&crate::device()?).map(|(r, va)| (std::mem::forget(r), va).1))
+}
+
+pub(crate) fn empty_registry(dev: &ID3D12Device) -> Option<(ID3D12Resource, u64)> {
+    buffer(dev, 1 << 16, false).map(|(r, _, va)| (r, va))
+}
+
 /// At a bind of a program reading title memory: (directory address, faults address, view
 /// count), the faults since the last frame turned into pages first.
 pub(crate) fn bind() -> Option<(u64, u64, u32)> {

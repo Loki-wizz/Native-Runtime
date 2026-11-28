@@ -1082,7 +1082,7 @@ impl ListState {
 
 static MEMORY_UNMADE: host::Counter = host::Counter::new("gfx: title-memory binds with no directory (it could not be made: the program reads zeros)");
 static VIEWS_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a root view the title had not bound (the sink buffer, limit 0: the program reads 0 there)");
-static RT_TABLE_UNSET: host::Counter = host::Counter::new("gfx: engine draws that trace with no ray-tracing registry yet (t249 left unset)");
+static RT_TABLE_UNSET: host::Counter = host::Counter::new("gfx: engine draws that trace with no ray-tracing registry yet (t249 the empty one: no ray traced)");
 static TABLES_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a user-data table the title had not bound (0 given)");
 static SAMPLER_TABLES: host::Counter = host::Counter::new("gfx: engine user-data sampler tables");
 
@@ -1179,7 +1179,7 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
     let rt = layout.rt.and_then(|i| match crate::memdir::rt_table() {
         0 => {
             RT_TABLE_UNSET.hit();
-            None
+            crate::memdir::empty_rt_table().map(|va| (i, va))
         }
         va => Some((i, va)),
     });
