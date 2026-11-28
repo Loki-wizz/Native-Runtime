@@ -124,14 +124,29 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
     let mut keep = Vec::new();
     let mut lacks = Vec::new();
     let mut all = Vec::new();
-    for (off, stage) in STAGES {
-        let (p, len) = (word(&s, off + 8) as usize, word(&s, off + 16) as usize);
-        if p == 0 || len == 0 {
-            continue;
+    // Lane D: the stages are picked together (a container can stand for several compiled
+    // variants): the vertex one by the input layout's (slot, byte offset, format) per element
+    // (+0x260: {type, pointer, count}; D3D12_INPUT_ELEMENT_DESC), the others by sharing a
+    // console pipeline record with it.
+    let mut elems = Vec::new();
+    if s.len() >= 0x274 {
+        let (p, count) = (word(&s, 0x268) as usize, u32::from_le_bytes(s[0x270..0x274].try_into().unwrap()) as usize);
+        for k in 0..if p == 0 { 0 } else { count } {
+            let e = unsafe { std::slice::from_raw_parts((p + k * 32) as *const u8, 32) };
+            let u = |o: usize| u32::from_le_bytes(e[o..o + 4].try_into().unwrap());
+            elems.push((u(16), u(20), u(12)));
         }
-        let c = unsafe { std::slice::from_raw_parts(p as *const u8, len) };
+    }
+    let present: Vec<(usize, &'static str, &[u8])> = STAGES.iter().filter_map(|&(off, stage)| {
+        let (p, len) = (word(&s, off + 8) as usize, word(&s, off + 16) as usize);
+        (p != 0 && len != 0).then(|| (off, stage, unsafe { std::slice::from_raw_parts(p as *const u8, len) }))
+    }).collect();
+    cache_matches_constants();
+    let keys = shader::cache::pipeline_keys(&present.iter().map(|x| x.2).collect::<Vec<_>>(), &elems);
+    for (&(off, stage, c), key) in present.iter().zip(keys) {
+        let len = c.len();
         all.push((stage, digest(c), len, c));
-        match converted(c) {
+        match key.and_then(|k| shader::cache::dxil_by_key(&k)) {
             Some(dxil) => {
                 s[off + 8..off + 16].copy_from_slice(&(dxil.as_ptr() as u64).to_le_bytes());
                 s[off + 16..off + 24].copy_from_slice(&(dxil.len() as u64).to_le_bytes());
