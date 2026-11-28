@@ -127,6 +127,13 @@ pub fn unwritten(what: &str, name: &str) -> *const c_void {
     bind::make_thunk(what, name, 0, 0) as *const c_void
 }
 
+/// Bind every import of `name` from the game's own DLL `dll` to `wrapper` instead, and store
+/// the real export's address in `real` when it is bound (forwards followed). Registered before
+/// `run`; the DLL stays the game's (its other exports bind as before).
+pub fn wrap_game_export(dll: &str, name: &str, wrapper: usize, real: &'static std::sync::atomic::AtomicUsize) {
+    bind::wrap_game_export(dll, name, wrapper, real)
+}
+
 /// An export of the game's exe (by name, or "#ordinal"), once host has mapped it; None
 /// before. For example the exe's allocation hook table, `__XMemAllocationHooks__`.
 pub fn exe_export(name: &str) -> Option<usize> {

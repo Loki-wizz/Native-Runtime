@@ -432,8 +432,14 @@ fn show_paths(code: &[Inst], l: u32, at: usize) {
 
 /// Structure a program and check it on synthetic lanes: Ok(seeds compared) or why not.
 pub fn check(code: &[Inst], w64: bool, seeds: u32) -> Result<(super::Structured, u32), String> {
+    check_with(code, w64, seeds, std::collections::HashSet::new())
+}
+
+/// The same, with the thread's activity decided at run time at the instructions in `merge`
+/// from the start (lane G: NGG barriers, so every thread meets each at one place in the tree).
+pub fn check_with(code: &[Inst], w64: bool, seeds: u32, merge: std::collections::HashSet<usize>) -> Result<(super::Structured, u32), String> {
     let lanes = if w64 { 64 } else { 32 };
-    let st = structured(code, w64)?;
+    let st = structured_with(code, w64, merge)?;
     let mut cache: Option<(u64, Vec<(Trace, Ending)>)> = None;
     let n = compare(code, lanes, seeds, |l, seed, cap| {
         if cache.as_ref().is_none_or(|c| c.0 != seed) {
@@ -446,9 +452,12 @@ pub fn check(code: &[Inst], w64: bool, seeds: u32) -> Result<(super::Structured,
 
 /// The structured form alone (no check).
 pub fn structured(code: &[Inst], w64: bool) -> Result<super::Structured, String> {
+    structured_with(code, w64, std::collections::HashSet::new())
+}
+
+pub fn structured_with(code: &[Inst], w64: bool, mut merge: std::collections::HashSet<usize>) -> Result<super::Structured, String> {
     // Where keeping active and inactive threads apart makes a cycle with two entries, decide
     // activity at run time there instead (predicated), until the graph is reducible.
-    let mut merge = std::collections::HashSet::new();
     let mut rounds = 0;
     let st = loop {
         rounds += 1;

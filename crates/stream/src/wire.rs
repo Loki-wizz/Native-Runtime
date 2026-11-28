@@ -219,14 +219,29 @@ static GATHERED: host::Counter = host::Counter::new("stream: sends whose pages a
 
 static XG_UNMATCHED: host::Counter = host::Counter::new("xg: copies into an address with no processor-written card texture (written before its view, or another address than the view's)");
 
-/// The XG computer wrote subresources `subs` of the texture at `base` (its +0x40 copy): a
-/// card texture there is converted again.
-pub fn xg_wrote(base: u64, subs: &[u32]) {
-    let mut g = LIVE.lock().unwrap();
-    let rewritten = live(&mut g).and_then(|l| l.card.as_mut()).is_some_and(|c| c.rewrite(base, subs));
-    if !rewritten {
+/// The XG computer copied linear rows (`pitch` bytes apart, `plane` a plane of a volume) into
+/// subresource `sub` of the texture at `base` (its +0x40 copy): a card texture of ours there
+/// takes them as they are, with no console layout on the way; converted outside the lock.
+/// False when there is none (the console bytes the copy also wrote are converted at its view).
+///
+/// # Safety
+/// `src` holds every row of that level at those pitches, for the length of the call.
+pub unsafe fn xg_rows(base: u64, sub: u32, src: *const u8, pitch: usize, plane: usize) -> bool {
+    let job = {
+        let mut g = LIVE.lock().unwrap();
+        live(&mut g).and_then(|l| l.card.as_mut()).and_then(|c| c.begin_rows(base, sub))
+    };
+    let Some(mut job) = job else {
         XG_UNMATCHED.hit();
+        return false;
+    };
+    // SAFETY: the caller vouches for `src`.
+    unsafe { job.fill_rows(src, pitch, plane) };
+    let mut g = LIVE.lock().unwrap();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        c.finish_rows(job);
     }
+    true
 }
 
 /// The processor maps the texture at game address `va` (X-478): its console bytes are where the
@@ -245,12 +260,42 @@ fn texture_mapped(va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D12Res
     }
 }
 
-/// Once a frame (gfx, after a present; None) and at a texture's unmap (its address): mapped
-/// textures whose bytes changed are converted.
+/// Once a frame (gfx, after a present; None: released ones dropped, nothing converted) and at a
+/// texture's unmap (its address: converted).
 fn mapped_frame(only: Option<u64>) {
     let mut g = LIVE.lock().unwrap();
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
-        c.mapped_frame(only);
+        c.mapped_frame(only, &crate::bink::is_plane);
+    }
+}
+
+/// Bink decoded a frame into the planes at processor addresses `planes`: their textures are
+/// converted, the lock held only to make the uploads and record the copies.
+pub fn bink_decoded(planes: &[u64]) {
+    let jobs = {
+        let mut g = LIVE.lock().unwrap();
+        match live(&mut g).and_then(|l| l.card.as_mut()) {
+            Some(c) => c.begin_planes(planes),
+            None => return,
+        }
+    };
+    if jobs.is_empty() {
+        return;
+    }
+    let filled: Vec<Job> = jobs
+        .into_iter()
+        .map(|(mut j, at, len)| {
+            // SAFETY: checked readable at begin; the game's own plane, written by Bink before
+            // the decode call returned.
+            j.fill(unsafe { std::slice::from_raw_parts(at as *const u8, len) });
+            j
+        })
+        .collect();
+    let mut g = LIVE.lock().unwrap();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        for j in filled {
+            c.finish_whole(j);
+        }
     }
 }
 
