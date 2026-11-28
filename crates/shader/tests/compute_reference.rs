@@ -180,7 +180,7 @@ fn run_set(stage: &str) {
     let mut with_ints = 0usize;
     // RSRC2 census: [TIDIG_COMP_CNT below the group's dimensions, LDS size disagreeing with
     // the code's use of LDS, programs looked at, with LDS, with a group of 2 or 3 dimensions].
-    let mut census = [0usize; 5];
+    let mut census = [0usize; 6];
     let only: Option<usize> = std::env::var("VICTORY_COMPUTE_LIMIT").ok().and_then(|v| v.parse().ok());
     // One program, told in full (its refusal and the user registers it was given).
     let one = std::env::var("VICTORY_COMPUTE_KEY").ok();
@@ -204,7 +204,34 @@ fn run_set(stage: &str) {
         // The RSRC2 fields against the program: TIDIG_COMP_CNT covers the group's dimensions;
         // an LDS allocation exactly when the code has LDS (DS, not GDS) instructions.
         let dims = if nt[2] > 1 { 2 } else if nt[1] > 1 { 1 } else { 0 };
-        census[0] += (!mesh && rsrc2 >> 11 & 3 < dims) as usize;
+        if !mesh && rsrc2 >> 11 & 3 < dims {
+            census[0] += 1;
+            // Does the code read the thread-id VGPR the count leaves out (v1 or v2)?
+            let missing = (rsrc2 >> 11 & 3) + 1;
+            // In program order (a first look, ignoring branches): is v1 (v2) read as a VALU
+            // source before a VALU writes it? If not, the launch value is never used.
+            use shader::isa::Enc;
+            let first_read = |v: u32| {
+                for i in &code {
+                    let (srcs, dst) = match i.enc {
+                        Enc::Vop1 => (vec![i.f(8, 0)], Some(i.f(24, 17))),
+                        Enc::Vop2 => (vec![i.f(8, 0), 256 + i.f(16, 9)], Some(i.f(24, 17))),
+                        Enc::Vop3 => (vec![i.f(40, 32), i.f(49, 41), i.f(58, 50)], Some(i.f(7, 0))),
+                        _ => continue,
+                    };
+                    if srcs.contains(&(256 + v)) {
+                        return true;
+                    }
+                    if dst == Some(v) {
+                        return false;
+                    }
+                }
+                false
+            };
+            let reads = (missing..=dims).any(first_read);
+            census[5] += reads as usize;
+            eprintln!("  rsrc2 census: {key} TIDIG_COMP_CNT {} for threads {nt:?}; reads the launch v{missing}..v{dims} before writing it: {reads}", rsrc2 >> 11 & 3);
+        }
         // DS_SWIZZLE, DS_PERMUTE and DS_BPERMUTE move data between lanes without LDS memory.
         let uses_lds = code.iter().any(|i| i.enc == shader::isa::Enc::Ds && i.f(17, 17) == 0 && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_permute_b32" | "ds_bpermute_b32")));
         if !mesh && (lds > 0) != uses_lds {
@@ -267,7 +294,7 @@ fn run_set(stage: &str) {
     if mesh {
         eprintln!("mesh: {alloc} groups sent a GS alloc, {exported} exported");
     } else {
-        eprintln!("rsrc2 census over {} programs: {} with TIDIG_COMP_CNT below the group's dimensions, {} with an LDS size that disagrees with the code ({} have LDS, {} a 2D or 3D group)", census[2], census[0], census[1], census[3], census[4]);
+        eprintln!("rsrc2 census over {} programs: {} with TIDIG_COMP_CNT below the group's dimensions ({} of them reading the missing launch VGPR before writing it), {} with an LDS size that disagrees with the code ({} have LDS, {} a 2D or 3D group)", census[2], census[0], census[5], census[1], census[3], census[4]);
     }
     eprintln!("{stage}: {} of {total} executed to their end ({with_ints} of them with integer buffers)", ran.len());
     let mut v: Vec<_> = why.iter().collect();

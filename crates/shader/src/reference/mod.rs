@@ -1891,7 +1891,8 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
     }
     if let Some(d) = sdwa {
         // A float to integer convert's result is an integer: its DST_SEL applies.
-        let int_out = matches!(name, "v_cvt_u32_f32" | "v_cvt_i32_f32");
+        // So is a half result's: V_CVT_F16_F32 writes a 16-bit value, DST_SEL places it.
+        let int_out = matches!(name, "v_cvt_u32_f32" | "v_cvt_i32_f32" | "v_cvt_f16_f32");
         // A VOP1 has no source 1: its SRC1_SEL is not read.
         if float && (d >> 16 & 7 != 6 || i.enc == Enc::Vop2 && d >> 24 & 7 != 6 || !int_out && d >> 8 & 7 != 6) {
             return refuse("SDWA sub-dword select on a float operation");
