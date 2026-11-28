@@ -497,7 +497,7 @@ mod tests {
     fn mem_events_page_list_completion_and_a_bind_reach_the_card_step() {
         type Alloc = extern "system" fn(usize, usize, u32, u64, u32) -> usize;
         type Pages = unsafe extern "system" fn(u64, *mut u64, *mut u64) -> i32;
-        type Scatter = unsafe extern "system" fn(*const u64, u32, *const u64) -> i32;
+        type Scatter = unsafe extern "system" fn(*const u64, usize, *const u64) -> i32;
         let (alloc, pages, scatter): (Alloc, Pages, Scatter) = unsafe {
             (
                 std::mem::transmute(export("XMemVirtualAlloc")),
