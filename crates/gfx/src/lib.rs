@@ -3788,6 +3788,16 @@ pub(crate) fn first_draws(list: *mut c_void, what: std::fmt::Arguments) -> bool 
     n >= from
 }
 
+/// Lane E's `stream::card::fill_report(va)`, registered by stream at its start (stream depends
+/// on gfx, so gfx cannot call it): one line on what stream made and filled at a game address.
+static FILL_REPORT: OnceLock<fn(u64) -> String> = OnceLock::new();
+pub fn set_fill_reporter(f: fn(u64) -> String) {
+    let _ = FILL_REPORT.set(f);
+}
+fn fill_report(at: u64) -> String {
+    FILL_REPORT.get().map_or("(stream's fill report not registered)".into(), |f| f(at))
+}
+
 /// `views::set_owner` for a view made at a game address: the address with this bit.
 const OWNER_AT: usize = 1 << 63;
 
@@ -3820,10 +3830,11 @@ fn bound_views(list: *mut c_void) {
                 "made over: unknown".to_string()
             } else if o & OWNER_AT != 0 {
                 let at = (o & !OWNER_AT) as u64;
-                format!("made at game address {at:#x}, home {}", mem::home(at).map_or("none".into(), |h| format!("{:p} +{:#x}", h.resource.as_raw(), h.offset)))
+                format!("made at game address {at:#x}, home {}; stream: {}", mem::home(at).map_or("none".into(), |h| format!("{:p} +{:#x}", h.resource.as_raw(), h.offset)), fill_report(at))
             } else if kind_of(o as *mut c_void) == Some(Kind::Resource) {
                 let r = pre(o as *mut c_void);
-                format!("made over game resource {o:#x} (real {:p}, at {:#x}, made by stream {}, layout {})", real_of(o as *mut c_void), r.at.load(Relaxed), r.streamed.load(Relaxed), r.layout.load(Relaxed) as i64 - 1)
+                let at = r.at.load(Relaxed);
+                format!("made over game resource {o:#x} (real {:p}, at {at:#x}, made by stream {}, layout {}); stream: {}", real_of(o as *mut c_void), r.streamed.load(Relaxed), r.layout.load(Relaxed) as i64 - 1, if at == 0 { "(no game address)".into() } else { fill_report(at) })
             } else {
                 format!("made over {o:#x} (not a resource)")
             };
