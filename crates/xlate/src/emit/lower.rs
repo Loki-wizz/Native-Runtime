@@ -3748,7 +3748,46 @@ impl<'a> Lower<'a> {
 
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
-        if counted {
+        let thread_count = super::shader::thread_count() && matches!(self.x.native.stage, crate::HwStage::Cs);
+        if thread_count {
+            // The thread-count form (`super::shader::thread_count`): before anything else, as
+            // below, the threads past the dispatch's counts in x, y and z.
+            let original = self.s.entry;
+            let size = self.s.threads.expect("compute thread count");
+            let mut runs = self.s.m.bool(true);
+            for d in 0..3u8 {
+                let limit = self.host_word(RootType::Other(super::shader::USER_DISPATCH_THREADS), 0, u32::from(d));
+                let Val::I32(mut group) = self.compute_id("groupId.i32", 94, d) else {
+                    unreachable!()
+                };
+                if d == 0 && self.one_dimensional() {
+                    // (a dispatch of more than 65,535 groups in x runs in parts: `Input::GroupId`)
+                    let base = self.host_word(RootType::Other(super::shader::USER_GROUP_BASE), 0, 0);
+                    group = self.s.m.bin(original, Bin::Add, group, base);
+                }
+                let Val::I32(thread) = self.thread_id(d) else {
+                    unreachable!()
+                };
+                let width = self.s.m.i32(size[usize::from(d)]);
+                let first = self.s.m.bin(original, Bin::Mul, group, width);
+                let at = self.s.m.bin(original, Bin::Add, first, thread);
+                let inside = self.s.m.cmp(original, pred::IULT, at, limit);
+                runs = self.s.m.bin(original, Bin::And, runs, inside);
+            }
+            let barriers = p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier");
+            if barriers || self.halves.is_some() || self.exchange.is_some() || self.s.group_lanes.is_some() {
+                // (a group barrier waits for every thread, the console's or one of a form whose
+                // console wave is several host waves: the threads past the counts stay for it
+                // and are left out of memory, EXEC's ballots and the wave's reductions)
+                self.partial_active = Some(runs);
+            } else {
+                let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(original, Term::CondBr(runs, body, done));
+                self.s.m.terminate(done, Term::Ret);
+                self.s.entry = body;
+            }
+        }
+        if counted && !thread_count {
             // Before anything else, so that wave counts, reads of the first
             // lane and stores know only the lanes that run.
             let original = self.s.entry;

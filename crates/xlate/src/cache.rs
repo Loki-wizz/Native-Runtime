@@ -66,6 +66,8 @@ pub struct Made {
     pub rect: Option<Result<String, String>>,
     /// A pixel program's quad-mask form: made, or why not.
     pub quad: Option<Result<(), String>>,
+    /// A compute program's thread-count form (`dxil\<key>.tc.dxil`, `.tc.bind`): made, or why not.
+    pub tc: Option<Result<(), String>>,
 }
 
 /// The files of container `c` as `xlate build` makes them with the translator's present
@@ -99,7 +101,15 @@ pub fn make(c: &[u8], v: &mut Result<Validator, String>) -> Result<Made, String>
         files.push((format!("dxil/{key}.qm.dxil"), q.dxil));
         Ok(())
     });
-    Ok(Made { files, rect, quad })
+    // A compute program's thread-count form (a dispatch the title counts in threads, X-699).
+    let tc = matches!(h.stage, HwStage::Cs).then(|| {
+        let mut t = translate(&|| crate::emit::with_thread_count(|| crate::emit::translate(c)))?;
+        validate(v, &mut t.dxil)?;
+        files.push((format!("dxil/{key}.tc.bind"), bind(&t, &t.dxil).into_bytes()));
+        files.push((format!("dxil/{key}.tc.dxil"), t.dxil));
+        Ok(())
+    });
+    Ok(Made { files, rect, quad, tc })
 }
 
 /// The translator's settings a cache's marker (its `index.tsv` first line) names, applied to
@@ -196,7 +206,8 @@ thread_local! {
 /// `xlate build` writes for it into `<cache>\shader`, as (relative path, bytes), made with the
 /// settings of `marker` (the cache's `index.tsv` first line, [`apply_marker`]). With them, lines
 /// to append to the cache's lists: `index.tsv` (its row, source `game`), `rectgs.tsv` (a vertex
-/// program's rectangle stage) and `quadmask.tsv` (a pixel program's quad-mask form). `Err`: the
+/// program's rectangle stage), `quadmask.tsv` (a pixel program's quad-mask form) and
+/// `threadcount.tsv` (a compute program's thread-count form). `Err`: the
 /// refusal `misses.tsv` would name. Not made here: a mesh program's per-pixel-program forms
 /// (`meshpairs`, which need the store's records).
 pub fn cache_files(container: &[u8], marker: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
@@ -214,9 +225,11 @@ pub fn cache_files(container: &[u8], marker: &str) -> Result<Vec<(String, Vec<u8
     if let Some(Ok(gk)) = &made.rect {
         files.push(("rectgs.tsv".into(), format!("{key}{t}{gk}\n").into_bytes()));
     }
-    if let Some(q) = &made.quad {
-        let r = q.as_ref().map_or_else(|w| w.replace(['\t', '\n'], " "), |()| "ok".into());
-        files.push(("quadmask.tsv".into(), format!("{key}{t}{r}\n").into_bytes()));
+    for (list, form) in [("quadmask.tsv", &made.quad), ("threadcount.tsv", &made.tc)] {
+        if let Some(q) = form {
+            let r = q.as_ref().map_or_else(|w| w.replace(['\t', '\n'], " "), |()| "ok".into());
+            files.push((list.into(), format!("{key}{t}{r}\n").into_bytes()));
+        }
     }
     Ok(files)
 }

@@ -906,6 +906,97 @@ fn a_forced_miss_made_in_process_draws_as_the_pc_compile() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The thread-count form (`thread_count`, X-699: a dispatch counted in threads, `DispatchX` with
+/// 0x20): of 2 by 2 groups counted 14 by 11 (8 by 8 threads) or 14 by 6 (8 by 4), the threads past the counts write
+/// nothing and the others write as the console's would, in a program whose group meets at a
+/// barrier (the threads past stay for it, and the ones inside read their neighbours' shared
+/// words) and in one without (they leave at entry). With the counts u32::MAX every thread
+/// writes, and the plain form asks for no counts. WARP only (never the card).
+#[test]
+fn the_thread_count_form_runs_only_the_threads_counted() {
+    use super::host::{Dispatch, View};
+    use super::shader::{USER_DISPATCH_THREADS, USER_GROUP_BASE};
+    const BARRIER: &str = r#"groupshared uint s[64];
+[RootSignature(RS)] [numthreads(8, 8, 1)]
+void cs(uint3 t : SV_DispatchThreadID, uint3 g : SV_GroupThreadID) {
+    uint gi = g.y * 8 + g.x;
+    s[gi] = t.x * 100 + t.y + 1;
+    GroupMemoryBarrierWithGroupSync();
+    outb.Store(4 * (t.y * 16 + t.x), s[gi ^ 1] + 7);
+}"#;
+    const PLAIN: &str = r#"[RootSignature(RS)] [numthreads(8, 4, 1)]
+void cs(uint3 t : SV_DispatchThreadID) { outb.Store(4 * (t.y * 16 + t.x), t.x * 100 + t.y + 1); }"#;
+    let Some((console, _)) = tools() else {
+        eprintln!("no console compiler; skipped");
+        return;
+    };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(true) else {
+        eprintln!("no SM 6.6 WARP device; skipped");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("victory-tc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let asks = |h: &HostShader| h.user_data.iter().any(|u| u.root == RootType::Other(USER_DISPATCH_THREADS));
+    // (as for the card: waves of 32 lanes, which WARP runs; the kit's program is a wave64 one)
+    super::lower::set_thread_max_wave(Some(32));
+    // (the program meeting at a barrier: a group of one console wave in lane H's group form,
+    // which a software device's 4-lane waves run; the other in its first form)
+    for (name, src, rows, counts, group) in [("barrier", BARRIER, 16u32, [14u32, 11, 1], true), ("plain", PLAIN, 8, [14, 6, 1], false)] {
+        let c = compile(&console, &dir, src, "cs", "cs_6_5");
+        let form = |f: &dyn Fn() -> Result<HostShader, crate::ShaderError>| if group { super::with_group_first(f) } else { f() };
+        assert!(!asks(&form(&|| translate(&c)).unwrap()), "{name}: the plain form asks for the counts");
+        let cs = form(&|| super::shader::with_thread_count(|| translate(&c))).unwrap();
+        assert!(asks(&cs), "{name}");
+        if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+            v.validate(&mut cs.dxil.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        // (WARP runs no fixed wave size: a program of the lanes' layout is the card's to run)
+        assert_eq!(super::wave_size_of(&cs.dxil), None, "{name}");
+        let (root, pso) = host.compute_pipeline(&cs).unwrap();
+        for counts in [counts, [u32::MAX; 3]] {
+            let mut words = vec![0u32; (cs.user_data_dwords() as usize).max(1)];
+            for u in &cs.user_data {
+                words[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Other(USER_DISPATCH_THREADS), _) => counts[u.dword as usize],
+                    (RootType::Other(USER_GROUP_BASE), _) => 0,
+                    (RootType::Table, 1) => 32,
+                    (RootType::Table, 2) => 16,
+                    (RootType::Table, 3) => 5 * 32,
+                    (RootType::Table, 6) => 9 * 32,
+                    other => panic!("{name}: unexpected user data {other:?}"),
+                };
+            }
+            let tex = [[0.0f32; 4]];
+            let views = [
+                View::Texture(1, 1, &tex),
+                View::Texture(1, 1, &tex),
+                View::Texture(1, 1, &tex),
+                View::Texture(1, 1, &tex),
+                View::Texture(1, 1, &tex),
+                View::RawUav(256),
+                View::TextureUav(1, 1),
+            ];
+            let out = host
+                .dispatch(&root, &pso, &Dispatch { roots: vec![(0, Root::Constants(words))], views: &views, samplers: &[], groups: [2, 2, 1] })
+                .unwrap();
+            for y in 0..rows {
+                for x in 0..16u32 {
+                    let inside = x < counts[0] && y < counts[1];
+                    let want = match (inside, name) {
+                        (false, _) => 0,
+                        (true, "barrier") => (x ^ 1) * 100 + y + 1 + 7,
+                        (true, _) => x * 100 + y + 1,
+                    };
+                    assert_eq!(out[0][(y * 16 + x) as usize], want, "{name}, counts {counts:?}: thread ({x}, {y})");
+                }
+            }
+        }
+    }
+    super::lower::set_thread_max_wave(None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn translated_shaders_draw_as_pc_ones() {
     let Some((console, pc)) = tools() else {
