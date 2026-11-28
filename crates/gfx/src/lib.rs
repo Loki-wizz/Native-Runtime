@@ -115,6 +115,9 @@ unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D1
         DEBUG_OOM.hit();
         return;
     }
+    if bad && text.contains("Device removal") {
+        removal_report();
+    }
     if bad && !EXPECTED.get() {
         host::stop!("gfx: a debug-layer error (the d3d12 ERROR line before)");
     }
@@ -167,11 +170,44 @@ fn step<T>(what: &str, f: impl FnOnce() -> windows::core::Result<T>) -> windows:
     r
 }
 
+/// A device removal in a diag build: every list the card had not finished, by name, with how
+/// far it got and the operations around that point (D3D12_AUTO_BREADCRUMB_OP numbers).
+fn removal_report() {
+    let Some(d) = device().and_then(|d| d.cast::<ID3D12DeviceRemovedExtendedData>().ok()) else { return };
+    unsafe {
+        if let Ok(out) = d.GetAutoBreadcrumbsOutput() {
+            let mut n = out.pHeadAutoBreadcrumbNode;
+            while !n.is_null() {
+                let node = &*n;
+                let (count, last) = (node.BreadcrumbCount as usize, if node.pLastBreadcrumbValue.is_null() { 0 } else { *node.pLastBreadcrumbValue as usize });
+                if last < count && !node.pCommandHistory.is_null() {
+                    let ops = std::slice::from_raw_parts(node.pCommandHistory, count);
+                    let name = |p: windows::core::PCWSTR| if p.is_null() { String::new() } else { p.to_string().unwrap_or_default() };
+                    let near: Vec<i32> = ops[last.saturating_sub(4)..(last + 3).min(count)].iter().map(|o| o.0).collect();
+                    host::log!("gfx: removed while list '{}' on queue '{}' had finished {last} of {count} operations; operations {}.. are {near:?}", name(node.pCommandListDebugNameW), name(node.pCommandQueueDebugNameW), last.saturating_sub(4));
+                }
+                n = node.pNext;
+            }
+        }
+        if let Ok(pf) = d.GetPageFaultAllocationOutput() {
+            host::log!("gfx: removal page fault at card address {:#x}", pf.PageFaultVA);
+        }
+    }
+}
+
 fn make_device() -> windows::core::Result<ID3D12Device> {
     unsafe {
         // Diag builds and tests: the debug layer, its messages into our log (PLAN 16 A).
         // `VICTORY_DEBUG_LAYER=0` leaves it off (for isolating a failure).
         if cfg!(debug_assertions) && std::env::var("VICTORY_DEBUG_LAYER").as_deref() != Ok("0") {
+            // The card's own record of what it was executing, read if the device is removed.
+            let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
+            if D3D12GetDebugInterface(&mut dred).is_ok() {
+                if let Some(s) = dred {
+                    s.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                    s.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                }
+            }
             let mut debug: Option<ID3D12Debug> = None;
             match step("debug interface", || D3D12GetDebugInterface(&mut debug)) {
                 Ok(()) => {
