@@ -250,6 +250,8 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     // (index row, stage, Ok or the reason)
     let rows: Mutex<Vec<(usize, String, String, Result<(), String>)>> = Mutex::new(Vec::new());
     let rects: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    // (pixel key, the quad-mask form's result)
+    let quads: Mutex<Vec<(String, Result<(), String>)>> = Mutex::new(Vec::new());
     std::fs::create_dir_all(out.join("rectgs")).map_err(|e| e.to_string())?;
     std::thread::scope(|sc| {
         for _ in 0..threads {
@@ -291,6 +293,28 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
                                 }),
                         },
                     };
+                    // A pixel program's quad-mask form (`xlate::emit::quad_mask`, the title's
+                    // screen-door fade): <key>.qm.dxil and .qm.bind, for draws whose mask is
+                    // not all ones; the plain form keeps early depth testing for the rest.
+                    if res.is_ok() && kind == "ps" {
+                        let q = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| xlate::emit::with_quad_mask(|| xlate::emit::translate(c))));
+                        let q = match q {
+                            Err(_) => Err("translator panic".to_string()),
+                            Ok(Err(e)) => Err(e.to_string()),
+                            Ok(Ok(mut h)) => match v.as_mut().map_err(|e| e.clone()).and_then(|v| v.validate(&mut h.dxil)) {
+                                Err(e) => Err(format!("validator: {}", e.lines().next().unwrap_or(""))),
+                                Ok(()) => std::fs::write(dxil_dir.join(format!("{key}.qm.dxil")), &h.dxil)
+                                    .and_then(|_| std::fs::write(dxil_dir.join(format!("{key}.qm.bind")), bind(&h, &h.dxil)))
+                                    .map_err(|e| e.to_string()),
+                            },
+                        };
+                        if q.is_err() {
+                            for ext in ["qm.dxil", "qm.bind"] {
+                                let _ = std::fs::remove_file(dxil_dir.join(format!("{key}.{ext}")));
+                            }
+                        }
+                        quads.lock().unwrap().push((key.clone(), q));
+                    }
                     if res.is_err() {
                         for ext in ["dxil", "bind"] {
                             let _ = std::fs::remove_file(dxil_dir.join(format!("{key}.{ext}")));
@@ -364,12 +388,32 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     }
     std::fs::write(out.join("index.tsv"), index).map_err(|e| e.to_string())?;
     std::fs::write(out.join("misses.tsv"), &misses).map_err(|e| e.to_string())?;
+    let mut quads = quads.into_inner().unwrap();
+    quads.sort_by(|a, b| a.0.cmp(&b.0));
+    let quad_made = quads.iter().filter(|q| q.1.is_ok()).count();
+    let mut quad_why: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut qtsv = format!("key{t}result\n");
+    for (key, q) in &quads {
+        let r = match q {
+            Ok(()) => "ok".to_string(),
+            Err(why) => {
+                *quad_why.entry(why.clone()).or_default() += 1;
+                why.replace(['\t', '\n'], " ")
+            }
+        };
+        qtsv += &format!("{key}{t}{r}\n");
+    }
+    std::fs::write(out.join("quadmask.tsv"), qtsv).map_err(|e| e.to_string())?;
     let mut report = format!("xlate build: {} containers in {:.0} s on {threads} threads\n{marker}\n", rows.len(), t0.elapsed().as_secs_f64());
     for (k, [n, ok]) in &by_kind {
         report += &format!("  {k}: {ok} of {n}\n");
     }
     report += &format!("rect geometry programs: {made} of {} vertex programs\n", rects.len());
     report += &pair_report;
+    report += &format!("quad-mask forms of pixel programs (quadmask.tsv): {quad_made} of {}\n", quads.len());
+    for (why, n) in &quad_why {
+        report += &format!("  {n:6}  {why}\n");
+    }
     report += "not converted:\n";
     for (why, (n, eg)) in &reasons {
         report += &format!("  {n:6}  {why}  (e.g. {eg})\n");
