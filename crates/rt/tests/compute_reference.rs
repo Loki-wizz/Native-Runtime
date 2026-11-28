@@ -5,7 +5,7 @@
 //!
 //! Inputs, from the program's own layout and root signature (lane F's pixel check builds the
 //! same, `reference.rs`): each user table a 64 KiB table whose bindings are descriptors over
-//! their own pattern buffers (64 KiB each; images 2D RGBA32F, linear; writable buffers zeroed); root
+//! their own pattern buffers (64 KiB each; images 2D RGBA32F 1024 x 1024, linear; writable buffers zeroed); root
 //! descriptors' addresses and root constants (small integers: they index heaps) in their user
 //! registers; heap pointers after them over unbound (all-zero) descriptors.
 
@@ -14,10 +14,12 @@ use shader::rootsig::Param;
 use std::collections::{BTreeMap, HashMap};
 
 const SIZE: usize = 1 << 16;
-const TEX: u64 = 16;
+const TEX: u64 = 1024;
 
 fn pattern(n: usize, bytes: usize) -> Vec<u8> {
-    (0..bytes / 4).flat_map(|k| (((n * 64 + k % 61) as f32 * 0.25 + 1.0) * 1.1).fract().to_bits().to_le_bytes()).collect()
+    // A 61-dword cycle, repeated (images are large).
+    let cycle: Vec<u8> = (0..61).flat_map(|k| (((n * 64 + k) as f32 * 0.25 + 1.0) * 1.1).fract().to_bits().to_le_bytes()).collect();
+    cycle.iter().copied().cycle().take(bytes / 4 * 4).collect()
 }
 
 /// The scene set's programs of `stage` ("compute", "mesh"): their program keys.
