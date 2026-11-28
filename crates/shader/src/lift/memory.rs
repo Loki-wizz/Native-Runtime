@@ -37,9 +37,13 @@ pub(super) fn smem(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             }
             return Ok(());
         }
-        let Some(Sym::Table(t)) = c.sym.get(&base).copied() else {
-            return refuse(format!("{name} from s{base}, not a user table"));
+        let (t, at) = match c.sym.get(&base).copied() {
+            Some(Sym::Table(t)) => (t, 0),
+            // Lane H: the table pointer plus a byte offset.
+            Some(Sym::TableAt(t, o)) => (t, o),
+            _ => return refuse(format!("{name} from s{base}, not a user table")),
         };
+        let imm = imm + at;
         if soff != 0x7d {
             return refuse(format!("{name} with a register offset (indexed descriptor)"));
         }

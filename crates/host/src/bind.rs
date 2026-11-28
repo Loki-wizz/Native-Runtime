@@ -1476,6 +1476,7 @@ mod tests {
     /// of ours whose parent does not exist (not found, nothing created).
     #[test]
     fn a_gathering_run_answers_an_unmapped_drive_not_found() {
+        let _l = crate::listen::serial();
         let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
         let text = |v: Vec<u16>| String::from_utf16_lossy(&v[..v.len() - 1]);
         std::env::set_var("VICTORY_UNWRITTEN", "continue");

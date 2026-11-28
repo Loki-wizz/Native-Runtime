@@ -398,7 +398,10 @@ fn buffer_write(w: &mut Wave, i: &Inst, name: &str, mem: &mut Memory) -> Result<
         _ if name.starts_with("buffer_store_format_") || name.starts_with("tbuffer_store_format_") => {
             let comps = name.rsplit('_').next().unwrap().len();
             let fcode = if i.enc == Enc::Mtbuf { i.f(25, 19) } else { v.format };
-            let (bits, _, kind) = format(fcode).ok_or_else(|| format!("data format {fcode} not executed yet"))?;
+            let (bits, have, kind) = format(fcode).ok_or_else(|| format!("data format {fcode} not executed yet"))?;
+            // Store-format takes the resource's format (table 31) and the texture unit converts
+            // the data to it before the write (8.1.4): components past the format's are dropped.
+            let comps = comps.min(have as usize);
             if bits != 32 || !matches!(kind, super::Kind::Uint | super::Kind::Sint | super::Kind::Float) {
                 return refuse(format!("a store in data format {fcode} (only 32-bit integer and float formats are executed)"));
             }

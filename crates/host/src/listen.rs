@@ -590,6 +590,15 @@ pub(crate) unsafe fn on_exception(code: u32, at: usize, ctx: usize) -> Option<i3
     }
 }
 
+/// Tests that set the process's switches and run name (`VICTORY_LISTEN`, `VICTORY_UNWRITTEN`,
+/// `VICTORY_RUN`) run one at a time: the switches decide what the others' calls do and the run
+/// name names the files they read back.
+#[cfg(test)]
+pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static S: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    S.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,12 +607,7 @@ mod tests {
         a + b * 10 + c * 100 + d * 1000 + e * 10_000 + f * 100_000
     }
 
-    /// The listener tests run one at a time: they set the process's switches and run name
-    /// (`VICTORY_LISTEN`, `VICTORY_UNWRITTEN`, `VICTORY_RUN`), which name the files the others read.
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        static S: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        S.lock().unwrap_or_else(|e| e.into_inner())
-    }
+    use super::serial;
 
     /// Through a listened entry: the target gets every argument (stack ones too), its result
     /// comes back, and the file names the call.

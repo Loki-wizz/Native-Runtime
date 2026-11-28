@@ -134,6 +134,9 @@ impl Env {
 enum Sym {
     /// The pointer of user table T (a 32-bit address).
     Table(u32),
+    /// Lane H: user table T's pointer plus a byte offset (`s_add_u32 d, table, k`): loads through
+    /// it read the table at that offset.
+    TableAt(u32, u32),
     /// Dword k of the descriptor named by binding b.
     Desc(usize, u32),
     /// Half h (0 low, 1 high) of the 64-bit address of root descriptor parameter p.
