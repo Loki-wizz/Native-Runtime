@@ -273,6 +273,8 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     let rects: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
     // (pixel key, the quad-mask form's result)
     let quads: Mutex<Vec<(String, Result<(), String>)>> = Mutex::new(Vec::new());
+    // (compute key, the thread-count form's result)
+    let tcs: Mutex<Vec<(String, Result<(), String>)>> = Mutex::new(Vec::new());
     std::fs::create_dir_all(out.join("rectgs")).map_err(|e| e.to_string())?;
     std::thread::scope(|sc| {
         for _ in 0..threads {
@@ -284,7 +286,7 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
                     let key = hex(&c[4..20]);
                     let kind = shader::container::kind(c).map_or("?".to_string(), |x| x.0.to_string());
                     // (what an earlier build left of this program goes first: a form it no longer has)
-                    for ext in ["dxil", "bind", "qm.dxil", "qm.bind"] {
+                    for ext in ["dxil", "bind", "qm.dxil", "qm.bind", "tc.dxil", "tc.bind"] {
                         let _ = std::fs::remove_file(dxil_dir.join(format!("{key}.{ext}")));
                     }
                     let made = xlate::cache::make(c, &mut v);
@@ -299,6 +301,9 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
                         }
                         if let Some(q) = m.quad {
                             quads.lock().unwrap().push((key.clone(), q));
+                        }
+                        if let Some(q) = m.tc {
+                            tcs.lock().unwrap().push((key.clone(), q));
                         }
                     });
                     let _ = src;
@@ -368,30 +373,41 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     }
     std::fs::write(out.join("index.tsv"), index).map_err(|e| e.to_string())?;
     std::fs::write(out.join("misses.tsv"), &misses).map_err(|e| e.to_string())?;
-    let mut quads = quads.into_inner().unwrap();
-    quads.sort_by(|a, b| a.0.cmp(&b.0));
-    let quad_made = quads.iter().filter(|q| q.1.is_ok()).count();
-    let mut quad_why: std::collections::BTreeMap<String, usize> = Default::default();
-    let mut qtsv = format!("key{t}result\n");
-    for (key, q) in &quads {
-        let r = match q {
-            Ok(()) => "ok".to_string(),
-            Err(why) => {
-                *quad_why.entry(why.clone()).or_default() += 1;
-                why.replace(['\t', '\n'], " ")
-            }
-        };
-        qtsv += &format!("{key}{t}{r}\n");
-    }
+    // (a second form's list: its tsv, how many made of how many, and the reasons for the rest)
+    let form_list = |forms: Mutex<Vec<(String, Result<(), String>)>>| {
+        let mut forms = forms.into_inner().unwrap();
+        forms.sort_by(|a, b| a.0.cmp(&b.0));
+        let made = forms.iter().filter(|q| q.1.is_ok()).count();
+        let mut why: std::collections::BTreeMap<String, usize> = Default::default();
+        let mut tsv = format!("key{t}result\n");
+        for (key, q) in &forms {
+            let r = match q {
+                Ok(()) => "ok".to_string(),
+                Err(w) => {
+                    *why.entry(w.clone()).or_default() += 1;
+                    w.replace(['\t', '\n'], " ")
+                }
+            };
+            tsv += &format!("{key}{t}{r}\n");
+        }
+        (tsv, made, forms.len(), why)
+    };
+    let (qtsv, quad_made, quad_all, quad_why) = form_list(quads);
     std::fs::write(out.join("quadmask.tsv"), qtsv).map_err(|e| e.to_string())?;
+    let (ttsv, tc_made, tc_all, tc_why) = form_list(tcs);
+    std::fs::write(out.join("threadcount.tsv"), ttsv).map_err(|e| e.to_string())?;
     let mut report = format!("xlate build: {} containers in {:.0} s on {threads} threads\n{marker}\n", rows.len(), t0.elapsed().as_secs_f64());
     for (k, [n, ok]) in &by_kind {
         report += &format!("  {k}: {ok} of {n}\n");
     }
     report += &format!("rect geometry programs: {made} of {} vertex programs\n", rects.len());
     report += &pair_report;
-    report += &format!("quad-mask forms of pixel programs (quadmask.tsv): {quad_made} of {}\n", quads.len());
+    report += &format!("quad-mask forms of pixel programs (quadmask.tsv): {quad_made} of {quad_all}\n");
     for (why, n) in &quad_why {
+        report += &format!("  {n:6}  {why}\n");
+    }
+    report += &format!("thread-count forms of compute programs (threadcount.tsv): {tc_made} of {tc_all}\n");
+    for (why, n) in &tc_why {
         report += &format!("  {n:6}  {why}\n");
     }
     report += "not converted:\n";
