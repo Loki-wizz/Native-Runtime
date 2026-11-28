@@ -36,6 +36,14 @@ pub fn bind(h: &HostShader, dxil: &[u8]) -> String {
     for i in &h.root_uavs {
         s += &line(vec!["root_uav".into(), i.to_string(), (h.written_root_uavs.contains(i) as u8).to_string()]);
     }
+    // Lane H: title memory by address (`emit::SLOT_MEMORY`, scratch\port\TITLE-MEMORY.md): the
+    // directory's root SRV, its 64 KiB pages and the read-only bit of an entry, the faults
+    // buffer's root UAV and its dwords. The three `USER_MEMORY_BASE` dwords are `user` lines.
+    if h.root_srvs.contains(&crate::emit::SLOT_MEMORY) {
+        use crate::emit::{MEMORY_PAGES, MEMORY_READ_ONLY, RT_DWORDS, SLOT_FAULTS, SLOT_MEMORY};
+        let v = [SLOT_MEMORY as u32, MEMORY_PAGES, 1 << 16, MEMORY_READ_ONLY, SLOT_FAULTS as u32, RT_DWORDS];
+        s += &line(std::iter::once("memory".to_string()).chain(v.iter().map(u32::to_string)).collect());
+    }
     for (p, d) in &h.written_table_uavs {
         s += &line(vec!["table_uav_write".into(), p.to_string(), d.to_string()]);
     }
