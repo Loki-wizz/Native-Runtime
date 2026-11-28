@@ -160,6 +160,9 @@ fn the_group_runner_executes_the_scene_sets_compute_programs() {
     let envs = envs();
     let (mut ran, mut why): (Vec<String>, BTreeMap<String, Vec<String>>) = (vec![], BTreeMap::new());
     let mut with_ints = 0usize;
+    // RSRC2 census: [TIDIG_COMP_CNT below the group's dimensions, LDS size disagreeing with
+    // the code's use of LDS, programs looked at, with LDS, with a group of 2 or 3 dimensions].
+    let mut census = [0usize; 5];
     let only: Option<usize> = std::env::var("VICTORY_COMPUTE_LIMIT").ok().and_then(|v| v.parse().ok());
     // One program, told in full (its refusal and the user registers it was given).
     let one = std::env::var("VICTORY_COMPUTE_KEY").ok();
@@ -175,6 +178,21 @@ fn the_group_runner_executes_the_scene_sets_compute_programs() {
             Err(e) => { no(format!("decode: {e:?}")); continue }
         };
         let lds = (rsrc2 >> 15 & 0x1ff) as usize * 512;
+        // The RSRC2 fields against the program: TIDIG_COMP_CNT covers the group's dimensions;
+        // an LDS allocation exactly when the code has LDS (DS, not GDS) instructions.
+        let dims = if nt[2] > 1 { 2 } else if nt[1] > 1 { 1 } else { 0 };
+        census[0] += (rsrc2 >> 11 & 3 < dims) as usize;
+        // DS_SWIZZLE, DS_PERMUTE and DS_BPERMUTE move data between lanes without LDS memory.
+        let uses_lds = code.iter().any(|i| i.enc == shader::isa::Enc::Ds && i.f(17, 17) == 0 && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_permute_b32" | "ds_bpermute_b32")));
+        if (lds > 0) != uses_lds {
+            census[1] += 1;
+            if census[1] <= 3 {
+                eprintln!("  rsrc2 census: {key} has LDS {lds} bytes, LDS instructions {uses_lds}");
+            }
+        }
+        census[2] += 1;
+        census[3] += (lds > 0) as usize;
+        census[4] += (dims > 0) as usize;
         // Float buffers first; a stop at an address or offset read from the data, again with
         // integer buffers.
         let mut last = Err(String::new());
@@ -214,6 +232,7 @@ fn the_group_runner_executes_the_scene_sets_compute_programs() {
         }
     }
     let total = ran.len() + why.values().map(Vec::len).sum::<usize>();
+    eprintln!("rsrc2 census over {} programs: {} with TIDIG_COMP_CNT below the group's dimensions, {} with an LDS size that disagrees with the code ({} have LDS, {} a 2D or 3D group)", census[2], census[0], census[1], census[3], census[4]);
     eprintln!("compute: {} of {total} executed to their end ({with_ints} of them with integer buffers)", ran.len());
     let mut v: Vec<_> = why.iter().collect();
     v.sort_by_key(|(_, k)| std::cmp::Reverse(k.len()));
