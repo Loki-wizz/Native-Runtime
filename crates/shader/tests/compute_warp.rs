@@ -167,3 +167,23 @@ fn lifted_compute_runs_on_warp() {
         }
     }
 }
+
+#[test]
+fn carry_chain_runs_on_warp() {
+    let mut w = Warp::new();
+    // v_add_co_u32 v1, vcc, -1, v0 (VOP3B: carry = v0 != 0) ; v_mov_b32 v3, 0 ;
+    // v_add_co_ci_u32 v2, vcc, 0, v3, vcc (VOP2: v2 = that carry) ;
+    // v_sub_co_u32 v4, s[8:9], v3, v0 (borrow = v0 != 0, into a mask pair) ; s_endpgm
+    let words = [vop3(783, 1) | (106 << 8), 193 | 256 << 9, 0x7e06_0280, (40 << 25) | (2 << 17) | (3 << 9) | 128, vop3(784, 4) | (8 << 8), (256 + 3) | (256 << 9), 0xbf81_0000];
+    for wave32 in [false, true] {
+        let e = Env { numthreads: Some([64, 1, 1]), ..Default::default() };
+        let l = lift_with("t", &cs(&words, wave32, 0), &e).unwrap();
+        let out = w.run(&with_store(&l.hlsl, "v1, v2, v4, 0u"), 1, 1024 * 4);
+        for t in 0..64u32 {
+            let r = &out[t as usize * 4..][..4];
+            assert_eq!(r[0], t.wrapping_sub(1), "thread {t}: v_add_co_u32 sum");
+            assert_eq!(r[1], (t != 0) as u32, "thread {t}: its carry through v_add_co_ci_u32");
+            assert_eq!(r[2], 0u32.wrapping_sub(t), "thread {t}: v_sub_co_u32 difference");
+        }
+    }
+}

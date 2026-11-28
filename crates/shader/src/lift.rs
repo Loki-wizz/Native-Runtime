@@ -314,6 +314,9 @@ fn fres(e: String, omod: u32, clamp: bool) -> String {
 
 fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let name = i.name().unwrap();
+    if compute::carry(c, i)? {
+        return Ok(());
+    }
     // SDWA (VOP1/VOP2): the extension dword selects a byte or word of each source (zero or sign
     // extended) and where the result goes (RDNA 2 guide, SDWA fields).
     let sdwa = i.ext == Ext::Sdwa && matches!(i.enc, Enc::Vop1 | Enc::Vop2);
@@ -1629,10 +1632,15 @@ fn readfirstlane(c: &mut Ctx, i: &Inst, active: Option<&str>) -> Result<(), Stri
 /// destinations and the 16-bit compares other than CLASS are refused.
 fn vopc(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let name = i.name().unwrap();
-    if i.ext != Ext::None {
+    // Lane H: VOPC with SDWA (guide 13.3.8 SDWAB, Table 89): SRC0 39:32 (S0 bit 55: an SGPR),
+    // SDST 46:40 when SD (47) is set, else VCC; selects 50:48 / 58:56, sign extend 51 / 59, neg
+    // 52 / 60, abs 53 / 61; src1 is VSRC1 (an SGPR when S1, bit 63).
+    let sd = i.ext == Ext::Sdwa && i.enc == Enc::Vopc;
+    if i.ext != Ext::None && !sd {
         return refuse(format!("{name} with {:?}", i.ext));
     }
     let (s0, s1, abs, neg) = match i.enc {
+        _ if sd => (if i.f(55, 55) == 1 { i.f(39, 32) } else { 256 + i.f(39, 32) }, if i.f(63, 63) == 1 { i.f(16, 9) } else { 256 + i.f(16, 9) }, i.f(53, 53) | i.f(61, 61) << 1, i.f(52, 52) | i.f(60, 60) << 1),
         Enc::Vopc => (i.f(8, 0), 256 + i.f(16, 9), 0, 0),
         _ => {
             let cmpx = name.starts_with("v_cmpx");
@@ -1651,6 +1659,10 @@ fn vopc(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     }
     let dst = if cmpx {
         "act_".to_string()
+    } else if sd && i.f(47, 47) == 1 && i.f(46, 40) != 106 {
+        let r = i.f(46, 40);
+        set_mask(c, r)?;
+        format!("m{r}")
     } else if i.enc == Enc::Vop3 && i.f(7, 0) != 106 {
         let r = i.f(7, 0);
         set_mask(c, r)?;
@@ -1663,6 +1675,7 @@ fn vopc(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         return refuse(format!("{name} with an inline float constant (f16 value)"));
     }
     let (a, b) = (c.src(s0, i.lit)?, c.src(s1, i.lit)?);
+    let (a, b) = if sd { (sdwa_sel(&a, i.f(50, 48), i.f(51, 51) == 1)?, sdwa_sel(&b, i.f(58, 56), i.f(59, 59) == 1)?) } else { (a, b) };
     if (abs | neg) != 0 && ty != "f32" {
         return refuse(format!("{name} with modifiers"));
     }

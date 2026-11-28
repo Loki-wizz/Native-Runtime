@@ -1031,6 +1031,68 @@ pub(super) fn vop3p(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     Ok(())
 }
 
+/// The carry operations (guide 12.7 VOP2, 12.12 VOP3B): V_ADD_CO_CI_U32 D = S0 + S1 + carry-in,
+/// carry-out = the sum >= 2^32; V_SUB_CO_CI_U32 D = S0 - S1 - cin, borrow = S1 + cin > S0;
+/// V_SUBREV_CO_CI_U32 D = S1 - S0 - cin, borrow = S0 + cin > S1 (the guide's line repeats the
+/// SUB form; the borrow of the subtraction it defines is used, inferred); V_ADD_CO_U32,
+/// V_SUB_CO_U32, V_SUBREV_CO_U32 the same with no carry-in (VOP3B only). VOP2: carry in and out
+/// in VCC. VOP3B (VDST 7:0, SDST 14:8, CLMP 15, SRC0-2, OMOD 60:59, NEG 63:61): carry out to the
+/// SGPR (pair) SDST, carry in from S2. Each lane's carry is this thread's bit of the mask.
+pub(super) fn carry(c: &mut Ctx, i: &Inst) -> Result<bool, String> {
+    let name = i.name().unwrap();
+    let (op, cin_form) = match name {
+        "v_add_co_ci_u32" => ("add", true),
+        "v_sub_co_ci_u32" => ("sub", true),
+        "v_subrev_co_ci_u32" => ("subrev", true),
+        "v_add_co_u32" => ("add", false),
+        "v_sub_co_u32" => ("sub", false),
+        "v_subrev_co_u32" => ("subrev", false),
+        _ => return Ok(false),
+    };
+    if i.ext != Ext::None {
+        return refuse(format!("{name} with {:?}", i.ext));
+    }
+    let (dst, s0, s1, cin, cout) = match i.enc {
+        Enc::Vop2 => (i.f(24, 17), i.f(8, 0), 256 + i.f(16, 9), Some(106), 106),
+        Enc::Vop3 => {
+            if i.f(15, 15) != 0 || i.f(63, 59) != 0 {
+                return refuse(format!("{name} with clamp, omod or neg"));
+            }
+            (i.f(7, 0), i.f(40, 32), i.f(49, 41), cin_form.then(|| i.f(58, 50)), i.f(14, 8))
+        }
+        _ => return Ok(false),
+    };
+    let (a, b) = (c.src(s0, i.lit)?, c.src(s1, i.lit)?);
+    let k = match cin {
+        None => "0u".to_string(),
+        Some(106) if c.vcc => "(vcc_l ? 1u : 0u)".to_string(),
+        Some(128) => "0u".to_string(),
+        Some(r) if r < 104 && c.masks.contains(&r) => format!("(m{r} ? 1u : 0u)"),
+        Some(r) => return refuse(format!("{name} with carry-in s{r}, not a lane mask")),
+    };
+    let (val, out) = match op {
+        "add" => (format!("(uint)t_"), "(t_ >> 32) != 0u".to_string()),
+        "sub" => (format!("({a} - {b} - {k})"), format!("((uint64_t){b} + {k}) > (uint64_t){a}")),
+        _ => (format!("({b} - {a} - {k})"), format!("((uint64_t){a} + {k}) > (uint64_t){b}")),
+    };
+    let flag = match cout {
+        106 => {
+            use_vcc(c);
+            "vcc_l".to_string()
+        }
+        125 => String::new(),
+        r if r < 104 => {
+            set_mask(c, r)?;
+            format!("m{r}")
+        }
+        r => return refuse(format!("{name} with carry-out to s{r}")),
+    };
+    let d = c.vdst(dst);
+    // Both results from the old sources (D or the carry may be a source).
+    writeln!(c.body, "    {{ uint64_t t_ = (uint64_t){a} + (uint64_t){b} + {k}; uint r_ = {val}; bool c_ = {out}; {d} = r_;{} }}", if flag.is_empty() { String::new() } else { format!(" {flag} = c_;") }).unwrap();
+    Ok(true)
+}
+
 /// Vector ALU operations lift.rs's valu() has no arm for: their source count (default 2).
 pub(super) fn nsrc(name: &str) -> usize {
     match name {
