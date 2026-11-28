@@ -257,7 +257,8 @@ fn a_mesh_programs_waterfall_reads_the_lanes_own_value_on_warp() {
 fn waterfall_programs() -> (HostShader, HostShader) {
     let mut head = vec![
         0xBE86_047E, // s_mov_b64 s[6:7], exec
-        0x7E02_0501, // LOOP: v_readfirstlane_b32 s1, v1
+        0x7E12_0309, // LOOP: v_mov_b32 v9, v9 (the read is not its block's first instruction)
+        0x7E02_0501, // v_readfirstlane_b32 s1, v1
         0x7D84_0201, // v_cmp_eq_u32 vcc, s1, v1
         0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
         0x7E10_0201, // v_mov_b32 v8, s1
@@ -795,6 +796,10 @@ fn mesh_readfirstlane_sources() {
     let st = structure::structure(&p).unwrap();
     let lanes = super::lower::all_lane_blocks(&st).unwrap_or_else(|| vec![false; p.blocks.len()]);
     let alike = super::lower::lane_uniform(&p, &st, &lanes, None, true);
+    if std::env::var_os("VICTORY_MESH_FIRST_DEBUG").is_some() {
+        let bytes = std::fs::read(dir.join("containers").join(format!("{}.dxbc", h.to_string_lossy()))).unwrap();
+        eprintln!("translate: {:?}; own set {:?}", crate::emit::translate(&bytes).err().map(|e| e.to_string()), super::lower::mesh_first_lane_own(&p, &st));
+    }
     let insts: Vec<&ir::Inst> = p.blocks.iter().flat_map(|b| b.insts.iter()).collect();
     let def = |v: ir::Value| insts.iter().find(|j| j.writes.iter().any(|w| w.1 == v)).copied();
     fn show(i: &ir::Inst) -> String {

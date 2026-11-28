@@ -7592,6 +7592,8 @@ impl<'a> Lower<'a> {
 
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
+        // (the instruction's place, for checks keyed by it: `mesh_first`)
+        self.cur_inst = i;
         let offset = inst.machine.offset;
         self.fault_site = offset as u32;
         let name = inst.name();
