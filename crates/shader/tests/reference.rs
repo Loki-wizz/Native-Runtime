@@ -106,13 +106,13 @@ fn pixel_stage(hlsl: &str, outs: &[(String, String)], has_in: bool) -> String {
 
 /// The reference's exports as the HLSL fields would hold them: `o{n}` for colour target n.
 /// Per target: the four components (None when disabled) and whether each is approximate.
-fn expected(d: &reference::Done, outs: &[(String, String)]) -> Result<Vec<(u32, [Option<u32>; 4], [bool; 4])>, String> {
+fn expected(d: &reference::Done, outs: &[(String, String)]) -> Result<Vec<(u32, [Option<u32>; 4], [bool; 4], [bool; 4])>, String> {
     outs.iter()
         .map(|(n, _)| {
             let t: u32 = n.strip_prefix('o').and_then(|t| t.parse().ok()).ok_or(format!("field {n}"))?;
             let e = d.exports.iter().find(|e| e.target == t).ok_or(format!("no export to target {t}"))?;
             let lane = e.exec.trailing_zeros() as usize;
-            Ok((t, [0, 1, 2, 3].map(|k| e.component(lane, k)), [0, 1, 2, 3].map(|k| e.approximate(lane, k))))
+            Ok((t, [0, 1, 2, 3].map(|k| e.component(lane, k)), [0, 1, 2, 3].map(|k| e.approximate(lane, k)), [0, 1, 2, 3].map(|k| e.filtered(lane, k))))
         })
         .collect()
 }
@@ -586,15 +586,88 @@ fn pattern(n: usize, bytes: usize) -> Vec<u8> {
     (0..bytes / 4).flat_map(|k| (((n * 64 + k % 61) as f32 * 0.25 + 1.0) * 1.1).to_bits().to_le_bytes()).collect()
 }
 
+/// Wall-clock per phase of the check, in microseconds, printed with the progress lines.
+static PHASE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+const PHASES: [&str; 5] = ["lift", "resources", "reference", "DXC", "WARP"];
+const LIFT: usize = 0;
+const RES: usize = 1;
+const REF: usize = 2;
+const DXC: usize = 3;
+const WARP: usize = 4;
+
+fn timed<T>(k: usize, f: impl FnOnce() -> T) -> T {
+    let t = std::time::Instant::now();
+    let r = f();
+    PHASE[k].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    r
+}
+
+fn phases() -> String {
+    PHASES.iter().zip(&PHASE).map(|(n, t)| format!("{n} {:.1} s", t.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6)).collect::<Vec<_>>().join(", ")
+}
+
+/// What one item of the check came to, for the progress lines.
+#[derive(Clone, Copy)]
+enum Came {
+    Agrees,
+    Disagrees,
+    Unchecked,
+    Skipped,
+}
+
+/// `f` over `items` on `REF_THREADS` threads (default a quarter of the processors), each with its
+/// own DXC and WARP device; results in item order. Prints a progress line every 100 items, so a
+/// killed run still shows its counts.
+fn par_map<T: Sync, R: Send>(what: &str, items: &[T], f: impl Fn(&shader::dxc::Dxc, &Warp, &T) -> R + Sync, came: impl Fn(&R) -> Came + Sync) -> Vec<R> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let threads = std::env::var("REF_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get() / 4)).max(1);
+    let (next, counts) = (AtomicUsize::new(0), [const { AtomicUsize::new(0) }; 4]);
+    let started = std::time::Instant::now();
+    let mut out: Vec<(usize, R)> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..threads)
+            .map(|_| {
+                sc.spawn(|| {
+                    let (dxc, warp) = (shader::dxc::Dxc::new().unwrap(), Warp::new());
+                    let mut mine = vec![];
+                    loop {
+                        let i = next.fetch_add(1, Relaxed);
+                        let Some(x) = items.get(i) else { break };
+                        let r = f(&dxc, &warp, x);
+                        counts[came(&r) as usize].fetch_add(1, Relaxed);
+                        let done: usize = counts.iter().map(|c| c.load(Relaxed)).sum();
+                        if done % 100 == 0 || done == items.len() {
+                            let c = counts.each_ref().map(|c| c.load(Relaxed));
+                            eprintln!("{what} {done}/{}: agree {}, disagree {}, unchecked {}, skipped {}; {:.0} s on {threads} threads ({})", items.len(), c[0], c[1], c[2], c[3], started.elapsed().as_secs_f64(), phases());
+                        }
+                        mine.push((i, r));
+                    }
+                    mine
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    out.sort_by_key(|x| x.0);
+    out.into_iter().map(|x| x.1).collect()
+}
+
+fn came(r: &Result<Tally, String>) -> Came {
+    match r {
+        Ok(t) if t.bad.is_empty() => Came::Agrees,
+        Ok(_) => Came::Disagrees,
+        Err(_) => Came::Unchecked,
+    }
+}
+
 /// What a lifted program reads besides its inputs, given the same data on both sides: each
 /// declared buffer over its own pattern; on the console side, each user table's pointer in its
 /// user register, buffer descriptors (V#) at the layout's table dwords pointing at those buffers,
 /// root descriptors' addresses, and root constants (small integers: they index heaps) in their
 /// user registers. 2D textures are TEX x TEX RGBA32F on both sides (a T# in the table; an SRV
-/// table on the host); every sampler is point-filtered with wrap addressing (a zeroed sampler
-/// heap; host point samplers), so sampling compares bit for bit. Lane C's remainders and
-/// per-table starts are 0, so the host views start where the descriptors do.
-/// Returns (user registers to set, console memory, the host's buffers).
+/// table on the PC side); every sampler is point-filtered with wrap addressing (a zeroed sampler
+/// heap; PC point samplers), so sampling compares bit for bit. Lane C's remainders and
+/// per-table starts are 0, so the PC views start where the descriptors do.
+/// Returns (user registers to set, console memory, the PC side's buffers).
 fn resources(l: &shader::lift::Lifted, p: &shader::store::Program, env: &shader::lift::Env) -> Result<(Vec<(usize, u32)>, reference::Memory, Vec<Buf>), String> {
     resources_with(l, p, env, false, 0)
 }
@@ -788,7 +861,7 @@ fn resources_with(l: &shader::lift::Lifted, p: &shader::store::Program, env: &sh
         }
         // The heap pointers follow the root parameters' user registers, the view heap first
         // (as the lifter places them). An all-zero S# is point filtering with wrap addressing
-        // (guide 8.2.11 table 46: filters 0 point, clamp 0 wrap), as the host's samplers are.
+        // (guide 8.2.11 table 46: filters 0 point, clamp 0 wrap), as the PC side's samplers are.
         let r = base + rs.params.iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 }).sum::<u32>() + (rs.flags & 0x400 != 0) as u32;
         sregs.push((r as usize, 0x2000_0000));
         mem.map(0x2000_0000, vec![0; 16 * SAMPLERS]);
@@ -899,21 +972,32 @@ fn vertex_wave(sregs: &[(usize, u32)], lanes: usize) -> Wave {
     w
 }
 
+/// For a component derived from a filtered (bilinear) sample: equal within 2^-7 of the larger
+/// magnitude or absolutely (texels here are in [0, 1)). The hardware's filter weights carry a
+/// few fraction bits only (D3D asks for 8 subtexel bits), so filtered values are counted apart.
+fn near_filtered(a: u32, b: u32) -> bool {
+    let (x, y) = (f32::from_bits(a) as f64, f32::from_bits(b) as f64);
+    same(a, b) || (x - y).abs() <= (2f64).powi(-7) * x.abs().max(y.abs()).max(1.0)
+}
+
 #[derive(Default)]
 struct Tally {
     components: usize,
     approximate: usize,
     approx_exact: usize,
+    filtered: usize,
     bad: Vec<String>,
 }
 
 impl Tally {
-    fn compare(&mut self, what: String, got: u32, want: u32, approx: bool) {
+    fn compare(&mut self, what: String, got: u32, want: u32, approx: bool, filtered: bool) {
         self.components += 1;
-        self.approximate += approx as usize;
-        self.approx_exact += (approx && same(got, want)) as usize;
-        if !(if approx { near(got, want) } else { same(got, want) }) {
-            self.bad.push(format!("{what}: WARP {got:#010x} reference {want:#010x}"));
+        self.approximate += (approx && !filtered) as usize;
+        self.approx_exact += (approx && !filtered && same(got, want)) as usize;
+        self.filtered += filtered as usize;
+        let ok = if filtered { near_filtered(got, want) } else if approx { near(got, want) } else { same(got, want) };
+        if !ok {
+            self.bad.push(format!("{what}: WARP {got:#010x} reference {want:#010x}{}", if filtered { " (filtered)" } else { "" }));
         }
     }
 }
@@ -929,9 +1013,9 @@ fn vertex_target(f: &str) -> Result<u32, String> {
 /// One vertex program: eight vertices by stream output against the reference's lanes 0-7.
 fn check_vertex(dxc: &shader::dxc::Dxc, warp: &Warp, key: &str, l: &shader::lift::Lifted, p: &shader::store::Program, env: &shader::lift::Env) -> Result<Tally, String> {
     vertex_inputs_ok(l)?;
-    let (sregs, mem, bufs) = resources(l, p, env)?;
+    let (sregs, mem, bufs) = timed(RES, || resources(l, p, env))?;
     let code = shader::isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
-    let done = reference::run(&code, vertex_wave(&sregs, 8), &mem, 1 << 20).map_err(|e| format!("reference refuses: {e}"))?;
+    let done = timed(REF, || reference::run(&code, vertex_wave(&sregs, 8), &mem, 1 << 20)).map_err(|e| format!("reference refuses: {e}"))?;
     let sems: Vec<(String, u32)> = l
         .outputs
         .iter()
@@ -941,8 +1025,8 @@ fn check_vertex(dxc: &shader::dxc::Dxc, warp: &Warp, key: &str, l: &shader::lift
             Ok((n.to_string(), s[n.len()..].parse().unwrap_or(0)))
         })
         .collect::<Result<_, String>>()?;
-    let vs = dxc.compile(&l.hlsl, l.profile, shader::lift::DXC_ARGS).map_err(|e| format!("DXC: {e}"))?;
-    let got = warp.stream(&vs, &sems, 8, &warp.bind(&bufs)?).map_err(|e| format!("WARP refuses: {e}"))?;
+    let vs = timed(DXC, || dxc.compile(&l.hlsl, l.profile, shader::lift::DXC_ARGS)).map_err(|e| format!("DXC: {e}"))?;
+    let got = timed(WARP, || warp.stream(&vs, &sems, 8, &warp.bind(&bufs)?).map_err(|e| format!("WARP refuses: {e}")))?;
     let mut t = Tally::default();
     for (j, (f, _)) in l.outputs.iter().enumerate() {
         let target = vertex_target(f)?;
@@ -952,7 +1036,7 @@ fn check_vertex(dxc: &shader::dxc::Dxc, warp: &Warp, key: &str, l: &shader::lift
         for k in 0..8usize {
             for c in 0..4 {
                 let Some(w) = e.component(k, c) else { continue };
-                t.compare(format!("{key} vertex {k} {f}.{c}"), got[(k * l.outputs.len() + j) * 4 + c], w, e.approximate(k, c));
+                t.compare(format!("{key} vertex {k} {f}.{c}"), got[(k * l.outputs.len() + j) * 4 + c], w, e.approximate(k, c), e.filtered(k, c));
             }
         }
     }
@@ -966,7 +1050,7 @@ fn check_pixel(dxc: &shader::dxc::Dxc, warp: &Warp, l: &shader::lift::Lifted, ke
     if l.hlsl.contains("i.pos_") {
         return Err("reads the position (its input registers are not modelled yet)".into());
     }
-    let (sregs, mut mem, bufs) = resources(l, p, env)?;
+    let (sregs, mut mem, bufs) = timed(RES, || resources(l, p, env))?;
     let attrs = ins.iter().filter(|(_, f)| f != "pos_").map(|(_, f)| f.trim_start_matches(|c: char| c.is_ascii_alphabetic()).parse::<usize>().map_err(|_| format!("input field {f}"))).collect::<Result<Vec<_>, _>>()?.into_iter().max();
     mem.params = (0..attrs.map_or(0, |m| m + 1)).map(|n| [0, 1, 2, 3].map(|c| [attr_value(n, c, 0).to_bits(), (attr_value(n, c, 1) - attr_value(n, c, 0)).to_bits(), (attr_value(n, c, 2) - attr_value(n, c, 0)).to_bits()])).collect();
     let code = shader::isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
@@ -981,17 +1065,17 @@ fn check_pixel(dxc: &shader::dxc::Dxc, warp: &Warp, l: &shader::lift::Lifted, ke
     for lane in 0..64 {
         (wave.v[0][lane], wave.v[1][lane]) = (0.25f32.to_bits(), 0.25f32.to_bits());
     }
-    let done = reference::run(&code, wave, &mem, 1 << 20).map_err(|e| format!("reference refuses: {e}"))?;
+    let done = timed(REF, || reference::run(&code, wave, &mem, 1 << 20)).map_err(|e| format!("reference refuses: {e}"))?;
     let want = expected(&done, &l.outputs)?;
-    let ps = dxc.compile(&pixel_stage(&l.hlsl, &l.outputs, !ins.is_empty()), l.profile, shader::lift::DXC_ARGS).map_err(|e| format!("DXC: {e}"))?;
-    let vs = dxc.compile(&vertex_stage(&signature(&dxc.disassemble(&ps).map_err(|e| format!("DXC: {e}"))?)), "vs_6_6", shader::lift::DXC_ARGS).map_err(|e| format!("our vertex stage: {e}"))?;
+    let ps = timed(DXC, || dxc.compile(&pixel_stage(&l.hlsl, &l.outputs, !ins.is_empty()), l.profile, shader::lift::DXC_ARGS)).map_err(|e| format!("DXC: {e}"))?;
+    let vs = timed(DXC, || dxc.compile(&vertex_stage(&signature(&dxc.disassemble(&ps).map_err(|e| format!("DXC: {e}"))?)), "vs_6_6", shader::lift::DXC_ARGS)).map_err(|e| format!("our vertex stage: {e}"))?;
     let targets: Vec<u32> = want.iter().map(|w| w.0).collect();
-    let got = warp.draw(&vs, &ps, &targets, &warp.bind(&bufs)?).map_err(|e| format!("WARP refuses: {e}"))?;
+    let got = timed(WARP, || warp.draw(&vs, &ps, &targets, &warp.bind(&bufs)?).map_err(|e| format!("WARP refuses: {e}")))?;
     let mut t = Tally::default();
-    for ((tg, w, ap), g) in want.iter().zip(&got) {
+    for ((tg, w, ap, fl), g) in want.iter().zip(&got) {
         for c in 0..4 {
             if let Some(w) = w[c] {
-                t.compare(format!("{key} o{tg}.{c}"), g[c], w, ap[c]);
+                t.compare(format!("{key} o{tg}.{c}"), g[c], w, ap[c], fl[c]);
             }
         }
     }
@@ -1027,10 +1111,10 @@ fn check_pair(dxc: &shader::dxc::Dxc, warp: &Warp, (vk, vl, vp, venv): (&str, &s
         return Err("pixel program void or reading the position, or vertex program without one".into());
     }
     vertex_inputs_ok(vl)?;
-    let (vs_regs, vs_mem, mut vs_bufs) = resources_with(vl, vp, venv, true, 0).map_err(|e| format!("vertex program: {e}"))?;
-    let (ps_regs, mut ps_mem, mut ps_bufs) = resources_with(pl, pp, penv, false, 8192).map_err(|e| format!("pixel program: {e}"))?;
+    let (vs_regs, vs_mem, mut vs_bufs) = timed(RES, || resources_with(vl, vp, venv, true, 0)).map_err(|e| format!("vertex program: {e}"))?;
+    let (ps_regs, mut ps_mem, mut ps_bufs) = timed(RES, || resources_with(pl, pp, penv, false, 8192)).map_err(|e| format!("pixel program: {e}"))?;
     let vcode = shader::isa::decode(&vp.code).map_err(|e| format!("decode: {}", e.why))?;
-    let vd = reference::run(&vcode, vertex_wave(&vs_regs, 3), &vs_mem, 1 << 20).map_err(|e| format!("the reference refuses the vertex program: {}", e.split(" at 0x").next().unwrap_or("")))?;
+    let vd = timed(REF, || reference::run(&vcode, vertex_wave(&vs_regs, 3), &vs_mem, 1 << 20)).map_err(|e| format!("the reference refuses the vertex program: {}", e.split(" at 0x").next().unwrap_or("")))?;
     // Its parameters as the primitive's: P0 = vertex 0, P10 = 1 - 0, P20 = 2 - 0. A parameter or
     // component it never exports is 0, as the lifted Out's zero start holds it.
     let ins = inputs(&pl.hlsl);
@@ -1057,11 +1141,11 @@ fn check_pair(dxc: &shader::dxc::Dxc, warp: &Warp, (vk, vl, vp, venv): (&str, &s
         (w.v[0][lane], w.v[1][lane]) = (0.25f32.to_bits(), 0.25f32.to_bits());
     }
     let pcode = shader::isa::decode(&pp.code).map_err(|e| format!("decode: {}", e.why))?;
-    let pd = reference::run(&pcode, w, &ps_mem, 1 << 20).map_err(|e| format!("the reference refuses the pixel program: {}", e.split(" at 0x").next().unwrap_or("")))?;
+    let pd = timed(REF, || reference::run(&pcode, w, &ps_mem, 1 << 20)).map_err(|e| format!("the reference refuses the pixel program: {}", e.split(" at 0x").next().unwrap_or("")))?;
     let want = expected(&pd, &pl.outputs)?;
     // The pair on WARP: the wrappers must keep the lifted stages' signatures.
-    let compile = |src: &str, profile: &str| dxc.compile(src, profile, shader::lift::DXC_ARGS).map_err(|e| format!("DXC: {e}"));
-    let dis = |b: &[u8]| dxc.disassemble(b).map_err(|e| format!("DXC: {e}"));
+    let compile = |src: &str, profile: &str| timed(DXC, || dxc.compile(src, profile, shader::lift::DXC_ARGS)).map_err(|e| format!("DXC: {e}"));
+    let dis = |b: &[u8]| timed(DXC, || dxc.disassemble(b)).map_err(|e| format!("DXC: {e}"));
     let vs = compile(&vertex_pair_stage(&vl.hlsl), vl.profile)?;
     if signature_of(&dis(&vs)?, "; Output signature:") != signature_of(&dis(&compile(&vl.hlsl, vl.profile)?)?, "; Output signature:") {
         return Err("our wrapper changed the vertex stage's output signature".into());
@@ -1078,12 +1162,12 @@ fn check_pair(dxc: &shader::dxc::Dxc, warp: &Warp, (vk, vl, vp, venv): (&str, &s
     }
     vs_bufs.append(&mut ps_bufs);
     let targets: Vec<u32> = want.iter().map(|w| w.0).collect();
-    let got = warp.draw(&vs, &ps, &targets, &warp.bind(&vs_bufs)?).map_err(|e| format!("WARP refuses the pair: {e}"))?;
+    let got = timed(WARP, || warp.draw(&vs, &ps, &targets, &warp.bind(&vs_bufs)?).map_err(|e| format!("WARP refuses the pair: {e}")))?;
     let mut t = Tally::default();
-    for ((tg, w, ap), g) in want.iter().zip(&got) {
+    for ((tg, w, ap, fl), g) in want.iter().zip(&got) {
         for c in 0..4 {
             if let Some(w) = w[c] {
-                t.compare(format!("{vk}+{pk} o{tg}.{c}"), g[c], w, ap[c] || vs_approx);
+                t.compare(format!("{vk}+{pk} o{tg}.{c}"), g[c], w, ap[c] || vs_approx, fl[c]);
             }
         }
     }
@@ -1122,23 +1206,38 @@ fn without_known(mut bad: Vec<String>, checked: Option<&std::collections::BTreeS
 /// the floor fails.
 #[test]
 fn lifted_pairs_agree_with_the_reference_executor() {
-    let dxc = shader::dxc::Dxc::new().unwrap();
     let progs: std::collections::HashMap<String, shader::store::Program> = programs().into_iter().collect();
     let envs = envs();
     let no_env = shader::lift::Env::default();
-    let warp = Warp::new();
-    let pairs = game_pairs();
+    let pairs: Vec<(String, String)> = game_pairs().into_iter().collect();
     let env = |k: &str| envs.get(k).unwrap_or(&no_env);
-    // One conversion per program, not one per pair it appears in (the orchestrator's train fix).
-    let lifted: std::collections::HashMap<&String, shader::lift::Lifted> = pairs.iter().flat_map(|(v, p)| [v, p]).collect::<std::collections::BTreeSet<_>>().into_iter().filter_map(|k| Some((k, shader::lift::lift_with(k, progs.get(k)?, env(k)).ok()?))).collect();
+    // One conversion per program, not one per pair it appears in.
+    let started = std::time::Instant::now();
+    let keys: Vec<&String> = pairs.iter().flat_map(|(v, p)| [v, p]).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    let lifts = par_map("lifting", &keys, |_, _, k| timed(LIFT, || shader::lift::lift_with(k, progs.get(*k)?, env(k)).ok()), |l| if l.is_some() { Came::Agrees } else { Came::Skipped });
+    let lifted: std::collections::HashMap<&String, shader::lift::Lifted> = keys.iter().copied().zip(lifts).filter_map(|(k, l)| Some((k, l?))).collect();
     let lift = |k: &String| lifted.get(k);
+    let results = par_map(
+        "pairs",
+        &pairs,
+        |dxc, warp, (vk, pk)| {
+            let (vl, pl) = (lift(vk)?, lift(pk)?);
+            Some(check_pair(dxc, warp, (vk, vl, &progs[vk], env(vk)), (pk, pl, &progs[pk], env(pk))))
+        },
+        |r| match r {
+            None => Came::Skipped,
+            Some(Ok((t, _))) if t.bad.is_empty() => Came::Agrees,
+            Some(Ok(_)) => Came::Disagrees,
+            Some(Err(_)) => Came::Unchecked,
+        },
+    );
     let (mut both, mut checked, mut varying, mut components) = (0, 0, 0, 0);
     let mut unchecked = vec![];
     let mut bad = vec![];
-    for (vk, pk) in &pairs {
-        let (Some(vl), Some(pl)) = (lift(vk), lift(pk)) else { continue };
+    for ((vk, pk), r) in pairs.iter().zip(results) {
+        let Some(r) = r else { continue };
         both += 1;
-        match check_pair(&dxc, &warp, (vk, vl, &progs[vk], env(vk)), (pk, pl, &progs[pk], env(pk))) {
+        match r {
             Ok((t, differs)) => {
                 checked += 1;
                 varying += differs as usize;
@@ -1148,6 +1247,7 @@ fn lifted_pairs_agree_with_the_reference_executor() {
             Err(e) => unchecked.push((format!("{vk}+{pk}"), e)),
         }
     }
+    eprintln!("time {:.0} s ({})", started.elapsed().as_secs_f64(), phases());
     eprintln!("game pairs {}: both lifted {both}; checked {checked} as real pipelines ({varying} with a parameter the pixel program reads that differs between the vertices; {components} output components); not checked {}", pairs.len(), unchecked.len());
     for (w, n) in by_reason(&unchecked) {
         eprintln!("  not checked, {w}: {n}");
@@ -1163,39 +1263,66 @@ fn lifted_pairs_agree_with_the_reference_executor() {
 /// floor fails.
 #[test]
 fn lifted_programs_agree_with_the_reference_executor() {
-    let dxc = shader::dxc::Dxc::new().unwrap();
     let progs = programs();
-    let warp = Warp::new();
     let envs = envs();
     let no_env = shader::lift::Env::default();
     let (mut lifted, mut void, mut checked, mut checked_vs, mut with_inputs) = (0, 0, 0, 0, 0);
     let (mut components, mut components_vs, mut approximate, mut approx_exact) = (0, 0, 0, 0);
+    let (mut filtered_programs, mut filtered_components) = (0, 0);
     let mut unchecked: Vec<(String, String)> = vec![];
     let mut bad = vec![];
     let mut disagreeing = std::collections::BTreeSet::new();
     let mut checked_keys = std::collections::BTreeSet::new();
-    for (key, p) in &progs {
-        let env = envs.get(key).unwrap_or(&no_env);
-        let Ok(l) = shader::lift::lift_with(key, p, env) else { continue };
-        if std::env::var("REF_HLSL").is_ok_and(|k| k == *key) {
-            eprintln!("{}", l.hlsl);
-        }
+    let started = std::time::Instant::now();
+    // Per program: None if it does not lift; else (void, vertex, with inputs, the check).
+    let results = par_map(
+        "programs",
+        &progs,
+        |dxc, warp, (key, p)| {
+            // Compute programs are not drawn here (lane E's compute check runs them): not lifted.
+            // REF_ONLY=<key>[,<key>...]: only those programs (the floors then fail).
+            if p.stage == shader::lift::COMPUTE || std::env::var("REF_ONLY").is_ok_and(|o| !o.split(',').any(|k| k == key)) {
+                return None;
+            }
+            let env = envs.get(key).unwrap_or(&no_env);
+            let t = std::time::Instant::now();
+            let l = timed(LIFT, || shader::lift::lift_with(key, p, env));
+            if t.elapsed().as_secs_f64() > 1.0 {
+                eprintln!("slow lift {key}: stage {} {:.1} s, {}", p.stage, t.elapsed().as_secs_f64(), l.as_ref().map_or_else(|e| format!("refused: {}", e.chars().take(80).collect::<String>()), |_| "lifted".into()));
+            }
+            let l = l.ok()?;
+            if std::env::var("REF_HLSL").is_ok_and(|k| k == *key) {
+                eprintln!("{}", l.hlsl);
+                eprintln!("static samplers: {:?}", env.rootsig.as_ref().map(|r| &r.samplers));
+            }
+            if l.void {
+                return Some((true, false, false, Err(String::new())));
+            }
+            if std::env::var_os("REF_TRACE").is_some() {
+                eprintln!("trace {key}");
+            }
+            let vertex = l.profile.starts_with("vs_");
+            let r = if vertex {
+                check_vertex(dxc, warp, key, &l, p, env)
+            } else if l.profile.starts_with("ps_") {
+                check_pixel(dxc, warp, &l, key, p, env)
+            } else {
+                Err(format!("{} programs are not drawn by this check", l.profile))
+            };
+            Some((false, vertex, !inputs(&l.hlsl).is_empty(), r))
+        },
+        |r| match r {
+            None | Some((true, ..)) => Came::Skipped,
+            Some((.., r)) => came(r),
+        },
+    );
+    for ((key, _), r) in progs.iter().zip(results) {
+        let Some((is_void, vertex, has_inputs, r)) = r else { continue };
         lifted += 1;
-        if l.void {
+        if is_void {
             void += 1;
             continue;
         }
-        if std::env::var_os("REF_TRACE").is_some() {
-            eprintln!("trace {key}");
-        }
-        let vertex = l.profile.starts_with("vs_");
-        let r = if vertex {
-            check_vertex(&dxc, &warp, key, &l, p, env)
-        } else if l.profile.starts_with("ps_") {
-            check_pixel(&dxc, &warp, &l, key, p, env)
-        } else {
-            Err(format!("{} programs are not drawn by this check", l.profile))
-        };
         match r {
             Ok(t) => {
                 checked_keys.insert(key.clone());
@@ -1205,10 +1332,12 @@ fn lifted_programs_agree_with_the_reference_executor() {
                 } else {
                     checked += 1;
                     components += t.components;
-                    with_inputs += !inputs(&l.hlsl).is_empty() as usize;
+                    with_inputs += has_inputs as usize;
                 }
                 approximate += t.approximate;
                 approx_exact += t.approx_exact;
+                filtered_programs += (t.filtered > 0) as usize;
+                filtered_components += t.filtered;
                 if !t.bad.is_empty() {
                     disagreeing.insert(key.clone());
                 }
@@ -1218,7 +1347,9 @@ fn lifted_programs_agree_with_the_reference_executor() {
         }
     }
     let disagree = disagreeing.len();
+    eprintln!("time {:.0} s ({})", started.elapsed().as_secs_f64(), phases());
     eprintln!("lifted {lifted}: checked {checked} pixel programs as real pipelines ({with_inputs} with vertex inputs; {components} output components) and {checked_vs} vertex programs by stream output (8 vertices each, {components_vs} output components); {approximate} components compared within a tolerance after a transcendental or an interpolation, {approx_exact} of them equal bit for bit; agree {}, disagree {disagree}; no colour output (nothing to compare) {void}", checked + checked_vs - disagree.min(checked + checked_vs));
+    eprintln!("of them with filtered sampling, compared within 2^-7: {filtered_programs} programs, {filtered_components} components");
     eprintln!("lifted but not checked: {}", unchecked.len());
     for (w, n) in by_reason(&unchecked) {
         eprintln!("  {n}: {w}");
