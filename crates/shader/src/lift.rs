@@ -685,7 +685,9 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let float_ops = ["v_add_f32", "v_sub_f32", "v_subrev_f32", "v_mul_f32", "v_mac_f32", "v_mad_f32", "v_madmk_f32", "v_madak_f32", "v_min_f32", "v_max_f32", "v_mul_legacy_f32", "v_floor_f32", "v_ceil_f32", "v_trunc_f32", "v_fract_f32", "v_rndne_f32", "v_fma_f32", "v_fmac_f32", "v_fmamk_f32", "v_fmaak_f32", "v_min3_f32", "v_max3_f32", "v_log_f32", "v_exp_f32", "v_rcp_f32", "v_rsq_f32", "v_sqrt_f32", "v_sin_f32", "v_cos_f32"];
     let is_float = float_ops.contains(&name);
     let is_float = is_float || compute::FLOAT_OPS.contains(&name);
-    if !is_float && (abs != 0 || neg != 0 || omod != 0 || clamp) {
+    // Lane H: integer-to-float converts take output modifiers on their float result (guide 6.2.2).
+    let out_mods = matches!(name, "v_cvt_f32_u32" | "v_cvt_f32_i32") && abs == 0 && neg == 0;
+    if !is_float && !out_mods && (abs != 0 || neg != 0 || omod != 0 || clamp) {
         return refuse(format!("{name} with input or output modifiers"));
     }
     let mut s = Vec::new();
@@ -835,7 +837,7 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         "v_subrev_nc_u32" => format!("({} - {})", s[1], s[0]),
         // V_CNDMASK_B32 with SDWA (VOP2: the mask is VCC): D = VCC ? S1 : S0.
         "v_cndmask_b32" if i.enc == Enc::Vop2 && c.vcc => format!("(vcc_l ? {} : {})", s[1], s[0]),
-        "v_cvt_f32_u32" => format!("asuint((float){})", s[0]),
+        "v_cvt_f32_u32" => fres(format!("(float){}", s[0]), omod, clamp),
         // Guide 12.8 VOP1 V_CVT_F32_F16 / V_CVT_F16_F32; VOP3 op_sel (bits 14:11): bit 0 reads the
         // source's high half, bit 3 writes the result to the destination's high half; the other
         // half of the destination is kept (guide 12.12, op_sel[3]).
@@ -858,7 +860,7 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
                 (true, false) => return refuse(format!("v_cvt_f16_f32 into the high half of v{dst}, whose low half is not written")),
             }
         }
-        "v_cvt_f32_i32" => format!("asuint((float)asint({}))", s[0]),
+        "v_cvt_f32_i32" => fres(format!("(float)asint({})", s[0]), omod, clamp),
         // Guide 12.8 VOP1 V_CVT_I32_F32 / V_CVT_U32_F32: truncate; out of range (and infinity)
         // saturates, NaN gives 0.
         "v_cvt_i32_f32" => format!("amd_cvt_i32(asfloat({}))", s[0]),
