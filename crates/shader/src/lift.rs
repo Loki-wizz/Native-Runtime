@@ -274,7 +274,9 @@ fn clobber(c: &mut Ctx, r: u32) -> Result<(), String> {
     c.sym.remove(&r);
     c.konst.remove(&r);
     c.masks.remove(&r);
-    if r > 0 {
+    // A wave64 mask pair starting one below holds r too; a wave32 mask is one register (tree
+    // mode knows the size).
+    if r > 0 && !(c.tree && !c.w64) {
         c.masks.remove(&(r - 1));
     }
     Ok(())

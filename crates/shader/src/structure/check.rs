@@ -60,6 +60,25 @@ impl Thread {
             }
         }
         debug_assert_eq!(active, self.act());
+        if let Some(last) = super::opaque_at(k) {
+            // An opaque region, as one instruction: one record where it starts, and every
+            // register it may write (exec aside: the same at its exit) becomes data of its own.
+            if active {
+                self.trace.push((k as u32, 2));
+            }
+            for j in k..=last {
+                for r in super::regs::regs(&code[j]).1 {
+                    if r < 128 && r != EXEC && r != EXEC + 1 {
+                        self.r.v[r as usize] = mix(seed, j as u64 | (r as u64) << 32 | 7 << 48) as u32;
+                        self.r.known[r as usize] = false;
+                    } else if r == SCC {
+                        self.r.scc = mix(seed, j as u64 | 7 << 48) & 1 == 1;
+                        self.r.scc_known = false;
+                    }
+                }
+            }
+            return;
+        }
         if vector(i) {
             if self.runs.len() < code.len() {
                 self.runs.resize(code.len(), 0);
@@ -579,7 +598,7 @@ pub fn structured_with(code: &[Inst], w64: bool, mut merge: std::collections::Ha
             Ok(t) => {
                 let all_run = merge.len() >= code.len();
                 let caps = super::Caps { rounds, all_run, skip_searches_cut: cut + g.skip_searches_cut, run_instructions: run_count(&t), ..Default::default() };
-                break super::Structured { body: t, lane_scc: g.lane_scc, wave_scc: g.wave_scc, wave_any_at: g.wave_any_at, wave_votes: g.wave_votes, mask_data: g.mask_data, caps };
+                break super::Structured { body: t, lane_scc: g.lane_scc, wave_scc: g.wave_scc, wave_any_at: g.wave_any_at, wave_votes: g.wave_votes, mask_data: g.mask_data, caps, opaque: Vec::new() };
             }
             Err(cycle) => {
                 cut += g.skip_searches_cut;

@@ -806,9 +806,11 @@ pub(super) fn set_mask(c: &mut Ctx, r: u32) -> Result<(), String> {
     }
     // The pair's high half too (wave64; in straight-line code the size may be unknown).
     clobber(c, r)?;
-    clobber(c, r + 1)?;
     c.written_s.remove(&r);
-    c.written_s.remove(&(r + 1));
+    if !(c.tree && !c.w64) {
+        clobber(c, r + 1)?;
+        c.written_s.remove(&(r + 1));
+    }
     if c.masks.insert(r) {
         let decl = format!("    bool m{r} = false;");
         if !c.pre.contains(&decl) {
