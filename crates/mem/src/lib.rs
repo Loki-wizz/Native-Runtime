@@ -24,7 +24,7 @@ mod watch;
 
 pub use budget::set_streamed;
 pub use card::{attach_device, write_only_heaps, WINDOW};
-pub use homes::{clear_home, gpu_address, home, home_for, set_home, set_outer_home, slow_line, Access, GpuHome};
+pub use homes::{clear_home, clear_outer_home, gpu_address, home, home_for, set_home, set_outer_home, set_outer_home_filled, set_release_later, slow_line, Access, GpuHome};
 pub use pages::{MapEvent, PAGE};
 pub use resources::{resource_made, resource_released, resource_spans, ResourceHome, Span};
 pub use residue::graphics_page_sent;
@@ -353,6 +353,10 @@ fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
     if pages.is_some() && region_at(va).is_some_and(|r| r.home == Part) && !resources::on_card(va, count * PAGE) {
         resources::graphics_heap_mapped(Some(va));
     }
+    // Asked before the state lock (it takes the move's own locks).
+    let lay_out = pages.is_some()
+        && region_at(va).is_some_and(|r| r.home == Part)
+        && regions().iter().find(|r| r.home == Placeholder && va >= r.base && va < r.base + r.size).is_some_and(|gh| !resources::graphics_heap_moved(gh.base, gh.size));
     let mut ev = Vec::new();
     let ok = {
         let mut s = state();
@@ -368,8 +372,12 @@ fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
             }
             Some(p) => {
                 shown_twice(&s, va, p);
-                // The graphics heap's parts: their pages laid out in one section by address.
-                if s.region(va, PAGE).is_some_and(|r| r.home == Part) {
+                // The graphics heap's parts: their pages laid out in one section by address, so
+                // one buffer over the section reads three parts as one (exe: X-416). Only while
+                // the heap is in PC memory (the =0 fallback, or a move the driver refused): a
+                // moved heap's card-read parts are a card buffer already, and the parts still
+                // mapped here are read by the processor alone (X-566..X-585).
+                if lay_out {
                     if let Some(gh) = s.regions.iter().find(|r| r.home == Placeholder && va >= r.base && va < r.base + r.size).cloned() {
                         s.pages.lay_out(va, p, gh.base, gh.size);
                     }
@@ -510,6 +518,17 @@ extern "system" fn transfer_memory(dir: u32, bytes: u64) -> i32 {
     1
 }
 
+// XMemVirtualQuery(address, info, length) -> bytes written, as VirtualQuery: our memory is
+// Windows memory, so Windows' own answer is the PC one (XboxBvhBuilder.dll imports it; exe:
+// lane X's ANSWERS.tsv; the shape is VirtualQuery's, inferred from the name, to be validated).
+extern "system" fn virtual_query(addr: usize, info: *mut c_void, len: usize) -> usize {
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn VirtualQuery(addr: usize, info: *mut c_void, len: usize) -> usize;
+    }
+    unsafe { VirtualQuery(addr, info, len) }
+}
+
 macro_rules! export {
     ($name:literal, $f:expr) => {
         host::Export { dll: "xmem.dll", name: $name, addr: $f as *const c_void }
@@ -518,7 +537,7 @@ macro_rules! export {
 
 type SiteFn = unsafe extern "system" fn(usize, usize, usize, usize, usize);
 
-static EXPORTS: [host::Export; 14] = [
+static EXPORTS: [host::Export; 15] = [
     // Patch sites of `sites\mem.patches.txt`, called by host after the original call.
     host::Export { dll: "site", name: "mem_chunk_pop_a", addr: ring::chunk_popped as SiteFn as *const c_void },
     host::Export { dll: "site", name: "mem_chunk_pop_b", addr: ring::chunk_popped as SiteFn as *const c_void },
@@ -534,9 +553,10 @@ static EXPORTS: [host::Export; 14] = [
     export!("XMemMapPhysicalPagesScatter", map_physical_pages_scatter as unsafe extern "system" fn(*const u64, u32, *const u64) -> i32),
     export!("XMemTransferMemory", transfer_memory as extern "system" fn(u32, u64) -> i32),
     export!("XMemVirtualAlloc", virtual_alloc as extern "system" fn(usize, usize, u32, u64, u32) -> usize),
+    export!("XMemVirtualQuery", virtual_query as extern "system" fn(usize, *mut c_void, usize) -> usize),
 ];
 
-/// The console-only imports this crate answers (the 12 of xmem.dll), and its patch sites, for
+/// The console-only imports this crate answers (the 13 of xmem.dll), and its patch sites, for
 /// the binder in `host`.
 pub fn exports() -> host::Exports {
     &EXPORTS

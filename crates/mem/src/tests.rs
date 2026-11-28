@@ -145,7 +145,7 @@ fn alloc_goes_to_default_then_through_the_hooks() {
     let p = unsafe { alloc(0x80, 0) };
     assert!(!p.is_null());
     unsafe { free(p, 0) };
-    assert_eq!(exports().iter().filter(|e| e.dll == "xmem.dll").count(), 12);
+    assert_eq!(exports().iter().filter(|e| e.dll == "xmem.dll").count(), 13);
     // Handed down: the title's hooks answer, with the size and attributes as asked.
     static SEEN: [AtomicUsize; 3] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
     unsafe extern "system" fn hook_alloc(size: usize, attrs: u64) -> *mut c_void {
@@ -298,4 +298,14 @@ fn the_memory_line_counts_by_kind() {
     assert!(l.contains("card copies 1000 MB") && l.contains("2 per-frame PC 0 MB, card 2328 MB"), "{l}");
     assert!(l.contains("card 5000 of 9300 MB budget, 1672 MB of it in none of mem's homes"), "{l}");
     assert!(l.contains("loader word 6000 MB (game's 6236, loader's total 4000)"), "{l}");
+}
+
+/// A card-only commit: no slow-form home before its resource, and the resource goes to the card.
+#[test]
+fn card_only_commit_homes_on_the_card() {
+    let _serial = crate::serial();
+    let c = va(4 << 20, 0x20003000, 0x283, 0x2004);
+    assert!(home(c as u64).is_none(), "no PC-memory home for a card-only commit");
+    let flags = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    assert!(matches!(resources::resource_made(c as u64, 4 << 20, flags), resources::ResourceHome::Card));
 }

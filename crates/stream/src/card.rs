@@ -17,6 +17,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::layout::{self, Level, Pattern};
 use crate::pool::Card;
+use crate::runs::Runs;
 
 static SENT: host::Counter = host::Counter::new("stream: ranges copied to the card");
 static SENT_BYTES: host::Counter = host::Counter::new("stream: bytes copied to the card");
@@ -77,11 +78,94 @@ pub struct D3dCard {
     /// Streamed textures by game address, and the pool ranges over their levels.
     textures: HashMap<u64, Tex>,
     tex_ranges: HashMap<u64, TexRange>,
-    /// Ranges of textures since replaced at their address: their sends go nowhere.
-    dead: HashSet<u64>,
+    /// Ranges of textures dropped since the last `take_forgotten`: wire takes them out of the
+    /// pool, so no send names them again.
+    forgotten: Vec<u64>,
     /// Textures the processor maps and writes (X-478, X-480), by game address.
     mapped: HashMap<u64, Mapped>,
+    /// Card memory for reserved textures: tile runs from a few large heaps.
+    tiles: Runs,
+    tile_heaps: Vec<ID3D12Heap>,
+    /// Staging: byte runs from a few large upload buffers, mapped for good.
+    uploads: Runs,
+    upload_chunks: Vec<(ID3D12Resource, usize)>,
+    /// Runs given back once the copy queue passes a value: (value, tiles or uploads, run).
+    retire: VecDeque<(u64, gfx::CardMark, bool, Run)>,
+    /// Staging runs of uploads dropped unsubmitted.
+    orphans: Orphans,
+    /// The streaming GPU window as one card buffer (audit A4), once made.
+    window: Option<Window>,
+    /// Card memory for window tiles: tile runs from heaps that hold buffers.
+    page_tiles: Runs,
+    page_heaps: Vec<ID3D12Heap>,
+    /// Window tiles whose bytes are to be copied, for a stream worker: (tile, generation,
+    /// pool page, first byte, end byte in the tile).
+    page_queue: Vec<(u32, u64, u32, u64, u64)>,
+    /// Window tiles' card memory given back once the copy queue passes a value and the card is
+    /// past every game list recorded before (they may read the tiles).
+    retire_pages: VecDeque<(u64, gfx::CardMark, Run)>,
 }
+
+/// A run of a `Runs`: (chunk, start, length).
+type Run = (usize, u64, u64);
+
+/// The streaming GPU window as reserved card buffers, a part at most the card's per-resource
+/// size, each registered as mem's outer home over its span: every window address resolves to
+/// `part + offset`, described or not. A window tile gets card memory when bytes that are no
+/// texture's land in it (copied once, on the copy queue), and gives it back when its page leaves
+/// the GPU view. A tile with no card memory reads zeros (counted where binds resolve).
+struct Window {
+    part_tiles: u64,
+    parts: Vec<ID3D12Resource>,
+    /// Card memory of each window tile that has some.
+    runs: HashMap<u32, Run>,
+    /// Each tile's generation: a copy begun for an older one is dropped.
+    gens: HashMap<u32, u64>,
+}
+
+static WINDOW_PARTS: host::Counter = host::Counter::new("stream: card buffers over the streaming window (its outer home; parts the card's per-resource size)");
+static WINDOW_TILES: host::Counter = host::Counter::new("stream: window tiles given card memory (bytes that are no texture's arrived in them)");
+static WINDOW_TILES_BACK: host::Counter = host::Counter::new("stream: window tiles whose card memory went back (their page left the GPU view)");
+static WINDOW_BYTES: host::Counter = host::Counter::new("stream: bytes copied into the window buffer");
+static BUFFER_BY_WINDOW: host::Counter = host::Counter::new("stream: buffer ranges answered by the window buffer (no copy of their own)");
+
+/// Whether window tile `t` has card memory: one bit a tile, read by binds without a lock.
+static FILLED: std::sync::OnceLock<(u64, u64, Box<[std::sync::atomic::AtomicU64]>)> = std::sync::OnceLock::new();
+
+fn set_filled(t: u32, on: bool) {
+    if let Some((_, _, bits)) = FILLED.get() {
+        let (w, b) = (t as usize / 64, 1u64 << (t % 64));
+        if on {
+            bits[w].fetch_or(b, std::sync::atomic::Ordering::Release);
+        } else {
+            bits[w].fetch_and(!b, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Whether the window address `va` has card memory behind it (true outside the window).
+pub fn window_filled(va: u64) -> bool {
+    let Some((base, size, bits)) = FILLED.get() else { return true };
+    if va < *base || va >= base + size {
+        return true;
+    }
+    let t = (va - base) / crate::pool::TILE;
+    bits[t as usize / 64].load(std::sync::atomic::Ordering::Acquire) >> (t % 64) & 1 != 0
+}
+
+/// The window buffer is the default; `VICTORY_WINDOW_BUFFER=0` keeps a card copy per bound
+/// buffer range (the earlier form, until a card run passes).
+pub fn window_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WINDOW_BUFFER").map_or(true, |v| v != "0"))
+}
+
+/// Tiles in a new heap of card memory (64 MiB), bytes in a new upload buffer (64 MiB); a larger
+/// request gets a piece its own size.
+const TILE_CHUNK: u64 = 1024;
+const UPLOAD_CHUNK: u64 = 64 << 20;
+static TILE_HEAPS: host::Counter = host::Counter::new("stream: card heaps made for streamed textures' tiles (64 MiB, more as needed)");
+static UPLOAD_CHUNKS: host::Counter = host::Counter::new("stream: upload buffers made for staging (64 MiB, more as needed)");
 
 /// A texture the processor maps: its resource (gfx's), the game's description, and where the
 /// processor writes its console bytes (`len` of them).
@@ -109,6 +193,8 @@ pub struct Job {
 enum What {
     Levels { va: u64, subs: Vec<u32>, res: ID3D12Resource, desc: D3D12_RESOURCE_DESC, pattern: &'static Pattern, levels: Vec<Level> },
     Buffer { gpu: u64, dst: ID3D12Resource },
+    /// Bytes of a window tile, copied into the window buffer at the tile's place.
+    Page { tile: u32, gen: u64, lo: u64 },
     /// Every subresource of a mapped texture from its console bytes (a Bink decode).
     Whole { va: u64, res: ID3D12Resource, desc: D3D12_RESOURCE_DESC, pattern: &'static Pattern, levels: Vec<Level>, subs: Vec<u32>, slice: usize },
     /// One subresource's linear rows (an XG copy): no console layout on the way.
@@ -117,11 +203,33 @@ enum What {
 
 /// An upload buffer, mapped, and the footprints of the subresources it holds (none: a buffer's).
 struct Upload {
+    /// The chunk the run is in, and the run (footprint offsets are from the chunk's start).
     buf: ID3D12Resource,
+    run: Run,
     at: *mut u8,
     len: usize,
     fps: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
+    /// Where the run goes if the upload is dropped unsubmitted (a job dropped anywhere): the
+    /// card takes it back at its next reclaim. None once submitted.
+    back: Option<Orphans>,
+}
+
+type Orphans = std::sync::Arc<std::sync::Mutex<Vec<Run>>>;
+
+impl Upload {
+    /// Submitted: its run is retired with the submission instead.
+    fn submitted(&mut self) {
+        self.back = None;
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        if let Some(b) = self.back.take() {
+            b.lock().unwrap().push(self.run);
+        }
+    }
 }
 
 // SAFETY: the upload buffer's mapping is written by one worker between `begin` and `finish`;
@@ -139,6 +247,8 @@ impl Job {
                 let mips = desc.MipLevels as u32;
                 fill_levels(&self.up, desc, pattern, levels, subs, &|sub| &src[(sub / mips) as usize * slice + levels[(sub % mips) as usize].start..]);
             }
+            // SAFETY: the run is `len` bytes, the job's own.
+            What::Page { .. } => unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), self.up.at, self.up.len.min(src.len())) },
             What::Rows { .. } => unreachable!("rows are filled by fill_rows"),
         }
     }
@@ -155,7 +265,7 @@ impl Job {
         for z in 0..depth {
             for y in 0..rows {
                 // SAFETY: the footprint is inside the mapping; the caller vouches for `src`.
-                unsafe { std::ptr::copy_nonoverlapping(src.add(z * plane + y * pitch), self.up.at.add(fp.Offset as usize + (z * rows + y) * row), bytes) };
+                unsafe { std::ptr::copy_nonoverlapping(src.add(z * plane + y * pitch), self.up.at.add(fp.Offset as usize - self.up.run.1 as usize + (z * rows + y) * row), bytes) };
             }
         }
     }
@@ -165,8 +275,10 @@ impl Job {
 fn fill_levels<'a>(up: &Upload, desc: &D3D12_RESOURCE_DESC, pattern: &Pattern, levels: &[Level], subs: &[u32], span: &dyn Fn(u32) -> &'a [u8]) {
     let mips = desc.MipLevels as u32;
     let bc = layout::element(desc.Format.0 as u32).is_some_and(|e| e.1);
-    // SAFETY: the mapping is `len` bytes, written only here until its copy is recorded.
+    // SAFETY: the run is `len` bytes of the chunk's mapping, written only here until its copy
+    // is recorded; footprint offsets are from the chunk's start.
     let all = unsafe { std::slice::from_raw_parts_mut(up.at, up.len) };
+    let base = up.run.1 as usize;
     for (k, &sub) in subs.iter().enumerate() {
         let l = &levels[(sub % mips) as usize];
         let (fp, rows) = (&up.fps[k], up.rows[k] as usize);
@@ -174,7 +286,7 @@ fn fill_levels<'a>(up: &Upload, desc: &D3D12_RESOURCE_DESC, pattern: &Pattern, l
         // The PC's element counts of this level (its footprint) bound the console's.
         let fw = if bc { (fp.Footprint.Width as usize).div_ceil(4) } else { fp.Footprint.Width as usize };
         let lvl = Level { w: l.w.min(fw), h: l.h.min(rows), ..l.clone() };
-        layout::detile_level(pattern, &lvl, &span(sub)[..l.len], &mut all[fp.Offset as usize..], pitch, pitch * rows);
+        layout::detile_level(pattern, &lvl, &span(sub)[..l.len], &mut all[fp.Offset as usize - base..], pitch, pitch * rows);
     }
 }
 
@@ -192,12 +304,14 @@ struct Tex {
     packed: D3D12_PACKED_MIP_INFO,
     /// Card memory of each standard subresource that has its bytes, and of the packed levels
     /// with the subresources that hold it.
-    heaps: HashMap<u32, ID3D12Heap>,
-    packed_heap: Option<ID3D12Heap>,
+    heaps: HashMap<u32, Run>,
+    packed_heap: Option<Run>,
     packed_by: HashSet<u32>,
     /// A texture the game writes itself: the buffer and offset its console bytes are read from.
     /// A texture the game writes itself: the processor address its console bytes are read at.
     source: Option<u64>,
+    /// The pool ranges over its levels.
+    ranges: Vec<u64>,
 }
 
 /// A pool range over a texture: subresources whose console bytes are the range's bytes.
@@ -263,11 +377,12 @@ impl D3dCard {
     pub fn new(device: ID3D12Device, wait: fn(&ID3D12Fence, u64)) -> windows::core::Result<D3dCard> {
         let queue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })? };
         let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
-        Ok(D3dCard { device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), dead: HashSet::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new() })
+        Ok(D3dCard { device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
     fn slot(&mut self) -> windows::core::Result<Slot> {
+        self.reclaim();
         let done = unsafe { self.fence.GetCompletedValue() };
         if self.slots.front().is_some_and(|s| s.value <= done) {
             let mut s = self.slots.pop_front().unwrap();
@@ -345,12 +460,171 @@ impl D3dCard {
         (fps, rows, total)
     }
 
-    /// An upload buffer of `len` bytes, mapped.
-    fn upload_buffer(&self, len: u64, fps: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, rows: Vec<u32>) -> windows::core::Result<Upload> {
-        let buf = buffer(&self.device, D3D12_HEAP_TYPE_UPLOAD, len.max(1), D3D12_RESOURCE_STATE_GENERIC_READ)?;
-        let mut p = std::ptr::null_mut();
-        unsafe { buf.Map(0, None, Some(&mut p))? };
-        Ok(Upload { buf, at: p.cast(), len: len as usize, fps, rows })
+    /// `len` bytes of staging, from an upload chunk (made if none has room), placed at the
+    /// alignment texture footprints need.
+    fn upload_buffer(&mut self, len: u64, mut fps: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, rows: Vec<u32>) -> windows::core::Result<Upload> {
+        let n = len.max(1);
+        let align = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
+        let (c, start) = match self.uploads.take(n, align) {
+            Some(r) => r,
+            None => {
+                let size = self.uploads.chunk_for(n);
+                let buf = buffer(&self.device, D3D12_HEAP_TYPE_UPLOAD, size, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+                let mut p = std::ptr::null_mut();
+                unsafe { buf.Map(0, None, Some(&mut p))? };
+                UPLOAD_CHUNKS.hit();
+                self.upload_chunks.push((buf, p as usize));
+                let c = self.uploads.add(size);
+                self.uploads.take(n, align).filter(|r| r.0 == c).expect("a new chunk holds the run")
+            }
+        };
+        for fp in &mut fps {
+            fp.Offset += start;
+        }
+        let (buf, p) = &self.upload_chunks[c];
+        Ok(Upload { buf: buf.clone(), run: (c, start, n), at: (*p + start as usize) as *mut u8, len: len as usize, fps, rows, back: Some(self.orphans.clone()) })
+    }
+
+    /// Makes the window buffer over the streaming GPU window `[base, base+size)` and registers
+    /// it as mem's outer home, in parts the card's per-resource size allows (halved again if
+    /// the driver refuses a part).
+    pub fn make_window(&mut self, base: u64, size: u64) -> windows::core::Result<()> {
+        let mut va = D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT::default();
+        let bits = match unsafe { self.device.CheckFeatureSupport(D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT, &mut va as *mut _ as *mut _, std::mem::size_of_val(&va) as u32) } {
+            Ok(()) => va.MaxGPUVirtualAddressBitsPerResource.clamp(16, 63),
+            Err(_) => 32,
+        };
+        let tile = crate::pool::TILE;
+        let mut part = (size.min(1u64 << bits) / tile).max(1) * tile;
+        let parts = loop {
+            let made: windows::core::Result<Vec<ID3D12Resource>> = (0..size.div_ceil(part))
+                .map(|k| {
+                    let len = part.min(size - k * part);
+                    let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: len, Height: 1, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_UNKNOWN, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+                    let mut r: Option<ID3D12Resource> = None;
+                    unsafe { self.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)? };
+                    Ok(r.unwrap())
+                })
+                .collect();
+            match made {
+                Ok(p) => break p,
+                Err(e) if part > 256 * tile => {
+                    host::log!("stream: a window part of {} MiB refused ({e}); halved", part >> 20);
+                    part = (part / 2 / tile).max(1) * tile;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        host::log!("stream: the streaming window is {} card buffer(s) of {} MiB (the card's resources hold {bits} address bits)", parts.len(), part >> 20);
+        for (k, r) in parts.iter().enumerate() {
+            WINDOW_PARTS.hit();
+            let at = base + k as u64 * part;
+            mem::set_outer_home_filled(at as usize, part.min(size - k as u64 * part) as usize, r, 0, window_filled);
+        }
+        let words = (size / tile).div_ceil(64) as usize;
+        let _ = FILLED.set((base, size, (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect()));
+        self.window = Some(Window { part_tiles: part / tile, parts, runs: HashMap::new(), gens: HashMap::new() });
+        Ok(())
+    }
+
+    /// One tile of card memory for the window, from a heap that holds buffers.
+    fn page_run(&mut self) -> windows::core::Result<Run> {
+        if let Some((c, s)) = self.page_tiles.take(1, 1) {
+            return Ok((c, s, 1));
+        }
+        let size = self.page_tiles.chunk_for(1);
+        self.page_heaps.push(self.heap_of(size, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS)?);
+        TILE_HEAPS.hit();
+        let c = self.page_tiles.add(size);
+        let (c2, s) = self.page_tiles.take(1, 1).filter(|r| r.0 == c).expect("a new heap holds the tile");
+        Ok((c2, s, 1))
+    }
+
+    /// The window copies queued since the last call, for stream workers.
+    pub fn take_page_queue(&mut self) -> Vec<(u32, u64, u32, u64, u64)> {
+        std::mem::take(&mut self.page_queue)
+    }
+
+    /// The pool's lock held: staging for bytes `lo..hi` of window tile `tile`, at generation
+    /// `gen`. None when the tile has moved on.
+    pub fn begin_page(&mut self, tile: u32, gen: u64, lo: u64, hi: u64) -> Option<Job> {
+        let w = self.window.as_ref()?;
+        if *w.gens.get(&tile).unwrap_or(&0) != gen || !w.runs.contains_key(&tile) {
+            STALE_JOBS.hit();
+            return None;
+        }
+        match self.upload_buffer(hi - lo, Vec::new(), Vec::new()) {
+            Ok(up) => Some(Job { range: 0, ticket: 0, len: hi - lo, up, what: What::Page { tile, gen, lo } }),
+            Err(e) => {
+                FAILED.hit();
+                host::log!("stream: staging for window tile {tile} refused: {e}");
+                None
+            }
+        }
+    }
+
+    /// The pool's lock held again: filled bytes copied into the window buffer at the tile's
+    /// place, unless the tile moved on meanwhile. The game's queues wait for the copy (one wait
+    /// per fence, at the largest value): the window is one home, with no per-range visibility.
+    pub fn finish_page(&mut self, mut j: Job) {
+        let What::Page { tile, gen, lo } = j.what else { unreachable!("finish_page on a job that is not a page") };
+        let Some(w) = self.window.as_ref() else { return };
+        if *w.gens.get(&tile).unwrap_or(&0) != gen || !w.runs.contains_key(&tile) {
+            STALE_JOBS.hit();
+            return;
+        }
+        let (part, at) = (w.parts[(tile as u64 / w.part_tiles) as usize].clone(), (tile as u64 % w.part_tiles) * crate::pool::TILE + lo);
+        let r = (|| -> windows::core::Result<()> {
+            let s = self.slot()?;
+            unsafe { s.list.CopyBufferRegion(&part, at, &j.up.buf, j.up.run.1, j.len) };
+            self.submit(s, j.up.buf.clone(), true)?;
+            j.up.submitted();
+            self.retire_run(false, j.up.run);
+            Ok(())
+        })();
+        match r {
+            Ok(()) => {
+                WINDOW_BYTES.add(j.len);
+            }
+            Err(e) => {
+                FAILED.hit();
+                host::log!("stream: a copy into window tile {tile} refused: {e}");
+            }
+        }
+    }
+
+    /// Runs of tiles and staging whose last use the copy queue has passed go back.
+    fn reclaim(&mut self) {
+        for (c, s, n) in std::mem::take(&mut *self.orphans.lock().unwrap()) {
+            self.uploads.give(c, s, n);
+        }
+        let done = unsafe { self.fence.GetCompletedValue() };
+        while self.retire_pages.front().is_some_and(|r| r.0 <= done && r.1.passed()) {
+            let (_, _, (c, s, n)) = self.retire_pages.pop_front().unwrap();
+            self.page_tiles.give(c, s, n);
+        }
+        while self.retire.front().is_some_and(|r| r.0 <= done && r.1.passed()) {
+            let (_, _, tile, (c, s, n)) = self.retire.pop_front().unwrap();
+            if tile {
+                self.tiles.give(c, s, n);
+            } else {
+                self.uploads.give(c, s, n);
+            }
+        }
+    }
+
+    /// A run given back once the copy queue's next submission has passed (a staging run's copy
+    /// is the one just submitted) and the card is past every list of the game's recorded so far
+    /// (it may still read the tiles through them).
+    fn retire_run(&mut self, tile: bool, run: Run) {
+        self.retire.push_back((self.value + 1, gfx::card_mark(), tile, run));
+    }
+
+    /// A card resource of ours let go: kept to the copy queue's next fence (`dropped`) and until
+    /// every game list recorded so far has run (gfx's deferred release).
+    fn let_go(&mut self, r: ID3D12Resource) {
+        gfx::release_after_recorded(vec![r.clone()]);
+        self.dropped.push(r.into());
     }
 
     /// The pool's lock held: the objects queued send `ticket` needs, made (the card copy of a
@@ -390,7 +664,7 @@ impl D3dCard {
         let r = match j.what {
             What::Levels { va, subs, res, .. } => self.finish_levels(j.range, va, &subs, &res, j.up),
             What::Buffer { gpu, dst } => self.finish_buffer(j.range, gpu, j.len, dst, j.up),
-            What::Whole { .. } | What::Rows { .. } => unreachable!("finished by finish_whole and finish_rows"),
+            What::Whole { .. } | What::Rows { .. } | What::Page { .. } => unreachable!("finished by finish_whole, finish_rows and finish_page"),
         };
         if let Err(e) = r {
             FAILED.hit();
@@ -498,13 +772,14 @@ impl D3dCard {
         }
     }
 
-    fn finish_buffer(&mut self, range: u64, gpu: u64, len: u64, dst: ID3D12Resource, up: Upload) -> windows::core::Result<()> {
-        unsafe { up.buf.Unmap(0, None) };
+    fn finish_buffer(&mut self, range: u64, gpu: u64, len: u64, dst: ID3D12Resource, mut up: Upload) -> windows::core::Result<()> {
         let s = self.slot()?;
         // A buffer in the common state is promoted to a copy destination by the copy and decays
         // back to common when the submission ends, ready for any queue to read.
-        unsafe { s.list.CopyBufferRegion(&dst, 0, &up.buf, 0, len) };
-        self.submit(s, up.buf, false)?;
+        unsafe { s.list.CopyBufferRegion(&dst, 0, &up.buf, up.run.1, len) };
+        self.submit(s, up.buf.clone(), false)?;
+        up.submitted();
+        self.retire_run(false, up.run);
         SENT.hit();
         SENT_BYTES.add(len);
         self.copies.insert(range, (gpu, len, dst, self.value));
@@ -579,7 +854,7 @@ impl D3dCard {
             host::stub!("stream: a streamed texture whose layout or format is not read (an empty card texture is its home)");
             if let Ok(t) = self.committed(&desc) {
                 mem::set_home(va as usize, 1, &t, 0);
-                self.dropped.push(t.into());
+                self.let_go(t);
             }
             return Vec::new();
         };
@@ -624,10 +899,8 @@ impl D3dCard {
                 self.tex_ranges.insert(r, TexRange { tex: va, subs: vec![a * mips + i as u32], len: l.len as u64, held: false });
             }
         }
-        for (_, _, r) in &ranges {
-            self.dead.remove(r);
-        }
-        self.textures.insert(va, Tex { res, desc, game, len, pattern, levels, reserved, tiling, packed, heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: None });
+        let ids = ranges.iter().map(|r| r.2).collect();
+        self.textures.insert(va, Tex { res, desc, game, len, pattern, levels, reserved, tiling, packed, heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: None, ranges: ids });
         ranges
     }
 
@@ -656,39 +929,59 @@ impl D3dCard {
         Ok(r.unwrap())
     }
 
-    /// A texture at `va` replaced by another: its ranges go dead, its memory goes at the next
-    /// fence.
+    /// A texture at `va` replaced by another: its ranges are forgotten (`take_forgotten`), its
+    /// memory goes at the next fence.
     fn drop_texture(&mut self, va: u64) {
         let Some(t) = self.textures.remove(&va) else { return };
-        let gone: Vec<u64> = self.tex_ranges.iter().filter(|(_, r)| r.tex == va).map(|(&id, _)| id).collect();
-        for id in gone {
-            let r = self.tex_ranges.remove(&id).unwrap();
-            if r.held {
+        for &id in &t.ranges {
+            if let Some(r) = self.tex_ranges.remove(&id).filter(|r| r.held) {
                 self.on_card -= r.len;
             }
-            self.dead.insert(id);
             self.tickets.remove(&id);
+            self.forgotten.push(id);
         }
         mem::clear_home(va as usize, t.len as usize);
-        self.dropped.push(t.res.into());
-        self.dropped.extend(t.heaps.into_values().map(|h| h.into()));
-        self.dropped.extend(t.packed_heap.map(|h| h.into()));
+        self.let_go(t.res);
+        for run in t.heaps.into_values().chain(t.packed_heap) {
+            self.retire_run(true, run);
+        }
     }
 
-    /// Card memory for tiles `start..start+n` of `res` (None: take it back).
-    fn map_tiles(&self, res: &ID3D12Resource, start: u32, n: u32, heap: Option<&ID3D12Heap>) {
+    /// Card memory for tiles `start..start+n` of `res`: tile run `run` (None: take it back).
+    fn map_tiles(&self, res: &ID3D12Resource, start: u32, n: u32, run: Option<Run>) {
         let at = D3D12_TILED_RESOURCE_COORDINATE { X: start, ..Default::default() };
         let size = D3D12_TILE_REGION_SIZE { NumTiles: n, ..Default::default() };
-        let flags = if heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
-        let zero = 0u32;
-        unsafe { self.queue.UpdateTileMappings(res, 1, Some(&at), Some(&size), heap, 1, Some(&flags), Some(&zero), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE) };
+        let flags = if run.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
+        let (heap, offset) = match run {
+            Some((c, s, _)) => (Some(&self.tile_heaps[c]), s as u32),
+            None => (None, 0),
+        };
+        unsafe { self.queue.UpdateTileMappings(res, 1, Some(&at), Some(&size), heap, 1, Some(&flags), Some(&offset), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE) };
     }
 
-    fn heap(&self, tiles: u32) -> windows::core::Result<ID3D12Heap> {
+    /// `n` tiles of card memory, from a tile heap (made if none has room).
+    fn tile_run(&mut self, n: u32) -> windows::core::Result<Run> {
+        let n = n as u64;
+        if let Some((c, s)) = self.tiles.take(n, 1) {
+            return Ok((c, s, n));
+        }
+        let size = self.tiles.chunk_for(n);
+        self.tile_heaps.push(self.heap(size)?);
+        TILE_HEAPS.hit();
+        let c = self.tiles.add(size);
+        let (c2, s) = self.tiles.take(n, 1).filter(|r| r.0 == c).expect("a new heap holds the run");
+        Ok((c2, s, n))
+    }
+
+    fn heap(&self, tiles: u64) -> windows::core::Result<ID3D12Heap> {
+        self.heap_of(tiles, D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES)
+    }
+
+    fn heap_of(&self, tiles: u64, flags: D3D12_HEAP_FLAGS) -> windows::core::Result<ID3D12Heap> {
         let d = D3D12_HEAP_DESC {
-            SizeInBytes: tiles as u64 * 65536,
+            SizeInBytes: tiles * 65536,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Flags: D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES,
+            Flags: flags,
             ..Default::default()
         };
         let mut h: Option<ID3D12Heap> = None;
@@ -708,14 +1001,15 @@ impl D3dCard {
             (s.StartTileIndexInOverallResource, s.WidthInTiles * s.HeightInTiles as u32 * s.DepthInTiles as u32)
         };
         if (packed && t.packed_heap.is_none()) || (!packed && !t.heaps.contains_key(&sub)) {
-            let h = self.heap(n)?;
-            self.map_tiles(&t.res, start, n, Some(&h));
+            let res = t.res.clone();
+            let run = self.tile_run(n)?;
+            self.map_tiles(&res, start, n, Some(run));
             TILES_MAPPED.add(n as u64);
             let t = self.textures.get_mut(&va).unwrap();
             if packed {
-                t.packed_heap = Some(h);
+                t.packed_heap = Some(run);
             } else {
-                t.heaps.insert(sub, h);
+                t.heaps.insert(sub, run);
             }
         }
         if packed {
@@ -743,15 +1037,16 @@ impl D3dCard {
     }
 
     /// A filled upload of subresources `subs` copied into `res`.
-    fn copy_levels(&mut self, res: &ID3D12Resource, subs: &[u32], up: Upload) -> windows::core::Result<()> {
-        unsafe { up.buf.Unmap(0, None) };
+    fn copy_levels(&mut self, res: &ID3D12Resource, subs: &[u32], mut up: Upload) -> windows::core::Result<()> {
         let s = self.slot()?;
         for (k, &sub) in subs.iter().enumerate() {
             let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: unsafe { std::mem::transmute_copy(res) }, Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub } };
             let from = D3D12_TEXTURE_COPY_LOCATION { pResource: unsafe { std::mem::transmute_copy(&up.buf) }, Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: up.fps[k] } };
             unsafe { s.list.CopyTextureRegion(&dst, 0, 0, 0, &from, None) };
         }
-        self.submit(s, up.buf, true)?;
+        self.submit(s, up.buf.clone(), true)?;
+        up.submitted();
+        self.retire_run(false, up.run);
         LEVELS_SENT.add(subs.len() as u64);
         Ok(())
     }
@@ -815,7 +1110,7 @@ impl D3dCard {
             }
         };
         WRITTEN_MADE.hit();
-        self.textures.insert(va, Tex { res: res.clone(), desc, game: (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1)), len, pattern: shape.pattern, levels: shape.levels, reserved: false, tiling: Vec::new(), packed: D3D12_PACKED_MIP_INFO::default(), heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: Some(va) });
+        self.textures.insert(va, Tex { res: res.clone(), desc, game: (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1)), len, pattern: shape.pattern, levels: shape.levels, reserved: false, tiling: Vec::new(), packed: D3D12_PACKED_MIP_INFO::default(), heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: Some(va), ranges: Vec::new() });
         let all: Vec<u32> = (0..shape.mips * shape.arrays).collect();
         if !self.convert_source(va, &all) {
             return false;
@@ -987,11 +1282,10 @@ impl D3dCard {
             }
         }
         let res = t.res.clone();
-        for (start, n, h) in back {
+        for (start, n, run) in back {
             self.map_tiles(&res, start, n, None);
             TILES_FREED.add(n as u64);
-            // The game may still have lists in flight that read it: keep it to the next fence.
-            self.dropped.push(h.into());
+            self.retire_run(true, run);
         }
     }
 
@@ -1000,6 +1294,16 @@ impl D3dCard {
         let Some(t) = self.textures.get(&va) else { return 0 };
         let std: u32 = t.heaps.keys().map(|&s| t.tiling[s as usize].WidthInTiles * t.tiling[s as usize].HeightInTiles as u32).sum();
         std + if t.packed_heap.is_some() { t.packed.NumTilesForPackedMips } else { 0 }
+    }
+
+    /// Ranges of textures dropped since the last call, for wire to take out of the pool.
+    pub fn take_forgotten(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.forgotten)
+    }
+
+    /// Whether `range` is a texture range of ours now.
+    pub fn has_range(&self, range: u64) -> bool {
+        self.tex_ranges.contains_key(&range)
     }
 
     /// The card copy of a range, if it has one (tests and the scorecard).
@@ -1017,7 +1321,8 @@ impl Card for D3dCard {
     /// Queued for a stream worker (wire): only the range and its place are kept here; the bytes
     /// are read by the worker, through mem's own view of the pool's pages.
     fn send(&mut self, range: u64, gpu: u64, bytes: &[u8]) {
-        if self.dead.contains(&range) {
+        if self.window.is_some() && !self.tex_ranges.contains_key(&range) {
+            BUFFER_BY_WINDOW.hit();
             return;
         }
         if !self.tex_ranges.contains_key(&range) {
@@ -1029,6 +1334,52 @@ impl Card for D3dCard {
         self.tickets.insert(range, self.ticket);
         QUEUED.hit();
         self.queued.push((range, gpu, bytes.len() as u64, self.ticket));
+    }
+
+    fn is_texture(&self, range: u64) -> bool {
+        self.tex_ranges.contains_key(&range)
+    }
+
+    /// Bytes `lo..hi` of window tile `tile` (pool page `page`) arrived: the tile gets card
+    /// memory if it has none, and a worker copies the bytes in.
+    fn window_bytes(&mut self, tile: u32, page: u32, lo: u64, hi: u64) {
+        let Some(w) = self.window.as_ref() else { return };
+        if !w.runs.contains_key(&tile) {
+            let run = match self.page_run() {
+                Ok(r) => r,
+                Err(e) => {
+                    FAILED.hit();
+                    host::log!("stream: card memory for window tile {tile} refused: {e}");
+                    return;
+                }
+            };
+            let w = self.window.as_mut().unwrap();
+            let (part, at) = (&w.parts[(tile as u64 / w.part_tiles) as usize], (tile as u64 % w.part_tiles) as u32);
+            let (heap, offset) = (&self.page_heaps[run.0], run.1 as u32);
+            let (coord, size, flags, n) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() }, D3D12_TILE_RANGE_FLAG_NONE, 1u32);
+            unsafe { self.queue.UpdateTileMappings(part, 1, Some(&coord), Some(&size), heap, 1, Some(&flags), Some(&offset), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE) };
+            w.runs.insert(tile, run);
+            set_filled(tile, true);
+            WINDOW_TILES.hit();
+            self.on_card += crate::pool::TILE;
+        }
+        let gen = *self.window.as_ref().unwrap().gens.get(&tile).unwrap_or(&0);
+        self.page_queue.push((tile, gen, page, lo, hi));
+    }
+
+    /// Window tile `tile` left the GPU view: its card memory goes back once the queue passes
+    /// the next submission, and copies begun for it are dropped.
+    fn window_out(&mut self, tile: u32) {
+        let Some(w) = self.window.as_mut() else { return };
+        *w.gens.entry(tile).or_insert(0) += 1;
+        let Some(run) = w.runs.remove(&tile) else { return };
+        let (part, at) = (&w.parts[(tile as u64 / w.part_tiles) as usize], (tile as u64 % w.part_tiles) as u32);
+        let (coord, size, flags, n) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() }, D3D12_TILE_RANGE_FLAG_NULL, 1u32);
+        unsafe { self.queue.UpdateTileMappings(part, 1, Some(&coord), Some(&size), None, 1, Some(&flags), Some(&0u32), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE) };
+        set_filled(tile, false);
+        WINDOW_TILES_BACK.hit();
+        self.on_card -= crate::pool::TILE;
+        self.retire_pages.push_back((self.value + 1, gfx::card_mark(), run));
     }
 
     fn free(&mut self, range: u64) {
@@ -1048,8 +1399,8 @@ impl D3dCard {
             if at == 0 {
                 mem::clear_home(gpu as usize, len as usize);
             }
-            // The game may still have lists in flight that read it: keep it to the next fence.
-            self.dropped.push(buf.into());
+            // The game may still have lists in flight that read it.
+            self.let_go(buf);
         }
     }
 }
@@ -1247,6 +1598,27 @@ mod tests {
             assert_eq!(card.tiles_held(t.1), 0, "{}: unmapped, no memory", t.0);
         }
         assert_eq!(card.on_card, 0);
+        // Sub-allocated: one heap held every texture's tiles, one upload buffer the staging, and
+        // every run comes back once the queue has passed the next submission.
+        assert_eq!((card.tile_heaps.len(), card.upload_chunks.len()), (1, 1));
+        unsafe {
+            card.value += 1;
+            card.queue.Signal(&card.fence, card.value).unwrap();
+        }
+        wait_idle(&card);
+        card.reclaim();
+        assert_eq!(card.tiles.free_units(), card.tiles.total(), "every tile run back");
+        assert_eq!(card.uploads.free_units(), card.uploads.total(), "every staging run back");
+        // A job dropped anywhere without its finish gives its staging back.
+        let (gpu, len, _) = all_ranges[0][0];
+        pool.map(0, &(0..16).collect::<Vec<u32>>(), View::Gpu, &mut card);
+        pool.arrived_span(gpu - base, len, &view, &mut card);
+        let (range, gpu, len, ticket) = card.take_queued()[0];
+        drop(card.begin(range, gpu, len, ticket).unwrap());
+        card.reclaim();
+        assert_eq!(card.uploads.free_units(), card.uploads.total(), "a dropped job's staging back");
+        pool.unmap(0, 16, View::Gpu, &mut card);
+        card.take_queued();
         // Bytes before the description: the description converts nothing on its own thread;
         // the ranges are queued for a worker, which converts them. (A texture of another size at
         // the same address is a new one.)
@@ -1255,10 +1627,19 @@ mod tests {
         pool.arrived_span(va - base, *len as u64, &view, &mut card);
         let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: *w / 2, Height: *h / 2, DepthOrArraySize: 1, MipLevels: *mips - 1, Format: DXGI_FORMAT(*fmt), SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0), ..Default::default() };
         let (unknown, sent) = (UNKNOWN_AS_4KB_S.get(), LEVELS_SENT.get());
-        for (gpu, len, id) in card.texture(*va, &d, &mut |_, _| {
+        let (described, old_ranges) = (pool.ranges(), all_ranges[0].len());
+        let ranges = card.texture(*va, &d, &mut |_, _| {
             ids += 1;
             ids
-        }) {
+        });
+        // What wire does: the replaced texture's ranges leave the pool before the new ones come.
+        let gone = card.take_forgotten();
+        assert_eq!(gone.len(), old_ranges, "{name}: every range of the replaced texture forgotten");
+        for id in gone {
+            pool.forget(id);
+        }
+        assert_eq!(pool.ranges(), described - old_ranges);
+        for (gpu, len, id) in ranges {
             pool.describe(id, gpu, len, &view, &mut card);
         }
         assert!(!card.queued.is_empty(), "{name}: complete at its description, queued for a worker");
@@ -1420,6 +1801,92 @@ mod tests {
         let (res, desc) = (card.textures[&va].res.clone(), card.textures[&va].desc);
         assert!(read_back(&mut card, &res, &desc, 1)[0] == lin);
         mem::clear_home(va as usize, 1 << 20);
+    }
+
+    /// What wire's workers do with the queued window copies, here at once (page `p`'s bytes at
+    /// `mem[p * TILE..]`).
+    fn drain_pages(card: &mut D3dCard, mem: &[u8]) {
+        for (tile, gen, page, lo, hi) in card.take_page_queue() {
+            if let Some(mut j) = card.begin_page(tile, gen, lo, hi) {
+                let at = page as usize * TILE as usize;
+                j.fill(&mem[at + lo as usize..at + hi as usize]);
+                card.finish_page(j);
+            }
+        }
+    }
+
+    /// `len` bytes of the window buffer from window offset `off`, read back.
+    fn read_window(card: &mut D3dCard, off: u64, len: u64) -> Vec<u8> {
+        let w = card.window.as_ref().unwrap();
+        let part_bytes = w.part_tiles * TILE;
+        let part = w.parts[(off / part_bytes) as usize].clone();
+        let back = buffer(&card.device, D3D12_HEAP_TYPE_READBACK, len, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+        let s = card.slot().unwrap();
+        unsafe { s.list.CopyBufferRegion(&back, 0, &part, off % part_bytes, len) };
+        card.submit(s, back.clone(), true).unwrap();
+        wait_idle(card);
+        let mut p = std::ptr::null_mut();
+        unsafe {
+            back.Map(0, None, Some(&mut p)).unwrap();
+            let v = std::slice::from_raw_parts(p.cast::<u8>(), len as usize).to_vec();
+            back.Unmap(0, None);
+            v
+        }
+    }
+
+    /// On the software renderer: the streaming window as one card buffer, mem's outer home of
+    /// every window address. A tile with no bytes has no card memory and reads zeros; arrived
+    /// bytes are copied once into their tile and read back at their window offset; a bound
+    /// buffer range has no copy of its own; bytes that came while a tile was the processor's only
+    /// reach the window when it enters the GPU view; a copy begun before an unmap is dropped;
+    /// a clear of homes at the window's base keeps its home.
+    #[test]
+    fn the_window_is_one_card_buffer_filled_at_arrival() {
+        let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
+        let (base, window) = (0x7_9000_0000u64, 16 * TILE);
+        card.make_window(base, window).unwrap();
+        let mut pool = Pool::new(base, window, 16);
+        let mut bytes = vec![0u8; window as usize];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i % 251) as u8 | 1;
+        }
+        let view = |g: u64| -> *const u8 { bytes[(g - base) as usize..].as_ptr() };
+        let home = mem::home(base + 100).unwrap();
+        assert_eq!((home.resource.as_raw(), home.offset), (card.window.as_ref().unwrap().parts[0].as_raw(), 100), "the window's outer home");
+        assert!(!window_filled(base), "no bytes, no card memory");
+        // Tiles 0-3 in the GPU view; a bound range is answered by the window, no copy of its own.
+        pool.map(0, &[0, 1, 2, 3], View::Gpu, &mut card);
+        let by_window = BUFFER_BY_WINDOW.get();
+        pool.describe(1, base + 0x100, 5000, &view, &mut card);
+        pool.arrived_span(0x100, 5000, &view, &mut card);
+        assert!(BUFFER_BY_WINDOW.get() > by_window && card.copy_of(1).is_none() && card.take_queued().is_empty());
+        drain_pages(&mut card, &bytes);
+        assert!(window_filled(base) && !window_filled(base + 3 * TILE));
+        assert!(read_window(&mut card, 0x100, 5000) == bytes[0x100..0x100 + 5000], "arrived bytes at their window offset");
+        assert!(read_window(&mut card, 3 * TILE, 4096).iter().all(|&b| b == 0), "a tile with no bytes reads zeros");
+        // Bytes while tile 5 is the processor's only; the GPU view later gets them.
+        pool.map(5, &[5], View::Cpu, &mut card);
+        pool.arrived_span(5 * TILE, TILE, &view, &mut card);
+        assert!(card.page_queue.is_empty(), "not in the GPU view: nothing copied");
+        pool.map(5, &[5], View::Gpu, &mut card);
+        drain_pages(&mut card, &bytes);
+        assert!(read_window(&mut card, 5 * TILE, TILE) == bytes[5 * TILE as usize..6 * TILE as usize], "copied when it entered the GPU view");
+        // A copy begun, then the tile leaves the GPU view: dropped at its finish; memory back.
+        pool.arrived_span(2 * TILE, 4096, &view, &mut card);
+        let (tile, gen, _, lo, hi) = card.take_page_queue()[0];
+        let mut j = card.begin_page(tile, gen, lo, hi).unwrap();
+        let stale = STALE_JOBS.get();
+        pool.unmap(2, 1, View::Gpu, &mut card);
+        j.fill(&bytes[2 * TILE as usize..][..4096]);
+        card.finish_page(j);
+        assert_eq!(STALE_JOBS.get(), stale + 1);
+        assert!(!window_filled(base + 2 * TILE));
+        // A clear of homes at the window's base keeps its outer home (mem's clears are inner).
+        mem::clear_home(base as usize, 4096);
+        assert!(mem::home(base + 8).is_some_and(|h| h.offset == 8), "the window's home kept");
+        pool.unmap(0, 16, View::Both, &mut card);
+        drain_pages(&mut card, &bytes);
+        mem::clear_outer_home(base as usize);
     }
 
     /// On the software renderer: a range's bytes reach a card buffer, which becomes its home;

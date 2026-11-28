@@ -85,6 +85,9 @@ pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void
     if shape == Shape::Console69 {
         CONSOLE69.hit();
     }
+    if crate::first_draws(this, format_args!("indirect {shape:?} of at most {max}")) {
+        return;
+    }
     let (a, a_off, _) = crate::part_at(args, args_off);
     let (c, c_off, _) = if count.is_null() { (std::ptr::null_mut(), 0, 0) } else { crate::part_at(count, count_off) };
     // The draw constants a direct draw gets (the vertex-buffer table); the start or base vertex

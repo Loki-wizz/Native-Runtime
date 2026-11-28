@@ -104,6 +104,13 @@ struct VTable([*const c_void; 16]);
 unsafe impl Sync for VTable {}
 unsafe impl Send for VTable {}
 
+/// A method table through the call listener (`host::listen_table`).
+fn listened(name: &str, v: [*const c_void; 16]) -> VTable {
+    let mut u = v.map(|p| p as usize);
+    host::listen_table(name, &mut u);
+    VTable(u.map(|p| p as *const c_void))
+}
+
 extern "system" fn query<T>(this: *mut c_void, _riid: *const Guid, out: *mut *mut c_void) -> Hr {
     host::stub!("stream: QueryInterface on a DirectStorage object (answered with itself)");
     unsafe {
@@ -139,7 +146,7 @@ static QUEUE_VT: OnceLock<VTable> = OnceLock::new();
 
 fn factory_vt() -> &'static VTable {
     FACTORY_VT.get_or_init(|| {
-        VTable([
+        listened("dstorage factory", [
             query::<Factory> as *const c_void,
             add_ref::<Factory> as *const c_void,
             release::<Factory> as *const c_void,
@@ -201,7 +208,7 @@ fn file_vt() -> &'static VTable {
         v[0] = query::<DsFile> as *const c_void;
         v[1] = add_ref::<DsFile> as *const c_void;
         v[2] = release::<DsFile> as *const c_void;
-        VTable(v)
+        listened("dstorage file", v)
     })
 }
 
@@ -262,7 +269,7 @@ fn status_vt() -> &'static VTable {
         v[2] = release::<Arc<StatusArray>> as *const c_void;
         v[3] = is_complete as *const c_void;
         v[4] = get_hresult as *const c_void;
-        VTable(v)
+        listened("dstorage status array", v)
     })
 }
 
@@ -324,7 +331,7 @@ fn queue_vt() -> &'static VTable {
         v[6] = submit as *const c_void;
         v[7] = slot_stop!("stream: DirectStorage queue slot +0x38");
         v[8] = close as *const c_void;
-        VTable(v)
+        listened("dstorage queue", v)
     })
 }
 
@@ -404,7 +411,8 @@ fn settle(o: &mut Order) {
     }
 }
 
-// Workers: one request a thread, as many threads as the processor has.
+// Workers: one request a thread, half as many threads as the processor has, below the game's
+// threads in priority (the game pins its engine threads; streaming fills what they leave).
 
 enum Job {
     Request { seq: u64, req: Request, order: Arc<Mutex<Order>> },
@@ -433,11 +441,16 @@ static FAILED: host::Counter = host::Counter::new("stream: requests failed");
 fn workers() -> &'static Workers {
     WORKERS.get_or_init(|| {
         let w: &'static Workers = Box::leak(Box::new(Workers { jobs: Mutex::new(VecDeque::new()), ready: Condvar::new() }));
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let n = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).max(2);
         for k in 0..n {
             std::thread::Builder::new()
                 .name(format!("stream worker {k}"))
                 .spawn(move || {
+                    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                    // SAFETY: this thread's own pseudo-handle.
+                    if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } {
+                        host::log!("stream: worker {k} kept normal priority: {e}");
+                    }
                     let mut buf = Vec::new();
                     loop {
                         let job = {
@@ -513,27 +526,53 @@ fn to_pages(r: &Request, src: &[u8], n: usize) -> Hr {
     let count = (off + n).div_ceil(mem::PAGE);
     // SAFETY: the game's page list for this request, one u64 per page the bytes touch.
     let pages = unsafe { std::slice::from_raw_parts(r.dest as *const u64, count) };
-    let mut out = vec![0u8; n];
-    let hr = decode(r.options, src, &mut out);
-    if hr != S_OK {
-        return hr;
-    }
-    let mut at = 0;
-    for (k, &page) in pages.iter().enumerate() {
+    let mut at = Vec::with_capacity(count);
+    for &page in pages {
         let Some(p) = mem::page_bytes(page) else {
             host::log!("stream: a page-list request names page {page:#x}, which mem does not know");
             return E_FAIL;
         };
-        let first = if k == 0 { off } else { 0 };
-        let len = (mem::PAGE - first).min(n - at);
-        // SAFETY: mem's view of the 64 KiB page; `first + len` stays inside it.
-        unsafe { std::ptr::copy_nonoverlapping(out.as_ptr().add(at), p.add(first), len) };
-        at += len;
+        at.push(p);
+    }
+    if at.windows(2).all(|w| w[1] as usize == w[0] as usize + mem::PAGE) {
+        // The pages in a row in their section (the game's allocator hands out runs): decoded
+        // straight into mem's view of them.
+        // SAFETY: mem's view covers the pages; `off + n` stays inside them.
+        let dst = unsafe { std::slice::from_raw_parts_mut(at[0].add(off), n) };
+        let hr = decode(r.options, src, dst);
+        if hr != S_OK {
+            return hr;
+        }
+    } else {
+        SCATTERED.hit();
+        let hr = OUT.with_borrow_mut(|out| {
+            out.resize(n, 0);
+            let hr = decode(r.options, src, out);
+            let mut done = 0;
+            for (k, p) in at.iter().enumerate() {
+                let first = if k == 0 { off } else { 0 };
+                let len = (mem::PAGE - first).min(n - done);
+                // SAFETY: mem's view of the 64 KiB page; `first + len` stays inside it.
+                unsafe { std::ptr::copy_nonoverlapping(out.as_ptr().add(done), p.add(first), len) };
+                done += len;
+            }
+            hr
+        });
+        if hr != S_OK {
+            return hr;
+        }
     }
     ARRIVALS.hit();
     ARRIVED_BYTES.add(n as u64);
     crate::wire::arrived_pages(pages, off as u64, n as u64);
     S_OK
+}
+
+static SCATTERED: host::Counter = host::Counter::new("stream: page-list requests over pages not in a row (decoded into a worker's buffer, then copied)");
+
+thread_local! {
+    /// A worker's decode buffer for page lists whose pages are not in a row, kept between requests.
+    static OUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn read_at(f: &File, mut buf: &mut [u8], mut at: u64) -> std::io::Result<()> {
@@ -600,9 +639,16 @@ thread_local! {
     });
 }
 
+static LONGER_SOURCE: host::Counter = host::Counter::new("stream: uncompressed requests whose source is longer than the destination (the destination's length copied)");
+
 fn decode_inner(options: u64, bc: u8, src: &[u8], dst: &mut [u8]) -> Hr {
+    // exe: X-343, X-597. The request builder sets bits 5-7 for chunk kinds 9 and 11-13 (zlib
+    // chunks of BC1, BC3, BC4, BC5 with a transform the platform's queue runs; the exe never
+    // names it). No chunk of the game's 57 texture files (about 1.03 million) is of those
+    // kinds (scratch\port\stream-lane-e.md), so this stays a loud stop.
     if options >> 5 & 7 != 0 {
-        host::stop!("stream: a request asks for a transform in option bits 5-7");
+        host::log!("stream: a request with transform {} (option bits 5-7), options {options:#x}", options >> 5 & 7);
+        host::stop!("stream: a request asks for a transform in option bits 5-7 (no chunk of the game's texture files does)");
     }
     let r = match (options & OPT_ZLIB != 0, bc) {
         (true, 0) => match inflate::zlib(src, dst) {
@@ -610,9 +656,14 @@ fn decode_inner(options: u64, bc: u8, src: &[u8], dst: &mut [u8]) -> Hr {
             Ok(_) => Err("zlib: shorter than the destination".to_string()),
             Err(e) => Err(e.to_string()),
         },
+        // DirectStorage's own rule for an uncompressed request: the sizes match. A shorter
+        // source fails (never a silent partial success); a longer one is counted.
+        (false, 0) if src.len() < dst.len() => Err(format!("uncompressed: {} source bytes for a destination of {}", src.len(), dst.len())),
         (false, 0) => {
-            let n = src.len().min(dst.len());
-            dst[..n].copy_from_slice(&src[..n]);
+            if src.len() > dst.len() {
+                LONGER_SOURCE.hit();
+            }
+            dst.copy_from_slice(&src[..dst.len()]);
             Ok(())
         }
         (false, bc) => match bcpack::Tables::get() {
@@ -664,6 +715,22 @@ mod tests {
         assert!(note_request(1 << 40, 0x1000, 77));
         assert_eq!(REPEATS.get(), before + 1);
         assert!(host::counters().iter().any(|(n, c)| n.starts_with("stream: repeated requests") && *c >= 1));
+    }
+
+    /// An uncompressed request: matching sizes copy; a shorter source fails; a longer one copies
+    /// the destination's length, counted.
+    #[test]
+    fn uncompressed_sizes_must_cover_the_destination() {
+        let src: Vec<u8> = (0..100u8).collect();
+        let mut dst = vec![0u8; 100];
+        assert_eq!(decode(0, &src, &mut dst), S_OK);
+        assert_eq!(dst, src);
+        let mut big = vec![7u8; 101];
+        assert_ne!(decode(0, &src, &mut big), S_OK, "a shorter source fails");
+        let longer = LONGER_SOURCE.get();
+        let mut small = vec![0u8; 50];
+        assert_eq!(decode(0, &src, &mut small), S_OK);
+        assert_eq!((&small[..], LONGER_SOURCE.get()), (&src[..50], longer + 1));
     }
 
     /// Calls a method-table slot of one of our objects as the game would.

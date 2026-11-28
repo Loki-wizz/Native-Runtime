@@ -120,6 +120,19 @@ fn one() {
     let p = Program::from_bytes(&std::fs::read(crate::programs_dir().join(format!("{key}.prog"))).unwrap()).unwrap();
     let code = decode(&p.code).unwrap();
     let w64 = facts(&code).wave != Wave::W32;
+    if std::env::var_os("STRUCTURE_TIME").is_some() {
+        // Phase times: one graph build, the tree from it, the whole structuring (all rounds).
+        let t = std::time::Instant::now();
+        let g = super::thread::build(&code, w64);
+        let tb = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        let tr = g.as_ref().ok().map(|g| super::tree::structure(g).is_ok());
+        let tt = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        let st = super::check::structured(&code, w64);
+        let ts = t.elapsed().as_secs_f64();
+        println!("TIME build {tb:.2} s ({} nodes), tree {tt:.2} s ({tr:?}), structured {ts:.2} s (rounds {:?})", g.as_ref().map(|g| g.nodes.len()).unwrap_or(0), st.as_ref().map(|s| s.caps.rounds).ok());
+    }
     match super::check::check(&code, w64, 6) {
         Ok((t, n)) => {
             if std::env::var_os("STRUCTURE_DEBUG").is_some() {
@@ -176,7 +189,7 @@ fn trees_match_the_wave() {
     let ps = programs(!all);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results = std::sync::Mutex::new(Vec::new());
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(16);
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(8);
     std::thread::scope(|sc| {
         for _ in 0..threads {
             // Deep trees recurse deeply: a big stack per thread.
@@ -186,14 +199,16 @@ fn trees_match_the_wave() {
                 let f = facts(code);
                 let w64 = f.wave != Wave::W32;
                 let t0 = std::time::Instant::now();
-                let r = std::panic::catch_unwind(|| super::check::check(code, w64, 4)).unwrap_or_else(|e| {
+                // STRUCTURE_PC32=1: wave64 programs checked as two 32-thread PC waves.
+                let group = if w64 && std::env::var_os("STRUCTURE_PC32").is_some() { 32 } else if w64 { 64 } else { 32 };
+                let r = std::panic::catch_unwind(|| super::check::check_in(code, w64, 4, Default::default(), group)).unwrap_or_else(|e| {
                     Err(format!("panicked: {}", e.downcast_ref::<&str>().copied().or(e.downcast_ref::<String>().map(|s| s.as_str())).unwrap_or("?")))
                 });
                 if t0.elapsed().as_secs() > 20 {
                     eprintln!("slow: {key} {:.0} s", t0.elapsed().as_secs_f64());
                 }
                 let waves = r.as_ref().map(|(t, _)| count_wave(&t.body)).unwrap_or(0);
-                results.lock().unwrap().push((key.clone(), prog.stage, format!("{:?}", f.wave), r.map(|(_, n)| n), waves));
+                results.lock().unwrap().push((key.clone(), prog.stage, format!("{:?}", f.wave), r.map(|(t, _)| t.caps), waves));
                 if k % 200 == 0 {
                     eprintln!("{k} of {}", ps.len());
                 }
@@ -205,20 +220,20 @@ fn trees_match_the_wave() {
     rs.sort_by(|a, b| a.0.cmp(&b.0));
     let mut why: BTreeMap<String, (usize, String)> = BTreeMap::new();
     let (mut ok, mut ok_wave) = (0, 0);
-    let mut tsv = String::from("key\tstage\twave\tverdict\twave_tests\treason\n");
+    let mut tsv = String::from("key\tstage\twave\tverdict\twave_tests\tseeds_compared\tseeds_capped\trun_instructions\tall_run\tskip_searches_cut\treason\n");
     for (key, stage, wave, r, waves) in &rs {
         match r {
-            Ok(_) => {
+            Ok(c) => {
                 ok += 1;
                 if *waves > 0 {
                     ok_wave += 1;
                 }
-                tsv.push_str(&format!("{key}\t{stage}\t{wave}\tstructured\t{waves}\t\n"));
+                tsv.push_str(&format!("{key}\t{stage}\t{wave}\tstructured\t{waves}\t{}\t{}\t{}\t{}\t{}\t\n", c.seeds_compared, c.seeds_capped, c.run_instructions, c.all_run, c.skip_searches_cut));
             }
             Err(e) => {
                 let class = e.split(':').next().unwrap().to_string();
                 let class = if class.starts_with("seed") { format!("mismatch: {}", e.split(": ").nth(1).map(|x| x.split(" is").next().unwrap().replace(|c: char| c.is_ascii_digit(), "#")).unwrap_or(class)) } else { e.split(" (at").next().unwrap().to_string() };
-                tsv.push_str(&format!("{key}\t{stage}\t{wave}\trefused\t\t{e}\n"));
+                tsv.push_str(&format!("{key}\t{stage}\t{wave}\trefused\t\t\t\t\t\t\t{e}\n"));
                 let en = why.entry(class).or_insert((0, String::new()));
                 en.0 += 1;
                 if en.1.is_empty() {

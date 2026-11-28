@@ -18,6 +18,10 @@ struct Live {
     /// Range ids by (address, length, a texture's): a range is one bound span or one texture
     /// level's (or tail's) bytes.
     ids: HashMap<(u64, u64, bool), u64>,
+    /// Textures described before the device, described when it comes.
+    early: Vec<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1)>,
+    /// The last id given (ids are never given twice: the table shrinks).
+    next_id: u64,
 }
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
@@ -29,10 +33,27 @@ static ARRIVED_OUTSIDE: host::Counter = host::Counter::new("stream: bytes arrive
 
 /// Tells mem the pool's figures for the loader's budget word: system pages held, and bytes
 /// stream has copied to the card.
+/// Ranges of dropped textures leave the pool and the id table.
+fn forget(l: &mut Live) {
+    let Some(c) = l.card.as_mut() else { return };
+    let gone: std::collections::HashSet<u64> = c.take_forgotten().into_iter().collect();
+    if gone.is_empty() {
+        return;
+    }
+    for &id in &gone {
+        l.pool.forget(id);
+    }
+    l.ids.retain(|_, id| !gone.contains(id) || c.has_range(*id));
+}
+
 fn report(l: &mut Live) {
+    forget(l);
     if let Some(c) = l.card.as_mut() {
         for (range, gpu, len, ticket) in c.take_queued() {
             crate::dstorage::on_worker(Box::new(move || convert(range, gpu, len, ticket)));
+        }
+        for (tile, gen, page, lo, hi) in c.take_page_queue() {
+            crate::dstorage::on_worker(Box::new(move || convert_page(tile, gen, page, lo, hi)));
         }
     }
     mem::set_streamed(l.pool.system_pages * TILE, l.card.as_ref().map_or(0, |c| c.on_card));
@@ -68,7 +89,7 @@ fn live(g: &mut Option<Live>) -> Option<&mut Live> {
         let w = mem::pool_windows()?;
         host::log!("stream: pool windows: processor {:#x}, GPU {:#x}, {} GiB each, {} pages", w.cpu, w.gpu, w.window >> 30, w.pages);
         gfx::on_gpu_use(w.gpu as u64, (w.gpu + w.window) as u64, on_gpu_use);
-        *g = Some(Live { pool: Pool::new(w.gpu as u64, w.window as u64, w.pages), cpu: w.cpu as u64, gpu: w.gpu as u64, window: w.window as u64, card: None, ids: HashMap::new() });
+        *g = Some(Live { pool: Pool::new(w.gpu as u64, w.window as u64, w.pages), cpu: w.cpu as u64, gpu: w.gpu as u64, window: w.window as u64, card: None, ids: HashMap::new(), early: Vec::new(), next_id: 0 });
     }
     let l = g.as_mut()?;
     if let Some(c) = l.card.as_mut() {
@@ -77,7 +98,19 @@ fn live(g: &mut Option<Live>) -> Option<&mut Live> {
     if l.card.is_none() {
         if let Some(dev) = gfx::device() {
             match D3dCard::new(dev, gfx::wait_before_next_submits) {
-                Ok(c) => l.card = Some(c),
+                Ok(mut c) => {
+                    if crate::card::window_on() {
+                        if let Err(e) = c.make_window(l.gpu, l.window) {
+                            host::log!("stream: the window buffer refused: {e}");
+                            host::stop!("stream: the streaming window's card buffer could not be made (VICTORY_WINDOW_BUFFER=0 keeps a copy per range)");
+                        }
+                    }
+                    l.pool.refill(&at, &mut c);
+                    l.card = Some(c);
+                    for (va, d) in std::mem::take(&mut l.early) {
+                        describe_texture(l, va, d);
+                    }
+                }
                 Err(e) => host::log!("stream: the card's copy queue refused: {e}"),
             }
         }
@@ -112,8 +145,11 @@ fn on_gpu_use(u: gfx::GpuUse) {
         gfx::GpuUse::Buffer { va, len } => {
             let mut g = LIVE.lock().unwrap();
             let Some(l) = live(&mut g) else { return };
-            let n = l.ids.len() as u64;
-            let id = *l.ids.entry((va, len, false)).or_insert(n);
+            let next = &mut l.next_id;
+            let id = *l.ids.entry((va, len, false)).or_insert_with(|| {
+                *next += 1;
+                *next
+            });
             match l.card.as_mut() {
                 Some(c) => l.pool.describe(id, va, len, &at, c),
                 None => l.pool.describe(id, va, len, &at, &mut NoCard),
@@ -123,28 +159,44 @@ fn on_gpu_use(u: gfx::GpuUse) {
         gfx::GpuUse::Texture { va, desc } => {
             let mut g = LIVE.lock().unwrap();
             let Some(l) = live(&mut g) else { return };
-            let Some(c) = l.card.as_mut() else {
-                host::stub!("stream: a texture described before the device (no card texture)");
-                return;
-            };
-            // Outside the window: a texture the game writes itself (gfx asks for any texture
-            // view whose address has no texture home).
-            if !(l.gpu..l.gpu + l.window).contains(&va) {
-                c.texture_written(va, &desc);
-                report(l);
-                return;
-            }
-            let ids = &mut l.ids;
-            let ranges = c.texture(va, &desc, &mut |gpu, len| {
-                let n = ids.len() as u64;
-                *ids.entry((gpu, len, true)).or_insert(n)
-            });
-            for (gpu, len, id) in ranges {
-                l.pool.describe(id, gpu, len, &at, c);
-            }
-            report(l);
+            describe_texture(l, va, desc);
         }
     }
+}
+
+static EARLY: host::Counter = host::Counter::new("stream: textures described before the device (described when it comes)");
+
+/// A texture the game describes at `va`: its card texture made and its ranges given to the
+/// pool (or, outside the window, made from the game's bytes). Before the device it is kept and
+/// described when the card comes (audit B3).
+fn describe_texture(l: &mut Live, va: u64, desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1) {
+    let Some(c) = l.card.as_mut() else {
+        EARLY.hit();
+        l.early.push((va, desc));
+        return;
+    };
+    // Outside the window: a texture the game writes itself (gfx asks for any texture
+    // view whose address has no texture home).
+    if !(l.gpu..l.gpu + l.window).contains(&va) {
+        c.texture_written(va, &desc);
+        report(l);
+        return;
+    }
+    let (ids, next) = (&mut l.ids, &mut l.next_id);
+    let ranges = c.texture(va, &desc, &mut |gpu, len| {
+        *ids.entry((gpu, len, true)).or_insert_with(|| {
+            *next += 1;
+            *next
+        })
+    });
+    // A replaced texture's ranges go before the new ones are described (an id the new
+    // texture took again is described afresh).
+    forget(l);
+    let Some(c) = l.card.as_mut() else { return };
+    for (gpu, len, id) in ranges {
+        l.pool.describe(id, gpu, len, &at, c);
+    }
+    report(l);
 }
 
 static SIZES: host::Counter = host::Counter::new("stream: texture sizes answered in the console layout (the game places textures by them)");
@@ -187,6 +239,26 @@ fn convert(range: u64, gpu: u64, len: u64, ticket: u64) {
     let mut g = LIVE.lock().unwrap();
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
         c.finish(job);
+    }
+}
+
+/// A queued window copy, on a stream worker: staging made under the lock, the page's bytes
+/// copied in through mem's own view of the page without it, the copy recorded under it.
+fn convert_page(tile: u32, gen: u64, page: u32, lo: u64, hi: u64) {
+    let job = {
+        let mut g = LIVE.lock().unwrap();
+        live(&mut g).and_then(|l| l.card.as_mut()).and_then(|c| c.begin_page(tile, gen, lo, hi))
+    };
+    let Some(mut job) = job else { return };
+    let Some(at) = mem::pool_page_number(page).and_then(mem::page_bytes) else {
+        host::stub!("stream: a pool page with no view of mem's (window copy dropped)");
+        return;
+    };
+    // SAFETY: mem's view of the whole 64 KiB page; `hi` is at most the page's end.
+    job.fill(unsafe { std::slice::from_raw_parts(at.add(lo as usize), (hi - lo) as usize) });
+    let mut g = LIVE.lock().unwrap();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        c.finish_page(job);
     }
 }
 
