@@ -838,6 +838,75 @@ pub(super) fn image_store(c: &mut Ctx, i: &Inst, tex: &str, regs: &[u32], dmask:
     Ok(())
 }
 
+/// VOP3P packed 16-bit math (guide 12.10; fields Table 86: VDST 7:0, NEG_HI 10:8, OPSEL 13:11
+/// for the low halves of sources 0-2, CLMP 15, SRC0-2 at 40:32, 49:41, 58:50, NEG 63:61). The
+/// high halves' selects: source 0 bit 59, source 1 bit 60, source 2 bit 14. Table 86 prints
+/// 14, 60, 59; inferred from the corpus (request H-02 to lane X): none of the 964 two-source
+/// packed ops sets bit 14, while 59 and 60 vary. Sources must be registers (inline constants are refused: how they
+/// fill the two halves is not stated). f16 halves: add, mul and min/max are computed in f32 and
+/// rounded to nearest even (exact: f32 holds a 16-bit product or sum exactly before the one
+/// rounding); fma uses one rounding (amd_fma_f16). fp16 denormals are kept (float mode).
+pub(super) fn vop3p(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    let name = i.name().unwrap();
+    let (dst, neg_hi, opsel, clamp, neg) = (i.f(7, 0), i.f(10, 8), i.f(13, 11), i.f(15, 15) == 1, i.f(63, 61));
+    let n = match name {
+        "v_pk_fma_f16" | "v_pk_mad_u16" | "v_pk_mad_i16" => 3,
+        _ => 2,
+    };
+    let hisel = [i.f(59, 59), i.f(60, 60), i.f(14, 14)];
+    let mut s = Vec::new();
+    for k in 0..n {
+        let code = i.f(40 + 9 * k, 32 + 9 * k);
+        if !(code <= 105 || code >= 256) {
+            return refuse(format!("{name} with a constant operand"));
+        }
+        s.push(c.src(code, None)?);
+    }
+    let f16 = name.ends_with("_f16");
+    if !f16 && (neg | neg_hi != 0 || clamp) {
+        return refuse(format!("{name} with neg or clamp"));
+    }
+    // One half: k = 0 low, 1 high.
+    let half = |k: u32| -> Result<String, String> {
+        let h = |j: usize| {
+            let sel = if k == 0 { opsel >> j & 1 } else { hisel[j] };
+            format!("(({} >> {}u) & 0xffffu)", s[j], 16 * sel)
+        };
+        let fl = |j: usize| {
+            let x = format!("f16tof32({})", h(j));
+            if (if k == 0 { neg } else { neg_hi }) >> j & 1 == 1 { format!("(-{x})") } else { x }
+        };
+        let sx = |j: usize| format!("(asint({} << 16) >> 16)", h(j));
+        let fin = |e: String| if clamp { format!("f16rne(asuint(saturate({e})))") } else { format!("f16rne(asuint((precise float)({e})))") };
+        Ok(match name {
+            "v_pk_add_f16" => fin(format!("{} + {}", fl(0), fl(1))),
+            "v_pk_mul_f16" => fin(format!("{} * {}", fl(0), fl(1))),
+            "v_pk_min_f16" => fin(format!("amd_min({}, {})", fl(0), fl(1))),
+            "v_pk_max_f16" => fin(format!("amd_max({}, {})", fl(0), fl(1))),
+            "v_pk_fma_f16" if clamp => format!("f16rne(asuint(saturate(f16tof32(amd_fma_f16({}, {}, {})))))", fl(0), fl(1), fl(2)),
+            "v_pk_fma_f16" => format!("amd_fma_f16({}, {}, {})", fl(0), fl(1), fl(2)),
+            "v_pk_add_u16" | "v_pk_add_i16" => format!("({} + {})", h(0), h(1)),
+            "v_pk_sub_u16" | "v_pk_sub_i16" => format!("({} - {})", h(0), h(1)),
+            "v_pk_mul_lo_u16" => format!("({} * {})", h(0), h(1)),
+            "v_pk_mad_u16" => format!("({} * {} + {})", h(0), h(1), h(2)),
+            "v_pk_mad_i16" => format!("asuint({} * {} + {})", sx(0), sx(1), sx(2)),
+            "v_pk_lshlrev_b16" => format!("({} << ({} & 15u))", h(1), h(0)),
+            "v_pk_lshrrev_b16" => format!("({} >> ({} & 15u))", h(1), h(0)),
+            "v_pk_ashrrev_i16" => format!("asuint({} >> ({} & 15u))", sx(1), h(0)),
+            "v_pk_max_u16" => format!("max({}, {})", h(0), h(1)),
+            "v_pk_min_u16" => format!("min({}, {})", h(0), h(1)),
+            "v_pk_max_i16" => format!("asuint(max({}, {}))", sx(0), sx(1)),
+            "v_pk_min_i16" => format!("asuint(min({}, {}))", sx(0), sx(1)),
+            _ => return refuse(format!("{name} (packed math not lifted yet)")),
+        })
+    };
+    let (lo, hi) = (half(0)?, half(1)?);
+    let d = c.vdst(dst);
+    c.half.remove(&dst);
+    writeln!(c.body, "    {d} = (({lo}) & 0xffffu) | ((({hi}) & 0xffffu) << 16);").unwrap();
+    Ok(())
+}
+
 /// Vector ALU operations lift.rs's valu() has no arm for: their source count (default 2).
 pub(super) fn nsrc(name: &str) -> usize {
     match name {
@@ -1036,6 +1105,27 @@ mod corpus {
             let h = std::fs::read_to_string(host::paths::cache_dir().join("shader").join("hlsl").join(format!("{k}.hlsl"))).unwrap();
             let e = d.compile(&h, "cs_6_6", super::super::DXC_ARGS).err().unwrap_or_default();
             println!("{k}:\n{}", e.lines().filter(|l| l.contains("error")).take(5).collect::<Vec<_>>().join("\n"));
+        }
+    }
+
+    /// VOP3P OPSEL_HI bits (14, 59, 60) by source count, over every program: which bit a
+    /// missing third source leaves clear tells which bit is source 2's.
+    #[test]
+    #[ignore]
+    fn vop3p_opsel_hi_census() {
+        let mut m: BTreeMap<(usize, u32, &str), usize> = BTreeMap::new();
+        for e in std::fs::read_dir(crate::programs_dir()).unwrap() {
+            let b = std::fs::read(e.unwrap().path()).unwrap();
+            let Ok(p) = crate::store::Program::from_bytes(&b) else { continue };
+            let Ok(code) = isa::decode(&p.code) else { continue };
+            for i in code.iter().filter(|i| i.enc == Enc::Vop3p) {
+                let nm = i.name().unwrap_or("?");
+                let n = if matches!(nm, "v_pk_fma_f16" | "v_pk_mad_u16" | "v_pk_mad_i16" | "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" | "v_dot2_f32_f16") { 3 } else { 2 };
+                *m.entry((n, i.f(14, 14) | i.f(59, 59) << 1 | i.f(60, 60) << 2, if nm.starts_with("v_fma_mix") { "mix" } else { "pk" })).or_default() += 1;
+            }
+        }
+        for ((n, h, k), c) in &m {
+            println!("{k} sources {n}: bit14 {} bit59 {} bit60 {}: {c}", h & 1, h >> 1 & 1, h >> 2 & 1);
         }
     }
 

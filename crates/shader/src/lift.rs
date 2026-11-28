@@ -2255,7 +2255,7 @@ fn step(c: &mut Ctx, i: &Inst, stage: u32, weights_ok: bool) -> Result<(), Strin
         Enc::Ds => compute::ds(c, i)?,
         Enc::Flat | Enc::Global | Enc::Scratch => return refuse(format!("memory: {name} (resource layout not lifted yet)")),
         Enc::Vop3p if name.starts_with("v_fma_mix") => fma_mix(c, i)?,
-        Enc::Vop3p => return refuse(format!("{name} (packed math not lifted yet)")),
+        Enc::Vop3p => compute::vop3p(c, i)?,
     }
     Ok(())
 }
