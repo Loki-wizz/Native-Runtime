@@ -920,10 +920,7 @@ fn load_probe_card() {
 fn layout_31_pair_on_this_runtime() {
     let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
-        let mut dbg: Option<ID3D12Debug> = None;
-        if D3D12GetDebugInterface(&mut dbg).is_ok() {
-            dbg.unwrap().EnableDebugLayer();
-        }
+        crate::debug_first();
         let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
         let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
         let mut d: Option<ID3D12Device> = None;
