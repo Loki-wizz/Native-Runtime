@@ -23,6 +23,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 static ENGINE_PIPELINES: host::Counter = host::Counter::new("gfx: pipelines made from engine programs (VICTORY_SHADERS=engine)");
 static ENGINE_MISSING: host::Counter = host::Counter::new("gfx: pipelines skipped: a stage with no engine program");
+static MESH_FORM: host::Counter = host::Counter::new("gfx: pipelines skipped: an engine program whose form is not its place's (vertex, mesh, pixel)");
 static OVERRIDES_USED: host::Counter = host::Counter::new("gfx: engine programs taken from the override folder");
 
 /// `VICTORY_SHADERS=engine`.
@@ -274,16 +275,34 @@ pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'stati
             ENGINE_MISSING.hit();
             return Err(format!("{stage}: no engine program"));
         };
+        // The program's form must be its place's: a vertex one at a vertex subobject (1), a mesh
+        // one at a mesh subobject (the console's 0x18, the PC's 0x19), pixel at the pixel place.
+        let number = u32::from_le_bytes(s[off..off + 4].try_into().unwrap());
+        let fits = match p.bind.stage.as_str() {
+            "Vs" => off == 0x10 && number == 1,
+            "Ms" => off == 0x10 && matches!(number, 0x18 | 0x19),
+            "Ps" => off == 0x28,
+            _ => false,
+        };
+        if !fits {
+            MESH_FORM.hit();
+            return Err(format!("{stage}: an engine program in {} form at a place of subobject {number:#x}", p.bind.stage));
+        }
         progs.push((off, stage, p));
     }
-    let vis = |st: &str| match st {
-        "VS" => D3D12_SHADER_VISIBILITY_VERTEX,
-        "PS" => D3D12_SHADER_VISIBILITY_PIXEL,
-        "DS" => D3D12_SHADER_VISIBILITY_DOMAIN,
-        "HS" => D3D12_SHADER_VISIBILITY_HULL,
+    // The stage by its subobject number at its place (the console's: a mesh pipeline puts its
+    // mesh program at the vertex place as 0x18 and its amplification program at the hull place
+    // as 0x17, before pcrange moves them to the PC's numbers).
+    let vis = |off: usize| match u32::from_le_bytes(s[off..off + 4].try_into().unwrap()) {
+        1 => D3D12_SHADER_VISIBILITY_VERTEX,
+        2 => D3D12_SHADER_VISIBILITY_PIXEL,
+        3 => D3D12_SHADER_VISIBILITY_DOMAIN,
+        4 => D3D12_SHADER_VISIBILITY_HULL,
+        0x18 | 0x19 if off == 0x10 => D3D12_SHADER_VISIBILITY_MESH,
+        0x17 | 0x18 => D3D12_SHADER_VISIBILITY_AMPLIFICATION,
         _ => D3D12_SHADER_VISIBILITY_GEOMETRY,
     };
-    let binds: Vec<(D3D12_SHADER_VISIBILITY, &Bind)> = progs.iter().map(|(_, st, p)| (vis(st), &*p.bind)).collect();
+    let binds: Vec<(D3D12_SHADER_VISIBILITY, &Bind)> = progs.iter().map(|(off, _, p)| (vis(*off), &*p.bind)).collect();
     let (root, layout) = root_signature(dev, &binds)?;
     for (off, _, p) in &progs {
         s[off + 8..off + 16].copy_from_slice(&(p.dxil.as_ptr() as u64).to_le_bytes());
@@ -293,6 +312,23 @@ pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'stati
     s[8..16].copy_from_slice(&(root.as_raw() as u64).to_le_bytes());
     ENGINE_PIPELINES.hit();
     Ok((root, layout))
+}
+
+static ENGINE_COMPUTE: host::Counter = host::Counter::new("gfx: compute pipelines made from engine programs (VICTORY_SHADERS=engine)");
+
+/// A compute pipeline's engine program: its root signature, layout and DXIL.
+pub(crate) fn compute(dev: &ID3D12Device, cs: &[u8]) -> Result<(ID3D12RootSignature, Arc<Layout>, Arc<[u8]>), String> {
+    let Some(p) = program(cs) else {
+        ENGINE_MISSING.hit();
+        return Err("CS: no engine program".into());
+    };
+    if p.bind.stage != "Cs" {
+        MESH_FORM.hit();
+        return Err(format!("CS: an engine program in {} form", p.bind.stage));
+    }
+    let (root, layout) = root_signature(dev, &[(D3D12_SHADER_VISIBILITY_ALL, &*p.bind)])?;
+    ENGINE_COMPUTE.hit();
+    Ok((root, layout, p.dxil.clone()))
 }
 
 /// The engine cache's rect geometry program for a vertex program (its rectgs.tsv by digest).

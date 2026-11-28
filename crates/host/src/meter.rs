@@ -241,7 +241,7 @@ pub(crate) fn start() {
                 let sleeps = crate::timer::line();
                 let gauges: Vec<String> = GAUGES.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|x| format!("{} {:.0}", x.0, x.1)).collect();
                 let sleeps = if gauges.is_empty() { sleeps } else { format!("{sleeps}, gauges [{}]", gauges.join(", ")) };
-                let l = (!new.is_empty()).then(|| format!("{}, process processor ms/s {:.0}{counts}{sleeps}", summary(new), now - cpu));
+                let l = (!new.is_empty()).then(|| format!("{}{}, process processor ms/s {:.0}{counts}{sleeps}", summary(new), crate::frames::line(), now - cpu));
                 cpu = now;
                 m.line_from = m.frames.len();
                 l
@@ -281,10 +281,11 @@ pub(crate) fn scorecard() {
     let sl = crate::timer::totals();
     let gauges: Vec<(&'static str, f64, f64)> = GAUGES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let counts = crate::counters();
+    let (frames_md, frames_json) = crate::frames::score();
     let num = |x: f64| if x.is_finite() { format!("{x:.3}") } else { "null".into() };
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let json = format!(
-        "{{\n  \"run\": \"{}\",\n  \"seconds\": {:.1},\n  \"process_processor_ms_per_s\": {},\n  \"frames\": {},\n  \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"worst\": {} }},\n  \"settled\": {{ \"first_half_median\": {}, \"second_half_median\": {}, \"within_5_percent\": {} }},\n  \"share_within_40ms\": {},\n  \"pacing_share_33ms_2ms\": {},\n  \"card_reports\": {},\n  \"card_ms\": {{ \"median\": {}, \"rt_median\": {} }},\n  \"ours_ms_per_frame\": {{ {} }},\n  \"labels\": {{ \"card\": {}, \"processor\": {}, \"ours\": {} }},\n  \"game_sleeps\": {{ \"calls\": {}, \"of_0_ms\": {}, \"asked_ms\": {:.1}, \"took_ms\": {:.1} }},\n  \"left_out\": {{ \"total\": {}, \"frames\": {}, \"complete\": {} }},\n  \"named\": {{ {} }},\n  \"gauges\": {{ {} }},\n  \"counts\": {{ {} }}\n}}\n",
+        "{{\n  \"run\": \"{}\",\n  \"seconds\": {:.1},\n  \"process_processor_ms_per_s\": {},\n  \"frames\": {},\n  \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"worst\": {} }},\n  \"settled\": {{ \"first_half_median\": {}, \"second_half_median\": {}, \"within_5_percent\": {} }},\n  \"share_within_40ms\": {},\n  \"pacing_share_33ms_2ms\": {},\n  \"card_reports\": {},\n  \"card_ms\": {{ \"median\": {}, \"rt_median\": {} }},\n  \"ours_ms_per_frame\": {{ {} }},\n  \"labels\": {{ \"card\": {}, \"processor\": {}, \"ours\": {} }},\n  \"game_sleeps\": {{ \"calls\": {}, \"of_0_ms\": {}, \"asked_ms\": {:.1}, \"took_ms\": {:.1} }},\n  \"left_out\": {{ \"total\": {}, \"frames\": {}, \"complete\": {} }},\n  \"named\": {{ {} }},\n  \"gauges\": {{ {} }},\n{}  \"counts\": {{ {} }}\n}}\n",
         esc(&run.to_string_lossy()), secs, num(cpu / secs.max(1e-9)), fs.len(), num(median), num(p99), num(worst), num(first), num(second), settled, num(within40), num(paced), card_reports,
         num(pct(&mut card, 0.5)), num(pct(&mut rt, 0.5)),
         ours.iter().map(|(k, v)| format!("\"{k}\": {}", num(*v))).collect::<Vec<_>>().join(", "),
@@ -293,10 +294,11 @@ pub(crate) fn scorecard() {
         left_total, left_frames, left_total == 0,
         named.iter().map(|(k, v, _)| format!("\"{}\": {v}", esc(k))).collect::<Vec<_>>().join(", "),
         gauges.iter().map(|(k, v, m)| format!("\"{}\": {{ \"last\": {}, \"max\": {} }}", esc(k), num(*v), num(*m))).collect::<Vec<_>>().join(", "),
+        frames_json,
         counts.iter().map(|(k, v)| format!("\"{}\": {v}", esc(k))).collect::<Vec<_>>().join(", "));
     let md = format!(
-        "# Scorecard: {}\n\n{:.1} s, {} frames presented; card times reported {} times.\n\n| What | Value |\n|---|---|\n| Frame ms median / p99 / worst | {} / {} / {} |\n| Settled (median of each half within 5 %) | {} ({} / {}) |\n| Frames at 40 ms or less | {} |\n| Presents within 2 ms of 33.3 ms | {} |\n| Card ms median (ray tracing) | {} ({}) |\n| Ours, ms a frame | {} |\n| Processor ms a second, whole process (game and ours, every thread) | {} |\n| Labels card / processor / ours | {} / {} / {} |\n| Complete (0 left out) | {} ({} left out in {} frames) |\n| Game sleeps (of 0 ms; asked, took) | {} ({}; {:.1} ms, {:.1} ms) |\n\n## Named counts\n\n{}\n\n## Gauges (last, max)\n\n{}\n\n## Counts\n\n{}\n",
-        run.to_string_lossy(), secs, fs.len(), card_reports, num(median), num(p99), num(worst),
+        "# Scorecard: {}\n\n{:.1} s, {} frames presented; card times reported {} times.\n\n| What | Value |\n|---|---|\n| Frame ms median / p99 / worst | {} / {} / {} |\n{}| Settled (median of each half within 5 %) | {} ({} / {}) |\n| Frames at 40 ms or less | {} |\n| Presents within 2 ms of 33.3 ms | {} |\n| Card ms median (ray tracing) | {} ({}) |\n| Ours, ms a frame | {} |\n| Processor ms a second, whole process (game and ours, every thread) | {} |\n| Labels card / processor / ours | {} / {} / {} |\n| Complete (0 left out) | {} ({} left out in {} frames) |\n| Game sleeps (of 0 ms; asked, took) | {} ({}; {:.1} ms, {:.1} ms) |\n\n## Named counts\n\n{}\n\n## Gauges (last, max)\n\n{}\n\n## Counts\n\n{}\n",
+        run.to_string_lossy(), secs, fs.len(), card_reports, num(median), num(p99), num(worst), frames_md,
         if settled { "yes" } else { "no" }, num(first), num(second), num(within40), num(paced),
         num(pct(&mut card, 0.5)), num(pct(&mut rt, 0.5)),
         ours.iter().map(|(k, v)| format!("{k} {}", num(*v))).collect::<Vec<_>>().join(", "),
@@ -320,6 +322,9 @@ pub(crate) fn scorecard() {
     };
     let dir = crate::paths::logs_dir();
     let _ = std::fs::create_dir_all(&dir);
+    let mut ft = dir.join(&run);
+    ft.as_mut_os_string().push(".frames.tsv");
+    crate::frames::write(&ft);
     for (ext, text) in [("score.json", json), ("score.md", md)] {
         let mut p = dir.join(&run);
         p.as_mut_os_string().push(".");

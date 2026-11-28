@@ -74,3 +74,100 @@ fn classify_sites() {
         println!("{n:5} sites in {:4} programs: {f}", progs.len());
     }
 }
+
+/// Lane F: XLATE_PLAN_DIR=<folder of containers>, XLATE_PLAN_OUT=<plan file>: a plan for every
+/// traversal site whose accept code reads no table buffer (`rtsites`/`rtcommit` on the
+/// container's code; the instance mask from `shader::walks` where the site finder has none),
+/// written as plan lines; then every program with plans translated with them and validated.
+/// Prints sites planned, programs with every site planned, and each refusal by reason.
+#[test]
+fn plan_fixed_rule_sites() {
+    let (Ok(dir), Ok(out)) = (std::env::var("XLATE_PLAN_DIR"), std::env::var("XLATE_PLAN_OUT")) else { return };
+    let mut lines = String::new();
+    let mut why: std::collections::BTreeMap<String, usize> = Default::default();
+    let (mut sites_all, mut planned, mut complete, mut programs) = (0, 0, 0, Vec::new());
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let path = e.unwrap().path();
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(c) = xlate::Container::parse(&bytes) else { continue };
+        let Some(dxil) = c.part(xlate::FourCC::DXIL).or(c.part(xlate::FourCC::ACCC)) else { continue };
+        let Ok(natives) = xlate::native_programs(dxil.data) else { continue };
+        let Some(native) = natives.into_iter().find(|p| matches!(p.stage, xlate::HwStage::Cs)) else { continue };
+        let Ok(sites) = xlate::rtsites::find(&native.code, native.wave64) else { continue };
+        if sites.is_empty() {
+            continue;
+        }
+        let hash = xlate::name_hash(&bytes)[..16].to_string();
+        let ours = shader::isa::decode(&native.code).map(|c| shader::walks::sites(&c)).unwrap_or_default();
+        let mut mine = Vec::new();
+        let derived = xlate::rtverify::derive_plans(&native.code, native.wave64, native.vgprs, &sites, &hash);
+        for (s, d) in sites.iter().zip(derived) {
+            sites_all += 1;
+            let r: Result<xlate::rtverify::QueryPlan, String> = match xlate::rtcommit::refused(&native.code, s) {
+                Some(w) if w.contains("table buffer") => Err(w.to_string()),
+                _ => d,
+            };
+            let r = r.and_then(|mut p| {
+                p.mask = match s.mask {
+                    xlate::rtsites::Mask::Literal(m) => m,
+                    _ => match ours.iter().find(|o| o.inner.0 as usize == s.lane_loop.0 || o.ray.is_some_and(|r| r.entry as usize == p.first)).and_then(|o| o.mask) {
+                        Some(shader::walks::Mask::Known(m)) => m as u8,
+                        _ => return Err("no literal instance mask".to_string()),
+                    },
+                };
+                Ok(p)
+            });
+            match r {
+                Ok(p) => mine.push(p),
+                Err(w) => {
+                    if std::env::var_os("XLATE_PLAN_WHY").is_some() {
+                        println!("  {hash} {:#x}: {w}  # {}", s.lane_loop.0, path.file_stem().unwrap().to_string_lossy());
+                    }
+                    let kind = if w.contains(" read by ") { "a register read after the walk with no role".to_string() } else { w };
+                    *why.entry(kind).or_default() += 1
+                }
+            }
+        }
+        planned += mine.len();
+        if mine.len() == sites.len() {
+            complete += 1;
+        }
+        let name = path.file_stem().unwrap().to_string_lossy().to_string();
+        for p in &mine {
+            let reg = |k: char, v: &[u32]| v.iter().map(|r| format!("{k}{r}")).collect::<Vec<_>>().join(",");
+            let mut l = format!("{} {:x}-{:x} va=s{} origin={} dir={} extent=v{} mask={:x} closest", p.program, p.first, p.exit, p.va, reg('v', &p.origin), reg('v', &p.dir), p.extent, p.mask);
+            if let Some(t) = p.tmin { l += &format!(" tmin=v{t}"); }
+            if let Some(h) = p.hit { l += &format!(" hit=v{h}"); }
+            if let Some(f) = p.far { l += &format!(" far=v{f}"); }
+            if !p.zero.is_empty() { l += &format!(" zero={}", reg('s', &p.zero)); }
+            if !p.vzero.is_empty() { l += &format!(" vzero={}", reg('v', &p.vzero)); }
+            lines += &format!("{l}  # {name}\n");
+        }
+        if !mine.is_empty() {
+            programs.push(bytes);
+        }
+    }
+    std::fs::write(&out, format!("# Lane F walk queries (game facts), derived by plan_fixed_rule_sites\n{lines}")).unwrap();
+    println!("{sites_all} sites; {planned} planned; {complete} programs with every site planned");
+    for (w, n) in &why {
+        println!("  refused {n:4}: {w}");
+    }
+    // SAFETY: set before the engine's first translation reads it, on this test's thread only.
+    unsafe { std::env::set_var("VICTORY_RT_QUERY_PLANS", &out) };
+    let mut v = xlate::emit::validator::Validator::load(xlate::emit::validator::Validator::default_path().as_deref()).unwrap();
+    let mut bad = Vec::new();
+    for b in &programs {
+        match xlate::emit::translate(b) {
+            Ok(mut h) => {
+                if let Err(e) = v.validate(&mut h.dxil) {
+                    bad.push(format!("{}: validator {}", &xlate::name_hash(b)[..16], e.lines().next().unwrap_or("")));
+                }
+            }
+            Err(e) => bad.push(format!("{}: {e}", &xlate::name_hash(b)[..16])),
+        }
+    }
+    println!("{} programs with plans translated: {} failed", programs.len(), bad.len());
+    for b in &bad {
+        println!("  {b}");
+    }
+}

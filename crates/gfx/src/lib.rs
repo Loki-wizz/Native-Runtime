@@ -24,6 +24,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW, GWL_STYLE, WS_CAPTION};
 
 mod draw;
+mod frames;
 mod viewcache;
 mod indirect;
 mod pipelib;
@@ -684,6 +685,8 @@ struct Pre {
     engine: OnceLock<(ID3D12RootSignature, Arc<engine::Layout>)>,
     /// Lists in engine runs: the title's root arguments, kept for the draws (engine.rs).
     eng: Mutex<engine::ListState>,
+    /// The same for compute.
+    ceng: Mutex<engine::ListState>,
     /// Lists (diag): the game handle of each graphics root table bound (roots 0..8).
     tables: [AtomicU64; 8],
     /// Pipelines (diag): draws whose bound views were logged (the first three).
@@ -1769,6 +1772,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     let h = dest(h);
     let dev = unsafe { typed::<ID3D12Device>(this) };
     let (addr, bytes) = if desc.is_null() { (0, 0) } else { unsafe { *desc } };
+    views::set_owner(game, OWNER_AT | addr as usize);
     let raw = |first: u64, n: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
         ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -1871,6 +1875,16 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
             let b = (*desc).Anonymous.Buffer;
             let elem = srv_elem(&*desc);
             let (real, off, left) = part_at(res, b.FirstElement * elem);
+            // Engine runs: the title's own view (typed, structured or raw) where its start lies on
+            // its element's line in the real buffer.
+            if engine::on() {
+                if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0) {
+                    let (f, stride) = title_buffer_form(pc_format((*desc).Format), b.StructureByteStride);
+                    let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: f, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, StructureByteStride: stride, ..b } }, ..*desc };
+                    return viewcache::srv(dev, real, Some(&d), h);
+                }
+                ENGINE_RAW_VIEWS.hit();
+            }
             let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
             set_view_remainder(game, rem);
             return viewcache::srv(dev, real, Some(&raw_srv(first, n)), h);
@@ -1908,6 +1922,14 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
             let b = (*desc).Anonymous.Buffer;
             let elem = uav_elem(&*desc);
             let (real, off, left) = part_at(res, b.FirstElement * elem);
+            if engine::on() {
+                if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0) {
+                    let (f, stride) = title_buffer_form(pc_format((*desc).Format), b.StructureByteStride);
+                    let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: f, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, StructureByteStride: stride, ..b } }, ..*desc };
+                    return viewcache::uav(dev, real, std::ptr::null_mut(), Some(&d), h);
+                }
+                ENGINE_RAW_VIEWS.hit();
+            }
             let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
             set_view_remainder(game, rem);
             return viewcache::uav(dev, real, std::ptr::null_mut(), Some(&raw_uav(first, n)), h);
@@ -2206,8 +2228,8 @@ unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const 
     let mut real = std::ptr::null_mut();
     let pd = unsafe { *desc };
     let game = GameDesc(pd);
-    let flags1 = pc_desc1(&D3D12_RESOURCE_DESC1 { Flags: pd.Flags, Format: pd.Format, Dimension: pd.Dimension, ..Default::default() }).Flags;
-    let pd = D3D12_RESOURCE_DESC { Flags: flags1, Layout: pc_layout(pd.Dimension, pd.Layout), ..pd };
+    let p1 = pc_desc1(&D3D12_RESOURCE_DESC1 { Flags: pd.Flags, Format: pd.Format, Dimension: pd.Dimension, ..Default::default() });
+    let pd = D3D12_RESOURCE_DESC { Flags: p1.Flags, Format: p1.Format, Layout: pc_layout(pd.Dimension, pd.Layout), ..pd };
     let desc = &pd as *const D3D12_RESOURCE_DESC;
     let hr = unsafe {
         let (v, r) = pc::<ID3D12Device>(this);
@@ -2239,6 +2261,9 @@ unsafe extern "system" fn dev_create_fence(this: *mut c_void, value: u64, flags:
 /// The PC description of a game resource: its flags as the PC's (pcrange: the console's own bits,
 /// 0x20000 seen, X-213, are dropped and logged once per pattern), its format and layout.
 fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
+    // The PC format first: the caps below are the PC format's (the console's D16S8 is made as
+    // D24S8, which takes no unordered access).
+    let d = &D3D12_RESOURCE_DESC1 { Format: pcrange::format(d.Format, "a resource"), ..*d };
     let mut flags = pcrange::resource_flags(d.Flags.0);
     // What this card allows the format (caps): the console lets more formats be targets or be
     // written by shaders. A flag the format can take directly or through a same-size cast (the
@@ -2256,7 +2281,7 @@ fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
             }
         }
     }
-    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(flags), Layout: pc_layout(d.Dimension, d.Layout), Format: pcrange::format(d.Format, "a resource"), ..*d }
+    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(flags), Layout: pc_layout(d.Dimension, d.Layout), ..*d }
 }
 
 /// What this card allows each format, asked once per format (CheckFeatureSupport).
@@ -2372,6 +2397,19 @@ struct Part {
     res: ID3D12Resource,
     res_off: u64,
     card: bool,
+}
+
+/// A buffer's parts from the homes over its bytes, in order; None where a byte has no home.
+fn home_parts(va: u64, len: u64) -> Option<Vec<Part>> {
+    let mut ps = Vec::new();
+    let mut at = 0;
+    while at < len {
+        let h = mem::home(va + at).filter(|h| h.contiguous > 0)?;
+        let n = h.contiguous.min(len - at);
+        ps.push(Part { offset: at, len: n, res: h.resource, res_off: h.offset, card: false });
+        at += n;
+    }
+    Some(ps)
 }
 
 static SPLIT: host::Counter = host::Counter::new("gfx: game resources made as several real ones (one per home)");
@@ -2740,6 +2778,7 @@ static LIST_SLOT139: host::Counter = host::Counter::new("gfx: command-list slot 
 /// failure int3s in the game.
 unsafe extern "system" fn list_slot139(this: *mut c_void, alloc: *mut c_void, pipeline: *mut c_void, flags: usize) -> HRESULT {
     let _ours = crate::ours();
+    host::frames::issuing();
     LIST_SLOT139.hit();
     if flags != 0 {
         host::log!("gfx: list slot 139 flags {flags:#x}");
@@ -2815,6 +2854,9 @@ unsafe extern "system" fn dev_create_compute(this: *mut c_void, desc: *const D3D
         }
     };
     pre(o as *mut c_void).number.store(programs::last_number(), Relaxed);
+    if let Some(e) = programs::take_engine() {
+        let _ = pre(o as *mut c_void).engine.set(e);
+    }
     unsafe { *out = o as *mut c_void };
     S_OK
 }
@@ -3162,6 +3204,29 @@ fn pc_format(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> windows:
 }
 
 /// A buffer view's element bytes (raw 4, structured its stride, typed its format's).
+static ENGINE_RAW_VIEWS: host::Counter = host::Counter::new("gfx: engine-run buffer views made raw (their start off their element's line in the real buffer: the program reads them wrong)");
+
+/// The first element of the title's buffer view at byte `off` of a real buffer with `left` bytes
+/// from there, when its start lies on its element's line (a raw view's on 16 bytes) and its
+/// elements fit.
+/// A title buffer view's format and stride in a form Direct3D 12 takes: the console's views carry
+/// both (its buffer descriptor has a format and a stride); the PC's are typed (stride 0) or
+/// structured (format unknown). Both, with the stride the format's size: typed (the same
+/// addressing); a stride of another size: structured.
+fn title_buffer_form(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, stride: u32) -> (windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, u32) {
+    if stride == 0 || f == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN {
+        return (f, stride);
+    }
+    BOTH_FORM.hit();
+    if format_bytes(f.0 as u32) == Some(stride as u64) { (f, 0) } else { (windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN, stride) }
+}
+static BOTH_FORM: host::Counter = host::Counter::new("gfx: engine-run buffer views with both a format and a stride (typed where the stride is the format's size, else structured)");
+
+fn title_first(off: u64, left: u64, elem: u64, n: u32, raw: bool) -> Option<u64> {
+    let line = if raw { 16 } else { elem.max(1) };
+    (off % line == 0 && n as u64 * elem <= left).then(|| off / elem.max(1))
+}
+
 fn srv_elem(v: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
     let b = unsafe { v.Anonymous.Buffer };
     if b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { buffer_elem(v.Format.0 as u32) }
@@ -3314,6 +3379,14 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
                 parts = Some(vec![Part { offset: 0, len: d.Width, res: h.resource, res_off: h.offset, card: false }]);
                 S_OK
             }
+            // A buffer over several homes (one ends inside it, the next begins there): one part
+            // per home, as for a buffer over several of mem's parts.
+            Some(_) if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && let Some(ps) = home_parts(va, d.Width) => {
+                SPLIT.hit();
+                real = ps[0].res.clone().into_raw();
+                parts = Some(ps);
+                S_OK
+            }
             h => {
                 host::log!("gfx: resource at {va:#x}, {len} bytes, dim {} flags {:#x}: home {:?}", d.Dimension.0, d.Flags.0, h.map(|h| (h.offset, h.contiguous)));
                 host::stop!("gfx: a resource at a game address with no home of its own (not in the placeholder area, not a whole home)");
@@ -3402,6 +3475,7 @@ unsafe extern "system" fn dev_create_command_signature(this: *mut c_void, desc: 
 // exe: X-122
 unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const *mut c_void, _token: u64, _flags: u32) {
     let _ours = crate::ours();
+    host::frames::submitted();
     let game: Vec<usize> = unsafe { std::slice::from_raw_parts(lists, n as usize) }.iter().map(|&l| l as usize).collect();
     let gates: Vec<(usize, u64)> = game.iter().flat_map(|&l| std::mem::take(&mut *pre(l as *mut c_void).memory_waits.lock().unwrap())).collect();
     let q = this as usize;
@@ -3477,6 +3551,7 @@ fn submit(this: usize, game: &[usize]) {
             host::log!("gfx: signal of a queue's own fence failed {hr:?}");
         }
         q.signalled.store(value, Release);
+        frames::submitted(fence, value);
         let mut open = OPEN_LISTS.lock().unwrap();
         let mut waiting = q.waiting.lock().unwrap();
         for &l in game {
@@ -3603,6 +3678,7 @@ unsafe extern "system" fn queue_timestamp_frequency(this: *mut c_void, out: *mut
 
 unsafe extern "system" fn allocator_reset(this: *mut c_void) -> HRESULT {
     let _ours = crate::ours();
+    host::frames::issuing();
     unsafe {
         let (v, r) = pc::<ID3D12CommandAllocator>(this);
         (v.Reset)(r)
@@ -3772,6 +3848,7 @@ unsafe extern "system" fn list_close(this: *mut c_void) -> HRESULT {
 }
 unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipeline: *mut c_void) -> HRESULT {
     let _ours = crate::ours();
+    host::frames::issuing();
     // A submission of this list still on a queue worker must reach the real queue first (a real
     // list may be reset only once executed). A wait of ours, metered.
     if pre(this).queued.load(Acquire) > 0 {
@@ -3800,6 +3877,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
         t.store(0, Relaxed);
     }
     p.eng.lock().unwrap().reset();
+    p.ceng.lock().unwrap().reset();
     // Pages of a recording that was not submitted: not on the card, back to the pool.
     for (_, s) in std::mem::take(&mut *p.stamp_pages.lock().unwrap()) {
         s.put();
@@ -3876,6 +3954,12 @@ fn bound_views(list: *mut c_void) {
                 continue;
             }
             let o = views::owner(game);
+            // A constant buffer's first eight words (as floats), from the game's memory.
+            let words = if f[0] == 3 && o & OWNER_AT != 0 && readable(o & !OWNER_AT, 32) {
+                format!("; first words {:?}", unsafe { std::ptr::read_unaligned((o & !OWNER_AT) as *const [f32; 8]) })
+            } else {
+                String::new()
+            };
             let what = if o == 0 {
                 "made over: unknown".to_string()
             } else if o & OWNER_AT != 0 {
@@ -3888,7 +3972,7 @@ fn bound_views(list: *mut c_void) {
             } else {
                 format!("made over {o:#x} (not a resource)")
             };
-            host::log!("gfx: views of pipeline {n}: root table {root} entry {k}: facts {f:?}; {what}");
+            host::log!("gfx: views of pipeline {n}: root table {root} entry {k}: facts {f:?}; {what}{words}");
         }
     }
 }
@@ -3920,7 +4004,7 @@ fn label(list: *mut c_void, compute: bool) {
 /// Before a draw: the converted vertex programs' constants (draw.rs), when the signature has them.
 fn draw_constants(list: *mut c_void, s2: u32, v0_bias: u32) {
     if engine::on() {
-        return engine_draw(list);
+        return engine_apply(list, false);
     }
     let Some(i) = root_info(pre(list).graphics_root.load(Relaxed)).and_then(|r| r.draw) else { return };
     let at = draw::constants(list, &mut pre(list).draw.lock().unwrap(), s2, v0_bias);
@@ -3935,25 +4019,30 @@ fn draw_constants(list: *mut c_void, s2: u32, v0_bias: u32) {
 static ENGINE_NO_LAYOUT: host::Counter = host::Counter::new("gfx: engine-run draws with a pipeline not made from engine programs (its root arguments not set)");
 static ENGINE_ROOT_CBVS_OFF256: host::Counter = host::Counter::new("gfx: engine root constant buffers off the 256-byte line (not set)");
 
-/// An engine run's draw: the pipeline's engine root signature, user data, slot table and root
-/// views on the PC list, from the title's root arguments kept for the list.
-fn engine_draw(list: *mut c_void) {
+/// An engine run's draw or dispatch: the pipeline's engine root signature, user data, slot table
+/// and root views on the PC list, from the title's root arguments kept for the list.
+fn engine_apply(list: *mut c_void, compute: bool) {
     let p = pre(list).pipeline.load(Relaxed);
     let Some((root, layout)) = (!p.is_null()).then(|| pre(p).engine.get()).flatten() else {
         ENGINE_NO_LAYOUT.hit();
         return;
     };
-    let a = engine::before_draw(&mut pre(list).eng.lock().unwrap(), root, layout);
+    let a = engine::before_draw(&mut if compute { &pre(list).ceng } else { &pre(list).eng }.lock().unwrap(), root, layout);
     unsafe {
         let (v, r) = pc::<List>(list);
+        let (sig, consts, cbv, srv, uav) = if compute {
+            (v.SetComputeRootSignature, v.SetComputeRoot32BitConstants, v.SetComputeRootConstantBufferView, v.SetComputeRootShaderResourceView, v.SetComputeRootUnorderedAccessView)
+        } else {
+            (v.SetGraphicsRootSignature, v.SetGraphicsRoot32BitConstants, v.SetGraphicsRootConstantBufferView, v.SetGraphicsRootShaderResourceView, v.SetGraphicsRootUnorderedAccessView)
+        };
         if let Some(root) = &a.root {
-            (v.SetGraphicsRootSignature)(r, root.as_raw());
+            sig(r, root.as_raw());
         }
         for (i, vals) in &a.user {
-            (v.SetGraphicsRoot32BitConstants)(r, *i, vals.len() as u32, vals.as_ptr() as *const c_void, 0);
+            consts(r, *i, vals.len() as u32, vals.as_ptr() as *const c_void, 0);
         }
         if let Some((i, va)) = a.slots {
-            (v.SetGraphicsRootShaderResourceView)(r, i, va);
+            srv(r, i, va);
         }
         for &(i, kind, addr) in &a.views {
             let gpu = root_view_address(addr, if kind == 2 { mem::Access::Write } else { mem::Access::Read });
@@ -3961,9 +4050,9 @@ fn engine_draw(list: *mut c_void) {
                 0 if gpu % 256 != 0 => {
                     off_256("an engine root constant buffer", addr, gpu, &ENGINE_ROOT_CBVS_OFF256);
                 }
-                0 => (v.SetGraphicsRootConstantBufferView)(r, i, gpu),
-                1 => (v.SetGraphicsRootShaderResourceView)(r, i, gpu),
-                _ => (v.SetGraphicsRootUnorderedAccessView)(r, i, gpu),
+                0 => cbv(r, i, gpu),
+                1 => srv(r, i, gpu),
+                _ => uav(r, i, gpu),
             }
         }
     }
@@ -4080,6 +4169,9 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
         return;
     }
     label(this, true);
+    if engine::on() {
+        engine_apply(this, true);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.Dispatch)(r, x, y, z)
@@ -4110,6 +4202,9 @@ unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, 
     }
     bound_views(this);
     label(this, false);
+    if engine::on() {
+        engine_apply(this, false);
+    }
     unsafe {
         let (v, r) = pc::<ID3D12GraphicsCommandList6>(this);
         (v.DispatchMesh)(r, x, y, z)
@@ -4141,6 +4236,9 @@ unsafe extern "system" fn list_begin_query(this: *mut c_void, heap: *mut c_void,
 /// List slots 37/38: one root constant; the game's parameters keep their indices (roots.rs).
 unsafe extern "system" fn list_compute_constant(this: *mut c_void, i: u32, value: u32, off: u32) {
     let _ours = crate::ours();
+    if engine::on() {
+        return pre(this).ceng.lock().unwrap().constants(i, 1, &value, off);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetComputeRoot32BitConstant)(r, i, value, off)
@@ -4148,6 +4246,9 @@ unsafe extern "system" fn list_compute_constant(this: *mut c_void, i: u32, value
 }
 unsafe extern "system" fn list_graphics_constant(this: *mut c_void, i: u32, value: u32, off: u32) {
     let _ours = crate::ours();
+    if engine::on() {
+        return pre(this).eng.lock().unwrap().constants(i, 1, &value, off);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetGraphicsRoot32BitConstant)(r, i, value, off)
@@ -4283,6 +4384,9 @@ unsafe extern "system" fn list_resolve_query(this: *mut c_void, heap: *mut c_voi
 /// game's parameters keep their indices (gfx's own come after them, roots.rs).
 unsafe extern "system" fn list_compute_constants(this: *mut c_void, i: u32, n: u32, src: *const c_void, off: u32) {
     let _ours = crate::ours();
+    if engine::on() {
+        return pre(this).ceng.lock().unwrap().constants(i, n, src as *const u32, off);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetComputeRoot32BitConstants)(r, i, n, src, off)
@@ -4747,6 +4851,9 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
 unsafe extern "system" fn list_compute_root_signature(this: *mut c_void, s: *mut c_void) {
     let _ours = crate::ours();
     pre(this).compute_root.store(s, Relaxed);
+    if engine::on() {
+        return;
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetComputeRootSignature)(r, real_of(s));
@@ -4813,6 +4920,9 @@ fn table_start(s: *mut c_void, root: u32, h: u64) -> Option<(u32, u32, u32)> {
 /// whenever the list's packet buffer is full, which ours always is.
 unsafe extern "system" fn list_compute_table(this: *mut c_void, root: u32, h: u64) {
     let _ours = crate::ours();
+    if engine::on() {
+        return pre(this).ceng.lock().unwrap().table(root, h);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetComputeRootDescriptorTable)(r, root, table_handle(h));
@@ -4857,6 +4967,9 @@ fn root_view_address(addr: u64, access: mem::Access) -> u64 {
 /// address): the game's address made the card address of its home (the ring place first).
 unsafe extern "system" fn list_compute_root_srv(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
+    if engine::on() {
+        return pre(this).ceng.lock().unwrap().view(root, addr);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetComputeRootShaderResourceView)(r, root, root_view_address(addr, mem::Access::Read))
@@ -4874,6 +4987,9 @@ unsafe extern "system" fn list_graphics_root_srv(this: *mut c_void, root: u32, a
 }
 unsafe extern "system" fn list_compute_root_uav(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
+    if engine::on() {
+        return pre(this).ceng.lock().unwrap().view(root, addr);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetComputeRootUnorderedAccessView)(r, root, root_view_address(addr, mem::Access::Write))
@@ -4892,6 +5008,9 @@ unsafe extern "system" fn list_graphics_root_uav(this: *mut c_void, root: u32, a
 /// Slots 41/42, SetCompute/GraphicsRootConstantBufferView(root, address): raw root SRVs (roots.rs).
 unsafe extern "system" fn list_compute_root_cbv(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
+    if engine::on() {
+        return pre(this).ceng.lock().unwrap().view(root, addr);
+    }
     let gpu = root_view_address(addr, mem::Access::Read);
     unsafe {
         let (v, r) = pc::<List>(this);

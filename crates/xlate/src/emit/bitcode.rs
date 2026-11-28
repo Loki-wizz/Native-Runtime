@@ -226,6 +226,8 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// Lane H: aggregates made of computed values (`fold`): `extract` reads their fields.
+    folded: HashMap<V, Vec<V>>,
 }
 
 impl Module {
@@ -431,7 +433,15 @@ impl Module {
         let ty = self.type_of(t);
         self.push(block, ty, Op::Select(c, t, f))
     }
+    /// Lane H: `key` stands for an aggregate of `fields` (the builder has no insertvalue):
+    /// `extract` of it gives the field. `key` must be a value of its own.
+    pub fn fold(&mut self, key: V, fields: Vec<V>) {
+        self.folded.insert(key, fields);
+    }
     pub fn extract(&mut self, block: usize, agg: V, index: u32) -> V {
+        if let Some(f) = self.folded.get(&agg) {
+            return f[index as usize];
+        }
         let ty = match &self.types[self.type_of(agg).0 as usize] {
             TypeDef::Struct(_, f) => f[index as usize],
             TypeDef::Array(_, t) => *t,

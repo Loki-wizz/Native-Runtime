@@ -410,11 +410,36 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
     LAST.set(n);
     describe_compute(n, cs, root_key);
     let entry = [("CS", digest(cs), cs.len(), cs)];
-    // ponytail: engine runs do not make compute pipelines yet (the engine's compute root
-    // signature and list side follow the graphics ones): skipped and counted.
+    // VICTORY_SHADERS=engine: the engine program and its root signature (engine.rs).
     if crate::engine::on() {
-        MISSING_PIPELINES.hit();
-        return Err(record(n, &entry, Some("engine run: compute not bound yet".into())));
+        let made = crate::engine::compute(dev, cs).and_then(|(root, layout, dxil)| {
+            let d = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr() as *const _, BytecodeLength: dxil.len() },
+                ..Default::default()
+            };
+            let r = crate::errors_expected(|| crate::pipelib::compute(&d, &dxil, |d| unsafe { dev.CreateComputePipelineState::<ID3D12PipelineState>(d) }));
+            let _ = std::mem::ManuallyDrop::into_inner(d.pRootSignature);
+            r.map(|p| (p, root, layout)).map_err(|e| match crate::last_debug_error() {
+                t if t.is_empty() => e.to_string(),
+                t => t,
+            })
+        });
+        return match made {
+            Ok((p, root, layout)) => {
+                LAST_ENGINE.set(Some((root, layout)));
+                Ok(p)
+            }
+            Err(why) => {
+                if MISSING_PIPELINES.hit() <= 8 {
+                    host::log!("gfx: compute pipeline {n}: {why}");
+                }
+                if !skip_missing() {
+                    host::stop!("gfx: a compute pipeline whose engine program is missing or refused (diag: VICTORY_MISSING_PROGRAMS=skip)");
+                }
+                Err(record(n, &entry, Some(why)))
+            }
+        };
     }
     let Some(dxil) = converted(cs) else {
         if !skip_missing() {
