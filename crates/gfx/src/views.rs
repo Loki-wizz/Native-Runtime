@@ -148,13 +148,23 @@ impl Views {
     }
     /// A host slot of its own holding a null view, for what the engine's slot table maps no game
     /// slot to (engine.rs).
-    pub(crate) fn null_slot(&self, dev: &ID3D12Device) -> u32 {
+    /// `raw`: a null raw buffer view (what a raw twin reads), else a null 2D texture.
+    pub(crate) fn null_slot(&self, dev: &ID3D12Device, raw: bool) -> u32 {
         let n = self.next.fetch_add(1, Relaxed);
-        let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+        let d = if raw {
+            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() } },
+            }
+        } else {
+            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            }
         };
         for base in [self.host_cpu, self.mirror_cpu] {
             unsafe { dev.CreateShaderResourceView(None, Some(&d), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + n as usize * self.incr }) };

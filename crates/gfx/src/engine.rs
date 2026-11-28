@@ -57,6 +57,18 @@ pub(crate) fn dir() -> std::path::PathBuf {
     .clone()
 }
 
+/// Renderer port 5 (the cache's marker `port_cbv=1`, lane D): programs read constant buffers as
+/// raw bytes, a table's through the raw twin of its slot (the slot table's second remap run), a
+/// root one as a root SRV at the title's address. gfx makes constant-buffer views raw views of
+/// the title's bytes (16-byte lines, as the console takes them) and maps each twin to its slot's
+/// own host slot.
+pub(crate) fn port_cbv() -> bool {
+    static P: OnceLock<bool> = OnceLock::new();
+    *P.get_or_init(|| {
+        on() && std::fs::read_to_string(dir().join("index.tsv")).ok().and_then(|t| t.lines().next().map(|l| l.split('\t').any(|x| x == "port_cbv=1"))).unwrap_or(false)
+    })
+}
+
 /// One user-data dword: its place, and the root parameter (and dword in it) that fills it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct User {
@@ -476,7 +488,12 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
 const ENTRIES: usize = 1 << 21;
 const STRIDES: usize = 0;
 const REMAP: usize = ENTRIES * 4 + ENTRIES * 8;
-const BYTES: usize = REMAP + ENTRIES * 4;
+/// Port 5: the twin run, the host slot of each game slot's raw twin.
+const TWIN: usize = REMAP + ENTRIES * 4;
+
+fn bytes() -> usize {
+    TWIN + if port_cbv() { ENTRIES * 4 } else { 0 }
+}
 
 static TABLE: OnceLock<Option<(ID3D12Resource, usize, u64)>> = OnceLock::new();
 
@@ -489,7 +506,7 @@ fn slot_table() -> Option<&'static (ID3D12Resource, usize, u64)> {
         let views = crate::views::get()?;
         let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: BYTES as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: bytes() as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
             SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
         };
         let mut r: Option<ID3D12Resource> = None;
@@ -497,12 +514,15 @@ fn slot_table() -> Option<&'static (ID3D12Resource, usize, u64)> {
         let r = r?;
         let mut p = std::ptr::null_mut();
         unsafe { r.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut p)) }.ok()?;
-        let null = views.null_slot(&dev);
+        let null = views.null_slot(&dev, false);
         unsafe {
             std::ptr::write_bytes(p as *mut u8, 0, REMAP);
             std::slice::from_raw_parts_mut((p as usize + REMAP) as *mut u32, ENTRIES).fill(null);
+            if port_cbv() {
+                std::slice::from_raw_parts_mut((p as usize + TWIN) as *mut u32, ENTRIES).fill(views.null_slot(&dev, true));
+            }
         }
-        host::log!("gfx: the engine slot table: {} MiB, null view at host slot {null}", BYTES >> 20);
+        host::log!("gfx: the engine slot table: {} MiB, null view at host slot {null}, port 5 {}", bytes() >> 20, port_cbv());
         let va = unsafe { r.GetGPUVirtualAddress() };
         Some((r, p as usize, va))
     })
@@ -539,6 +559,11 @@ pub(crate) fn slot_address_of(game: usize) -> u64 {
 pub(crate) fn slot_mapped(game: usize, host: u32) {
     if let Some(t) = slot_table().filter(|_| game < ENTRIES) {
         unsafe { *((t.1 + REMAP) as *mut u32).add(game) = host };
+        // Port 5: the twin is the slot's own view, raw where the twin is read (constant-buffer
+        // views made raw, the title's raw buffer views).
+        if port_cbv() {
+            unsafe { *((t.1 + TWIN) as *mut u32).add(game) = host };
+        }
     }
 }
 

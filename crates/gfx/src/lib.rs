@@ -1704,9 +1704,9 @@ fn set_heaps(list: *mut c_void) {
 /// three parts ride one train; then the default, with `=0` the raw-view form.
 pub(crate) fn real_constants() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    // Engine runs read a table's constant buffers through real constant-buffer views (xlate,
-    // VICTORY_PORT_CBV off).
-    *ON.get_or_init(|| std::env::var("VICTORY_REAL_CONSTANTS").as_deref() == Ok("1") || engine::on())
+    // Engine runs read a table's constant buffers through real constant-buffer views, but for a
+    // port-5 cache (engine.rs port_cbv): raw views of the title's bytes, on 16-byte lines.
+    *ON.get_or_init(|| std::env::var("VICTORY_REAL_CONSTANTS").as_deref() == Ok("1") || engine::on() && !engine::port_cbv())
 }
 
 /// The shader-visible sampler heap's GPU start and increment (engine user data for sampler
@@ -3209,6 +3209,7 @@ fn pc_format(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> windows:
 }
 
 /// A buffer view's element bytes (raw 4, structured its stride, typed its format's).
+static TWIN_TYPED: host::Counter = host::Counter::new("gfx: port-5 buffer views in typed or structured form (their raw twin is the same view)");
 static ENGINE_RAW_VIEWS: host::Counter = host::Counter::new("gfx: engine-run buffer views made raw (their start off their element's line in the real buffer: the program reads them wrong)");
 
 /// The first element of the title's buffer view at byte `off` of a real buffer with `left` bytes
@@ -3228,6 +3229,12 @@ fn title_buffer_form(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, str
 static BOTH_FORM: host::Counter = host::Counter::new("gfx: engine-run buffer views with both a format and a stride (typed where the stride is the format's size, else structured)");
 
 fn title_first(off: u64, left: u64, elem: u64, n: u32, raw: bool) -> Option<u64> {
+    if !raw && !cfg!(test) && engine::port_cbv() {
+        // ponytail: port 5 maps a slot's raw twin to its own view; a typed or structured buffer
+        // view read as raw bytes through its twin needs a raw view of its own (a host slot per
+        // such game slot): counted until a run shows how many.
+        TWIN_TYPED.hit();
+    }
     let line = if raw { 16 } else { elem.max(1) };
     (off % line == 0 && n as u64 * elem <= left).then(|| off / elem.max(1))
 }
