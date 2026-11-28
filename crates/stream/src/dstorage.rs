@@ -79,6 +79,7 @@ macro_rules! slot_stop {
     ($name:literal) => {{
         // Goes on as E_NOTIMPL (a slot of the interface no call of the game's has reached).
         extern "system" fn f() -> Hr {
+            crate::stub_called($name);
             host::stop!($name, 0x8000_4001u32 as Hr)
         }
         f as *const c_void
@@ -369,6 +370,7 @@ extern "system" fn is_complete(this: *mut c_void, index: u32) -> u32 {
 
 extern "system" fn get_hresult(this: *mut c_void, index: u32) -> Hr {
     host::stub!("stream: DirectStorage status array +0x20 (no call to it was found in the exe)");
+    crate::stub_called("DirectStorage status array +0x20 (GetHResult)");
     let a = &unsafe { obj::<Arc<StatusArray>>(this) }.inner;
     a.hr.get(index as usize).map_or(E_INVALIDARG, |h| h.load(Ordering::Acquire))
 }
@@ -563,6 +565,12 @@ extern "system" fn close(this: *mut c_void) {
     }
 }
 
+/// A status at `at` set while a request before it is still open (an independent check of
+/// `low`, from the open requests).
+fn status_early(at: u64, open: &BTreeMap<u64, (Request, std::time::Instant, Option<std::time::Instant>)>) -> Option<String> {
+    open.range(..at).next().map(|(&seq, _)| format!("the status after request {} set while request {seq} is open", at.wrapping_sub(1)))
+}
+
 /// Statuses whose requests have all finished become complete, in queue order.
 fn settle(o: &mut Order) {
     while o.above.first() == Some(&o.low) {
@@ -571,6 +579,7 @@ fn settle(o: &mut Order) {
     }
     while o.statuses.front().is_some_and(|s| s.0 <= o.low) {
         let (at, a, i, g) = o.statuses.pop_front().unwrap();
+        contract!("stream: a DirectStorage status is set only once every request before it has finished", status_early(at, &o.open));
         if a.generation[i as usize].load(Ordering::Acquire) == g {
             a.hr[i as usize].store(o.failed, Ordering::Release);
             a.done[i as usize].store(true, Ordering::Release);
@@ -964,10 +973,15 @@ fn decode_inner(options: u64, bc: u8, src: &[u8], dst: &mut [u8]) -> Hr {
         host::log!("stream: a request with transform {} (option bits 5-7), options {options:#x}", options >> 5 & 7);
         return host::stop!("stream: a request asks for a transform in option bits 5-7 (no chunk of the game's texture files does)", E_FAIL);
     }
+    if options & OPT_ZLIB == 0 && bc == 0 {
+        contract!("stream: a request decodes to its dest_size", crate::decoded_len("uncompressed", src.len(), dst.len()));
+    }
     let r = match (options & OPT_ZLIB != 0, bc) {
         (true, 0) => match inflate::zlib(src, dst) {
-            Ok((_, n)) if n == dst.len() => Ok(()),
-            Ok(_) => Err("zlib: shorter than the destination".to_string()),
+            Ok((_, n)) => {
+                contract!("stream: a request decodes to its dest_size", crate::decoded_len("zlib", n, dst.len()));
+                if n == dst.len() { Ok(()) } else { Err("zlib: shorter than the destination".to_string()) }
+            }
             Err(e) => Err(e.to_string()),
         },
         // DirectStorage's own rule for an uncompressed request: the sizes match. A shorter
@@ -1231,6 +1245,24 @@ mod tests {
                 panic!("{what}: {m}");
             }
         }
+    }
+
+    /// The first-use checks name what they find: a decoded length off its dest_size, a status
+    /// set with a request before it open, a stub slot called.
+    #[test]
+    fn the_first_use_checks_name_their_mismatch() {
+        assert_eq!(crate::decoded_len("zlib", 4000, 4096).as_deref(), Some("zlib: 4000 bytes for a dest_size of 4096"));
+        assert_eq!(crate::decoded_len("zlib", 4096, 4096), None);
+        let mut open = BTreeMap::new();
+        let r = memory_request(&[], &mut []);
+        open.insert(3, (r, std::time::Instant::now(), None));
+        assert_eq!(status_early(4, &open).as_deref(), Some("the status after request 3 set while request 3 is open"));
+        assert_eq!(status_early(3, &open), None);
+        // A stub slot (GetHResult has no call in the exe): the site's mismatch line.
+        let (_, status, ..) = unsafe { game_queue() };
+        let hr: extern "system" fn(*mut c_void, u32) -> Hr = unsafe { std::mem::transmute(slot(status, 0x20)) };
+        hr(status, 0);
+        assert!(host::contract::mismatches().iter().any(|l| l.starts_with("contract: stream: a DirectStorage or XG slot with no answer of ours is called: DirectStorage status array +0x20")), "{:?}", host::contract::mismatches());
     }
 
     /// `wait_complete` names both kinds of loss: a request dropped before any worker got it, and

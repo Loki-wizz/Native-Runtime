@@ -1,5 +1,29 @@
 //! stream: DirectStorage's objects, the streaming pool's two windows, arrival to the card, texture layout.
 
+/// A first-use contract check (host::contract!, CONTRACTS.md; diagnostic builds or
+/// `VICTORY_CONTRACTS=1`, the first calls at each site): `$why` is the mismatch named, None when
+/// the contract holds. Evaluated only while the site is checked; never stops the run.
+macro_rules! contract {
+    ($name:literal, $why:expr) => {{
+        #[allow(unused_assignments)]
+        let mut why: Option<String> = None;
+        host::contract!($name, {
+            why = $why;
+            why.is_none()
+        }, "{}", why.clone().unwrap_or_default())
+    }};
+}
+
+/// A slot of ours with no answer was called (DirectStorage's or XG's): named once a slot.
+pub(crate) fn stub_called(name: &str) {
+    contract!("stream: a DirectStorage or XG slot with no answer of ours is called", Some(name.to_string()));
+}
+
+/// The decoded length against the request's `dest_size`.
+pub(crate) fn decoded_len(kind: &str, produced: usize, dest: usize) -> Option<String> {
+    (produced != dest).then(|| format!("{kind}: {produced} bytes for a dest_size of {dest}"))
+}
+
 mod bink;
 pub mod bcpack;
 pub mod card;
