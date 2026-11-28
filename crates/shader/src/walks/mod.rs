@@ -400,6 +400,29 @@ mod tests {
             .collect()
     }
 
+    /// WALK_LIST=1: per walk program, its size, sites, hit forms and masks (the tracer list).
+    #[test]
+    fn walk_program_list() {
+        if std::env::var_os("WALK_LIST").is_none() {
+            return;
+        }
+        let census = std::fs::read_to_string(host::paths::sites_dir().parent().unwrap().join("shader-census.tsv")).unwrap();
+        let stage = |k: &str| census.lines().find(|l| l.starts_with(k)).and_then(|l| l.split(char::from(9)).nth(1)).unwrap_or("?").to_string();
+        let mut rows: Vec<_> = walk_programs()
+            .into_iter()
+            .map(|(k, code)| {
+                let s = sites(&code);
+                let c = |h: Hit| s.iter().filter(|x| x.hit == h).count();
+                let unknown = s.iter().filter(|x| x.mask.is_none()).count();
+                (code.len(), k.clone(), stage(&k), s.len(), c(Hit::Closest), c(Hit::First), c(Hit::Other), unknown)
+            })
+            .collect();
+        rows.sort();
+        for r in rows.iter().rev() {
+            eprintln!("walk program {} stage {} instructions {} sites {} closest {} first {} other {} mask unknown {}", r.1, r.2, r.0, r.3, r.4, r.5, r.6, r.7);
+        }
+    }
+
     #[test]
     fn every_walk_site_has_its_mask() {
         let progs = walk_programs();

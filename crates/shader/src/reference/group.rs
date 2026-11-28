@@ -591,16 +591,24 @@ fn scratch_op(w: &mut Wave, i: &Inst, name: &str, scratch: &mut HashMap<usize, V
     Ok(())
 }
 
-/// image_store (12.17): integer x, y at level 0 of a 2D linear surface, data through DMASK, the
-/// surface read from the T# exactly as `super::mimg` reads image_load's (rows of width texels
-/// packed tightly: inferred there). Only 32-bit-per-component formats are executed.
+/// image_store (12.17): integer x [, y [, z]] at level 0 of a linear surface, data through DMASK,
+/// the surface read from the T# exactly as `super::mimg` reads image_load's (rows of width texels
+/// packed tightly, 3D slices one after another: inferred there). DIM 0 1D, 1 2D, 2 3D (a 256-bit
+/// T#, DEPTH at bits 140:128, table 45). A16 (8.2.1 table 41, 8.2.5): the addresses are 16-bit UINT,
+/// two per VGPR, x in 15:0. D16 (8.2.1 table 41): two 16-bit data per VGPR, LSBs first; into a
+/// 32-bit format each is widened exactly (a half to its float, an integer extended), into a
+/// 16-bit float or integer format copied. Executed formats: 32-bit components, and 16-bit float or
+/// integer components from D16 data. inferred: a store past the surface is dropped (D3D's rule for
+/// an out-of-bounds store, as an image_load past it reads 0).
 fn image_store(w: &mut Wave, i: &Inst, name: &str, mem: &mut Memory) -> Result<(), String> {
     if name != "image_store" {
         return refuse("not executed yet");
     }
-    let (dmask, dim, a16, d16) = (i.f(11, 8), i.f(5, 3), i.f(62, 62) == 1, i.f(63, 63) == 1);
-    if dim != 1 || a16 || d16 {
-        return refuse("an image store other than 2D with 32-bit addresses and data");
+    let (dmask, dim, r128, a16, d16) = (i.f(11, 8), i.f(5, 3), i.f(15, 15) == 1, i.f(62, 62) == 1, i.f(63, 63) == 1);
+    // DIM 5, a 2D array: x, y, slice, the slices stored as 3D's (inferred, as `super::mimg`).
+    let layered = dim == 2 || dim == 5;
+    if !(dim <= 2 || dim == 5) || layered && r128 || i.f(2, 1) > 0 {
+        return refuse(format!("an image store of dimension {dim} (1D, 2D, or 3D or a 2D array with a 256-bit T#), or an NSA address"));
     }
     let (vaddr, vdata, srsrc) = (i.f(39, 32) as usize, i.f(47, 40) as usize, i.f(52, 48) * 4);
     let t = |k: u32| w.s[(srsrc + k) as usize] as u64;
@@ -608,30 +616,48 @@ fn image_store(w: &mut Wave, i: &Inst, name: &str, mem: &mut Memory) -> Result<(
     let base = (q0 & 0xff_ffff_ffff) << 8;
     let fcode = (q0 >> 52 & 0x1ff) as u32;
     let width = (q0 >> 62 | (q1 & 0x3fff) << 2) + 1;
-    let height = (q1 >> 14 & 0xffff) + 1;
+    let height = if dim == 0 { 1 } else { (q1 >> 14 & 0xffff) + 1 };
+    let depth = if layered { (t(4) & 0x1fff) + 1 } else { 1 };
+    if dim == 5 && t(4) >> 16 & 0x1fff != 0 {
+        return refuse("a 2D array view with a base array slice other than 0");
+    }
     let (base_level, sw_mode) = (q1 >> 44 & 0xf, q1 >> 52 & 0x1f);
     if sw_mode != 0 || base_level != 0 {
         return refuse(format!("an image store to SW mode {sw_mode} or base level {base_level} (only linear, level 0)"));
     }
-    let (bits, comps, _) = format(fcode).ok_or_else(|| format!("image format {fcode} not executed yet"))?;
-    if bits != 32 {
-        return refuse(format!("an image store in format {fcode} (only 32-bit components are executed)"));
+    let (bits, comps, kind) = format(fcode).ok_or_else(|| format!("image format {fcode} not executed yet"))?;
+    let int = matches!(kind, super::Kind::Uint | super::Kind::Sint);
+    if !(bits == 32 && (!d16 || int || kind == super::Kind::Float) || bits == 16 && d16 && (int || kind == super::Kind::Float)) {
+        return refuse(format!("an image store in format {fcode} with D16 {d16} (32-bit components, or 16-bit float or integer from D16 data)"));
     }
     let exec = w.exec();
     for lane in (0..w.lanes as usize).filter(|l| exec >> l & 1 == 1) {
-        let (x, y) = (w.v[vaddr][lane] as u64, w.v[vaddr + 1][lane] as u64);
-        if x >= width || y >= height {
-            // As image_load: the guide gives nothing for an address past the surface.
-            return refuse(format!("an image_store at ({x}, {y}) outside the {width}x{height} surface"));
+        let addr = |k: usize| if a16 { w.v[vaddr + k / 2][lane] >> (k % 2 * 16) & 0xffff } else { w.v[vaddr + k][lane] } as u64;
+        let (x, y, z) = (addr(0), if dim >= 1 { addr(1) } else { 0 }, if layered { addr(2) } else { 0 });
+        if x >= width || y >= height || z >= depth {
+            continue;
         }
-        let texel = base + (y * width + x) * comps as u64 * 4;
-        let mut r = 0;
+        let texel = base + ((z * height + y) * width + x) * (comps * bits / 8) as u64;
+        let mut r = 0usize;
         for c in 0..4u32 {
-            if dmask >> c & 1 == 1 {
-                if c < comps {
-                    mem_write(mem, texel + 4 * c as u64, 4, w.v[vdata + r][lane])?;
-                }
-                r += 1;
+            if dmask >> c & 1 == 0 {
+                continue;
+            }
+            let x = if d16 { w.v[vdata + r / 2][lane] >> (r % 2 * 16) & 0xffff } else { w.v[vdata + r][lane] };
+            r += 1;
+            if c >= comps {
+                continue;
+            }
+            if bits == 16 {
+                mem_write(mem, texel + 2 * c as u64, 2, x)?;
+            } else {
+                let x = match (d16, kind) {
+                    (false, _) => x,
+                    (true, super::Kind::Float) => super::f16_to_f32(x),
+                    (true, super::Kind::Sint) => x as u16 as i16 as i32 as u32,
+                    _ => x,
+                };
+                mem_write(mem, texel + 4 * c as u64, 4, x)?;
             }
         }
     }

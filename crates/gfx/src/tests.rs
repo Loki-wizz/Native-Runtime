@@ -237,6 +237,40 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob = blob.unwrap();
     let mut root: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob.GetBufferPointer(), blob.GetBufferSize(), &NO_IID, &mut root).is_ok());
+    // The upscaler DLL's deserializer import reads the same blob back.
+    let deser: unsafe extern "system" fn(*const c_void, usize, *const GUID, *mut P) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12CreateRootSignatureDeserializer").unwrap().addr) };
+    // (A version 1.0 blob: Direct3D 12's 1.0 deserializer refuses 1.1 blobs, as the console's does.)
+    let v10 = D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_0, ..Default::default() };
+    let mut b10: Option<ID3DBlob> = None;
+    assert!(unsafe { ser(&v10, &mut b10, std::ptr::null_mut()) }.is_ok());
+    let b10 = b10.unwrap();
+    let mut d: P = std::ptr::null_mut();
+    let hr = unsafe { deser(b10.GetBufferPointer(), b10.GetBufferSize(), &ID3D12RootSignatureDeserializer::IID, &mut d) };
+    assert!(hr.is_ok(), "{hr:?}");
+    let d = unsafe { ID3D12RootSignatureDeserializer::from_raw(d as _) };
+    // Our serializer adds lane C's own parameters; the deserializer gives the blob's back.
+    assert!(!unsafe { d.GetRootSignatureDesc() }.is_null());
+    // Device slots 49 and 119 and queue slots 23 and 24 are answered, not stops.
+    assert!(call!(dev, 49, fn(u32, u32) -> HRESULT, 0x11f, 1).is_ok());
+    let mut record = [0u8; 0x80];
+    assert!(call!(dev, 119, fn(*mut u8, u32, u32) -> HRESULT, record.as_mut_ptr(), 0x80, 0).is_ok());
+    assert!(call!(queue, 23, fn(u32) -> HRESULT, 0).is_ok());
+    assert!(call!(queue, 24, fn() -> HRESULT,).is_ok());
+    // Device slot 101 (a ray-tracing pipeline) fails cleanly with no object.
+    let mut so: P = 1 as P;
+    let sod = D3D12_STATE_OBJECT_DESC { Type: D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, ..Default::default() };
+    assert_eq!(call!(dev, 101, fn(*const D3D12_STATE_OBJECT_DESC, *const GUID, *mut P) -> HRESULT, &sod, &NO_IID, &mut so), E_FAIL);
+    assert!(so.is_null());
+    // A depth-stencil surface the game also writes (format 19 with both flags): the UAV flag is
+    // dropped at creation, and a view for writing on it is counted, named and made null.
+    let ds = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G8X24_TYPELESS,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() };
+    let depth = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &ds, D3D12_RESOURCE_STATE_COMMON);
+    let before = UAV_ON_DROPPED.get();
+    let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32_UINT, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, ..Default::default() };
+    call!(dev, 19, fn(P, P, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, usize), depth, std::ptr::null_mut(), &uav, view0 + 32 * 100);
+    assert_eq!(UAV_ON_DROPPED.get(), before + 1, "a view for writing on the dropped flag is counted");
     // Something rt retires while the list records: it must live until that list's submission is done.
     let retired = real_resource(upload).unwrap();
     let refs = |r: &ID3D12Resource| unsafe {

@@ -50,6 +50,8 @@ static EXPORTS: &[host::Export] = &[
     host::Export { dll: "d3d12_xs.dll", name: "D3D12XboxCreateDevice", addr: create_device as *const c_void },
     host::Export { dll: "d3d12_xs.dll", name: "D3D12ConfigureVirtualMemoryX", addr: configure_virtual_memory as *const c_void },
     host::Export { dll: "d3d12_xs.dll", name: "D3D12SerializeVersionedRootSignature", addr: serialize_root_signature as *const c_void },
+    // The shipped upscaler DLL imports it from the console runtime (lane X, ANSWERS shipped DLL).
+    host::Export { dll: "d3d12_xs.dll", name: "D3D12CreateRootSignatureDeserializer", addr: create_root_signature_deserializer as *const c_void },
     // exe: X-241. The six inlined descriptor copies (sites in gfx.patches.txt).
     host::Export { dll: "site", name: "gfx_copy_record", addr: views::copy_record as *const c_void },
 ];
@@ -401,6 +403,9 @@ pub enum Kind {
 const KINDS: usize = 14;
 const ALL: [Kind; KINDS] = [Kind::Device, Kind::Queue, Kind::Allocator, Kind::List, Kind::Fence, Kind::Heap, Kind::Resource, Kind::RootSig, Kind::Pipeline, Kind::CmdSig, Kind::QueryHeap,
     Kind::DxgiDevice, Kind::DxgiAdapter, Kind::DxgiOutput];
+/// The call listener's table names, one per kind (agreed with lane X, sites\host.accept.txt).
+const LISTEN_NAMES: [&str; KINDS] = ["d3d12_device", "d3d12_queue", "d3d12_allocator", "d3d12_list", "d3d12_fence", "d3d12_heap", "d3d12_resource", "d3d12_root_signature",
+    "d3d12_pipeline", "d3d12_command_signature", "d3d12_query_heap", "dxgi_device", "dxgi_adapter", "dxgi_output"];
 const NAMES: [&str; KINDS] = ["device", "queue", "allocator", "command list", "fence", "descriptor heap", "resource", "root signature", "pipeline", "command signature", "query heap",
     "DXGI device", "DXGI adapter", "DXGI output"];
 
@@ -821,6 +826,9 @@ fn build(k: usize) -> Box<[usize]> {
             (79, present::schedule_frame_event as *const () as usize),
             (80, present::wait_frame_event as *const () as usize),
             (81, present::frame_statistics as *const () as usize),
+            (49, dev_config_knob as *const () as usize),
+            (119, dev_removed_dump as *const () as usize),
+            (101, dev_create_state_object as *const () as usize),
         ],
         Kind::Queue => &[
             (16, queue_signal as *const () as usize),
@@ -828,6 +836,8 @@ fn build(k: usize) -> Box<[usize]> {
             (32, present::present as *const () as usize),
             (35, queue_execute as *const () as usize),
             (31, queue_page_mappings as *const () as usize),
+            (23, queue_suspend as *const () as usize),
+            (24, queue_resume as *const () as usize),
         ],
         Kind::Allocator => &[(8, allocator_reset as *const () as usize), (9, allocator_slot9 as *const () as usize)],
         Kind::List => &[
@@ -897,6 +907,8 @@ fn build(k: usize) -> Box<[usize]> {
     for &(s, f) in slots {
         t[s] = f;
     }
+    // The call listener (host): each method of the kind's table, named as lane X's sites are.
+    host::listen_table(LISTEN_NAMES[k as usize], &mut t);
     t.into_boxed_slice()
 }
 
@@ -1271,8 +1283,9 @@ unsafe extern "system" fn dev_increment_size(this: *mut c_void, ty: D3D12_DESCRI
     if ty.0 < 4 {
         game_step(ty, unsafe { typed::<ID3D12Device>(this).GetDescriptorHandleIncrementSize(ty) } as usize) as u32
     } else {
-        // The game asks for a fifth heap type at start and keeps no answer.
-        host::stub!("gfx: increment size of console heap type 4 (answered 0)");
+        // Type 4 is past Direct3D 12's four heap types. Its one caller, the device set-up, asks
+        // for types 0-4 in a row and keeps only type 0's answer (its result register is
+        // overwritten unread), so 0 is an answer it accepts.
         0
     }
 }
@@ -1571,8 +1584,34 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
                 return viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(d.Format), ..*d }), h);
             }
         }
+        if let Some(null) = uav_on_dropped(real_of(res), desc.as_ref()) {
+            return viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null), h);
+        }
         viewcache::uav(dev, real_of(res), real_of(counter), desc.as_ref(), h)
     }
+}
+
+static UAV_ON_DROPPED: host::Counter = host::Counter::new("gfx: unordered-access views on a texture whose UAV flag was dropped (made null: its shader writes are lost; run-judged)");
+
+/// A texture view for writing on a resource made without the flag (the format cannot take it
+/// on this card, `caps::dropped`): counted and named by size and format, and answered with a
+/// null view of the same shape, so the device is never handed an invalid view. A run where this
+/// fires needs the PC form for the surface (a typeless sibling that can be written, copied
+/// where the use switches).
+fn uav_on_dropped(real: *mut c_void, desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
+    if real.is_null() {
+        return None;
+    }
+    let r = unsafe { ID3D12Resource::from_raw_borrowed(&real) }?;
+    let d = unsafe { r.GetDesc() };
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 {
+        return None;
+    }
+    UAV_ON_DROPPED.hit();
+    host::log!("gfx: an unordered-access view on {}x{}x{} format {} ({} levels), made without the flag: the view is null, its writes are lost; from {}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.MipLevels, host::callers(4));
+    let mut v = desc.copied().unwrap_or(D3D12_UNORDERED_ACCESS_VIEW_DESC { ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, ..Default::default() });
+    v.Format = if v.Format.0 == 0 { windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT } else { pc_format(v.Format) };
+    Some(v)
 }
 unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_RENDER_TARGET_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours();
@@ -1914,7 +1953,7 @@ mod caps {
         let mut g = DROPPED.lock().unwrap();
         if !g.contains(&(f.0, what)) {
             g.push((f.0, what));
-            host::log!("gfx: format {} cannot be a {what} on this card, directly or by a same-size cast: the flag is dropped", f.0);
+            host::log!("gfx: format {} cannot be a {what} on this card, directly or by a same-size cast: the flag is dropped; made from {}", f.0, host::callers(4));
         }
     }
 }
@@ -2277,7 +2316,10 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             set_view_remainder(game, rem);
             viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&raw_uav(first, n)), h)
         }
-        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, true, addr) => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
+        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, true, addr) => match uav_on_dropped(t.as_raw(), Some(&v)) {
+            Some(null) => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null), h),
+            None => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
+        },
         _ => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(v.Format), ..v }), h),
     }
 }
@@ -4256,4 +4298,62 @@ unsafe extern "system" fn list_cache_control(_this: *mut c_void, a: u32, b: u32,
         seen.push(k);
         host::log!("gfx: list cache control {a:#x} {b:#x} {start:#x} {size:#x}");
     }
+}
+
+// --- Device, queue and runtime calls with nothing to do on a PC. -----------------------------
+
+/// Device slot 49: (device, setting, value), called once at device set-up with (0x11f, 1) when
+/// the system's version is new enough; the result is not read. A console runtime setting with no
+/// Direct3D 12 counterpart: accepted.
+unsafe extern "system" fn dev_config_knob(_this: *mut c_void, setting: u32, value: u32) -> HRESULT {
+    let _ours = crate::ours();
+    host::log!("gfx: console runtime setting {setting:#x} = {value} (device slot 49; no PC counterpart)");
+    S_OK
+}
+
+/// Device slot 119: (device, buffer, 0x80, 0), called only from the game's device-removal
+/// handler to fill a 128-byte record it saves; the result is not read. A PC device has its own
+/// removal reason (logged): the record stays as the game allocated it.
+unsafe extern "system" fn dev_removed_dump(_this: *mut c_void, _buf: *mut c_void, bytes: u32, _flags: u32) -> HRESULT {
+    let _ours = crate::ours();
+    host::log!("gfx: the game asks for a {bytes}-byte device-removal record (device slot 119); reason {:?}", device().map(|d| unsafe { d.GetDeviceRemovedReason() }));
+    S_OK
+}
+
+/// Queue slots 23 and 24: (queue, 0) then (queue), back to back in the game's suspend handler,
+/// results not read: the console's queue suspend and resume around the title's suspension. A PC
+/// queue is never suspended: nothing to do.
+unsafe extern "system" fn queue_suspend(_this: *mut c_void, _flags: u32) -> HRESULT {
+    S_OK
+}
+unsafe extern "system" fn queue_resume(_this: *mut c_void) -> HRESULT {
+    S_OK
+}
+
+/// `D3D12CreateRootSignatureDeserializer` (the console runtime's import, asked by the shipped
+/// upscaler DLL): Direct3D 12's own, which reads the same serialized form.
+unsafe extern "system" fn create_root_signature_deserializer(data: *const c_void, bytes: usize, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let _ours = crate::ours();
+    match unsafe { D3D12CreateRootSignatureDeserializer(data, bytes, riid, out) } {
+        Ok(()) => S_OK,
+        Err(e) => e.code(),
+    }
+}
+
+static STATE_OBJECTS: host::Counter = host::Counter::new("gfx: ray-tracing pipelines asked (device slot 101: answered failed until their libraries are converted; the game goes on without that pipeline)");
+
+/// Device slot 101: CreateStateObject (device, desc, riid, out), the game's ray-tracing
+/// pipelines (desc type 3, with shader config, pipeline config and library subobjects). The
+/// libraries hold console programs that are not converted yet, so the answer is a failure the
+/// game takes cleanly (lane X: any failure outside the device-removed family returns no state
+/// object and skips the properties query); counted and logged once per call.
+unsafe extern "system" fn dev_create_state_object(_this: *mut c_void, desc: *const D3D12_STATE_OBJECT_DESC, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let _ours = crate::ours();
+    STATE_OBJECTS.hit();
+    let (ty, n) = if desc.is_null() { (-1, 0) } else { unsafe { ((*desc).Type.0, (*desc).NumSubobjects) } };
+    host::log!("gfx: a ray-tracing pipeline (state object type {ty}, {n} subobjects) answered failed: its libraries are not converted");
+    if !out.is_null() {
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    E_FAIL
 }

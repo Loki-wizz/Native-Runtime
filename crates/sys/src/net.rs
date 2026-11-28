@@ -137,11 +137,10 @@ pub(crate) struct AnalyticsInfo {
     family: [u8; 64],
     form: [u8; 64],
 }
-/// The version reported (exe: read by lane B, to be validated (B-11)). The game compares it at
-/// device creation: a newer one turns on a console device feature through device slot 49, which
-/// the PC device does not have. This is the newest version that does not ask for it: a forced gap,
-/// named.
-const OS_VERSION: [u16; 4] = [10, 0, 26100, 9627];
+/// The OS of this build's era, the GXDK it was built with (exe: X-611): a console of the time
+/// reports it for both versions. The game compares it at device creation; only a newer OS than
+/// 10.0.26100.9627 turns on a device feature (device slot 49), so the console's path asks nothing.
+const OS_VERSION: [u16; 4] = [10, 0, 26100, 7901];
 fn text64(t: &str) -> [u8; 64] {
     let mut b = [0u8; 64];
     b[..t.len()].copy_from_slice(t.as_bytes());
@@ -194,7 +193,7 @@ mod tests {
             assert!(feature_available(0, 10) && feature_available(0, 20));
             let mut a = std::mem::zeroed::<AnalyticsInfo>();
             assert_eq!(analytics_info(0, &mut a), &mut a as *mut _);
-            assert_eq!((std::mem::size_of::<AnalyticsInfo>(), a.os, &a.form[..13]), (0x90, [10, 0, 26100, 9627], &b"Xbox Series X"[..]));
+            assert_eq!((std::mem::size_of::<AnalyticsInfo>(), a.os, &a.form[..13]), (0x90, [10, 0, 26100, 7901], &b"Xbox Series X"[..]));
         }
     }
 }
