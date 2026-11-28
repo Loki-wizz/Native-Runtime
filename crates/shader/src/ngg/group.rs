@@ -443,8 +443,15 @@ pub fn meets(code: &[Inst]) -> std::collections::HashSet<usize> {
 /// The program as segments between group-level points; wave tests left after `known_waves`
 /// get votes.
 pub fn cut(code: &[Inst], body: &[Node]) -> Result<Segments, String> {
+    cut_with(code, body, &BTreeSet::new())
+}
+
+/// `cut`, with the structurer's lane-scc instructions (`scc_votes`).
+pub fn cut_with(code: &[Inst], body: &[Node], lane_scc: &BTreeSet<usize>) -> Result<Segments, String> {
     let b = simplify(&branch_copies(code, &known_waves(code, body)), code.len());
-    let segs = split(&b, code, &wave_tests(&b), &[])?;
+    let mut votes = wave_tests(&b);
+    votes.extend(scc_votes(code, lane_scc).into_iter().map(|k| (k, 253)));
+    let segs = split(&b, code, &votes, &[])?;
     // Copies of one lane read padded to different syncs would publish twice: refused.
     let mut seen = BTreeSet::new();
     for (_, p) in &segs {
@@ -594,6 +601,10 @@ pub struct Lift {
     /// Declarations before the entry (point storage, group-shared memory).
     pub decl: String,
     pub lds: bool,
+    /// Mask ops whose SCC is a console-wave vote (`scc_votes`).
+    pub scc_votes: BTreeSet<usize>,
+    /// The last mask op the lifter ran (its SCC is per thread).
+    pub mask_scc: Option<usize>,
     /// Registers holding a copied lane scc (one bit per thread).
     pub scc_copies: BTreeSet<u32>,
     /// Instructions that read s3 as it was at launch.
@@ -605,7 +616,7 @@ pub struct Lift {
 pub const LDS_DWORDS: u32 = 4096;
 
 impl Lift {
-    pub fn new(code: &[Inst], segs: &Segments, threads: u32) -> Lift {
+    pub fn new(code: &[Inst], segs: &Segments, threads: u32, lane_scc: &BTreeSet<usize>) -> Lift {
         // A first lane not known at lift time comes from the read's ballot (`ngg_f{k}`).
         let first = code.iter().enumerate().filter(|(_, i)| name(i) == "v_readfirstlane_b32").map(|(k, _)| (k, Ok(first_lane(code, k).map_or(format!("ngg_f{k}"), |l| format!("{l}u"))))).collect();
         let s3_launch = code
@@ -616,7 +627,7 @@ impl Lift {
             .collect();
         let mut rep = repeated_uniform(segs);
         rep.extend(path_uniforms(segs));
-        Lift { rep, first, decl: decls(segs, threads), s3_launch, ..Default::default() }
+        Lift { rep, first, decl: decls(segs, threads), s3_launch, scc_votes: scc_votes(code, lane_scc), ..Default::default() }
     }
 }
 
@@ -633,6 +644,47 @@ pub fn lds(i: &Inst, v: &mut dyn FnMut(u32) -> Result<String, String>) -> Result
         "ds_read_b32" => Ok((format!("    v{vdst} = ngg_lds[{at}];\n"), Some(vdst))),
         n => Err(format!("{n} in a mesh program (not lifted yet)")),
     }
+}
+
+/// 64-lane mask ops whose SCC (result not zero: some lane of the console wave set, guide 12.1
+/// SOP2 / 12.3 SOP1 pseudocode) is read as data by `s_cselect`, `s_cmov`, `s_addc` or `s_subb`
+/// before anything else could write SCC, with no branch, branch target or barrier between: the
+/// answer is the console wave's vote on each thread's bit (`scc_l`, register 253), published
+/// right after the op. So is a compare with 0 of a copied lane scc (`lane_scc`, the structurer's
+/// per-thread SCC instructions): the copy's SCC was such a vote on the console.
+pub fn scc_votes(code: &[Inst], lane_scc: &BTreeSet<usize>) -> BTreeSet<usize> {
+    let targets: BTreeSet<u32> = code.iter().filter_map(|i| i.branch_target()).collect();
+    let mut out = BTreeSet::new();
+    for (k, i) in code.iter().enumerate() {
+        let n = name(i);
+        let op = n.trim_start_matches("s_").split('_').next().unwrap_or("");
+        let bitwise = matches!(op, "and" | "or" | "xor" | "andn2" | "orn2" | "nand" | "nor" | "xnor");
+        let mask = n.ends_with("_b64") && (i.enc == crate::isa::Enc::Sop2 && bitwise || n.contains("saveexec") || n.contains("wrexec"))
+            || i.enc == crate::isa::Enc::Sopc && lane_scc.contains(&k);
+        if !mask {
+            continue;
+        }
+        for j in k + 1..code.len() {
+            let x = &code[j];
+            if targets.contains(&x.off) {
+                break;
+            }
+            let m = name(x);
+            if matches!(m, "s_cselect_b32" | "s_cselect_b64" | "s_cmov_b32" | "s_cmov_b64" | "s_cmovk_i32" | "s_addc_u32" | "s_subb_u32") {
+                out.insert(k);
+                if m.starts_with("s_add") || m.starts_with("s_sub") {
+                    break;
+                }
+                continue;
+            }
+            // Vector ops, scalar loads and waits leave SCC; anything else stops the search.
+            let quiet = crate::structure::sim::vector(x) || x.enc == crate::isa::Enc::Smem || matches!(m, "s_waitcnt" | "s_nop" | "s_mov_b32" | "s_mov_b64" | "s_movk_i32");
+            if !quiet || x.branch_target().is_some() {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// The (instruction, register) pairs the tree's wave tests read.
@@ -907,6 +959,17 @@ mod tests {
         Node::Code(ks.iter().map(|&k| (k, Act::On)).collect())
     }
 
+    /// A mask op's SCC read as data is voted; one another scalar op rewrites first is not.
+    #[test]
+    fn a_mask_scc_read_as_data_is_voted() {
+        assert_eq!(scc_votes(&code(&["s_and_b64", "v_mov_b32", "s_cselect_b32", "s_cselect_b32"]), &BTreeSet::new()), BTreeSet::from([0]));
+        assert!(scc_votes(&code(&["s_and_b64", "s_add_u32", "s_cselect_b32"]), &BTreeSet::new()).is_empty());
+        assert!(scc_votes(&code(&["s_and_b32", "s_cselect_b32"]), &BTreeSet::new()).is_empty());
+        let c = code(&["s_cmp_lg_i32", "s_cselect_b32"]);
+        assert!(scc_votes(&c, &BTreeSet::new()).is_empty());
+        assert_eq!(scc_votes(&c, &BTreeSet::from([0])), BTreeSet::from([0]));
+    }
+
     /// The wave-index pattern: if (wave 0) { write; barrier; } else { barrier; read; } inside a
     /// block left at its end. It becomes two ifs on the same test with the barrier between.
     #[test]
@@ -987,7 +1050,7 @@ mod tests {
                     let b = std::fs::read(crate::programs_dir().join(format!("{k}.prog"))).unwrap();
                     let code = crate::isa::decode(&crate::store::Program::from_bytes(&b).unwrap().code).unwrap();
                     let r = crate::structure::structure_with(&code, true, 16, meets(&code)).map_err(|e| format!("structure: {}", e.why)).and_then(|t| {
-                        let s = cut(&code, &t.body)?;
+                        let s = cut_with(&code, &t.body, &t.lane_scc)?;
                         for (_, p) in &s {
                             if let Some(Point::Sync(ops)) = p {
                                 for o in ops {
