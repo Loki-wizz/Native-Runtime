@@ -154,6 +154,9 @@ enum Sym {
     HeapDesc(u32, u32, bool),
 }
 
+/// The register space root constants are declared in, at b{root parameter index} (gfx roots.rs
+/// moves the game's constants parameters there).
+pub const ROOT_CONSTANT_SPACE: u32 = 901;
 pub const DXC_ARGS: &[&str] = &["-Gis", "-denorm", "ftz", "-HV", "2021", "-O3"];
 /// The reference check's arguments on WARP: the same program, with the exact fused multiply-add
 /// (WARP does not fuse FMad; the card does, see the prelude's fmaf).
@@ -567,15 +570,19 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
                     return refuse(format!("root constants b{reg}: parameter {idx} is b{r0}"));
                 }
                 let off = first(idx as usize);
-                let names: Vec<String> = (0..num).map(|j| format!("rc{reg}_{j}")).collect();
-                c.decls.push(format!("cbuffer rc{reg} : register(b{reg}, space0) {{ uint {}; }};", names.join(", ")));
+                // By parameter index, the game's own key for root constants (it sets them with
+                // SetGraphicsRoot32BitConstants(index)): gfx rewrites each game constants
+                // parameter k to b{k} in ROOT_CONSTANT_SPACE (lanes H and C), so the register the
+                // program's own root signature names (which differs from the pipeline's) is unused.
+                let names: Vec<String> = (0..num).map(|j| format!("rc{idx}_{j}")).collect();
+                c.decls.push(format!("cbuffer rc{idx} : register(b{idx}, space{ROOT_CONSTANT_SPACE}) {{ uint {}; }};", names.join(", ")));
                 c.used_rc.push((reg, num, idx));
                 for j in 0..num {
                     let r = base + off + j;
                     c.sym.remove(&r);
                     c.written_s.insert(r);
                     c.max_s = c.max_s.max(r);
-                    writeln!(c.body, "    s{r} = rc{reg}_{j};").unwrap();
+                    writeln!(c.body, "    s{r} = rc{idx}_{j};").unwrap();
                 }
             }
         }
