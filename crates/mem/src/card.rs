@@ -391,6 +391,10 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
             host::log!("mem: write-only pool: residency priority not set: {e}");
         }
     }
+    // Each heap is an enclosing home: resources placed inside it register their own.
+    for (at, _, res) in &heaps {
+        crate::homes::set_outer_home(*at, unsafe { res.GetDesc() }.Width as usize, res, 0);
+    }
     pool.heaps = Heaps(heaps);
     pool.card = ty == D3D12_HEAP_TYPE_GPU_UPLOAD;
 }
