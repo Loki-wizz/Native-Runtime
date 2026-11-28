@@ -825,6 +825,87 @@ float4 ps(G g) : SV_Target { return float4(g.col.xyz, g.face / 128.0); }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A forced miss, as the game's process meets one (gfx's pipeline workers, `translate_here`): a
+/// cache with this translator's marker and none of the programs, a vertex and a pixel program
+/// made by `cache_files` with that marker and written into it, read back from it and drawn on
+/// WARP, as the PC compile of the same source draws. The files are the ones `translate` and the
+/// validator make, and a marker of another source, or of other switches set, is refused by name. WARP only (never the card).
+#[test]
+fn a_forced_miss_made_in_process_draws_as_the_pc_compile() {
+    const SRC: &str = "[RootSignature(RS)] float4 ps(V i) : SV_Target { return i.col * 2 - float4(i.uv, 0, 0); }";
+    let Some((console, pc)) = tools() else {
+        eprintln!("no console or PC compiler; skipped");
+        return;
+    };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(true) else {
+        eprintln!("no SM 6.6 WARP device; skipped");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("victory-miss-{}", std::process::id()));
+    let cache = dir.join("shader");
+    std::fs::create_dir_all(cache.join("dxil")).unwrap();
+    std::fs::create_dir_all(cache.join("rectgs")).unwrap();
+    let marker = crate::cache::marker();
+    std::fs::write(cache.join("index.tsv"), format!("{marker}\n")).unwrap();
+    let wrong = marker.replace(env!("VICTORY_SHADER_SOURCE_HASH"), "00000000000000000000000000000000");
+    let at = marker.find("switches=").expect("the marker names the switches set");
+    let other = format!("{}switches=VICTORY_NO_SUCH_SWITCH=1", &marker[..at]);
+    let mut made = Vec::new();
+    for (entry, profile) in [("vs", "vs_6_5"), ("ps", "ps_6_5")] {
+        let c = compile(&console, &dir, SRC, entry, profile);
+        let key: String = c[4..20].iter().map(|x| format!("{x:02x}")).collect();
+        assert!(!cache.join(format!("dxil/{key}.dxil")).exists(), "not a miss");
+        let err = crate::cache_files(&c, &wrong).unwrap_err();
+        assert!(err.contains("another translator"), "{err}");
+        let err = crate::cache_files(&c, &other).unwrap_err();
+        assert!(err.contains("switches"), "{err}");
+        for (path, bytes) in crate::cache_files(&c, &marker).unwrap() {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(cache.join(&path)).unwrap();
+            f.write_all(&bytes).unwrap();
+        }
+        let index = std::fs::read_to_string(cache.join("index.tsv")).unwrap();
+        assert!(index.lines().any(|l| l.starts_with(&key) && l.ends_with("game\tok")), "{index}");
+        // read back as the host reads the cache
+        let dxil = std::fs::read(cache.join(format!("dxil/{key}.dxil"))).unwrap();
+        let bind = std::fs::read_to_string(cache.join(format!("dxil/{key}.bind"))).unwrap();
+        let mut h = translate(&c).unwrap();
+        let mut v = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()).unwrap();
+        v.validate(&mut h.dxil).unwrap();
+        assert_eq!(dxil, h.dxil, "{entry}: the in-process program is translate's");
+        assert_eq!(bind, crate::cache::bind(&h, &h.dxil), "{entry}: and its binding");
+        h.dxil = dxil;
+        made.push(h);
+    }
+    let [vs_c, ps_c] = &made[..] else { unreachable!() };
+    let k = [0.75f32, -1.5, 2.0, 0.125].map(f32::to_bits);
+    let dummy = [[9.0f32; 4]];
+    let textures: [(u32, u32, &[[f32; 4]]); 1] = [(1, 1, &dummy)];
+    let vertices = [
+        -1.0, -1.0, 0.5, 1.0, 0.0, 1.0, //
+        -1.0, 3.0, 0.5, 1.0, 0.0, -1.0, //
+        3.0, -1.0, 0.5, 1.0, 2.0, 1.0,
+    ];
+    let draw = |roots| Draw { roots, textures: &textures, samplers: &[], vertices: &vertices, stride: 24, size: (16, 16), mesh_groups: 0 };
+    let (root_t, pso_t) = host.pipeline(vs_c, ps_c).unwrap();
+    let ours = host.draw(&root_t, &pso_t, &draw(vec![(0, Root::Constants(user_data(vs_c, &k))), (1, Root::Constants(user_data(ps_c, &k)))])).unwrap();
+    let (vs_p, ps_p) = (compile(&pc, &dir, SRC, "vs", "vs_6_5"), compile(&pc, &dir, SRC, "ps", "ps_6_5"));
+    // SAFETY: the PC container carries its root signature.
+    let root_p: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &ps_p) }.unwrap();
+    let pso_p = host.pipeline_with(&root_p, &vs_p, &ps_p).unwrap();
+    let theirs = host
+        .draw(&root_p, &pso_p, &draw(vec![(0, Root::Constants(k.to_vec())), (1, Root::Table { sampler: false, index: 0 }), (2, Root::Table { sampler: true, index: 0 })]))
+        .unwrap();
+    assert!(theirs.iter().any(|t| t[0] != 0.0), "the PC draw drew nothing");
+    for (n, (a, b)) in ours.iter().zip(&theirs).enumerate() {
+        for ch in 0..4 {
+            assert!((a[ch] - b[ch]).abs() <= 1e-5 * b[ch].abs().max(1.0), "texel {n} channel {ch}: ours {a:?}, the PC's {b:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn translated_shaders_draw_as_pc_ones() {
     let Some((console, pc)) = tools() else {

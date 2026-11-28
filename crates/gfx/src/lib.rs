@@ -719,6 +719,8 @@ struct Pre {
     rt_formats: Mutex<[u32; 8]>,
     /// Command signatures: their shape (indirect.rs) plus one, and their stride above.
     sig: AtomicU64,
+    /// Compute pipelines: their group size, x | y << 21 | z << 42 (0: none known).
+    threads: AtomicU64,
     /// Graphics pipelines: their variants in other target formats (engine.rs Variants).
     variants: OnceLock<Arc<engine::Variants>>,
     /// Lists: the variant of the current pipeline on the PC list (null: the pipeline itself).
@@ -1138,6 +1140,7 @@ fn build(k: usize) -> Box<[usize]> {
             (17, list_copy_resource as *const () as usize),
             (85, textures::list_copy_texture_region_85 as *const () as usize),
             (86, textures::list_copy_resource_86 as *const () as usize),
+            (19, list_resolve as *const () as usize),
             (20, list_topology as *const () as usize),
             (21, list_viewports as *const () as usize),
             (22, list_scissors as *const () as usize),
@@ -1977,6 +1980,36 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
         viewcache::srv(dev, real_of(res), desc.as_ref(), h)
     }
 }
+static POOL_UAVS: host::Counter = host::Counter::new("gfx: unordered-access buffer views into the write-only pool (the card writes there: the pool needs card-writable memory)");
+
+/// The census of unordered-access views into the write-only pool: each distinct range once (the
+/// first 16 logged), and the bytes they cover, as a gauge (MB).
+fn pool_uav(va: u64, len: u64) {
+    if !mem::region_at(va as usize).is_some_and(|r| r.home == mem::Home::WriteOnlyPool) {
+        return;
+    }
+    POOL_UAVS.hit();
+    static SEEN: Mutex<Option<std::collections::BTreeMap<u64, u64>>> = Mutex::new(None);
+    let mut g = SEEN.lock().unwrap();
+    let m = g.get_or_insert_with(Default::default);
+    if m.insert(va, len).is_none() {
+        if m.len() <= 16 {
+            host::log!("gfx: an unordered-access view into the write-only pool at {va:#x}, {len} bytes");
+        }
+        // Bytes covered, overlaps counted once.
+        let (mut end, mut bytes) = (0u64, 0u64);
+        for (&a, &l) in m.iter() {
+            let (s, e) = (a.max(end), a + l);
+            if e > s {
+                bytes += e - s;
+            }
+            end = end.max(e);
+        }
+        host::meter::gauge("gfx: write-only pool bytes the card writes (distinct unordered-access ranges) MB", (bytes >> 20) as f64);
+        host::meter::gauge("gfx: write-only pool unordered-access ranges", m.len() as f64);
+    }
+}
+
 unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours_at(13, "dev_create_uav");
     still_home(res, "an unordered-access view");
@@ -2007,6 +2040,7 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
             let b = (*desc).Anonymous.Buffer;
             let elem = uav_elem(&*desc);
             views::set_address(game, pre(res).at.load(Relaxed) + b.FirstElement * elem);
+            pool_uav(pre(res).at.load(Relaxed) + b.FirstElement * elem, b.NumElements as u64 * elem);
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             if engine::on() {
                 if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0) {
@@ -3086,6 +3120,8 @@ fn pipeline_made(o: *mut c_void, r: Result<ID3D12PipelineState, programs::Lacks>
     if let Some(v) = programs::take_variants() {
         let _ = pre(o).variants.set(v);
     }
+    let [tx, ty, tz] = programs::take_threads();
+    pre(o).threads.store(tx as u64 | (ty as u64) << 21 | (tz as u64) << 42, Relaxed);
     if let Some(t) = programs::take_programs() {
         let _ = pre(o).programs.set(t);
     }
@@ -4798,8 +4834,9 @@ fn card_address(addr: u64) -> u64 {
     if addr == 0 {
         return 0;
     }
-    match mem::home_for(addr, mem::Access::Read) {
-        Some(h) => h.gpu,
+    // mem's address-only lookup (lane B a61ffca): no resource clone or driver call per bind.
+    match mem::gpu_at(addr, mem::Access::Read) {
+        Some((gpu, _)) => gpu,
         None => {
             host::log!("gfx: a buffer bound at {addr:#x} has no home");
             host::stop!("gfx: an index or vertex buffer at an address with no home");
@@ -4969,11 +5006,37 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
 static DISPATCH_CUT: host::Counter = host::Counter::new("gfx: dispatches past the PC's 65,535 groups in a dimension it cannot run in parts (cut there)");
 static DISPATCH_X_FLAGS: host::Counter = host::Counter::new("gfx: DispatchX calls with console flags (the PC dispatch has none; counted)");
 unsafe extern "system" fn list_dispatch_x(this: *mut c_void, x: u32, y: u32, z: u32, flags: u32) {
-    if flags != 0 && DISPATCH_X_FLAGS.hit() <= 4 {
-        host::log!("gfx: list slot 80: DispatchX {x}x{y}x{z} flags {flags:#x}");
+    if flags != 0 && DISPATCH_X_FLAGS.hit() <= 16 {
+        host::log!("gfx: list slot 80: DispatchX {x}x{y}x{z} flags {flags:#x} from {}", host::callers(3));
+    }
+    // X-699: flag 0x20 (USE_THREAD_DIMENSIONS): the counts are threads; the console launches
+    // ceil(n / group size) groups and masks the last group's threads past n.
+    // ponytail: the PC runs the last group whole; a bound in the program (lane D) is the full form.
+    if flags & 0x20 != 0 {
+        let p = pre(this).pipeline.load(Relaxed);
+        let t = if p.is_null() { 0 } else { pre(p).threads.load(Relaxed) };
+        let size = [t & 0x1f_ffff, t >> 21 & 0x1f_ffff, t >> 42 & 0x1f_ffff].map(|v| v as u32);
+        if size.contains(&0) {
+            host::log!("gfx: DispatchX of {x}x{y}x{z} threads with a pipeline of no known group size");
+            host::stop!("gfx: a DispatchX in threads on a pipeline whose group size gfx does not know");
+        }
+        THREAD_DISPATCHES.hit();
+        // Lane D's ask: how many programs need the bounded (.tc) form at all.
+        if (x % size[0] != 0 || y % size[1] != 0 || z % size[2] != 0) && PARTIAL_GROUPS.hit() <= 32 {
+            host::log!("gfx: DispatchX of {x}x{y}x{z} threads, group {size:?}: a partial last group (pipeline {} [{}])", pre(p).number.load(Relaxed), pre(p).programs.get().map_or("", |s| s.as_str()));
+        }
+        let g = |n: u32, s: u32| n.div_ceil(s);
+        // The counts for lane D's bounded programs (UserKind::DispatchThreads), this dispatch only.
+        pre(this).ceng.lock().unwrap().threads = [x, y, z];
+        unsafe { list_dispatch(this, g(x, size[0]), g(y, size[1]), g(z, size[2])) };
+        pre(this).ceng.lock().unwrap().threads = [u32::MAX; 3];
+        return;
     }
     unsafe { list_dispatch(this, x, y, z) }
 }
+
+static PARTIAL_GROUPS: host::Counter = host::Counter::new("gfx: DispatchX calls in threads whose last group is partial (the console masks its extra threads; the PC runs them until lane D's bounded form is bound)");
+static THREAD_DISPATCHES: host::Counter = host::Counter::new("gfx: DispatchX calls in threads (flag 0x20), made groups of the program's size (the last group runs whole)");
 
 // exe: kit d3d12_xs.h (ID3D12GraphicsCommandList6::DispatchMesh)
 /// List slot 129: DispatchMesh(x, y, z): the mesh path of a draw, the same rules (a mesh pipeline
@@ -5376,6 +5439,29 @@ unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void
         (v.CopyResource)(r, real_of(dst), real_of(src))
     }
 }
+// exe: X-699 (list slot 19, +0x98)
+/// Slot 19, ResolveSubresource(dst, dst subresource, src, src subresource, format): in the given
+/// format, the destination's own where it is made in that format's stand-in or the PC cannot
+/// resolve the format (not seen in the old layer's run into the world).
+unsafe extern "system" fn list_resolve(this: *mut c_void, dst: *mut c_void, dsub: u32, src: *mut c_void, ssub: u32, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) {
+    let _ours = crate::ours_at(117, "list_resolve");
+    still_home(dst, "a resolve into");
+    still_home(src, "a resolve from");
+    RESOLVES.hit();
+    let (rd, rs) = (real_of(dst), real_of(src));
+    let mut f = pcrange::format(format, "a resolve");
+    if let Some(df) = unsafe { ID3D12Resource::from_raw_borrowed(&rd) }.map(|r| unsafe { r.GetDesc() }.Format) {
+        if stand_in(f) == Some(df) || !caps::own(f, D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE.0) {
+            f = df;
+        }
+    }
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.ResolveSubresource)(r, rd, dsub, rs, ssub, f)
+    }
+}
+static RESOLVES: host::Counter = host::Counter::new("gfx: resolves (list slot 19)");
+
 /// Slot 20. The console's rect list (17) has no PC topology: sent raw, the driver hung the card
 /// at the first frame that set it (pcrange).
 unsafe extern "system" fn list_topology(this: *mut c_void, t: D3D_PRIMITIVE_TOPOLOGY) {
@@ -5873,15 +5959,15 @@ fn root_view_address(addr: u64, access: mem::Access) -> u64 {
     if addr == 0 {
         return 0;
     }
-    let Some(home) = mem::home_for(addr, access) else {
+    let Some((gpu, _)) = mem::gpu_at(addr, access) else {
         host::log!("gfx: root constant buffer at {addr:#x} has no home");
         host::stop!("gfx: a root constant buffer at an address with no home");
     };
-    if home.gpu % 4 != 0 {
-        host::log!("gfx: root constant buffer at {addr:#x}, card address {:#x}", home.gpu);
+    if gpu % 4 != 0 {
+        host::log!("gfx: root constant buffer at {addr:#x}, card address {gpu:#x}");
         host::stop!("gfx: a root constant buffer off the 4-byte line");
     }
-    home.gpu
+    gpu
 }
 /// Slots 43-46, SetCompute/GraphicsRootShaderResourceView and ...UnorderedAccessView(root,
 /// address): the game's address made the card address of its home (the ring place first).

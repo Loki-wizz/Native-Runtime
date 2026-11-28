@@ -298,13 +298,14 @@ static LINE_FROM: AtomicU64 = AtomicU64::new(0);
 
 /// The per-second line's part: frames since the last line whose screen moment is in (the two
 /// newest wait for theirs).
-pub(crate) fn line() -> String {
+/// With the display's median part (present call to screen, less ours and the card).
+pub(crate) fn line() -> (String, Option<f64>) {
     let r = rows();
     let to = r.len().saturating_sub(2);
     let from = (LINE_FROM.swap(to as u64, Relaxed) as usize).min(to);
     match stats(&r[from..to]) {
-        Some((n, c, p)) => format!(", call to screen ms median {:.1} p99 {:.1} worst {:.1} (issuing {:.1} + ours and card {:.1} + display {:.1}; {n} frames)", c[0], c[1], c[2], p[0], p[1], p[2]),
-        None => String::new(),
+        Some((n, c, p)) => (format!(", call to screen ms median {:.1} p99 {:.1} worst {:.1} (issuing {:.1} + ours and card {:.1} + display {:.1}; {n} frames)", c[0], c[1], c[2], p[0], p[1], p[2]), Some(p[2])),
+        None => (String::new(), None),
     }
 }
 

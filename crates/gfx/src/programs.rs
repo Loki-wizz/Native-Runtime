@@ -356,6 +356,7 @@ thread_local! {
     /// The engine root signature and layout of the pipeline this thread made last (None: lifter).
     static LAST_ENGINE: std::cell::Cell<Option<(ID3D12RootSignature, std::sync::Arc<crate::engine::Layout>)>> = const { std::cell::Cell::new(None) };
     static LAST_FADE: std::cell::Cell<Option<std::sync::Arc<crate::engine::Fade>>> = const { std::cell::Cell::new(None) };
+    static LAST_THREADS: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0; 3]) };
     static LAST_VARIANTS: std::cell::Cell<Option<std::sync::Arc<crate::engine::Variants>>> = const { std::cell::Cell::new(None) };
     static LAST_PROGRAMS: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
     static LAST_FP16: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -372,6 +373,11 @@ pub(crate) fn take_programs() -> Option<String> {
 
 pub(crate) fn take_variants() -> Option<std::sync::Arc<crate::engine::Variants>> {
     LAST_VARIANTS.take()
+}
+
+/// The made compute pipeline's group size ([0; 3]: none known).
+pub(crate) fn take_threads() -> [u32; 3] {
+    LAST_THREADS.take()
 }
 
 pub(crate) fn take_fade() -> Option<std::sync::Arc<crate::engine::Fade>> {
@@ -518,6 +524,8 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
             };
             let r = crate::errors_expected(|| crate::pipelib::compute(&d, &dxil, |d| unsafe { dev.CreateComputePipelineState::<ID3D12PipelineState>(d) }));
             let _ = std::mem::ManuallyDrop::into_inner(d.pRootSignature);
+            // Its group size (DispatchX with thread counts: list slot 80).
+            LAST_THREADS.set(shader::container::chunk(&dxil, b"PSV0").and_then(shader::sig::psv_numthreads).unwrap_or([0; 3]));
             r.map(|p| (p, root, layout)).map_err(|e| match crate::last_debug_error() {
                 t if t.is_empty() => e.to_string(),
                 t => t,
@@ -529,6 +537,7 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
                     crate::cbwatch::made(p.as_raw() as usize, &hex(&h), &layout);
                 }
                 LAST_ENGINE.set(Some((root, layout)));
+                LAST_PROGRAMS.set(Some(format!("CS {} ({} bytes)", hex(&entry[0].1), cs.len())));
                 Ok(p)
             }
             Err(why) => {
