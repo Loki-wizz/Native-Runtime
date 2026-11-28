@@ -2381,6 +2381,11 @@ unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, _x: us
     let s = &mut pages.last_mut().unwrap().1;
     let i = s.outs.len() as u32;
     s.outs.push(at);
+    // `VICTORY_SLOT72=0`: record nothing on the list (for isolating a card hang; the value delivered is then 0).
+    static OFF: OnceLock<bool> = OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("VICTORY_SLOT72").as_deref() == Ok("0")) {
+        return S_OK;
+    }
     unsafe {
         (v.EndQuery)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, i);
         (v.ResolveQueryData)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, i, 1, s.back.as_raw(), i as u64 * 8);
