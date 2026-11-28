@@ -900,10 +900,26 @@ mod tests {
     }
 
     fn xbch(unpacked: &[u8]) -> Vec<u8> {
-        let mut buf = vec![0u8; zlib_rs::compress_bound(unpacked.len())];
-        let (stream, rc) =
-            zlib_rs::compress_slice(&mut buf, unpacked, zlib_rs::DeflateConfig::new(6));
-        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        // A zlib stream of stored blocks (no compressor in the workspace; the reader only needs a
+        // valid stream): header, blocks of at most 65,535 bytes, the Adler-32 of the data.
+        let mut buf = vec![0x78u8, 0x01];
+        let mut chunks = unpacked.chunks(0xffff).peekable();
+        if chunks.peek().is_none() {
+            buf.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+        }
+        while let Some(c) = chunks.next() {
+            buf.push(chunks.peek().is_none() as u8);
+            buf.extend_from_slice(&(c.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&(!(c.len() as u16)).to_le_bytes());
+            buf.extend_from_slice(c);
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in unpacked {
+            a = (a + x as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        buf.extend_from_slice(&(b << 16 | a).to_be_bytes());
+        let stream = &buf[..];
         let mut out = b"XBCH".to_vec();
         out.extend_from_slice(&XBCH_VERSION.to_le_bytes());
         out.extend_from_slice(&(stream.len() as u64).to_le_bytes());
