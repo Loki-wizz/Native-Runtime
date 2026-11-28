@@ -127,6 +127,55 @@ fn main() {
         }
         return;
     }
+    // `xlate census <rpf> <out.tsv>`: per program, what it expects of each resource it touches
+    // (`xlate::census`): key, stage, name, then one `use` line's fields per row.
+    if args.get(1).map(String::as_str) == Some("census") && args.len() == 4 {
+        let r = containers(&args[2], false).and_then(|list| {
+            let t = char::from(9);
+            let mut tsv = format!("key{t}stage{t}name{t}use\n");
+            // one program's rows, and whether it traced
+            let rows = |name: &str, c: &[u8]| -> (String, bool) {
+                let key = hex(&c[4..20]);
+                let mut s = String::new();
+                match xlate::census::uses(c) {
+                    Ok((stage, lines)) => {
+                        let none = vec!["none".to_string()];
+                        for l in if lines.is_empty() { &none } else { &lines } {
+                            s += &format!("{key}{t}{stage:?}{t}{name}{t}{l}
+");
+                        }
+                        for l in xlate::census::contract(c).unwrap_or_default().lines() {
+                            s += &format!("{key}{t}{stage:?}{t}{name}{t}bind {}
+", l.replace(t, " "));
+                        }
+                        (s, true)
+                    }
+                    Err(e) => (format!("{key}{t}?{t}{name}{t}failed {e}
+"), false),
+                }
+            };
+            let part = list.len().div_ceil(16).max(1);
+            let parts: Vec<(String, usize)> = std::thread::scope(|sc| {
+                let hs: Vec<_> = list
+                    .chunks(part)
+                    .map(|ch| sc.spawn(|| ch.iter().map(|(_, n, c)| rows(n, c)).fold((String::new(), 0), |(a, f), (r, ok)| (a + &r, f + !ok as usize))))
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            });
+            let failed: usize = parts.iter().map(|p| p.1).sum();
+            for (p, _) in parts {
+                tsv += &p;
+            }
+            std::fs::write(&args[3], tsv).map_err(|e| e.to_string())?;
+            eprintln!("xlate census: {} containers, {failed} not traced", list.len());
+            Ok(())
+        });
+        if let Err(e) = r {
+            eprintln!("xlate: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("dump") && args.len() == 4 {
         let r = containers(&args[2], true).and_then(|list| {
             let dir = std::path::PathBuf::from(&args[3]);

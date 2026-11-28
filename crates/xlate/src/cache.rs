@@ -84,7 +84,10 @@ pub fn make(c: &[u8], v: &mut Result<Validator, String>) -> Result<Made, String>
     };
     let mut h = translate(&|| crate::emit::translate(c))?;
     validate(v, &mut h.dxil)?;
-    let mut files = vec![(format!("dxil/{key}.dxil"), h.dxil.clone()), (format!("dxil/{key}.bind"), bind(&h, &h.dxil).into_bytes())];
+    // (lane D, lane C's contract) what the program expects of each view and table it reads:
+    // the `view` and `table` lines of every bind file of this container (`crate::census`).
+    let contract = crate::census::contract(c).unwrap_or_default();
+    let mut files = vec![(format!("dxil/{key}.dxil"), h.dxil.clone()), (format!("dxil/{key}.bind"), (bind(&h, &h.dxil) + &contract).into_bytes())];
     // Rectangle lists: the old crate's geometry program for this vertex program (emit::rect).
     let rect = matches!(h.stage, HwStage::Vs).then(|| {
         let mut g = crate::emit::rect_list_gs(&h.dxil, None).map_err(|e| e.to_string())?;
@@ -97,7 +100,7 @@ pub fn make(c: &[u8], v: &mut Result<Validator, String>) -> Result<Made, String>
     let quad = matches!(h.stage, HwStage::Ps).then(|| {
         let mut q = translate(&|| crate::emit::with_quad_mask(|| crate::emit::translate(c)))?;
         validate(v, &mut q.dxil)?;
-        files.push((format!("dxil/{key}.qm.bind"), bind(&q, &q.dxil).into_bytes()));
+        files.push((format!("dxil/{key}.qm.bind"), (bind(&q, &q.dxil) + &contract).into_bytes()));
         files.push((format!("dxil/{key}.qm.dxil"), q.dxil));
         Ok(())
     });
@@ -105,7 +108,7 @@ pub fn make(c: &[u8], v: &mut Result<Validator, String>) -> Result<Made, String>
     let tc = matches!(h.stage, HwStage::Cs).then(|| {
         let mut t = translate(&|| crate::emit::with_thread_count(|| crate::emit::translate(c)))?;
         validate(v, &mut t.dxil)?;
-        files.push((format!("dxil/{key}.tc.bind"), bind(&t, &t.dxil).into_bytes()));
+        files.push((format!("dxil/{key}.tc.bind"), (bind(&t, &t.dxil) + &contract).into_bytes()));
         files.push((format!("dxil/{key}.tc.dxil"), t.dxil));
         Ok(())
     });
