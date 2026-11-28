@@ -571,13 +571,23 @@ pub(crate) fn copy_remainder(dst: usize, src: usize) {
 // --- Owners (diag builds) ----------------------------------------------------------------------
 // The object a view at a game handle was made over (a game resource, or a real resource | 1 for a
 // view at an address), carried by copies: what the first draws of each pipeline log.
-static OWNERS: std::sync::Mutex<Option<std::collections::HashMap<usize, usize>>> = std::sync::Mutex::new(None);
+// With it, the view's Direct3D 12 view dimension (0 a constant buffer), for the contract check.
+static OWNERS: std::sync::Mutex<Option<std::collections::HashMap<usize, (usize, u32)>>> = std::sync::Mutex::new(None);
 
-/// Diag: the view at game handle `game` was made over `owner`.
-pub(crate) fn set_owner(game: usize, owner: usize) {
+/// Diag: the view at game handle `game` was made over `owner`, of view dimension `dim`.
+pub(crate) fn set_owner(game: usize, owner: usize, dim: u32) {
     if cfg!(debug_assertions) {
-        OWNERS.lock().unwrap().get_or_insert_with(Default::default).insert(game, owner);
+        OWNERS.lock().unwrap().get_or_insert_with(Default::default).insert(game, (owner, dim));
     }
+}
+/// Diag: the view dimension of the view at game handle `game` (None: unknown).
+pub(crate) fn dim(game: usize) -> Option<u32> {
+    OWNERS.lock().unwrap().as_ref().and_then(|m| m.get(&game).map(|e| e.1))
+}
+/// Whether gfx put a view in the host slot behind game handle `game` (None: not in the table).
+pub(crate) fn written(game: usize) -> Option<bool> {
+    let v = get()?;
+    v.slot_at(game).map(|h| v.was_written(h))
 }
 fn carry_owner(dst: usize, src: usize) {
     if cfg!(debug_assertions) {
@@ -591,7 +601,7 @@ fn carry_owner(dst: usize, src: usize) {
 }
 /// Diag: what the view at game handle `game` was made over (0: unknown).
 pub(crate) fn owner(game: usize) -> usize {
-    OWNERS.lock().unwrap().as_ref().and_then(|m| m.get(&game).copied()).unwrap_or(0)
+    OWNERS.lock().unwrap().as_ref().and_then(|m| m.get(&game).map(|e| e.0)).unwrap_or(0)
 }
 
 #[cfg(test)]

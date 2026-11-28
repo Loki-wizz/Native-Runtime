@@ -16,6 +16,8 @@
 //!   parameter index), immediate samplers as static samplers s<n> in space 0 (the stage's
 //!   visibility), and both heaps indexed directly.
 
+pub(crate) mod contract;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::Interface;
@@ -112,9 +114,92 @@ pub(crate) enum UserKind {
     RootLimit,
 }
 
+/// What a program reads through one binding (a `view` line, lanes D and G): the contract check's
+/// expectation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Expect {
+    /// The title root parameter (a table's, or the root view's own number).
+    pub param: u8,
+    pub entry: Entry,
+    pub access: Access,
+    /// Direct3D 12's view dimension for a texture (2 tex1d .. 10 cubearray), else 1 (a buffer).
+    pub dim: u32,
+    pub form: Form,
+    /// Bytes an element (0: unknown or raw).
+    pub elem: u32,
+    /// The most bytes from the view's start the program touches, where static (0: not static).
+    pub reach: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Entry {
+    /// Index in the parameter's descriptor table.
+    Table(u32),
+    Root,
+    /// Picked from the heap by a value in data.
+    Heap,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Access {
+    Srv,
+    Uav,
+    Cbv,
+}
+
+/// A buffer's form (Texture for a texture).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Form {
+    Raw,
+    Typed,
+    Structured,
+    Texture,
+}
+
+fn expect(w: &[&str], line: &str) -> Result<Expect, String> {
+    let bad = || format!("bad line {line:?}");
+    let n = |i: usize| w.get(i).and_then(|x| x.parse::<u32>().ok()).ok_or_else(bad);
+    let entry = match w.get(2).copied() {
+        Some("root") => Entry::Root,
+        Some("heap") => Entry::Heap,
+        _ => Entry::Table(n(2)?),
+    };
+    let access = match w.get(3).copied() {
+        Some("srv") => Access::Srv,
+        Some("uav") => Access::Uav,
+        Some("cbv") => Access::Cbv,
+        _ => return Err(bad()),
+    };
+    let (form, dim) = match w.get(4).copied() {
+        Some("raw") => (Form::Raw, 1),
+        Some("typed") => (Form::Typed, 1),
+        Some("structured") => (Form::Structured, 1),
+        Some(t) => (Form::Texture, match t {
+            "tex1d" => 2,
+            "tex1darray" => 3,
+            "tex2d" => 4,
+            "tex2darray" => 5,
+            "tex2dms" => 6,
+            "tex2dmsarray" => 7,
+            "tex3d" => 8,
+            "cube" => 9,
+            "cubearray" => 10,
+            _ => return Err(bad()),
+        }),
+        None => return Err(bad()),
+    };
+    Ok(Expect { param: n(1)? as u8, entry, access, dim, form, elem: n(5)?, reach: n(6)? })
+}
+
 /// A program's `.bind`.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub(crate) struct Bind {
+    /// The program's container digest (its cache key), for the contract check's lines.
+    pub key: String,
+    /// What the program reads through each binding (`view` lines; empty in caches before them).
+    pub expects: Vec<Expect>,
+    /// Descriptor tables' reachable entries (`table <param> <count>`; 0 unknown).
+    pub tables: Vec<(u8, u32)>,
     pub stage: String,
     pub user_dwords: u32,
     pub user: Vec<User>,
@@ -184,6 +269,8 @@ pub(crate) fn parse(text: &str) -> Result<Bind, String> {
             "root_cbv" => b.root_cbv.push(n(1)? as u8),
             "root_srv" => b.root_srv.push(n(1)? as u8),
             "root_uav" => b.root_uav.push(n(1)? as u8),
+            "view" => b.expects.push(expect(&w, line)?),
+            "table" => b.tables.push((n(1)? as u8, n(2)?)),
             // memory <directory slot> <pages> <page bytes> <read-only bit> <faults slot> <faults dwords>
             "memory" => {
                 if (n(2)?, n(3)?) != (1 << 21, 1 << 16) || n(6)? > 16384 {
@@ -235,7 +322,7 @@ pub(crate) fn program(container: &[u8]) -> Result<Program, String> {
     };
     let p = match (dxil, bind) {
         (Some(dxil), Some(b)) => match parse(&String::from_utf8_lossy(&b)) {
-            Ok(bind) => Ok(Program { dxil, bind: Arc::new(bind), key: key.clone() }),
+            Ok(bind) => Ok(Program { dxil, bind: Arc::new(Bind { key: key.clone(), ..bind }), key: key.clone() }),
             Err(e) => {
                 host::log!("gfx: engine program {key}: {e}");
                 BIND_REFUSED.hit();
@@ -316,7 +403,7 @@ fn files(base: std::path::PathBuf, key: &str) -> Option<Result<Program, String>>
     }
     let with = |ext: &str| cache_read(std::path::Path::new(&format!("{}.{ext}", base.display())));
     let p = with("dxil").zip(with("bind")).map(|(dxil, b)| {
-        parse(&String::from_utf8_lossy(&b)).map(|bind| Program { dxil: dxil.into(), bind: Arc::new(bind), key: key.to_string() }).map_err(|e| {
+        parse(&String::from_utf8_lossy(&b)).map(|bind| Program { dxil: dxil.into(), bind: Arc::new(Bind { key: key.to_string(), ..bind }), key: key.to_string() }).map_err(|e| {
             host::log!("gfx: engine program {}: {e}", base.display());
             BIND_REFUSED.hit();
             format!("engine program {}: its binding refused: {e}", base.display())
@@ -519,6 +606,8 @@ pub(crate) struct Layout {
     pub rt: Option<u32>,
     /// The remainder table: our root parameter.
     pub remainders: Option<u32>,
+    /// The stages' bindings, for the contract check.
+    pub binds: Vec<Arc<Bind>>,
 }
 
 /// The engine root signature for a pipeline's stages (visibility, bind), made once per distinct
@@ -577,6 +666,7 @@ pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBIL
         });
     }
     layout.memory = dir_p.zip(faults_p);
+    layout.binds = stages.iter().map(|(_, b)| Arc::new((*b).clone())).collect();
     if memory.is_some() && layout.memory.is_none() {
         return Err("a title-memory program without its directory and faults views".into());
     }
@@ -604,17 +694,19 @@ pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBIL
     }
     let blob = blob.ok_or("no root signature blob")?;
     let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) };
-    static MADE: Mutex<Option<HashMap<Vec<u8>, (ID3D12RootSignature, Arc<Layout>)>>> = Mutex::new(None);
+    // The root signature is shared by its bytes; the layout is the caller's own: the user words'
+    // kinds and places (which dword holds a table's offset, a constant, a root view's limit) do
+    // not change the bytes, so a shared layout gave a later program the first one's user data.
+    static MADE: Mutex<Option<HashMap<Vec<u8>, ID3D12RootSignature>>> = Mutex::new(None);
     let mut g = MADE.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
-    if let Some((r, l)) = m.get(bytes) {
-        return Ok((r.clone(), l.clone()));
+    if let Some(r) = m.get(bytes) {
+        return Ok((r.clone(), Arc::new(layout)));
     }
     let r: ID3D12RootSignature = unsafe { dev.CreateRootSignature(0, bytes) }.map_err(|e| format!("the engine root signature: {e}"))?;
     crate::pipelib::root_made(r.as_raw() as usize, bytes);
-    let l = Arc::new(layout);
-    m.insert(bytes.to_vec(), (r.clone(), l.clone()));
-    Ok((r, l))
+    m.insert(bytes.to_vec(), r.clone());
+    Ok((r, Arc::new(layout)))
 }
 
 /// A pipeline from engine programs: the stream with each stage's engine DXIL and the engine root
@@ -1088,6 +1180,7 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
         }
         va => Some((i, va)),
     });
+    contract::check(st, layout, &views);
     let remainders = layout.remainders.zip(crate::views::remainders_va());
     Apply { root: new_root, user, slots: layout.slots.and_then(|i| slot_table().map(|t| (i, t.2))), views, memory, rt, remainders }
 }
