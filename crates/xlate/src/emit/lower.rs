@@ -540,6 +540,12 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
             LaneExit::Indirect => return None,
         }
     }
+    let mut pred: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b, s) in succ.iter().enumerate() {
+        for &t in s {
+            pred[t].push(b);
+        }
+    }
     // post-dominators (bitsets; a virtual exit after every End)
     let words = n.div_ceil(64);
     let full = vec![u64::MAX; words];
@@ -579,6 +585,28 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
             }
             seen[b] = true;
             stack.extend(succ[b].iter().copied());
+        }
+        // and a loop the lane branch leaves or repeats (a waterfall's `execnz` back edge, say):
+        // its blocks post-dominate the branch, yet each lane runs them its own number of
+        // times, so not every lane is there on every pass (blocks on a cycle through `d`)
+        let mut from = vec![false; n];
+        let mut stack: Vec<usize> = succ[d].clone();
+        while let Some(b) = stack.pop() {
+            if !std::mem::replace(&mut from[b], true) {
+                stack.extend(succ[b].iter().copied());
+            }
+        }
+        if from[d] {
+            let mut to = vec![false; n];
+            let mut stack = vec![d];
+            while let Some(b) = stack.pop() {
+                if !std::mem::replace(&mut to[b], true) {
+                    stack.extend(pred[b].iter().copied());
+                }
+            }
+            for b in 0..n {
+                seen[b] |= from[b] && to[b];
+            }
         }
         regions.push((d, seen));
     }
