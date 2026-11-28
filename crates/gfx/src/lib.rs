@@ -124,6 +124,9 @@ unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D1
         removal_report();
     }
     if bad && !EXPECTED.get() {
+        if let Some(v) = viewcache::making() {
+            host::log!("gfx: the error was at {v}; from {}", host::callers(6));
+        }
         host::stop!("gfx: a debug-layer error (the d3d12 ERROR line before)");
     }
 }
