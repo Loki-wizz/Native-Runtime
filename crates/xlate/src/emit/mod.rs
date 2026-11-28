@@ -4962,3 +4962,9 @@ mod trim_tests {
         }
     }
 }
+
+/// (lane D) Bytes per element of a GFX10 buffer format (`tbuffer_*`, [`lower`]'s table), 0
+/// where it names none.
+pub(crate) fn buffer_format_bytes(format: u8) -> u32 {
+    lower::buffer_format(format).map_or(0, |(w, _)| w.iter().sum::<u32>() / 8)
+}

@@ -22,6 +22,7 @@ pub use cache::cache_files;
 pub mod cachepack;
 // ported from our batch-eco 7bcc900e (the card guard)
 pub mod card;
+pub mod census;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
