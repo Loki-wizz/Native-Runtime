@@ -403,6 +403,19 @@ enum Kind {
     Float,
 }
 
+/// The packed 2_10_10_10 formats (table 47: 50 UNORM, 51 SNORM, 54 UINT, 55 SINT), as (0, 4,
+/// kind): one dword. inferred: AMD's names list the widths from the most significant bit, so x
+/// is bits 9:0 and w bits 31:30 (DXGI's R10G10B10A2); the guide names the formats, not the order.
+fn packed(f: u32) -> Option<(u32, u32, Kind)> {
+    Some((0, 4, match f {
+        50 => Kind::Unorm,
+        51 => Kind::Snorm,
+        54 => Kind::Uint,
+        55 => Kind::Sint,
+        _ => return None,
+    }))
+}
+
 /// A data format (guide 8.2.8 table 47): (bits per component, components, kind). Formats not
 /// listed are refused.
 fn format(f: u32) -> Option<(u32, u32, Kind)> {
@@ -498,7 +511,7 @@ fn vmem_buffer(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), S
             let fcode = if i.enc == Enc::Mtbuf { i.f(25, 19) } else { v.format };
             // An all-zero V# is unbound and reads 0 whatever its (INVALID) format says.
             let unbound = (0..4).all(|k| w.s[(srsrc + k) as usize] == 0);
-            let f = if unbound { (32, 4, Kind::Uint) } else { format(fcode).ok_or_else(|| format!("data format {fcode} not executed yet"))? };
+            let f = if unbound { (32, 4, Kind::Uint) } else { format(fcode).or(packed(fcode)).ok_or_else(|| format!("data format {fcode} not executed yet"))? };
             let sel = if i.enc == Enc::Mtbuf { identity(f.1) } else { v.dst_sel };
             (comps, Some(f), sel)
         }
@@ -535,6 +548,28 @@ fn vmem_buffer(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), S
             None => {
                 for (k, o) in out.iter_mut().enumerate().take(n) {
                     *o = if unbound || !in_range(4 * k as u64, 4) { 0 } else { mem.dword((addr + 4 * k as u64) & !3)? };
+                }
+            }
+            Some((0, _, kind)) => {
+                // A packed 2_10_10_10 dword (`packed`): x 9:0, y 19:10, z 29:20, w 31:30.
+                let ok = !unbound && in_range(0, 4);
+                let mut c = [0u32; 4];
+                if ok {
+                    if addr & 3 != 0 {
+                        return refuse("a packed format at an unaligned address");
+                    }
+                    let d = mem.dword(addr)?;
+                    for (k, (sh, bits)) in [(0, 10), (10, 10), (20, 10), (30, 2)].into_iter().enumerate() {
+                        c[k] = convert(d >> sh & ((1 << bits) - 1), bits, kind);
+                    }
+                }
+                for k in 0..n {
+                    out[k] = match sel[k] {
+                        0 => 0,
+                        1 => if matches!(kind, Kind::Uint | Kind::Sint) { 1 } else { 0x3f80_0000 },
+                        s @ 4..=7 => if ok { c[(s - 4) as usize] } else { 0 },
+                        s => return refuse(format!("dst_sel {s}")),
+                    };
                 }
             }
             Some((bits, comps, kind)) => {
@@ -641,7 +676,8 @@ fn global(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String
 /// 2D: the bilinear footprint's four texels, the one DMASK component of each (after dst_sel).
 /// inferred: the order is D3D's Gather order, (x0, y1), (x1, y1), (x1, y0), (x0, y0); the guide
 /// gives none.
-/// Refused: aniso and mixed mag/min filters, bilinear compare (PCF), filtered 3D, mip levels
+/// A filtered 3D sample weights the eight texels around (u, v, w) * size - 0.5 the same way.
+/// Refused: aniso and mixed mag/min filters, bilinear compare (PCF), mip levels
 /// other than 0, other dimensions, offsets, bias, derivatives, A16 (but a 2D image_load's), D16,
 /// TFE, LWE.
 fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> {
@@ -707,9 +743,6 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
     let bilinear = mag == 1 && !load && !gather;
     if bilinear && pcf {
         return refuse("a filtered depth compare");
-    }
-    if bilinear && three {
-        return refuse("a filtered 3D sample");
     }
     if clamp.iter().any(|&c| c != 0 && c != 2) {
         return refuse(format!("addressing modes {clamp:?}"));
@@ -803,15 +836,24 @@ fn mimg(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
                 return refuse("a filtered integer format");
             }
             let at = |u: f32, size: u64| { let f = if unnorm { u as f64 } else { u as f64 * size as f64 } - 0.5; (f.floor() as i64, f - f.floor()) };
-            if !a(0).is_finite() || !a(1).is_finite() {
+            if !a(0).is_finite() || !a(1).is_finite() || three && !a(2).is_finite() {
                 return refuse("a filtered sample at a coordinate that is not finite (the guide does not give the filter's answer)");
             }
             let ((x0, fx), (y0, fy)) = (at(a(0), width), at(a(1), height));
             let (xa, xb, ya, yb) = (wrap(x0, width, clamp[0]), wrap(x0 + 1, width, clamp[0]), wrap(y0, height, clamp[1]), wrap(y0 + 1, height, clamp[1]));
-            let t = [texel(xa, ya)?, texel(xb, ya)?, texel(xa, yb)?, texel(xb, yb)?];
-            let wts = [(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy];
+            // 3D: the same in z over two slices, eight texels (inferred, as the 2D weights).
+            let ((z0, fz), slices) = if three { (at(a(2), depth), 2) } else { ((0, 0.0), 1) };
+            let mut acc = [0f64; 4];
+            for s in 0..slices {
+                let (z, wz) = if three { (wrap(z0 + s, depth, clamp[2]), if s == 0 { 1.0 - fz } else { fz }) } else { (z, 1.0) };
+                let t = [texel3(xa, ya, z)?, texel3(xb, ya, z)?, texel3(xa, yb, z)?, texel3(xb, yb, z)?];
+                let wts = [(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy];
+                for k in 0..4 {
+                    acc[k] += (0..4).map(|n| f32::from_bits(t[n][k]) as f64 * wts[n] * wz).sum::<f64>();
+                }
+            }
             for k in 0..4 {
-                c[k] = ((0..4).map(|n| f32::from_bits(t[n][k]) as f64 * wts[n]).sum::<f64>() as f32).to_bits();
+                c[k] = (acc[k] as f32).to_bits();
             }
         }
         if pcf {
@@ -1082,6 +1124,7 @@ fn salu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                     "s_nand_b64" => !(a & b),
                     "s_nor_b64" => !(a | b),
                     "s_xnor_b64" => !(a ^ b),
+                    // reviewed by lane A: S0 and S1 are 32-bit operands, D 64-bit; no SCC.
                     "s_bfm_b64" => {
                         let (a, b) = (src(w, i, c0, 0)? & 63, src(w, i, c1, 0)? & 63);
                         return sdst64(w, d, ((1u64 << a).wrapping_sub(1)) << b);
@@ -1692,7 +1735,12 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             "v_mul_hi_i32" => ((r(0)? as i32 as i64 * r(1)? as i32 as i64) >> 32) as u32,
             // V_MAD_U32_U16 / V_MAD_I32_I16 (opcodes 883, 885): D = S0.16 * S1.16 + S2.32, the
             // halves by OPSEL.
+            // reviewed by lane A: CLAMP is refused above (an integer operation's modifier); an
+            // inline float constant (240-248) as a 16-bit source has no stated form, refused.
             "v_mad_u32_u16" | "v_mad_i32_i16" => {
+                if srcs[..2].iter().any(|c| (240..=248).contains(c)) {
+                    return refuse("an inline float constant as a 16-bit integer source");
+                }
                 let h = |x: u32, k: u32| if opsel >> k & 1 == 1 { x >> 16 } else { x & 0xffff };
                 let (a, b) = (h(r(0)?, 0), h(r(1)?, 1));
                 if name == "v_mad_u32_u16" {
@@ -1717,6 +1765,7 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             "v_min_i32" => (r(0)? as i32).min(r(1)? as i32) as u32,
             "v_max_i32" => (r(0)? as i32).max(r(1)? as i32) as u32,
             "v_mul_lo_u32" => r(0)?.wrapping_mul(r(1)?),
+            // reviewed by lane A
             "v_mul_hi_u32" => ((r(0)? as u64 * r(1)? as u64) >> 32) as u32,
             "v_mul_u32_u24" => (r(0)? & 0xff_ffff).wrapping_mul(r(1)? & 0xff_ffff),
             "v_mul_i32_i24" => ((r(0)? << 8) as i32 >> 8).wrapping_mul((r(1)? << 8) as i32 >> 8) as u32,
@@ -1751,6 +1800,7 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                 let (a, b, c) = (r(0)? as i32, r(1)? as i32, r(2)? as i32);
                 a.max(b).min(a.min(b).max(c)) as u32
             }
+            // reviewed by lane A: ABS and NEG as sign-bit operations (`sign_ok`), OMOD and CLAMP refused.
             "v_cndmask_b32" => {
                 if cin.unwrap() == 1 { r(1)? } else { r(0)? }
             }
@@ -1821,6 +1871,10 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             "v_cos_f32" => fres((f32::from_bits(r(0)?) as f64 * std::f64::consts::TAU).cos() as f32),
             // V_CVT_F32_F16: D.f32 = f16_to_f32(S0.f16), exact; denormal results flushed.
             "v_cvt_f32_f16" => ftz(f32::from_bits(f16_to_f32(r(0)? & 0xffff))).to_bits(),
+            // V_CVT_F16_F32 (12.8 VOP1 opcode 10): D.f16 = flt32_to_flt16(S0.f), "0.5ULP accuracy
+            // ... creates FP16 denormals"; the current rounding mode (V_CVT_PKRTZ's text).
+            // inferred: the mode is round to nearest even (the default) and the high half is 0.
+            "v_cvt_f16_f32" => f64_to_f16(fa(0)? as f64),
             "v_cvt_pkrtz_f16_f32" => f32_to_f16_rtz(fa(0)?.to_bits()) | f32_to_f16_rtz(fa(1)?.to_bits()) << 16,
             _ => return refuse("not executed yet"),
         };
@@ -1837,7 +1891,8 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
     }
     if let Some(d) = sdwa {
         // A float to integer convert's result is an integer: its DST_SEL applies.
-        let int_out = matches!(name, "v_cvt_u32_f32" | "v_cvt_i32_f32");
+        // So is a half result's: V_CVT_F16_F32 writes a 16-bit value, DST_SEL places it.
+        let int_out = matches!(name, "v_cvt_u32_f32" | "v_cvt_i32_f32" | "v_cvt_f16_f32");
         // A VOP1 has no source 1: its SRC1_SEL is not read.
         if float && (d >> 16 & 7 != 6 || i.enc == Enc::Vop2 && d >> 24 & 7 != 6 || !int_out && d >> 8 & 7 != 6) {
             return refuse("SDWA sub-dword select on a float operation");

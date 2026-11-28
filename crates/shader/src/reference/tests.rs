@@ -675,3 +675,94 @@ fn sixteen_bit_compares_read_low_halves_and_swap_trades_registers() {
     assert_eq!(d.s[4] & 1, 0, "65535 < 1 is false unsigned");
     assert_eq!((d.v[3][0], d.v[4][0]), (9, 7));
 }
+
+#[test]
+fn a_filtered_3d_sample_weights_eight_texels_and_is_marked_filtered() {
+    let mut p = vec![];
+    p.extend(mimg256("image_sample_lz", 1, 2, 10, 0)); // R at (v0, v1, v2)
+    p.push(sopp("s_endpgm", 0));
+    let mut w = Wave::new(32);
+    // 2 x 2 x 2 texels of format 22 (32_FLOAT): texel z * 4 + y * 2 + x holds 8 * z + 2 * y + x.
+    w.s[8..16].copy_from_slice(&tsharp(0x8000, 22, 2, 2, 2, 10));
+    // S#: clamp to the last texel (2) in x, y, z; mag and min filter bilinear (1).
+    w.s[16..20].copy_from_slice(&[2 | 2 << 3 | 2 << 6, 0, 1 << 20 | 1 << 22, 0]);
+    let mut mem = Memory::default();
+    mem.map(0x8000, (0..8u32).flat_map(|t| ((8 * (t / 4) + 2 * (t / 2 % 2) + t % 2) as f32).to_bits().to_le_bytes()).collect());
+    // (0.5, 0.5, 0.5): the middle of the cube, every texel weighted 1/8: mean of 0..11 corners = 5.5.
+    // (0.375, 0.5, 0.625): fx 0.25, fy 0.5, fz 0.75: 0.25 + 1 + 6 = 7.25.
+    let b = |x: f32| x.to_bits();
+    (w.v[0][0], w.v[1][0], w.v[2][0], w.v[0][1], w.v[1][1], w.v[2][1]) = (b(0.5), b(0.5), b(0.5), b(0.375), b(0.5), b(0.625));
+    w.set_mask(EXEC, 3);
+    let mut words = p.clone();
+    words.push(isa::S_CODE_END);
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let d = run(&code, w, &mem, 100).unwrap();
+    assert_eq!((f32::from_bits(d.wave.v[10][0]), f32::from_bits(d.wave.v[10][1])), (5.5, 7.25));
+    assert_eq!(d.wave.filtered[10] & 3, 3);
+}
+
+#[test]
+fn sixteen_bit_mads_refuse_clamp_and_inline_float_sources() {
+    let mut w = Wave::new(32);
+    w.set_mask(EXEC, 1);
+    let mut c = vop3("v_mad_u32_u16", 3, [V + 1, V + 2, V + 4]);
+    c[0] |= 1 << 15; // CLMP
+    let words = [c[0], c[1], isa::S_CODE_END];
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    assert!(run(&code, w.clone(), &Memory::default(), 10).is_err(), "clamp");
+    let f = vop3("v_mad_u32_u16", 3, [242, V + 2, V + 4]); // 1.0 as S0
+    let words = [f[0], f[1], isa::S_CODE_END];
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    assert!(run(&code, w, &Memory::default(), 10).err().unwrap().contains("inline float"));
+}
+
+#[test]
+fn a_packed_2_10_10_10_vertex_reads_its_four_fields() {
+    let mtbuf = |n: &str, dfmt: u32, vdata: u32, vaddr: u32, srsrc: u32| {
+        let o = op(Enc::Mtbuf, n);
+        [0xe800_0000 | dfmt << 19 | (o & 7) << 16 | 1 << 13, 128 << 24 | (o >> 3) << 21 | (srsrc / 4) << 16 | vdata << 8 | vaddr]
+    };
+    let mut p = vec![];
+    p.extend(mtbuf("tbuffer_load_format_xyzw", 50, 1, 0, 4)); // UNORM
+    p.extend(mtbuf("tbuffer_load_format_xyzw", 55, 5, 0, 4)); // SINT
+    p.push(sopp("s_endpgm", 0));
+    let mut w = Wave::new(32);
+    w.set_mask(EXEC, 1);
+    w.s[4..8].copy_from_slice(&[0x3000, 4 << 16, 1, 0]);
+    // x 1023, y 0, z 512, w 2: 1023 | 512 << 20 | 2 << 30.
+    let d = 1023u32 | 512 << 20 | 2 << 30;
+    let mut mem = Memory::default();
+    mem.map(0x3000, d.to_le_bytes().to_vec());
+    let mut words = p.clone();
+    words.push(isa::S_CODE_END);
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let r = run(&code, w, &mem, 100).unwrap().wave;
+    let f = |x: f64| (x as f32).to_bits();
+    assert_eq!([r.v[1][0], r.v[2][0], r.v[3][0], r.v[4][0]], [f(1.0), 0, f(512.0 / 1023.0), f(2.0 / 3.0)]);
+    assert_eq!([r.v[5][0], r.v[6][0], r.v[7][0], r.v[8][0]], [(-1i32) as u32, 0, (-512i32) as u32, (-2i32) as u32], "fields sign-extended");
+}
+
+#[test]
+fn f32_to_f16_rounds_to_nearest_even_and_makes_denormals() {
+    let p = [vop1("v_cvt_f16_f32", 2, V + 1), sopp("s_endpgm", 0)];
+    let mut w = Wave::new(32);
+    // 1 + 2^-11 is halfway between 1.0 and the next half: even (1.0). 1 + 3 * 2^-11: up.
+    // 2^-20 is an f16 denormal (16 x 2^-24). 70000 overflows to infinity.
+    let xs = [1.0 + 2f32.powi(-11), 1.0 + 3.0 * 2f32.powi(-11), 2f32.powi(-20), 70000.0, -0.0];
+    for (l, x) in xs.iter().enumerate() {
+        (w.v[1][l], w.v[2][l]) = (x.to_bits(), 0xffff_ffff);
+    }
+    w.set_mask(EXEC, 0x1f);
+    let d = exec_prog(&p, w).wave;
+    assert_eq!((0..5).map(|l| d.v[2][l]).collect::<Vec<_>>(), [0x3c00, 0x3c02, 0x0010, 0x7c00, 0x8000]);
+}
+
+#[test]
+fn an_f16_convert_writes_the_high_word_through_sdwa() {
+    // v_cvt_f16_f32 v4 WORD_1 (DST_U preserve) <- v1 (DWORD)
+    let p = [vop1("v_cvt_f16_f32", 4, 249), 1 | 5 << 8 | 2 << 11 | 6 << 16 | 6 << 24, sopp("s_endpgm", 0)];
+    let mut w = Wave::new(32);
+    (w.v[1][0], w.v[4][0]) = (2.0f32.to_bits(), 0x1234_3c00);
+    w.set_mask(EXEC, 1);
+    assert_eq!(exec_prog(&p, w).wave.v[4][0], 0x4000_3c00, "2.0 in the high half, 1.0 kept below");
+}
