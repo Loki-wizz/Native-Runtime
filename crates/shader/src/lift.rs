@@ -128,6 +128,9 @@ enum Sym {
 }
 
 pub const DXC_ARGS: &[&str] = &["-Gis", "-denorm", "ftz", "-HV", "2021", "-O3"];
+/// The reference check's arguments on WARP: the same program, with the exact fused multiply-add
+/// (WARP does not fuse FMad; the card does, see the prelude's fmaf).
+pub const CHECK_ARGS: &[&str] = &["-Gis", "-denorm", "ftz", "-HV", "2021", "-O3", "-DEXACT_FMA"];
 
 struct Ctx {
     body: String,
@@ -225,6 +228,10 @@ struct Ctx {
     ngg: Option<crate::ngg::emit::State>,
     /// Lane G: the mesh stage's group-level state (`ngg::group`).
     gl: crate::ngg::group::Lift,
+    /// The program's stage slot.
+    stage: u32,
+    /// Tree mode: instructions whose lane-test copies t{at}_{reg} have been taken.
+    snapped: BTreeSet<usize>,
 }
 
 /// A scalar register is about to take a number: it stops being a symbol or a known constant.
@@ -679,6 +686,18 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             _ => return refuse(format!("{name}: DPP control {ctrl:#x}")),
         };
         let v0 = s[0].clone();
+        // A pixel program's quad_perm: the 2x2 pixel quad (lanes 0 top-left, 1 top-right,
+        // 2 bottom-left, 3 bottom-right on both machines) read with the PC's quad reads, exact.
+        // Every lane of the quad must be live: straight code only.
+        if c.stage == PIXEL && ctrl <= 0xff && c.cond.is_empty() && c.depth == 0 && c.lane_depth == 0 {
+            let sel: Vec<u32> = (0..4).map(|j| ctrl >> (2 * j) & 3).collect();
+            if sel.iter().all(|&x| x == sel[0]) {
+                writeln!(c.body, "    {{ uint dpp_ = QuadReadLaneAt({v0}, {}u);", sel[0]).unwrap();
+            } else {
+                writeln!(c.body, "    {{ uint q_[4] = {{ QuadReadLaneAt({v0}, 0u), QuadReadLaneAt({v0}, 1u), QuadReadLaneAt({v0}, 2u), QuadReadLaneAt({v0}, 3u) }}; uint dpp_ = q_[{ctrl}u >> ((WaveGetLaneIndex() & 3u) * 2u) & 3u];").unwrap();
+            }
+            s[0] = "dpp_".to_string();
+        } else {
         exchange(c, name, &v0, 16)?;
         let fetch = match &valid {
             Some(ok) => format!("({ok} ? lane_x[{from}] : 0u)"),
@@ -691,6 +710,7 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
                 return refuse(format!("{name}: DPP leaves v{dst} unwritten out of the row, and it has no value"));
             }
             dpp_keep = Some(ok);
+        }
         }
     }
     if sdwa {
@@ -804,16 +824,16 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             }
             fres(format!("(float)({} * {}) + asfloat(v{dst})", a(0), a(1)), omod, clamp)
         }
-        // Fused: mad() (DXIL FMad, the PC multiply-add).
-        "v_fma_f32" => fres(format!("mad({}, {}, {})", a(0), a(1), a(2)), omod, clamp),
+        // Fused: fmaf (the prelude: mad() on the card, the exact emulation in the WARP check).
+        "v_fma_f32" => fres(format!("fmaf({}, {}, {})", a(0), a(1), a(2)), omod, clamp),
         "v_fmac_f32" => {
             if dst > 255 || !c.written_v.contains(&dst) {
                 return refuse(format!("reads input register v{dst}"));
             }
-            fres(format!("mad({}, {}, asfloat(v{dst}))", a(0), a(1)), omod, clamp)
+            fres(format!("fmaf({}, {}, asfloat(v{dst}))", a(0), a(1)), omod, clamp)
         }
-        "v_fmamk_f32" => fres(format!("mad({}, {}, {})", a(0), lit(), a(1)), 0, false),
-        "v_fmaak_f32" => fres(format!("mad({}, {}, {})", a(0), a(1), lit()), 0, false),
+        "v_fmamk_f32" => fres(format!("fmaf({}, {}, {})", a(0), lit(), a(1)), 0, false),
+        "v_fmaak_f32" => fres(format!("fmaf({}, {}, {})", a(0), a(1), lit()), 0, false),
         "v_madmk_f32" => fres(format!("(float)({} * {}) + {}", a(0), lit(), a(1)), 0, false),
         "v_madak_f32" => fres(format!("(float)({} * {}) + {}", a(0), a(1), lit()), 0, false),
         "v_min_f32" => fres(format!("min({}, {})", a(0), a(1)), omod, clamp),
@@ -1668,7 +1688,7 @@ fn fma_mix(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         let v = if abs >> k & 1 == 1 { format!("abs({v})") } else { v };
         a.push(if neg >> k & 1 == 1 { format!("(-{v})") } else { v });
     }
-    let f = format!("mad({}, {}, {})", a[0], a[1], a[2]);
+    let f = format!("fmaf({}, {}, {})", a[0], a[1], a[2]);
     let f = if clamp { format!("saturate({f})") } else { f };
     // The f16 forms are one fused operation into f16 (one rounding), not f32 then f16.
     // ponytail: clamp on the f16 forms clamps the f16 result (saturate of its f32 value).
@@ -2120,7 +2140,7 @@ fn interp_f16(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let e = match name {
         "v_interp_p1ll_f16" => {
             c.half.remove(&dst);
-            format!("asuint(mad({}, asfloat({w}), {}))", diff(1), h(0))
+            format!("asuint(fmaf({}, asfloat({w}), {}))", diff(1), h(0))
         }
         _ => {
             let r = format!("amd_fma_f16({}, asfloat({w}), asfloat({}))", diff(2), c.src(s2, None)?);
@@ -2234,6 +2254,23 @@ uint f16rne(uint x) {\n\
 uint bfe_u(uint x, uint off, uint width) { if (width == 0u) return 0u; uint v = x >> off; return width >= 32u ? v : v & ((1u << width) - 1u); }\n\
 uint bfe_i(uint x, uint off, uint width) { if (width == 0u) return 0u; if (width >= 32u) return asuint(asint(x) >> off); uint v = bfe_u(x, off, width); uint s = 32u - width; return asuint(asint(v << s) >> s); }\n\
 float ftz(float x) { return abs(x) < 1.17549435e-38f ? asfloat(asuint(x) & 0x80000000u) : x; }\n\
+// V_FMA_F32: one rounding. On the card mad() (DXIL FMad, fused by the driver: proven by the
+// reference check run on the card, REF_CARD=1). WARP does not fuse FMad, so the WARP check
+// compiles with -DEXACT_FMA: the product exact in double; when the double sum lands on a float
+// tie that the exact sum is not on (its TwoSum error is not 0), it is moved one double ulp
+// toward the exact value before the float rounding (fp32 denormals flushed in and out).\n\
+#ifdef EXACT_FMA\n\
+float fmaf(float a, float b, float c) {\n\
+    a = ftz(a); b = ftz(b); c = ftz(c);\n\
+    double p = (double)a * (double)b, dc = (double)c, sm = p + dc, bb = sm - p;\n\
+    double e = (p - (sm - bb)) + (dc - bb);\n\
+    uint lo, hi; asuint(sm, lo, hi);\n\
+    if (e != 0.0 && (lo & 0x1fffffffu) == 0x10000000u) { lo = ((e > 0.0) == (sm > 0.0)) ? lo + 1u : lo - 1u; sm = asdouble(lo, hi); }\n\
+    return ftz((float)sm);\n\
+}\n\
+#else\n\
+#define fmaf(a, b, c) mad(a, b, c)\n\
+#endif\n\
 // V_FMA_MIXLO/HI_F16: the exact a * b + c rounded once to f16. The double sum and its TwoSum
 // error give the exact value; rounding it toward zero to f32 and setting the last bit when inexact
 // (round to odd, 24 bits >= 11 + 2) makes the f16 rounding the single one.\n\
@@ -2502,7 +2539,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
         sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), views: Vec::new(), view_list: Vec::new(), vslots: BTreeSet::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
-        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: None, iid: false, bary: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), w64: false, cur: 0, off: 0, low_ok: false, errs: Vec::new(), dead: BTreeSet::new(), ngg: None, gl: Default::default() };
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: None, iid: false, bary: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), w64: false, cur: 0, off: 0, low_ok: false, errs: Vec::new(), dead: BTreeSet::new(), stage: p.stage, snapped: BTreeSet::new(), ngg: None, gl: Default::default() };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
@@ -3141,10 +3178,22 @@ fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], frames: &mu
                             let b = mask_bit(c, r)?;
                             writeln!(c.body, "    t{k}_{r} = {b};").unwrap();
                         }
+                        c.snapped.insert(k);
                     }
                 }
             }
             Node::If { test, then, els } => {
+                // A test taken at the branch itself (the branch is not in a Code node): the
+                // registers are as the branch saw them right here, so the copy is taken now.
+                if let Test::Lane(k) | Test::Wave(k) = test {
+                    if !c.snapped.contains(&k.at) {
+                        if ops::branch(&code[k.at]).is_none() {
+                            return refuse(format!("a lane test reads the state after instruction {} before it runs", k.at));
+                        }
+                        let b = mask_bit(c, k.reg)?;
+                        writeln!(c.body, "    t{}_{} = {b};", k.at, k.reg).unwrap();
+                    }
+                }
                 let e = match test {
                     Test::Lane(k) => format!("t{}_{}", k.at, k.reg),
                     Test::Uniform(k) => {
@@ -3646,6 +3695,56 @@ mod tests {
         let View { name: _, ty: _, table: _, index: _ } = View { name: String::new(), ty: String::new(), table: 0, index: 0 };
     }
 
+    // fmaf's exact steps (EXACT_FMA), in Rust: equal to a fused f32 multiply-add (normal range; the HLSL also
+    // flushes denormals). Ties are made likely by products with few significant bits.
+    #[test]
+    fn exact_fma_algorithm_rounds_once() {
+        thread_local!(static NUDGES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        fn fma(a: f32, b: f32, c: f32) -> f32 {
+            let (p, dc) = (a as f64 * b as f64, c as f64);
+            let mut s = p + dc;
+            let bb = s - p;
+            let e = (p - (s - bb)) + (dc - bb);
+            let bits = s.to_bits();
+            if e != 0.0 && bits & 0x1fff_ffff == 0x1000_0000 {
+                NUDGES.with(|n| n.set(n.get() + 1));
+                s = f64::from_bits(if (e > 0.0) == (s > 0.0) { bits + 1 } else { bits - 1 });
+            }
+            s as f32
+        }
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for k in 0..2_000_000u32 {
+            let r = next();
+            let m = |v: u64, e: i32| f32::from_bits(((v as u32) & 0x807f_0000) | (((127 + e) as u32) << 23));
+            let (a, b) = (m(r, (r >> 40) as i32 % 8), m(r >> 20, (r >> 48) as i32 % 8));
+            let c = if k % 2 == 0 { -(a * b) + m(r >> 8, -30 + (r >> 56) as i32 % 8) } else { f32::from_bits(next() as u32 & 0xbfff_ffff) };
+            if !c.is_finite() {
+                continue;
+            }
+            let (got, want) = (fma(a, b, c), a.mul_add(b, c));
+            assert!(got.to_bits() == want.to_bits() || (got == 0.0 && want == 0.0), "{a:e} * {b:e} + {c:e}: {got:e} vs {want:e}");
+        }
+        // Double-rounding cases: c with an odd mantissa, a * b = half an ulp of c times
+        // (1 - 2^-2m), so the exact sum is just inside the tie and the double sum is the tie.
+        for k in 0..200_000u32 {
+            let r = next();
+            let c = f32::from_bits((r as u32 & 0x807f_ffff) | 1 | (((100 + (r >> 32) as u32 % 50) as u32) << 23));
+            let m = 15 + (r >> 40) as i32 % 9;
+            let half = f32::from_bits(c.to_bits() & 0xff80_0000) * f32::EPSILON / 2.0;
+            let (a, b) = (half.abs() * (1.0 + (2.0f32).powi(-m)), (1.0 - (2.0f32).powi(-m)) * if k % 2 == 0 { 1.0 } else { -1.0 });
+            let (got, want) = (fma(a, b, c), a.mul_add(b, c));
+            assert_eq!(got.to_bits(), want.to_bits(), "{a:e} * {b:e} + {c:e}");
+        }
+        // The tie correction must have been exercised (without it those cases round twice).
+        assert!(NUDGES.with(|n| n.get()) > 100, "nudges {}", NUDGES.with(|n| n.get()));
+    }
+
     // f16rne's steps, in Rust, against the nearest f16 found by search (ties to even mantissa),
     // over random f32 bit patterns and every f16 value and midpoint.
     #[test]
@@ -3856,17 +3955,29 @@ mod tests {
         crate::dxc::Dxc::new().unwrap().compile(&l.hlsl, l.profile, DXC_ARGS).unwrap();
     }
 
+    // Pixel quad_perm: v_mov_b32 v1, 1.0 ; v_subrev_f32 v2, v1 (DPP quad_perm 0x55: every lane
+    // reads quad lane 1), v1 ; exp mrt0 v2 ; s_endpgm. The quad read, compiled by DXC.
+    #[test]
+    fn pixel_quad_perm_is_a_quad_read() {
+        let p = prog(PIXEL, &[0x7e02_02f2, 0x0a04_02fa, 0xff00_5501, 0xf800_0801, 0x8080_8002, 0xbf81_0000, isa::S_CODE_END]);
+        let l = lift("t", &p).unwrap();
+        assert!(l.hlsl.contains("QuadReadLaneAt(v1, 1u)"), "{}", l.hlsl);
+        crate::dxc::Dxc::new().unwrap().compile(&l.hlsl, l.profile, DXC_ARGS).unwrap();
+    }
+
     // A fused multiply-add is one FMad in DXIL (the PC multiply-add), with no double arithmetic.
     #[test]
     fn fma_is_one_fmad_in_dxil() {
         // v_fma_f32 v4, v1, v2, v3 (VOP3 0x14b) in place of the v_mad_f32 above.
         let p = prog(PIXEL, &[0x7e02_02f0, 0x7e04_02f4, 0x7e06_02f7, 0xd54b_0004, 0x040e_0501, 0xf800_0801, 0x8080_8004, 0xbf81_0000, isa::S_CODE_END]);
         let l = lift("t", &p).unwrap();
-        assert!(l.hlsl.contains("mad("), "{}", l.hlsl);
+        assert!(l.hlsl.contains("fmaf("), "{}", l.hlsl);
         let d = crate::dxc::Dxc::new().unwrap();
         let h = l.hlsl.replace("v1 = 0x3f000000u;", "v1 = WaveReadLaneFirst(0x3f000000u);").replace("v2 = 0x40000000u;", "v2 = WaveReadLaneFirst(0x40000000u);").replace("v3 = 0xc0800000u;", "v3 = WaveReadLaneFirst(0xc0800000u);");
         let dis = d.disassemble(&d.compile(&h, l.profile, DXC_ARGS).unwrap()).unwrap();
         assert!(dis.contains("FMad"), "{dis}");
         assert!(!dis.contains("double") && !dis.contains(" fmul "), "{dis}");
+        let dis = d.disassemble(&d.compile(&h, l.profile, CHECK_ARGS).unwrap()).unwrap();
+        assert!(dis.contains("double") && !dis.contains("FMad"), "{dis}");
     }
 }
