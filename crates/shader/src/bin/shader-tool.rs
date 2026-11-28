@@ -670,6 +670,11 @@ fn lift(out: &str) -> Result<(), String> {
         };
         progs.retain(|(k, _)| keys.contains(k));
     }
+    // LIFT_STAGE=n: lift one stage only; the sheet goes to lift-s<n>.tsv so lift.tsv stays whole.
+    let stage_only: Option<u32> = std::env::var("LIFT_STAGE").ok().and_then(|s| s.parse().ok());
+    if let Some(s) = stage_only {
+        progs.retain(|(_, p)| p.stage == s);
+    }
     let dir = host::paths::cache_dir().join("shader");
     // Each program's root signature and packed input signature, from its container (joined
     // by layout hash).
@@ -768,7 +773,7 @@ fn lift(out: &str) -> Result<(), String> {
     for (k, r) in &results {
         per.push_str(&rows(&progs[*k].0, progs[*k].1.stage, r));
     }
-    std::fs::write(dir.join("lift.tsv"), per).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join(stage_only.map_or("lift.tsv".to_string(), |s| format!("lift-s{s}.tsv"))), per).map_err(|e| e.to_string())?;
     // Runtime lookup check: a lifted program's own container must lead back to it.
     let (mut back, mut other, mut none) = (0, 0, 0);
     for (k, r) in &results {
