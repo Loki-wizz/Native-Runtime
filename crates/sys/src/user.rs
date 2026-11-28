@@ -129,35 +129,6 @@ pub(crate) unsafe extern "system" fn token_result(_this: usize, block: *mut Bloc
     asyncs::get_result(0, block, &TOKEN as *const u8 as *const c_void, size, buf, used)
 }
 
-/// The one user's gamertag: a PC has no gamertag service, so the user is "Player" with no
-/// modern suffix.
-const GAMERTAG: &str = "Player";
-const E_NOT_SUFFICIENT_BUFFER: i32 = 0x8007_007Au32 as i32;
-// XUserGetGamertag(user, component, buffer size, buffer, out used): the game asks through
-// runtime interface cef4fac0 slot 3 (exe: SYSTEM-SLOTS, argument shapes (user, 0, 0x15,
-// buffer, null)). Components: 0 classic, 1 modern, 2 modern suffix, 3 unique modern; the
-// text is UTF-8 with its terminator, `used` (optional) counts the terminator.
-pub(crate) unsafe extern "system" fn gamertag(_this: usize, _u: usize, component: u32, size: usize, buf: *mut u8, used: *mut usize) -> i32 {
-    let text = match component {
-        0 | 1 | 3 => GAMERTAG,
-        2 => "",
-        _ => return E_INVALIDARG,
-    };
-    let n = text.len() + 1;
-    if !used.is_null() {
-        used.write(n);
-    }
-    if buf.is_null() {
-        return E_INVALIDARG;
-    }
-    if size < n {
-        return E_NOT_SUFFICIENT_BUFFER;
-    }
-    std::ptr::copy_nonoverlapping(text.as_ptr(), buf, text.len());
-    buf.add(text.len()).write(0);
-    S_OK
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,20 +148,6 @@ mod tests {
             assert_eq!(find_by_id(0, id + 1, &mut again), USER_NOT_FOUND);
             assert_eq!(token_async(0, u, 0, 0, 0, 0, 0, 0, 0, b), S_OK);
             assert_eq!(token_size(0, b, &mut id as *mut u64 as *mut usize), FAILED_TO_GET_TOKEN);
-        }
-    }
-
-    #[test]
-    fn the_gamertag_is_given_by_component_with_its_terminator() {
-        unsafe {
-            let (mut b, mut used) = ([0xffu8; 0x15], 0);
-            assert_eq!(gamertag(0, user(), 0, b.len(), b.as_mut_ptr(), std::ptr::null_mut()), S_OK);
-            assert_eq!(&b[..7], b"Player ");
-            assert_eq!(gamertag(0, user(), 2, b.len(), b.as_mut_ptr(), &mut used), S_OK);
-            assert_eq!((b[0], used), (0, 1));
-            assert_eq!(gamertag(0, user(), 3, 4, b.as_mut_ptr(), &mut used), E_NOT_SUFFICIENT_BUFFER);
-            assert_eq!(used, 7);
-            assert_eq!(gamertag(0, user(), 9, b.len(), b.as_mut_ptr(), &mut used), E_INVALIDARG);
         }
     }
 }
