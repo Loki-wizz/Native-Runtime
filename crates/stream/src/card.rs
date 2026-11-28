@@ -118,6 +118,17 @@ struct TexRange {
 // used under the pool's lock.
 unsafe impl Send for D3dCard {}
 
+/// Only stream still holds `r` (gfx released the game's object): its reference count, read as
+/// an AddRef answers it, is ours plus the one just taken.
+fn only_ours(r: &ID3D12Resource) -> bool {
+    unsafe {
+        let raw = r.as_raw();
+        let n = (Interface::vtable(r).base__.base__.base__.base__.AddRef)(raw);
+        (Interface::vtable(r).base__.base__.base__.base__.Release)(raw);
+        n <= 2
+    }
+}
+
 /// Every byte of `[va, va+len)` is committed and readable by the processor.
 fn readable(va: u64, len: u64) -> bool {
     use windows::Win32::System::Memory::*;
@@ -614,11 +625,6 @@ impl D3dCard {
         if self.mapped.get(&va).is_some_and(|m| m.res == *res) {
             return;
         }
-        if !mem::home(va).is_some_and(|h| h.offset == 0 && h.resource == *res) {
-            host::log!("stream: mapped texture at {va:#x} is not its address's home");
-            host::stub!("stream: a mapped texture that is not its address's home (not converted)");
-            return;
-        }
         let layout = if d.Layout.0 == 0 { 0x105 } else { d.Layout.0 as u32 };
         let mips = unsafe { res.GetDesc() }.MipLevels;
         let Some(shape) = layout::Shape::of(d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize.max(1), mips, d.Format.0 as u32, layout, d.SampleDesc.Count) else {
@@ -631,8 +637,9 @@ impl D3dCard {
     }
 
     /// Once a frame, and at an unmap for that texture (`only`): each mapped texture whose bytes
-    /// changed since its last conversion is converted again; one released (its address's home
-    /// no longer its resource) is dropped.
+    /// changed since its last conversion is converted again; one gfx released (stream holds its
+    /// last reference) is dropped. A texture is known by its own resource, wherever gfx placed it
+    /// (its own home, or inside a larger piece such as the graphics heap).
     // ponytail: a whole compare of each mapped texture a frame (Bink's planes: a few MB), and
     // converted after the present, so a plane drawn in the frame it was decoded shows a frame
     // late; convert at BinkDoFrameAsyncWait's return (X-481) if the video shows it.
@@ -640,7 +647,7 @@ impl D3dCard {
         let vas: Vec<u64> = self.mapped.keys().copied().filter(|&va| only.is_none_or(|o| o == va)).collect();
         for va in vas {
             let m = &self.mapped[&va];
-            if !mem::home(va).is_some_and(|h| h.offset == 0 && h.resource == m.res) {
+            if only_ours(&m.res) {
                 MAPPED_GONE.hit();
                 self.mapped.remove(&va);
                 continue;
@@ -1028,9 +1035,7 @@ mod tests {
                 lin
             }).collect()
         };
-        card.texture_mapped(va, va, &res, &d);
-        assert!(card.mapped.is_empty(), "not its address's home: not taken");
-        mem::set_home(va as usize, shape.slice, &res, 0);
+        // gfx holds the game's object (here `res` itself); placed anywhere, not only as a home.
         card.texture_mapped(va, va, &res, &d);
         let lin = fill(mapped, 1);
         let frames = MAPPED_FRAMES.get();
@@ -1044,9 +1049,9 @@ mod tests {
         let lin = fill(mapped, 77);
         card.mapped_frame(None);
         assert!(read_back(&mut card, &res, &pdesc, 3) == lin, "written again after the map: converted again");
-        mem::clear_home(va as usize, shape.slice);
+        drop(res);
         card.mapped_frame(None);
-        assert!(card.mapped.is_empty(), "released: dropped");
+        assert!(card.mapped.is_empty(), "released by gfx: dropped");
     }
 
     #[test]
