@@ -216,7 +216,7 @@ pub(crate) fn program(container: &[u8]) -> Result<Program, String> {
     };
     // Not in the offline cache: translated here, on a pipeline worker, and written into it.
     let (dxil, bind) = match (dxil, bind) {
-        (None, _) | (_, None) if crate::later::on_worker() && translate_here(container, &key) => {
+        (None, _) | (_, None) if crate::later::on_worker() && !pair_forms_only(&key) && translate_here(container, &key) => {
             (std::fs::read(dir.join(format!("{key}.dxil"))).ok().map(Into::into), cached_bind())
         }
         x => x,
@@ -230,6 +230,7 @@ pub(crate) fn program(container: &[u8]) -> Result<Program, String> {
                 Err(format!("engine program {key}: its binding refused: {e}"))
             }
         },
+        _ if pair_forms_only(&key) => Err(format!("mesh program {key} has pair or packed forms only (index: {})", result(&key).unwrap_or_default())),
         _ => {
             ENGINE_MISSING.hit();
             // Its bytes for the next offline build (lane D): run/native-extra/containers/<digest>.dxbc,
@@ -314,6 +315,13 @@ fn pair(m: &str, p: &str) -> Option<(Result<Program, String>, Option<Result<Prog
     let ms = files(base.join(format!("{m}.{p}.ms")), m)?;
     Some((ms, files(base.join(format!("{m}.{p}.ps")), p)))
 }
+
+/// Whether the index gives a program only as lane G's pairs or packed form (no plain one).
+fn pair_forms_only(key: &str) -> bool {
+    result(key).is_some_and(|r| r.starts_with("pairs") || r == "packed")
+}
+
+static NO_PAIR: host::Counter = host::Counter::new("gfx: pipelines whose pairs-only mesh program has no pair for their pixel program (refused: a miss to report)");
 
 /// The index's result column by key (`ok`, `pairs N`, `packed`, ...).
 fn result(key: &str) -> Option<String> {
@@ -596,7 +604,22 @@ pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'stati
     let mut pair_ps = None;
     for &(off, stage, c) in stages {
         let key = shader::overrides::digest(c);
-        let p = match program(c) {
+        // A mesh program the index gives only in pairs (lane G's `pairs N`): straight to its pair
+        // for this pixel program (it has no plain form to look for first).
+        let pairs_only = off == 0x10 && key.as_deref().and_then(result).is_some_and(|r| r.starts_with("pairs"));
+        let p = match (pairs_only, key.as_deref(), pixel.as_deref()) {
+            (true, Some(m), Some(px)) => match pair(m, px) {
+                Some((ms, ps)) => {
+                    PAIRS_USED.hit();
+                    pair_ps = ps;
+                    ms.map_err(|e| format!("{stage}: {e}"))?
+                }
+                None => {
+                    NO_PAIR.hit();
+                    return Err(format!("{stage}: no mesh pair of program {m} for pixel program {px} (a miss to report)"));
+                }
+            },
+            _ => match program(c) {
             Ok(p) => {
                 // Lane G: a mesh program packed for no pixel program (none in the store draws it).
                 if off == 0x10 && pixel.is_some() && key.as_deref().and_then(result).as_deref() == Some("packed") {
@@ -616,6 +639,7 @@ pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'stati
                     None => return Err(format!("{stage}: {e} (and no mesh pair with pixel program {px})")),
                 },
                 _ => return Err(format!("{stage}: {e}")),
+            },
             },
         };
         // The program's form must be its place's: a vertex one at a vertex subobject (1), a mesh
