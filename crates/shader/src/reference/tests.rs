@@ -157,9 +157,16 @@ fn scalar_loads_read_through_a_pointer_and_a_buffer_descriptor() {
     let d = run(&code, w.clone(), &mem, 100).unwrap();
     assert_eq!(&d.wave.s[4..8], &vsharp);
     assert_eq!((d.wave.s[8], d.wave.s[9]), (0xc003, 0xc004), "base 0x2_0000_2000 + 0x8 + 4");
-    // Past num_records (0x40 bytes) is refused, not read as zero.
-    w.s[10] = 0x3c;
-    assert!(run(&code, w, &mem, 100).err().unwrap().contains("past num_records"));
+    // Guide 7.5: dwords past num_records (0x40 bytes) are not read; they give 0 (inferred).
+    w.s[10] = 0x34;
+    let d = run(&code, w.clone(), &mem, 100).unwrap();
+    assert_eq!((d.wave.s[8], d.wave.s[9]), (0xc00f, 0), "0x3c is the last dword in range");
+    // A zero (unbound) V# from the table: num_records 0, every dword 0.
+    let mut zero = Memory::default();
+    zero.map(0x1_0000_0100, vec![0; 0x20]);
+    w.s[8] = 0xdead;
+    let d = run(&code, w, &zero, 100).unwrap();
+    assert_eq!((d.wave.s[8], d.wave.s[9]), (0, 0));
 }
 
 #[test]

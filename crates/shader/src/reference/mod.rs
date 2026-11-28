@@ -872,15 +872,18 @@ fn smem(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
         let base = d0 | (d1 & 0xffff) << 32;
         let (stride, records) = (d1 >> 16, d2);
         let off = imm as u64 + soff;
-        // ponytail: the guide's bounds rule for scalar buffer reads (m_size) is not explicit;
-        // a read past num_records bytes is refused until a program shows what it expects.
-        if stride == 0 && off + 4 * n as u64 > records {
-            return refuse(format!("buffer read at {off:#x} + {} past num_records {records:#x}", 4 * n));
-        }
         if stride != 0 {
             return refuse("buffer read with a nonzero stride (bounds rule not stated)");
         }
-        (base + off) & !3
+        // Guide 7.5: "If the memory address is out-of-range (clamped), the operation is not
+        // performed for any Dwords that are out-of-range." inferred: such a dword reads 0 (D3D's
+        // rule for an out-of-bounds buffer read, the HLSL side's); num_records counts bytes.
+        let at = (base + off) & !3;
+        for k in 0..n {
+            let v = if (off & !3) + 4 * k as u64 + 4 > records { 0 } else { mem.dword(at + 4 * k as u64)? };
+            sdst(w, sdata + k, v)?;
+        }
+        return Ok(());
     } else {
         let base = w.s[sbase as usize] as u64 | (w.s[sbase as usize + 1] as u64) << 32;
         (base as i64 + imm) as u64 + soff & !3
