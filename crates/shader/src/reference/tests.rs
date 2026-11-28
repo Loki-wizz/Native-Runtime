@@ -756,3 +756,13 @@ fn f32_to_f16_rounds_to_nearest_even_and_makes_denormals() {
     let d = exec_prog(&p, w).wave;
     assert_eq!((0..5).map(|l| d.v[2][l]).collect::<Vec<_>>(), [0x3c00, 0x3c02, 0x0010, 0x7c00, 0x8000]);
 }
+
+#[test]
+fn an_f16_convert_writes_the_high_word_through_sdwa() {
+    // v_cvt_f16_f32 v4 WORD_1 (DST_U preserve) <- v1 (DWORD)
+    let p = [vop1("v_cvt_f16_f32", 4, 249), 1 | 5 << 8 | 2 << 11 | 6 << 16 | 6 << 24, sopp("s_endpgm", 0)];
+    let mut w = Wave::new(32);
+    (w.v[1][0], w.v[4][0]) = (2.0f32.to_bits(), 0x1234_3c00);
+    w.set_mask(EXEC, 1);
+    assert_eq!(exec_prog(&p, w).wave.v[4][0], 0x4000_3c00, "2.0 in the high half, 1.0 kept below");
+}
