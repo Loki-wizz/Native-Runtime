@@ -611,7 +611,23 @@ static EXPORTS: [host::Export; 15] = [
 /// The console-only imports this crate answers (the 13 of xmem.dll), and its patch sites, for
 /// the binder in `host`.
 pub fn exports() -> host::Exports {
+    host::set_describer(describe);
     &EXPORTS
+}
+
+/// What mem knows of `va`, for host's diag probes: its region, the page shown there, and in the
+/// shared streaming window the tile's book (views mapping it, the page they map).
+fn describe(va: usize) -> String {
+    let region = region_at(va).map_or("in no region of ours".to_string(), |r| format!("{} at {:#x} ({} KiB, {:?})", r.what, r.base, r.size >> 10, r.home));
+    let page = page_at(va).map_or("no page mapped".to_string(), |(sec, off)| {
+        let pool = streaming::pool_windows().filter(|w| w.section == sec).map_or(String::new(), |_| format!(", pool page {}", off / PAGE as u64));
+        format!("section {sec} offset {off:#x}{pool}")
+    });
+    let tile = streaming::shared_book(va).map_or(String::new(), |(t, b)| match b {
+        Some((views, p)) => format!("; shared window tile {t}: views {views:#b}, book page {p:#x}"),
+        None => format!("; shared window tile {t}: no book entry"),
+    });
+    format!("{region}; {page}{tile}")
 }
 
 // ---- for host, gfx and stream ----

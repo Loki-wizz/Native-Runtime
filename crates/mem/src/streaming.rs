@@ -268,3 +268,10 @@ pub(crate) fn tell(told: Vec<Told>) {
         }
     }
 }
+
+/// The shared window's book for the tile holding `va`: (tile, views bits, page), if `va` is in it.
+pub(crate) fn shared_book(va: usize) -> Option<(u32, Option<(u8, u64)>)> {
+    let w = pool_windows().filter(|w| w.cpu == w.gpu && va >= w.cpu && va < w.cpu + w.window)?;
+    let tile = ((va - w.cpu) / PAGE) as u32;
+    Some((tile, SHARED.lock().unwrap().as_ref().and_then(|m| m.get(&tile).copied())))
+}
