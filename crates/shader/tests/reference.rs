@@ -1330,9 +1330,9 @@ fn lifted_pairs_agree_with_the_reference_executor() {
         eprintln!("  not checked, {w}: {n}");
     }
     let bad = without_known(bad, None);
-    eprintln!("pairs check: {}", if bad.is_empty() && checked >= 460 { "PASS" } else { "FAIL" });
+    eprintln!("pairs check: {}", if bad.is_empty() && checked >= 466 { "PASS" } else { "FAIL" });
     assert!(bad.is_empty(), "{bad:#?}");
-    floor("pairs", checked, 460, &unchecked);
+    floor("pairs", checked, 466, &unchecked);
 }
 
 /// Plan 7: every lifted program on WARP against the reference executor. A program the check
@@ -1452,11 +1452,11 @@ fn lifted_programs_agree_with_the_reference_executor() {
         }
     }
     let bad = without_known(bad, Some(&checked_keys));
-    eprintln!("program check: {}", if bad.is_empty() && checked >= 897 && checked_vs >= 450 { "PASS" } else { "FAIL" });
+    eprintln!("program check: {}", if bad.is_empty() && checked >= 910 && checked_vs >= 451 { "PASS" } else { "FAIL" });
     assert!(bad.is_empty(), "{bad:#?}");
     // A floor, so "unchecked" can never quietly swallow the programs that were checked before.
-    floor("pixel programs", checked, 897, &unchecked);
-    floor("vertex programs", checked_vs, 450, &unchecked);
+    floor("pixel programs", checked, 910, &unchecked);
+    floor("vertex programs", checked_vs, 451, &unchecked);
 }
 
 /// REF_CARD=1: run on the card instead of WARP (only the orchestrator runs this).
