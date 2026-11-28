@@ -2601,7 +2601,8 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64, access: mem::Access) -> AtHome {
     }
     if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         tell_gpu_use(GpuUse::Buffer { va: addr, len: r.Width });
-        return match mem::home_for(addr, access) {
+        // The home holding the whole buffer first (a smaller resource's home may sit at its start).
+        return match mem::home_covering(addr, r.Width, access).or_else(|| mem::home_for(addr, access)) {
             Some(h) => AtHome::Buffer(h),
             None => {
                 host::log!("gfx: a view at {addr:#x} ({} bytes) has no home", r.Width);
@@ -3496,6 +3497,13 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             None => match mem::home(va) {
             // A buffer inside one home: that home's buffer from the address's offset.
             Some(h) if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && h.contiguous >= d.Width => {
+                real = h.resource.clone().into_raw();
+                parts = Some(vec![Part { offset: 0, len: d.Width, res: h.resource, res_off: h.offset, card: false }]);
+                S_OK
+            }
+            // A buffer with a smaller resource's home at its start (one allocation on the console):
+            // the home holding all of it.
+            Some(_) if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && let Some(h) = mem::home_covering(va, d.Width, mem::Access::Unknown) => {
                 real = h.resource.clone().into_raw();
                 parts = Some(vec![Part { offset: 0, len: d.Width, res: h.resource, res_off: h.offset, card: false }]);
                 S_OK

@@ -289,6 +289,11 @@ fn find(va: usize, access: Access) -> Option<GpuHome> {
         }
         return Some(e.at(*b, va));
     }
+    region_home(va, access)
+}
+
+/// The slow form's home of `va`: its region's PC memory opened as a heap.
+fn region_home(va: usize, access: Access) -> Option<GpuHome> {
     let region = crate::region_at(va)?;
     // A commit only the card uses: its home is the card resource made over it, none before.
     if crate::resources::card_only(region.what) {
@@ -314,6 +319,29 @@ fn find(va: usize, access: Access) -> Option<GpuHome> {
             Some(at(&r, off, left as u64))
         }
     }
+}
+
+static COVERING_OVER_INNER: host::Counter = host::Counter::new("mem: homes covering a whole range past the inner home at its start (the region's or an enclosing one; console practice: a small resource inside a bigger buffer)");
+
+/// The home holding all of `[game, game+len)` as one buffer: the innermost home at `game` when its
+/// contiguous run covers `len`, else an enclosing home covering the range, else the region's own
+/// heap when it does. A buffer the game places over a range with a smaller resource's home at its
+/// start (one allocation on the console) is one real resource this way, not parts. One lock at a
+/// time (INNER, then OUTER, then the state's in `region_home`).
+pub fn home_covering(game: u64, len: u64, access: Access) -> Option<GpuHome> {
+    let va = game as usize;
+    let inner = INNER.read().unwrap().range(..=va).next_back().filter(|(b, e)| va < *b + e.len).map(|(&b, e)| e.at(b, va));
+    if let Some(h) = &inner {
+        if h.contiguous >= len {
+            return inner;
+        }
+    }
+    let outer = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va as u64 + len <= (b + e.len) as u64).map(|(b, e)| e.at(*b, va));
+    let found = outer.or_else(|| region_home(va, access).filter(|h| h.contiguous >= len));
+    if found.is_some() && inner.is_some() {
+        COVERING_OVER_INNER.hit();
+    }
+    found
 }
 
 /// Homes made over `[va, va+len)`: registered ones overlapping it, and sections opened for the
