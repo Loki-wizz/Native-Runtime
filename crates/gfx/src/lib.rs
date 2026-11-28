@@ -41,7 +41,7 @@ mod stamps;
 mod textures;
 mod twin;
 mod uses;
-pub use textures::{castable_formats, on_processor_textures, on_texture_read_back};
+pub use textures::{castable_formats, on_processor_textures, on_texture_read_back, on_texture_write_back};
 mod views;
 pub use roots::CONSTANT_SPACE;
 pub use views::{copy_descriptor, host_slot_of, set_view_ring, FACT_WORDS, REMAINDER_SPACE};
@@ -457,6 +457,16 @@ pub(crate) fn debug_first() {
                     if let Some(d) = debug {
                         host::log!("gfx: device step: enable debug layer ...");
                         d.EnableDebugLayer();
+                        // VICTORY_D3D_GBV=1: Direct3D's GPU-based validation. It instruments every
+                        // shader and names, with the draw, a descriptor that is uninitialised, of the
+                        // wrong kind, past the heap, or a resource in the wrong state: the faults that
+                        // otherwise only show as a hung card (gate5o to gate5v). Slow; diagnosis only.
+                        if std::env::var("VICTORY_D3D_GBV").as_deref() == Ok("1") {
+                            if let Ok(d1) = d.cast::<ID3D12Debug1>() {
+                                d1.SetEnableGPUBasedValidation(true);
+                                host::log!("gfx: device step: GPU-based validation on (VICTORY_D3D_GBV=1)");
+                            }
+                        }
                         host::log!("gfx: device step: enable debug layer done");
                         DEBUG_LAYER.store(true, Relaxed);
                     }
@@ -4788,6 +4798,10 @@ unsafe extern "system" fn fence_value_cell(this: *mut c_void) -> *mut u64 {
                     // message came with it), so say which it is: a removal, with the reason, or
                     // a signal of all ones (reason Ok).
                     host::log!("gfx: a fence the game reads (slot 12) completed at all ones: device removal reason {:?}", device().map(|d| unsafe { d.GetDeviceRemovedReason() }));
+                    // A removal the debug layer did not announce (gate5p: DEVICE_HUNG at the first world
+                    // frame): the card's own record of what it was executing, once.
+                    static REPORTED: std::sync::Once = std::sync::Once::new();
+                    REPORTED.call_once(removal_report);
                     // ponytail: removal ends the watch; the game reads -1 and takes its removal path.
                     return;
                 }
@@ -5498,10 +5512,48 @@ unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, 
     if engine::on() {
         engine_apply(this, false);
     }
+    if left_out(this) {
+        return;
+    }
+    // gate5q: the card hung in the first DispatchMesh of a depth pass; which pipeline and counts.
+    {
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, Relaxed) < 3000 {
+            let p = pre(this).pipeline.load(Relaxed);
+            host::log!("gfx: mesh dispatch {x}x{y}x{z} on list {this:p}: game pipeline {}", if p.is_null() { 0 } else { pre(p).number.load(Relaxed) });
+        }
+    }
     unsafe {
         let (v, r) = pc::<ID3D12GraphicsCommandList6>(this);
         (v.DispatchMesh)(r, x, y, z)
     }
+}
+
+/// DIAGNOSTIC ONLY, off unless VICTORY_LEAVE_OUT=<container digest>[,..] is set: the mesh
+/// dispatches of pipelines whose stages name one of those containers are left out and counted.
+/// It exists to see the rest of a frame past a program that hangs the card (gate5q: the cascade
+/// shadows' skinned draw); it is a dropped pass and never a default.
+static LEFT_OUT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static LEFT_OUT_DRAWS: host::Counter = host::Counter::new("gfx: DIAGNOSTIC mesh dispatches left out by VICTORY_LEAVE_OUT (a dropped pass: never a default)");
+pub(crate) fn leave_out_note(n: u64, stages: &str) {
+    static WANT: OnceLock<Vec<String>> = OnceLock::new();
+    let want = WANT.get_or_init(|| std::env::var("VICTORY_LEAVE_OUT").map(|v| v.split(',').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect()).unwrap_or_default());
+    if want.iter().any(|w| stages.contains(w.as_str())) {
+        host::log!("gfx: DIAGNOSTIC pipeline {n} left out by VICTORY_LEAVE_OUT ({stages})");
+        LEFT_OUT.lock().unwrap().push(n);
+    }
+}
+fn left_out(list: *mut c_void) -> bool {
+    let p = pre(list).pipeline.load(Relaxed);
+    if p.is_null() {
+        return false;
+    }
+    let n = pre(p).number.load(Relaxed) as u64;
+    let out = LEFT_OUT.lock().unwrap().contains(&n);
+    if out {
+        LEFT_OUT_DRAWS.hit();
+    }
+    out
 }
 
 static TIMESTAMP_BEGINS: host::Counter = host::Counter::new("gfx: BeginQuery of a timestamp (nothing to begin; left out)");

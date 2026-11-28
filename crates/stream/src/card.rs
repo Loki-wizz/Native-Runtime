@@ -219,6 +219,8 @@ pub struct D3dCard {
     /// The batch being recorded (its value already taken: `value`), submitted by `flush`.
     open: Option<Slot>,
     batched: u32,
+    /// When the open batch was opened (the flusher's watch logs one left open too long).
+    open_since: Option<std::time::Instant>,
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
@@ -534,6 +536,13 @@ fn only_ours(r: &ID3D12Resource) -> bool {
 
 /// Every byte of `[va, va+len)` is committed and readable by the processor.
 fn readable(va: u64, len: u64) -> bool {
+    let t = std::time::Instant::now();
+    let r = readable_now(va, len);
+    host::meter::count("stream: microseconds checking the game's bytes are readable", t.elapsed().as_micros() as u64, false);
+    r
+}
+
+fn readable_now(va: u64, len: u64) -> bool {
     use windows::Win32::System::Memory::*;
     let (mut at, end) = (va as usize, (va + len) as usize);
     while at < end {
@@ -593,7 +602,7 @@ impl D3dCard {
             let _ = fence.SetName(windows::core::w!("stream copy fence"));
         }
         let _ = COPY_FENCE.set(fence.clone());
-        Ok(D3dCard { open: None, batched: 0, device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), retire_small: VecDeque::new() })
+        Ok(D3dCard { open: None, batched: 0, open_since: None, device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), retire_small: VecDeque::new() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
@@ -604,6 +613,7 @@ impl D3dCard {
         let mut s = self.new_slot()?;
         self.value += 1;
         s.value = self.value;
+        self.open_since = Some(std::time::Instant::now());
         Ok(s)
     }
 
@@ -661,6 +671,9 @@ impl D3dCard {
     /// The open batch submitted and signalled (nothing to do without one).
     pub fn flush(&mut self) -> windows::core::Result<()> {
         let Some(s) = self.open.take() else { return Ok(()) };
+        if let Some(t) = self.open_since.take() {
+            host::meter::count("stream: microseconds copy batches stayed open", t.elapsed().as_micros() as u64, false);
+        }
         BATCHES.hit();
         BATCHED.add(self.batched as u64);
         self.batched = 0;
@@ -1870,6 +1883,13 @@ impl D3dCard {
         self.queue.clone()
     }
 
+    /// The open batch: (its fence value, how long it has been open, its copies, the value
+    /// the queue has passed).
+    pub fn open_batch(&self) -> Option<(u64, std::time::Duration, u32, u64)> {
+        let s = self.open.as_ref()?;
+        Some((s.value, self.open_since.map_or(std::time::Duration::ZERO, |t| t.elapsed()), self.batched, unsafe { self.fence.GetCompletedValue() }))
+    }
+
     pub fn idle(&self) -> bool {
         self.open.is_none() && unsafe { self.fence.GetCompletedValue() >= self.value }
     }
@@ -2457,6 +2477,104 @@ mod tests {
 
     fn res_of(card: &D3dCard, va: u64) -> ID3D12Resource {
         card.textures[&va].res.clone()
+    }
+
+    /// A game queue that waits as gfx makes it wait (the value the card's `wait` names): a
+    /// copy left in the open batch holds it, the batch's submission frees it, and the open
+    /// batch is named with its value (the flusher's watch) until then.
+    #[test]
+    fn a_queue_waiting_on_an_open_batch_runs_once_it_is_submitted() {
+        static WAITS: Mutex<Vec<(ID3D12Fence, u64)>> = Mutex::new(Vec::new());
+        fn wait(f: &ID3D12Fence, v: u64) {
+            WAITS.lock().unwrap().push((f.clone(), v));
+        }
+        use std::sync::Mutex;
+        let device = warp();
+        let mut card = D3dCard::new(device.clone(), wait).unwrap();
+        let d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+        let res = card.committed(&d).unwrap();
+        let shape = layout::Shape::of(3, 64, 64, 1, 1, 61, 0x100, 1).unwrap();
+        let bytes = vec![7u8; shape.slice];
+        card.convert_into(&res, &d, &shape.pattern, &shape.levels, &[0], &|_| &bytes[..]).unwrap();
+        let (fence, v) = WAITS.lock().unwrap().last().cloned().expect("the copy named its value");
+        let (bv, _, n, _) = card.open_batch().expect("the copy is in the open batch");
+        assert_eq!((bv, n), (v, 1), "the value waited for is the open batch's");
+        // The game's queue: waits for the value, then marks that its next lists ran.
+        let game: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }) }.unwrap();
+        let ran: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        unsafe {
+            game.Wait(&fence, v).unwrap();
+            game.Signal(&ran, 1).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(unsafe { ran.GetCompletedValue() }, 0, "held while the batch is open");
+        assert!(BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire), "the flusher is told");
+        card.flush().unwrap();
+        let t = std::time::Instant::now();
+        while unsafe { ran.GetCompletedValue() } < 1 {
+            assert!(t.elapsed().as_secs() < 10, "the game's queue never ran after the batch's submission");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(card.open_batch().is_none());
+    }
+
+    /// The cost of one unmap conversion with no lock contention, ea1's case: a 2048x2048 A8
+    /// linear texture gfx made and the game writes through a map (4 MiB). Begin (under the
+    /// lock), fill (outside it) and finish (under it), each timed.
+    #[test]
+    fn an_unmap_conversion_costs() {
+        let device = warp();
+        let mut card = D3dCard::new(device.clone(), |_, _| {}).unwrap();
+        let m: &'static mut [u8] = Box::leak(vec![0u8; 4 << 20].into_boxed_slice());
+        let va = m.as_ptr() as u64;
+        let d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 2048, Height: 2048, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x100), Flags: D3D12_RESOURCE_FLAGS(0x300000), ..Default::default() };
+        let pdesc = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, Flags: D3D12_RESOURCE_FLAG_NONE, ..d };
+        let res = card.committed(&pdesc).unwrap();
+        drop(card.texture_mapped(va, va, &res, &d));
+        let n = 20u32;
+        let (mut begin, mut fill, mut finish) = (0f64, 0f64, 0f64);
+        for k in 0..n {
+            m.iter_mut().step_by(4096).for_each(|b| *b = k as u8);
+            let t0 = std::time::Instant::now();
+            let jobs = card.mapped_frame(Some(va), &|_, _| false);
+            let t1 = std::time::Instant::now();
+            let filled: Vec<Job> = jobs.into_iter().map(|(mut j, cpu, len)| {
+                j.fill(unsafe { std::slice::from_raw_parts(cpu as *const u8, len) });
+                j
+            }).collect();
+            let t2 = std::time::Instant::now();
+            for j in filled {
+                assert!(card.finish_whole(j));
+            }
+            card.flush().unwrap();
+            let t3 = std::time::Instant::now();
+            begin += (t1 - t0).as_secs_f64();
+            fill += (t2 - t1).as_secs_f64();
+            finish += (t3 - t2).as_secs_f64();
+            wait_idle(&mut card);
+        }
+        let ms = |x: f64| x * 1000.0 / n as f64;
+        eprintln!("an unmap conversion of 4 MiB: begin {:.2} ms, fill {:.2} ms, finish {:.2} ms (WARP, no contention)", ms(begin), ms(fill), ms(finish));
+    }
+
+    /// What `readable` costs over 4 MiB that the system holds as 1,024 regions of a page each
+    /// (the pool in PC memory is mapped page by page).
+    #[test]
+    fn readable_over_page_regions_costs() {
+        use windows::Win32::System::Memory::*;
+        let len = 4usize << 20;
+        let at = unsafe { VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert!(at != 0);
+        let mut old = PAGE_PROTECTION_FLAGS(0);
+        for k in (0..len / 4096).step_by(2) {
+            unsafe { VirtualProtect((at + k * 4096) as *const _, 4096, PAGE_READONLY, &mut old) }.unwrap();
+        }
+        let t = std::time::Instant::now();
+        for _ in 0..10 {
+            assert!(readable(at as u64, len as u64));
+        }
+        eprintln!("readable over 4 MiB in 1,024 regions: {:.2} ms a call", t.elapsed().as_secs_f64() * 100.0);
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }.unwrap();
     }
 
     #[test]

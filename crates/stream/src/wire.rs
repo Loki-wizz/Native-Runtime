@@ -40,6 +40,12 @@ macro_rules! wire_lock {
 /// The holder: site, thread, since when, and the hold's number.
 static HOLDER: Mutex<(&'static str, u32, Option<std::time::Instant>, u64)> = Mutex::new(("", 0, None, 0));
 static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Threads of normal priority waiting for the wire lock: background ones wait their turn.
+static FOREGROUND_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The step-aside on (a test measures without it).
+// Off: in gate5u the workers' yield loops took 12-24 processor-seconds a second whenever a
+// normal thread waited, and the holders ran starved (a hold of the unmap's begin 17.7 ms).
+static PRIORITY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LONG_WAITS: host::Counter = host::Counter::new("stream: holds of the wire lock past 2 s while others waited");
 /// Held time by site: (takes, nanoseconds held, nanoseconds others waited to take it there).
 static HOLDS: Mutex<Vec<(&'static str, u64, u64, u64)>> = Mutex::new(Vec::new());
@@ -70,12 +76,28 @@ impl WireGuard {
         let start = std::time::Instant::now();
         // Taken at once if free, else blocked on (no spinning: the holds are short, and a
         // spinner takes a core from the holder).
+        // A thread below normal priority (a stream worker) lets a waiting normal one (the
+        // game's, the converter's) take the lock first (ea1: the converter waited about 15 ms a
+        // take behind the workers).
+        let background = unsafe { windows::Win32::System::Threading::GetThreadPriority(windows::Win32::System::Threading::GetCurrentThread()) } < windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL.0;
+        let background = background && PRIORITY_ON.load(std::sync::atomic::Ordering::Relaxed);
+        if background {
+            while FOREGROUND_WAITING.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                std::thread::yield_now();
+            }
+        }
         let g = match LIVE.try_lock() {
             Ok(x) => x,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
                 WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if !background {
+                    FOREGROUND_WAITING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
                 let g = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+                if !background {
+                    FOREGROUND_WAITING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                }
                 WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 g
             }
@@ -208,19 +230,70 @@ impl Card for NoCard {
 
 /// Submits an open copy batch about once a millisecond (the game's queues wait for its value).
 fn flusher() {
+    let mut last_watch = std::time::Instant::now();
     loop {
         std::thread::sleep(std::time::Duration::from_millis(1));
-        if crate::card::HEAPS_LOW.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            make_heaps_ahead();
+        let r = std::panic::catch_unwind(|| {
+            if crate::card::HEAPS_LOW.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                make_heaps_ahead();
+            }
+            if crate::card::BATCH_OPEN.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                flush_step();
+            }
+        });
+        if r.is_err() {
+            FLUSHER_PANICKED.hit();
+            host::log!("stream: the flusher's step panicked (it goes on)");
         }
-        if crate::card::BATCH_OPEN.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            let mut g = wire_lock!();
-            if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
-                if let Err(e) = c.flush() {
-                    host::log!("stream: a copy batch refused: {e}");
-                }
+        if last_watch.elapsed() >= std::time::Duration::from_millis(100) {
+            last_watch = std::time::Instant::now();
+            let _ = std::panic::catch_unwind(watch_holds);
+        }
+    }
+}
+
+static FLUSHER_PANICKED: host::Counter = host::Counter::new("stream: flusher steps that panicked (the flusher goes on)");
+static LONG_BATCHES: host::Counter = host::Counter::new("stream: copy batches seen open over 50 ms (the game's queues wait for their value)");
+static LONG_TICKETS: host::Counter = host::Counter::new("stream: gate tickets seen unpassed over 500 ms (the game's queues wait for them)");
+
+/// What the flusher does with an open batch: submitted.
+fn flush_step() {
+    let mut g = wire_lock!();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        if let Err(e) = c.flush() {
+            host::log!("stream: a copy batch refused: {e}");
+        }
+    }
+}
+
+/// Every 100 ms: a batch open over 50 ms or a ticket unpassed over 500 ms is counted and its
+/// first lines logged with what holds it (the game's queues wait for both).
+fn watch_holds() {
+    static LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let line = |m: String| {
+        if LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+            host::log!("{m}");
+        }
+    };
+    if let Ok(mut g) = LIVE.try_lock() {
+        if let Some(c) = g.as_mut().and_then(|l| l.card.as_mut()) {
+            if let Some((v, age, n, done)) = c.open_batch().filter(|b| b.1 > std::time::Duration::from_millis(50)) {
+                LONG_BATCHES.hit();
+                line(format!("stream: copy batch {v} open {} ms with {n} copies (the queue has passed {done}; flusher flag {})", age.as_millis(), crate::card::BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire)));
             }
         }
+    }
+    let (head, last, queued) = {
+        let q = CONV.lock().unwrap_or_else(|e| e.into_inner());
+        (q.0.front().map(|x| (x.1, x.2.elapsed())), q.1, q.0.len())
+    };
+    let now = CONV_NOW.lock().unwrap_or_else(|e| e.into_inner()).iter().min_by_key(|x| x.2).map(|&(k, t, at)| (k, t, at.elapsed()));
+    let passed = PASSED_TO.load(std::sync::atomic::Ordering::Acquire);
+    let long = now.is_some_and(|n| n.2 > std::time::Duration::from_millis(500)) || head.is_some_and(|h| h.1 > std::time::Duration::from_millis(500));
+    if long && passed < last {
+        LONG_TICKETS.hit();
+        let gate = GATE.get().map(|g| unsafe { g.0.GetCompletedValue() });
+        line(format!("stream: gate tickets handed to {last}, passed to {passed} (fence {gate:?}); the converter on {now:?}; {queued} queued, the oldest {head:?}"));
     }
 }
 
@@ -251,6 +324,7 @@ pub fn start() {
         gfx::on_console_size(console_size);
         gfx::on_processor_textures(texture_mapped, mapped_frame);
         gfx::on_texture_read_back(crate::readback::texture_read);
+        gfx::on_texture_write_back(crate::readback::texture_unmapped);
         // gfx's stall and removal reports name the copy queue's state; its bound-views log names
         // what stream filled behind each view (lane C).
         gfx::add_report(crate::card::copy_queue_report);
@@ -570,10 +644,18 @@ fn mapped_frame(only: Option<u64>) {
 fn mapped_frame_now(only: Option<u64>) {
     let jobs = {
         let mut g = wire_lock!();
-        match live(&mut g).and_then(|l| l.card.as_mut()) {
+        let t = std::time::Instant::now();
+        let l = live(&mut g);
+        host::meter::count("stream: microseconds entering the pool at an unmap (settle; under the wire lock)", t.elapsed().as_micros() as u64, false);
+        let t = std::time::Instant::now();
+        let jobs = match l.and_then(|l| l.card.as_mut()) {
             Some(c) => c.mapped_frame(only, &crate::bink::is_plane),
             None => return,
+        };
+        if only.is_some() {
+            host::meter::count("stream: microseconds beginning unmap conversions (under the wire lock)", t.elapsed().as_micros() as u64, false);
         }
+        jobs
     };
     fill_and_finish(jobs);
 }
@@ -665,6 +747,9 @@ enum Conv {
     Mapped(u64, windows::Win32::Graphics::Direct3D12::ID3D12Resource, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC),
     Frame(Option<u64>),
     Planes(Vec<u64>),
+    /// A conversion that takes `ms` (tests of the converters' order and time), keyed `k`.
+    #[cfg(test)]
+    Sleep(u64, u64),
 }
 // SAFETY: Direct3D 12 resources may be used from any thread.
 unsafe impl Send for Conv {}
@@ -676,7 +761,29 @@ unsafe impl Send for Gate {}
 unsafe impl Sync for Gate {}
 
 /// The queue and the last ticket given.
-static CONV: Mutex<(std::collections::VecDeque<(Conv, u64)>, u64)> = Mutex::new((std::collections::VecDeque::new(), 0));
+/// (queued, last ticket, the keys of the conversions running: one texture's in order).
+#[allow(clippy::type_complexity)]
+static CONV: Mutex<(std::collections::VecDeque<(Conv, u64, std::time::Instant)>, u64, Vec<u64>)> = Mutex::new((std::collections::VecDeque::new(), 0, Vec::new()));
+/// The converters' items now: (kind, ticket, since).
+static CONV_NOW: Mutex<Vec<(&'static str, u64, std::time::Instant)>> = Mutex::new(Vec::new());
+/// Tickets finished above the last passed (they pass once every earlier one has).
+static FINISHED: Mutex<(u64, std::collections::BTreeSet<u64>)> = Mutex::new((0, std::collections::BTreeSet::new()));
+/// Converter threads: conversions of different textures run at once (ea1: one thread at 16 ms
+/// an unmap left 74 queued and the game's submits waiting up to 0.9 s).
+const CONVERTERS: usize = 4;
+
+/// What orders a conversion: those of one texture run one at a time, in the order handed.
+fn key(c: &Conv) -> u64 {
+    match c {
+        Conv::Mapped(va, ..) => *va,
+        Conv::Frame(Some(va)) => *va,
+        Conv::Frame(None) => 1,
+        Conv::Planes(p) => p.first().copied().unwrap_or(2),
+        #[cfg(test)]
+        Conv::Sleep(k, _) => *k,
+    }
+}
+static PASSED_TO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CONV_READY: std::sync::Condvar = std::sync::Condvar::new();
 static GATE: std::sync::OnceLock<Gate> = std::sync::OnceLock::new();
 static CONVERTER: Once = Once::new();
@@ -719,13 +826,15 @@ fn hand(c: Conv, gated: bool) -> Result<(), Conv> {
         } else {
             0
         };
-        q.0.push_back((c, t));
+        q.0.push_back((c, t, std::time::Instant::now()));
         t
     };
     CONVERTER.call_once(|| {
-        std::thread::Builder::new().name("stream converter".into()).spawn(converter).expect("the converter thread");
+        for k in 0..CONVERTERS {
+            std::thread::Builder::new().name(format!("stream converter {k}")).spawn(converter).expect("a converter thread");
+        }
     });
-    CONV_READY.notify_one();
+    CONV_READY.notify_all();
     HANDED.hit();
     if t != 0 {
         GATED.hit();
@@ -736,26 +845,73 @@ fn hand(c: Conv, gated: bool) -> Result<(), Conv> {
 
 fn converter() {
     loop {
-        let (c, t) = {
+        // The first queued whose texture no other converter is on.
+        let (c, t, at, k) = {
             let mut q = CONV.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(x) = q.0.pop_front() {
-                    break x;
+                if let Some(i) = q.0.iter().position(|x| !q.2.contains(&key(&x.0))) {
+                    let x = q.0.remove(i).unwrap();
+                    let k = key(&x.0);
+                    q.2.push(k);
+                    break (x.0, x.1, x.2, k);
                 }
                 q = CONV_READY.wait(q).unwrap_or_else(|e| e.into_inner());
             }
         };
+        let kind = match c {
+            Conv::Mapped(..) => "a first map",
+            Conv::Frame(Some(_)) => "an unmap",
+            Conv::Frame(None) => "the once-a-frame pass",
+            Conv::Planes(_) => "a Bink decode",
+            #[cfg(test)]
+            Conv::Sleep(..) => "a test's sleep",
+        };
+        let started = std::time::Instant::now();
+        CONV_NOW.lock().unwrap_or_else(|e| e.into_inner()).push((kind, t, started));
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match c {
             Conv::Mapped(va, res, d) => texture_mapped_now(va, &res, &d),
             Conv::Frame(only) => mapped_frame_now(only),
             Conv::Planes(p) => bink_decoded_now(&p),
+            #[cfg(test)]
+            Conv::Sleep(_, ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
         }));
         if done.is_err() {
             CONV_PANICKED.hit();
         }
-        if t != 0 {
-            pass(t);
+        CONV_NOW.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| !(x.1 == t && x.2 == started));
+        {
+            let mut q = CONV.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = q.2.iter().position(|&x| x == k) {
+                q.2.swap_remove(i);
+            }
         }
+        CONV_READY.notify_all();
+        if t != 0 {
+            finished(t);
+            host::meter::count("stream: gate ticket microseconds, handed to passed", at.elapsed().as_micros() as u64, false);
+        }
+    }
+}
+
+/// Ticket `t`'s conversion is done: the tickets up to the highest with every earlier one done
+/// pass (one signal for them, in order, whichever converter finished first).
+fn finished(t: u64) {
+    let mut f = FINISHED.lock().unwrap_or_else(|e| e.into_inner());
+    f.1.insert(t);
+    let mut hi = f.0;
+    while f.1.remove(&(hi + 1)) {
+        hi += 1;
+    }
+    if hi > f.0 {
+        if std::panic::catch_unwind(|| pass(hi)).is_err() {
+            CONV_PANICKED.hit();
+            // The gate never left behind: passed on the processor.
+            if let Some(g) = GATE.get() {
+                let _ = unsafe { g.0.Signal(hi) };
+            }
+        }
+        f.0 = hi;
+        PASSED_TO.store(hi, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -784,11 +940,15 @@ fn pass(t: u64) {
 
 #[cfg(test)]
 mod tests {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Handed conversions pass their tickets in order, whatever they did (here: no pool, so
     /// each does nothing), and the gate reaches the last ticket on the copy queue; the caller
     /// takes no wire lock.
     #[test]
     fn handed_conversions_pass_the_gate_in_order() {
+        // Not beside the other test of the wire lock's timing (both hold the one lock).
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::*;
@@ -820,6 +980,30 @@ mod tests {
         }
         assert_eq!(unsafe { fence.GetCompletedValue() }, 5, "the last ticket, in order");
         assert_eq!(CONV.lock().unwrap().1, 5);
+        // ea1's backlog in small: 24 gated conversions of 10 ms each, of different textures,
+        // pass in order; with the converters together the last passes in about a quarter of
+        // the 240 ms one converter takes.
+        let first = CONV.lock().unwrap().1;
+        let t = std::time::Instant::now();
+        for k in 0..24u64 {
+            assert!(hand(Conv::Sleep(0x10_0000 + k, 10), true).is_ok());
+        }
+        while unsafe { fence.GetCompletedValue() } < first + 24 {
+            assert!(t.elapsed().as_secs() < 20);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let took = t.elapsed().as_millis();
+        eprintln!("24 conversions of 10 ms: the last ticket passed after {took} ms ({CONVERTERS} converters; one would take 240 ms)");
+        assert!(took < 160, "{took} ms");
+        // One texture's conversions stay in order and one at a time.
+        let t = std::time::Instant::now();
+        for _ in 0..4 {
+            assert!(hand(Conv::Sleep(0x20_0000, 10), true).is_ok());
+        }
+        while unsafe { fence.GetCompletedValue() } < first + 28 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(t.elapsed().as_millis() >= 40, "one texture's four ran one at a time");
         // The game thread's cost of a gated hand (queue, ticket, gfx's wait list: none here).
         let n = 2000u64;
         let t = std::time::Instant::now();
@@ -829,6 +1013,56 @@ mod tests {
         let per = t.elapsed().as_nanos() as f64 / n as f64 / 1000.0;
         eprintln!("a gated hand: {per:.2} us on the calling thread");
         assert!(per < 50.0, "{per} us a hand");
+    }
+
+    /// Eight below-normal threads taking the lock for 200 us each, back to back (the stream
+    /// workers); a normal thread's takes wait about one hold with the step-aside, and longer
+    /// without it.
+    #[test]
+    fn a_normal_thread_takes_the_lock_ahead_of_the_workers() {
+        // Not beside the other test of the wire lock's timing (both hold the one lock).
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) }.unwrap();
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _g = wire_lock!();
+                        let t = std::time::Instant::now();
+                        while t.elapsed() < std::time::Duration::from_micros(200) {}
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut measure = || {
+            let mut worst = 0u128;
+            let mut sum = 0u128;
+            for _ in 0..20 {
+                let t = std::time::Instant::now();
+                drop(wire_lock!());
+                let w = t.elapsed().as_micros();
+                sum += w;
+                worst = worst.max(w);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            (sum / 20, worst)
+        };
+        PRIORITY_ON.store(false, std::sync::atomic::Ordering::Relaxed);
+        let before = measure();
+        PRIORITY_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        let after = measure();
+        PRIORITY_ON.store(false, std::sync::atomic::Ordering::Relaxed);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for w in workers {
+            w.join().unwrap();
+        }
+        eprintln!("a normal thread's wait for the lock behind 8 workers: {} us mean, {} us worst without the step-aside; {} us mean, {} us worst with it", before.0, before.1, after.0, after.1);
+        assert!(after.0 <= before.0, "{after:?} against {before:?}");
+        assert!(after.1 < 5_000, "worst {} us", after.1);
     }
 
     /// A wait of over 2 s for the wire lock is logged with the holder's site; the waiter then

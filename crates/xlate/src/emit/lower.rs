@@ -928,6 +928,23 @@ thread_local! {
     pub(crate) static COST: std::cell::RefCell<Option<BTreeMap<String, (usize, usize)>>> = const { std::cell::RefCell::new(None) };
 }
 
+/// (lane G) The instructions left after the clean-up, as "(after clean-up)" (not made: kept out
+/// of the totals of what is made).
+pub(crate) fn cost_after(left: usize) {
+    cost("(after clean-up)", left);
+}
+
+/// (lane G) What the step budget made ([`super::step_budget`]): its back edges, its instructions.
+pub(crate) fn cost_budget(edges: usize, made: usize) {
+    COST.with_borrow_mut(|c| {
+        if let Some(c) = c {
+            let e = c.entry("(step budget: back edges)".to_string()).or_default();
+            e.0 += edges;
+            e.1 += made;
+        }
+    });
+}
+
 fn cost(what: &str, made: usize) {
     COST.with_borrow_mut(|c| {
         if let Some(c) = c {
@@ -6129,6 +6146,49 @@ impl<'a> Lower<'a> {
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
+        // (lane G) The console's result (the RDNA guide, lane E's reference): +0 where a factor
+        // is ±0 whatever the other, else the IEEE product (-0 where two others underflow).
+        // Shorter forms, each exact on any host:
+        // - a value by itself: (±0)² is +0, an infinity or NaN squared as the console's;
+        if a == b {
+            cost("(legacy mul: by itself)", 1);
+            return m;
+        }
+        let k = |l: &Self, x: V| l.s.m.float_k(x).filter(|k| k.is_finite());
+        // - by a constant 0: +0;
+        if k(self, a) == Some(0.0) || k(self, b) == Some(0.0) {
+            cost("(legacy mul: by zero)", 0);
+            return zero;
+        }
+        let (wa, wb) = (self.s.m.whole(a), self.s.m.whole(b));
+        let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
+        let nz = |l: &Self, x: V| k(l, x).is_some_and(|k| k != 0.0);
+        // - a factor 0 or at least 1 in magnitude (a whole number) by a number, or such a
+        //   factor that is not 0 by anything: no product of nonzero factors underflows, so
+        //   the product is ±0 only where a factor is ±0, and adding +0 makes that +0;
+        if wa && (fb || nz(self, a)) || wb && (fa || nz(self, b)) {
+            cost("(legacy mul: product + 0)", 2);
+            return self.s.m.bin(c, Bin::Add, m, zero);
+        }
+        // - by any other constant neither 0 nor infinite (nor a denormal, which a host may
+        //   flush): only the other factor's zero is the console's +0;
+        let small = |l: &Self, x: V| k(l, x).is_some_and(|k| k.abs() >= f32::MIN_POSITIVE);
+        if small(self, a) || small(self, b) {
+            cost("(legacy mul: one zero test)", 3);
+            let other = if small(self, a) { b } else { a };
+            let z = self.s.m.cmp(c, pred::OEQ, other, zero);
+            return self.s.m.select(c, z, zero, m);
+        }
+        // - a whole number by anything: its zero is +0 (meeting an infinity or NaN too), else
+        //   as the first form.
+        if wa || wb {
+            cost("(legacy mul: a whole number)", 4);
+            let w = if wa { a } else { b };
+            let z = self.s.m.cmp(c, pred::OEQ, w, zero);
+            let p = self.s.m.bin(c, Bin::Add, m, zero);
+            return self.s.m.select(c, z, zero, p);
+        }
+        cost("(legacy mul: both zero tests)", 5);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
@@ -9021,7 +9081,11 @@ impl<'a> Lower<'a> {
             }
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
-                let n = field(self, 0);
+                // (A title raw view starts its remainder early: so many bytes more.)
+                let mut n = field(self, 0);
+                if let Some(&rem) = self.s.raw_rem.get(&h) {
+                    n = self.s.m.bin(c, Bin::Sub, n, rem);
+                }
                 let stride = used.map_or(0, |u| u.stride);
                 let counted = inst
                     .write(Reg::S(code + first + 2))
@@ -9691,7 +9755,7 @@ impl<'a> Lower<'a> {
                 let per_lane = self.x.res.waterfall.loads.contains(load);
                 let h = self
                     .s
-                    .heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
+                    .heap_handle_at(self.cur, index, sampler, per_lane, props, bounded, true);
                 self.note_view(h, title, sampler, props);
                 self.handles.insert(key, h);
                 let entry = self.table_entry(*load, *first);
@@ -9742,7 +9806,7 @@ impl<'a> Lower<'a> {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
-                let h = self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded);
+                let h = self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded, true);
                 self.note_view(h, phi, sampler, props);
                 self.s.handle_entry.insert(h, super::shader::TABLE_UAVS_ALL);
                 Ok(h)
@@ -9764,7 +9828,7 @@ impl<'a> Lower<'a> {
                 let clear = self.heap_index(b, fb, sampler)?;
                 let title = self.s.m.select(self.cur, cond, set, clear);
                 let (index, bounded) = self.raw_twin(src, title, sampler, props);
-                let h = self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded);
+                let h = self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded, true);
                 self.note_view(h, title, sampler, props);
                 self.s.handle_entry.insert(h, super::shader::TABLE_UAVS_ALL);
                 Ok(h)
@@ -9775,7 +9839,7 @@ impl<'a> Lower<'a> {
                 // index, non-uniform.
                 let title = self.lane_heap_index(src, sampler)?;
                 let (index, bounded) = self.raw_twin(src, title, sampler, props);
-                let h = self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded);
+                let h = self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded, true);
                 self.note_view(h, title, sampler, props);
                 self.s.handle_entry.insert(h, super::shader::TABLE_UAVS_ALL);
                 Ok(h)

@@ -61,6 +61,9 @@ pub const SLOT_REMAP_TWIN_BYTES: u32 = SLOT_REMAP_BYTES + SLOT_STRIDES_COUNT * 4
 
 #[cfg(test)]
 thread_local! {
+    /// Tests: [`remainders`] on for this thread's translations (off otherwise: the test hosts
+    /// bind root views by place).
+    pub(super) static TEST_REMAINDERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: [`slot_remap`] on for this thread's translations, whatever the switch says.
     pub(super) static TEST_SLOT_REMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: [`count_unmade`] on for this thread's translations.
@@ -351,6 +354,25 @@ pub const SLOT_FAULTS: u8 = 253;
 /// output row k of vertex i as 16 bytes at `16 + (i * rows + k) * 16`, primitive i's three
 /// indices at `16 + max_vertices * rows * 16 + 16 * i` and 1 at 12 bytes on where it is culled.
 pub const MESH_TWIN_UAV: u8 = 245;
+
+/// (lane G, with lane C's gfx 11fff0e) The remainder table: a root SRV `t<SLOT_REMAINDERS>` in
+/// [`ROOT_CBV_SPACE`], one dword per host view-heap slot, the 0, 4, 8 or 12 bytes a raw view's
+/// start lies below the title's address (the PC takes raw views only from a 16-byte line). Every
+/// byte offset into a raw view made from a title descriptor adds it ([`Shader::raw_rem`]).
+pub const SLOT_REMAINDERS: u8 = 244;
+
+/// (lane G) The root UAV a thread stopped by its step budget counts itself in (dword 0), with
+/// `VICTORY_STEP_BUDGET_COUNT=1` only ([`super::step_budget_count`]).
+pub const SLOT_STEP_BUDGET: u8 = 243;
+
+/// Whether raw views of title descriptors add their [`SLOT_REMAINDERS`] remainder: always,
+/// but in this crate's unit tests where one asks for it.
+pub fn remainders() -> bool {
+    #[cfg(test)]
+    return TEST_REMAINDERS.get();
+    #[cfg(not(test))]
+    true
+}
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
@@ -782,6 +804,9 @@ pub(crate) struct Shader {
     /// The table entry of each heap handle made from a descriptor
     /// ([`TABLE_UAVS_ALL`] where not known).
     pub handle_entry: std::collections::HashMap<V, (u8, u32)>,
+    /// (lane G) The remainder ([`SLOT_REMAINDERS`]) of each raw view handle made from a title
+    /// descriptor, which [`Self::op`] adds to its raw accesses' byte offsets.
+    pub raw_rem: std::collections::HashMap<V, V>,
     /// [`page_marks`]: the shader's own view heap index of each buffer view handle made from a
     /// descriptor; of those, the handles stores or atomics take, and the handles whose
     /// writes were marked.
@@ -872,6 +897,7 @@ impl Shader {
             written_root_uavs: Vec::new(),
             written_table_uavs: Vec::new(),
             handle_entry: std::collections::HashMap::new(),
+            raw_rem: std::collections::HashMap::new(),
             view_index: std::collections::HashMap::new(),
             view_written: std::collections::HashSet::new(),
             view_marked: std::collections::HashSet::new(),
@@ -920,6 +946,19 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        // (lane G) A raw access through a title raw view: its byte offset (argument 1; an atomic
+        // operation's, 2) moved by the view's remainder.
+        let moved;
+        let args = match (opcode, args.first().and_then(|h| self.raw_rem.get(h)).copied()) {
+            (139 | 140 | 79 | 78, Some(rem)) => {
+                let k = if opcode == 78 { 2 } else { 1 };
+                let mut a = args.to_vec();
+                a[k] = self.m.bin(block, super::bitcode::Bin::Add, a[k], rem);
+                moved = a;
+                &moved[..]
+            }
+            _ => args,
+        };
         if self.mesh_twin && matches!(opcode, 168 | 169 | 171 | 172) {
             return self.twin_store(block, name, opcode, args);
         }
@@ -1126,7 +1165,7 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
-        self.heap_handle_at(block, index, sampler, nonuniform, props, false)
+        self.heap_handle_at(block, index, sampler, nonuniform, props, false, false)
     }
 
     /// [`Shader::heap_handle`]; `bounded`: the index is inside the host's heap already
@@ -1139,6 +1178,7 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
         bounded: bool,
+        title: bool,
     ) -> V {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
@@ -1220,7 +1260,21 @@ impl Shader {
             218,
             &[index, s, n],
         );
-        self.annotate(block, h, props.0, props.1)
+        let h = self.annotate(block, h, props.0, props.1);
+        // (lane G) A raw view of a title descriptor: its remainder, by the host slot it reads.
+        if title && !sampler && props.0 & 0xFF == 11 && remainders() {
+            let i32t = self.t.i32;
+            let table = self.root_srv_handle(SLOT_REMAINDERS);
+            let two = self.m.i32(2);
+            let at = self.m.bin(block, super::bitcode::Bin::Shl, index, two);
+            let (undef, mask, align) = (self.m.undef(i32t), self.m.i8(1), self.m.i32(4));
+            let res = self.t.res_ret;
+            let r = self.op(block, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[table, at, undef, mask, align]);
+            let r = self.m.extract(block, r, 0);
+            let rem = self.m.cast(block, super::bitcode::Cast::Bitcast, r, i32t);
+            self.raw_rem.insert(h, rem);
+        }
+        h
     }
 
     /// The finished container.
@@ -1285,6 +1339,26 @@ impl Shader {
             self.outputs.clear();
             self.prims.clear();
         }
+        // (lane G) The thread's step budget over every loop (`super::step_budget`).
+        let budget = super::step_budget(self.threads.is_some() && self.mesh.is_none() && !self.pixel);
+        if budget != 0
+            && let Some((stop, edges)) = self.m.step_budget(budget)
+        {
+            // (a load, an add, a store and a compare a back edge; the counter set at the entry)
+            super::lower::cost_budget(edges, 4 * edges + 1);
+            let void = self.t.void;
+            if self.pixel {
+                let t = self.m.bool(true);
+                self.op(stop, "discard", Attr::NoUnwind, void, 82, &[t]);
+            }
+            if super::step_budget_count() {
+                let i32t = self.t.i32;
+                let sink = self.root_uav_handle(SLOT_STEP_BUDGET);
+                let (zero, one, iu) = (self.m.i32(0), self.m.i32(1), self.m.undef(i32t));
+                // atomicBinOp: Add (0) at byte 0.
+                self.op(stop, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[sink, zero, zero, iu, iu, one]);
+            }
+        }
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.
@@ -1314,6 +1388,7 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            super::lower::cost_after(self.m.live_count());
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
