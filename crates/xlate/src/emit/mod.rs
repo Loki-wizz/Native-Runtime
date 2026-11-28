@@ -1862,6 +1862,9 @@ fn widen(
         // a hard cap on its widening, refused by name, so a program it cannot take costs a
         // bounded amount of work.
         if lower::group_lanes_on() && (wide.len() + more.len() > GROUP_WIDE_CAP || p.blocks.len() > GROUP_BLOCK_CAP) {
+            if why {
+                eprintln!("WAVE64-GROUP over its cap: {} + {} branches wave-wide, {} blocks", wide.len(), more.len(), p.blocks.len());
+            }
             return Err(ShaderError::Unsupported { offset: 0, what: "the group form: more branches wave-wide than its cap" });
         }
         if why && lower::group_lanes_on() {
