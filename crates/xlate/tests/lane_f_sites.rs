@@ -30,7 +30,6 @@ fn planned_walks_translate_and_validate() {
     let mut v = xlate::emit::validator::Validator::load(xlate::emit::validator::Validator::default_path().as_deref()).unwrap();
     v.validate(&mut h.dxil).unwrap();
     std::fs::write(format!("{path}.query.dxil"), &h.dxil).unwrap();
-    let name = b"rayQuery_TraceRayInline";
-    let queries = h.dxil.windows(name.len()).filter(|w| *w == name).count();
-    println!("translated and validated: {} bytes of DXIL, {queries} TraceRayInline names", h.dxil.len());
+    
+    println!("translated and validated: {} bytes of DXIL", h.dxil.len());
 }

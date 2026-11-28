@@ -279,6 +279,12 @@ pub(crate) fn rt_query_here() -> bool {
     QUERY_HERE.get()
 }
 
+/// Tests: lower as [`rt_query_here`] would have it.
+#[cfg(test)]
+pub(crate) fn set_query_here(on: bool) {
+    QUERY_HERE.set(on);
+}
+
 struct QueryHere(bool);
 impl Drop for QueryHere {
     fn drop(&mut self) {
