@@ -26,7 +26,9 @@ use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW,
 mod draw;
 mod viewcache;
 mod indirect;
+mod pipelib;
 mod present;
+mod pcrange;
 mod programs;
 mod roots;
 mod stamps;
@@ -104,16 +106,14 @@ unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D1
         DEBUG_ERRORS.hit();
         *LAST_DEBUG_ERROR.lock().unwrap() = format!("{}: {text}", id.0);
     }
-    if bad || sev == D3D12_MESSAGE_SEVERITY_WARNING {
-        host::log!("d3d12 {} {}: {}", if bad { "ERROR" } else { "warning" }, id.0, text);
-    }
     if sev == D3D12_MESSAGE_SEVERITY_WARNING {
         DEBUG_WARNINGS.hit();
     }
-    // The debug layer runs in diag builds only: an error there stops the run at the call that
-    // made it, before it can turn into a device removal.
+    if bad || sev == D3D12_MESSAGE_SEVERITY_WARNING {
+        d3d_ledger::record(if bad { if sev == D3D12_MESSAGE_SEVERITY_CORRUPTION { "CORRUPTION" } else { "ERROR" } } else { "warning" }, id.0, &text);
+    }
     // Out of memory is returned to the caller as E_OUTOFMEMORY, and callers handle it (mem's
-    // probes and ring blocks): counted and logged, not stopped.
+    // probes and ring blocks): counted, never stopped.
     if bad && text.contains("Returning E_OUTOFMEMORY") {
         DEBUG_OOM.hit();
         return;
@@ -121,8 +121,123 @@ unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D1
     if bad && text.contains("Device removal") {
         removal_report();
     }
-    if bad && !EXPECTED.get() {
-        host::stop!("gfx: a debug-layer error (the d3d12 ERROR line before)");
+    // The owner's rule: an error is recorded and the run goes on (one run gathers them all);
+    // `VICTORY_D3D_ERRORS=stop` stops at the first, for bisecting.
+    if bad && !EXPECTED.get() && d3d_ledger::stop_on_error() {
+        if let Some(v) = viewcache::making() {
+            host::log!("gfx: the error was at {v}; from {}", host::callers(6));
+        }
+        host::stop!("gfx: a debug-layer error (the d3d12 ERROR line before; VICTORY_D3D_ERRORS=stop)");
+    }
+}
+
+/// The debug layer's messages as a ledger instead of a flood (the owner's order): one row per
+/// distinct message (severity, id, and its text with numbers, addresses and quoted names
+/// normalised), with its count, the first and last present it came in, and its first full text
+/// with what gfx had in hand. Each distinct message is logged in full its first three times;
+/// at exit `<run>.d3d-messages.tsv` lists them all, most frequent first, and the log gets one
+/// summary line.
+pub(crate) mod d3d_ledger {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    pub(crate) struct Row {
+        pub(crate) count: u64,
+        first: u64,
+        last: u64,
+        text: String,
+        context: String,
+    }
+    type Key = (&'static str, i32, String);
+    static ROWS: Mutex<Option<HashMap<Key, Row>>> = Mutex::new(None);
+    static DISTINCT_ERRORS: host::Counter = host::Counter::new("gfx: distinct Direct3D errors (<run>.d3d-messages.tsv)");
+    static DISTINCT_WARNINGS: host::Counter = host::Counter::new("gfx: distinct Direct3D warnings (<run>.d3d-messages.tsv)");
+
+    pub(crate) fn stop_on_error() -> bool {
+        static STOP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *STOP.get_or_init(|| std::env::var("VICTORY_D3D_ERRORS").as_deref() == Ok("stop"))
+    }
+
+    /// The text with what varies between instances of one message made constant: numbers (hex
+    /// or decimal) become `#`, quoted names `'…'`.
+    pub(crate) fn normalise(t: &str) -> String {
+        let mut out = String::with_capacity(t.len());
+        let mut c = t.chars().peekable();
+        while let Some(ch) = c.next() {
+            match ch {
+                '0'..='9' => {
+                    while c.peek().is_some_and(|x| x.is_ascii_hexdigit() || matches!(x, 'x' | 'X' | '.')) {
+                        c.next();
+                    }
+                    out.push('#');
+                }
+                '\'' | '"' => {
+                    for x in c.by_ref() {
+                        if x == ch {
+                            break;
+                        }
+                    }
+                    out.push_str("'…'");
+                }
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
+    pub(crate) fn record(sev: &'static str, id: i32, text: &str) {
+        let present = crate::present::PRESENTS.get();
+        let key = (sev, id, normalise(text));
+        let n = {
+            let mut g = ROWS.lock().unwrap();
+            let m = g.get_or_insert_with(HashMap::new);
+            let fresh = !m.contains_key(&key);
+            let row = m.entry(key).or_insert_with(|| Row { count: 0, first: present, last: present, text: text.to_string(), context: String::new() });
+            row.count += 1;
+            row.last = present;
+            if fresh {
+                if sev == "warning" { DISTINCT_WARNINGS.hit() } else { DISTINCT_ERRORS.hit() };
+                // What gfx had in hand, for the first one only (the stack walk is not cheap).
+                row.context = format!("{}pipeline last made on this thread {}; from {}", crate::viewcache::making().map_or(String::new(), |v| format!("{v}; ")), crate::programs::last_number(), host::callers(6));
+            }
+            row.count
+        };
+        if n <= 3 {
+            host::log!("d3d12 {sev} {id}: {text}{}", if n == 3 { " (the third time: no more in the log, every one in <run>.d3d-messages.tsv)" } else { "" });
+        }
+        static HOOKED: std::sync::Once = std::sync::Once::new();
+        HOOKED.call_once(|| host::on_write(write));
+    }
+
+    /// (severity, id, count) of every row whose normalised text contains `part`, for tests.
+    #[cfg(test)]
+    pub(crate) fn rows_with(part: &str) -> Vec<(&'static str, i32, u64)> {
+        ROWS.lock().unwrap().as_ref().map_or(vec![], |m| m.iter().filter(|(k, _)| k.2.contains(part)).map(|(k, r)| (k.0, k.1, r.count)).collect())
+    }
+
+    /// At exit (and at a stop, crash or stall): the table and the summary line.
+    fn write() {
+        let Ok(g) = ROWS.try_lock() else { return };
+        let Some(m) = g.as_ref() else { return };
+        let mut rows: Vec<(&Key, &Row)> = m.iter().collect();
+        rows.sort_by(|a, b| b.1.count.cmp(&a.1.count));
+        let clean = |t: &str| t.replace(['\t', '\n', '\r'], " ");
+        let mut text = String::from("severity\tid\tcount\tfirst_present\tlast_present\ttext\tcontext\n");
+        for (k, r) in &rows {
+            text += &format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\n", k.0, k.1, r.count, r.first, r.last, clean(&r.text), clean(&r.context));
+        }
+        let (mut de, mut te, mut dw, mut tw) = (0, 0, 0, 0);
+        for (k, r) in &rows {
+            if k.0 == "warning" { dw += 1; tw += r.count } else { de += 1; te += r.count }
+        }
+        static SUMMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SUMMED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            host::log!("gfx: Direct3D messages: {de} distinct errors, {te} errors; {dw} distinct warnings, {tw} warnings (<run>.d3d-messages.tsv)");
+        }
+        let Some(run) = std::env::var_os("VICTORY_RUN") else { return };
+        let mut p = host::paths::logs_dir().join(run);
+        p.as_mut_os_string().push(".d3d-messages.tsv");
+        let _ = std::fs::write(p, text);
     }
 }
 
@@ -350,7 +465,10 @@ fn make_device() -> windows::core::Result<ID3D12Device> {
         }
         host::log!("gfx: enhanced barriers supported");
         host::log!("gfx: view descriptor size on this device: {} (the game is answered 32)", dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV));
-        if DEBUG_LAYER.load(Relaxed) {
+        // Once per device object: the device is one per adapter in a process, and a second
+        // callback on it would count every message twice (tests make the device again).
+        static ROUTED_ON: AtomicUsize = AtomicUsize::new(0);
+        if DEBUG_LAYER.load(Relaxed) && ROUTED_ON.swap(dev.as_raw() as usize, Relaxed) != dev.as_raw() as usize {
             let routed = step("debug messages into the log", || {
                 let q = dev.cast::<ID3D12InfoQueue1>()?;
                 let mut cookie = 0;
@@ -393,6 +511,8 @@ unsafe extern "system" fn create_device(_adapter: *mut c_void, _params: *const c
             return e.code();
         }
     };
+    // The pipeline library opens and the last run's pipelines are rebuilt while the game loads.
+    pipelib::start(&dev);
     let w = find_window();
     host::log!("gfx: the game's window is {:?}", w.0);
     present::set_window(w);
@@ -539,6 +659,10 @@ struct Pre {
     streamed: AtomicBool,
     /// Lists: the screen-door fade mask set by slot 142, inverted (0: all ones, no fade).
     fade: AtomicU64,
+    /// Lists (diag): the game handle of each graphics root table bound (roots 0..8).
+    tables: [AtomicU64; 8],
+    /// Pipelines (diag): draws whose bound views were logged (the first three).
+    views_logged: AtomicU32,
     /// Textures: the layout gfx last moved the whole resource to (slot 146), plus one; 0 unknown.
     /// Read by the present; checked against barriers out of layout 31.
     layout: AtomicU32,
@@ -1183,6 +1307,7 @@ unsafe extern "system" fn dev_node_count(this: *mut c_void) -> u32 {
 
 unsafe fn make_queue(this: *mut c_void, mut d: D3D12_COMMAND_QUEUE_DESC, out: *mut *mut c_void) -> HRESULT {
     d.NodeMask = 0;
+    pcrange::queue(&mut d);
     let r: windows::core::Result<ID3D12CommandQueue> = unsafe { typed::<ID3D12Device>(this).CreateCommandQueue(&d) };
     let hr = unsafe { give(Kind::Queue, r, out, "a queue") };
     if hr.is_ok() {
@@ -1237,7 +1362,7 @@ unsafe extern "system" fn dev_create_queue_console(this: *mut c_void, desc: *con
 unsafe extern "system" fn dev_create_allocator(this: *mut c_void, ty: D3D12_COMMAND_LIST_TYPE, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let _ours = crate::ours();
     note(Kind::Allocator, riid);
-    unsafe { give(Kind::Allocator, typed::<ID3D12Device>(this).CreateCommandAllocator::<ID3D12CommandAllocator>(ty), out, "an allocator") }
+    unsafe { give(Kind::Allocator, typed::<ID3D12Device>(this).CreateCommandAllocator::<ID3D12CommandAllocator>(pcrange::list_type(ty)), out, "an allocator") }
 }
 
 // exe: X-116
@@ -1259,7 +1384,7 @@ unsafe extern "system" fn dev_create_list_console(this: *mut c_void, desc: *cons
         let dev = typed::<ID3D12Device>(this);
         let a = typed::<ID3D12CommandAllocator>(alloc);
         let p = (!pipeline.is_null()).then(|| typed::<ID3D12PipelineState>(pipeline));
-        let r: windows::core::Result<ID3D12GraphicsCommandList> = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE(w[0] as i32), a, p);
+        let r: windows::core::Result<ID3D12GraphicsCommandList> = dev.CreateCommandList(0, pcrange::list_type(D3D12_COMMAND_LIST_TYPE(w[0] as i32)), a, p);
         let hr = give(Kind::List, r, out, "a command list");
         if hr.is_ok() {
             static LISTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1279,6 +1404,7 @@ unsafe extern "system" fn dev_create_heap(this: *mut c_void, desc: *const D3D12_
     note(Kind::Heap, riid);
     let mut d = unsafe { *desc };
     d.NodeMask = 0;
+    d.Type = pcrange::descriptor_heap_type(d.Type);
     host::log!("gfx: descriptor heap of type {} with {} slots, flags {}", d.Type.0, d.NumDescriptors, d.Flags.0);
     if d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && d.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE && d.NumDescriptors > 1_000_000 {
         // exe: X-231, X-252
@@ -1382,6 +1508,7 @@ fn game_step(ty: D3D12_DESCRIPTOR_HEAP_TYPE, real: usize) -> usize {
 
 unsafe extern "system" fn dev_increment_size(this: *mut c_void, ty: D3D12_DESCRIPTOR_HEAP_TYPE) -> u32 {
     let _ours = crate::ours();
+    let ty = pcrange::descriptor_heap_type(ty);
     if ty.0 < 4 {
         game_step(ty, unsafe { typed::<ID3D12Device>(this).GetDescriptorHandleIncrementSize(ty) } as usize) as u32
     } else {
@@ -1410,6 +1537,7 @@ unsafe extern "system" fn dev_create_root_signature(this: *mut c_void, node: u32
         b.hash(&mut h);
         let key = h.finish();
         let _ = pre(unsafe { *out }).root_key.set(key);
+        pipelib::root_made(real_of(unsafe { *out }) as usize, b);
         record_root(key, b);
         if cfg!(debug_assertions) {
             let w: Vec<u16> = format!("game root signature {key:016x}").encode_utf16().chain([0]).collect();
@@ -1686,6 +1814,7 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
     views::set_remainder(h.ptr, 0);
     let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
     views::set_facts(h.ptr, srv_facts(rd, unsafe { desc.as_ref() }));
+    views::set_owner(h.ptr, res as usize);
     let _shown = Shown(h.ptr);
     let h = dest(h);
     unsafe {
@@ -1716,6 +1845,7 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
     views::set_remainder(h.ptr, 0);
     let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
     views::set_facts(h.ptr, uav_facts(rd, unsafe { desc.as_ref() }));
+    views::set_owner(h.ptr, res as usize);
     let _shown = Shown(h.ptr);
     let h = dest(h);
     unsafe {
@@ -1778,7 +1908,8 @@ unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, de
     let h = dest(h);
     unsafe {
         let (v, r) = pc::<ID3D12Device>(this);
-        (v.CreateRenderTargetView)(r, real_of(res), desc, h)
+        let d = desc.as_ref().map(|d| D3D12_RENDER_TARGET_VIEW_DESC { Format: pcrange::format(d.Format, "a render-target view"), ..*d });
+        (v.CreateRenderTargetView)(r, real_of(res), d.as_ref().map_or(std::ptr::null(), |d| d as *const _), h)
     }
 }
 unsafe extern "system" fn dev_create_dsv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_DEPTH_STENCIL_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
@@ -1788,7 +1919,8 @@ unsafe extern "system" fn dev_create_dsv(this: *mut c_void, res: *mut c_void, de
     let h = dest(h);
     unsafe {
         let (v, r) = pc::<ID3D12Device>(this);
-        (v.CreateDepthStencilView)(r, real_of(res), desc, h)
+        let d = desc.as_ref().map(|d| D3D12_DEPTH_STENCIL_VIEW_DESC { Format: pcrange::format(d.Format, "a depth-stencil view"), ..*d });
+        (v.CreateDepthStencilView)(r, real_of(res), d.as_ref().map_or(std::ptr::null(), |d| d as *const _), h)
     }
 }
 // exe: C-01#14
@@ -1928,7 +2060,7 @@ fn console_sampler(c: *const u8) -> D3D12_SAMPLER_DESC {
         AddressW: mode(0x20),
         MipLODBias: f(0x30),
         MaxAnisotropy: u(0x34).clamp(1, 16),
-        ComparisonFunc: D3D12_COMPARISON_FUNC(cmp as i32),
+        ComparisonFunc: pcrange::comparison(cmp),
         BorderColor: [f(0x44), f(0x48), f(0x4c), f(0x50)],
         MinLOD: f(0x24),
         MaxLOD: f(0x28),
@@ -2020,7 +2152,7 @@ unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const 
     let desc = &pd as *const D3D12_RESOURCE_DESC;
     let hr = unsafe {
         let (v, r) = pc::<ID3D12Device>(this);
-        (v.CreateCommittedResource)(r, props, flags, desc, state, clear, &ID3D12Resource::IID, &mut real)
+        (v.CreateCommittedResource)(r, props, pcrange::heap_flags(flags), desc, D3D12_RESOURCE_STATES(pcrange::state(state.0)), clear, &ID3D12Resource::IID, &mut real)
     };
     if hr.is_err() {
         let d = unsafe { &*desc };
@@ -2041,25 +2173,14 @@ unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const 
 unsafe extern "system" fn dev_create_fence(this: *mut c_void, value: u64, flags: D3D12_FENCE_FLAGS, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let _ours = crate::ours();
     note(Kind::Fence, riid);
-    unsafe { give(Kind::Fence, typed::<ID3D12Device>(this).CreateFence::<ID3D12Fence>(value, flags), out, "a fence") }
+    unsafe { give(Kind::Fence, typed::<ID3D12Device>(this).CreateFence::<ID3D12Fence>(value, pcrange::fence_flags(flags)), out, "a fence") }
 }
 
-// exe: C-01#14
-/// Direct3D 12's resource flag bits. The console adds its own (0x20000 is seen, meaning open:
-/// X-213); those are dropped from the PC description and logged once per pattern.
-const PC_RESOURCE_FLAGS: i32 = 0x5ff;
-
+// exe: C-01#14, X-654
+/// The PC description of a game resource: its flags as the PC's (pcrange: the console's own bits,
+/// 0x20000 seen, X-213, are dropped and logged once per pattern), its format and layout.
 fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
-    let extra = d.Flags.0 & !PC_RESOURCE_FLAGS;
-    if extra != 0 {
-        static SEEN: Mutex<Vec<i32>> = Mutex::new(Vec::new());
-        let mut seen = SEEN.lock().unwrap();
-        if !seen.contains(&extra) {
-            seen.push(extra);
-            host::log!("gfx: console resource flags {extra:#x} dropped (no PC meaning)");
-        }
-    }
-    let mut flags = d.Flags.0 & PC_RESOURCE_FLAGS;
+    let mut flags = pcrange::resource_flags(d.Flags.0);
     // What this card allows the format (caps): the console lets more formats be targets or be
     // written by shaders. A flag the format can take directly or through a same-size cast (the
     // castable list every texture is made with) stays; one it cannot take at all goes, named and
@@ -2076,7 +2197,7 @@ fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
             }
         }
     }
-    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(flags), Layout: pc_layout(d.Dimension, d.Layout), ..*d }
+    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(flags), Layout: pc_layout(d.Dimension, d.Layout), Format: pcrange::format(d.Format, "a resource"), ..*d }
 }
 
 /// What this card allows each format, asked once per format (CheckFeatureSupport).
@@ -2153,6 +2274,7 @@ unsafe extern "system" fn dev_create_committed3(this: *mut c_void, props: *const
     note(Kind::Resource, riid);
     let game = GameDesc::of1(unsafe { &*desc });
     let d = pc_desc1(unsafe { &*desc });
+    let (flags, layout) = (pcrange::heap_flags(flags), D3D12_BARRIER_LAYOUT(console_layout(layout.0 as u32) as i32));
     let mut p = unsafe { *props };
     p.CreationNodeMask = 0;
     p.VisibleNodeMask = 0;
@@ -2306,7 +2428,7 @@ fn buffer_elem(format: u32) -> u64 {
 
 /// Whether `n` bytes at `p` can be read (committed, readable), to log what a pointer argument holds.
 #[allow(dead_code)]
-fn readable(p: usize, n: usize) -> bool {
+pub(crate) fn readable(p: usize, n: usize) -> bool {
     use windows::Win32::System::Memory::*;
     if p < 0x10000 {
         return false;
@@ -2435,6 +2557,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
     let (r, v) = unsafe { (*res, *view) };
     views::set_facts(game, srv_facts(Some(r), Some(&v)));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
+    views::set_owner(game, OWNER_AT | addr as usize);
     match home_at(&r, addr, mem::Access::Read) {
         AtHome::Buffer(home) => {
             let b = unsafe { v.Anonymous.Buffer };
@@ -2464,6 +2587,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
     let (mut r, v) = unsafe { (*res, *view) };
     r.Flags.0 &= 0x5ff; // the console's 0x20000 (X-213) has no PC meaning
     views::set_facts(game, uav_facts(Some(r), Some(&v)));
+    views::set_owner(game, OWNER_AT | unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) } as usize);
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
     match home_at(&r, addr, mem::Access::Write) {
         AtHome::Buffer(home) => {
@@ -3042,6 +3166,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     note(Kind::Resource, riid);
     MADE_AT.hit();
     let d = pc_desc1(unsafe { &*desc });
+    let layout = D3D12_BARRIER_LAYOUT(console_layout(layout.0 as u32) as i32);
     let dev: ID3D12Device10 = match unsafe { typed::<ID3D12Device>(this) }.cast() {
         Ok(d) => d,
         Err(e) => return e.code(),
@@ -3166,6 +3291,7 @@ unsafe extern "system" fn dev_create_query_heap(this: *mut c_void, desc: *const 
     note(Kind::QueryHeap, riid);
     let mut d = unsafe { *desc };
     d.NodeMask = 0;
+    d.Type = pcrange::query_heap_type(d.Type);
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if first(&N, 16) {
         host::log!("gfx: query heap of type {} with {} queries", d.Type.0, d.Count);
@@ -3607,6 +3733,9 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     }
     p.memory_waits.lock().unwrap().clear();
     p.fade.store(0, Relaxed);
+    for t in &p.tables {
+        t.store(0, Relaxed);
+    }
     // Pages of a recording that was not submitted: not on the card, back to the pool.
     for (_, s) in std::mem::take(&mut *p.stamp_pages.lock().unwrap()) {
         s.put();
@@ -3643,6 +3772,59 @@ pub(crate) fn first_draws(list: *mut c_void, what: std::fmt::Arguments) -> bool 
         host::log!("gfx: {what} with game pipeline {n} on {}{}", object_name(real_of(list)), if n >= from { " (left out: VICTORY_DRAWS_FROM)" } else { "" });
     }
     n >= from
+}
+
+/// `views::set_owner` for a view made at a game address: the address with this bit.
+const OWNER_AT: usize = 1 << 63;
+
+/// Diag: the first three draws of each pipeline log, per graphics root table bound, its first
+/// eight views: their facts, and what each was made over (the game resource and its game desc,
+/// whether stream made it, the layout gfx last moved it to; or the game address and its home).
+/// The picture question: a draw that leaves black reads a black, unbound or unfilled source.
+fn bound_views(list: *mut c_void) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let p = pre(list).pipeline.load(Relaxed);
+    if p.is_null() || pre(p).views_logged.fetch_add(1, Relaxed) >= 3 {
+        return;
+    }
+    let n = pre(p).number.load(Relaxed);
+    for (root, t) in pre(list).tables.iter().enumerate() {
+        let h = t.load(Relaxed) as usize;
+        if h == 0 {
+            continue;
+        }
+        for k in 0..8 {
+            let game = h + k * views::RECORD;
+            let f = views::facts(game);
+            if f == [0; FACT_WORDS] {
+                continue;
+            }
+            let o = views::owner(game);
+            let what = if o == 0 {
+                "made over: unknown".to_string()
+            } else if o & OWNER_AT != 0 {
+                let at = (o & !OWNER_AT) as u64;
+                format!("made at game address {at:#x}, home {}", mem::home(at).map_or("none".into(), |h| format!("{:p} +{:#x}", h.resource.as_raw(), h.offset)))
+            } else if kind_of(o as *mut c_void) == Some(Kind::Resource) {
+                let r = pre(o as *mut c_void);
+                format!("made over game resource {o:#x} (real {:p}, at {:#x}, made by stream {}, layout {})", real_of(o as *mut c_void), r.at.load(Relaxed), r.streamed.load(Relaxed), r.layout.load(Relaxed) as i64 - 1)
+            } else {
+                format!("made over {o:#x} (not a resource)")
+            };
+            host::log!("gfx: views of pipeline {n}: root table {root} entry {k}: facts {f:?}; {what}");
+        }
+    }
+}
+
+/// A draw on a list whose topology is the rect list: draw.rs logs and counts it.
+fn rect_draw(list: *mut c_void, first: u32, indexed: bool) {
+    let st = pre(list).draw.lock().unwrap();
+    if st.rect {
+        let p = pre(list).pipeline.load(Relaxed);
+        draw::rect_draw(&st, if p.is_null() { 0 } else { pre(p).number.load(Relaxed) }, first, indexed);
+    }
 }
 
 fn label(list: *mut c_void, compute: bool) {
@@ -3694,6 +3876,7 @@ unsafe extern "system" fn list_index_buffer(this: *mut c_void, v: *const D3D12_I
     let real = (!v.is_null()).then(|| {
         let mut d = unsafe { *v };
         d.BufferLocation = card_address(d.BufferLocation);
+        d.Format = pcrange::format(d.Format, "an index buffer");
         d
     });
     unsafe {
@@ -3746,6 +3929,8 @@ unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, f
         return;
     }
     draw_constants(this, first, first);
+    rect_draw(this, first, false);
+    bound_views(this);
     label(this, false);
     unsafe {
         let (v, r) = pc::<List>(this);
@@ -3762,6 +3947,8 @@ unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: 
         return;
     }
     draw_constants(this, base as u32, 0);
+    rect_draw(this, 0, true);
+    bound_views(this);
     label(this, false);
     unsafe {
         let (v, r) = pc::<List>(this);
@@ -3793,7 +3980,7 @@ unsafe extern "system" fn list_end_query(this: *mut c_void, heap: *mut c_void, t
     }
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.EndQuery)(r, real_of(heap), ty, i)
+        (v.EndQuery)(r, real_of(heap), pcrange::query_type(ty), i)
     }
 }
 // exe: X-462
@@ -3816,7 +4003,7 @@ unsafe extern "system" fn list_resolve_query(this: *mut c_void, heap: *mut c_voi
     }
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.ResolveQueryData)(r, real_of(heap), ty, start, n, d, doff)
+        (v.ResolveQueryData)(r, real_of(heap), pcrange::query_type(ty), start, n, d, doff)
     }
 }
 // exe: X-462
@@ -3838,8 +4025,15 @@ unsafe extern "system" fn list_graphics_constants(this: *mut c_void, i: u32, n: 
 }
 // exe: X-462
 /// List slot 70: OMSetDepthBounds(min, max) (ID3D12GraphicsCommandList1).
+static INVERTED_BOUNDS: host::Counter = host::Counter::new("gfx: depth bounds with min above max (the console passes no pixel; sent as the zero-width range at max)");
+// exe: X-649 (the console writes the pair raw; the PC needs 0 <= min <= max <= 1)
 unsafe extern "system" fn list_depth_bounds(this: *mut c_void, min: f32, max: f32) {
     let _ours = crate::ours();
+    let (mut min, max) = (min.clamp(0.0, 1.0), max.clamp(0.0, 1.0));
+    if min > max {
+        INVERTED_BOUNDS.hit();
+        min = max;
+    }
     match unsafe { typed::<List>(this) }.cast::<ID3D12GraphicsCommandList1>() {
         Ok(l) => unsafe { l.OMSetDepthBounds(min, max) },
         Err(_) => host::stop!("gfx: depth bounds on a list without ID3D12GraphicsCommandList1"),
@@ -3973,8 +4167,12 @@ unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void
         (v.CopyResource)(r, real_of(dst), real_of(src))
     }
 }
+/// Slot 20. The console's rect list (17) has no PC topology: sent raw, the driver hung the card
+/// at the first frame that set it (pcrange).
 unsafe extern "system" fn list_topology(this: *mut c_void, t: D3D_PRIMITIVE_TOPOLOGY) {
     let _ours = crate::ours();
+    pre(this).draw.lock().unwrap().rect = t.0 == pcrange::RECTLIST;
+    let t = pcrange::topology(t);
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.IASetPrimitiveTopology)(r, t)
@@ -4034,6 +4232,12 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
     let mut raw: Vec<[usize; 4]> = Vec::with_capacity(n as usize);
     for &w in unsafe { std::slice::from_raw_parts(b as *const [usize; 4], n as usize) } {
         let mut w = w;
+        // Flags (+4) and, for a transition, its states (+20, +24) as the PC's (pcrange).
+        w[0] = w[0] & 0xffff_ffff | (pcrange::barrier_flags((w[0] >> 32) as i32) as u32 as usize) << 32;
+        if w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION.0 as u32 {
+            w[2] = w[2] & 0xffff_ffff | (pcrange::state((w[2] >> 32) as i32) as u32 as usize) << 32;
+            w[3] = w[3] & !0xffff_ffff | pcrange::state(w[3] as u32 as i32) as u32 as usize;
+        }
         let aliasing = w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_ALIASING.0 as u32;
         if aliasing && (is_split(w[1] as *mut c_void) || is_split(w[2] as *mut c_void)) {
             host::stop!("gfx: an aliasing barrier on a split resource");
@@ -4337,6 +4541,9 @@ unsafe extern "system" fn list_graphics_table(this: *mut c_void, root: u32, h: u
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetGraphicsRootDescriptorTable)(r, root, table_handle(h));
+        if let Some(t) = pre(this).tables.get(root as usize) {
+            t.store(h, Relaxed);
+        }
         if let Some((p, k, start)) = table_start(pre(this).graphics_root.load(Relaxed), root, h) {
             (v.SetGraphicsRoot32BitConstant)(r, p, start, k);
         }

@@ -606,6 +606,11 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     unsafe { pr.as_ref().unwrap().swap.GetSourceSize(&mut sw, &mut sh) }.unwrap();
     assert_eq!((sw as i32, sh as i32), (shown_w, shown_h));
     drop(pr);
+    // A still is the presented surface read back at its shown size: magenta in, magenta out.
+    let rect = RECT { left: 0, top: 0, right: shown_w, bottom: shown_h };
+    let (sw, sh, px) = present::clear_and_read_back(&real_resource(surface).unwrap(), rect, [1.0, 0.0, 1.0, 1.0]).unwrap();
+    assert_eq!((sw, sh, px.len()), (shown_w, shown_h, (shown_w * shown_h * 4) as usize));
+    assert!(px.chunks_exact(4).all(|p| p == [255, 0, 255, 255]), "a read-back still pixel was not magenta");
 
     // Format caps: a 16-bit colour texture the console lets shaders write keeps its flag through
     // a same-size cast (sized with its castable list, no debug-layer error); a stencil family,
@@ -995,4 +1000,43 @@ fn layout_31_pair_on_this_runtime() {
             drop(pair.into_iter().flatten().map(|b| std::mem::ManuallyDrop::into_inner(b.pResource)).collect::<Vec<_>>());
         }
     }
+}
+
+/// The owner's rule: Direct3D errors are a ledger, and the run goes on. Two different bad calls
+/// and one made a thousand times (its text's numbers differ each time) give three rows with those
+/// counts, and nothing stops. The bad calls return an HRESULT: a void call (a view) that fails
+/// validation makes the debug layer remove the device.
+#[test]
+fn d3d_errors_are_a_ledger_and_the_run_goes_on() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| make_device().unwrap()).unwrap().join().unwrap();
+    if !debug_layer_on() {
+        println!("no debug layer here: the ledger not checked");
+        return;
+    }
+    let made = |d: D3D12_RESOURCE_DESC| unsafe {
+        let mut r: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, None, &mut r).is_ok()
+    };
+    let tex = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 4, Height: 4, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+    let rows = |part: &str| d3d_ledger::rows_with(part);
+    let sum = |part: &str| rows(part).iter().map(|r| r.2).sum::<u64>();
+    // More mip levels than a 4x4 texture has; a texture with no format; a buffer that is not
+    // row-major, 1,000 times at different widths.
+    let parts = ["MipLevels", "Format", "Layout"];
+    let was: Vec<u64> = parts.iter().map(|p| sum(p)).collect();
+    made(D3D12_RESOURCE_DESC { MipLevels: 9, ..tex });
+    made(D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_UNKNOWN, ..tex });
+    for k in 0..1000 {
+        made(D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 4096 + 256 * k, Height: 1, Format: DXGI_FORMAT_UNKNOWN, Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, ..tex });
+    }
+    let all: Vec<_> = parts.iter().map(|p| rows(p)).collect();
+    println!("ledger rows: {all:?}");
+    let grew: Vec<u64> = parts.iter().zip(&was).map(|(p, w)| sum(p) - w).collect();
+    assert_eq!(grew, [1, 1, 1000], "rows {all:?}");
+    assert!(rows("Layout").iter().any(|r| r.2 >= 1000), "one row for the repeated call: {all:?}");
+    assert!(rows("Device removal").is_empty(), "the bad calls removed the device");
+    // Addresses, numbers and quoted names vary between instances of one message.
+    assert_eq!(d3d_ledger::normalise("Resource 0x1F84DCD000 slice 12 named 'game list 4'"), d3d_ledger::normalise("Resource 0x2a slice 7 named 'x'"));
 }

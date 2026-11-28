@@ -341,9 +341,10 @@ fn set_sym(c: &mut Ctx, r: u32, x: Sym) -> Result<(), String> {
     c.sym.insert(r, x);
     c.written_s.remove(&r);
     c.konst.remove(&r);
-    // A lane mask held in this register (or the pair it starts) is gone (lane G).
+    // A lane mask held in this register (or the wave64 pair it ends) is gone (lane G); a wave32
+    // mask is one register (tree mode knows the size).
     c.masks.remove(&r);
-    if r > 0 {
+    if r > 0 && !(c.tree && !c.w64) {
         c.masks.remove(&(r - 1));
     }
     Ok(())
@@ -425,9 +426,15 @@ impl Ctx {
                 if self.exec_saves.contains(&code) || code > 0 && self.exec_saves.contains(&(code - 1)) {
                     return refuse("a copy of exec used as data");
                 }
-                if let Some(x) = self.sym.get(&code) {
+                if let Some(x) = self.sym.get(&code).copied() {
+                    // Lane H: an image descriptor's size words, from lane C's view facts.
+                    if let Some(e) = compute::tsharp_word(self, x) {
+                        return e;
+                    }
                     return refuse(format!("s{code} holds {x:?}, used as a number"));
                 }
+                // The high word of a wave64 mask pair too; a wave32 mask is one register (tree
+                // mode knows the size).
                 if self.masks.contains(&code) || code > 0 && !(self.tree && !self.w64) && self.masks.contains(&(code - 1)) {
                     // Lane H: the console wave's mask, asked of the group.
                     return compute::mask_value(self, code);
@@ -910,6 +917,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
 
 /// One instruction other than a scalar branch or stop (SOPP), as either walk runs it.
 fn step(c: &mut Ctx, i: &Inst, stage: u32, weights_ok: bool) -> Result<(), String> {
+    let uni_load = uniform_load(c, i);
     let name = i.name().unwrap();
     match i.enc {
         Enc::Smem => smem(c, i)?,
@@ -938,8 +946,9 @@ fn step(c: &mut Ctx, i: &Inst, stage: u32, weights_ok: bool) -> Result<(), Strin
         Enc::Vop3p if name.starts_with("v_fma_mix") => fma_mix(c, i)?,
         Enc::Vop3p => compute::vop3p(c, i)?,
     }
-    // Any other vector write (loads, interpolation, compares into VGPRs): not known uniform.
-    uniform_after(c, i, false);
+    // Any other vector write (interpolation, compares into VGPRs, loads from per-thread
+    // addresses): not known uniform.
+    uniform_after(c, i, uni_load);
     Ok(())
 }
 

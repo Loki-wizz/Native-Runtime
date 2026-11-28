@@ -193,7 +193,7 @@ pub(crate) unsafe fn serialize(d: &D3D12_VERSIONED_ROOT_SIGNATURE_DESC, blob: *m
             D3D_ROOT_SIGNATURE_VERSION_1_2 => {
                 let mut r = d.Anonymous.Desc_1_2;
                 (r.NumParameters, r.pParameters) = (n, ps.as_ptr());
-                r.Flags |= HEAP_INDEXED;
+                r.Flags = crate::pcrange::root_flags(r.Flags) | HEAP_INDEXED;
                 D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_2, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_2: r } }
             }
             v => {
@@ -203,7 +203,7 @@ pub(crate) unsafe fn serialize(d: &D3D12_VERSIONED_ROOT_SIGNATURE_DESC, blob: *m
                 } else {
                     d.Anonymous.Desc_1_1
                 };
-                let r = D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: n, pParameters: ps.as_ptr(), Flags: r.Flags | HEAP_INDEXED, ..r };
+                let r = D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: n, pParameters: ps.as_ptr(), Flags: crate::pcrange::root_flags(r.Flags) | HEAP_INDEXED, ..r };
                 D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_1, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: r } }
             }
         }

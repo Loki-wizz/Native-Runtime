@@ -7,7 +7,7 @@ use super::*;
 /// pointer): the copy holds the same symbols, as `s_mov_b32` keeps them (guide 12.3 SOP1,
 /// S_MOV_B64: D = S0, 64 bits). A half that is data is copied as data. Ok(true): handled.
 pub(super) fn mov64(c: &mut Ctx, d: u32, s0: u32) -> Result<bool, String> {
-    if d >= 104 || s0 >= 104 || !(c.sym.contains_key(&s0) || c.sym.contains_key(&(s0 + 1))) {
+    if d > 104 || s0 > 104 || !(c.sym.contains_key(&s0) || c.sym.contains_key(&(s0 + 1))) {
         return Ok(false);
     }
     for j in 0..2 {

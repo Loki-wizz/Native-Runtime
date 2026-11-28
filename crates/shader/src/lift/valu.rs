@@ -214,6 +214,10 @@ pub(super) fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     // V_READLANE_B32 (RDNA 2 guide 12.12): an SGPR takes S0 of lane S1 mod the wave size,
     // whatever exec holds. Through the lane exchange: the wave's first thread is gi rounded down
     // to the wave size.
+    // Lane H: a scalar register parked in a lane of a VGPR kept for that (a spill).
+    if let Some(r) = compute::spill(c, i, name) {
+        return r;
+    }
     if name == "v_readlane_b32" && i.enc == Enc::Vop3 {
         if i.f(15, 8) != 0 || i.f(63, 59) != 0 {
             return refuse(format!("{name} with modifiers"));

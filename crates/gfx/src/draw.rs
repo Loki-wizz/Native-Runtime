@@ -42,6 +42,8 @@ pub(crate) struct DrawState {
     pub vbs: [Vb; SLOTS],
     page: Option<(ID3D12Resource, usize, u64)>,
     used: usize,
+    /// The list's topology is the console's rect list (pcrange::RECTLIST).
+    pub rect: bool,
 }
 
 impl DrawState {
@@ -49,6 +51,7 @@ impl DrawState {
     pub(crate) fn reset(&mut self) {
         self.page = None;
         self.used = 0;
+        self.rect = false;
     }
 }
 
@@ -113,4 +116,37 @@ pub(crate) fn constants(list: *mut c_void, st: &mut DrawState, s2: u32, v0_bias:
     st.used += DRAW_BYTES;
     DRAW_CONSTANTS.hit();
     Some(at)
+}
+
+static RECT_DRAWS: host::Counter = host::Counter::new("gfx: rect-list draws");
+static RECT_NOT_FIRST: host::Counter = host::Counter::new("gfx: rect draws whose first vertex is not the right-angle corner (slot 0's first two floats read as x, y; non-indexed draws)");
+
+/// A rect-list draw (orchestrator: see the corner rule on the game's own data): the first three
+/// per pipeline log slot 0's first three vertices (up to four floats each), and every
+/// non-indexed one counts whether vertex 0 is the corner (shares x with one vertex and y with
+/// the other). Reading slot 0's first floats as the position is an assumption.
+pub(crate) fn rect_draw(st: &DrawState, pipeline: u64, first: u32, indexed: bool) {
+    RECT_DRAWS.hit();
+    let vb = st.vbs[0];
+    if indexed || vb.addr == 0 || vb.stride < 8 || (vb.size as u64) < (first as u64 + 3) * vb.stride as u64 {
+        return;
+    }
+    let at = |k: u64| vb.addr + (first as u64 + k) * vb.stride as u64;
+    if !crate::readable(at(0) as usize, 2 * vb.stride as usize + 8) {
+        return;
+    }
+    let f = |k: u64, i: u64| unsafe { std::ptr::read_unaligned((at(k) + 4 * i) as *const f32) };
+    let v: Vec<Vec<f32>> = (0..3).map(|k| (0..(vb.stride as u64 / 4).min(4)).map(|i| f(k, i)).collect()).collect();
+    let corner = |c: usize, a: usize, b: usize| (v[c][0] == v[a][0] && v[c][1] == v[b][1]) || (v[c][0] == v[b][0] && v[c][1] == v[a][1]);
+    if !corner(0, 1, 2) {
+        RECT_NOT_FIRST.hit();
+    }
+    static SEEN: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
+    let mut g = SEEN.lock().unwrap();
+    let n = g.get_or_insert_with(HashMap::new).entry(pipeline).or_insert(0);
+    *n += 1;
+    if *n <= 3 {
+        let which = (0..3).find(|&c| corner(c, (c + 1) % 3, (c + 2) % 3));
+        host::log!("gfx: rect draw on pipeline {pipeline}: slot 0 stride {} vertices {:?}; the right-angle corner is vertex {which:?}", vb.stride, v);
+    }
 }

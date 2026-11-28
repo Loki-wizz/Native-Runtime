@@ -172,7 +172,11 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
     }).collect();
     cache_matches_constants();
     let keys = shader::cache::pipeline_keys(&present.iter().map(|x| x.2).collect::<Vec<_>>(), &elems);
+    let mut vs_key = None;
     for (&(off, stage, c), key) in present.iter().zip(keys) {
+        if stage == "VS" {
+            vs_key = key.clone();
+        }
         let len = c.len();
         all.push((stage, digest(c), len, c));
         match key.and_then(|k| shader::cache::dxil_by_key(&k)) {
@@ -195,9 +199,36 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
         host::meter::count("gfx: pipelines with a program missing", 1, false);
         return Err(record(n, &lacks, None));
     }
-    let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: s.len(), pPipelineStateSubobjectStream: s.as_mut_ptr() as *mut _ };
+    // Every enum field the PC takes from a fixed set (pcrange). A rect-list pipeline is made as a
+    // triangle one with lane D's geometry program in the GS field (+0x70), which turns each
+    // three-vertex rect into a four-vertex strip.
+    match crate::pcrange::stream(&mut s, &elems.iter().map(|e| e.2).collect::<Vec<_>>()) {
+        Ok(false) => {}
+        Ok(true) => match vs_key.as_deref().and_then(shader::cache::rect_gs) {
+            Some(gs) => {
+                s[0x78..0x80].copy_from_slice(&(gs.as_ptr() as u64).to_le_bytes());
+                s[0x80..0x88].copy_from_slice(&(gs.len() as u64).to_le_bytes());
+                keep.push(gs);
+                RECT_GS.hit();
+            }
+            None => {
+                if RECT_NO_GS.hit() <= 4 {
+                    host::log!("gfx: pipeline {n}: a rect-list pipeline whose vertex program ({vs_key:?}) has no geometry program in rectgs.tsv: one triangle per rect");
+                }
+            }
+        },
+        Err(why) => {
+            host::log!("gfx: pipeline {n}: {why}");
+            if !skip_missing() {
+                host::stop!("gfx: a pipeline with a value the PC lacks");
+            }
+            REFUSED_PIPELINES.hit();
+            return Err(record(n, &all, Some(why)));
+        }
+    }
     let dev2: ID3D12Device2 = dev.cast().unwrap_or_else(|_| host::stop!("gfx: the device has no pipeline streams (ID3D12Device2)"));
-    match crate::errors_expected(|| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(&desc) }) {
+    // From the warm-up, the pipeline library, or made (and stored).
+    match crate::errors_expected(|| crate::pipelib::graphics(&mut s, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })) {
         Ok(p) => {
             name(&p, n);
             Ok(p)
@@ -218,6 +249,9 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
         }
     }
 }
+
+static RECT_GS: host::Counter = host::Counter::new("gfx: rect-list pipelines given their geometry program (the 4th corner)");
+static RECT_NO_GS: host::Counter = host::Counter::new("gfx: rect-list pipelines with no geometry program (one triangle per rect)");
 
 thread_local! {
     static LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -361,7 +395,7 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
         CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr() as *const _, BytecodeLength: dxil.len() },
         ..Default::default()
     };
-    let r = crate::errors_expected(|| unsafe { dev.CreateComputePipelineState::<ID3D12PipelineState>(&d) });
+    let r = crate::errors_expected(|| crate::pipelib::compute(&d, &dxil, |d| unsafe { dev.CreateComputePipelineState::<ID3D12PipelineState>(d) }));
     let _ = std::mem::ManuallyDrop::into_inner(d.pRootSignature);
     match r {
         Ok(p) => Ok(p),

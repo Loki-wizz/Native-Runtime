@@ -869,6 +869,7 @@ pub(crate) fn run(tables: &[Exports]) -> ! {
     };
     EXE_BASE.store(exe_mod.img.base, Ordering::Release);
     crate::listen::arm_file(exe_mod.img.base, exe_mod.img.size);
+    crate::listen::arm_probes(exe_mod.img.base, exe_mod.img.size);
     if dry {
         log!("host: dry run: everything mapped and bound, no game code run");
         crate::stop_counts();
@@ -1205,6 +1206,10 @@ static T_PATHS: crate::Counter = crate::Counter::new("host: T: paths translated 
 static UNMAPPED: crate::Counter = crate::Counter::new("host: paths on a drive not mapped to a PC folder (gathering run: answered not found)");
 const FILE_OVERRIDES: &[(&str, fn() -> usize)] = &[
     ("CreateFileW", || create_file_w as *const () as usize),
+    ("ReadFile", || read_file as *const () as usize),
+    ("SetFilePointerEx", || set_file_pointer_ex as *const () as usize),
+    ("GetFileSizeEx", || get_file_size_ex as *const () as usize),
+    ("CloseHandle", || close_handle as *const () as usize),
     ("GetFileAttributesW", || get_file_attributes_w as *const () as usize),
     ("GetFileAttributesExW", || get_file_attributes_ex_w as *const () as usize),
     ("GetFileAttributesA", || get_file_attributes_a as *const () as usize),
@@ -1219,6 +1224,9 @@ const FILE_OVERRIDES: &[(&str, fn() -> usize)] = &[
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" {
     fn CreateFileW(p: *const u16, access: u32, share: u32, sa: usize, disp: u32, flags: u32, tmpl: isize) -> isize;
+    fn ReadFile(h: isize, buf: *mut u8, n: u32, read: *mut u32, ov: *mut [u32; 8]) -> i32;
+    fn SetFilePointerEx(h: isize, to: i64, at: *mut i64, how: u32) -> i32;
+    fn GetFileSizeEx(h: isize, size: *mut i64) -> i32;
     fn GetFileAttributesW(p: *const u16) -> u32;
     fn GetFileAttributesExW(p: *const u16, level: u32, info: *mut c_void) -> i32;
     fn FindFirstFileW(p: *const u16, data: *mut c_void) -> isize;
@@ -1321,7 +1329,65 @@ unsafe extern "system" fn create_file_w(p: *const u16, access: u32, share: u32, 
     }
     let h = CreateFileW(arg(p, &pc), access, share, sa, disp, flags, tmpl);
     file_log(&format!("CreateFileW(access {access:#x}, disposition {disp})"), &pc, h != -1);
+    if crate::archlog::on() {
+        let err = GetLastError();
+        let path = String::from_utf16_lossy(&pc[..pc.len().saturating_sub(1)]);
+        crate::archlog::open(&format!("file (CreateFileW flags {flags:#x})"), &path, h as usize, h != -1, err);
+        SetLastError(err);
+    }
     h
+}
+
+// The game's Windows file reads (VICTORY_ARCHIVE_LOG: archives' reads logged; otherwise passed
+// straight on). An overlapped read names its offset in the OVERLAPPED; a plain one reads at the
+// file's position.
+unsafe extern "system" fn read_file(h: isize, buf: *mut u8, n: u32, read: *mut u32, ov: *mut [u32; 8]) -> i32 {
+    if crate::archlog::name(h as usize).is_none() {
+        return ReadFile(h, buf, n, read, ov);
+    }
+    let off = if ov.is_null() {
+        let mut at = 0i64;
+        (SetFilePointerEx(h, 0, &mut at, 1) != 0).then_some(at as u64)
+    } else {
+        Some((*ov)[4] as u64 | ((*ov)[5] as u64) << 32)
+    };
+    let k = crate::archlog::read("file", h as usize, off, n as u64, buf as usize, GetCurrentThreadId());
+    let r = ReadFile(h, buf, n, read, ov);
+    let err = GetLastError();
+    let got = if read.is_null() { 0 } else { *read } as u64;
+    if r != 0 {
+        let head = (got > 0).then(|| std::slice::from_raw_parts(buf, got.min(4) as usize));
+        crate::archlog::done(k, got, if got < n as u64 { "returned TRUE, short" } else { "returned TRUE" }, head);
+    } else if err == 997 {
+        crate::archlog::done(k, 0, "pending (ERROR_IO_PENDING: the OVERLAPPED's event signals it)", None);
+    } else {
+        crate::archlog::done(k, got, &format!("returned FALSE, error {err}"), None);
+    }
+    SetLastError(err);
+    r
+}
+unsafe extern "system" fn set_file_pointer_ex(h: isize, to: i64, at: *mut i64, how: u32) -> i32 {
+    let r = SetFilePointerEx(h, to, at, how);
+    if crate::archlog::name(h as usize).is_some() {
+        let err = GetLastError();
+        let now = if at.is_null() { "?".to_string() } else { format!("{:#x}", *at) };
+        crate::archlog::note("file", h as usize, &format!("seek {to:#x} from {} -> {now} ({})", ["start", "current", "end"].get(how as usize).unwrap_or(&"?"), if r != 0 { "ok" } else { "failed" }));
+        SetLastError(err);
+    }
+    r
+}
+unsafe extern "system" fn get_file_size_ex(h: isize, size: *mut i64) -> i32 {
+    let r = GetFileSizeEx(h, size);
+    if crate::archlog::name(h as usize).is_some() {
+        let err = GetLastError();
+        crate::archlog::note("file", h as usize, &format!("size {}", if r != 0 && !size.is_null() { format!("{:#x}", *size) } else { "failed".into() }));
+        SetLastError(err);
+    }
+    r
+}
+unsafe extern "system" fn close_handle(h: isize) -> i32 {
+    crate::archlog::close(h as usize);
+    CloseHandle(h)
 }
 unsafe extern "system" fn get_file_attributes_w(p: *const u16) -> u32 {
     let (pc, _) = pc_path(p);
@@ -1487,6 +1553,33 @@ mod tests {
         assert!(!on_g && p.ends_with(r"\unmapped-drive\Q\somewhere\x.exe") && super::ours(&p), "{p}");
         assert_eq!(super::UNMAPPED.get(), before + 1);
         assert!(!std::path::Path::new(&p).parent().unwrap().exists());
+    }
+
+    /// VICTORY_ARCHIVE_LOG: an archive opened and read through the game's file calls is
+    /// tracked by its handle (offset, bytes, first bytes), and forgotten at its close; the
+    /// calls answer as Windows does.
+    #[test]
+    fn archive_reads_are_logged_and_answered_as_windows_answers() {
+        std::env::set_var("VICTORY_ARCHIVE_LOG", "1");
+        let dir = std::env::temp_dir().join("victory-t").join("archlog-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("t.rpf");
+        std::fs::write(&f, b"RPF9 and the rest").unwrap();
+        let w: Vec<u16> = f.to_string_lossy().encode_utf16().chain([0]).collect();
+        unsafe {
+            let h = super::create_file_w(w.as_ptr(), 0x8000_0000, 1, 0, 3, 0x80, 0);
+            assert_ne!(h, -1);
+            assert!(crate::archlog::name(h as usize).is_some_and(|p| p.contains("t.rpf")));
+            let mut buf = [0u8; 8];
+            let mut got = 0u32;
+            assert_ne!(super::read_file(h, buf.as_mut_ptr(), 8, &mut got, std::ptr::null_mut()), 0);
+            assert_eq!((got, &buf[..4]), (8, &b"RPF9"[..]));
+            let mut size = 0i64;
+            assert_ne!(super::get_file_size_ex(h, &mut size), 0);
+            assert_eq!(size, 17);
+            assert_ne!(super::close_handle(h), 0);
+            assert!(crate::archlog::name(h as usize).is_none());
+        }
     }
 
     /// The command line and argv name the game's exe on the package drive, never our host.

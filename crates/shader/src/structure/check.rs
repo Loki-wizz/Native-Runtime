@@ -88,7 +88,7 @@ impl Thread {
                 let b = if active {
                     let n = &mut self.runs[k];
                     *n += 1;
-                    lane_bit(seed, k, l, *n)
+                    sim::uniform_bit(&self.r, i, k, seed, *n).unwrap_or_else(|| lane_bit(seed, k, l, *n))
                 } else {
                     false
                 };
@@ -289,6 +289,23 @@ struct Simt<'a> {
     never_skip: bool,
 }
 
+thread_local! {
+    /// Filled while a tree runs as the console's whole wave (`recheck`, group = lanes).
+    static QUAD_SPLIT: std::cell::RefCell<Option<std::collections::BTreeSet<usize>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// An instruction that reads the other pixels of its 2x2 quad: s_wqm of exec (whole quad
+/// mode: a thread stays on for its quad), a quad_perm DPP move, a sample with implicit
+/// derivatives.
+pub fn quad_read(i: &Inst) -> bool {
+    let n = name(i);
+    match i.enc {
+        Enc::Sop1 => n.starts_with("s_wqm") && sdst(i) == Some(EXEC),
+        Enc::Mimg => n.starts_with("image_sample") && !n.contains("_l") && !n.contains("_d"),
+        _ => i.ext == crate::isa::Ext::Dpp16 && i.f(48, 40) <= 0xff,
+    }
+}
+
 /// `run_tree_in`'s group for the never-skip check: no PC wave is asked anything, every wave
 /// test takes its "some thread has its bit" side.
 pub const NEVER_SKIP: u32 = 0;
@@ -307,6 +324,13 @@ impl Simt<'_> {
                 Node::Code(insts) => {
                     // One instruction across the lanes present, then the next.
                     for &(k, active) in insts {
+                        if quad_read(&self.code[k]) && !live.iter().all(|&l| (l & !3..(l & !3) + 4).all(|p| live.contains(&p))) {
+                            QUAD_SPLIT.with(|q| {
+                                if let Some(q) = q.borrow_mut().as_mut() {
+                                    q.insert(k);
+                                }
+                            });
+                        }
                         // A mask read as data is the wave's mask: the bits of the threads here.
                         let srcs: Vec<usize> = self.mask_data.range((k, 0)..=(k, u32::MAX)).map(|x| x.1 as usize).collect();
                         if !srcs.is_empty() {
@@ -523,6 +547,9 @@ pub fn check_in(code: &[Inst], w64: bool, seeds: u32, merge: std::collections::H
 /// threads (no new graph build): Ok(seeds compared).
 pub fn recheck(st: &mut super::Structured, code: &[Inst], w64: bool, seeds: u32, group: u32) -> Result<u32, String> {
     let lanes = if w64 { 64 } else { 32 };
+    // The run as the console's wave also shows where quads are whole (quad_split).
+    let whole_wave = group == lanes;
+    QUAD_SPLIT.with(|q| *q.borrow_mut() = whole_wave.then(Default::default));
     let mut cache: Option<(u64, Vec<(Trace, Ending)>)> = None;
     let (n, capped) = compare(code, lanes, seeds, |l, seed, cap| {
         if cache.as_ref().is_none_or(|c| c.0 != seed) {
@@ -532,6 +559,9 @@ pub fn recheck(st: &mut super::Structured, code: &[Inst], w64: bool, seeds: u32,
     })?;
     st.caps.seeds_compared = n;
     st.caps.seeds_capped = capped;
+    if let Some(q) = QUAD_SPLIT.with(|q| q.borrow_mut().take()) {
+        st.quad_split = q;
+    }
     // A check that compared nothing proves nothing.
     if n == 0 && seeds > 0 {
         return Err(format!("refused: no seed compared: all {capped} wave runs reached the 60,000-step cap (at 0x0)"));
@@ -598,7 +628,7 @@ pub fn structured_with(code: &[Inst], w64: bool, mut merge: std::collections::Ha
             Ok(t) => {
                 let all_run = merge.len() >= code.len();
                 let caps = super::Caps { rounds, all_run, skip_searches_cut: cut + g.skip_searches_cut, run_instructions: run_count(&t), ..Default::default() };
-                break super::Structured { body: t, lane_scc: g.lane_scc, wave_scc: g.wave_scc, wave_any_at: g.wave_any_at, wave_votes: g.wave_votes, mask_data: g.mask_data, caps, opaque: Vec::new() };
+                break super::Structured { body: t, lane_scc: g.lane_scc, wave_scc: g.wave_scc, wave_any_at: g.wave_any_at, wave_votes: g.wave_votes, mask_data: g.mask_data, caps, opaque: Vec::new(), quad_split: Default::default() };
             }
             Err(cycle) => {
                 cut += g.skip_searches_cut;

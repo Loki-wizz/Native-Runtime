@@ -218,6 +218,12 @@ pub(super) fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
                 "s_mov_b32" => (Some(a), None),
                 "s_not_b32" => (Some(format!("(~{a})")), Some(format!("(~{a}) != 0u ? 1u : 0u"))),
                 "s_brev_b32" => (Some(format!("reversebits({a})")), None),
+                // S_BITSET0/1_B32 (guide 12.3): D.u[S0.u[4:0]] = 0 / 1, the other bits of D kept.
+                "s_bitset0_b32" | "s_bitset1_b32" => {
+                    let o = old(c)?;
+                    let e = if name == "s_bitset0_b32" { format!("({o} & ~(1u << ({a} & 31u)))") } else { format!("({o} | (1u << ({a} & 31u)))") };
+                    (Some(e), None)
+                }
                 "s_bcnt1_i32_b32" => (Some(format!("countbits({a})")), Some(format!("{a} != 0u ? 1u : 0u"))),
                 "s_bcnt0_i32_b32" => (Some(format!("countbits(~{a})")), Some(format!("~{a} != 0u ? 1u : 0u"))),
                 "s_ff1_i32_b32" => (Some(format!("firstbitlow({a})")), None),
@@ -230,15 +236,6 @@ pub(super) fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
                     need_scc(c)?;
                     let o = old(c)?;
                     (Some(format!("(scc != 0u ? {a} : {o})")), None)
-                }
-                // Lane H (guide 12.3 SOP1): one bit of D, at S0[4:0], set to 0 or 1; SCC kept.
-                "s_bitset0_b32" => {
-                    let o = old(c)?;
-                    (Some(format!("({o} & ~(1u << ({a} & 31u)))")), None)
-                }
-                "s_bitset1_b32" => {
-                    let o = old(c)?;
-                    (Some(format!("({o} | (1u << ({a} & 31u)))")), None)
                 }
                 _ => return refuse(format!("{name} not lifted yet")),
             }
@@ -334,6 +331,8 @@ pub(super) fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         let (a, b) = (konst_of(c, s0, i.lit), konst_of(c, s1, i.lit));
         let v = match (i.enc, name) {
             (Enc::Sop1, "s_mov_b32") => a,
+            // S_BREV_B32 (guide 12.3): D = S0 with its bits reversed (masks built by the compiler).
+            (Enc::Sop1, "s_brev_b32") => a.map(u32::reverse_bits),
             (Enc::Sopk, "s_movk_i32") => Some(simm),
             (Enc::Sop2, "s_bfm_b32") => a.zip(b).map(|(a, b)| ((1u32 << (a & 31)).wrapping_sub(1)) << (b & 31)),
             (Enc::Sop2, "s_or_b32") => a.zip(b).map(|(a, b)| a | b),
