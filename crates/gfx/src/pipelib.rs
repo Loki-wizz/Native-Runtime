@@ -353,7 +353,15 @@ static LOAD_MISSES: host::Counter = host::Counter::new("gfx: pipeline library lo
 
 /// `key`'s pipeline from the library, only if the library holds it.
 fn load<T>(key: u128, f: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<T>) -> Option<T> {
-    let lib = LIB.lock().unwrap().as_ref().filter(|l| l.held.contains(&key)).map(|l| l.lib.clone())?;
+    // A library busy storing or serializing is a miss (the pipeline is made), never a wait: the
+    // game's threads do not stand behind the driver's work under the library's lock (gate4a's
+    // 30-second stall stood in this lock while the driver compiled).
+    let Ok(g) = LIB.try_lock() else {
+        BUSY.hit();
+        return None;
+    };
+    let lib = g.as_ref().filter(|l| l.held.contains(&key)).map(|l| l.lib.clone())?;
+    drop(g);
     let n = name(key);
     let r = f(&lib, PCWSTR(n.as_ptr())).ok();
     if r.is_none() {
@@ -367,13 +375,47 @@ fn holds(key: u128) -> bool {
     LIB.lock().unwrap().as_ref().is_some_and(|l| l.held.contains(&key))
 }
 
+/// Pipelines to store that found the library busy: the flusher stores them.
+static PENDING: Mutex<Vec<(u128, ID3D12PipelineState)>> = Mutex::new(Vec::new());
+static BUSY: host::Counter = host::Counter::new("gfx: pipeline library busy at a load or store (a load made anew, a store left to the flusher)");
+
 fn store(key: u128, p: &ID3D12PipelineState) {
-    let mut g = LIB.lock().unwrap();
+    let Ok(mut g) = LIB.try_lock() else {
+        BUSY.hit();
+        PENDING.lock().unwrap().push((key, p.clone()));
+        return;
+    };
+    // The warm-up's idle-priority workers hold the lock at normal priority (no inversion with
+    // the game's threads under a loaded processor).
+    let _normal = Normal::now();
     if let Some(l) = g.as_mut() {
-        let n = name(key);
-        if !l.held.contains(&key) && unsafe { l.lib.StorePipeline(PCWSTR(n.as_ptr()), p) }.is_ok() {
-            l.held.insert(key);
-            l.dirty = true;
+        store_in(l, key, p);
+    }
+}
+
+fn store_in(l: &mut Lib, key: u128, p: &ID3D12PipelineState) {
+    let n = name(key);
+    if !l.held.contains(&key) && unsafe { l.lib.StorePipeline(PCWSTR(n.as_ptr()), p) }.is_ok() {
+        l.held.insert(key);
+        l.dirty = true;
+    }
+}
+
+/// This thread at normal priority until dropped (from below normal only).
+struct Normal(Option<i32>);
+impl Normal {
+    fn now() -> Normal {
+        use windows::Win32::System::Threading::*;
+        let t = unsafe { GetCurrentThread() };
+        let p = unsafe { GetThreadPriority(t) };
+        Normal((p < THREAD_PRIORITY_NORMAL.0 && unsafe { SetThreadPriority(t, THREAD_PRIORITY_NORMAL) }.is_ok()).then_some(p))
+    }
+}
+impl Drop for Normal {
+    fn drop(&mut self) {
+        use windows::Win32::System::Threading::*;
+        if let Some(p) = self.0 {
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(p)) };
         }
     }
 }
@@ -475,6 +517,12 @@ pub(crate) fn flush() {
         }
     }
     if let Ok(mut g) = LIB.try_lock() {
+        let _normal = Normal::now();
+        if let Some(l) = g.as_mut() {
+            for (k, p) in std::mem::take(&mut *PENDING.lock().unwrap()) {
+                store_in(l, k, &p);
+            }
+        }
         if let Some(l) = g.as_mut().filter(|l| l.dirty) {
             let mut b = vec![0u8; unsafe { l.lib.GetSerializedSize() }];
             if unsafe { l.lib.Serialize(&mut b) }.is_ok() {
