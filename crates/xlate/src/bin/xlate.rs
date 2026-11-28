@@ -238,6 +238,16 @@ fn stage_number(kind: &str) -> &'static str {
     }
 }
 
+/// The reason a container with no console code part gets (foreign.tsv, not misses.tsv).
+const FOREIGN: &str = "no console code part";
+
+/// The container's part tags in order.
+fn part_tags(c: &[u8]) -> Vec<String> {
+    let u = |o: usize| c.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    let n = u(28).unwrap_or(0).min(64);
+    (0..n).filter_map(|k| u(32 + 4 * k).and_then(|o| c.get(o..o + 4))).map(|t| String::from_utf8_lossy(t).into_owned()).collect()
+}
+
 /// Returns the number of programs not converted (misses.tsv).
 fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     let t0 = std::time::Instant::now();
@@ -260,7 +270,14 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
                     let Some((src, _, c)) = list.get(k) else { break };
                     let key = hex(&c[4..20]);
                     let kind = shader::container::kind(c).map_or("?".to_string(), |x| x.0.to_string());
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| xlate::emit::translate(c)));
+                    // A container with no console code (the title's libraries: XboxBvhBuilder's
+                    // DXIL, FidelityFX's own code) is not the translator's: foreign.tsv.
+                    let parts = part_tags(c);
+                    let r = if parts.iter().any(|t| t == "PRIV") {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| xlate::emit::translate(c).map_err(|e| e.to_string())))
+                    } else {
+                        Ok(Err(format!("{FOREIGN} (parts {})", parts.join(","))))
+                    };
                     let res = match r {
                         Err(_) => Err("translator panic".to_string()),
                         Ok(Err(e)) => Err(e.to_string()),
@@ -314,6 +331,8 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     let mut index = format!("{marker}\n");
     index += &format!("key{t}layout_hash{t}stage{t}kind{t}name{t}source{t}result\n");
     let mut misses = format!("key{t}stage{t}name{t}reason\n");
+    let mut foreign = format!("key{t}stage{t}source{t}parts\n");
+    let mut foreigners = 0;
     let mut missed = 0;
     let mut by_kind: std::collections::BTreeMap<String, [usize; 2]> = Default::default();
     // (lane G) mesh programs over D3D12's 32 KiB, made per pixel program (meshpairs.tsv): out of
@@ -342,6 +361,12 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
                 e[1] += 1;
                 if covered[key] == 0 { "packed".to_string() } else { format!("pairs {}", covered[key]) }
             }
+            Err(why) if why.starts_with(FOREIGN) => {
+                foreign += &format!("{key}{t}{kind}{t}{src}{t}{}
+", why.rsplit("parts ").next().unwrap_or("").trim_end_matches(')'));
+                foreigners += 1;
+                "foreign".to_string()
+            }
             Err(why) => {
                 let r = reasons.entry(format!("{kind}: {why}")).or_insert((0, format!("{key} {name} {src}")));
                 r.0 += 1;
@@ -355,12 +380,14 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     }
     std::fs::write(out.join("index.tsv"), index).map_err(|e| e.to_string())?;
     std::fs::write(out.join("misses.tsv"), &misses).map_err(|e| e.to_string())?;
+    std::fs::write(out.join("foreign.tsv"), &foreign).map_err(|e| e.to_string())?;
     let mut report = format!("xlate build: {} containers in {:.0} s on {threads} threads\n{marker}\n", rows.len(), t0.elapsed().as_secs_f64());
     for (k, [n, ok]) in &by_kind {
         report += &format!("  {k}: {ok} of {n}\n");
     }
     report += &format!("rect geometry programs: {made} of {} vertex programs\n", rects.len());
     report += &pair_report;
+    report += &format!("no console code, not the translator's (foreign.tsv): {foreigners}\n");
     report += "not converted:\n";
     for (why, (n, eg)) in &reasons {
         report += &format!("  {n:6}  {why}  (e.g. {eg})\n");
