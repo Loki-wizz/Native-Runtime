@@ -166,9 +166,9 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
         host::meter::count("gfx: pipelines with a program missing", 1, false);
         return Err(record(n, &lacks, None));
     }
-    let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: s.len(), pPipelineStateSubobjectStream: s.as_mut_ptr() as *mut _ };
     let dev2: ID3D12Device2 = dev.cast().unwrap_or_else(|_| host::stop!("gfx: the device has no pipeline streams (ID3D12Device2)"));
-    match crate::errors_expected(|| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(&desc) }) {
+    // From the warm-up, the pipeline library, or made (and stored).
+    match crate::errors_expected(|| crate::pipelib::graphics(&mut s, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })) {
         Ok(p) => {
             name(&p, n);
             Ok(p)
@@ -332,7 +332,7 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
         CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr() as *const _, BytecodeLength: dxil.len() },
         ..Default::default()
     };
-    let r = crate::errors_expected(|| unsafe { dev.CreateComputePipelineState::<ID3D12PipelineState>(&d) });
+    let r = crate::errors_expected(|| crate::pipelib::compute(&d, &dxil, |d| unsafe { dev.CreateComputePipelineState::<ID3D12PipelineState>(d) }));
     let _ = std::mem::ManuallyDrop::into_inner(d.pRootSignature);
     match r {
         Ok(p) => Ok(p),

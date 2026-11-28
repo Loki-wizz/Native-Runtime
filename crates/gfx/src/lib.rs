@@ -394,6 +394,8 @@ unsafe extern "system" fn create_device(_adapter: *mut c_void, _params: *const c
             return e.code();
         }
     };
+    // The pipeline library opens and the last run's pipelines are rebuilt while the game loads.
+    pipelib::start(&dev);
     let w = find_window();
     host::log!("gfx: the game's window is {:?}", w.0);
     present::set_window(w);
@@ -1389,6 +1391,7 @@ unsafe extern "system" fn dev_create_root_signature(this: *mut c_void, node: u32
         b.hash(&mut h);
         let key = h.finish();
         let _ = pre(unsafe { *out }).root_key.set(key);
+        pipelib::root_made(real_of(unsafe { *out }) as usize, b);
         record_root(key, b);
         if cfg!(debug_assertions) {
             let w: Vec<u16> = format!("game root signature {key:016x}").encode_utf16().chain([0]).collect();
