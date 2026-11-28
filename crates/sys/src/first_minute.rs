@@ -260,3 +260,106 @@ fn user_slot_24_answers_the_result_size_with_the_call_status() {
         assert_eq!(size(this, b, &mut n), status, "the size call says what the call ended with");
     }
 }
+
+// ---- Proved ahead: rows of lane X's census no run has reached yet (native run n), called by
+// name with the arguments the game's sites pass, so the first time a run reaches one it answers
+// as tested here.
+
+#[test]
+fn a_pending_call_the_game_cancels_ends_aborted() {
+    let (b, _) = begin_on_manual_queue();
+    unsafe { asyncs::cancel(0, b) };
+    assert_eq!(unsafe { asyncs::get_status(0, b, true) }, 0x8000_4004u32 as i32, "E_ABORT, never left pending");
+}
+
+#[test]
+fn the_local_user_is_found_by_its_local_id_and_signed_in() {
+    use crate::user::*;
+    unsafe {
+        let mut id = 0u64;
+        assert_eq!(get_local_id(0, 0, &mut id), S_OK);
+        let (mut u, mut none, mut state) = (0usize, 0usize, 7u32);
+        assert_eq!(find_by_local_id(0, id, &mut u), S_OK);
+        assert_ne!(u, 0);
+        assert_ne!(find_by_local_id(0, id + 1, &mut none), S_OK, "no other local user");
+        assert_eq!(get_state(0, u, &mut state), S_OK);
+        assert_eq!(state, 0, "signed in");
+    }
+}
+
+#[test]
+fn a_privilege_resolve_finishes_with_nothing_to_resolve() {
+    use crate::user::*;
+    let b = block();
+    unsafe {
+        assert_eq!(resolve_privilege_async(0, 1, 0, 254, b), S_OK);
+        assert_eq!(asyncs::get_status(0, b, true), S_OK);
+        assert_eq!(resolve_privilege_result(0, b), S_OK);
+    }
+}
+
+#[test]
+fn the_token_result_after_an_offline_request_is_its_failure_not_a_buffer() {
+    use crate::user::*;
+    let (f, this) = slot(USER, 23);
+    let f: TokenAsync = unsafe { std::mem::transmute(f) };
+    let b = block();
+    unsafe {
+        assert_eq!(f(this, 1, 0, 0, 0, 0, 0, 0, 0, b), S_OK);
+        let hr = asyncs::get_status(0, b, true);
+        let (mut buf, mut data, mut used) = ([0u8; 64], 0usize, 0usize);
+        assert_eq!(token_result(0, b, buf.len(), buf.as_mut_ptr().cast(), &mut data, &mut used), hr, "the call's own status");
+    }
+}
+
+#[test]
+fn change_notices_register_with_a_token_and_unregister() {
+    use crate::runtime::{register_change, unregister_change};
+    unsafe {
+        let mut t = 0u64;
+        assert_eq!(register_change(0, 0, 0, 0, &mut t), 0);
+        assert_ne!(t, 0, "a token the game keeps");
+        assert!(unregister_change(0, t, true));
+    }
+}
+
+#[test]
+fn the_udp_port_async_gives_the_same_port_as_the_plain_query() {
+    use crate::net::*;
+    let b = block();
+    unsafe {
+        let (mut plain, mut got) = (0u16, 0u16);
+        assert_eq!(udp_port(0, &mut plain), S_OK);
+        assert_eq!(udp_port_async(0, b), S_OK);
+        assert_eq!(asyncs::get_status(0, b, true), S_OK);
+        assert_eq!(udp_port_result(0, b, &mut got), S_OK);
+        assert_eq!(got, plain);
+        assert_eq!(verify_certificates(0, 0, 0), S_OK, "Windows validated the chain");
+    }
+}
+
+#[test]
+fn the_video_handle_opens_and_closes() {
+    use crate::net::{handle_close, handle_open};
+    unsafe {
+        let mut h = 0usize;
+        assert_eq!(handle_open(0, &mut h), S_OK);
+        assert_ne!(h, 0, "the game keeps it while a video plays");
+        handle_close(0, h);
+        assert_ne!(handle_open(0, std::ptr::null_mut()), S_OK);
+    }
+}
+
+#[test]
+fn the_audio_unit_stops_and_releases_on_the_release_path() {
+    use crate::audio::{hal_create, hal_release, hal_stop};
+    unsafe {
+        let mut obj = 0usize;
+        assert_eq!(hal_create(&mut obj), 0);
+        let table = *(obj as *const usize);
+        assert_eq!(*((table + 8) as *const usize), hal_stop as *const () as usize, "slot 1");
+        assert_eq!(*((table + 40) as *const usize), hal_release as *const () as usize, "slot 5");
+        assert_eq!(hal_stop(obj), 0);
+        assert_eq!(hal_release(obj), 0);
+    }
+}
