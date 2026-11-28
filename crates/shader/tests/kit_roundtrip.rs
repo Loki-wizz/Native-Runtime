@@ -35,6 +35,11 @@ fn work() -> PathBuf {
     std::env::var("KIT_ROUNDTRIP").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(r"C:\Claude\tools\gdkx\2026.10\work\lanea"))
 }
 
+/// KIT_DEVICE=card: the run is on the card, not WARP.
+fn card() -> bool {
+    std::env::var("KIT_DEVICE").as_deref() == Ok("card")
+}
+
 fn kit_dxc() -> PathBuf {
     std::env::var("KIT_DXC").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(r"C:\Claude\tools\gdkx\2026.10\gxdk\Microsoft GDK\261000\GXDK\bin\Scarlett\dxc.exe"))
 }
@@ -106,7 +111,18 @@ impl Warp {
     fn new() -> Warp {
         unsafe {
             let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-            let a: IDXGIAdapter1 = f.EnumWarpAdapter().unwrap();
+            // KIT_DEVICE=card: the first hardware adapter (for the orchestrator, under its card
+            // run: programs that need a wave width WARP lacks); else WARP.
+            let a: IDXGIAdapter1 = if card() {
+                (0..).map_while(|i| f.EnumAdapters1(i).ok()).find(|a| a.GetDesc1().is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)).expect("no hardware adapter")
+            } else {
+                f.EnumWarpAdapter().unwrap()
+            };
+            // The debug layer names why a pipeline or a list is refused.
+            let mut d: Option<ID3D12Debug> = None;
+            if D3D12GetDebugInterface(&mut d).is_ok() {
+                d.unwrap().EnableDebugLayer();
+            }
             let mut dev: Option<ID3D12Device> = None;
             D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut dev).unwrap();
             let dev = dev.unwrap();
@@ -217,6 +233,25 @@ impl Warp {
     }
 }
 
+/// The debug layer's errors since the last call.
+fn messages(dev: &ID3D12Device) -> String {
+    unsafe {
+        let Ok(q) = dev.cast::<ID3D12InfoQueue>() else { return String::new() };
+        let mut out = vec![];
+        for i in 0..q.GetNumStoredMessages() {
+            let mut n = 0;
+            let _ = q.GetMessage(i, None, &mut n);
+            let mut buf = vec![0u64; n.div_ceil(8)];
+            let m = buf.as_mut_ptr() as *mut D3D12_MESSAGE;
+            if q.GetMessage(i, Some(m), &mut n).is_ok() && (*m).Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
+                out.push(String::from_utf8_lossy(std::slice::from_raw_parts((*m).pDescription as *const u8, (*m).DescriptionByteLength.saturating_sub(1))).into_owned());
+            }
+        }
+        q.ClearStoredMessages();
+        out.join(" | ")
+    }
+}
+
 fn root_from(dev: &ID3D12Device, blob: &[u8]) -> Result<ID3D12RootSignature, String> {
     unsafe { dev.CreateRootSignature(0, blob) }.map_err(|e| format!("root signature: {e}"))
 }
@@ -225,7 +260,7 @@ fn pipeline(dev: &ID3D12Device, root: &ID3D12RootSignature, cs: &[u8]) -> Result
     let pd = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as *const c_void, BytecodeLength: cs.len() }, ..Default::default() };
     let pso = unsafe { dev.CreateComputePipelineState(&pd) };
     drop(std::mem::ManuallyDrop::into_inner(pd.pRootSignature));
-    pso.map_err(|e| format!("pipeline refused: {e}"))
+    pso.map_err(|e| format!("pipeline refused: {e} {}", messages(dev)))
 }
 
 /// The root constants' values: 3, 5, 7, 11, 13, ...
@@ -333,21 +368,32 @@ fn one(w: &mut Warp, pc_dxc: &shader::dxc::Dxc, path: &Path, stage: &str) -> (St
         Ok(Err(e)) => return ("translator refused".into(), e.to_string()),
         Err(_) => return ("translator refused".into(), "translator panic".into()),
     };
-    let pc = match pc_dxc.compile(&text, profile, &["-HV", "2021"]) {
+    // A `<name>.ref.hlsl` beside the source is what the PC side runs instead: the construct's
+    // meaning written without it, where the PC cannot run it as it is (a wave width the PC
+    // device does not have).
+    let pc_text = std::fs::read_to_string(path.with_extension("ref.hlsl")).unwrap_or(text);
+    let pc = match pc_dxc.compile(&pc_text, profile, &["-HV", "2021"]) {
         Ok(d) => d,
         Err(e) => return ("PC compiler refused".into(), e.lines().next().unwrap_or("").to_string()),
     };
     let a = match on_pc(w, &pc, &slots) {
         Ok(x) => x,
+        Err(e) if e.contains("maximum wave lane count for device is") => return ("card only".into(), "the PC program needs a wave width WARP lacks (run with KIT_DEVICE=card)".into()),
         Err(e) => return ("PC side did not run".into(), e),
     };
     let b = match on_engine(w, &hs, &slots, 0) {
         Ok(x) => x,
         Err(e) if e.contains("not in the harness yet") => return ("not in the harness yet".into(), e),
+        Err(e) if e.contains("maximum wave lane count for device is") => return ("card only".into(), format!("the engine's program needs a wave width WARP lacks (run with KIT_DEVICE=card): {}", e.split("CreateComputeShader: ").nth(1).unwrap_or(&e).split('.').next().unwrap_or(""))),
         Err(e) => return ("engine side did not run".into(), e),
     };
     if a.iter().all(|u| u.iter().all(|&x| x == 0)) {
         return ("writes nothing".into(), "the PC side's UAVs are all zero: the construct is not exercised".into());
+    }
+    if compare(&a, &b).0.is_some() {
+        // Both sides' UAVs beside the source, for the owning lane to read.
+        let _ = std::fs::write(path.with_extension("pc.out"), a.concat());
+        let _ = std::fs::write(path.with_extension("engine.out"), b.concat());
     }
     match compare(&a, &b) {
         // The control: the same program with its constants one higher must not agree (the
@@ -367,7 +413,7 @@ fn one(w: &mut Warp, pc_dxc: &shader::dxc::Dxc, path: &Path, stage: &str) -> (St
 #[ignore]
 fn kit_round_trip() {
     let card_run = host::paths::sites_dir().parent().map(|p| p.join("CARD-RUN"));
-    if let Some(c) = card_run.filter(|c| c.exists()) {
+    if let Some(c) = card_run.filter(|c| c.exists() && !card()) {
         eprintln!("SKIPPED: {} exists (a card run holds the machine; no software-renderer job meanwhile)", c.display());
         return;
     }
@@ -375,11 +421,13 @@ fn kit_round_trip() {
     let mut files: Vec<(String, PathBuf)> = vec![];
     for stage in ["cs", "ps", "vs", "ms", "gs", "rt"] {
         let Ok(rd) = std::fs::read_dir(dir.join(stage)) else { continue };
-        let mut v: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "hlsl")).collect();
+        let mut v: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "hlsl") && !p.to_string_lossy().ends_with(".ref.hlsl")).collect();
         v.sort();
         files.extend(v.into_iter().map(|p| (stage.to_string(), p)));
     }
     assert!(!files.is_empty(), "no .hlsl under {}", dir.display());
+    // Translated as the engine cache is (its index's header: max_wave=32, the RTX 3080's).
+    xlate::emit::set_host_max_wave(32);
     let pc_dxc = shader::dxc::Dxc::new().unwrap();
     let mut w = Warp::new();
     let mut rows = vec![];
@@ -394,5 +442,5 @@ fn kit_round_trip() {
     }
     let t: Vec<String> = totals.iter().map(|(k, v)| format!("{v} {k}")).collect();
     eprintln!("kit round trip over {} sources: {}", files.len(), t.join(", "));
-    std::fs::write(dir.join("results.tsv"), format!("stage\tsource\tconstruct\tverdict\tdetail\n{}\n", rows.join("\n"))).unwrap();
+    std::fs::write(dir.join(if card() { "results-card.tsv" } else { "results.tsv" }), format!("stage\tsource\tconstruct\tverdict\tdetail\n{}\n", rows.join("\n"))).unwrap();
 }

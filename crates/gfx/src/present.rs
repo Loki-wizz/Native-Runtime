@@ -248,7 +248,10 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
         let copy_off = cfg!(debug_assertions) && std::env::var("VICTORY_PRESENT_COPY").as_deref() == Ok("0");
         let runs = !crate::lists_left_out() && !copy_off;
         let n = host::meter::presents() + 1;
-        if cfg!(debug_assertions) && std::env::var("VICTORY_PRESENT_TINT").as_deref() == Ok("1") && host::stills::frames().first() == Some(&n) {
+        // `VICTORY_PRESENT_TINT=all`: every present is magenta (nothing of the game's frame shown):
+        // whether what gfx presents reaches the screen at all, seen by eye.
+        let tint_mode = if cfg!(debug_assertions) { std::env::var("VICTORY_PRESENT_TINT").ok() } else { None };
+        if tint_mode.as_deref() == Some("all") || (tint_mode.as_deref() == Some("1") && host::stills::frames().first() == Some(&n)) {
             tint(pr, list, &back)?;
         }
         if host::stills::wanted(n) && runs {
@@ -311,8 +314,9 @@ unsafe fn tint(pr: &Presenter, list: &ID3D12GraphicsCommandList, back: &ID3D12Re
         list.ClearRenderTargetView(h, &[1.0, 0.0, 1.0, 1.0], None);
         list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
         // The clear reads the descriptor as it is recorded; the heap goes with this one present.
-        TINTS.hit();
-        host::log!("gfx: diag tint: present {} cleared to magenta", host::meter::presents() + 1);
+        if TINTS.hit() == 1 {
+            host::log!("gfx: diag tint: present {} cleared to magenta", host::meter::presents() + 1);
+        }
     }
     Ok(())
 }
