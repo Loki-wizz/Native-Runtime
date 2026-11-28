@@ -759,6 +759,12 @@ fn lift(out: &str) -> Result<(), String> {
                     if trace {
                         eprintln!("end {key} {} {}", t0.elapsed().as_millis(), match &r { Ok(_) => "ok".to_string(), Err(e) => e.chars().take(60).collect() });
                     }
+                    // A refused program keeps no DXIL from an earlier conversion (another form).
+                    if (only.is_none() || std::env::var_os("LIFT_WRITE").is_some()) && r.is_err() {
+                        for ext in ["dxil", "bind"] {
+                            let _ = std::fs::remove_file(dir.join("dxil").join(format!("{key}.{ext}")));
+                        }
+                    }
                     results.lock().unwrap().push((k, r));
                 }
             });
