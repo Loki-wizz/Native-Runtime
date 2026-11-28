@@ -332,7 +332,7 @@ impl Level {
         let (planes, z) = if self.zplane > 0 { (z / p.bd * self.zplane, z % p.bd) } else { (0, z) };
         planes
             + match self.tail {
-                None if self.d > 1 || self.zplane > 0 => p.offset3(self.w, self.h, x, y, z),
+                None if self.d > 1 || self.zplane > 0 => p.offset3(self.w.max(self.pitch), self.h, x, y, z),
                 None => p.offset(self.w.max(self.pitch), x, y),
                 Some((ox, oy)) if p.bd > 1 => p.offset3(p.bw, p.bh, ox + x, oy + y, self.tz + z),
                 Some((ox, oy)) => p.offset(p.bw, ox + x, oy + y),
@@ -397,6 +397,22 @@ const TAIL_ROOM_3D: usize = 5;
 /// level 0 has, `slice` bytes apart (a level with fewer planes leaves its place in the rest
 /// unused). Sizes in elements (a block format's 4x4 blocks in x and y; depth in texels).
 /// Returns the levels and the volume's bytes. None for blocks other than 4 KiB.
+/// A linear volume (the kit XG's, checked texel by texel in lane E's oracle test; gate5d: a
+/// 32x32x36 R32 texture computer): planes one after another, each plane holding every level's
+/// rows as the 2D linear chain lays a level out (the smallest level first, rows on 256-byte
+/// lines, sized from the dimensions halved and rounded up), a level `d >> i` planes deep. One
+/// level: rows of the plane, then the next plane. The whole volume is the plane's bytes times
+/// the depth.
+fn linear_volume_chain(p: &Pattern, w: usize, h: usize, d: usize, bc: bool, mips: u32) -> (Vec<Level>, usize) {
+    let (mut levels, plane) = linear_chain(p, w, h, bc, mips);
+    for (i, l) in levels.iter_mut().enumerate() {
+        l.d = (d >> i).max(1);
+        l.zplane = plane;
+        l.len += (l.d - 1) * plane;
+    }
+    (levels, plane * d)
+}
+
 fn volume_chain(p: &Pattern, w: usize, h: usize, d: usize, bc: bool, mips: u32) -> Option<(Vec<Level>, usize)> {
     let block = p.block_bytes();
     if block != 4096 {
@@ -507,7 +523,7 @@ pub fn kit_proven(mode: u32, _bpe: usize, dim: i32) -> bool {
     match dim {
         2 => mode == 0,
         3 => matches!(mode, 0 | 5 | 6 | 9 | 10),
-        4 => mode == 5,
+        4 => matches!(mode, 0 | 5),
         _ => false,
     }
 }
@@ -587,6 +603,13 @@ impl Shape {
         let (w, h) = (width as usize, height as usize);
         let (ew, eh) = if bc { (w.div_ceil(4), h.div_ceil(4)) } else { (w, h) };
         let mode = layout & 0xff;
+        if dim == 4 && mode == 0 {
+            let d = arrays.max(1) as usize;
+            let mips = if mips == 0 { w.max(h).max(d).max(1).ilog2() + 1 } else { mips as u32 };
+            let pattern = console(0, bpe)?;
+            let (levels, slice) = linear_volume_chain(pattern, w, h, d, bc, mips);
+            return Some(Shape { pattern, levels, slice, mips, arrays: 1, bc, rows: (mode, bpe, dim) });
+        }
         if dim == 4 {
             let pattern = console_3d(mode, bpe)?;
             let d = arrays.max(1) as usize;
