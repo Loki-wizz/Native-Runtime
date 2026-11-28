@@ -2150,3 +2150,69 @@ fn whole_uav_warp(shader: &HostShader, dwords: u32) -> Option<Vec<u32>> {
         .unwrap_or_else(|e| panic!("WARP: dispatch failed: {e}"));
     Some(out[0].clone())
 }
+
+/// (lane G) The step budget ([`super::step_budget`]) on WARP: nested per-lane loops whose trip
+/// counts come from user data (s0 outer, s1 inner). 3 x 5 runs to its end (15 in every lane);
+/// 200 x 200, each loop under its own cap but 40,000 steps together, stops at a budget of 10,000
+/// (the thread returns before its store: 0); counts of 0 (2^32 trips each, a count that would
+/// never end) stop the same way. Without the budget the program has no counter of its own.
+#[test]
+fn a_thread_stops_at_its_step_budget_however_its_loops_nest() {
+    let body = [
+        0x7E14_0300, // v_mov_b32 v10, v0
+        0x7E02_0200, // v_mov_b32 v1, s0 (outer trip count)
+        0x7E08_0201, // v_mov_b32 v4, s1 (inner trip count)
+        0x7E16_0280, // v_mov_b32 v11, 0
+        0xBE82_0380, // s_mov_b32 s2, 0
+        0xBE8C_0380, // outer: s_mov_b32 s12, 0
+        0x7E06_0304, // v_mov_b32 v3, v4
+        0x4A16_1681, // inner: v_add_nc_u32 v11, 1, v11
+        0x4E06_0681, // v_subrev_nc_u32 v3, 1, v3
+        0x7D84_0680, // v_cmp_eq_u32 vcc_lo, 0, v3
+        0x880C_0C6A, // s_or_b32 s12, vcc_lo, s12
+        0x8A7E_0C7E, // s_andn2_b32 exec_lo, exec_lo, s12
+        0xBF89_FFFA, // s_cbranch_execnz inner
+        0x887E_0C7E, // s_or_b32 exec_lo, exec_lo, s12
+        0x4E02_0281, // v_subrev_nc_u32 v1, 1, v1
+        0x7D84_0280, // v_cmp_eq_u32 vcc_lo, 0, v1
+        0x8802_026A, // s_or_b32 s2, vcc_lo, s2
+        0x8A7E_027E, // s_andn2_b32 exec_lo, exec_lo, s2
+        0xBF89_FFF2, // s_cbranch_execnz outer
+        0x887E_027E, // s_or_b32 exec_lo, exec_lo, s2
+        0x7E00_030B, // v_mov_b32 v0, v11
+    ];
+    let native = scalar_loop_program(&body, false, 32);
+    let p = crate::spill::build(&native).expect("IR");
+    let made = |budget: u32| {
+        let was = super::TEST_STEP_BUDGET.replace(Some(budget));
+        let s = emit_scalar_loop(&native, &p, 32).expect("lowers");
+        super::TEST_STEP_BUDGET.set(was);
+        s
+    };
+    let (plain, shader) = (made(0), made(10_000));
+    assert_ne!(plain.dxil, shader.dxil, "the budget is in the program");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(true) else {
+        eprintln!("no SM 6.6 WARP device; skipped");
+        return;
+    };
+    let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+    for (outer, inner, want) in [(3u32, 5u32, 15u32), (200, 200, 0), (0, 0, 0)] {
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            if (u.root, u.slot) == (RootType::Constants, 0) && u.dword < 2 {
+                ud[u.index as usize] = [outer, inner][u.dword as usize];
+            }
+        }
+        let started = std::time::Instant::now();
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch { roots: vec![(0, Root::Constants(ud))], views: &[View::RawUav(32)], samplers: &[], groups: [1, 1, 1] },
+            )
+            .expect("dispatch");
+        eprintln!("{outer} x {inner}: {:?} in {:?}", &out[0][..4], started.elapsed());
+        assert_eq!(&out[0][..32], &[want; 32][..], "{outer} x {inner}");
+    }
+}

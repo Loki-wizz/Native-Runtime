@@ -272,6 +272,75 @@ impl Module {
         seen
     }
 
+    /// (lane G) The thread's step budget: every back edge of the function (an edge to a block
+    /// that dominates its source; the console's loops and the ones the lowering makes alike)
+    /// goes through a block of its own that adds 1 to one counter of the thread, set to 0 at
+    /// the entry and never again, and leaves for a block that returns once the count reaches
+    /// `limit`. Nested loops so share one budget. The block the thread leaves through (empty
+    /// but its return: the caller adds what a stopped thread does) and the back edges counted,
+    /// or `None` where the function has no loop.
+    pub(crate) fn step_budget(&mut self, limit: u32) -> Option<(usize, usize)> {
+        let tree = self.dominator_tree();
+        let mut idom = vec![usize::MAX; self.blocks.len()];
+        idom[0] = 0;
+        for (b, children) in tree.children.iter().enumerate() {
+            for &c in children {
+                idom[c] = b;
+            }
+        }
+        let dominates = |h: usize, mut b: usize| loop {
+            if b == h {
+                return true;
+            }
+            if b == 0 || idom[b] == usize::MAX {
+                return false;
+            }
+            b = idom[b];
+        };
+        let mut back = Vec::new();
+        for &b in &tree.order {
+            for &s in successors(self.blocks[b].term).iter() {
+                if dominates(s, b) && !back.contains(&(b, s)) {
+                    back.push((b, s));
+                }
+            }
+        }
+        if back.is_empty() {
+            return None;
+        }
+        let i32t = self.int(32);
+        let steps = self.private_global("steps", i32t);
+        let zero = self.i32(0);
+        self.store(0, steps, zero);
+        let stop = self.new_block();
+        self.terminate(stop, Term::Ret);
+        let (one, cap) = (self.i32(1), self.i32(limit));
+        let edges = back.len();
+        for (b, h) in back {
+            let via = self.new_block();
+            let to = |x: usize| if x == h { via } else { x };
+            let t = match self.blocks[b].term {
+                Some(Term::Br(x)) => Term::Br(to(x)),
+                Some(Term::CondBr(c, x, y)) => Term::CondBr(c, to(x), to(y)),
+                t => t.expect("a branch"),
+            };
+            self.blocks[b].term = Some(t);
+            for p in self.blocks[h].phis.clone() {
+                if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                    for e in incoming.iter_mut().filter(|e| e.1 == b) {
+                        e.1 = via;
+                    }
+                }
+            }
+            let n = self.load(via, steps);
+            let n = self.bin(via, Bin::Add, n, one);
+            self.store(via, steps, n);
+            let go = self.cmp(via, pred::IULT, n, cap);
+            self.terminate(via, Term::CondBr(go, h, stop));
+        }
+        Some((stop, edges))
+    }
+
     fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
@@ -723,7 +792,7 @@ impl Module {
                     _ => *p,
                 };
                 match base {
-                    V::Global(g) if self.globals[g as usize].init.is_some() => Effect::Pure,
+                    V::Global(g) if self.globals[g as usize].init.is_some() && !self.globals[g as usize].writable => Effect::Pure,
                     _ => Effect::Reads,
                 }
             }
