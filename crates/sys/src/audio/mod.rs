@@ -299,8 +299,12 @@ pub(crate) unsafe extern "system" fn dsp_ok(_a: usize, _b: usize, _c: usize, _d:
 mod tests {
     use super::*;
 
+    /// The tests that number hardware addresses share the numbering.
+    static NUMBERING: Mutex<()> = Mutex::new(());
+
     #[test]
     fn hardware_addresses_map_back_exactly() {
+        let _one = NUMBERING.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let (a, b) = (map_virtual(0x1_2345_0000), map_virtual(0x2_2345_0000));
             assert_ne!(a, b, "same low 32 bits, different numbers");
@@ -311,6 +315,7 @@ mod tests {
 
     #[test]
     fn any_alignment_holds_and_a_freed_block_gives_its_number_back() {
+        let _one = NUMBERING.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let mut p = 0;
             assert_eq!(alloc(&mut p, 0, 0x3000, 0x40_0000, 0), 0);
