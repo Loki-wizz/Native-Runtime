@@ -14,6 +14,18 @@ use shader::rootsig::Param;
 use std::collections::{BTreeMap, HashMap};
 
 const SIZE: usize = 1 << 16;
+/// (lane G) The hostile-data runs ([`the_door_mesh_program_survives_hostile_data_on_warp`]):
+/// the slot table with its remap and twin runs (a cache built with `slot_remap=1`), every index
+/// to its own heap slot (past the check's heap: its last, null slot).
+static REMAP_TABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// (lane G) USER_ROOT_LIMIT forced to this (u32::MAX: each root view's own bytes).
+static LIMIT_FORCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+/// (lane G) The mesh draw's group count (`DispatchMesh(n, 1, 1)`).
+static MESH_GROUPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+/// (lane G) Make the mesh pipeline and stop there (no draw).
+static PSO_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// (lane G) The longest a list may take before the check calls it hung.
+const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 const TEX: u64 = 1024;
 
 /// Buffer contents: a 61-dword cycle, repeated (images are large). Floats in [0, 1), or with
@@ -542,13 +554,27 @@ fn buffer_desc(size: u64, uav: bool) -> D3D12_RESOURCE_DESC {
 
 impl Warp {
     fn new() -> Warp {
+        Self::on(false)
+    }
+
+    /// (lane G) On the card (the first hardware adapter) with `card`, else WARP. Card runs are
+    /// the orchestrator's alone (`VICTORY_CARD=1`).
+    fn on(card: bool) -> Warp {
         unsafe {
             let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-            let a: IDXGIAdapter1 = f.EnumWarpAdapter().unwrap();
+            let a: IDXGIAdapter1 = if card {
+                (0..)
+                    .map_while(|i| f.EnumAdapters1(i).ok())
+                    .find(|a| a.GetDesc1().is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0))
+                    .expect("no hardware adapter")
+            } else {
+                f.EnumWarpAdapter().unwrap()
+            };
             // The debug layer names what a list does wrong (read before it runs).
             let mut d: Option<ID3D12Debug> = None;
             if D3D12GetDebugInterface(&mut d).is_ok() {
-                d.unwrap().EnableDebugLayer();
+                let d = d.unwrap();
+                d.EnableDebugLayer();
             }
             let mut dev: Option<ID3D12Device> = None;
             D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut dev).unwrap();
@@ -637,7 +663,14 @@ impl Warp {
             self.queue.ExecuteCommandLists(&[Some(self.list.cast().unwrap())]);
             self.value += 1;
             self.queue.Signal(&self.fence, self.value).unwrap();
+            let start = std::time::Instant::now();
             while self.fence.GetCompletedValue() < self.value {
+                if self.dev.GetDeviceRemovedReason().is_err() {
+                    break;
+                }
+                if start.elapsed() > WAIT_LIMIT {
+                    return Err(format!("the list did not finish in {} s (hung)", WAIT_LIMIT.as_secs()));
+                }
                 std::thread::yield_now();
             }
             self.dev.GetDeviceRemovedReason().map_err(|e| format!("device removed: {e}"))?;
@@ -1487,7 +1520,10 @@ fn engine_run_or_draw(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], 
     std::panic::set_hook(Box::new(|_| {}));
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_warp_engine(w, hs, user, binds, twin, tex, draw)));
     std::panic::set_hook(hook);
-    r.unwrap_or_else(|_| Err("device removed (while it ran)".into()))
+    r.unwrap_or_else(|p| {
+        let why = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+        Err(format!("device removed (while it ran): {why}"))
+    })
 }
 
 /// `tex`: the kind of the engine's texture views, SRV and UAV ([`engine_kinds`]).
@@ -1552,7 +1588,27 @@ fn on_warp_engine(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], bind
             continue;
         }
         if kind == 1 && slot == xlate::emit::SLOT_STRIDES {
-            let mut t = vec![0u32; xlate::emit::SLOT_STRIDES_COUNT as usize];
+            let remap = REMAP_TABLE.load(std::sync::atomic::Ordering::Relaxed);
+            let n = if remap { xlate::emit::SLOT_REMAP_TWIN_BYTES as usize / 4 } else { xlate::emit::SLOT_STRIDES_COUNT as usize };
+            let mut t = vec![0u32; n];
+            if remap {
+                // (the remap run, then the twins': index i reads heap slot i, or the last null one)
+                let count = xlate::emit::SLOT_STRIDES_COUNT as usize;
+                let at = xlate::emit::SLOT_REMAP as usize / 4;
+                // As gfx's (engine.rs): a slot with no view remaps to a Texture2D null view in
+                // the plain run and to a raw null view in the twin run (the heap's last two slots).
+                let made: std::collections::BTreeSet<u32> = binds.iter().filter(|b| b.table != u32::MAX).map(|b| 1024 * (b.table + 1) + b.dword / 8).collect();
+                for i in 0..2 * count {
+                    let s = (i % count) as u32;
+                    t[at + i] = if made.contains(&s) { s } else if i < count { SLOTS - 1 } else { SLOTS - 2 };
+                }
+                let tex2d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } } };
+                let raw = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() } } };
+                unsafe {
+                    w.dev.CreateShaderResourceView(None, Some(&tex2d), w.slot(SLOTS - 1));
+                    w.dev.CreateShaderResourceView(None, Some(&raw), w.slot(SLOTS - 2));
+                }
+            }
             for b in binds.iter().filter(|b| b.table != u32::MAX && !b.texture) {
                 if let Some(x) = t.get_mut((1024 * (b.table + 1) + b.dword / 8) as usize) {
                     *x = b.stride;
@@ -1577,7 +1633,8 @@ fn on_warp_engine(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], bind
     let mut consts: Vec<u32> = (0..n_user as usize).map(|i| user.get(i).copied().unwrap_or(0)).collect();
     for u in hs.user_data.iter().filter(|u| u.root == xlate::native::RootType::Other(xlate::emit::USER_ROOT_LIMIT)) {
         if let (Some(&(_, n)), Some(x)) = (root_bytes.iter().find(|r| r.0 == u.slot), consts.get_mut(u.index as usize)) {
-            *x = n;
+            let force = LIMIT_FORCE.load(std::sync::atomic::Ordering::Relaxed);
+            *x = if force == u32::MAX { n } else { force };
         }
     }
     let _alive = unsafe {
@@ -1614,6 +1671,9 @@ fn on_warp_engine(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], bind
         // (lane G) the mesh program drawn: the same bindings as graphics root parameters
         if let Some(ps) = draw {
             let pso = mesh_pso(&w.dev, &root, &hs.dxil, ps)?;
+            if PSO_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(vec![]);
+            }
             let texels = draw_target(w, &root, &pso, |l| {
                 l.SetGraphicsRoot32BitConstants(0, n_user, consts.as_ptr() as *const c_void, 0);
                 for (k, (&(_, kind), va)) in views.iter().zip(&vas).enumerate() {
@@ -2333,7 +2393,7 @@ fn draw_target(w: &mut Warp, root: &ID3D12RootSignature, pso: &ID3D12PipelineSta
         l.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: DRAW as i32, bottom: DRAW as i32 }]);
         l.OMSetRenderTargets(1, Some(&rtv), false, None);
         let l6: ID3D12GraphicsCommandList6 = l.cast().map_err(|e| format!("no mesh dispatch: {e}"))?;
-        l6.DispatchMesh(1, 1, 1);
+        l6.DispatchMesh(MESH_GROUPS.load(std::sync::atomic::Ordering::Relaxed).max(1), 1, 1);
         w.transition(&rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
         let foot = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, Width: DRAW, Height: DRAW, Depth: 1, RowPitch: 16 * DRAW } };
         let to = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&rb), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: foot } };
@@ -2400,4 +2460,541 @@ fn the_mesh_draw_compare_sees_a_triangle() {
     let differ = a.chunks(16).zip(b.chunks(16)).filter(|(x, y)| x != y).count();
     eprintln!("known triangle: {} texels lit; moved: {}; {differ} texels differ", lit(&a), lit(&b));
     assert!(lit(&a) > 0 && differ > 0);
+}
+
+
+// ---- (lane G) R3 and R4: the cache's mesh programs under hostile data, and their pipelines ----
+
+/// The engine cache these runs read (`VICTORY_HOSTILE_CACHE`, a cache's `shader` folder;
+/// unset, `native-cache-x20\shader` beside the cache folder).
+fn hostile_cache() -> std::path::PathBuf {
+    std::env::var_os("VICTORY_HOSTILE_CACHE").map(Into::into).unwrap_or_else(|| {
+        let c = host::paths::cache_dir();
+        c.parent().map_or(c.clone(), |p| p.to_path_buf()).join("native-cache-x20").join("shader")
+    })
+}
+
+/// A view a bind file's `view` line names: (parameter, table entry or none for a root view or a
+/// heap pick, register, shape, element bytes).
+type ViewLine = (u8, Option<u32>, String, String, u32);
+
+/// A cached program as gfx loads it: its DXIL and bind file (`<dir>\<key>.dxil`, `.bind`), and
+/// the bind file's views.
+fn cached_program(dir: &std::path::Path, key: &str) -> Result<(xlate::emit::HostShader, Vec<ViewLine>), String> {
+    use xlate::native::{HwStage, RootType};
+    let dxil = std::fs::read(dir.join(format!("{key}.dxil"))).map_err(|e| format!("no dxil: {e}"))?;
+    let bind = std::fs::read_to_string(dir.join(format!("{key}.bind"))).map_err(|e| format!("no bind: {e}"))?;
+    let mut hs = xlate::emit::HostShader {
+        stage: HwStage::Ms,
+        dxil,
+        user_data: vec![],
+        samplers: vec![],
+        static_samplers: vec![],
+        root_cbvs: vec![],
+        root_srvs: vec![],
+        root_uavs: vec![],
+        written_root_uavs: vec![],
+        written_table_uavs: vec![],
+        root_indexed_views: vec![],
+    };
+    let mut views = vec![];
+    for l in bind.lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        let n = |i: usize| f.get(i).and_then(|x| x.parse::<u32>().ok()).ok_or(format!("a bind line {l:?}"));
+        let x = |i: usize| f.get(i).and_then(|x| x.parse::<f32>().ok()).ok_or(format!("a bind line {l:?}"));
+        match f[0] {
+            "stage" if f.get(1) != Some(&"Ms") => return Err("not a mesh program".into()),
+            "root_srv" => hs.root_srvs.push(n(1)? as u8),
+            "root_uav" => hs.root_uavs.push(n(1)? as u8),
+            "root_cbv" => hs.root_cbvs.push(n(1)? as u8),
+            // sampler <register> <filter> <u> <v> <w> <bias> <anisotropy> <comparison> <border> <min lod> <max lod>
+            // (as gfx's engine.rs reads it)
+            "sampler" => {
+                if n(1)? as usize != hs.static_samplers.len() {
+                    return Err("immediate samplers out of register order".into());
+                }
+                hs.static_samplers.push(xlate::emit::StaticSampler {
+                    filter: n(2)?,
+                    address: [n(3)?, n(4)?, n(5)?],
+                    mip_lod_bias: x(6)?,
+                    max_anisotropy: n(7)?.clamp(1, 16),
+                    comparison: n(8)?.max(1),
+                    border: n(9)?.min(2),
+                    min_lod: x(10)?,
+                    max_lod: x(11)?,
+                });
+            }
+            "user" => {
+                let root = match f.get(3).copied().unwrap_or("") {
+                    "Table" => RootType::Table,
+                    "Constants" => RootType::Constants,
+                    "ResourceHeap" => RootType::ResourceHeap,
+                    "SamplerHeap" => RootType::SamplerHeap,
+                    k => match k.strip_prefix("Other(").and_then(|x| x.strip_suffix(')')).and_then(|x| x.parse().ok()) {
+                        Some(c) => RootType::Other(c),
+                        None => return Err(format!("user kind {k}")),
+                    },
+                };
+                hs.user_data.push(xlate::emit::UserData { index: n(1)?, slot: n(2)? as u8, root, dword: n(4)? });
+            }
+            "view" => views.push((n(1)? as u8, f.get(2).and_then(|x| x.parse().ok()), f[3].to_string(), f[4].to_string(), n(5)?)),
+            _ => {}
+        }
+    }
+    Ok((hs, views))
+}
+
+/// The hostile cases, by name.
+const HOSTILE: [&str; 5] = ["random bytes", "the root limit at 0", "a root view of 16 bytes", "no table views", "every word all ones"];
+
+/// A word source: xorshift from `seed`, or all ones.
+struct Words(u64, bool);
+
+impl Words {
+    fn next(&mut self) -> u32 {
+        if self.1 {
+            return u32::MAX;
+        }
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 as u32
+    }
+    fn bytes(&mut self, len: usize) -> Vec<u8> {
+        (0..len / 4).flat_map(|_| self.next().to_le_bytes()).collect()
+    }
+}
+
+/// One draw of `hs` (with the white pixel program `ps`) under case `case` (of [`HOSTILE`]),
+/// `groups` mesh groups, data from `seed`: Ok, or why it failed (a hang or the device lost:
+/// "LOST ..."), or why it did not run. Each view a bind line names is made at its table entry,
+/// of its own shape (constant buffers raw: port 5 reads them through the raw twin); the rest of
+/// the heap is gfx's nulls.
+#[allow(clippy::too_many_arguments)]
+fn hostile_draw(w: &mut Warp, hs: &xlate::emit::HostShader, views: &[ViewLine], tex: [&str; 2], ps: &[u8], case: usize, groups: u32, seed: u64) -> Result<(), String> {
+    use xlate::native::RootType;
+    let mut words = Words(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, case == 4);
+    // Tables in the order of their parameters; each at the heap byte the engine's contract gives.
+    let mut tables: Vec<u8> = hs.user_data.iter().filter(|u| u.root == RootType::Table).map(|u| u.slot).collect();
+    tables.sort_unstable();
+    tables.dedup();
+    let mut user = vec![0u32; hs.user_data_dwords().max(1) as usize];
+    for u in &hs.user_data {
+        user[u.index as usize] = match u.root {
+            RootType::Table => 0x8000 * (tables.iter().position(|&t| t == u.slot).unwrap() as u32 + 1),
+            RootType::Constants => words.next(),
+            _ => 0,
+        };
+    }
+    let mut binds = vec![];
+    for (param, entry, reg, shape, elem) in views {
+        let Some(entry) = entry else {
+            let uav = hs.root_uavs.contains(param);
+            if hs.root_srvs.contains(param) || uav {
+                let b = words.bytes(if case == 2 { 16 } else { 4096 });
+                binds.push(Bind { typed: false, cbv: false, stride: 0, view: String::new(), table: u32::MAX, dword: u32::from(*param), addr: 0, bytes: b, texture: false, uav });
+            }
+            continue;
+        };
+        let Some(t) = tables.iter().position(|t| t == param) else { continue };
+        if case == 3 {
+            continue;
+        }
+        let texture = shape.starts_with("tex") || shape.starts_with("cube");
+        let typed = shape == "typed";
+        let stride = if shape == "structured" { *elem } else if typed { 16 } else { 0 };
+        // (a texture: the check's TEX x TEX texels of 16 bytes)
+        let b = words.bytes(if texture { 16 * (TEX * TEX) as usize } else { 4096 });
+        // (the view's own kind, where the check makes it; else the program's texture kind)
+        let kind = match (shape.as_str(), reg == "uav") {
+            ("tex1d", false) => "Texture1D",
+            ("tex2d", false) => "Texture2D",
+            ("tex2darray", false) => "Texture2DArray",
+            ("tex3d", false) => "Texture3D",
+            ("tex2d", true) => "RWTexture2D",
+            ("tex2darray", true) => "RWTexture2DArray",
+            ("tex3d", true) => "RWTexture3D",
+            _ => "",
+        };
+        binds.push(Bind { typed, cbv: false, stride, view: kind.to_string(), table: t as u32, dword: 8 * entry, addr: 0x1000_0000 + u64::from(*entry), bytes: b, texture, uav: reg == "uav" });
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    LIMIT_FORCE.store(if case == 1 { 0 } else { u32::MAX }, Relaxed);
+    MESH_GROUPS.store(groups, Relaxed);
+    REMAP_TABLE.store(true, Relaxed);
+    let r = engine_run_or_draw(w, hs, &user, &binds, None, tex, Some(ps));
+    REMAP_TABLE.store(false, Relaxed);
+    MESH_GROUPS.store(1, Relaxed);
+    LIMIT_FORCE.store(u32::MAX, Relaxed);
+    match r {
+        Ok(_) => Ok(()),
+        Err(e) if e.contains("device removed") || e.contains("hung") => Err(format!("LOST: {e}")),
+        Err(e) => Err(e),
+    }
+}
+
+/// A job for [`hostile_child`]: on the card or not, seeds a case, groups, pipelines only, the
+/// programs (folder, key).
+struct Job {
+    card: bool,
+    seeds: u64,
+    groups: u32,
+    pso: bool,
+    forms: Vec<(std::path::PathBuf, String)>,
+}
+
+/// What a job gave: programs run (or pipelines made) and their indices, failures (key, case,
+/// why), programs not run by why.
+#[derive(Default)]
+struct Tally {
+    ran_at: Vec<usize>,
+    fails: Vec<(String, String, String)>,
+    skipped: BTreeMap<String, usize>,
+}
+
+/// Runs `job` in child processes of this test binary, one after another, until `budget`
+/// passes: a program that ends its process (a fault in the driver or in WARP) is a failure by
+/// its key, and the next child goes on after it.
+fn hostile_job(job: &Job, budget: std::time::Duration) -> Tally {
+    use std::io::BufRead;
+    let file = std::env::temp_dir().join(format!("victory-hostile-{}.tsv", std::process::id()));
+    let mut text = format!("{}\t{}\t{}\t{}\n", job.card, job.seeds, job.groups, job.pso);
+    for (d, k) in &job.forms {
+        text += &format!("{}\t{k}\n", d.display());
+    }
+    std::fs::write(&file, text).unwrap();
+    let start = std::time::Instant::now();
+    let mut t = Tally::default();
+    let mut from = 0;
+    while from < job.forms.len() && start.elapsed() < budget {
+        let left = budget.saturating_sub(start.elapsed());
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["hostile_child", "--exact", "--ignored", "--nocapture", "--test-threads", "1"])
+            .env("VICTORY_HOSTILE_JOB", &file)
+            .env("VICTORY_HOSTILE_FROM", from.to_string())
+            .env("VICTORY_HOSTILE_UNTIL_MS", left.as_millis().to_string())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut open = None;
+        let mut done = 0;
+        for l in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+            // (libtest's own "test hostile_child ... " may lead the first line)
+            let Some(at) = l.find("HOSTILE\t") else { continue };
+            let f: Vec<&str> = l[at..].splitn(5, '\t').collect();
+            if f.len() < 3 {
+                continue;
+            }
+            let i: usize = f[2].parse().unwrap();
+            let note = |k: usize| f.get(k).unwrap_or(&"").to_string();
+            match f[1] {
+                "start" => {
+                    open = Some(i);
+                    continue;
+                }
+                "ran" => t.ran_at.push(i),
+                "skip" => *t.skipped.entry(note(3)).or_default() += 1,
+                _ => t.fails.push((job.forms[i].1.clone(), note(3), note(4))),
+            }
+            open = None;
+            done += 1;
+        }
+        let status = child.wait().unwrap();
+        let Some(i) = open else {
+            // (the child went to the end of the list or of its time)
+            assert!(status.success() || done > 0, "the hostile child failed at its start: {status}");
+            break;
+        };
+        t.fails.push((job.forms[i].1.clone(), "-".into(), format!("LOST: the process ended ({status}) while it ran")));
+        from = i + 1;
+    }
+    let _ = std::fs::remove_file(&file);
+    t
+}
+
+/// The child of [`hostile_job`] (not a check of its own): runs the job file's programs from
+/// `VICTORY_HOSTILE_FROM` until `VICTORY_HOSTILE_UNTIL_MS`, one line each on stdout.
+/// `VICTORY_HOSTILE_CASE`: that case alone.
+#[test]
+#[ignore]
+fn hostile_child() {
+    let Some(file) = std::env::var_os("VICTORY_HOSTILE_JOB") else { return };
+    let text = std::fs::read_to_string(file).unwrap();
+    let mut lines = text.lines();
+    let h: Vec<&str> = lines.next().unwrap().split('\t').collect();
+    let (card, seeds, groups, pso) = (h[0] == "true", h[1].parse::<u64>().unwrap(), h[2].parse::<u32>().unwrap(), h[3] == "true");
+    let forms: Vec<(&str, &str)> = lines.map(|l| l.split_once('\t').unwrap()).collect();
+    let from: usize = std::env::var("VICTORY_HOSTILE_FROM").unwrap().parse().unwrap();
+    let until = std::time::Duration::from_millis(std::env::var("VICTORY_HOSTILE_UNTIL_MS").unwrap().parse().unwrap());
+    let only = std::env::var("VICTORY_HOSTILE_CASE").ok();
+    let dxc = shader::dxc::Dxc::new().unwrap();
+    let ps = dxc.compile(WHITE_PS, "ps_6_6", &[]).unwrap();
+    let mut w = Warp::on(card);
+    let start = std::time::Instant::now();
+    let out = |s: String| {
+        use std::io::Write;
+        let mut o = std::io::stdout().lock();
+        let _ = writeln!(o, "{}", s.replace('\n', " "));
+        let _ = o.flush();
+    };
+    PSO_ONLY.store(pso, std::sync::atomic::Ordering::Relaxed);
+    for (i, (dir, key)) in forms.iter().enumerate().skip(from) {
+        if start.elapsed() > until {
+            break;
+        }
+        out(format!("HOSTILE\tstart\t{i}"));
+        let (hs, views) = match cached_program(std::path::Path::new(dir), key) {
+            Ok(x) => x,
+            Err(e) => {
+                out(format!("HOSTILE\tskip\t{i}\t{}", reason(&e)));
+                continue;
+            }
+        };
+        if pso {
+            // (no table views: a pipeline needs none)
+            match hostile_draw(&mut w, &hs, &views, ["", ""], &ps, 3, 1, 1) {
+                Ok(()) => out(format!("HOSTILE\tran\t{i}")),
+                Err(e) if e.contains("pipeline") || e.starts_with("LOST") => {
+                    out(format!("HOSTILE\tfail\t{i}\tpipeline\t{e}"));
+                    w = Warp::on(card);
+                }
+                Err(e) => out(format!("HOSTILE\tskip\t{i}\t{}", reason(&e))),
+            }
+            continue;
+        }
+        let tex = match dxc.disassemble(&hs.dxil).map_err(|e| e.to_string()).and_then(|d| engine_kinds(&d)) {
+            Ok(k) => k.2,
+            Err(e) => {
+                out(format!("HOSTILE\tskip\t{i}\t{}", reason(&e)));
+                continue;
+            }
+        };
+        let mut end = format!("HOSTILE\tran\t{i}");
+        'cases: for (case, name) in HOSTILE.iter().enumerate() {
+            if only.as_ref().is_some_and(|c| *c != case.to_string()) {
+                continue;
+            }
+            for seed in 0..seeds {
+                let t = std::time::Instant::now();
+                match hostile_draw(&mut w, &hs, &views, tex, &ps, case, groups, seed + 1) {
+                    Ok(()) => {}
+                    Err(e) if e.starts_with("LOST") => {
+                        end = format!("HOSTILE\tfail\t{i}\t{name}\t{e} after {:?}", t.elapsed());
+                        w = Warp::on(card);
+                        break 'cases;
+                    }
+                    Err(e) => {
+                        end = format!("HOSTILE\tskip\t{i}\t{}", reason(&e));
+                        break 'cases;
+                    }
+                }
+            }
+        }
+        out(end);
+    }
+}
+
+/// The door's program: the mesh form gate5q/5r/5t/5v lost the card in (pipeline 407,
+/// MSR_VS_CascadeShadows_drawskinned, `VS:eece571b41f92a900d9b03e723d34619`), from the engine
+/// cache as gfx loads it.
+const DOOR_PROGRAM: &str = "eece571b41f92a900d9b03e723d34619";
+
+fn door_hostile(card: bool) {
+    let dir = hostile_cache().join("dxil");
+    if !dir.join(format!("{DOOR_PROGRAM}.dxil")).is_file() {
+        eprintln!("SKIPPED: no {DOOR_PROGRAM} in {}", dir.display());
+        return;
+    }
+    // 92 groups, as the door's draw; 8 seeds a case.
+    let job = Job { card, seeds: 8, groups: 92, pso: false, forms: vec![(dir, DOOR_PROGRAM.to_string())] };
+    let t = hostile_job(&job, std::time::Duration::from_secs(600));
+    eprintln!(
+        "door program {DOOR_PROGRAM} on {}: cases {HOSTILE:?} x 8 seeds, 92 groups: ran {}, failed {:?}, not run {:?}",
+        if card { "the card" } else { "WARP" },
+        t.ran_at.len(),
+        t.fails,
+        t.skipped
+    );
+    assert!(t.skipped.is_empty(), "the door's program did not run: {:?}", t.skipped);
+    assert!(t.fails.is_empty(), "{:#?}", t.fails);
+    assert_eq!(t.ran_at.len(), 1);
+}
+
+/// R3 (lane G): the door's mesh program under hostile data on WARP: its root view t3 and every
+/// table view filled with random bytes, the root view's limit word at 0 and at its true value,
+/// a root view of 16 bytes, no table views at all (gfx's nulls), every user word all ones; 92
+/// groups, 8 seeds a case. Every draw ends within 20 s, the device stays, the process lives.
+#[test]
+fn the_door_mesh_program_survives_hostile_data_on_warp() {
+    door_hostile(false);
+}
+
+/// CARD (`VICTORY_CARD=1`, the orchestrator's alone): the door's hostile runs on the card.
+#[test]
+#[ignore]
+fn card_the_door_mesh_program_survives_hostile_data() {
+    if std::env::var("VICTORY_CARD").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: card tests need VICTORY_CARD=1");
+        return;
+    }
+    door_hostile(true);
+}
+
+/// The cache's mesh programs that read a root view at a computed offset (a `view <p> root`
+/// line whose reach is 0), in key order; `VICTORY_HOSTILE_KEY`: that program alone.
+fn computed_root_mesh_programs() -> Vec<(std::path::PathBuf, String)> {
+    let dir = hostile_cache().join("dxil");
+    if let Ok(k) = std::env::var("VICTORY_HOSTILE_KEY") {
+        return vec![(dir, k)];
+    }
+    let Ok(rd) = std::fs::read_dir(&dir) else { return vec![] };
+    let mut keys: Vec<String> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".bind").map(String::from))
+        .filter(|k| {
+            std::fs::read_to_string(dir.join(format!("{k}.bind"))).is_ok_and(|b| {
+                b.lines().any(|l| l == "stage\tMs") && b.lines().any(|l| l.starts_with("view\t") && l.split('\t').nth(2) == Some("root") && l.ends_with("\t0"))
+            })
+        })
+        .collect();
+    keys.sort();
+    keys.into_iter().map(|k| (dir.clone(), k)).collect()
+}
+
+fn sample_hostile(card: bool) {
+    let forms = computed_root_mesh_programs();
+    if forms.is_empty() {
+        eprintln!("SKIPPED: no mesh programs with computed root-view offsets in {}", hostile_cache().display());
+        return;
+    }
+    // One seed a case, 8 groups, for a minute.
+    let n = forms.len();
+    let t = hostile_job(&Job { card, seeds: 1, groups: 8, pso: false, forms }, std::time::Duration::from_secs(60));
+    eprintln!(
+        "mesh programs with computed root-view offsets: {n} in the cache; on {} in a minute: ran {}, failed {}, not run {:?}",
+        if card { "the card" } else { "WARP" },
+        t.ran_at.len(),
+        t.fails.len(),
+        t.skipped
+    );
+    for (k, case, why) in &t.fails {
+        eprintln!("  failed {k} ({case}): {why}");
+    }
+    assert!(t.fails.is_empty(), "{} failed", t.fails.len());
+    assert!(!t.ran_at.is_empty(), "none ran: {:?}", t.skipped);
+}
+
+/// R3 (lane G): as the door's, over as many of the cache's mesh programs with computed
+/// root-view offsets as run in a minute, every case once, 8 groups. On WARP.
+///
+/// OPEN (2026-11-28): x20's 001776f8… and 0019e77b… end WARP's process in their first draw
+/// (an access violation in WARP's JIT code or its memcpy; 2173 is the debug layer's exit) in
+/// every case, with all-zero data too, with views of each bind line's shape at its entries and
+/// gfx's nulls elsewhere. Their DXIL has no unbounded form: every heap pick through t255's
+/// remap, no private or group-shared arrays, root constants within the 20 dwords. Siblings
+/// with the same views pass. WARP's or the program's: not known; the card form answers it.
+/// Until then this WARP form names them and fails.
+#[test]
+fn mesh_programs_with_computed_root_offsets_survive_hostile_data_on_warp() {
+    sample_hostile(false);
+}
+
+/// CARD (`VICTORY_CARD=1`): the sample's hostile runs on the card.
+#[test]
+#[ignore]
+fn card_mesh_programs_with_computed_root_offsets_survive_hostile_data() {
+    if std::env::var("VICTORY_CARD").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: card tests need VICTORY_CARD=1");
+        return;
+    }
+    sample_hostile(true);
+}
+
+/// Every mesh form the cache holds, as (folder, key): each `dxil\<key>` of stage Ms (the
+/// packed forms of programs over 32 KiB among them), and each trimmed pair's mesh half
+/// `meshpairs\<mesh>.<pixel>.ms`. With the keys of the forms meshfit made for programs over
+/// 32 KiB (`meshpairs.tsv`).
+fn mesh_forms() -> (Vec<(std::path::PathBuf, String)>, std::collections::BTreeSet<String>) {
+    let root = hostile_cache();
+    let mut forms = vec![];
+    for sub in ["dxil", "meshpairs"] {
+        let dir = root.join(sub);
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let mut keys: Vec<String> = rd
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().to_str()?.strip_suffix(".bind").map(String::from))
+            .filter(|k| (sub == "dxil" || k.ends_with(".ms")) && std::fs::read_to_string(dir.join(format!("{k}.bind"))).is_ok_and(|b| b.lines().any(|l| l == "stage\tMs")))
+            .collect();
+        keys.sort();
+        forms.extend(keys.into_iter().map(|k| (dir.clone(), k)));
+    }
+    let over = std::fs::read_to_string(root.join("meshpairs.tsv"))
+        .unwrap_or_default()
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            match f.get(2) {
+                Some(&"Packed") => Some(f[0].to_string()),
+                Some(&"TrimReads") => Some(format!("{}.{}.ms", f[0], f[1])),
+                _ => None,
+            }
+        })
+        .collect();
+    (forms, over)
+}
+
+fn mesh_pipelines(card: bool) {
+    let (forms, over) = mesh_forms();
+    if forms.is_empty() {
+        eprintln!("SKIPPED: no mesh forms in {}", hostile_cache().display());
+        return;
+    }
+    let n = forms.len();
+    let keys: Vec<String> = forms.iter().map(|f| f.1.clone()).collect();
+    let dirs: Vec<std::path::PathBuf> = forms.iter().map(|f| f.0.clone()).collect();
+    let start = std::time::Instant::now();
+    let t = hostile_job(&Job { card, seeds: 1, groups: 1, pso: true, forms }, std::time::Duration::from_secs(6 * 3600));
+    let made_over = t.ran_at.iter().filter(|&&i| over.contains(&keys[i])).count();
+    // The made forms' outputs as the validator measures them (D3D12's 32 KiB): the largest, and
+    // how many pass 24 KiB.
+    let bytes: Vec<u64> = t.ran_at.iter().filter_map(|&i| std::fs::read(dirs[i].join(format!("{}.dxil", keys[i]))).ok().and_then(|d| xlate::emit::mesh_output_bytes_of(&d))).collect();
+    eprintln!("made forms' outputs: the largest {} bytes; {} over 24 KiB", bytes.iter().max().unwrap_or(&0), bytes.iter().filter(|&&b| b > 24 * 1024).count());
+    eprintln!(
+        "mesh pipelines on {} in {:.0} s: {} of {n} forms made ({made_over} of the {} forms meshfit made for programs over 32 KiB); refused {}; not tried {:?}",
+        if card { "the card" } else { "WARP" },
+        start.elapsed().as_secs_f64(),
+        t.ran_at.len(),
+        over.len(),
+        t.fails.len(),
+        t.skipped
+    );
+    for (k, _, e) in &t.fails {
+        eprintln!("  refused {k}: {e}");
+    }
+    assert!(t.skipped.is_empty(), "not tried: {:?}", t.skipped);
+    assert!(t.fails.is_empty(), "{} refused", t.fails.len());
+    assert_eq!(made_over, over.len());
+}
+
+/// R4 (lane G): every mesh form of the cache (`VICTORY_HOSTILE_CACHE`, default x20) makes its
+/// pipeline on WARP with the white pixel program; the forms meshfit made for programs over
+/// 32 KiB (packed, and the trimmed pairs' mesh halves) counted on their own. Ignored: some
+/// minutes.
+#[test]
+#[ignore]
+fn every_mesh_form_of_the_cache_makes_its_pipeline_on_warp() {
+    mesh_pipelines(false);
+}
+
+/// CARD (`VICTORY_CARD=1`): the same on the card.
+#[test]
+#[ignore]
+fn card_every_mesh_form_of_the_cache_makes_its_pipeline() {
+    if std::env::var("VICTORY_CARD").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: card tests need VICTORY_CARD=1");
+        return;
+    }
+    mesh_pipelines(true);
 }
