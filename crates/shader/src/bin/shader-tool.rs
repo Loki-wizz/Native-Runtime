@@ -27,6 +27,21 @@ fn main() {
         Some("fssm-dump") if args.len() >= 3 => fssm_dump(&args[2..]),
         Some("fssm-check") => fssm_check(),
         Some("rectgs") => rectgs(),
+        // pick <layout> <container hash>...: the keys pipeline_keys gives the containers (from
+        // the cache's containers folder) for an input layout "slot,offset,dxgi;..."
+        Some("pick") if args.len() >= 4 => {
+            let dir = host::paths::cache_dir().join("shader").join("containers");
+            let layout: Vec<(u32, u32, u32)> = args[2].split(';').filter_map(|e| {
+                let v: Vec<u32> = e.split(',').filter_map(|x| x.parse().ok()).collect();
+                (v.len() == 3).then(|| (v[0], v[1], v[2]))
+            }).collect();
+            let cs: Vec<Vec<u8>> = args[3..].iter().map(|h| std::fs::read(dir.join(format!("{h}.dxbc"))).unwrap_or_default()).collect();
+            let refs: Vec<&[u8]> = cs.iter().map(|c| c.as_slice()).collect();
+            for (h, k) in args[3..].iter().zip(shader::cache::pipeline_keys(&refs, &layout)) {
+                println!("{h} -> {k:?} (candidates {:?})", shader::cache::keys_for(&cs[args[3..].iter().position(|x| x == h).unwrap()]));
+            }
+            Ok(())
+        }
         _ => Err("usage: shader-tool extract | census <out.md> | dis <key> | lift <out.md> | ps-inputs <out.md>".into()),
     };
     if let Err(e) = r {

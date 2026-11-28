@@ -58,14 +58,16 @@ pub fn text(key: &str, all: &[(String, String, String)]) -> Result<String, Strin
             writeln!(s, "//   {}", r.iter().map(|x| if x.is_empty() { "-" } else { x.as_str() }).collect::<Vec<_>>().join("  ")).unwrap();
         }
     }
-    let env = env_of(key).unwrap_or_default();
+    let (env, digest) = env_of(key).unwrap_or_default();
+    let save = digest.map_or_else(|| "(its container is not in the cache: no override key)".to_string(), |d| format!("mods\\shaders\\{d}.hlsl"));
     match crate::lift::lift_with(key, &p, &env) {
         Ok(l) => {
-            writeln!(s, "// To change it for PC: save as mods\\shaders\\{key}.hlsl (entry point main, profile {}).", l.profile).unwrap();
+            writeln!(s, "// To change it for PC: save as {save} (entry point main, profile {}).", l.profile).unwrap();
             s.push_str(&l.hlsl);
         }
         Err(e) => {
             writeln!(s, "// The lifter does not lift it: {e}").unwrap();
+            writeln!(s, "// An override for it goes in {save} (or .dxil).").unwrap();
             writeln!(s, "// Its instructions (offset, words, form):").unwrap();
             let code = crate::isa::decode(&p.code).map_err(|e| format!("{e:?}"))?;
             for i in &code {
@@ -77,15 +79,16 @@ pub fn text(key: &str, all: &[(String, String, String)]) -> Result<String, Strin
     Ok(s)
 }
 
-/// The program's container environment (root signature, input signature), as `lift` uses it.
-fn env_of(key: &str) -> Option<crate::lift::Env> {
+/// The program's container environment (root signature, input signature), as `lift` uses it,
+/// and the container's digest (the override key).
+fn env_of(key: &str) -> Option<(crate::lift::Env, Option<String>)> {
     let dir = host::paths::cache_dir().join("shader");
     let sites = crate::pack::Sites::load(&host::paths::sites_dir().join("shader.pack.txt")).ok()?;
     let tag = sites.get("priv_tag").ok()? as u16;
     let index = std::fs::read_to_string(dir.join("index.tsv")).ok()?;
     let f: Vec<String> = index.lines().skip(1).map(|l| l.split('\t').map(str::to_string).collect::<Vec<_>>()).find(|f| f.first().is_some_and(|k| k == key))?;
     let d = std::fs::read(dir.join("containers").join(format!("{}.dxbc", f.get(6)?))).ok()?;
-    Some(crate::lift::Env::from_container(&d, tag))
+    Some((crate::lift::Env::from_container(&d, tag), crate::overrides::digest(&d)))
 }
 
 /// The command: `show <key or name> [out file]`.

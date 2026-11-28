@@ -72,6 +72,12 @@ pub fn done(n: u64, returned: u64, status: &str, head: Option<&[u8]>) {
     crate::log!("archive: {:.1} ms read #{n} done: {returned:#x} bytes, {status}{}", t_ms(), h.unwrap_or_default());
 }
 
+/// Read `n` seen by the game later than its completion (DirectStorage: the status array slot
+/// the game polls, set once every earlier request has finished): what it saw and when.
+pub fn settled(n: u64, what: &str) {
+    crate::log!("archive: {:.1} ms read #{n} settled: {what}", t_ms());
+}
+
 /// A seek or size query on an archive handle.
 pub fn note(via: &str, handle: usize, what: &str) {
     if let Some(p) = name(handle) {

@@ -1,8 +1,10 @@
 //! The owner's shader changes for PC: a program in the override folder replaces the converted
 //! one for its key.
 //!
-//! `mods\shaders\<key>.dxil` (with `<key>.bind` beside it when the engine's binding record is
-//! to be replaced too) is taken as it is; `<key>.hlsl` is compiled when first asked for, with
+//! The key is the program's container digest (DXBC bytes 4..20 as 32 lowercase hex digits, the
+//! engine cache's key; `shader-tool show` prints it). `mods\shaders\<key>.dxil` (with
+//! `<key>.bind` beside it when the engine's binding record is to be replaced too; without one the
+//! cache's stays) is taken as it is; `<key>.hlsl` is compiled when first asked for, with
 //! the PC compiler, for the stage's profile, entry point `main`. Each override used is logged
 //! once per run by name; one that does not compile is logged with the compiler's messages and
 //! the converted program is used. `VICTORY_SHADER_OVERRIDES=0` turns the folder off;
@@ -36,8 +38,9 @@ pub fn folder() -> Option<PathBuf> {
     Some(host::paths::mods_dir().join("shaders"))
 }
 
-/// The override for program `key` (its cache key, 16 hex digits), for a stage compiled with
-/// `profile` (vs_6_6, ps_6_6, cs_6_6, ...): looked up once per run per key.
+/// The override for program `key` (its container digest, 32 hex digits: `digest`), for a
+/// stage compiled with `profile` (vs_6_6, ps_6_6, cs_6_6, ms_6_6, gs_6_6): looked up once per
+/// run per key.
 pub fn find(key: &str, profile: &str) -> Option<Override> {
     static SEEN: OnceLock<Mutex<HashMap<String, Option<Override>>>> = OnceLock::new();
     let dir = folder()?;
@@ -52,6 +55,11 @@ pub fn find(key: &str, profile: &str) -> Option<Override> {
     }
     m.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_string(), o.clone());
     o
+}
+
+/// A container's key here: DXBC bytes 4..20 as lowercase hex.
+pub fn digest(container: &[u8]) -> Option<String> {
+    container.get(4..20).map(|d| d.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// The lookup itself, in `dir` (no per-run memory, no log of a hit).
@@ -91,12 +99,12 @@ mod tests {
     #[test]
     fn a_dxil_with_its_bind_replaces_the_program() {
         let d = dir("dxil");
-        std::fs::write(d.join("00ab12cd34ef5678.dxil"), b"DXBC-not-really").unwrap();
-        std::fs::write(d.join("00ab12cd34ef5678.bind"), b"bind").unwrap();
-        let o = find_in(&d, "00ab12cd34ef5678", "ps_6_6").unwrap();
+        std::fs::write(d.join("00ab12cd34ef567800ab12cd34ef5678.dxil"), b"DXBC-not-really").unwrap();
+        std::fs::write(d.join("00ab12cd34ef567800ab12cd34ef5678.bind"), b"bind").unwrap();
+        let o = find_in(&d, "00ab12cd34ef567800ab12cd34ef5678", "ps_6_6").unwrap();
         assert_eq!(&*o.dxil, b"DXBC-not-really");
         assert_eq!(o.bind.as_deref(), Some(&b"bind"[..]));
-        assert!(find_in(&d, "1111111111111111", "ps_6_6").is_none());
+        assert!(find_in(&d, "11111111111111111111111111111111", "ps_6_6").is_none());
         assert!(find_in(&d, "..\\x", "ps_6_6").is_none());
     }
 
@@ -105,12 +113,12 @@ mod tests {
     #[test]
     fn an_hlsl_is_compiled_and_a_broken_one_is_refused() {
         let d = dir("hlsl");
-        std::fs::write(d.join("0000000000000001.hlsl"), "float4 main() : SV_Target { return float4(1, 0, 1, 1); }\n").unwrap();
-        std::fs::write(d.join("0000000000000002.hlsl"), "float4 main() : SV_Target { return nope; }\n").unwrap();
-        let o = find_in(&d, "0000000000000001", "ps_6_6").unwrap();
+        std::fs::write(d.join("00000000000000000000000000000001.hlsl"), "float4 main() : SV_Target { return float4(1, 0, 1, 1); }\n").unwrap();
+        std::fs::write(d.join("00000000000000000000000000000002.hlsl"), "float4 main() : SV_Target { return nope; }\n").unwrap();
+        let o = find_in(&d, "00000000000000000000000000000001", "ps_6_6").unwrap();
         assert_eq!(&o.dxil[..4], b"DXBC", "a DXIL container");
         assert!(o.bind.is_none() && o.from.extension().unwrap() == "hlsl");
-        assert!(find_in(&d, "0000000000000002", "ps_6_6").is_none());
+        assert!(find_in(&d, "00000000000000000000000000000002", "ps_6_6").is_none());
     }
 
     /// The switch turns the folder off.

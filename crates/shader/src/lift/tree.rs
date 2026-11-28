@@ -592,7 +592,7 @@ pub(super) fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], 
                     c.uni.retain(|v| !vw.contains(v));
                     let entry = snap(c);
                     frames.push(Frame { is_loop, diverged: false, breaks: Vec::new(), conts: Vec::new() });
-                    compute::enter_frame(c, is_loop, b);
+                    compute::enter_frame(c, is_loop, b, None);
                     c.depth += 1;
                     writeln!(c.body, "    {}", if is_loop { "[loop] for (;;) {" } else { "do {" }).unwrap();
                     let r = tnodes(c, code, b, frames, stage, weights_ok, conds)?;
