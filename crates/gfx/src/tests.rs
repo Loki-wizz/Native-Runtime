@@ -330,7 +330,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob2 = blob2.unwrap();
     let mut root_table: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob2.GetBufferPointer(), blob2.GetBufferSize(), &NO_IID, &mut root_table).is_ok());
-    assert_eq!(pre(root_table).root.get(), Some(&roots::RootInfo { draw: Some(2), remainder: Some(3), facts: Some(4), slots: Some(5), starts: Some(1), table: vec![Some(0), None, None, None, None, None] }), "the remainder table follows the game's one parameter");
+    assert_eq!(pre(root_table).root.get(), Some(&roots::RootInfo { draw: Some(2), fade: Some(3), remainder: Some(4), facts: Some(5), slots: Some(6), starts: Some(1), table: vec![Some(0), None, None, None, None, None, None] }), "the remainder table follows the game's one parameter");
     // A constant buffer 4 bytes off the 16-byte line: a raw view, its remainder in the table, carried by a copy.
     let fake = 0x5000_0000_0000usize;
     let cbuf = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -408,9 +408,9 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob3 = blob3.unwrap();
     let mut root_cbvs: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob3.GetBufferPointer(), blob3.GetBufferSize(), &NO_IID, &mut root_cbvs).is_ok());
-    assert_eq!(pre(root_cbvs).root.get(), Some(&roots::RootInfo { draw: Some(3), remainder: Some(4), facts: Some(5), slots: Some(6), starts: Some(2), table: vec![Some(0), None, None, None, None, None, None] }));
+    assert_eq!(pre(root_cbvs).root.get(), Some(&roots::RootInfo { draw: Some(3), fade: Some(4), remainder: Some(5), facts: Some(6), slots: Some(7), starts: Some(2), table: vec![Some(0), None, None, None, None, None, None, None] }));
     let b3 = unsafe { std::slice::from_raw_parts(blob3.GetBufferPointer() as *const u8, blob3.GetBufferSize()) };
-    assert_eq!(roots::info(b3), roots::RootInfo { draw: Some(3), remainder: Some(4), facts: Some(5), slots: Some(6), starts: Some(2), table: vec![Some(0), None, None, None, None, None, None] });
+    assert_eq!(roots::info(b3), roots::RootInfo { draw: Some(3), fade: Some(4), remainder: Some(5), facts: Some(6), slots: Some(7), starts: Some(2), table: vec![Some(0), None, None, None, None, None, None, None] });
 
     // A game buffer over two of mem's parts (the graphics heap's device resource): two real
     // buffers behind one game object, resolved by offset.
