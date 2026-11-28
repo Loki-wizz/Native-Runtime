@@ -473,3 +473,143 @@ fn fma_mix_reads_float_inline_constants_as_halves() {
     let d = exec_prog(&p, Wave::new(64));
     assert_eq!(d.wave.v[4][0], 0x3518);
 }
+
+#[test]
+fn class_compares_name_each_class_and_sdwab_writes_its_sgpr() {
+    // v_cmp_class_f32 s4, v1, v2 (VOPC with SDWAB: SD = 1, SDST = s4, both selects DWORD).
+    let sdwab = 1 | 4 << 8 | 1 << 15 | 6 << 16 | 6 << 24;
+    // v_cmp_class_f16 vcc, v3, v2
+    let p = [vopc("v_cmp_class_f32", 249, 2), sdwab, vopc("v_cmp_class_f16", V + 3, 2), sopp("s_endpgm", 0)];
+    let f32s = [0x7f80_0001, 0x7fc0_0000, 0xff80_0000, 0xbf80_0000, 0x8000_0001, 0x8000_0000, 0, 1, 0x3f80_0000, 0x7f80_0000];
+    let f16s = [0x7c01, 0x7e00, 0xfc00, 0xbc00, 0x8001, 0x8000, 0, 1, 0x3c00, 0x7c00];
+    let mut w = Wave::new(32);
+    for l in 0..10 {
+        (w.v[1][l], w.v[3][l], w.v[2][l]) = (f32s[l], 0xdead_0000 | f16s[l], 1 << l);
+    }
+    // Lane 10: +1.0 against every class but positive normal.
+    (w.v[1][10], w.v[3][10], w.v[2][10]) = (0x3f80_0000, 0x3c00, 0x3ff & !(1 << 8));
+    w.set_mask(EXEC, 0x7ff);
+    let d = exec_prog(&p, w);
+    assert_eq!(d.wave.s[4], 0x3ff, "each lane's class, into s4");
+    assert_eq!(d.wave.s[VCC as usize], 0x3ff, "the f16 classes from the low half");
+}
+
+#[test]
+fn sixteen_bit_mads_take_the_halves_opsel_names() {
+    // v_mad_u32_u16 v3, v1.hi, v2, v4 (OPSEL[0]); v_mad_u32_u16 v5, v1, v2, v4; v_mad_i32_i16 v6, v1, v2, v4
+    let mut hi = vop3("v_mad_u32_u16", 3, [V + 1, V + 2, V + 4]);
+    hi[0] |= 1 << 11;
+    let (lo, si) = (vop3("v_mad_u32_u16", 5, [V + 1, V + 2, V + 4]), vop3("v_mad_i32_i16", 6, [V + 1, V + 2, V + 4]));
+    let p = [hi[0], hi[1], lo[0], lo[1], si[0], si[1], sopp("s_endpgm", 0)];
+    let mut w = Wave::new(32);
+    (w.v[1][0], w.v[2][0], w.v[4][0]) = (0x0003_ffff, 0xffff_0005, 10);
+    w.set_mask(EXEC, 1);
+    let d = exec_prog(&p, w);
+    assert_eq!(d.wave.v[3][0], 3 * 5 + 10);
+    assert_eq!(d.wave.v[5][0], 0xffff * 5 + 10);
+    assert_eq!(d.wave.v[6][0], (-5i32 + 10) as u32, "-1 * 5 + 10");
+}
+
+#[test]
+fn byte_converts_output_modifiers_and_the_signed_high_multiply() {
+    // v_cvt_f32_ubyte2 v3, v1 ; v_cvt_f32_u32 v4, v2 mul:2 ; v_mul_hi_i32 v5, v6, v7
+    let mut cvt = vop3("v_cvt_f32_u32", 4, [V + 2, 0, 0]);
+    cvt[1] |= 1 << 27; // OMOD 1: x 2
+    let mh = vop3("v_mul_hi_i32", 5, [V + 6, V + 7, 0]);
+    let p = [vop1("v_cvt_f32_ubyte2", 3, V + 1), cvt[0], cvt[1], mh[0], mh[1], sopp("s_endpgm", 0)];
+    let mut w = Wave::new(32);
+    (w.v[1][0], w.v[2][0], w.v[6][0], w.v[7][0]) = (0x12ab_3456, 3, (-2i32) as u32, 0x8000_0000);
+    w.set_mask(EXEC, 1);
+    let d = exec_prog(&p, w);
+    assert_eq!(f32::from_bits(d.wave.v[3][0]), 171.0, "byte 2 is 0xab");
+    assert_eq!(f32::from_bits(d.wave.v[4][0]), 6.0);
+    assert_eq!(d.wave.v[5][0], 1, "-2 x -2^31 = 2^32");
+}
+
+#[test]
+fn a_float_to_integer_convert_writes_a_sub_dword_destination() {
+    // v_cvt_u32_f32 v4 byte 1 (DST_U preserve) <- v1 (DWORD)
+    let p = [vop1("v_cvt_u32_f32", 4, 249), 1 | 1 << 8 | 2 << 11 | 6 << 16 | 6 << 24, sopp("s_endpgm", 0)];
+    let mut w = Wave::new(32);
+    (w.v[1][0], w.v[4][0]) = (200f32.to_bits(), 0x1122_3344);
+    w.set_mask(EXEC, 1);
+    assert_eq!(exec_prog(&p, w).wave.v[4][0], 0x1122_c844);
+}
+
+#[test]
+fn scalar_first_one_abs_bit_replicate_and_bit_sets() {
+    let p = [
+        sop1("s_ff1_i32_b64", 4, 0),          // s4 = ff1(s[0:1])
+        sop1("s_abs_i32", 5, 2),              // s5 = |s2|
+        sop1("s_bitreplicate_b64_b32", 6, 3), // s[6:7] = doubled s3
+        sop1("s_bitset1_b32", 8, 128 + 3),    // s8 bit 3 = 1
+        sop1("s_bitset0_b32", 9, 128 + 1),    // s9 bit 1 = 0
+        sopp("s_endpgm", 0),
+    ];
+    let mut w = Wave::new(32);
+    (w.s[0], w.s[1], w.s[2], w.s[3], w.s[8], w.s[9]) = (0, 1 << 8, (-5i32) as u32, 0b101, 1, 0xff);
+    let d = exec_prog(&p, w).wave;
+    assert_eq!((d.s[4], d.s[5]), (40, 5));
+    assert_eq!((d.s[6], d.s[7]), (0b11_0011, 0));
+    assert_eq!((d.s[8], d.s[9]), (0b1001, 0xfd));
+}
+
+/// MIMG with a 256-bit T# at s[8:15] and an S# at s[16:19].
+fn mimg256(n: &str, dmask: u32, dim: u32, vdata: u32, vaddr: u32) -> [u32; 2] {
+    let o = op(Enc::Mimg, n);
+    [0xf000_0000 | (o & 0x7f) << 18 | o >> 7 | dmask << 8 | dim << 3, 16 / 4 << 21 | 8 / 4 << 16 | vdata << 8 | vaddr]
+}
+
+/// A T# over `base`: format, width x height x depth texels, dst_sel RGBA, linear, `ty`.
+fn tsharp(base: u64, format: u32, wd: u32, ht: u32, dp: u32, ty: u32) -> [u32; 8] {
+    let (wm1, hm1) = (wd - 1, ht - 1);
+    [(base >> 8) as u32, (base >> 40) as u32 | format << 20 | (wm1 & 3) << 30, wm1 >> 2 | hm1 << 14 | 1 << 31, 4 | 5 << 3 | 6 << 6 | 7 << 9 | ty << 28, dp - 1, 0, 0, 0]
+}
+
+#[test]
+fn three_d_images_load_and_point_sample_by_slice_and_a_load_past_the_surface_reads_zero() {
+    let mut p = vec![];
+    p.extend(mimg256("image_load", 1, 2, 10, 0)); // v10 = texel (v0, v1, v2)
+    p.extend(mimg256("image_sample_lz", 1, 2, 11, 3)); // v11 = sample (v3, v4, v5)
+    p.push(sopp("s_endpgm", 0));
+    let mut w = Wave::new(32);
+    // 2 x 2 x 2 texels of format 20 (32_UINT), each its index z * 4 + y * 2 + x; type 10 (3D).
+    w.s[8..16].copy_from_slice(&tsharp(0x8000, 20, 2, 2, 2, 10));
+    let mut mem = Memory::default();
+    mem.map(0x8000, (0..8u32).flat_map(|t| (100 + t).to_le_bytes()).collect());
+    let b = |x: f32| x.to_bits();
+    // Lane 0: load (1, 0, 1); lane 1: load (0, 0, 2), past the last slice. Both sample
+    // (0.75, 0.25, 0.75): texel (1, 0, 1).
+    (w.v[0][0], w.v[1][0], w.v[2][0], w.v[0][1], w.v[1][1], w.v[2][1]) = (1, 0, 1, 0, 0, 2);
+    for l in 0..2 {
+        (w.v[3][l], w.v[4][l], w.v[5][l]) = (b(0.75), b(0.25), b(0.75));
+    }
+    w.set_mask(EXEC, 3);
+    let mut words = p.clone();
+    words.push(isa::S_CODE_END);
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let d = run(&code, w, &mem, 100).unwrap();
+    assert_eq!((d.wave.v[10][0], d.wave.v[10][1]), (105, 0), "slice 1's texel; past the surface, 0");
+    assert_eq!((d.wave.v[11][0], d.wave.v[11][1]), (105, 105));
+}
+
+#[test]
+fn gather4_returns_one_component_of_the_footprints_four_texels_in_gather_order() {
+    let mut p = vec![];
+    p.extend(mimg256("image_gather4_lz", 2, 1, 10, 0)); // G of the 2 x 2 around (v0, v1)
+    p.push(sopp("s_endpgm", 0));
+    let mut w = Wave::new(32);
+    // 4 x 2 texels of format 62 (32_32_UINT): R = index, G = 50 + index; type 9 (2D).
+    w.s[8..16].copy_from_slice(&tsharp(0x8000, 62, 4, 2, 1, 9));
+    let mut mem = Memory::default();
+    mem.map(0x8000, (0..8u32).flat_map(|t| [t, 50 + t]).flat_map(|x| x.to_le_bytes()).collect());
+    // (0.5, 0.5): u * 4 - 0.5 = 1.5, v * 2 - 0.5 = 0.5: x0 1, y0 0.
+    (w.v[0][0], w.v[1][0]) = (0.5f32.to_bits(), 0.5f32.to_bits());
+    w.set_mask(EXEC, 1);
+    let mut words = p.clone();
+    words.push(isa::S_CODE_END);
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let d = run(&code, w, &mem, 100).unwrap();
+    let got: Vec<u32> = (10..14).map(|v| d.wave.v[v][0]).collect();
+    assert_eq!(got, [55, 56, 52, 51], "(x0, y1), (x1, y1), (x1, y0), (x0, y0), green");
+}
