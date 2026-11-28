@@ -280,7 +280,11 @@ fn one(words: &[u32], i: usize) -> Result<Inst, DecodeError> {
             0b110101 => need2(Vop3, (w0 >> 16 & 0x3ff) as u16),
             0b110011 => need2(Vop3p, (w0 >> 16 & 0x7f) as u16),
             0b110010 => (Vintrp, (w0 >> 16 & 3) as u16, 1),
-            0b110110 => need2(Ds, (w0 >> 17 & 0xff) as u16),
+            // DS: the guide's Table 94 gives GDS [16] and OP [24:17]; the programs only read as
+            // LDS code one bit higher, GDS [17] and OP [25:18] (a write and a read of the same
+            // address and offset across a barrier, lane B's finding): inferred, the table is off
+            // by one.
+            0b110110 => need2(Ds, (w0 >> 18 & 0xff) as u16),
             0b111010 => need2(Mtbuf, ((w >> 53 & 1) << 3 | (w >> 16 & 7)) as u16),
             0b111000 => need2(Mubuf, (w0 >> 18 & 0xff) as u16),
             0b111100 => need2(Mimg, ((w0 & 1) << 7 | (w0 >> 18 & 0x7f)) as u16),

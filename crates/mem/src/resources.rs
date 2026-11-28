@@ -138,7 +138,17 @@ pub fn resource_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> Resource
     let (va, len) = (va as usize, (len as usize).div_ceil(PAGE) * PAGE);
     let r = match crate::region_at(va) {
         Some(r) if r.what == "write-only placeholder area" && va + len <= r.base + r.size => r,
-        _ => return ResourceHome::InPlace,
+        _ => {
+            // Whole inside a range already on the card (the graphics heap's one buffer): its home.
+            let pieces = PIECES.lock().unwrap();
+            return match pieces.range(..=va).next_back().filter(|(&b, p)| va + len <= b + p.len) {
+                Some((&b, p)) => {
+                    IN_PIECE.hit();
+                    piece_home(p, b, va)
+                }
+                None => ResourceHome::InPlace,
+            };
+        }
     };
     MADE.hit();
     let targets = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -248,17 +258,21 @@ fn free_range(va: usize, len: usize) {
 }
 
 /// Move `[va, va+len)` of a placeholder onto a GPU upload heap mapped at `va`, its bytes carried.
-/// With `VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=1`: once the graphics heap's last three parts are all
-/// mapped, the one buffer the game reads them through (exe: X-416) moves onto one GPU upload heap
-/// at the game's own address, bytes carried, as a placeholder piece does: the processor's writes
-/// land in card memory and the card reads it there. Off (the default) it stays in place, PC memory.
-/// Whether it is right depends on how much the processor reads it (`VICTORY_MEM_WATCH`); the card
-/// takes a heap at a chosen address below 4 GiB (`card_low_heap`). Once; a refusal stays in place.
+/// Once the graphics heap's last three parts are all mapped, the one buffer the game reads them
+/// through (exe: X-416) moves onto one GPU upload heap at the game's own address, bytes carried,
+/// as a placeholder piece does: the processor's writes land in card memory and the card reads it
+/// there, with no copy per frame. This is the default (the owner's word: card memory, not PC
+/// memory); `VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=0` is the fallback that leaves it in PC memory.
+/// The card takes a heap at a chosen address below 4 GiB (`card_low_heap`). Once; a refusal is
+/// counted and stays in place.
 pub(crate) fn graphics_heap_mapped() {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if DONE.load(std::sync::atomic::Ordering::Acquire) || !*ON.get_or_init(|| std::env::var("VICTORY_MEM_GRAPHICS_HEAP_ON_CARD").as_deref() == Ok("1")) {
+    if DONE.load(std::sync::atomic::Ordering::Acquire) || !*ON.get_or_init(|| std::env::var("VICTORY_MEM_GRAPHICS_HEAP_ON_CARD").as_deref() != Ok("0")) {
         return;
+    }
+    if crate::card::device0().is_none() {
+        return; // before the device: `attach_device` calls this again
     }
     let regions = crate::regions();
     let part = |what: &str| regions.iter().find(|r| r.what == what).cloned();
@@ -275,10 +289,14 @@ pub(crate) fn graphics_heap_mapped() {
             GRAPHICS_HEAP_ON_CARD.hit();
             host::log!("mem: the graphics heap's {} MiB at {lo:#x} moved onto a GPU upload heap at the game's address in {:.0} ms", (hi - lo) >> 20, t0.elapsed().as_secs_f64() * 1e3);
         }
-        Err(why) => host::log!("mem: the graphics heap's {} MiB at {lo:#x} stays in place: {why}", (hi - lo) >> 20),
+        Err(why) => {
+            GRAPHICS_HEAP_REFUSED.hit();
+            host::log!("mem: the graphics heap's {} MiB at {lo:#x} stays in place: {why}", (hi - lo) >> 20)
+        }
     }
 }
 
+static GRAPHICS_HEAP_REFUSED: host::Counter = host::Counter::new("mem: the graphics heap's one buffer REFUSED by the card, left in PC memory (slow form)");
 static GRAPHICS_HEAP_ON_CARD: host::Counter = host::Counter::new("mem: the graphics heap's one buffer moved onto a GPU upload heap");
 
 fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), String> {

@@ -1125,8 +1125,7 @@ pub fn f16_to_f32(h: u32) -> u32 {
 /// source 2; the table's description line names them otherwise and reads garbled); the sum is
 /// fused, rounded once to the result's size, to nearest even; f16 denormals are kept, f32
 /// sources and results flushed as elsewhere; MIXLO/MIXHI keep the other half of the
-/// destination; float inline constants into an f16 source are refused (their f16 form is not
-/// in the guide).
+/// destination.
 fn vop3p(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
     let out = match name {
         "v_fma_mix_f32" => 0,
@@ -1155,9 +1154,15 @@ fn vop3p(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                 ftz(f32::from_bits(raw))
             } else {
                 if (240..=248).contains(&srcs[k]) {
-                    return refuse("a float inline constant into an f16 source");
+                    // Operands 240-248 are "single, double, or half-precision inline floats"
+                    // (6.2, page 51); 1/(2*PI) as a half is 0x3118. inferred: an f16 source takes
+                    // the half form (the guide says the forms exist, not which applies), and
+                    // OPSEL does not apply to a constant.
+                    const HALF: [u32; 9] = [0x3800, 0xb800, 0x3c00, 0xbc00, 0x4000, 0xc000, 0x4400, 0xc400, 0x3118];
+                    f32::from_bits(f16_to_f32(HALF[(srcs[k] - 240) as usize]))
+                } else {
+                    f32::from_bits(f16_to_f32(if opsel >> k & 1 == 1 { raw >> 16 } else { raw & 0xffff }))
                 }
-                f32::from_bits(f16_to_f32(if opsel >> k & 1 == 1 { raw >> 16 } else { raw & 0xffff }))
             } as f64;
             let v = if neg_hi >> k & 1 == 1 { v.abs() } else { v };
             x[k] = if neg >> k & 1 == 1 { -v } else { v };
