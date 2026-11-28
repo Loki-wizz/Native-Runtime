@@ -149,6 +149,8 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
         ]),
         // XUser (exe: forwarders read, A-05; the game asks with the provider's id as the
         // interface): the GDK's XUser functions in order, as the argument shapes show.
+        // The gamertag interface of the XUser provider (exe: X-666): its one method.
+        "cef4fac0-7676-4a94-a119-4c43f9eb5b74" => v.extend([(3, u::gamertag as *const () as usize)]),
         "01acd177-91f9-4763-a38e-ccbb55ce32e0" => v.extend([
             (3, u::duplicate as *const () as usize),
             (4, u::close as *const () as usize),

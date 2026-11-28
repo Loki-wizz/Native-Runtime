@@ -364,6 +364,7 @@ pub unsafe fn xg_rows(base: u64, sub: u32, src: *const u8, pitch: usize, plane: 
     };
     let Some(mut job) = job else {
         XG_UNMATCHED.hit();
+        crate::card::note_fill(base, crate::card::XG_NO_TEXTURE, 0);
         return false;
     };
     // SAFETY: the caller vouches for `src`.

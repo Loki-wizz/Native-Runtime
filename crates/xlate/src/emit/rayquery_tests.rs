@@ -846,3 +846,132 @@ fn the_title_s_instance_mask_leaves_out_the_instances_it_would_not_enter_on_the_
         }
     }
 }
+
+// (lane F) The whole walk as one query (`victory_rt_query`, as `crate::rtverify::query_stubs`
+// writes it): opaque triangles commit as the hardware's; a non-opaque one facing the ray is not
+// committed and its distance is the far value; one facing away is committed.
+
+/// A `victory_rt_query` (0xF3): three result dwords at `data`, NSA operands `addr`.
+fn query_pseudo(data: u32, addr: &[u32]) -> Vec<u32> {
+    let (op, extra) = (0xF3u32, addr.len() - 1);
+    let nsa = extra.div_ceil(4) as u32;
+    let mut w = vec![0xF000_0000 | (op & 0x7F) << 18 | (op >> 7) | nsa << 1 | 0x7 << 8 | 1 << 15, addr[0] | data << 8];
+    for chunk in addr[1..].chunks(4) {
+        w.push(chunk.iter().enumerate().map(|(k, &a)| a << (8 * k)).sum());
+    }
+    w
+}
+
+/// Records as [`program`] loads them; then [the structure's address (v43-v44), origin (v4-v6),
+/// direction (v7-v9), tmin 0 (v40), extent (v3), mask 0xFF << 24 (v41), far in 10000 (v42)]
+/// and the three results stored at the thread's record.
+fn program_query() -> Vec<u32> {
+    let mut w = program()[..13].to_vec();
+    w.extend(s_mov_lit(24, TLAS_AT as u32));
+    w.extend(s_mov_lit(25, (TLAS_AT >> 32) as u32));
+    w.push(v_mov(40, int(0)));
+    w.push(v_mov(41, 0xFF));
+    w.push(0xFF00_0000);
+    w.push(v_mov(42, 0xFF));
+    w.push(10000f32.to_bits());
+    w.push(v_mov(43, 24));
+    w.push(v_mov(44, 25));
+    w.extend(query_pseudo(45, &[43, 44, 4, 5, 6, 7, 8, 9, 40, 3, 41, 42]));
+    w.extend(store4(45, 0));
+    w.push(0xBF81_0000); // s_endpgm
+    w
+}
+
+/// Per thread (t, hit, far) for `scene`, rays as [`rays`] aims them.
+fn query_walk(scene: &Scene) -> Option<Vec<[u32; 3]>> {
+    let (_, rays) = rays(scene);
+    let mut records = vec![0u32; (THREADS * 16) as usize];
+    for (t, r) in rays.iter().enumerate() {
+        let rec = &mut records[16 * t..16 * t + 13];
+        rec[2] = r.extent.to_bits();
+        for a in 0..3 {
+            rec[3 + a] = r.origin[a].to_bits();
+            rec[6 + a] = r.direction[a].to_bits();
+        }
+    }
+    let mut table = vec![0u32; 4 + 16];
+    table[0] = 1;
+    table[4] = TLAS_AT as u32;
+    table[5] = (TLAS_AT >> 32) as u32;
+    table[6] = SLOT_TLAS;
+    super::set_query_here(true);
+    let shader = lower_with(&native(&program_query()), false);
+    super::set_query_here(false);
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(true).ok()?;
+    if !inline_rays(&host) {
+        return None;
+    }
+    let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
+    let memory = vec![0u32; 64];
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(vec![0; 5])), (1, Root::View { srv: true, data: table })],
+                views: &[View::Buffer { data: &records, stride: Stride::Raw }, View::RawUav(16 * THREADS), View::Buffer { data: &memory, stride: Stride::Raw }, View::Accel(scene)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("dispatch");
+    Some((0..THREADS as usize).map(|t| [out[0][16 * t], out[0][16 * t + 1], out[0][16 * t + 2]]).collect())
+}
+
+#[test]
+fn a_walk_query_keeps_facing_non_opaque_hits_as_far_on_warp() {
+    // One instance of one BLAS: an opaque triangle at z 5 (the wall), and, in the second and
+    // third scenes, a non-opaque one at z 3.5 in front of it, wound one way, then the other.
+    let tri = |z: f32, ccw: bool| {
+        let (a, b, c) = ([-1.0, -1.0, z], [0.0, 1.0, z], [1.0, -1.0, z]);
+        if ccw { vec![a, c, b] } else { vec![a, b, c] }
+    };
+    let scene = |near: Option<bool>| Scene {
+        geometries: std::iter::once((1, tri(5.0, false))).chain(near.map(|ccw| (0, tri(3.5, ccw)))).collect(),
+        instances: vec![(translation(0.0, 0.0, 0.0), 0)],
+        masks: Vec::new(),
+    };
+    let wall = scene(None);
+    let (aims, rays) = rays(&wall);
+    let Some(alone) = query_walk(&wall) else {
+        eprintln!("no WARP device with DXR 1.1; skipped");
+        return;
+    };
+    let f = f32::from_bits;
+    // The wall alone: hit at 3 past each aimed ray's origin (z -3 .. 5 is 8), far unchanged.
+    for (t, aim) in aims.iter().enumerate() {
+        let r = alone[t];
+        match aim {
+            Some(_) => assert!(r[1] == 1 && (f(r[0]) - (5.0 - rays[t].origin[2])).abs() < 1e-4 && f(r[2]) == 10000.0, "thread {t} alone: {r:x?}"),
+            None => assert!(r[1] == 0 && f(r[0]) == 100.0 && f(r[2]) == 10000.0, "thread {t} misses: {r:x?}"),
+        }
+    }
+    let both: Vec<Vec<[u32; 3]>> = [false, true].iter().map(|&ccw| query_walk(&scene(Some(ccw))).unwrap()).collect();
+    let mut kept = [0usize; 2];
+    let mut n = 0;
+    for (t, aim) in aims.iter().enumerate() {
+        if aim.is_none() {
+            continue;
+        }
+        n += 1;
+        let (wall_t, near_t) = (5.0 - rays[t].origin[2], 3.5 - rays[t].origin[2]);
+        for (w, r) in both.iter().enumerate() {
+            let r = r[t];
+            assert_eq!(r[1], 1, "thread {t} winding {w}: a hit");
+            if (f(r[0]) - wall_t).abs() < 1e-4 && (f(r[2]) - near_t).abs() < 1e-4 {
+                kept[w] += 1; // the near triangle faced the ray: far, the wall committed
+            } else {
+                assert!((f(r[0]) - near_t).abs() < 1e-4 && f(r[2]) == 10000.0, "thread {t} winding {w}: {r:x?}");
+            }
+        }
+    }
+    assert!(n >= 1, "rays on the triangles: {n}");
+    assert!((kept[0] == n && kept[1] == 0) || (kept[0] == 0 && kept[1] == n), "one winding faces the ray on every ray, the other on none: {kept:?} of {n}");
+    eprintln!("walk query ok on {n} rays: facing kept as far {kept:?}, facing away committed");
+}

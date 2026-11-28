@@ -283,12 +283,13 @@ pub fn trace_stubs(orig: &[u8], code: &[u8], wave64: bool, vgprs: u16) -> Result
 /// `s<n>` / `v<n>`):
 ///
 /// `<program hash prefix> <loop first>-<exit> va=s<n> origin=v,v,v dir=v,v,v extent=v<n>
-///  [tmin=v<n>] mask=<hex> closest|first [hit=v<n>] [far=v<n>] [zero=s<n>,..]`
+///  [tmin=v<n>] mask=<hex> closest|first [hit=v<n>] [far=v<n>] [zero=s<n>,..] [vzero=v<n>,..]`
 ///
 /// `va`: an SGPR pair holding the structure's title address at the loop's entry; `exit`: the
 /// one place the walk leaves to (the instruction after its last back edge); `zero`: lane masks
 /// the walk hands on that are 0 for every thread after it (its active mask; the iteration
-/// limit, assumed never reached).
+/// limit, assumed never reached); `vzero`: vector registers the code after it tests for the
+/// walk's cut-off marker (-1), 0 here since a query always finishes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueryPlan {
     pub program: String,
@@ -304,6 +305,7 @@ pub struct QueryPlan {
     pub hit: Option<u32>,
     pub far: Option<u32>,
     pub zero: Vec<u32>,
+    pub vzero: Vec<u32>,
 }
 
 impl QueryPlan {
@@ -321,7 +323,7 @@ impl QueryPlan {
                 let mut w = l.split_whitespace();
                 let program = w.next().unwrap().to_string();
                 let (a, b) = w.next().and_then(|r| r.split_once('-')).ok_or(format!("range: {l}"))?;
-                let mut p = QueryPlan { program, first: hex(a)?, exit: hex(b)?, va: 0, origin: [0; 3], dir: [0; 3], extent: 0, tmin: None, mask: 0xFF, closest: true, hit: None, far: None, zero: Vec::new() };
+                let mut p = QueryPlan { program, first: hex(a)?, exit: hex(b)?, va: 0, origin: [0; 3], dir: [0; 3], extent: 0, tmin: None, mask: 0xFF, closest: true, hit: None, far: None, zero: Vec::new(), vzero: Vec::new() };
                 let mut va = None;
                 for f in w {
                     match f.split_once('=') {
@@ -334,6 +336,7 @@ impl QueryPlan {
                         Some(("hit", r)) => p.hit = Some(reg(r, 'v')?),
                         Some(("far", r)) => p.far = Some(reg(r, 'v')?),
                         Some(("zero", r)) => p.zero = r.split(',').map(|x| reg(x, 's')).collect::<Result<_, _>>()?,
+                        Some(("vzero", r)) => p.vzero = r.split(',').map(|x| reg(x, 'v')).collect::<Result<_, _>>()?,
                         None if f == "closest" => p.closest = true,
                         None if f == "first" => p.closest = false,
                         _ => return Err(format!("field {f}")),
@@ -411,6 +414,9 @@ pub fn query_stubs(code: &[u8], wave64: bool, vgprs: u16, plans: &[QueryPlan]) -
         }
         for &z in &p.zero {
             asm.words.push(S_MOV_B32 | z << 16 | 128);
+        }
+        for &z in &p.vzero {
+            asm.words.push(v_mov(z, 128));
         }
         asm.branch_at(S_BRANCH, p.exit);
         let w0 = before.offset / 4;
