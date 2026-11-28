@@ -7,7 +7,8 @@
 //! the swap chain, at its real size) into a read-back buffer in present n's own list and hands
 //! a grab here (`give`); the stills thread waits for the card and writes it. Exact: present n.
 //! Diag `VICTORY_STILLS_FROM=window`: the old capture, the window through PrintWindow with full
-//! content (what the compositor has; present n or the one after).
+//! content (what the compositor has; present n or the one after); `=both`: both, the window's
+//! as frame-NNNNN-window.bmp.
 
 use std::sync::Mutex;
 use std::thread::JoinHandle;
@@ -52,8 +53,11 @@ pub fn frames() -> &'static [u64] {
     })
 }
 
+fn from() -> Option<String> {
+    std::env::var("VICTORY_STILLS_FROM").ok()
+}
 fn from_window() -> bool {
-    std::env::var("VICTORY_STILLS_FROM").as_deref() == Ok("window")
+    from().as_deref() == Some("window")
 }
 
 /// Whether present `n` (counted from 1) wants its surface read back for a still.
@@ -81,26 +85,35 @@ pub(crate) fn after_present(n: u64) {
         crate::log!("host: no still at present {n}: gfx gave no read-back");
         return;
     }
+    let both = from().as_deref() == Some("both");
     let h = std::thread::spawn(move || {
-        let mut dir = crate::paths::logs_dir().join(&run);
-        dir.as_mut_os_string().push("-stills");
-        let path = dir.join(format!("frame-{n:05}.bmp"));
+        let window = both.then(capture);
         let image = match grab {
             Some(g) => g(),
             None => capture(),
         };
-        match image.and_then(|(w, h, px)| {
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            std::fs::write(&path, bmp(w, h, &px)).map_err(|e| e.to_string())?;
-            // The largest colour byte (alpha left out): 0 is an all-black still.
-            let max = px.chunks_exact(4).map(|p| p[0].max(p[1]).max(p[2])).max().unwrap_or(0);
-            Ok((w, h, max))
-        }) {
-            Ok((w, h, max)) => crate::log!("host: still at present {n}: {} ({w}x{h}, max pixel {max})", path.display()),
-            Err(e) => crate::log!("host: no still at present {n}: {e}"),
+        write(&run, n, "", image);
+        if let Some(w) = window {
+            write(&run, n, "-window", w);
         }
     });
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(h);
+}
+
+fn write(run: &std::ffi::OsStr, n: u64, tag: &str, image: Image) {
+    let mut dir = crate::paths::logs_dir().join(run);
+    dir.as_mut_os_string().push("-stills");
+    let path = dir.join(format!("frame-{n:05}{tag}.bmp"));
+    match image.and_then(|(w, h, px)| {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::write(&path, bmp(w, h, &px)).map_err(|e| e.to_string())?;
+        // The largest colour byte (alpha left out): 0 is an all-black still.
+        let max = px.chunks_exact(4).map(|p| p[0].max(p[1]).max(p[2])).max().unwrap_or(0);
+        Ok((w, h, max))
+    }) {
+        Ok((w, h, max)) => crate::log!("host: still{tag} at present {n}: {} ({w}x{h}, max pixel {max})", path.display()),
+        Err(e) => crate::log!("host: no still{tag} at present {n}: {e}"),
+    }
 }
 
 /// At exit: let stills under way finish (up to 3 seconds; a window whose thread has stopped
