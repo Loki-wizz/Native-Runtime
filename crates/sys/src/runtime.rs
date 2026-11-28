@@ -103,6 +103,10 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
         // method answers "not implemented": no voices, no speech. The faithful form is
         // Windows' own speech synthesizer behind the same ten methods.
         "d722b373-8c4d-4692-9e51-d6ad9b37aa7d" => v.extend([8usize, 9, 10, 11, 12, 13, 14, 15, 16, 21].map(|s| (s, no_speech as *const () as usize))),
+        // The game's process (exe: forwarders read, SYSTEM-SLOTS; slot 3 writes one u32 the game
+        // keeps once: XGameGetXboxTitleId; slot 4 (exe path, arguments, user), "create new game
+        // process": XLaunchNewGame).
+        "2549f142-6419-4a06-97b5-931aab7c2f34" => v.extend([(3, title_id as *const () as usize), (4, launch_new_game as *const () as usize)]),
         _ => {}
     }
     v
@@ -192,6 +196,13 @@ pub(crate) unsafe extern "system" fn query_api(provider: *const u8, iface: *cons
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_title_id_is_read_from_the_config() {
+        assert_eq!(super::title_in("<Game><Identity/>
+  <TitleId>1A2B3C4D</TitleId>"), Some(0x1a2b3c4d));
+        assert_eq!(super::title_in("<Game/>"), None);
+    }
+
+    #[test]
     fn guids_print_in_registry_form() {
         let g: [u8; 16] = [0x78, 0x56, 0x34, 0x12, 0xbc, 0x9a, 0xf0, 0xde, 1, 2, 3, 4, 5, 6, 7, 8];
         assert_eq!(super::guid(g.as_ptr()), "12345678-9abc-def0-0102-030405060708");
@@ -241,4 +252,49 @@ pub(crate) unsafe extern "system" fn hdr_mode(_this: usize, preference: u32, inf
         std::ptr::write_bytes(info, 0, 12);
     }
     2
+}
+
+/// XGameGetXboxTitleId(out): the title id from the game's own MicrosoftGame.config in its
+/// folder, where a PC GDK title's runtime reads it.
+static TITLE: host::Counter = host::Counter::new("sys: title id asked (answered from MicrosoftGame.config)");
+pub(crate) unsafe extern "system" fn title_id(_this: usize, out: *mut u32) -> i32 {
+    static ID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let id = *ID.get_or_init(|| {
+        let dir = host::paths::game_dir();
+        let text = std::fs::read_dir(&dir).ok()?.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case("MicrosoftGame.config")).and_then(|e| std::fs::read_to_string(e.path()).ok())?;
+        title_in(&text)
+    });
+    let Some(id) = id else {
+        host::log!("sys: XGameGetXboxTitleId: no <TitleId> in the game folder's MicrosoftGame.config");
+        host::stop!("sys: the title id is not in MicrosoftGame.config");
+    };
+    if TITLE.hit() == 1 {
+        host::log!("sys: XGameGetXboxTitleId: {id:#010x} (MicrosoftGame.config)");
+    }
+    if out.is_null() {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    }
+    *out = id;
+    0
+}
+
+/// The hexadecimal value of the first `<TitleId>` element.
+fn title_in(config: &str) -> Option<u32> {
+    let at = config.find("<TitleId>")? + "<TitleId>".len();
+    let end = at + config[at..].find('<')?;
+    u32::from_str_radix(config[at..end].trim().trim_start_matches("0x"), 16).ok()
+}
+
+/// XLaunchNewGame(exe path, arguments, user): as on PC, the current game closes and the new one
+/// starts. Here the game is this process, so this executable starts again with the same command
+/// line (the game's exe path names itself) and this one exits.
+pub(crate) unsafe extern "system" fn launch_new_game(_this: usize, exe: *const i8, args: *const i8, _user: usize) -> i32 {
+    let s = |p: *const i8| if p.is_null() { String::new() } else { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() };
+    host::log!("sys: XLaunchNewGame({:?}, {:?}): this process starts again and exits", s(exe), s(args));
+    let me = std::env::current_exe().expect("this executable");
+    if let Err(e) = std::process::Command::new(me).args(std::env::args_os().skip(1)).spawn() {
+        host::log!("sys: XLaunchNewGame: the new process did not start: {e}");
+        return 0x8000_4005u32 as i32; // E_FAIL
+    }
+    std::process::exit(0)
 }
