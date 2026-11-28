@@ -4242,12 +4242,18 @@ mod barycentric_tests {
             values.push(f32::from_bits((r & 0x8000_0000) | e << 23 | (r.rotate_left(13) & 0x7f_ffff)));
         }
         let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        // (`VICTORY_TEST_CARD=1`: the card instead of WARP, the orchestrator's proof run)
+        // (`VICTORY_TEST_CARD=1` with `VICTORY_CARD=1`: the card instead of WARP, the
+        // orchestrator's proof run; no card then is a failure, never a skip)
         let card = std::env::var("VICTORY_TEST_CARD").is_ok_and(|v| v.trim() == "1");
-        let Ok(host) = Host::new(!card) else {
-            eprintln!("no device; skipped");
-            return;
+        let host = if card {
+            Host::card().unwrap_or_else(|e| panic!("VICTORY_TEST_CARD=1 and no card device: {e}"))
+        } else {
+            match Host::new(true) {
+                Ok(h) => h,
+                Err(e) => return eprintln!("skipped: no WARP device ({e})"),
+            }
         };
+        eprintln!("fp16 targets: drawing on {}", if card { "the card" } else { "WARP" });
         let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan();
         // An RGBA32F target (the exported f32 as it is), then an RGBA16F one: what the target
         // stores, the bit set (the truncated half) and clear (the host's own rounding).
