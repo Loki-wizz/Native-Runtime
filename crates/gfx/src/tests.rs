@@ -2372,3 +2372,22 @@ fn bounded_forms_from_the_engine_cache_make_pipelines_on_warp() {
     println!("bounded forms made on WARP: {made} of {}; {both_refused} refused in both forms (wave size)", keys.len());
     assert!(made > 0);
 }
+
+/// (lane F, R7) A tracing program bound before rt's first registry reads the empty one: a card
+/// address, count 0 and zeros over every byte the lookup reads (header and entry 0, 0-40), so
+/// it finds no structure and traces no ray instead of reading an unset root SRV.
+#[test]
+fn the_empty_ray_tracing_registry_finds_nothing() {
+    unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        let (r, va) = crate::memdir::empty_registry(&d.unwrap()).expect("WARP makes the empty registry");
+        assert_ne!(va, 0);
+        assert!(r.GetDesc().Width >= 80);
+        let mut p = std::ptr::null_mut();
+        r.Map(0, None, Some(&mut p)).unwrap();
+        assert!(std::slice::from_raw_parts(p as *const u32, 20).iter().all(|&w| w == 0));
+    }
+}
