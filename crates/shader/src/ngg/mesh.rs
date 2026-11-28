@@ -35,6 +35,7 @@ pub(super) fn tree(c: &mut Ctx, code: &[Inst], body: &[Node], frames: &mut Vec<F
     let mut i = 0;
     while i < segs.len() {
         let (seg, p) = &segs[i];
+        c.gl.seg = i;
         tnodes(c, code, seg, frames, NGG, weights_ok, conds)?;
         let seen = std::mem::take(&mut c.gl.seen);
         c.gl.settled.extend(seen);
@@ -102,6 +103,29 @@ pub(super) fn tree(c: &mut Ctx, code: &[Inst], body: &[Node], frames: &mut Vec<F
         i += 1;
     }
     Ok(())
+}
+
+/// An if's arm begins (`then`: the then arm). The cut gives an if one piece per segment, each
+/// an if on the same test: a thread runs one arm through all of them. So an arm whose if ended
+/// its piece in the segment just before goes on from that arm's own state, not from the join
+/// of both arms (which forgets what only one arm made, a descriptor or a lane mask).
+pub(super) fn arm(c: &mut Ctx, test: &Test, then: bool) {
+    let key = format!("{:?}/{test:?}/{then}", c.gl.path);
+    c.gl.path.push(format!("{test:?}/{then}"));
+    let seg = c.gl.seg;
+    let kept = c.gl.arms.get(&key).filter(|x| x.0 + 1 == seg).and_then(|x| x.1.downcast_ref::<(Snap, BTreeSet<u32>)>()).cloned();
+    if let Some((snap, w)) = kept {
+        restore(c, &snap);
+        c.written_s = w;
+    }
+}
+
+/// An if's arm ends: its state is kept for the if's next piece.
+pub(super) fn arm_done(c: &mut Ctx, test: &Test, then: bool) {
+    c.gl.path.pop();
+    let key = format!("{:?}/{test:?}/{then}", c.gl.path);
+    let st: Box<dyn std::any::Any> = Box::new((snap(c), c.written_s.clone()));
+    c.gl.arms.insert(key, (c.gl.seg, st));
 }
 
 /// A test as a point renders it (a cut uniform test by its kept answer).

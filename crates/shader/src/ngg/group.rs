@@ -960,6 +960,11 @@ pub struct Lift {
     pub scc_copies: BTreeSet<u32>,
     /// Instructions that read s3 as it was at launch.
     pub s3_launch: BTreeSet<usize>,
+    /// The segment being emitted, and the arms of the ifs entered there (`mesh::arm`).
+    pub seg: usize,
+    pub path: Vec<String>,
+    /// Each cut if's arm as it ended: (segment, the lifter's state there), by the arm's path.
+    pub arms: std::collections::HashMap<String, (usize, Box<dyn std::any::Any>)>,
 }
 
 /// Dwords of group-shared memory a mesh program's LDS gets. ponytail: fixed 16 KiB (the
