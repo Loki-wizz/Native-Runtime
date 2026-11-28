@@ -1849,7 +1849,7 @@ fn widen(
 }
 
 /// Lane H: the group form's ceilings on widening (branches taken wave-wide, IR blocks).
-const GROUP_WIDE_CAP: usize = 64;
+const GROUP_WIDE_CAP: usize = 256;
 const GROUP_BLOCK_CAP: usize = 4096;
 
 /// The translated program, and the wave size it requires of the host.
