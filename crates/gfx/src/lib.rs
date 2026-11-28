@@ -2295,7 +2295,11 @@ unsafe extern "system" fn dev_create_fence(this: *mut c_void, value: u64, flags:
 /// A clear value with its format as the PC names it (the console's D16S8 numbers, 118..120,
 /// are refused there: errors 816 and 817, and the game traps on the failed creation).
 fn pc_clear(c: *const D3D12_CLEAR_VALUE) -> Option<D3D12_CLEAR_VALUE> {
-    unsafe { c.as_ref() }.map(|c| D3D12_CLEAR_VALUE { Format: pcrange::format(c.Format, "a clear value"), ..*c })
+    // A format this card cannot have as a target (the console's B4G4R4A4 targets: error 817) gets
+    // no clear value: it is only a hint for the fastest clear.
+    unsafe { c.as_ref() }
+        .map(|c| D3D12_CLEAR_VALUE { Format: pcrange::format(c.Format, "a clear value"), ..*c })
+        .filter(|c| caps::own(c.Format, D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0 | D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL.0))
 }
 
 // exe: C-01#14, X-654
@@ -2352,6 +2356,11 @@ mod caps {
         };
         g.push((f.0, s));
         s
+    }
+
+    /// Whether the card lets `f` itself have any of `need` (unknown: yes).
+    pub(super) fn own(f: DXGI_FORMAT, need: i32) -> bool {
+        support1(f) & need != 0
     }
 
     /// Whether the card lets `f`, or a format it is made castable to, have `need`.
