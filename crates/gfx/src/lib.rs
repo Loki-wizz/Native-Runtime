@@ -24,6 +24,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW, GWL_STYLE, WS_CAPTION};
 
 mod draw;
+mod viewcache;
 mod indirect;
 mod present;
 mod programs;
@@ -1199,7 +1200,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     if addr == 0 {
         views::set_remainder(game, 0);
         views::set_facts(game, [0; FACT_WORDS]);
-        return unsafe { dev.CreateShaderResourceView(None, Some(&raw(0, 0)), h) };
+        return viewcache::srv(&dev, std::ptr::null_mut(), Some(&raw(0, 0)), h);
     }
     // exe: X-416. Constants in the graphics heap stay at the game's offsets in its one home (lane
     // B): shaders address that buffer by view offset, so no ring place of their own.
@@ -1223,7 +1224,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     views::set_remainder(game, rem);
     views::set_facts(game, [3, 4, bytes.div_ceil(4), bytes, 0, 0x1688, 1, 0]);
     let d = raw((home.offset - rem as u64) / 4, (rem + bytes).div_ceil(4).max(1));
-    unsafe { dev.CreateShaderResourceView(&home.resource, Some(&d), h) };
+    viewcache::srv(&dev, home.resource.as_raw(), Some(&d), h);
 }
 
 unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
@@ -1235,19 +1236,19 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
     let _shown = Shown(h.ptr);
     let h = dest(h);
     unsafe {
-        let (v, r) = pc::<ID3D12Device>(this);
+        let dev = typed::<ID3D12Device>(this);
         if !desc.is_null() && (*desc).ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
             if res.is_null() {
-                return (v.CreateShaderResourceView)(r, res, &raw_srv(0, 0), h);
+                return viewcache::srv(dev, res, Some(&raw_srv(0, 0)), h);
             }
             let b = (*desc).Anonymous.Buffer;
             let elem = srv_elem(&*desc);
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
             set_view_remainder(game, rem);
-            return (v.CreateShaderResourceView)(r, real, &raw_srv(first, n), h);
+            return viewcache::srv(dev, real, Some(&raw_srv(first, n)), h);
         }
-        (v.CreateShaderResourceView)(r, real_of(res), desc, h)
+        viewcache::srv(dev, real_of(res), desc.as_ref(), h)
     }
 }
 unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
@@ -1259,13 +1260,13 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
     let _shown = Shown(h.ptr);
     let h = dest(h);
     unsafe {
-        let (v, r) = pc::<ID3D12Device>(this);
+        let dev = typed::<ID3D12Device>(this);
         if is_split(counter) {
             host::stop!("gfx: a view counter in a split resource");
         }
         if !desc.is_null() && (*desc).ViewDimension == D3D12_UAV_DIMENSION_BUFFER {
             if res.is_null() {
-                return (v.CreateUnorderedAccessView)(r, res, std::ptr::null_mut(), &raw_uav(0, 0), h);
+                return viewcache::uav(dev, res, std::ptr::null_mut(), Some(&raw_uav(0, 0)), h);
             }
             if !counter.is_null() {
                 host::stop!("gfx: a buffer view with a counter (a raw view has none)");
@@ -1275,9 +1276,9 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
             set_view_remainder(game, rem);
-            return (v.CreateUnorderedAccessView)(r, real, std::ptr::null_mut(), &raw_uav(first, n), h);
+            return viewcache::uav(dev, real, std::ptr::null_mut(), Some(&raw_uav(first, n)), h);
         }
-        (v.CreateUnorderedAccessView)(r, real_of(res), real_of(counter), desc, h)
+        viewcache::uav(dev, real_of(res), real_of(counter), desc.as_ref(), h)
     }
 }
 unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_RENDER_TARGET_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
@@ -1941,10 +1942,10 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
             let elem = srv_elem(&v);
             let (first, n, rem) = raw_span(home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem), b.NumElements as u64 * elem);
             set_view_remainder(game, rem);
-            unsafe { dev.CreateShaderResourceView(&home.resource, Some(&raw_srv(first, n)), h) }
+            viewcache::srv(dev, home.resource.as_raw(), Some(&raw_srv(first, n)), h)
         }
-        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, false, addr) => unsafe { dev.CreateShaderResourceView(&t, Some(&v), h) },
-        _ => unsafe { dev.CreateShaderResourceView(None, Some(&D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format(v.Format), ..v }), h) },
+        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, false, addr) => viewcache::srv(dev, t.as_raw(), Some(&v), h),
+        _ => viewcache::srv(dev, std::ptr::null_mut(), Some(&D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format(v.Format), ..v }), h),
     }
 }
 
@@ -1974,10 +1975,10 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             let elem = uav_elem(&v);
             let (first, n, rem) = raw_span(home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem), b.NumElements as u64 * elem);
             set_view_remainder(game, rem);
-            unsafe { dev.CreateUnorderedAccessView(&home.resource, None, Some(&raw_uav(first, n)), h) }
+            viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&raw_uav(first, n)), h)
         }
-        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, true, addr) => unsafe { dev.CreateUnorderedAccessView(&t, None, Some(&v), h) },
-        _ => unsafe { dev.CreateUnorderedAccessView(None, None, Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(v.Format), ..v }), h) },
+        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, true, addr) => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
+        _ => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(v.Format), ..v }), h),
     }
 }
 
