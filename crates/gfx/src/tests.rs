@@ -2091,7 +2091,7 @@ fn world(timing: bool) {
     // Slot 62 out of a texture the card writes (c4): stream's read-back (here one writing a
     // pattern into the game's memory at the texture's address) made once the card is past the
     // copy's submission, then the bytes to the destination, before the game's signal passes.
-    fn pattern_read_back(at: u64, _: &ID3D12Resource, _: &D3D12_RESOURCE_DESC, _: u32) -> bool {
+    fn pattern_read_back(at: u64, _: &ID3D12Resource, _: &D3D12_RESOURCE_DESC, _: u32, _: u32) -> bool {
         for (i, b) in unsafe { std::slice::from_raw_parts_mut(at as *mut u8, 4096) }.iter_mut().enumerate() {
             *b = i as u8 ^ 0x5a;
         }
