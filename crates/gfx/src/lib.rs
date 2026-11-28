@@ -2970,6 +2970,24 @@ fn compute_records() -> &'static std::collections::HashMap<u64, String> {
     })
 }
 
+/// Every store record id (index.tsv's records, any stage) -> its programs (key, stage).
+fn store_records() -> &'static std::collections::HashMap<u64, Vec<(String, String)>> {
+    static R: OnceLock<std::collections::HashMap<u64, Vec<(String, String)>>> = OnceLock::new();
+    R.get_or_init(|| {
+        let text = std::fs::read_to_string(host::paths::cache_dir().join("shader").join("index.tsv")).unwrap_or_default();
+        let mut m: std::collections::HashMap<u64, Vec<(String, String)>> = std::collections::HashMap::new();
+        for l in text.lines().skip(1) {
+            let f: Vec<&str> = l.split('\t').collect();
+            if f.len() > 7 {
+                for r in f[7].split(',').filter_map(|r| u64::from_str_radix(r, 16).ok()) {
+                    m.entry(r).or_default().push((f[0].to_string(), f[2].to_string()));
+                }
+            }
+        }
+        m
+    })
+}
+
 /// A compute record's container, read once and kept (the game's 2,689 records, a few MB).
 fn record_container(record: u64) -> Option<Arc<Vec<u8>>> {
     static C: Mutex<Option<std::collections::HashMap<u64, Option<Arc<Vec<u8>>>>>> = Mutex::new(None);
@@ -3055,9 +3073,17 @@ unsafe extern "system" fn list_descriptor_heaps(this: *mut c_void, n: u32, heaps
 /// Diag: the first cached-pipeline requests in full (for building them at load, with lane D): the
 /// 0x70-byte record (lane X's survey) and 64 bytes behind each word of it that is readable memory.
 fn cached_request_log(slot: u32, desc: *const u8) {
-    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if !cfg!(debug_assertions) || desc.is_null() || !readable(desc as usize, 0x70) || !first(&N, 6) {
+    static N: [std::sync::atomic::AtomicU32; 2] = [std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)];
+    if !cfg!(debug_assertions) || desc.is_null() || !readable(desc as usize, 0x70) || !first(&N[(slot == 57) as usize], 6) {
         return;
+    }
+    // Where the store's record ids stand in it (any stage's records, index.tsv).
+    if readable(desc as usize, 0x200) {
+        let at: Vec<String> = (0..0x40).filter_map(|k| {
+            let w = unsafe { std::ptr::read_unaligned((desc as *const u64).add(k)) };
+            store_records().get(&w).map(|p| format!("+{:#x} {w:016x} -> {p:?}", k * 8))
+        }).collect();
+        host::log!("gfx: cached pipeline request (slot {slot}): store record ids in its first 0x200 bytes: {at:?}");
     }
     let words: Vec<u64> = (0..14).map(|k| unsafe { std::ptr::read_unaligned((desc as *const u64).add(k)) }).collect();
     host::log!("gfx: cached pipeline request (slot {slot}) from {:#x}: {words:x?}", caller());
