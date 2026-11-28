@@ -208,23 +208,22 @@ pub fn opaque_ranges(code: &[Inst]) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// Where a walk's set-up begins: the load of the structure's descriptor that the set-up turns
-/// into the structure's address (`s_pack_ll_b32_b16` keeping the address's high half, then the
-/// 256-byte pointer and the masked address), searched back from the walk loop's first
-/// instruction, not past the end of the walk before it. The ray query replaces everything from
-/// there: the set-up reads the console structure's header through that address.
+/// Where a walk's set-up begins: the load of the structure's descriptor whose address pair the
+/// set-up shifts right by 8 (`s_lshr_b64 .., 8`: the 256-byte structure pointer, from which it
+/// reads the console structure's header), searched back from the walk loop's first instruction,
+/// not past the end of the walk before it. The ray query replaces everything from there.
 pub fn setup_start(code: &[Inst], loop_first: u32) -> Option<u32> {
     use crate::structure::regs::regs;
     let at = code.iter().position(|i| i.off == loop_first)?;
     let floor = walk_loops(code).into_iter().filter(|l| l.1 < loop_first).map(|l| l.1).max().unwrap_or(0);
-    let k = (0..at).rev().take_while(|&k| code[k].off > floor).find(|&k| {
-        name(&code[k]) == "s_pack_ll_b32_b16" && {
-            let hi = regs(&code[k]).1;
-            code[k + 1..(k + 6).min(at)].iter().any(|j| name(j) == "s_and_b64" && regs(j).0.iter().any(|r| hi.contains(r)))
+    (0..at).rev().take_while(|&k| code[k].off > floor).find_map(|k| {
+        let i = &code[k];
+        if name(i) != "s_lshr_b64" || i.f(15, 8) != 136 {
+            return None;
         }
-    })?;
-    let hi = regs(&code[k]).1;
-    (0..k).rev().take(12).find(|&j| name(&code[j]) == "s_load_dwordx2" && regs(&code[j]).1.iter().any(|r| hi.contains(r))).map(|j| code[j].off)
+        let lo = i.f(7, 0);
+        (0..k).rev().take(12).find(|&j| name(&code[j]).starts_with("s_load_dwordx") && regs(&code[j]).1.first() == Some(&lo)).map(|j| code[j].off)
+    })
 }
 
 /// Scalar registers a region writes that later code reads before writing them again (in program
