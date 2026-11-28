@@ -3468,7 +3468,9 @@ unsafe extern "system" fn dev_cached_compute(this: *mut c_void, desc: *const u8,
     let _ours = crate::ours_at(30, "dev_cached_compute");
     CACHED_COMPUTE.hit();
     cached_request_log(67, desc);
-    let cs = (!desc.is_null() && readable(desc as usize, 0x60)).then(|| record_container(unsafe { std::ptr::read_unaligned(desc.add(0x58) as *const u64) })).flatten();
+    // The game's own description, built just before the call (X-411): no VirtualQuery here, which
+    // walks the pages of the game's heap to size its region (milliseconds a call).
+    let cs = (!desc.is_null()).then(|| record_container(unsafe { std::ptr::read_unaligned(desc.add(0x58) as *const u64) })).flatten();
     if let Some(cs) = cs {
         CACHED_COMPUTE_MADE.hit();
         let mut d: D3D12_COMPUTE_PIPELINE_STATE_DESC = unsafe { std::mem::zeroed() };
@@ -3535,7 +3537,10 @@ unsafe extern "system" fn list_descriptor_heaps(this: *mut c_void, n: u32, heaps
 /// 0x70-byte record (lane X's survey) and 64 bytes behind each word of it that is readable memory.
 fn cached_request_log(slot: u32, desc: *const u8) {
     static N: [std::sync::atomic::AtomicU32; 2] = [std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)];
-    if !cfg!(debug_assertions) || desc.is_null() || !readable(desc as usize, 0x70) || !first(&N[(slot == 57) as usize], 6) {
+    // The count before the address check: VirtualQuery walks the pages of the region it finds to
+    // size it, milliseconds in the game's large committed heap, so only the logged calls ask it
+    // (gate6a: gfx busy about 3 s a second through the pre-warm's 25,450 calls, about 0.1 s after).
+    if !cfg!(debug_assertions) || desc.is_null() || !first(&N[(slot == 57) as usize], 6) || !readable(desc as usize, 0x70) {
         return;
     }
     // Where the store's record ids stand in it (any stage's records, index.tsv).
@@ -6519,7 +6524,9 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 if ty == 1 && (e[1] >> side) as u32 == D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32 {
                     let layout = (e[2] >> side) as u32;
                     let Some(access) = layout_access(layout) else {
-                        NO_ACCESS_KEPT.hit();
+                        if NO_ACCESS_KEPT.hit() <= 8 {
+                            host::log!("gfx: a texture barrier side with no access and sync NONE kept on {o:p}: layout {layout:#x} ({} side), subresources word {:#x}", if side == 0 { "before" } else { "after" }, e[4]);
+                        }
                         continue;
                     };
                     e[1] = e[1] & !(0xffff_ffffu64 << side) | (access.0 as u32 as u64) << side;

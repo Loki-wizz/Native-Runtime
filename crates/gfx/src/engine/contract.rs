@@ -199,11 +199,17 @@ fn entry(c: &Ctx, game: usize, at: &str, e: Option<&super::Expect>) {
         Some(false) => {
             // The game's own bytes there: words written by a path gfx does not see (a copy site
             // not patched) read non-zero; a table filled after the call is recorded reads zero or
-            // an older lap's.
-            let words: Option<[u32; 8]> = crate::readable(game, 32).then(|| unsafe { std::ptr::read_unaligned(game as *const [u32; 8]) });
+            // an older lap's. Only while lines are still logged (64 a kind): the address check is a
+            // VirtualQuery, milliseconds in the game's large heaps.
+            let words: Option<[u32; 8]> = (ENTRY_UNWRITTEN.get() < 64 && crate::readable(game, 32)).then(|| unsafe { std::ptr::read_unaligned(game as *const [u32; 8]) });
             return c.fail(&ENTRY_UNWRITTEN, at, "a view (real or null)", &format!("nothing made at {game:#x}, the game's words there {words:x?}"));
         }
         Some(true) => {}
+    }
+    // The folded ring: facts are the host slot's, so a host slot another game slot wrote since
+    // holds that slot's view and facts, not this entry's (R9 fills it null after this check).
+    if crate::views::holds_own(game) == Some(false) {
+        return c.fail(&ENTRY_UNWRITTEN, at, "a view (real or null)", &format!("its host slot another game slot's since (the folded ring) at {game:#x}"));
     }
     let Some(e) = e else { return };
     let f = crate::views::facts(game);
