@@ -194,6 +194,42 @@ pub fn walk_loops(code: &[Inst]) -> Vec<(u32, u32)> {
 /// stack with: DS opcodes 26, 28 and 90, undocumented on the console) found outside every
 /// walk loop. The reference executor never executes a walk, only the program around it, so
 /// each of these is a program it cannot check.
+/// Each walk loop as one region with a single entry and exit and the same lane activity at both
+/// (lane A's opaque ranges): the loop span, plus, after a per-lane walk, the move that restores
+/// exec from the mask saved before the loop (the loop leaves with its lanes switched off).
+pub fn opaque_ranges(code: &[Inst]) -> Vec<(u32, u32)> {
+    walk_loops(code)
+        .into_iter()
+        .map(|(first, last)| {
+            let next = code.iter().position(|i| i.off == last).and_then(|k| code.get(k + 1));
+            let restores = next.is_some_and(|i| matches!(i.name(), Some("s_mov_b32" | "s_mov_b64")) && dest(i) == Some(126));
+            (first, if restores { next.unwrap().off } else { last })
+        })
+        .collect()
+}
+
+/// Scalar registers a region writes that later code reads before writing them again (in program
+/// order): the region's scalar or mask outputs, which lane A's opaque regions must be told of
+/// (masks) or which must be dead. A first reading: control flow after the region is not
+/// followed, so lane A's check is the proof.
+pub fn region_scalar_outputs(code: &[Inst], (first, last): (u32, u32)) -> Vec<Reg> {
+    let written: BTreeSet<Reg> = code.iter().filter(|i| (first..=last).contains(&i.off)).filter_map(dest).filter(|&r| r < V).collect();
+    written
+        .into_iter()
+        .filter(|&r| {
+            for i in code.iter().filter(|i| i.off > last) {
+                if sources(i).contains(&r) || (r == 106 && cndmask(i).is_some()) {
+                    return true;
+                }
+                if dest(i) == Some(r) {
+                    return false;
+                }
+            }
+            false
+        })
+        .collect()
+}
+
 pub fn walk_ops_outside(code: &[Inst], spans: &[(u32, u32)]) -> Vec<u32> {
     code.iter()
         .filter(|i| is_bvh(i) || i.enc == Enc::Ds && matches!(i.op, 13 | 14 | 45) /* DS write, write2, read-exchange after the decoder fix (X-536) */)
@@ -421,6 +457,30 @@ mod tests {
         for (k, code) in walk_programs().into_iter().filter(|(k, _)| std::env::var("WALK_SPANS").is_ok_and(|o| o.split(',').any(|x| x == k))) {
             for (span, setup, alone) in lds::walk_setups(&code) {
                 eprintln!("walk region {k} loop {:#x}..={:#x} set-up {setup:x?} stack-only {alone}", span.0, span.1);
+                let at = code.iter().position(|i| i.off == span.1).unwrap_or(0);
+                if let Some(r) = opaque_ranges(&code).into_iter().find(|r| r.0 == span.0) {
+                    eprintln!("  opaque range {:#x}-{:#x} scalar outputs {:?}", r.0, r.1, region_scalar_outputs(&code, r));
+                }
+                let around: Vec<String> = code[at.saturating_sub(2)..(at + 5).min(code.len())].iter().map(|i| format!("{:x} {} d{} s{}", i.off, i.name().unwrap_or("?"), i.f(22, 16), i.f(7, 0))).collect();
+                eprintln!("  at its end: {around:?}");
+            }
+        }
+        // WALK_AT=<key>@<offset>: the instruction there, its sources and each source's writers.
+        if let Ok(at) = std::env::var("WALK_AT") {
+            let (k, off) = at.split_once('@').unwrap();
+            let off = u32::from_str_radix(off.trim_start_matches("0x"), 16).unwrap();
+            let (_, code) = walk_programs().into_iter().find(|(x, _)| x == k).unwrap();
+            let pred = lds::predecessors(&lds::successors(&code));
+            let i = code.iter().position(|i| i.off == off).unwrap();
+            eprintln!("at {off:#x}: {} sources {:?}", code[i].name().unwrap_or("?"), sources(&code[i]));
+            // Scalar sources: their writers before it in program order (the last few).
+            for r in sources(&code[i]).into_iter().filter(|&r| r < 106) {
+                let w: Vec<(u32, &str)> = code[..i].iter().filter(|j| dest(j) == Some(r)).map(|j| (j.off, j.name().unwrap_or("?"))).collect();
+                eprintln!("  s{r} written before, in order: {:x?}", &w[w.len().saturating_sub(6)..]);
+            }
+            for r in sources(&code[i]).into_iter().chain([106, 107]) {
+                let (w, start) = lds::producers(&code, &pred, i, r);
+                eprintln!("  r{r}: written at {:x?} (reaches the start: {start})", w.iter().map(|&j| (code[j].off, code[j].name().unwrap_or("?"))).collect::<Vec<_>>());
             }
         }
         rows.sort();

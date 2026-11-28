@@ -141,6 +141,20 @@ pub(super) fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             (None, Some(format!("{e} ? 1u : 0u")))
         }
         Enc::Sopk => match name {
+            // Lane H: S_SETREG_IMM32_B32 (guide 5.8, hardware registers; SIMM16: id 5:0, offset
+            // 10:6, size - 1 15:11). FLAT_SCRATCH_LO/HI (20, 21) set the base only flat and scratch
+            // memory use (both refused by name); MODE round fields (bits 3:0) set to 0 are round to
+            // nearest even, HLSL's own rounding. Other writes are refused naming the register.
+            "s_setreg_imm32_b32" => {
+                let (id, off, size) = (w & 0x3f, w >> 6 & 0x1f, (w >> 11 & 0x1f) + 1);
+                let v = i.lit.ok_or("literal missing")?;
+                let field = if size >= 32 { u32::MAX } else { ((1u32 << size) - 1) << off };
+                return match id {
+                    20 | 21 => Ok(()),
+                    1 if field & !0xf == 0 && v & ((1u32 << size.min(31)) - 1) == 0 => Ok(()),
+                    _ => refuse(format!("{name} of hardware register {id} (bits {off}..{}, value {v:#x})", off + size - 1)),
+                };
+            }
             "s_movk_i32" => (Some(format!("{simm}u")), None),
             "s_cmovk_i32" => {
                 need_scc(c)?;
@@ -196,6 +210,15 @@ pub(super) fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
                     need_scc(c)?;
                     let o = old(c)?;
                     (Some(format!("(scc != 0u ? {a} : {o})")), None)
+                }
+                // Lane H (guide 12.3 SOP1): one bit of D, at S0[4:0], set to 0 or 1; SCC kept.
+                "s_bitset0_b32" => {
+                    let o = old(c)?;
+                    (Some(format!("({o} & ~(1u << ({a} & 31u)))")), None)
+                }
+                "s_bitset1_b32" => {
+                    let o = old(c)?;
+                    (Some(format!("({o} | (1u << ({a} & 31u)))")), None)
                 }
                 _ => return refuse(format!("{name} not lifted yet")),
             }
