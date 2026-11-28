@@ -1962,6 +1962,36 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
         viewcache::srv(dev, real_of(res), desc.as_ref(), h)
     }
 }
+static POOL_UAVS: host::Counter = host::Counter::new("gfx: unordered-access buffer views into the write-only pool (the card writes there: the pool needs card-writable memory)");
+
+/// The census of unordered-access views into the write-only pool: each distinct range once (the
+/// first 16 logged), and the bytes they cover, as a gauge (MB).
+fn pool_uav(va: u64, len: u64) {
+    if !mem::region_at(va as usize).is_some_and(|r| r.home == mem::Home::WriteOnlyPool) {
+        return;
+    }
+    POOL_UAVS.hit();
+    static SEEN: Mutex<Option<std::collections::BTreeMap<u64, u64>>> = Mutex::new(None);
+    let mut g = SEEN.lock().unwrap();
+    let m = g.get_or_insert_with(Default::default);
+    if m.insert(va, len).is_none() {
+        if m.len() <= 16 {
+            host::log!("gfx: an unordered-access view into the write-only pool at {va:#x}, {len} bytes");
+        }
+        // Bytes covered, overlaps counted once.
+        let (mut end, mut bytes) = (0u64, 0u64);
+        for (&a, &l) in m.iter() {
+            let (s, e) = (a.max(end), a + l);
+            if e > s {
+                bytes += e - s;
+            }
+            end = end.max(e);
+        }
+        host::meter::gauge("gfx: write-only pool bytes the card writes (distinct unordered-access ranges) MB", (bytes >> 20) as f64);
+        host::meter::gauge("gfx: write-only pool unordered-access ranges", m.len() as f64);
+    }
+}
+
 unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours();
     still_home(res, "an unordered-access view");
@@ -1992,6 +2022,7 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
             let b = (*desc).Anonymous.Buffer;
             let elem = uav_elem(&*desc);
             views::set_address(game, pre(res).at.load(Relaxed) + b.FirstElement * elem);
+            pool_uav(pre(res).at.load(Relaxed) + b.FirstElement * elem, b.NumElements as u64 * elem);
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             if engine::on() {
                 if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0) {
