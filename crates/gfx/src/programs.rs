@@ -185,6 +185,8 @@ pub(crate) struct Prepared<'a> {
     all: Vec<(&'static str, [u8; 16], usize, &'a [u8])>,
     pub engine: Option<(ID3D12RootSignature, std::sync::Arc<crate::engine::Layout>)>,
     fade: Option<crate::engine::FadePlan>,
+    /// The colour targets the console exports as FP16 (engine.rs fp16_targets).
+    fp16: u32,
 }
 
 /// Slot 86's work: the real pipeline, or (skip mode) the rows of the programs it lacks.
@@ -310,12 +312,13 @@ pub(crate) fn prepare<'a>(dev: &ID3D12Device, stream: &'a [u8], real_root: *mut 
             return Err(record(n, &all, Some(why)));
         }
     }
-    Ok(Prepared { n, stream: s, keep, all, engine, fade })
+    let fp16 = crate::engine::fp16_targets(stream);
+    Ok(Prepared { n, stream: s, keep, all, engine, fade, fp16 })
 }
 
 /// A prepared pipeline made: from the warm-up, the library, or the driver (then stored).
 pub(crate) fn create(dev: &ID3D12Device, p: Prepared) -> Result<ID3D12PipelineState, Lacks> {
-    let Prepared { n, stream: mut s, keep, all, engine, fade } = p;
+    let Prepared { n, stream: mut s, keep, all, engine, fade, fp16 } = p;
     let dev2: ID3D12Device2 = dev.cast().unwrap_or_else(|_| host::stop!("gfx: the device has no pipeline streams (ID3D12Device2)"));
     // From the warm-up, the pipeline library, or made (and stored).
     match crate::errors_expected(|| crate::pipelib::graphics(&mut s, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })) {
@@ -323,6 +326,7 @@ pub(crate) fn create(dev: &ID3D12Device, p: Prepared) -> Result<ID3D12PipelineSt
             name(&p, n);
             LAST_ENGINE.set(engine);
             LAST_FADE.set(fade.map(|f| std::sync::Arc::new(crate::engine::Fade::new(&s, &keep, f))));
+            LAST_FP16.set(fp16);
             LAST_PROGRAMS.set(Some(all.iter().map(|(st, d, len, _)| format!("{st} {} ({len} bytes)", hex(d))).collect::<Vec<_>>().join(", ")));
             Ok(p)
         }
@@ -352,9 +356,14 @@ thread_local! {
     static LAST_ENGINE: std::cell::Cell<Option<(ID3D12RootSignature, std::sync::Arc<crate::engine::Layout>)>> = const { std::cell::Cell::new(None) };
     static LAST_FADE: std::cell::Cell<Option<std::sync::Arc<crate::engine::Fade>>> = const { std::cell::Cell::new(None) };
     static LAST_PROGRAMS: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+    static LAST_FP16: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 /// The engine root signature and layout of the pipeline this thread made last, once.
 /// The made pipeline's programs, for the census (stage, container digest, bytes).
+pub(crate) fn take_fp16() -> u32 {
+    LAST_FP16.take()
+}
+
 pub(crate) fn take_programs() -> Option<String> {
     LAST_PROGRAMS.take()
 }

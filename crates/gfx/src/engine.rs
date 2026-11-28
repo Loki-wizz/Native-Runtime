@@ -589,6 +589,52 @@ pub(crate) fn compute(dev: &ID3D12Device, cs: &[u8]) -> Result<(ID3D12RootSignat
     Ok((root, layout, p.dxil.clone()))
 }
 
+/// Whether the console exports a colour target of this title format as FP16_ABGR (lane X's
+/// export-format table, X-692: the class never depends on blend or alpha to coverage).
+pub(crate) fn fp16_export(f: u32) -> bool {
+    matches!(f,
+        // 8-bit UNORM and SNORM, sRGB and BGRA/BGRX included
+        28 | 29 | 31 | 49 | 51 | 61 | 63 | 87 | 88 | 91 | 93
+        // R10G10B10A2_UNORM, R11G11B10_FLOAT, R9G9B9E5, B5G6R5, B5G5R5A1, B4G4R4A4, A8, R10G10B10_XR_BIAS
+        | 24 | 26 | 67 | 85 | 86 | 115 | 65 | 89
+        // 16-bit FLOAT
+        | 10 | 34 | 54
+        // the console's own
+        | 100 | 101 | 103 | 111..=117 | 189)
+}
+
+/// A graphics stream's FP16-exported colour targets, bit n for target n, from its title formats
+/// (X-160: formats at +0x284, count at +0x2a4; blend at +0x88, target 0's factors at +0x9c..):
+/// with dual-source blending target 1 takes target 0's format.
+pub(crate) fn fp16_targets(s: &[u8]) -> u32 {
+    if s.len() < 0x2a8 {
+        return 0;
+    }
+    let w = |o: usize| u32::from_le_bytes(s[o..o + 4].try_into().unwrap());
+    let n = w(0x2a4).min(8) as usize;
+    let mut bits = (0..n).filter(|&i| fp16_export(w(0x284 + 4 * i))).fold(0, |b, i| b | 1 << i);
+    // D3D12_BLEND_SRC1_COLOR..INV_SRC1_ALPHA (16..19) in target 0's colour or alpha factors.
+    let dual = [0x9c, 0xa0, 0xa8, 0xac].iter().any(|&o| (16..=19).contains(&w(o)));
+    if dual && n > 0 {
+        bits = bits & !2 | (bits & 1) << 1;
+    }
+    bits
+}
+
+#[cfg(test)]
+#[test]
+fn fp16_targets_by_title_format_and_dual_source() {
+    let mut s = vec![0u8; 0x2b0];
+    let put = |s: &mut Vec<u8>, o: usize, v: u32| s[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    put(&mut s, 0x2a4, 3);
+    put(&mut s, 0x284, 28); // RGBA8 unorm: FP16
+    put(&mut s, 0x288, 2); // RGBA32 float: not
+    put(&mut s, 0x28c, 10); // RGBA16 float: FP16
+    assert_eq!(fp16_targets(&s), 0b101);
+    put(&mut s, 0xa0, 17); // target 0 blends with INV_SRC1_COLOR: target 1 takes target 0's format
+    assert_eq!(fp16_targets(&s), 0b111);
+}
+
 /// The engine cache's rect geometry program for a vertex program (its rectgs.tsv by digest).
 pub(crate) fn rect_gs(vs: &[u8]) -> Option<Arc<[u8]>> {
     static M: OnceLock<HashMap<String, String>> = OnceLock::new();
@@ -631,6 +677,8 @@ pub(crate) struct ListState {
     pub group_base: u32,
     /// The draw's screen-door mask (UserKind::QuadMask; all ones: none).
     pub quad_mask: u64,
+    /// The drawing pipeline's FP16-exported targets (UserKind::Fp16Targets).
+    pub fp16: u32,
 }
 
 impl ListState {
@@ -651,8 +699,18 @@ impl ListState {
     pub(crate) fn view(&mut self, param: u32, addr: u64) {
         self.views.insert(param, addr);
     }
+    /// The census: each root view the title bound, its game address and first four words.
+    pub(crate) fn views_text(&self) -> String {
+        let mut v: Vec<_> = self.views.iter().collect();
+        v.sort();
+        v.iter().map(|&(&p, &a)| {
+            let words = if crate::readable(a as usize, 16) { format!(" {:?}", unsafe { std::ptr::read_unaligned(a as *const [f32; 4]) }) } else { String::new() };
+            format!("root {p} at {a:#x}{words}")
+        }).collect::<Vec<_>>().join(", ")
+    }
 }
 
+static VIEWS_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a root view the title had not bound (left unset: the program reads nothing there)");
 static TABLES_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a user-data table the title had not bound (0 given)");
 static SAMPLER_TABLES: host::Counter = host::Counter::new("gfx: engine user-data sampler tables");
 
@@ -694,9 +752,7 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
                 UserKind::Constants => st.consts.get(&(u.param as u32)).and_then(|c| c.get(u.in_param as usize)).copied().unwrap_or(0),
                 UserKind::GroupBase => st.group_base,
                 UserKind::QuadMask { high } => if high { (st.quad_mask >> 32) as u32 } else { st.quad_mask as u32 },
-                // ponytail: 0 (every target exported as the PC rounds, today's picture) until lane
-                // X's console format -> export variant table names the FP16 ones.
-                UserKind::Fp16Targets => 0,
+                UserKind::Fp16Targets => st.fp16,
                 UserKind::ViewAddress { high } => {
                     let a = table().map_or(0, |h| crate::views::address(h as usize + u.in_param as usize * 4));
                     if high { (a >> 32) as u32 } else { a as u32 }
@@ -708,7 +764,13 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
         }
         (*param, vals)
     }).collect();
-    let views = layout.views.iter().filter_map(|&(gp, kind, i)| st.views.get(&(gp as u32)).map(|&a| (i, kind, a))).collect();
+    let views = layout.views.iter().filter_map(|&(gp, kind, i)| match st.views.get(&(gp as u32)) {
+        Some(&a) => Some((i, kind, a)),
+        None => {
+            VIEWS_UNSET.hit();
+            None
+        }
+    }).collect();
     Apply { root: new_root, user, slots: layout.slots.and_then(|i| slot_table().map(|t| (i, t.2))), views }
 }
 
