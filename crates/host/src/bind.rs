@@ -915,6 +915,10 @@ const OVERRIDES: &[(&str, fn() -> usize)] = &[
     ("GetModuleHandleA", || get_module_handle_a as *const () as usize),
     ("GetModuleFileNameW", || get_module_file_name_w as *const () as usize),
     ("GetModuleFileNameA", || get_module_file_name_a as *const () as usize),
+    ("GetCommandLineA", || get_command_line_a as *const () as usize),
+    ("GetCommandLineW", || get_command_line_w as *const () as usize),
+    ("__p___argv", || p_argv as *const () as usize),
+    ("__p___argc", || p_argc as *const () as usize),
     ("FreeLibrary", || free_library as *const () as usize),
     ("GetProcAddress", || get_proc_address as *const () as usize),
     ("RegOpenKeyW", || reg_open_key_w as *const () as usize),
@@ -1098,6 +1102,49 @@ unsafe extern "system" fn get_module_file_name_a(m: usize, buf: *mut u8, n: u32)
         None => GetModuleFileNameA(m, buf, n),
     }
 }
+/// The game's command line as the console gives it: its exe on the package drive (G:, which the
+/// path mapper sends to the game folder), then this process's own arguments. Windows' answer
+/// names our host executable, a PC path the game then hands back to the file layer.
+struct Cmdline {
+    a: std::ffi::CString,
+    w: Vec<u16>,
+    _args: Vec<std::ffi::CString>,
+    /// argv: pointers into `_args`, then null.
+    argv: Vec<usize>,
+    /// What __p___argv points at: argv's address.
+    argv_at: usize,
+    argc: i32,
+}
+fn cmdline() -> &'static Cmdline {
+    static C: std::sync::OnceLock<Box<Cmdline>> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        let exe = paths::exe().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "game_scarlett_master.exe".into());
+        let mut words = vec![format!(r"G:\{exe}")];
+        words.extend(std::env::args().skip(1));
+        let quote = |w: &String| if w.contains(' ') { format!("\"{w}\"") } else { w.clone() };
+        let line = words.iter().map(quote).collect::<Vec<_>>().join(" ");
+        let args: Vec<std::ffi::CString> = words.iter().map(|w| std::ffi::CString::new(w.as_str()).unwrap_or_default()).collect();
+        let mut argv: Vec<usize> = args.iter().map(|a| a.as_ptr() as usize).collect();
+        argv.push(0);
+        let mut c = Box::new(Cmdline { a: std::ffi::CString::new(line.as_str()).unwrap_or_default(), w: line.encode_utf16().chain([0]).collect(), argc: args.len() as i32, _args: args, argv, argv_at: 0 });
+        c.argv_at = c.argv.as_ptr() as usize;
+        log!("host: the game's command line is the console's form: {line}");
+        c
+    })
+}
+unsafe extern "system" fn get_command_line_a() -> *const u8 {
+    cmdline().a.as_ptr() as *const u8
+}
+unsafe extern "system" fn get_command_line_w() -> *const u16 {
+    cmdline().w.as_ptr()
+}
+unsafe extern "C" fn p_argv() -> *const usize {
+    &cmdline().argv_at
+}
+unsafe extern "C" fn p_argc() -> *const i32 {
+    &cmdline().argc
+}
+
 unsafe extern "system" fn free_library(m: usize) -> i32 {
     if path_of(m).is_some() { 1 } else { FreeLibrary(m) }
 }
@@ -1154,6 +1201,7 @@ static FILES: AtomicBool = AtomicBool::new(false);
 static G_PATHS: crate::Counter = crate::Counter::new("host: G: paths translated to the game folder");
 static G_WRITES: crate::Counter = crate::Counter::new("host: writes to G: refused (read-only, as on the console)");
 static T_PATHS: crate::Counter = crate::Counter::new("host: T: paths translated to the temporary folder");
+static UNMAPPED: crate::Counter = crate::Counter::new("host: paths on a drive not mapped to a PC folder (gathering run: answered not found)");
 const FILE_OVERRIDES: &[(&str, fn() -> usize)] = &[
     ("CreateFileW", || create_file_w as *const () as usize),
     ("GetFileAttributesW", || get_file_attributes_w as *const () as usize),
@@ -1225,6 +1273,19 @@ fn pc_path(p: *const u16) -> (Vec<u16>, bool) {
     if drive && !ours(&s) {
         // Any other drive is one the console names and we have not mapped, or a PC path we
         // never handed out: passing it on could read or write a real drive of the owner's.
+        if crate::listen::gather() != crate::listen::Gather::Stop {
+            // A gathering run goes on: counted, the first one logged with its callers, and the
+            // path sent under a folder of ours that does not exist, so it is not found (and
+            // nothing is created: its parent is missing).
+            if UNMAPPED.hit() == 1 {
+                log!("host: a path on an unmapped drive (first; the gathering run goes on, counted): {s}, from {}", crate::crash::callers(6));
+            }
+            let mut pc = std::env::temp_dir().join("victory-t").join("unmapped-drive").into_os_string().to_string_lossy().into_owned();
+            pc.push('\\');
+            pc.push(b[0] as char);
+            pc.push_str(&s[2..]);
+            return (pc.encode_utf16().chain([0]).collect(), false);
+        }
         log!("host: a path on an unmapped drive: {s}, from {}", crate::crash::callers(6));
         crate::stop!("host: a file path on a drive not mapped to a PC folder (named just above)");
     }
@@ -1408,6 +1469,41 @@ mod tests {
         assert!(!super::ours(r"E:\owners\files"));
         let near = super::paths::storage_dir().to_string_lossy().into_owned() + "-other\\f";
         assert!(!super::ours(&near), "a sibling folder with the same prefix is not ours");
+    }
+
+    /// A gathering run survives a path on an unmapped drive: counted, and sent under a folder
+    /// of ours whose parent does not exist (not found, nothing created).
+    #[test]
+    fn a_gathering_run_answers_an_unmapped_drive_not_found() {
+        let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let text = |v: Vec<u16>| String::from_utf16_lossy(&v[..v.len() - 1]);
+        std::env::set_var("VICTORY_UNWRITTEN", "continue");
+        let before = super::UNMAPPED.get();
+        let (p, on_g) = super::pc_path(w(r"Q:\somewhere\x.exe").as_ptr());
+        std::env::remove_var("VICTORY_UNWRITTEN");
+        let p = text(p);
+        assert!(!on_g && p.ends_with(r"\unmapped-drive\Q\somewhere\x.exe") && super::ours(&p), "{p}");
+        assert_eq!(super::UNMAPPED.get(), before + 1);
+        assert!(!std::path::Path::new(&p).parent().unwrap().exists());
+    }
+
+    /// The command line and argv name the game's exe on the package drive, never our host.
+    #[test]
+    fn the_command_line_is_the_consoles() {
+        let a = unsafe { std::ffi::CStr::from_ptr(super::get_command_line_a() as *const std::ffi::c_char) }.to_string_lossy().into_owned();
+        let a0 = a.split(' ').next().unwrap().to_string();
+        assert!(a0.starts_with(r"G:\") && a0.ends_with(".exe"), "{a}");
+        let wl = unsafe { super::get_command_line_w() };
+        let n = (0..).take_while(|&k| unsafe { *wl.add(k) } != 0).count();
+        assert_eq!(String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(wl, n) }), a);
+        let argv = unsafe { *super::p_argv() } as *const usize;
+        let argc = unsafe { *super::p_argc() } as usize;
+        assert!(argc >= 1 && unsafe { *argv.add(argc) } == 0);
+        let v0 = unsafe { std::ffi::CStr::from_ptr(*argv as *const std::ffi::c_char) }.to_string_lossy().into_owned();
+        assert_eq!(v0, a0);
+        // The path mapper sends it to the game folder.
+        let (g, on_g) = super::pc_path(v0.encode_utf16().chain([0]).collect::<Vec<u16>>().as_ptr());
+        assert!(on_g && String::from_utf16_lossy(&g[..g.len() - 1]).ends_with(&v0[2..]));
     }
 
     use super::*;
