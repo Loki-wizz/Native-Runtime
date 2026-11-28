@@ -4745,7 +4745,7 @@ fn submit(this: usize, game: &[usize]) {
         }
         let value = q.signalled.load(Relaxed) + 1;
         if let Some(st) = stamps.as_mut() {
-            st.submitted(value);
+            st.submitted(value, format!("queue {this:p}, {} lists {:x?}", game.len(), &game[..game.len().min(8)]));
         }
         let hr = (v.Signal)(r, fence.as_raw(), value);
         if hr.is_err() {

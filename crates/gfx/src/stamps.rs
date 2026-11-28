@@ -17,6 +17,8 @@ struct Slot {
     end: ID3D12GraphicsCommandList,
     /// The queue's fence value this slot's submission signals (0: free).
     value: u64,
+    /// What was submitted (the queue and its lists), for the slow-submission line.
+    what: String,
 }
 
 pub(crate) struct Stamps {
@@ -70,7 +72,7 @@ impl Stamps {
                 l.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, q + 1);
                 l.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, q, 2, &rb, 8 * q as u64);
             })?;
-            slots.push(Slot { begin, end, _alloc: alloc, value: 0 });
+            slots.push(Slot { begin, end, _alloc: alloc, value: 0, what: String::new() });
         }
         let ms = 1e3 / unsafe { q.GetTimestampFrequency() }? as f64;
         Ok(Some(Stamps { _heap: heap, _readback: rb, times: times as *const u64, ms, slots, open: None }))
@@ -81,7 +83,11 @@ impl Stamps {
         for (i, s) in self.slots.iter_mut().enumerate() {
             if s.value != 0 && s.value <= completed {
                 let (t0, t1) = unsafe { (*self.times.add(2 * i), *self.times.add(2 * i + 1)) };
-                host::meter::card(t1.saturating_sub(t0) as f64 * self.ms, false);
+                let ms = t1.saturating_sub(t0) as f64 * self.ms;
+                host::meter::card(ms, false);
+                if ms > 200.0 {
+                    host::log!("gfx: a submission took {ms:.0} ms on the card: value {}, {}", s.value, s.what);
+                }
                 TIMED.hit();
                 s.value = 0;
             }
@@ -100,9 +106,10 @@ impl Stamps {
     }
 
     /// The submission `bracket` timed signals `value`.
-    pub(crate) fn submitted(&mut self, value: u64) {
+    pub(crate) fn submitted(&mut self, value: u64, what: String) {
         if let Some(i) = self.open.take() {
             self.slots[i].value = value;
+            self.slots[i].what = what;
         }
     }
 }
