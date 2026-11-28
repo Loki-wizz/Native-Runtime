@@ -103,6 +103,7 @@ mod tests {
     /// tells our own writes from the game's.
     #[test]
     fn a_write_after_sending_is_residue() {
+    let _serial = crate::serial();
         let va = unsafe { VirtualAlloc(None, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(va, 0);
         arm(&[va]);

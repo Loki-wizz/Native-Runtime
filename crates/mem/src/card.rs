@@ -103,7 +103,7 @@ pub fn attach_device(dev: &ID3D12Device) {
             place(dev, p, false);
         }
     }
-    crate::resources::graphics_heap_mapped();
+    crate::resources::graphics_heap_mapped(None);
 }
 
 /// The device `gfx` handed down, for opening PC memory as heaps.

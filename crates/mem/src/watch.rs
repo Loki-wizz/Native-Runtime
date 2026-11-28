@@ -221,6 +221,7 @@ mod tests {
     /// once each, as ours; another page is untouched.
     #[test]
     fn reads_and_writes_of_a_watched_part_are_counted_apart() {
+    let _serial = crate::serial();
         let len = 4 * SYS_PAGE;
         let va = unsafe { VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(va, 0);
@@ -244,6 +245,7 @@ mod tests {
     /// A range moved onto the card is watched whole, re-armed each second with the rest.
     #[test]
     fn a_moved_range_is_rearmed_whole() {
+    let _serial = crate::serial();
         let len = 2 * SYS_PAGE;
         let va = unsafe { VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         arm(0, va, len, va, len);

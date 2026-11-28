@@ -23,7 +23,7 @@ mod watch;
 
 pub use budget::set_streamed;
 pub use card::{attach_device, write_only_heaps, WINDOW};
-pub use homes::{clear_home, gpu_address, home, set_home, GpuHome};
+pub use homes::{clear_home, gpu_address, home, home_for, set_home, slow_line, Access, GpuHome};
 pub use pages::{MapEvent, PAGE};
 pub use resources::{resource_made, resource_released, resource_spans, ResourceHome, Span};
 pub use residue::graphics_page_sent;
@@ -101,6 +101,23 @@ const CLASSES: &[Class] = &[
     class(0x20406000, 0x27, 0x2004, PerFrame, Part, "graphics heap part (cached)"),
 ];
 
+/// Tests that reserve memory run one at a time: a move onto the card frees a range for a moment,
+/// and another test's allocation landing there would take its address.
+#[cfg(test)]
+pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static S: Mutex<()> = Mutex::new(());
+    S.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The index of a class by its name (the slow-form counts), or the table's length when unknown.
+pub(crate) fn class_index(what: &str) -> usize {
+    CLASSES.iter().position(|c| c.what == what).unwrap_or(CLASSES.len())
+}
+
+pub(crate) fn class_name(k: usize) -> &'static str {
+    CLASSES.get(k).map_or("unknown class", |c| c.what)
+}
+
 /// Flags bit 2: the region must lie below 4 GiB (exe: B-01.16).
 const FLAG_32BIT: u64 = 0x4;
 
@@ -131,7 +148,51 @@ static REGIONS: host::Counter = host::Counter::new("mem: regions made");
 static GONE_UNSEEN: host::Counter = host::Counter::new("mem: regions the game released with its own VirtualFree");
 static PAGE_SIZE_ASKED: host::Counter = host::Counter::new("mem: commits asked on large or 64 KiB pages, served on 4 KiB pages");
 static MAP_CALLS: host::Counter = host::Counter::new("mem: XMemMapPhysicalPages calls");
-pub(crate) static MAPS_UNDER_CARD: host::Counter = host::Counter::new("mem: page maps into ranges now on the card (theory: 0)");
+static SHOWN_ON_CARD: host::Counter = host::Counter::new("mem: pages mapped into card ranges, their bytes copied in");
+static SHOWN_TWICE: host::Counter = host::Counter::new("mem: pages shown both on the card and in PC memory (two copies: writes to one are not seen in the other)");
+
+/// Pages shown in card ranges by copy: address -> page, and page -> address.
+static CARD_PAGES: Mutex<(std::collections::BTreeMap<usize, u64>, std::collections::BTreeMap<u64, usize>)> = Mutex::new((std::collections::BTreeMap::new(), std::collections::BTreeMap::new()));
+
+/// A map into a range on the card (a GPU upload heap mapped at the game's address): each page's
+/// bytes are copied in once, as their arrival, and the page's own pointer (`page_bytes`) is the
+/// card copy from then on, so DirectStorage writes land where the card reads.
+fn show_on_card(va: usize, pages: &[u64]) -> bool {
+    for (i, &pg) in pages.iter().enumerate() {
+        let at = va + i * PAGE;
+        let Some(src) = state().pages.page_bytes(pg) else { return false };
+        unsafe { std::ptr::copy_nonoverlapping(src, at as *mut u8, PAGE) };
+        let mut c = CARD_PAGES.lock().unwrap();
+        if let Some(old) = c.0.insert(at, pg) {
+            c.1.remove(&old);
+        }
+        c.1.insert(pg, at);
+    }
+    SHOWN_ON_CARD.add(pages.len() as u64);
+    true
+}
+
+/// An unmap in a card range: the bytes stay on the card; the pages are no longer shown there.
+fn card_pages_gone(va: usize, len: usize) {
+    let mut c = CARD_PAGES.lock().unwrap();
+    let gone: Vec<(usize, u64)> = c.0.range(va..va + len).map(|(&a, &p)| (a, p)).collect();
+    for (a, p) in gone {
+        c.0.remove(&a);
+        c.1.remove(&p);
+    }
+}
+
+/// Count pages mapped in PC memory that are also shown on the card.
+fn shown_twice(_s: &State, va: usize, pages: &[u64]) {
+    let c = CARD_PAGES.lock().unwrap();
+    for &pg in pages {
+        if let Some(&at) = c.1.get(&pg) {
+            if SHOWN_TWICE.hit() <= 8 {
+                host::log!("mem: page {pg:#x} is shown on the card at {at:#x} and now mapped in PC memory at {va:#x}: two copies");
+            }
+        }
+    }
+}
 static SCATTER_CALLS: host::Counter = host::Counter::new("mem: XMemMapPhysicalPagesScatter calls");
 static QUESTIONS: host::Counter = host::Counter::new("mem: memory questions answered");
 static TRANSFERS: host::Counter = host::Counter::new("mem: XMemTransferMemory (nothing to move: PC memory is one pool)");
@@ -287,17 +348,25 @@ unsafe extern "system" fn map_physical_pages(va: usize, count: u64, pages: *cons
 }
 
 fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
+    // The graphics heap goes onto the card before the first page is mapped into it.
+    if pages.is_some() && region_at(va).is_some_and(|r| r.home == Part) && !resources::on_card(va, count * PAGE) {
+        resources::graphics_heap_mapped(Some(va));
+    }
     let mut ev = Vec::new();
     let ok = {
         let mut s = state();
         match pages {
             Some(p) if resources::on_card(va, p.len() * PAGE) => {
                 drop(s);
-                MAPS_UNDER_CARD.hit();
-                host::stub!("mem: a page map into a range now on the card (the page is not shown there)");
+                return show_on_card(va, p);
+            }
+            None if resources::on_card(va, count * PAGE) => {
+                drop(s);
+                card_pages_gone(va, count * PAGE);
                 return true;
             }
             Some(p) => {
+                shown_twice(&s, va, p);
                 // The graphics heap's parts: their pages laid out in one section by address.
                 if s.region(va, PAGE).is_some_and(|r| r.home == Part) {
                     if let Some(gh) = s.regions.iter().find(|r| r.home == Placeholder && va >= r.base && va < r.base + r.size).cloned() {
@@ -317,7 +386,7 @@ fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
     };
     fire(ev);
     if ok && pages.is_some() {
-        resources::graphics_heap_mapped();
+        resources::graphics_heap_mapped(Some(va));
     }
     ok
 }
@@ -332,12 +401,18 @@ unsafe extern "system" fn map_physical_pages_scatter(vas: *const u64, count: u32
         let mut s = state();
         for (i, &va) in vas.iter().enumerate() {
             let page = if pages.is_null() { 0 } else { unsafe { *pages.add(i) } };
-            if page == 0 {
+            if resources::on_card(va as usize, PAGE) {
+                drop(s);
+                if page == 0 {
+                    card_pages_gone(va as usize, PAGE);
+                } else {
+                    ok &= show_on_card(va as usize, &[page]);
+                }
+                s = state();
+            } else if page == 0 {
                 s.pages.unmap(va as usize, PAGE, &mut ev);
-            } else if resources::on_card(va as usize, PAGE) {
-                MAPS_UNDER_CARD.hit();
-                host::stub!("mem: a page map into a range now on the card (the page is not shown there)");
             } else {
+                shown_twice(&s, va as usize, &[page]);
                 ok &= s.pages.map(va as usize, &[page], &mut ev);
             }
         }
@@ -511,6 +586,9 @@ pub fn page_at(va: usize) -> Option<(usize, u64)> {
 /// A processor pointer to the 64 KiB page `page`, wherever (or whether) the game maps it:
 /// through mem's own view of its section. For DirectStorage destinations given as page lists.
 pub fn page_bytes(page: u64) -> Option<*mut u8> {
+    if let Some(&at) = CARD_PAGES.lock().unwrap().1.get(&page) {
+        return Some(at as *mut u8);
+    }
     state().pages.page_bytes(page)
 }
 

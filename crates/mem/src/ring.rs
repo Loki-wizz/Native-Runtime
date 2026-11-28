@@ -196,6 +196,7 @@ mod tests {
     /// reused only after its fence passes, growth while it has not.
     #[test]
     fn chunks_reach_the_card_at_the_flush_and_blocks_wait_for_their_fence() {
+    let _serial = crate::serial();
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Dxgi::*;
         let dev: ID3D12Device = unsafe {
