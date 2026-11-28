@@ -39,7 +39,7 @@ pub(crate) fn topology(t: D3D_PRIMITIVE_TOPOLOGY) -> D3D_PRIMITIVE_TOPOLOGY {
         }
         v => {
             host::log!("gfx: primitive topology {v} (6 triangle fan, 18 line loop, 19 quad list, 20 quad strip)");
-            host::stop!("gfx: a primitive topology the PC lacks (console-only or unknown)");
+            host::stop!("gfx: a primitive topology the PC lacks (console-only or unknown; a triangle list)", D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
         }
     }
 }
@@ -75,7 +75,7 @@ pub(crate) fn format(f: DXGI_FORMAT, at: &str) -> DXGI_FORMAT {
         Some(v) => DXGI_FORMAT(v as i32),
         None => {
             host::log!("gfx: format {} in {at} (116, 117 and 189..191 are the console's own)", f.0);
-            host::stop!("gfx: a format the PC lacks (console-only or unknown)");
+            host::stop!("gfx: a format the PC lacks (console-only or unknown; R8G8B8A8_UNORM in its place)", DXGI_FORMAT(28))
         }
     }
 }
@@ -92,19 +92,21 @@ pub(crate) fn query_heap_type(t: D3D12_QUERY_HEAP_TYPE) -> D3D12_QUERY_HEAP_TYPE
         }
         v => {
             host::log!("gfx: query heap type {v}");
-            host::stop!("gfx: a query heap type the PC lacks (console-only or unknown)");
+            host::stop!("gfx: a query heap type the PC lacks (console-only or unknown; an occlusion heap)", D3D12_QUERY_HEAP_TYPE_OCCLUSION)
         }
     }
 }
 
-/// A query type in EndQuery and ResolveQueryData: the PC's (0..8, 10); the console's
-/// predication status (12) and unknown types a named stop.
-pub(crate) fn query_type(t: D3D12_QUERY_TYPE) -> D3D12_QUERY_TYPE {
+/// A query type in BeginQuery, EndQuery and ResolveQueryData: the PC's (0..8, 10); the
+/// console's predication status (12) and unknown types: None (the call left out, counted).
+pub(crate) fn query_type(t: D3D12_QUERY_TYPE) -> Option<D3D12_QUERY_TYPE> {
     if !matches!(t.0, 0..=8 | 10) {
-        host::log!("gfx: query type {}", t.0);
-        host::stop!("gfx: a query type the PC lacks (console-only or unknown)");
+        if host::go_on("gfx: a query type the PC lacks (console-only or unknown; the query call left out)") {
+            host::log!("gfx: query type {}", t.0);
+        }
+        return None;
     }
-    t
+    Some(t)
 }
 
 /// Console bits a flag word loses on its way to the PC, logged once per word and pattern.
@@ -180,7 +182,7 @@ pub(crate) fn list_type(t: D3D12_COMMAND_LIST_TYPE) -> D3D12_COMMAND_LIST_TYPE {
         0x10 => D3D12_COMMAND_LIST_TYPE_COPY,
         v => {
             host::log!("gfx: command list type {v}");
-            host::stop!("gfx: a command list type the PC lacks");
+            host::stop!("gfx: a command list type the PC lacks (a direct list)", D3D12_COMMAND_LIST_TYPE_DIRECT)
         }
     }
 }
@@ -217,7 +219,7 @@ pub(crate) fn descriptor_heap_type(t: D3D12_DESCRIPTOR_HEAP_TYPE) -> D3D12_DESCR
         4 => D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
         v => {
             host::log!("gfx: descriptor heap type {v}");
-            host::stop!("gfx: a descriptor heap type the PC lacks");
+            host::stop!("gfx: a descriptor heap type the PC lacks (a view heap)", D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
         }
     }
 }
@@ -234,7 +236,7 @@ pub(crate) fn root_flags(f: D3D12_ROOT_SIGNATURE_FLAGS) -> D3D12_ROOT_SIGNATURE_
 pub(crate) fn buffer_view_flags(f: i32, at: &str) {
     if f & !1 != 0 {
         host::log!("gfx: buffer view flags {f:#x} in {at} (2 is the console's strided typed view)");
-        host::stop!("gfx: a buffer view flag the PC lacks");
+        host::stop!("gfx: a buffer view flag the PC lacks (left out)", ());
     }
 }
 
@@ -242,7 +244,7 @@ pub(crate) fn buffer_view_flags(f: i32, at: &str) {
 pub(crate) fn comparison(c: u32) -> D3D12_COMPARISON_FUNC {
     if !(1..=8).contains(&c) {
         host::log!("gfx: comparison function {c}");
-        host::stop!("gfx: a comparison function the PC lacks");
+        return host::stop!("gfx: a comparison function the PC lacks (always)", D3D12_COMPARISON_FUNC_ALWAYS);
     }
     D3D12_COMPARISON_FUNC(c as i32)
 }

@@ -5236,7 +5236,8 @@ unsafe extern "system" fn list_begin_query(this: *mut c_void, heap: *mut c_void,
     let _ours = crate::ours_at(65, "list_begin_query");
     // A timestamp has no begin (Direct3D 12 refuses one): nothing, as on the console (X-670: the
     // game's heaps are occlusion or timestamp; only occlusion begins).
-    if pcrange::query_type(ty) == D3D12_QUERY_TYPE_TIMESTAMP {
+    let Some(ty) = pcrange::query_type(ty) else { return };
+    if ty == D3D12_QUERY_TYPE_TIMESTAMP {
         TIMESTAMP_BEGINS.hit();
         return;
     }
@@ -5246,7 +5247,7 @@ unsafe extern "system" fn list_begin_query(this: *mut c_void, heap: *mut c_void,
     }
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.BeginQuery)(r, real_of(heap), pcrange::query_type(ty), i)
+        (v.BeginQuery)(r, real_of(heap), ty, i)
     }
 }
 
@@ -5396,7 +5397,8 @@ unsafe extern "system" fn list_end_query(this: *mut c_void, heap: *mut c_void, t
     }
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.EndQuery)(r, real_of(heap), pcrange::query_type(ty), i)
+        let Some(ty) = pcrange::query_type(ty) else { return };
+        (v.EndQuery)(r, real_of(heap), ty, i)
     }
 }
 // exe: X-462
@@ -5424,7 +5426,8 @@ unsafe extern "system" fn list_resolve_query(this: *mut c_void, heap: *mut c_voi
     }
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.ResolveQueryData)(r, real_of(heap), pcrange::query_type(ty), start, n, d, doff)
+        let Some(ty) = pcrange::query_type(ty) else { return };
+        (v.ResolveQueryData)(r, real_of(heap), ty, start, n, d, doff)
     }
 }
 // exe: X-462

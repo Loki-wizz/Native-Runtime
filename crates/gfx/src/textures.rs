@@ -81,8 +81,9 @@ fn unrestricted_pitch() -> bool {
 }
 
 /// A copy location with the real resource: a texture's own, or for a footprint in a game buffer
-/// the part its bytes are in, the footprint's offset moved onto that part.
-unsafe fn real_location(l: *const D3D12_TEXTURE_COPY_LOCATION) -> D3D12_TEXTURE_COPY_LOCATION {
+/// the part its bytes are in, the footprint's offset moved onto that part. None: a copy gfx
+/// cannot make (counted; left out).
+unsafe fn real_location(l: *const D3D12_TEXTURE_COPY_LOCATION) -> Option<D3D12_TEXTURE_COPY_LOCATION> {
     let mut c = unsafe { std::ptr::read(l) };
     let game = unsafe { *(&c.pResource as *const _ as *const *mut c_void) };
     if c.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT {
@@ -92,7 +93,8 @@ unsafe fn real_location(l: *const D3D12_TEXTURE_COPY_LOCATION) -> D3D12_TEXTURE_
         let bytes = f.Footprint.RowPitch as u64 * f.Footprint.Height as u64 * f.Footprint.Depth as u64;
         if left < bytes {
             host::log!("gfx: a footprint of {bytes} bytes at {:#x} with {left} left in its part", f.Offset);
-            host::stop!("gfx: a texture copy footprint across a split buffer's parts");
+            std::mem::forget(c);
+            return host::stop!("gfx: a texture copy footprint across a split buffer's parts (the copy left out)", None);
         }
         f.Offset = off;
         if (off % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64 != 0 || f.Footprint.RowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT != 0) && {
@@ -100,13 +102,14 @@ unsafe fn real_location(l: *const D3D12_TEXTURE_COPY_LOCATION) -> D3D12_TEXTURE_
             !unrestricted_pitch()
         } {
             host::log!("gfx: footprint at {off:#x}, pitch {}", f.Footprint.RowPitch);
-            host::stop!("gfx: a texture copy footprint off the 512/256 lines on a card without unrestricted pitch");
+            std::mem::forget(c);
+            return host::stop!("gfx: a texture copy footprint off the 512/256 lines on a card without unrestricted pitch (the copy left out)", None);
         }
         unsafe { *(&mut c.pResource as *mut _ as *mut *mut c_void) = real };
     } else {
         unsafe { *(&mut c.pResource as *mut _ as *mut *mut c_void) = real_of(game) };
     }
-    c
+    Some(c)
 }
 
 // exe: X-463
@@ -118,8 +121,10 @@ pub(crate) unsafe extern "system" fn list_copy_texture_region_85(this: *mut c_vo
     unsafe {
         let (d, s) = (real_location(dst), real_location(src));
         let (v, r) = pc::<List>(this);
-        if !crate::copy_unlike(&d, &s) {
-            (v.CopyTextureRegion)(r, &d, x, y, z, &s, bx);
+        if let (Some(d), Some(s)) = (&d, &s) {
+            if !crate::copy_unlike(d, s) {
+                (v.CopyTextureRegion)(r, d, x, y, z, s, bx);
+            }
         }
         // The locations hold the real resources without a reference of their own.
         std::mem::forget(d);
@@ -133,7 +138,7 @@ pub(crate) unsafe extern "system" fn list_copy_resource_86(this: *mut c_void, ds
     let _ours = crate::ours_at(116, "list_copy_resource_86");
     WHOLE.hit();
     if pre(dst).parts.get().is_some() || pre(src).parts.get().is_some() {
-        host::stop!("gfx: a whole-resource copy of a resource in parts");
+        host::stop!("gfx: a whole-resource copy of a resource in parts (left out)", return);
     }
     if crate::resources_unlike(real_of(dst), real_of(src)) {
         return;
@@ -156,7 +161,7 @@ static PROCESSOR_TEXTURES: OnceLock<(Mapped, fn(Option<u64>))> = OnceLock::new()
 /// Stream registers how textures the processor maps are kept on the card.
 pub fn on_processor_textures(mapped: Mapped, frame: fn(Option<u64>)) {
     if PROCESSOR_TEXTURES.set((mapped, frame)).is_err() {
-        host::stop!("gfx: on_processor_textures registered twice");
+        host::stop!("gfx: on_processor_textures registered twice (the first kept)", ());
     }
 }
 
@@ -174,17 +179,32 @@ pub(crate) fn frame() {
 /// address query: Bink keeps the pointer and writes every frame after the unmap, so stream is
 /// told of the texture here and converts what changed once a frame. A texture the GPU writes
 /// would need its card bytes back in the console layout first.
+/// Processor memory of its own for a mapped texture with no game address: the texture's
+/// allocation size, once per texture (kept for the run).
+fn scratch(this: *mut c_void) -> usize {
+    static S: std::sync::Mutex<Option<std::collections::HashMap<usize, usize>>> = std::sync::Mutex::new(None);
+    *S.lock().unwrap().get_or_insert_with(Default::default).entry(this as usize).or_insert_with(|| {
+        let bytes = crate::device().map_or(1 << 20, |d| unsafe { d.GetResourceAllocationInfo(0, &[typed::<ID3D12Resource>(this).GetDesc()]) }.SizeInBytes as usize).max(4096);
+        unsafe { windows::Win32::System::Memory::VirtualAlloc(None, bytes, windows::Win32::System::Memory::MEM_RESERVE | windows::Win32::System::Memory::MEM_COMMIT, windows::Win32::System::Memory::PAGE_READWRITE) as usize }
+    })
+}
+
 pub(crate) unsafe fn map(this: *mut c_void, sub: u32, range: *const D3D12_RANGE, out: *mut *mut c_void) -> HRESULT {
     TEXTURE_MAPS.hit();
     let p = pre(this);
     let at = p.at.load(Relaxed);
     let Some(d) = p.game_desc.get().map(|g| g.0).filter(|_| at != 0) else {
         host::log!("gfx: the processor maps a texture (subresource {sub}) made with no game address");
-        host::stop!("gfx: the processor maps a texture with no game address (no console bytes to point at)");
+        return host::stop!("gfx: the processor maps a texture with no game address (no console bytes to point at; memory of its own)", {
+            if !out.is_null() {
+                unsafe { *out = scratch(this) as *mut c_void };
+            }
+            S_OK
+        });
     };
     if sub != 0 {
         host::log!("gfx: the processor maps subresource {sub} of the texture at {at:#x}");
-        host::stop!("gfx: the processor maps a texture's subresource other than 0 (X-478 maps 0 with a byte range)");
+        host::stop!("gfx: the processor maps a texture's subresource other than 0 (X-478 maps 0 with a byte range; answered at the texture's address)", ());
     }
     if d.Flags.0 & 7 != 0 {
         host::log!("gfx: the processor maps the texture at {at:#x} ({}x{} format {}), range {:?}, flags {:#x}", d.Width, d.Height, d.Format.0, (!range.is_null()).then(|| unsafe { ((*range).Begin, (*range).End) }), d.Flags.0);
@@ -197,7 +217,12 @@ pub(crate) unsafe fn map(this: *mut c_void, sub: u32, range: *const D3D12_RANGE,
         return S_OK;
     }
     let Some((mapped, _)) = PROCESSOR_TEXTURES.get() else {
-        host::stop!("gfx: the processor maps a texture and no conversion is registered (stream's on_processor_textures)");
+        return host::stop!("gfx: the processor maps a texture and no conversion is registered (stream's on_processor_textures; its bytes stay in the game's memory)", {
+            if !out.is_null() {
+                unsafe { *out = at as *mut c_void };
+            }
+            S_OK
+        });
     };
     mapped(at, unsafe { typed::<ID3D12Resource>(this) }, &d);
     if !out.is_null() {
