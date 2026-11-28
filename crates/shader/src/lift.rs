@@ -364,14 +364,17 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     }
     // V_CNDMASK_B32 (RDNA 2 guide 12.7): D = VCC ? S1 : S0; in VOP3 the mask is S2 (here only
     // VCC, held as the thread's own bit vcc_l).
+    // Its VOP3 abs and neg on S0/S1 (guide 12.7, PDF page 139: float modifiers are valid when the
+    // sources are 32-bit floats, to negate or take the absolute value): the sign bit cleared, then
+    // flipped. Opsel, clamp, omod and modifiers on the mask are refused.
     if name == "v_cndmask_b32" && i.ext == Ext::None {
-        let (dst, s0, s1, mask) = match i.enc {
-            Enc::Vop2 => (i.f(24, 17), i.f(8, 0), 256 + i.f(16, 9), 106),
+        let (dst, s0, s1, mask, abs, neg) = match i.enc {
+            Enc::Vop2 => (i.f(24, 17), i.f(8, 0), 256 + i.f(16, 9), 106, 0, 0),
             _ => {
-                if i.f(15, 8) != 0 || i.f(63, 59) != 0 {
-                    return refuse("v_cndmask_b32 with modifiers");
+                if i.f(15, 11) != 0 || i.f(60, 59) != 0 || i.f(10, 10) != 0 || i.f(63, 63) != 0 {
+                    return refuse("v_cndmask_b32 with opsel, clamp, omod or a mask modifier");
                 }
-                (i.f(7, 0), i.f(40, 32), i.f(49, 41), i.f(58, 50))
+                (i.f(7, 0), i.f(40, 32), i.f(49, 41), i.f(58, 50), i.f(9, 8), i.f(62, 61))
             }
         };
         let m = if mask == 106 && c.vcc {
@@ -381,7 +384,11 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         } else {
             return refuse(format!("v_cndmask_b32 with mask s{mask} (only VCC from a compare is lifted)"));
         };
-        let (a, b) = (c.src(s0, i.lit)?, c.src(s1, i.lit)?);
+        let sign = |x: String, k: u32| {
+            let x = if abs >> k & 1 == 1 { format!("({x} & 0x7fffffffu)") } else { x };
+            if neg >> k & 1 == 1 { format!("({x} ^ 0x80000000u)") } else { x }
+        };
+        let (a, b) = (sign(c.src(s0, i.lit)?, 0), sign(c.src(s1, i.lit)?, 1));
         let d = c.vdst(dst);
         writeln!(c.body, "    {d} = {m} ? {b} : {a};").unwrap();
         return Ok(());
@@ -474,7 +481,7 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let mut s = Vec::new();
     let nsrc = match (i.enc, name) {
         (_, "v_mov_b32" | "v_bfrev_b32" | "v_not_b32" | "v_floor_f32" | "v_ceil_f32" | "v_trunc_f32" | "v_fract_f32" | "v_rndne_f32" | "v_cvt_f32_u32" | "v_cvt_f32_i32" | "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_log_f32" | "v_exp_f32" | "v_rcp_f32" | "v_rsq_f32" | "v_sqrt_f32") => 1,
-        (_, "v_mad_f32" | "v_fma_f32" | "v_lshl_add_u32" | "v_lshl_or_b32" | "v_and_or_b32" | "v_or3_b32" | "v_bfe_u32" | "v_bfe_i32" | "v_bfi_b32" | "v_min3_f32" | "v_max3_f32") => 3,
+        (_, "v_mad_f32" | "v_fma_f32" | "v_lshl_add_u32" | "v_lshl_or_b32" | "v_and_or_b32" | "v_or3_b32" | "v_bfe_u32" | "v_bfe_i32" | "v_bfi_b32" | "v_min3_f32" | "v_max3_f32" | "v_mad_u32_u16") => 3,
         (_, "v_mac_f32" | "v_fmac_f32") => 2,
         _ => 2,
     };
@@ -559,6 +566,12 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         // V_BFI_B32: D = (S0 & S1) | (~S0 & S2).
         "v_bfi_b32" => format!("(({0} & {1}) | (~{0} & {2}))", s[0], s[1], s[2]),
         "v_mul_lo_u32" => format!("({} * {})", s[0], s[1]),
+        // Guide 12.12 VOP3, PDF page 182: V_MUL_HI_U32, D.u = (S0.u * S1.u) >> 32 (the 64-bit
+        // product's high half).
+        "v_mul_hi_u32" => format!("(uint)(((uint64_t){} * (uint64_t){}) >> 32)", s[0], s[1]),
+        // Guide 12.12 VOP3, PDF page 193: V_MAD_U32_U16, D.u32 = S0.u16 * S1.u16 + S2.u32 (the
+        // low halves; opsel, which picks high halves, is refused above).
+        "v_mad_u32_u16" => format!("((({} & 0xffffu) * ({} & 0xffffu)) + {})", s[0], s[1], s[2]),
         "v_sub_nc_u32" => format!("({} - {})", s[0], s[1]),
         "v_subrev_nc_u32" => format!("({} - {})", s[1], s[0]),
         // V_CNDMASK_B32 with SDWA (VOP2: the mask is VCC): D = VCC ? S1 : S0.
@@ -730,6 +743,22 @@ fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
                 c.max_s = c.max_s.max(k);
                 writeln!(c.body, "    s{k} = {e};").unwrap();
             }
+            return Ok(());
+        }
+        // S_BFM_B64 (guide 12.1 SOP2, PDF page 113): D.u64 = ((1 << S0.u[5:0]) - 1) << S1.u[5:0],
+        // from two 32-bit sources into a pair; SCC is not written.
+        (Enc::Sop2, "s_bfm_b64") if d < 104 => {
+            let (a, b) = (c.src(s0, i.lit)?, c.src(s1, i.lit)?);
+            let k = konst_of(c, s0, i.lit).zip(konst_of(c, s1, i.lit)).map(|(a, b)| ((1u64 << (a & 63)).wrapping_sub(1)) << (b & 63));
+            for r in [d, d + 1] {
+                clobber(c, r)?;
+                if let (Some(m), true) = (k, c.cond.is_empty()) {
+                    c.konst.insert(r, if r == d { m as u32 } else { (m >> 32) as u32 });
+                }
+                c.written_s.insert(r);
+                c.max_s = c.max_s.max(r);
+            }
+            writeln!(c.body, "    {{ uint64_t m_ = (((uint64_t)1 << ({a} & 63u)) - 1) << ({b} & 63u); s{d} = (uint)m_; s{} = (uint)(m_ >> 32); }}", d + 1).unwrap();
             return Ok(());
         }
         // A copy of a table pointer or a descriptor dword stays symbolic.
@@ -2918,6 +2947,30 @@ mod tests {
         // v_mov_b32 v0, v5 reads v5 before any write.
         let q = prog(PIXEL, &[0x7e00_0305, 0xbf81_0000, isa::S_CODE_END]);
         assert_eq!(lift("t", &q).err().unwrap(), "reads input register v5");
+    }
+
+    /// Lane E's emitters (guide pages in each arm): each lifts and compiles, with its semantics.
+    #[test]
+    fn lane_e_emitters_lift() {
+        let exp = [0xf800_180f, 0x0303_0303, 0xbf81_0000, isa::S_CODE_END];
+        let d = crate::dxc::Dxc::new().unwrap();
+        let lifts = |words: &[u32], want: &[&str]| {
+            let w: Vec<u32> = words.iter().chain(exp.iter()).copied().collect();
+            let l = lift("t", &prog(PIXEL, &w)).unwrap();
+            for x in want {
+                assert!(l.hlsl.contains(x), "{x} missing in
+{}", l.hlsl);
+            }
+            d.compile(&l.hlsl, l.profile, DXC_ARGS).unwrap();
+        };
+        // v_mul_hi_u32 v3, -1, -1 (VOP3 op 362)
+        lifts(&[0xd56a_0003, 0x0001_82c1], &["v3 = (uint)(((uint64_t)4294967295u * (uint64_t)4294967295u) >> 32);"]);
+        // v_mad_u32_u16 v3, 3, 5, 7 (VOP3 op 883)
+        lifts(&[0xd773_0003, 0x021d_0a83], &["v3 = (((3u & 0xffffu) * (5u & 0xffffu)) + 7u);"]);
+        // v_mov v2, 2 ; v_cmp_eq_u32 vcc, 1, v2 ; v_cndmask_b32 v3, |-1.0|, -(2.0), vcc (VOP3 op 257)
+        lifts(&[0x7e04_0282, 0x7d84_0481, 0xd501_0103, 0x41a9_e8f3], &["v3 = vcc_l ? (0x40000000u ^ 0x80000000u) : (0xbf800000u & 0x7fffffffu);"]);
+        // s_bfm_b64 s[4:5], 8, 4 ; v_mov_b32 v3, s5 ; v_mov_b32 v3, s4
+        lifts(&[0x9284_8488, 0x7e06_0205, 0x7e06_0204], &["uint64_t m_ = (((uint64_t)1 << (8u & 63u)) - 1) << (4u & 63u); s4 = (uint)m_; s5 = (uint)(m_ >> 32);"]);
     }
 
     // Tree mode, polarity: v_mov v2, 2 ; v_cmp_eq_u32 vcc, 1, v2 ; s_and_saveexec_b64 s[0:1], vcc ;
