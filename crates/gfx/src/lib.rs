@@ -2318,9 +2318,9 @@ unsafe extern "system" fn dev_custom_heap_properties(out: *mut D3D12_HEAP_PROPER
 pub type TextureReadback = fn(&D3D12_RESOURCE_DESC1, u32, &[u8], usize, usize, &mut [u8]) -> bool;
 static TEXTURE_READBACK: OnceLock<TextureReadback> = OnceLock::new();
 /// `stream` registers it once (lane E); gfx's copies out of a texture's home call it.
-pub fn on_texture_readback(f: TextureReadback) {
+pub fn on_texture_copy_out(f: TextureReadback) {
     if TEXTURE_READBACK.set(f).is_err() {
-        host::stop!("gfx: on_texture_readback registered twice (the first kept)", ());
+        host::stop!("gfx: on_texture_copy_out registered twice (the first kept)", ());
     }
 }
 
