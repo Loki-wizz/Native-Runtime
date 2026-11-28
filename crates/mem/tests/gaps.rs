@@ -22,10 +22,10 @@ fn an_allocation_mem_does_not_know_is_answered_with_plain_memory() {
         *((a + 0x2fff8) as *mut u64) = 0x600d;
         assert_eq!(*((a + 0x2fff8) as *const u64), 0x600d);
     }
-    assert_eq!(counted("a class outside the table (answered"), 1);
+    assert_eq!(counted("WENT ON mem: XMemVirtualAlloc: a class outside the table"), 1);
     // A new region at a given address: that address when it is free.
     let free = a + (16 << 20);
     let b = va(free, 0x10000, 0x1234_5000, 0x7, 0x4);
     assert!(b == free || b == 0, "{b:#x}");
-    assert_eq!(counted("a new region at a given address (answered"), 1);
+    assert_eq!(counted("WENT ON mem: XMemVirtualAlloc: a new region at a given address"), 1);
 }
