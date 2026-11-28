@@ -121,6 +121,16 @@ fn the_library_keys_stores_reloads_and_warms_pipelines() {
     let p2 = graphics(&mut s1.clone(), mk).unwrap();
     assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1, "a repeat is loaded from the library, not made again");
     assert_eq!((LOADED.get() - loaded, REPEATS.get() - repeats, LOAD_MISSES.get() - misses), (1, 1, 0));
+    // A twin with other leftovers in the bytes no field owns: the same key, and loaded, not
+    // refused (what Direct3D 12 compares has its padding zeroed too).
+    let mut twin = s1.clone();
+    for r in padding() {
+        twin[r].fill(0x5a);
+    }
+    assert_eq!(graphics_key(&twin).unwrap().0, k);
+    let loaded = LOADED.get();
+    graphics(&mut twin, mk).unwrap();
+    assert_eq!((made.load(std::sync::atomic::Ordering::SeqCst), LOADED.get() - loaded, LOAD_MISSES.get() - misses), (1, 1, 0), "a padding twin loads");
     // The miss counter can fire: a key the library is said to hold but does not.
     let ps9 = compile("float4 main() : SV_Target { return 0.5; }", windows::core::s!("ps_5_1"));
     let mut s9 = stream(&root, &vs, &ps9, &el, 1);
@@ -207,4 +217,34 @@ fn the_library_keys_stores_reloads_and_warms_pipelines() {
     let _ = std::mem::ManuallyDrop::into_inner(cdesc.pRootSignature);
     *TEST_DIR.lock().unwrap() = None;
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The prebuild reads programs.rs's description lines back field for field: the root key, each
+/// stage's name, digest and hash, the input layout's elements, the stream (its padding zeroed);
+/// a pipeline seen before, under any first column and with any padding, is read once.
+#[test]
+fn recorded_descriptions_read_back_for_the_prebuild() {
+    let d = std::env::temp_dir().join(format!("pipelib-pre-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&d);
+    let digest = "000102030405060708090a0b0c0d0e0f";
+    let line = format!("00000000000000aa\t7\t00000000000000bb\tVS:{digest}:{}:;PS:{digest}:{}:;\tPOSITION,0,6,0,0,0,0;TEXCOORD,1,16,0,12,0,0;\t{}\n", "11".repeat(16), "22".repeat(16), "ab".repeat(0x2b0));
+    let a = d.join("a.pipelines.tsv");
+    // The same pipeline again under another first column, with other bytes in a padding gap.
+    let pad = padding().next().unwrap();
+    let mut twin = line.replacen("00000000000000aa", "00000000000000ad", 1);
+    let at = twin.rfind('\t').unwrap() + 1 + 2 * pad.start;
+    twin.replace_range(at..at + 2, "cd");
+    std::fs::write(&a, format!("key\tfirst_pipeline\troot_key\tstages\tinput_layout\tstream\n{line}{}{twin}", line.replacen("00000000000000aa", "00000000000000ac", 1).replacen("\t7\t00000000000000bb", "\t9\t00000000000000cc", 1))).unwrap();
+    let rows = read_descriptions(&[a.clone(), a], &mut HashSet::new());
+    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(rows.len(), 2, "two pipelines: the twin and the second list's copies read once");
+    let r = &rows[0];
+    assert_eq!(r.root_key, 0xbb);
+    let want: [u8; 16] = std::array::from_fn(|i| i as u8);
+    assert_eq!(r.stages.iter().map(|(n, dg, h)| (n.as_str(), *dg, h.len())).collect::<Vec<_>>(), [("VS", want, 32), ("PS", want, 32)]);
+    assert_eq!(r.layout, [("POSITION".to_string(), [0, 6, 0, 0, 0, 0]), ("TEXCOORD".to_string(), [1, 16, 0, 12, 0, 0])]);
+    let gaps: Vec<_> = padding().flatten().collect();
+    assert!(r.stream.len() == 0x2b0 && r.stream.iter().enumerate().all(|(i, &b)| b == if gaps.contains(&i) { 0 } else { 0xab }));
+    assert_eq!(rows[1].root_key, 0xcc);
+    assert_eq!((stage_place("VS"), stage_place("GS"), stage_place("CS")), (Some(0x10), Some(0x70), None));
 }

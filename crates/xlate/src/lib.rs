@@ -15,6 +15,9 @@
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
 pub mod bvh;
+/// The engine cache's files for one container (`xlate build`, and the game's process).
+pub mod cache;
+pub use cache::cache_files;
 // ported from our batch-eco 7bcc900e (the card guard)
 pub mod card;
 pub mod dxbc;

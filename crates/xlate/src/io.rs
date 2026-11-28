@@ -70,6 +70,8 @@ pub enum Input {
     MeshGroup,
     /// Mesh: s3, the wave's index in the group in bits 24-27.
     MergedWaveInfo,
+    /// (lane G) A launch register holding a known value (legacy geometry: `crate::legacy_gs`).
+    Constant(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,6 +303,14 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 (Reg::S(3), Input::MergedWaveInfo),
             ];
             (loaded, &[][..], &ms.outputs[..])
+        }
+        // (lane G) legacy geometry: the launch registers as `crate::legacy_gs` sets them up
+        (_, HwStage::Gs) => {
+            let g = crate::legacy_gs::setup().ok_or(unsupported(0, "a geometry program outside legacy_gs"))?;
+            let mut loaded: Vec<(Reg, Input)> = g.launch().into_iter().map(|(r, k)| (r, Input::Constant(k))).collect();
+            // v2: the primitive id (X-677), the host's own
+            loaded.push((Reg::V(2), Input::PrimitiveId));
+            (loaded, &[][..], &[][..])
         }
         _ => return Err(unsupported(0, "I/O of this stage")),
     };

@@ -456,3 +456,39 @@ fn virtual_query_answers_the_consoles_shape() {
     assert_eq!((i.flags, i.tag_code, i.tag), (flags, 0, [0; 4]));
     assert_eq!(crate::virtual_query(usize::MAX, a, std::ptr::null_mut()), 0);
 }
+
+/// A small resource's home at the start of a bigger buffer's range (one allocation on the
+/// console): a lookup of the whole range answers the enclosing home, one of the small range the
+/// small home.
+#[test]
+fn a_covering_home_holds_the_whole_range_past_an_inner_one() {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    let buffer = |width: u64| {
+        let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: width, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let (small, big) = (buffer(65536), buffer(1 << 20));
+    let at = 0x7ffe_0000_0000usize; // a game address no other test uses
+    set_outer_home(at, 1 << 20, &big, 0);
+    set_home(at, 65536, &small, 0);
+    let whole = home_covering(at as u64, 1 << 20, Access::Read).expect("the enclosing home");
+    assert_eq!((whole.resource.as_raw(), whole.offset, whole.contiguous), (big.as_raw(), 0, 1 << 20));
+    let part = home_covering(at as u64 + 0x100, 0x100, Access::Read).expect("the inner home");
+    assert_eq!((part.resource.as_raw(), part.offset), (small.as_raw(), 0x100));
+    assert!(home_covering(at as u64, 2 << 20, Access::Read).is_none(), "no home holds more than the range");
+    clear_home(at, 65536);
+    clear_outer_home(at);
+}

@@ -23,6 +23,49 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// The stream's stage fields (X-160): offset of each subobject, its name.
 const STAGES: [(usize, &str); 5] = [(0x10, "VS"), (0x28, "PS"), (0x40, "DS"), (0x58, "HS"), (0x70, "GS")];
 
+/// A pipeline stream copied out of the game's call with what it points at (each stage's
+/// container, the input layout and its names), for making it after the call returns.
+pub(crate) struct Owned {
+    s: Vec<u8>,
+    _blobs: Vec<Vec<u8>>,
+    _names: Vec<std::ffi::CString>,
+    _elements: Vec<u8>,
+}
+unsafe impl Send for Owned {}
+
+impl Owned {
+    pub(crate) fn new(stream: &[u8]) -> Owned {
+        let mut s = stream.to_vec();
+        let word = |s: &[u8], o: usize| u64::from_le_bytes(s[o..o + 8].try_into().unwrap()) as usize;
+        let mut blobs = Vec::new();
+        for (off, _) in STAGES {
+            let (p, len) = (word(&s, off + 8), word(&s, off + 16));
+            if p != 0 && len != 0 {
+                let b = unsafe { std::slice::from_raw_parts(p as *const u8, len) }.to_vec();
+                s[off + 8..off + 16].copy_from_slice(&(b.as_ptr() as u64).to_le_bytes());
+                blobs.push(b);
+            }
+        }
+        let (mut elements, mut names) = (Vec::new(), Vec::new());
+        if s.len() >= 0x274 && word(&s, 0x268) != 0 {
+            let n = u32::from_le_bytes(s[0x270..0x274].try_into().unwrap()) as usize;
+            elements = unsafe { std::slice::from_raw_parts(word(&s, 0x268) as *const u8, n * 32) }.to_vec();
+            names = (0..n).map(|i| {
+                let at = u64::from_le_bytes(elements[i * 32..i * 32 + 8].try_into().unwrap()) as *const std::ffi::c_char;
+                if at.is_null() { std::ffi::CString::default() } else { unsafe { std::ffi::CStr::from_ptr(at) }.to_owned() }
+            }).collect();
+            for (i, nm) in names.iter().enumerate() {
+                elements[i * 32..i * 32 + 8].copy_from_slice(&(nm.as_ptr() as u64).to_le_bytes());
+            }
+            s[0x268..0x270].copy_from_slice(&(elements.as_ptr() as u64).to_le_bytes());
+        }
+        Owned { s, _blobs: blobs, _names: names, _elements: elements }
+    }
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.s
+    }
+}
+
 pub(crate) static PIPELINES: host::Counter = host::Counter::new("gfx: pipelines made (slot 86)");
 pub(crate) static MISSING_PIPELINES: host::Counter = host::Counter::new("gfx: pipelines with a program missing (made with no real pipeline: skip mode)");
 pub(crate) static REFUSED_PIPELINES: host::Counter = host::Counter::new("gfx: pipelines Direct3D 12 refused with converted programs (made with no real pipeline: skip mode)");
@@ -133,8 +176,25 @@ fn format_bytes(f: u32) -> Option<u32> {
 /// The game pipeline's own state: the work list rows of its missing programs.
 pub(crate) struct Lacks(pub Vec<usize>);
 
+/// A graphics pipeline ready to make: the final stream (the engine's or the lifter's programs, the
+/// PC's values, the rect geometry program), what it points at, and the engine's layouts.
+pub(crate) struct Prepared<'a> {
+    pub n: u64,
+    pub stream: Vec<u8>,
+    pub keep: Vec<std::sync::Arc<[u8]>>,
+    all: Vec<(&'static str, [u8; 16], usize, &'a [u8])>,
+    pub engine: Option<(ID3D12RootSignature, std::sync::Arc<crate::engine::Layout>)>,
+    fade: Option<crate::engine::FadePlan>,
+}
+
 /// Slot 86's work: the real pipeline, or (skip mode) the rows of the programs it lacks.
 pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::c_void, root_key: u64) -> Result<ID3D12PipelineState, Lacks> {
+    let p = prepare(dev, stream, real_root, root_key)?;
+    create(dev, p)
+}
+
+/// The game's stream made ready for the PC (lane B's prebuild makes it with pipelib the same way).
+pub(crate) fn prepare<'a>(dev: &ID3D12Device, stream: &'a [u8], real_root: *mut std::ffi::c_void, root_key: u64) -> Result<Prepared<'a>, Lacks> {
     let n = PIPELINES.hit();
     LAST.set(n);
     describe(n, stream, root_key);
@@ -172,12 +232,14 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
     }).collect();
     // VICTORY_SHADERS=engine: every stage's engine program and the engine root signature
     // (engine.rs); the lifter's cache is not read.
+    let mut fade = None;
     let engine = if crate::engine::on() {
         let every: Vec<_> = present.iter().map(|&(_, st, c)| (st, digest(c), c.len(), c)).collect();
         match crate::engine::stream(dev, &mut s, &present, &mut keep) {
-            Ok(e) => {
+            Ok((root, layout, f)) => {
                 all = every;
-                Some(e)
+                fade = f;
+                Some((root, layout))
             }
             Err(why) => {
                 if MISSING_PIPELINES.hit() <= 8 {
@@ -248,12 +310,20 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
             return Err(record(n, &all, Some(why)));
         }
     }
+    Ok(Prepared { n, stream: s, keep, all, engine, fade })
+}
+
+/// A prepared pipeline made: from the warm-up, the library, or the driver (then stored).
+pub(crate) fn create(dev: &ID3D12Device, p: Prepared) -> Result<ID3D12PipelineState, Lacks> {
+    let Prepared { n, stream: mut s, keep, all, engine, fade } = p;
     let dev2: ID3D12Device2 = dev.cast().unwrap_or_else(|_| host::stop!("gfx: the device has no pipeline streams (ID3D12Device2)"));
     // From the warm-up, the pipeline library, or made (and stored).
     match crate::errors_expected(|| crate::pipelib::graphics(&mut s, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })) {
         Ok(p) => {
             name(&p, n);
             LAST_ENGINE.set(engine);
+            LAST_FADE.set(fade.map(|f| std::sync::Arc::new(crate::engine::Fade::new(&s, &keep, f))));
+            LAST_PROGRAMS.set(Some(all.iter().map(|(st, d, len, _)| format!("{st} {} ({len} bytes)", hex(d))).collect::<Vec<_>>().join(", ")));
             Ok(p)
         }
         Err(e) => {
@@ -280,8 +350,19 @@ thread_local! {
     static LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The engine root signature and layout of the pipeline this thread made last (None: lifter).
     static LAST_ENGINE: std::cell::Cell<Option<(ID3D12RootSignature, std::sync::Arc<crate::engine::Layout>)>> = const { std::cell::Cell::new(None) };
+    static LAST_FADE: std::cell::Cell<Option<std::sync::Arc<crate::engine::Fade>>> = const { std::cell::Cell::new(None) };
+    static LAST_PROGRAMS: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
 }
 /// The engine root signature and layout of the pipeline this thread made last, once.
+/// The made pipeline's programs, for the census (stage, container digest, bytes).
+pub(crate) fn take_programs() -> Option<String> {
+    LAST_PROGRAMS.take()
+}
+
+pub(crate) fn take_fade() -> Option<std::sync::Arc<crate::engine::Fade>> {
+    LAST_FADE.take()
+}
+
 pub(crate) fn take_engine() -> Option<(ID3D12RootSignature, std::sync::Arc<crate::engine::Layout>)> {
     LAST_ENGINE.take()
 }

@@ -136,8 +136,8 @@ pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, TABLE_UAVS_ALL, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_REMAP, SLOT_REMAP_BYTES, SLOT_REMAP_TWIN_BYTES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_E5_TARGETS, USER_QUAD_MASK, quad_mask, with_quad_mask, USER_GROUP_BASE, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constants_raw, e5_export, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    SLOT_REMAP, SLOT_REMAP_BYTES, SLOT_REMAP_TWIN_BYTES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_E5_TARGETS, USER_FP16_TARGETS, USER_QUAD_MASK, quad_mask, with_quad_mask, USER_GROUP_BASE, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    constants_raw, set_constants_raw, set_slot_remap, fp16_rtz, set_fp16_rtz, e5_export, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
     slot_remap, count_unmade, SLOT_UNMADE, UNMADE_BIT, bvh_census, SLOT_BVH_CENSUS, CENSUS_DWORDS, CENSUS_WHAT, CENSUS_LOOP_CAP, page_marks, SLOT_PAGE_MARKS, PAGE_MARK_BYTES, page_marks_root, PAGE_MARKS_ROOT_FLAG, USER_ROOT_MARK, read_marks, SLOT_READ_MARKS, READ_MARK_BITS,
     SLOT_RT_TABLE, RT_VERIFY_RAYS, RT_VERIFY_T, RT_VERIFY_HIT, RT_COUNT_NATIVE, RT_COUNT_CONSOLE, RT_COUNT_TRACES, RT_DWORDS,
     RT_VERIFY_BY_PROGRAM, RT_VERIFY_PROGRAMS, RT_VERIFY_EACH, RT_AFTERHIT_BY_PROGRAM, RT_COUNT_REDIRECTED, RT_COUNT_NOT_REDIRECTED, RT_REDIRECT_MISS,
@@ -992,13 +992,24 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .find(|p| {
             matches!(
                 p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::Gs
             )
         })
         .ok_or(ShaderError::Unsupported {
             offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
+            what: "a container without a vertex, pixel, compute, mesh or geometry program",
         })?;
+    // (lane G) legacy geometry: translated under its setup (`crate::legacy_gs`), the global
+    // table's one load made its constant
+    if native.stage == HwStage::Gs {
+        match crate::legacy_gs::setup() {
+            None => {
+                let g = crate::legacy_gs::Setup::of(&c, &native.code)?;
+                return crate::legacy_gs::with_setup(g, || translate_plain(container));
+            }
+            Some(g) => native.code = g.rewrite(&native.code)?,
+        }
+    }
     let hash = crate::name_hash(container);
     let listed = if NATIVE_OFF_HERE.get() >= 2 { Some(false) } else { native_listed(&hash) };
     let _native_here = NativeHere(NATIVE_HERE.replace(listed));
@@ -1082,7 +1093,25 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let st = st?;
     let r = with_program_hash(&hash, || emit(&c, &native, &p, &st, &io, &res));
     LOOP_CAPPED.set(was_capped);
-    r
+    // A host whose waves are at most 32 lanes refuses `WaveSize(64)` at pipeline creation
+    // (NVIDIA: error 622): a program every form left at 64 lanes is a miss by name instead
+    // (CS_AlphTransmissionPrefilterMip and six more: groups of 128 to 1024 with LDS shared over
+    // 32 lanes and cross-half lane code; `VICTORY_WAVE_WHY=1` says why).
+    match r {
+        Ok(h) if lower::host_max_wave() == 32 && wave_size_of(&h.dxil) == Some(64) => Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "a wave64 program with no 32-lane form (the host's waves are 32 lanes)",
+        }),
+        r => r,
+    }
+}
+
+/// The wave size a translated container requires (its PSV0 minimum, where it names one).
+fn wave_size_of(dxil: &[u8]) -> Option<u32> {
+    let c = Container::parse(dxil).ok()?;
+    let psv = c.part(FourCC::PSV0)?.data;
+    let min = u32::from_le_bytes(psv.get(4 + 16..4 + 20)?.try_into().ok()?);
+    (min != 0).then_some(min)
 }
 
 thread_local! {
@@ -1477,6 +1506,12 @@ pub fn emit(
     }
 
     let original = emit_program(c, native, p, st, io, res);
+    if native.wave64 && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+        match &original {
+            Ok((_, wave)) => eprintln!("WAVE64-FIRST wave {wave:?}"),
+            Err(e) => eprintln!("WAVE64-FIRST {e}"),
+        }
+    }
     // `VICTORY_WAVE_TWO_PER_LANE`: a console wave64 program that would take a retry form (level
     // 1), or also one whose first form exchanges (level 2), takes two console lanes per host
     // lane, if it can; never one that runs as two plain halves or needs no lane order at all
@@ -1693,6 +1728,24 @@ pub fn emit(
                 }
             }
         }
+        // Lane H: and two console lanes per host lane, whatever `VICTORY_WAVE_TWO_PER_LANE` says
+        // (exact), on the program and its forms without skips: the only other outcome here is
+        // a wave size of 64, which a 32-lane card refuses (error 622: the pass does not run).
+        // Groups of several console waves reach this point (the forms above take one wave).
+        // (the program itself only where no level tried it already)
+        {
+            let deep = ir::without_skips(p, true);
+            let tries = [(level == 0).then_some(p), forms[1].1.as_ref().map(|f| &f.0), deep.as_ref()];
+            for (k, q) in tries.into_iter().enumerate() {
+                let Some(q) = q else { continue };
+                let again = two_per_lane_try(c, native, q);
+                report(["two lanes per host lane (last resort)", "two lanes per host lane (last resort), without skips", "two lanes per host lane (last resort), without skips, scalars followed"][k], &again);
+                if done(&again) {
+                    return again.map(|(shader, _)| shader);
+                }
+                lower::take_needs();
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
@@ -1762,7 +1815,11 @@ pub(super) fn two_per_lane_try(
             .collect();
         if more.is_empty() {
             let io = io::raise(p, native)?;
-            let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+            // (which descriptor a console wave reads does not depend on how its branches are
+            // lowered: where the wave-wide paths leave a join open, the console lanes' own paths
+            // say which edge the lanes that read it came by; a sampler built inside an `execz`
+            // skip, CS_AlphTransmissionPrefilterMip)
+            let res = track_own_paths(p, native, &st)?;
             if !res.waterfall.compares.is_empty() || !res.waterfall.reads.is_empty() {
                 return Err(ShaderError::Unsupported { offset: 0, what: "a waterfall loop with two console lanes per host lane" });
             }
@@ -1809,7 +1866,7 @@ fn widen(
     loop {
         let st = structure::structure_wide(p, &wide)?;
         let io = io::raise(p, native)?;
-        let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+        let res = track_own_paths(p, native, &st)?;
         lower::take_needs();
         let r = emit_program(c, native, p, &st, &io, &res);
         let needs = lower::take_needs();
@@ -1833,6 +1890,9 @@ fn widen(
         // a hard cap on its widening, refused by name, so a program it cannot take costs a
         // bounded amount of work.
         if lower::group_lanes_on() && (wide.len() + more.len() > GROUP_WIDE_CAP || p.blocks.len() > GROUP_BLOCK_CAP) {
+            if why {
+                eprintln!("WAVE64-GROUP over its cap: {} + {} branches wave-wide, {} blocks", wide.len(), more.len(), p.blocks.len());
+            }
             return Err(ShaderError::Unsupported { offset: 0, what: "the group form: more branches wave-wide than its cap" });
         }
         if why && lower::group_lanes_on() {
@@ -1845,6 +1905,22 @@ fn widen(
             return r;
         }
         wide.extend(more);
+    }
+}
+
+/// Lane H: the resources of `p` lowered with branches taken wave-wide (`st`), and where those
+/// paths leave a descriptor open (a join's edge they cannot rule out, a per-lane copy they cannot
+/// show every reading lane ran), on the program's own paths: which descriptor a console lane
+/// reads does not depend on how its branches are lowered, and the lowering keeps EXEC's effect
+/// per lane (a sampler built inside an `execz` skip in CS_AlphTransmissionPrefilterMip, a
+/// waterfall's descriptor in ProjDecalResolve_Scalarized).
+fn track_own_paths(p: &ir::Program, native: &NativeProgram, st: &structure::Structured) -> Result<resource::Resources, ShaderError> {
+    match resource::track(p, &native.layout, native.stage, Some(st)) {
+        Ok(res) => Ok(res),
+        Err(e) => structure::structure(p)
+            .ok()
+            .and_then(|own| resource::track(p, &native.layout, native.stage, Some(&own)).ok())
+            .ok_or(e),
     }
 }
 
@@ -4079,6 +4155,128 @@ mod barycentric_tests {
                 assert_eq!(texel[0], want, "mask {mask:#x} pixel ({x}, {y})");
             }
         }
+    }
+
+    /// `VICTORY_FP16_RTZ` (X-680): a colour export to a target the console exports as FP16 is
+    /// the console's round-toward-zero 16-bit float of each channel where the draw's
+    /// `USER_FP16_TARGETS` bit for it is set, and the exported value as it is where not. The
+    /// reference is the largest 16-bit float (all of them decoded) at most the value's
+    /// magnitude, of its sign; the values cover ties and just past them, the denormals, 65,504
+    /// to past 65,520, infinities, NaN, signed zeros and random ones. Drawn into an RGBA32F
+    /// target (the exported f32 read exactly). WARP only (never the card).
+    #[test]
+    #[cfg(windows)]
+    fn fp16_targets_take_the_round_toward_zero_value() {
+        use super::bitcode::{Attr, Term};
+        use super::host::{Draw, Host, Root};
+        use super::shader::{Shader, TEST_FP16_RTZ, USER_FP16_TARGETS};
+        // v_interp_mov_f32 v<3+c>, p0, attr0.<c> for each channel; then the export
+        let mut words: Vec<u32> = (0..4).map(|c| 0xC800_0000 | (3 + c) << 18 | 2 << 16 | c << 8 | 2).collect();
+        words.extend([0xF800_180F, 0x0605_0403]); // exp mrt0 v3, v4, v5, v6 done vm
+        words.push(0xBF81_0000);
+        let inputs = [element("TEXCOORD", 0, 0)];
+        let asks = |h: &HostShader| h.user_data.iter().any(|u| u.root == RootType::Other(USER_FP16_TARGETS));
+        assert!(!asks(&pixel_with_inputs(&words, PERSP_CENTER, &inputs).unwrap()));
+        TEST_FP16_RTZ.set(true);
+        let ps = pixel_with_inputs(&words, PERSP_CENTER, &inputs);
+        TEST_FP16_RTZ.set(false);
+        let ps = ps.unwrap();
+        assert!(asks(&ps));
+        validate(&ps);
+        // A vertex program passing POSITION through as SV_Position and TEXCOORD as it is.
+        let mut s = Shader::new(false);
+        s.inputs = vec![element("POSITION", 0, 0), element("TEXCOORD", 0, 1)];
+        s.inputs[0].usage = 15;
+        s.inputs[1].usage = 15;
+        s.outputs = vec![element("TEXCOORD", 0, 0), element("SV_Position", 3, 1)];
+        s.outputs[0].usage = 15;
+        s.outputs[1].usage = 15;
+        s.outputs[1].interp = 4;
+        for (input, output) in [(0u32, 1u32), (1, 0)] {
+            for col in 0..4 {
+                let args = [s.m.i32(input), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+                let v = s.op(s.entry, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+                let args = [s.m.i32(output), s.m.i32(0), s.m.i8(col), v];
+                s.op(s.entry, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+            }
+        }
+        s.m.terminate(s.entry, Term::Ret);
+        let vs = HostShader {
+            stage: HwStage::Vs,
+            dxil: s.finish(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            written_root_uavs: Vec::new(),
+            written_table_uavs: vec![crate::emit::TABLE_UAVS_ALL],
+            root_indexed_views: Vec::new(),
+        };
+        validate(&vs);
+        // Every positive finite 16-bit float, as f32, in order.
+        let halves: Vec<f32> = (0u32..0x7c00)
+            .map(|h| {
+                let (e, m) = ((h >> 10) as i32, (h & 0x3ff) as f32);
+                if e == 0 { m * 2f32.powi(-24) } else { (1024.0 + m) * 2f32.powi(e - 25) }
+            })
+            .collect();
+        let reference = |x: f32| -> f32 {
+            if x.is_nan() || x.is_infinite() {
+                return x;
+            }
+            let k = halves.partition_point(|&h| h <= x.abs());
+            halves[k - 1].copysign(x)
+        };
+        let p = |e: i32| 2f32.powi(e);
+        let mut values = vec![
+            1.0, 1.0 + p(-11), 1.0 + p(-11) + p(-20), 1.0 + 3.0 * p(-11), -(1.0 + p(-11) + p(-20)), 65504.0, 65519.0, 65520.0, 65535.0, 1.0e6,
+            -1.0e6, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -0.0, 0.0, p(-14), p(-14) * (1.0 - p(-20)), p(-24), 1.5 * p(-24), p(-25), 0.99 * p(-24),
+            -0.99 * p(-24), 3.14159, -2.71828, 1.0e-5, -1.0e-5, 1.0e-7, 0.1, -0.1, 1000.1, 6.1e-5,
+        ];
+        let mut r = 0x1234_5678u32;
+        for _ in 0..64 {
+            r = r.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let e = 100 + (r >> 8) % 46; // 2^-27 to 2^18: the 16-bit floats' range and either side
+            values.push(f32::from_bits((r & 0x8000_0000) | e << 23 | (r.rotate_left(13) & 0x7f_ffff)));
+        }
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(true) else {
+            eprintln!("no WARP device; skipped");
+            return;
+        };
+        let (root, pso) = host.pipeline(&vs, &ps).expect("the pipeline");
+        let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan();
+        let mut rounded = 0;
+        for four in values.chunks(4) {
+            let mut t = [0.0f32; 4];
+            t[..four.len()].copy_from_slice(four);
+            let mut vertices = Vec::new();
+            for xy in [[-1.0, 1.0], [-1.0, -3.0], [3.0, 1.0]] {
+                vertices.extend([xy[0], xy[1], 0.5, 1.0]);
+                vertices.extend(t);
+            }
+            for bit in [0u32, 1] {
+                let mut k = vec![0u32; ps.user_data_dwords().max(1) as usize];
+                for u in &ps.user_data {
+                    if u.root == RootType::Other(USER_FP16_TARGETS) {
+                        k[u.index as usize] = bit;
+                    }
+                }
+                let out = host
+                    .draw(&root, &pso, &Draw { roots: vec![(1, Root::Constants(k))], textures: &[], samplers: &[], vertices: &vertices, stride: 32, size: (2, 2), mesh_groups: 0 })
+                    .expect("the draw");
+                for (ch, &x) in four.iter().enumerate() {
+                    let want = if bit == 1 { reference(x) } else { x };
+                    let got = out[0][ch];
+                    assert!(same(got, want), "bit {bit}: {x:e} ({:#010x}) exported as {got:e} ({:#010x}), not {want:e} ({:#010x})", x.to_bits(), got.to_bits(), want.to_bits());
+                    rounded += usize::from(bit == 0 && !same(x, reference(x)));
+                }
+            }
+        }
+        // (the control: values the round toward zero changes, exported as they are without it)
+        assert!(rounded > 40, "{rounded} values the round changes");
     }
 
     #[test]

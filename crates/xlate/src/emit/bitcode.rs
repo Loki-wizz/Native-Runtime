@@ -57,6 +57,8 @@ struct Global {
     space: u32,
     /// An internal constant with this initialiser (a constant table).
     init: Option<u32>,
+    /// (lane G) With `init`: an internal variable, not a constant ([`Module::private_global`]).
+    writable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -361,6 +363,7 @@ impl Module {
             ptr,
             space,
             init: None,
+            writable: false,
         });
         V::Global(self.globals.len() as u32 - 1)
     }
@@ -374,6 +377,18 @@ impl Module {
         let g = self.global(name, ty, 0);
         if let V::Global(n) = g {
             self.globals[n as usize].init = Some(i);
+        }
+        g
+    }
+
+    /// (lane G) A thread's own variable of type `ty`: an internal global in address space 0,
+    /// undefined at first (HLSL's `static`).
+    pub fn private_global(&mut self, name: &str, ty: Ty) -> V {
+        let V::Const(i) = self.undef(ty) else { unreachable!("undef is a constant") };
+        let g = self.global(name, ty, 0);
+        if let V::Global(n) = g {
+            self.globals[n as usize].init = Some(i);
+            self.globals[n as usize].writable = true;
         }
         g
     }
@@ -629,7 +644,7 @@ impl Module {
             // + 1, linkage (external 0, internal 3), log2 alignment + 1,
             // section]
             let (constant, init, linkage) = match g.init {
-                Some(i) => (1, first_const + u64::from(i) + 1, 3),
+                Some(i) => (u64::from(!g.writable), first_const + u64::from(i) + 1, 3),
                 None => (0, 0, 0),
             };
             w.record(

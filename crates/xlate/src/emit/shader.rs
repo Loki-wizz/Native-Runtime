@@ -86,8 +86,65 @@ pub fn slot_remap() -> bool {
     if TEST_SLOT_REMAP.get() {
         return true;
     }
+    match SLOT_REMAP_SET.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_REMAP").is_some_and(|v| v == "1"))
+}
+
+/// [`slot_remap`] as set in code (0: the switch's, 1 off, 2 on).
+static SLOT_REMAP_SET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// [`constants_raw`] as set in code (0: the switch's, 1 off, 2 on).
+static CONSTANTS_RAW_SET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets [`slot_remap`] for every translation from now on, whatever the switch says (a cache's
+/// marker, `crate::cache`).
+pub fn set_slot_remap(on: bool) {
+    SLOT_REMAP_SET.store(1 + u8::from(on), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Sets [`constants_raw`] for every translation from now on, whatever the switch says.
+pub fn set_constants_raw(on: bool) {
+    CONSTANTS_RAW_SET.store(1 + u8::from(on), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`fp16_rtz`] as set in code (0: the switch's, 1 off, 2 on).
+static FP16_RTZ_SET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`fp16_rtz`] on for this thread's translations.
+    pub(super) static TEST_FP16_RTZ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `VICTORY_FP16_RTZ=1` (off by default: a host that does not set [`USER_FP16_TARGETS`] refuses
+/// the word): a pixel program's colour exports to a target the console exports as FP16_ABGR
+/// (the driver's per-format export variant, X-680) are rounded toward zero to 16-bit floats, as
+/// the console's `v_cvt_pkrtz_f16_f32` does; the host's own rounding (to nearest even) then has
+/// nothing to round. Each channel: NaN and infinity as they are, a finite value past 65,504 the
+/// largest 16-bit float of its sign, smaller ones truncated to the 16-bit floats' steps (their
+/// denormals kept, `float_mode` 192). Exact for a blended target too: the console blends the
+/// truncated value. Part of the translation: the cache's marker carries it (`fp16_rtz`).
+pub fn fp16_rtz() -> bool {
+    #[cfg(test)]
+    if TEST_FP16_RTZ.get() {
+        return true;
+    }
+    match FP16_RTZ_SET.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FP16_RTZ").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Sets [`fp16_rtz`] for every translation from now on, whatever the switch says.
+pub fn set_fp16_rtz(on: bool) {
+    FP16_RTZ_SET.store(1 + u8::from(on), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// `VICTORY_COUNT_UNMADE=1` with [`slot_remap`] (off by default; a counting run: one atomic add
@@ -402,6 +459,12 @@ pub const USER_E5_TARGETS: u32 = 0x108;
 /// [`USER_QUAD_MASK`] + 1: its bits from 32 up. Asked for by the quad-mask form of a pixel
 /// program ([`quad_mask`]), which writes its pixel's 16 bits as `SV_Coverage`.
 pub const USER_QUAD_MASK: u32 = 0x10c;
+/// `RootType::Other` code of a user-data dword the host sets at a draw: a bit per colour target
+/// (bit n: target n) that the console exports as FP16_ABGR, the driver's export variant for the
+/// title's format of that target (X-680; the table is the driver's, not the host format's: an
+/// R9G9B9E5 target held as 16-bit float is not one unless the console's is). 0: none. Asked for
+/// by pixel programs with colour exports only with [`fp16_rtz`] on.
+pub const USER_FP16_TARGETS: u32 = 0x10e;
 
 thread_local! {
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -434,6 +497,8 @@ const _: () = assert!(
         && USER_E5_TARGETS != USER_GROUP_BASE
         && USER_E5_TARGETS != USER_DISPATCH_THREADS_X
         && USER_E5_TARGETS != USER_VIEW_BIAS
+        && USER_FP16_TARGETS != USER_QUAD_MASK + 1
+        && USER_FP16_TARGETS != USER_ROOT_MARK + 1
 );
 
 thread_local! {
@@ -486,6 +551,12 @@ mod host_word_tests {
             USER_ROOT_ADDRESS + 1,
             USER_DISPATCH_THREADS_X,
             USER_GROUP_BASE,
+            USER_E5_TARGETS,
+            USER_ROOT_MARK,
+            USER_ROOT_MARK + 1,
+            USER_QUAD_MASK,
+            USER_QUAD_MASK + 1,
+            USER_FP16_TARGETS,
         ];
         let n = codes.len();
         codes.sort_unstable();
@@ -605,6 +676,11 @@ pub fn constants_raw() -> bool {
     #[cfg(test)]
     if let Some(on) = CONSTANTS_RAW_HERE.get() {
         return on;
+    }
+    match CONSTANTS_RAW_SET.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
@@ -785,7 +861,8 @@ impl Shader {
             return g;
         }
         let arr = self.m.array(self.lds_dwords, self.t.i32);
-        let g = self.m.global("lds", arr, 3);
+        // (lane G) a geometry program's LDS is the thread's own (`crate::legacy_gs`)
+        let g = if self.geometry.is_some() { self.m.private_global("lds", arr) } else { self.m.global("lds", arr, 3) };
         self.lds = Some(g);
         g
     }

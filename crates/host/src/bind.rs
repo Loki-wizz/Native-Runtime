@@ -1221,7 +1221,24 @@ const FILE_OVERRIDES: &[(&str, fn() -> usize)] = &[
     ("RemoveDirectoryW", || remove_directory_w as *const () as usize),
     ("SetFileAttributesW", || set_file_attributes_w as *const () as usize),
     ("MoveFileExW", || move_file_ex_w as *const () as usize),
+    ("_wstat64", || wstat64 as *const () as usize),
 ];
+#[link(name = "ucrtbase", kind = "raw-dylib")]
+extern "C" {
+    fn _wstat64(p: *const u16, st: *mut c_void) -> i32;
+}
+static STATS: crate::Counter = crate::Counter::new("host: _wstat64 calls (the path translated like the Win32 file calls)");
+// The C runtime's stat, which the game calls with console paths (G:) before it starts its saves:
+// passed to Windows untranslated it never finds the file.
+unsafe extern "C" fn wstat64(p: *const u16, st: *mut c_void) -> i32 {
+    let (pc, _) = pc_path(p);
+    let r = _wstat64(arg(p, &pc), st);
+    if STATS.hit() <= 8 {
+        log!("host: _wstat64 {} -> {} (asked as {})", String::from_utf16_lossy(&pc[..pc.len().saturating_sub(1)]), if r == 0 { "found" } else { "not found" }, if p.is_null() { String::new() } else { wide(p) });
+    }
+    file_log("_wstat64", &pc, r == 0);
+    r
+}
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" {
     fn CreateFileW(p: *const u16, access: u32, share: u32, sa: usize, disp: u32, flags: u32, tmpl: isize) -> isize;

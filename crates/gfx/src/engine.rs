@@ -24,6 +24,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 static ENGINE_PIPELINES: host::Counter = host::Counter::new("gfx: pipelines made from engine programs (VICTORY_SHADERS=engine)");
 static ENGINE_MISSING: host::Counter = host::Counter::new("gfx: containers with no engine program in the cache (each once; its pipelines are skipped)");
 static BIND_REFUSED: host::Counter = host::Counter::new("gfx: engine programs whose binding (.bind) gfx refuses (named in the log)");
+static PAIRS_USED: host::Counter = host::Counter::new("gfx: mesh pipelines made with lane G's mesh-pixel pairs");
+static PACKED_PAIRED: host::Counter = host::Counter::new("gfx: pipelines refused: a packed mesh program drawn with a pixel program (lane G: none expected)");
 static MESH_FORM: host::Counter = host::Counter::new("gfx: pipelines skipped: an engine program whose form is not its place's (vertex, mesh, pixel)");
 static OVERRIDES_USED: host::Counter = host::Counter::new("gfx: engine programs taken from the override folder");
 
@@ -93,6 +95,12 @@ pub(crate) enum UserKind {
     /// The title address of the buffer view at byte `in_param` x 4 of the parameter's table
     /// (the engine's view address, 0x101 low dword, 0x102 the bits from 32 up).
     ViewAddress { high: bool },
+    /// The list's screen-door mask (slot 142; the engine's quad mask, 0x10c low dword, 0x10d
+    /// high), read by the fade form of a pixel program.
+    QuadMask { high: bool },
+    /// The colour targets the console exports as FP16_ABGR, bit n for target n (the engine's
+    /// 0x10e, lane D's X-680 round-toward-zero).
+    Fp16Targets,
 }
 
 /// A program's `.bind`.
@@ -132,6 +140,9 @@ pub(crate) fn parse(text: &str) -> Result<Bind, String> {
                     Some("Other(263)") => UserKind::GroupBase,
                     Some("Other(257)") => UserKind::ViewAddress { high: false },
                     Some("Other(258)") => UserKind::ViewAddress { high: true },
+                    Some("Other(268)") => UserKind::QuadMask { high: false },
+                    Some("Other(269)") => UserKind::QuadMask { high: true },
+                    Some("Other(270)") => UserKind::Fp16Targets,
                     // ponytail: 0x100, the host's copies of title memory by address (the ray
                     // tracing structure builder's programs: a directory at t254 and copies in the
                     // heap): not made; those pipelines are refused by name.
@@ -192,6 +203,13 @@ pub(crate) fn program(container: &[u8]) -> Result<Program, String> {
         }
         None => (std::fs::read(dir.join(format!("{key}.dxil"))).ok().map(Into::into), cached_bind()),
     };
+    // Not in the offline cache: translated here, on a pipeline worker, and written into it.
+    let (dxil, bind) = match (dxil, bind) {
+        (None, _) | (_, None) if crate::later::on_worker() && translate_here(container, &key) => {
+            (std::fs::read(dir.join(format!("{key}.dxil"))).ok().map(Into::into), cached_bind())
+        }
+        x => x,
+    };
     let p = match (dxil, bind) {
         (Some(dxil), Some(b)) => match parse(&String::from_utf8_lossy(&b)) {
             Ok(bind) => Ok(Program { dxil, bind: Arc::new(bind), key: key.clone() }),
@@ -203,11 +221,179 @@ pub(crate) fn program(container: &[u8]) -> Result<Program, String> {
         },
         _ => {
             ENGINE_MISSING.hit();
+            // Its bytes for the next offline build (lane D): run/native-extra/containers/<digest>.dxbc,
+            // outside the repository (game bytes).
+            let d = host::paths::cache_dir().with_file_name("native-extra").join("containers");
+            let written = std::fs::create_dir_all(&d).is_ok() && std::fs::write(d.join(format!("{key}.dxbc")), container).is_ok();
+            host::log!("gfx: container {key} ({} bytes, profile {profile:?}, pipeline {}) has no engine program; its bytes written for the offline build: {written}", container.len(), crate::programs::last_number());
             Err(format!("no engine program for container {key}"))
         }
     };
     C.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, p.clone());
     p
+}
+
+static TRANSLATED_HERE: host::Counter = host::Counter::new("gfx: programs translated at run time: not in the offline cache (0 after one run)");
+static TRANSLATE_REFUSED: host::Counter = host::Counter::new("gfx: programs the conversion engine refused at run time (named in the log)");
+
+/// A container the offline cache lacks, translated with the cache's own settings (its marker) by
+/// the conversion engine and its files written into the cache, its list lines appended: the next
+/// run finds it there. `VICTORY_TRANSLATE_MISSES=0`: not translated.
+fn translate_here(container: &[u8], key: &str) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_TRANSLATE_MISSES").as_deref() != Ok("0")) {
+        return false;
+    }
+    static MARKER: OnceLock<String> = OnceLock::new();
+    let marker = MARKER.get_or_init(|| std::fs::read_to_string(dir().join("index.tsv")).ok().and_then(|t| t.lines().next().map(str::to_string)).unwrap_or_default());
+    let t = std::time::Instant::now();
+    match xlate::cache_files(container, marker) {
+        Ok(files) => {
+            static LISTS: Mutex<()> = Mutex::new(());
+            let d = dir();
+            for (path, bytes) in &files {
+                let to = d.join(path);
+                if path.ends_with(".tsv") {
+                    let _g = LISTS.lock().unwrap();
+                    use std::io::Write;
+                    let _ = std::fs::OpenOptions::new().append(true).create(true).open(&to).and_then(|mut f| f.write_all(bytes));
+                } else {
+                    let _ = to.parent().map(std::fs::create_dir_all);
+                    let _ = std::fs::write(&to, bytes);
+                }
+            }
+            TRANSLATED_HERE.hit();
+            host::log!("gfx: container {key} translated at run time ({} files, {:.0} ms): written into the cache", files.len(), t.elapsed().as_secs_f64() * 1000.0);
+            true
+        }
+        Err(e) => {
+            TRANSLATE_REFUSED.hit();
+            host::log!("gfx: container {key}: the conversion engine refuses it at run time: {e}");
+            false
+        }
+    }
+}
+
+/// A program from the files `<base>.dxil` and `<base>.bind` (None: not there), cached by base.
+fn files(base: std::path::PathBuf, key: &str) -> Option<Result<Program, String>> {
+    static C: Mutex<Option<HashMap<std::path::PathBuf, Option<Result<Program, String>>>>> = Mutex::new(None);
+    if let Some(p) = C.lock().unwrap().get_or_insert_with(HashMap::new).get(&base) {
+        return p.clone();
+    }
+    let with = |ext: &str| std::fs::read(format!("{}.{ext}", base.display())).ok();
+    let p = with("dxil").zip(with("bind")).map(|(dxil, b)| {
+        parse(&String::from_utf8_lossy(&b)).map(|bind| Program { dxil: dxil.into(), bind: Arc::new(bind), key: key.to_string() }).map_err(|e| {
+            host::log!("gfx: engine program {}: {e}", base.display());
+            BIND_REFUSED.hit();
+            format!("engine program {}: its binding refused: {e}", base.display())
+        })
+    });
+    C.lock().unwrap().get_or_insert_with(HashMap::new).insert(base, p.clone());
+    p
+}
+
+/// Lane G's mesh-pixel pairs (index result `pairs N`): mesh program `m` for pixel program `p`,
+/// and the pixel program that replaces `p` for that pipeline alone, if there is one.
+fn pair(m: &str, p: &str) -> Option<(Result<Program, String>, Option<Result<Program, String>>)> {
+    let base = dir().join("meshpairs");
+    let ms = files(base.join(format!("{m}.{p}.ms")), m)?;
+    Some((ms, files(base.join(format!("{m}.{p}.ps")), p)))
+}
+
+/// The index's result column by key (`ok`, `pairs N`, `packed`, ...).
+fn result(key: &str) -> Option<String> {
+    static R: OnceLock<HashMap<String, String>> = OnceLock::new();
+    R.get_or_init(|| {
+        std::fs::read_to_string(dir().join("index.tsv")).unwrap_or_default().lines().skip(2).filter_map(|l| {
+            let c: Vec<&str> = l.split('\t').collect();
+            (c.len() >= 7).then(|| (c[0].to_string(), c[6].to_string()))
+        }).collect()
+    }).get(key).cloned()
+}
+
+/// A pipeline's fade form (lane D's quad-mask pixel programs, `<key>.qm`): the stream with the
+/// fade program and its root signature in place, made into a pipeline at the first faded draw.
+pub(crate) struct Fade {
+    stream: Vec<u8>,
+    _keep: Vec<Arc<[u8]>>,
+    _names: Vec<std::ffi::CString>,
+    _elements: Vec<u8>,
+    pub root: ID3D12RootSignature,
+    pub layout: Arc<Layout>,
+    made: OnceLock<Option<ID3D12PipelineState>>,
+    queued: std::sync::atomic::AtomicBool,
+}
+unsafe impl Send for Fade {}
+unsafe impl Sync for Fade {}
+
+/// What `stream` gives for a pipeline whose pixel program has a fade form.
+pub(crate) type FadePlan = (ID3D12RootSignature, Arc<Layout>, Arc<[u8]>);
+
+static FADE_FORMS: host::Counter = host::Counter::new("gfx: fade forms of pipelines made (at their first faded draw)");
+static FADE_REFUSED: host::Counter = host::Counter::new("gfx: fade forms of pipelines Direct3D 12 refused (those faded draws drawn solid)");
+
+impl Fade {
+    /// From the made pipeline's final stream (X-160 offsets): a copy with the fade program and
+    /// root, and the input layout copied out of the game's memory (it may not outlive the call).
+    pub(crate) fn new(s: &[u8], keep: &[Arc<[u8]>], plan: FadePlan) -> Fade {
+        let (root, layout, dxil) = plan;
+        let mut stream = s.to_vec();
+        stream[8..16].copy_from_slice(&(root.as_raw() as u64).to_le_bytes());
+        stream[0x30..0x38].copy_from_slice(&(dxil.as_ptr() as u64).to_le_bytes());
+        stream[0x38..0x40].copy_from_slice(&(dxil.len() as u64).to_le_bytes());
+        let w = |o: usize| u64::from_le_bytes(stream[o..o + 8].try_into().unwrap()) as usize;
+        let (p, n) = (w(0x268), u32::from_le_bytes(stream[0x270..0x274].try_into().unwrap()) as usize);
+        let mut elements = if p == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(p as *const u8, n * 32) }.to_vec() };
+        let names: Vec<std::ffi::CString> = (0..elements.len() / 32).map(|i| {
+            let at = u64::from_le_bytes(elements[i * 32..i * 32 + 8].try_into().unwrap()) as *const std::ffi::c_char;
+            if at.is_null() { std::ffi::CString::default() } else { unsafe { std::ffi::CStr::from_ptr(at) }.to_owned() }
+        }).collect();
+        for (i, nm) in names.iter().enumerate() {
+            elements[i * 32..i * 32 + 8].copy_from_slice(&(nm.as_ptr() as u64).to_le_bytes());
+        }
+        if p != 0 {
+            stream[0x268..0x270].copy_from_slice(&(elements.as_ptr() as u64).to_le_bytes());
+        }
+        let mut keep = keep.to_vec();
+        keep.push(dxil);
+        Fade { stream, _keep: keep, _names: names, _elements: elements, root, layout, made: OnceLock::new(), queued: Default::default() }
+    }
+    /// The fade pipeline, made at the first ask (None: refused, counted; or, with pipelines made
+    /// on workers, not made yet: it is queued at the first ask).
+    pub(crate) fn pipeline(self: &Arc<Self>) -> Option<&ID3D12PipelineState> {
+        if let Some(p) = self.made.get() {
+            return p.as_ref();
+        }
+        if crate::later::on() {
+            if !self.queued.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let f = self.clone();
+                crate::later::push(Arc::as_ptr(self) as usize, Box::new(move || {
+                    f.make();
+                }));
+            }
+            crate::later::urge(Arc::as_ptr(self) as usize);
+            return None;
+        }
+        self.make()
+    }
+    fn make(&self) -> Option<&ID3D12PipelineState> {
+        self.made.get_or_init(|| {
+            let dev2: ID3D12Device2 = crate::device()?.cast().ok()?;
+            let mut s = self.stream.clone();
+            match crate::errors_expected(|| crate::pipelib::graphics(&mut s, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })) {
+                Ok(p) => {
+                    FADE_FORMS.hit();
+                    Some(p)
+                }
+                Err(e) => {
+                    if FADE_REFUSED.hit() <= 4 {
+                        host::log!("gfx: a fade form refused: {e} ({})", crate::last_debug_error());
+                    }
+                    None
+                }
+            }
+        }).as_ref()
+    }
 }
 
 /// Where a pipeline's root arguments go in its engine root signature.
@@ -306,10 +492,34 @@ pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBIL
 /// A pipeline from engine programs: the stream with each stage's engine DXIL and the engine root
 /// signature in place (X-160 offsets), the rect geometry program for a rect pipeline. Err names
 /// why there is none (counted).
-pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'static str, &[u8])], keep: &mut Vec<Arc<[u8]>>) -> Result<(ID3D12RootSignature, Arc<Layout>), String> {
+pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'static str, &[u8])], keep: &mut Vec<Arc<[u8]>>) -> Result<(ID3D12RootSignature, Arc<Layout>, Option<FadePlan>), String> {
     let mut progs = Vec::new();
+    let pixel = stages.iter().find(|x| x.0 == 0x28).and_then(|x| shader::overrides::digest(x.2));
+    let mut pair_ps = None;
     for &(off, stage, c) in stages {
-        let p = program(c).map_err(|e| format!("{stage}: {e}"))?;
+        let key = shader::overrides::digest(c);
+        let p = match program(c) {
+            Ok(p) => {
+                // Lane G: a mesh program packed for no pixel program (none in the store draws it).
+                if off == 0x10 && pixel.is_some() && key.as_deref().and_then(result).as_deref() == Some("packed") {
+                    PACKED_PAIRED.hit();
+                    return Err(format!("{stage}: mesh program {} is packed (lane G: no pixel program draws it), here with pixel program {}: a miss to report", key.clone().unwrap_or_default(), pixel.clone().unwrap_or_default()));
+                }
+                p
+            }
+            // A mesh program with no program of its own: lane G's pair for this pixel program.
+            Err(e) => match (off == 0x10, key.as_deref(), pixel.as_deref()) {
+                (true, Some(m), Some(px)) => match pair(m, px) {
+                    Some((ms, ps)) => {
+                        PAIRS_USED.hit();
+                        pair_ps = ps;
+                        ms.map_err(|e| format!("{stage}: {e}"))?
+                    }
+                    None => return Err(format!("{stage}: {e} (and no mesh pair with pixel program {px})")),
+                },
+                _ => return Err(format!("{stage}: {e}")),
+            },
+        };
         // The program's form must be its place's: a vertex one at a vertex subobject (1), a mesh
         // one at a mesh subobject (the console's 0x18, the PC's 0x19), pixel at the pixel place.
         let number = u32::from_le_bytes(s[off..off + 4].try_into().unwrap());
@@ -317,6 +527,8 @@ pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'stati
             "Vs" => off == 0x10 && number == 1,
             "Ms" => off == 0x10 && matches!(number, 0x18 | 0x19),
             "Ps" => off == 0x28,
+            // Lane G's legacy geometry programs (0535c90): the title's vertex program feeds them.
+            "Gs" => off == 0x70,
             _ => false,
         };
         if !fits {
@@ -324,6 +536,13 @@ pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'stati
             return Err(format!("{stage}: an engine program in {} form at a place of subobject {number:#x}", p.bind.stage));
         }
         progs.push((off, stage, p));
+    }
+    let paired = pair_ps.is_some();
+    if let Some(ps) = pair_ps {
+        let ps = ps.map_err(|e| format!("PS: {e}"))?;
+        if let Some(x) = progs.iter_mut().find(|x| x.0 == 0x28) {
+            x.2 = ps;
+        }
     }
     // The stage by its subobject number at its place (the console's: a mesh pipeline puts its
     // mesh program at the vertex place as 0x18 and its amplification program at the hull place
@@ -339,6 +558,13 @@ pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'stati
     };
     let binds: Vec<(D3D12_SHADER_VISIBILITY, &Bind)> = progs.iter().map(|(off, _, p)| (vis(*off), &*p.bind)).collect();
     let (root, layout) = root_signature(dev, &binds)?;
+    // Lane D's fade form of the pixel program (`<key>.qm`), with its own root signature: made
+    // into a pipeline at the first draw with a screen-door mask. A pair's own pixel program has
+    // none.
+    let fade = progs.iter().find(|x| x.0 == 0x28).filter(|_| !paired).and_then(|(_, _, p)| files(dir().join("dxil").join(format!("{}.qm", p.key)), &p.key)).and_then(|q| q.ok()).and_then(|q| {
+        let binds: Vec<(D3D12_SHADER_VISIBILITY, &Bind)> = progs.iter().map(|(off, _, p)| (vis(*off), if *off == 0x28 { &*q.bind } else { &*p.bind })).collect();
+        root_signature(dev, &binds).ok().map(|(r, l)| (r, l, q.dxil.clone()))
+    });
     for (off, _, p) in &progs {
         s[off + 8..off + 16].copy_from_slice(&(p.dxil.as_ptr() as u64).to_le_bytes());
         s[off + 16..off + 24].copy_from_slice(&(p.dxil.len() as u64).to_le_bytes());
@@ -346,7 +572,7 @@ pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'stati
     }
     s[8..16].copy_from_slice(&(root.as_raw() as u64).to_le_bytes());
     ENGINE_PIPELINES.hit();
-    Ok((root, layout))
+    Ok((root, layout, fade))
 }
 
 static ENGINE_COMPUTE: host::Counter = host::Counter::new("gfx: compute pipelines made from engine programs (VICTORY_SHADERS=engine)");
@@ -381,6 +607,8 @@ mod tests {
         let u = super::parse("user\t5\t0\tOther(263)\t0\nuser\t6\t1\tOther(258)\t8\n").unwrap();
         assert_eq!((u.user[0].kind, u.user[1].kind, u.user[1].in_param), (super::UserKind::GroupBase, super::UserKind::ViewAddress { high: true }, 8));
         assert!(super::parse("user\t5\t0\tOther(256)\t0\n").is_err(), "memory by address is refused by name");
+        let q = super::parse("user\t9\t0\tOther(268)\t0\nuser\t10\t0\tOther(269)\t0\n").unwrap();
+        assert_eq!((q.user[0].kind, q.user[1].kind), (super::UserKind::QuadMask { high: false }, super::UserKind::QuadMask { high: true }));
         assert_eq!(b.samplers[0].1.MaxLOD, 12.0);
         assert!(super::parse("root_view\t0\t1\t2\t3\t4\n").is_err(), "an item gfx cannot bind is named");
     }
@@ -401,6 +629,8 @@ pub(crate) struct ListState {
     root: usize,
     /// The dispatch part's first group in x (UserKind::GroupBase).
     pub group_base: u32,
+    /// The draw's screen-door mask (UserKind::QuadMask; all ones: none).
+    pub quad_mask: u64,
 }
 
 impl ListState {
@@ -463,6 +693,10 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
                 UserKind::Table => table().map_or(0, table_value),
                 UserKind::Constants => st.consts.get(&(u.param as u32)).and_then(|c| c.get(u.in_param as usize)).copied().unwrap_or(0),
                 UserKind::GroupBase => st.group_base,
+                UserKind::QuadMask { high } => if high { (st.quad_mask >> 32) as u32 } else { st.quad_mask as u32 },
+                // ponytail: 0 (every target exported as the PC rounds, today's picture) until lane
+                // X's console format -> export variant table names the FP16 ones.
+                UserKind::Fp16Targets => 0,
                 UserKind::ViewAddress { high } => {
                     let a = table().map_or(0, |h| crate::views::address(h as usize + u.in_param as usize * 4));
                     if high { (a >> 32) as u32 } else { a as u32 }
