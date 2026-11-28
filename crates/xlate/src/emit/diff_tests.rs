@@ -712,6 +712,33 @@ fn user_data(s: &HostShader, k: &[u32; 4]) -> Vec<u32> {
     data
 }
 
+/// `VICTORY_GS_TRIPLE` = three container paths, `vertex;geometry;pixel` (a title's own legacy
+/// geometry pipeline, none of it in this repository): each translates and validates, and the
+/// three make one pipeline on WARP (the runtime checks each stage's inputs against the outputs
+/// before it). Ignored by default (it needs the title's files).
+#[test]
+#[ignore]
+fn a_title_geometry_pipeline_links_on_warp() {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_SHADER_VISIBILITY_GEOMETRY, D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_VERTEX};
+    let Ok(paths) = std::env::var("VICTORY_GS_TRIPLE") else {
+        eprintln!("no VICTORY_GS_TRIPLE; skipped");
+        return;
+    };
+    let stages: Vec<HostShader> = paths.split(';').map(|p| translate(&std::fs::read(p).unwrap()).unwrap()).collect();
+    let [vs, gs, ps] = &stages[..] else { panic!("three paths") };
+    assert_eq!([vs.stage, gs.stage, ps.stage], [crate::HwStage::Vs, crate::HwStage::Gs, crate::HwStage::Ps]);
+    let mut v = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()).unwrap();
+    for s in [vs, gs, ps] {
+        v.validate(&mut s.dxil.clone()).unwrap();
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(true).expect("a WARP device");
+    let root = host
+        .root_signature_for(&[(vs, D3D12_SHADER_VISIBILITY_VERTEX), (gs, D3D12_SHADER_VISIBILITY_GEOMETRY), (ps, D3D12_SHADER_VISIBILITY_PIXEL)])
+        .unwrap();
+    host.pipeline_with_gs(&root, &vs.dxil, Some(&gs.dxil), &ps.dxil).expect("the pipeline");
+}
+
 /// A geometry shader of our own (`gs`: two triangles of each one drawn, a cut between them, a
 /// flat id from the primitive id, per-vertex colours), compiled by the kit to the console's
 /// legacy form (the hardware GS stage: its inputs and outputs in the LDS rings, `s_sendmsg`
