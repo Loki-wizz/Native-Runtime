@@ -45,6 +45,8 @@ static PAGED: host::Counter = host::Counter::new("gfx: title-memory pages named 
 static NO_HOME: host::Counter = host::Counter::new("gfx: title-memory pages a program asked for with no buffer home holding all 64 KiB (left out: it reads zeros)");
 static NOT_WRITABLE: host::Counter = host::Counter::new("gfx: title-memory pages whose home takes no unordered access (left out: it reads zeros)");
 static SINK: host::Counter = host::Counter::new("gfx: title-memory fault sink words found set (a page the directory lacked, its number lost)");
+static FAULT_FRAMES: host::Counter = host::Counter::new("gfx: frames whose title-memory faults named pages (the programs read zeros there that frame)");
+static UNSERVED_LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// A buffer in a heap the processor maps and the card reads and writes (system memory).
 fn buffer(dev: &ID3D12Device, bytes: u64, uav: bool) -> Option<(ID3D12Resource, usize, u64)> {
@@ -91,40 +93,56 @@ pub(crate) fn bind() -> Option<(u64, u64, u32)> {
     Some((d.dir_va, d.faults_va, d.count.load(Relaxed)))
 }
 
-/// The pages the programs found missing: named from mem's homes, the words cleared.
+/// The pages the programs found missing: named from mem's homes, the words cleared. Lane H's
+/// notes (xlate `memory_use`): slot p in 1..4095 holds the page at dword p, (program tag << 2 |
+/// what) at p + 4096 (what: 1 a ray structure node, 2 data at a computed address, 3 a spilled
+/// program's root view) and the instruction's byte offset at p + 8192. Plain stores: the last
+/// writer of a slot wins, so the page is taken from the slot, not from its index.
 // ponytail: read while the card may still write (hints: a page seen late is named a frame later).
 fn read_faults(d: &Dir) {
-    let f = unsafe { std::slice::from_raw_parts_mut(d.faults_ptr as *mut u32, 4096) };
+    let f = unsafe { std::slice::from_raw_parts_mut(d.faults_ptr as *mut u32, 12288) };
     if f[0] != 0 {
         SINK.hit();
         f[0] = 0;
     }
-    for w in f[1..].iter_mut() {
-        if *w != 0 {
-            page_in(d, *w as u64);
-            *w = 0;
+    let mut any = false;
+    for p in 1..4096 {
+        let (page, note, site) = (f[p], f[p + 4096], f[p + 8192]);
+        if page == 0 {
+            continue;
         }
+        any = true;
+        if let Err(why) = page_in(d, page as u64) {
+            if UNSERVED_LINES.fetch_add(1, Relaxed) < 16 {
+                host::log!("gfx: title-memory page {page:#x} ({why}) asked by pipeline {} ({}) at byte {site:#x} of its program", note >> 2, ["?", "a ray structure node", "data at a computed address", "a spilled program's root view"][(note & 3) as usize]);
+            }
+        }
+    }
+    f[1..].fill(0);
+    if any {
+        FAULT_FRAMES.hit();
     }
 }
 
-fn page_in(d: &Dir, page: u64) {
+/// A page named in the directory, or why not.
+fn page_in(d: &Dir, page: u64) -> Result<(), &'static str> {
     if page as usize >= PAGES - 1 {
-        return;
+        return Err("past the directory");
     }
     let Some(h) = mem::home_covering(page << 16, 1 << 16, mem::Access::Write) else {
         NO_HOME.hit();
-        return;
+        return Err("no buffer home holds all of it");
     };
     let rd = unsafe { h.resource.GetDesc() };
     if rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || rd.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
         NOT_WRITABLE.hit();
-        return;
+        return Err("its home takes no unordered access");
     }
     // A view holds at most 4 GiB: one per 4 GiB window of its home, the page's bytes inside it.
     let window = h.offset >> 32;
     if (h.offset & 0xffff_ffff) + (1 << 16) > 1 << 32 {
         NO_HOME.hit();
-        return;
+        return Err("across a 4 GiB window of its home");
     }
     let key = (windows::core::Interface::as_raw(&h.resource) as usize, window);
     let n = {
@@ -134,12 +152,12 @@ fn page_in(d: &Dir, page: u64) {
             None => {
                 let n = d.count.load(Relaxed) + 1;
                 if n > VIEWS {
-                    return;
+                    return Err("past the directory's views");
                 }
-                let (Some(dev), Some(views)) = (crate::device(), crate::views::get()) else { return };
+                let (Some(dev), Some(views)) = (crate::device(), crate::views::get()) else { return Err("no device") };
                 let first = window << 32;
                 let bytes = (rd.Width - first).min(1 << 32);
-                let Some(hs) = views.own_uav(&dev, Some((&h.resource, first / 4, (bytes / 4) as u32))) else { return };
+                let Some(hs) = views.own_uav(&dev, Some((&h.resource, first / 4, (bytes / 4) as u32))) else { return Err("its view could not be made") };
                 crate::engine::slot_mapped((BASE + n) as usize, hs);
                 d.held.lock().unwrap().push(h.resource.clone());
                 v.insert(key, n);
@@ -151,6 +169,7 @@ fn page_in(d: &Dir, page: u64) {
     let e = unsafe { (d.dir_ptr as *mut [u32; 2]).add(page as usize) };
     unsafe { *e = [n, (h.offset & 0xffff_ffff) as u32] };
     PAGED.hit();
+    Ok(())
 }
 
 #[cfg(test)]
