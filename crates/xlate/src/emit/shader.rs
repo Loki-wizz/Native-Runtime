@@ -361,6 +361,10 @@ pub const MESH_TWIN_UAV: u8 = 245;
 /// byte offset into a raw view made from a title descriptor adds it ([`Shader::raw_rem`]).
 pub const SLOT_REMAINDERS: u8 = 244;
 
+/// (lane G) The root UAV a thread stopped by its step budget counts itself in (dword 0), with
+/// `VICTORY_STEP_BUDGET_COUNT=1` only ([`super::step_budget_count`]).
+pub const SLOT_STEP_BUDGET: u8 = 243;
+
 /// Whether raw views of title descriptors add their [`SLOT_REMAINDERS`] remainder: always,
 /// but in this crate's unit tests where one asks for it.
 pub fn remainders() -> bool {
@@ -1334,6 +1338,26 @@ impl Shader {
             self.mesh = None;
             self.outputs.clear();
             self.prims.clear();
+        }
+        // (lane G) The thread's step budget over every loop (`super::step_budget`).
+        let budget = super::step_budget(self.threads.is_some() && self.mesh.is_none() && !self.pixel);
+        if budget != 0
+            && let Some((stop, edges)) = self.m.step_budget(budget)
+        {
+            // (a load, an add, a store and a compare a back edge; the counter set at the entry)
+            super::lower::cost_budget(edges, 4 * edges + 1);
+            let void = self.t.void;
+            if self.pixel {
+                let t = self.m.bool(true);
+                self.op(stop, "discard", Attr::NoUnwind, void, 82, &[t]);
+            }
+            if super::step_budget_count() {
+                let i32t = self.t.i32;
+                let sink = self.root_uav_handle(SLOT_STEP_BUDGET);
+                let (zero, one, iu) = (self.m.i32(0), self.m.i32(1), self.m.undef(i32t));
+                // atomicBinOp: Add (0) at byte 0.
+                self.op(stop, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[sink, zero, zero, iu, iu, one]);
+            }
         }
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a

@@ -619,9 +619,50 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
+    out.extend_from_slice(&step_budget(false).to_le_bytes());
+    out.extend_from_slice(&step_budget(true).to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
     out
+}
+
+/// (lane G) The steps (loop back edges taken, all loops together) after which a thread of a
+/// translated program stops: no program can hang the card on data it was not meant to see, a
+/// loop's own cap ([`loop_limit`], per loop entry) being multiplied by every loop around it.
+/// `VICTORY_STEP_BUDGET` (decimal or `0x` hex; `0` none) sets it for every stage; unset, 2^20
+/// for compute programs and 2^16 for the others, far above any loop the title runs to its end
+/// under the per-loop caps (128 pixel, 256 vertex and mesh, 4,096 compute). A thread stopped
+/// returns (a pixel discarded first). Part of the translation: the shader cache keys on it.
+pub fn step_budget(compute: bool) -> u32 {
+    #[cfg(test)]
+    if let Some(n) = TEST_STEP_BUDGET.get() {
+        return n;
+    }
+    static SET: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        std::env::var("VICTORY_STEP_BUDGET").ok().and_then(|v| {
+            let v = v.trim();
+            match v.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => v.parse().ok(),
+            }
+        })
+    });
+    set.unwrap_or(if compute { 1 << 20 } else { 1 << 16 })
+}
+
+/// (lane G) `VICTORY_STEP_BUDGET_COUNT=1`: a thread [`step_budget`] stops adds 1 to dword 0 of
+/// the root UAV `u<SLOT_STEP_BUDGET>`, which the host binds per pipeline and reads back (a run
+/// says which pipelines a budget stopped). Off until gfx binds it: without that bind the view
+/// would be taken for one of the title's. Part of the translation.
+pub fn step_budget_count() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STEP_BUDGET_COUNT").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// [`step_budget`] in tests.
+    pub(crate) static TEST_STEP_BUDGET: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or

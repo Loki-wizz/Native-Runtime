@@ -934,6 +934,17 @@ pub(crate) fn cost_after(left: usize) {
     cost("(after clean-up)", left);
 }
 
+/// (lane G) What the step budget made ([`super::step_budget`]): its back edges, its instructions.
+pub(crate) fn cost_budget(edges: usize, made: usize) {
+    COST.with_borrow_mut(|c| {
+        if let Some(c) = c {
+            let e = c.entry("(step budget: back edges)".to_string()).or_default();
+            e.0 += edges;
+            e.1 += made;
+        }
+    });
+}
+
 fn cost(what: &str, made: usize) {
     COST.with_borrow_mut(|c| {
         if let Some(c) = c {
