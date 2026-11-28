@@ -16,9 +16,13 @@ use std::collections::{BTreeMap, HashMap};
 const SIZE: usize = 1 << 16;
 const TEX: u64 = 1024;
 
-fn pattern(n: usize, bytes: usize) -> Vec<u8> {
-    // A 61-dword cycle, repeated (images are large).
-    let cycle: Vec<u8> = (0..61).flat_map(|k| (((n * 64 + k) as f32 * 0.25 + 1.0) * 1.1).fract().to_bits().to_le_bytes()).collect();
+/// Buffer contents: a 61-dword cycle, repeated (images are large). Floats in [0, 1), or with
+/// `ints` small integers (1 to 61): programs that take heap indices or offsets from their
+/// buffers read those as integers.
+fn pattern(n: usize, bytes: usize, ints: bool) -> Vec<u8> {
+    let cycle: Vec<u8> = (0..61u32)
+        .flat_map(|k| if ints { 1 + (k * 37 + n as u32 * 11) % 61 } else { (((n as u32 * 64 + k) as f32 * 0.25 + 1.0) * 1.1).fract().to_bits() }.to_le_bytes())
+        .collect();
     cycle.iter().copied().cycle().take(bytes / 4 * 4).collect()
 }
 
@@ -55,7 +59,7 @@ fn blob(p: &shader::store::Program) -> Option<(u32, u32)> {
 }
 
 /// The console side's user registers and memory.
-fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize) -> Result<(Vec<u32>, Memory), String> {
+fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, ints: bool) -> Result<(Vec<u32>, Memory), String> {
     let mut mem = Memory::default();
     let mut user = vec![0u32; n_user];
     let set = |user: &mut Vec<u32>, r: usize, v: u32| -> Result<(), String> {
@@ -86,7 +90,7 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize) ->
             let off: u32 = rs.params[..k].iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 }).sum();
             let n = bufs;
             bufs += 1;
-            mem.map(at(n), if matches!(x, Param::Uav { .. }) { vec![0; SIZE] } else { pattern(n, SIZE) });
+            mem.map(at(n), if matches!(x, Param::Uav { .. }) { vec![0; SIZE] } else { pattern(n, SIZE, ints) });
             set(&mut user, base + off as usize, at(n) as u32)?;
             set(&mut user, base + off as usize + 1, (at(n) >> 32) as u32)?;
         }
@@ -102,13 +106,13 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize) ->
         let d: Vec<u32> = if b.dwords >= 8 {
             // A 2D image: T# base / 256, format 77 (32_32_32_32 float), TEX x TEX, dst_sel XYZW,
             // linear (as lane F's check).
-            mem.map(at(n), pattern(n, 16 * (TEX * TEX) as usize));
+            mem.map(at(n), pattern(n, 16 * (TEX * TEX) as usize, false));
             let (b8, m) = (at(n) >> 8, TEX - 1);
             let q0 = b8 | 77 << 52 | (m & 3) << 62;
             let q1 = m >> 2 | m << 14 | (4 | 5 << 3 | 6 << 6 | 7 << 9) << 32;
             vec![q0 as u32, (q0 >> 32) as u32, q1 as u32, (q1 >> 32) as u32, 0, 0, 0, 0]
         } else {
-            mem.map(at(n), if b.kind == 0x303 { vec![0; SIZE] } else { pattern(n, SIZE) });
+            mem.map(at(n), if b.kind == 0x303 { vec![0; SIZE] } else { pattern(n, SIZE, ints) });
             vec![at(n) as u32, (at(n) >> 32) as u32 & 0xffff, SIZE as u32, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 3 << 28]
         };
         for (k, x) in d.iter().enumerate() {
@@ -155,6 +159,7 @@ fn the_group_runner_executes_the_scene_sets_compute_programs() {
     }
     let envs = envs();
     let (mut ran, mut why): (Vec<String>, BTreeMap<String, Vec<String>>) = (vec![], BTreeMap::new());
+    let mut with_ints = 0usize;
     let only: Option<usize> = std::env::var("VICTORY_COMPUTE_LIMIT").ok().and_then(|v| v.parse().ok());
     // One program, told in full (its refusal and the user registers it was given).
     let one = std::env::var("VICTORY_COMPUTE_KEY").ok();
@@ -169,30 +174,47 @@ fn the_group_runner_executes_the_scene_sets_compute_programs() {
             Ok(c) => c,
             Err(e) => { no(format!("decode: {e:?}")); continue }
         };
-        let (user, mem) = match inputs(&p, env, (rsrc2 >> 1 & 31) as usize) {
-            Ok(x) => x,
-            Err(e) => { no(format!("inputs: {e}")); continue }
-        };
-        let waves = match group::compute_waves(rsrc2, lanes, nt, [0; 3], &user) {
-            Ok(w) => w,
-            Err(e) => { no(format!("launch: {e}")); continue }
-        };
         let lds = (rsrc2 >> 15 & 0x1ff) as usize * 512;
-        if one.is_some() {
-            eprintln!("{key}: wave {lanes}, rsrc2 {rsrc2:#x}, threads {nt:?}, lds {lds}, user {:x?}", user);
+        // Float buffers first; a stop at an address or offset read from the data, again with
+        // integer buffers.
+        let mut last = Err(String::new());
+        for ints in [false, true] {
+            let (user, mem) = match inputs(&p, env, (rsrc2 >> 1 & 31) as usize, ints) {
+                Ok(x) => x,
+                Err(e) => { last = Err(format!("inputs: {e}")); break }
+            };
+            let waves = match group::compute_waves(rsrc2, lanes, nt, [0; 3], &user) {
+                Ok(w) => w,
+                Err(e) => { last = Err(format!("launch: {e}")); break }
+            };
+            if one.is_some() {
+                eprintln!("{key}: wave {lanes}, rsrc2 {rsrc2:#x}, threads {nt:?}, lds {lds}, integer buffers {ints}, user {:x?}", user);
+            }
+            last = group::run_group(&code, waves, lds, mem, 2_000_000).map(|_| ints);
+            match &last {
+                Err(e) if ["unmapped memory", "past num_records", "outside the"].iter().any(|x| e.contains(x)) => {
+                    if one.is_some() {
+                        eprintln!("{key}: {e}");
+                    }
+                }
+                _ => break,
+            }
         }
-        match group::run_group(&code, waves, lds, mem, 2_000_000) {
-            Ok(_) => ran.push(key.clone()),
+        match last {
+            Ok(ints) => {
+                ran.push(key.clone());
+                with_ints += ints as usize;
+            }
             Err(e) => {
                 if one.is_some() {
                     eprintln!("{key}: {e}");
                 }
-                no(reason(&e))
+                no(if e.starts_with("inputs: ") || e.starts_with("launch: ") { e } else { reason(&e) })
             }
         }
     }
     let total = ran.len() + why.values().map(Vec::len).sum::<usize>();
-    eprintln!("compute: {} of {total} executed to their end", ran.len());
+    eprintln!("compute: {} of {total} executed to their end ({with_ints} of them with integer buffers)", ran.len());
     let mut v: Vec<_> = why.iter().collect();
     v.sort_by_key(|(_, k)| std::cmp::Reverse(k.len()));
     for (r, k) in v.iter().take(40) {
