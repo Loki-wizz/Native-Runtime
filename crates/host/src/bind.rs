@@ -258,7 +258,8 @@ impl Host {
         if let Some(path) = Self::is_game_dll(dll) {
             let (a, kind) = match self.map_dll(dll, &path) {
                 Ok(m) => match m.img.export(name) {
-                    Some(Ok(a)) => (a, Kind::Game),
+                    // The upscaler loader's entries (UPSCALER.md): listened, so the run shows them.
+                    Some(Ok(a)) => (if name.starts_with("ffx") { crate::listen::listen(&format!("{dll}!{name}"), 0, a) } else { a }, Kind::Game),
                     Some(Err(fwd)) => match fwd.split_once('.') {
                         Some((d, n)) => self.resolve(&norm(d), n),
                         None => (0, Kind::WindowsMissing),
@@ -1475,6 +1476,7 @@ mod tests {
     /// of ours whose parent does not exist (not found, nothing created).
     #[test]
     fn a_gathering_run_answers_an_unmapped_drive_not_found() {
+        let _l = crate::listen::serial();
         let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
         let text = |v: Vec<u16>| String::from_utf16_lossy(&v[..v.len() - 1]);
         std::env::set_var("VICTORY_UNWRITTEN", "continue");

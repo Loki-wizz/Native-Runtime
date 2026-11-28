@@ -163,7 +163,8 @@ fn a_d16_store_format_widens_its_halves() {
     // buffer_store_format_d16_xy v1, v0, s[0:3], 0 offen
     let words = [0b111000 << 26 | 133 << 18 | 1 << 12, 0 | 1 << 8 | 0 << 16 | 128 << 24, END];
     let code = program(&words, &["buffer_store_format_d16_xy", "s_endpgm"]);
-    let vs = [base as u32, (base >> 32) as u32, 4096, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 3 << 28];
+    // Format 64 (32_32_FLOAT).
+    let vs = [base as u32, (base >> 32) as u32, 4096, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 64 << 12 | 3 << 28];
     let mut w = compute_waves(4 << 1, 32, [32, 1, 1], [0; 3], &vs).unwrap().remove(0);
     for lane in 0..32 {
         w.v[0][lane] = 8 * lane as u32;
@@ -176,6 +177,24 @@ fn a_d16_store_format_widens_its_halves() {
         assert_eq!(f32::from_bits(g.mem.dword(base + 8 * lane).unwrap()), 1.0);
         assert_eq!(f32::from_bits(g.mem.dword(base + 8 * lane + 4).unwrap()), -2.0);
     }
+}
+
+/// A store-format into a one-component format (22, 32_FLOAT) writes X only (table 31, 8.1.4):
+/// buffer_store_format_xyzw at stride 4 leaves the next element alone.
+#[test]
+fn a_store_format_writes_only_the_formats_components() {
+    let base = 0x10_0000u64;
+    // buffer_store_format_xyzw v[1:4], v0, s[0:3], 0 offen
+    let words = [0b111000 << 26 | 7 << 18 | 1 << 12, 0 | 1 << 8 | 0 << 16 | 128 << 24, END];
+    let code = program(&words, &["buffer_store_format_xyzw", "s_endpgm"]);
+    let vs = [base as u32, (base >> 32) as u32, 4096, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 3 << 28];
+    let mut w = compute_waves(4 << 1, 32, [32, 1, 1], [0; 3], &vs).unwrap().remove(0);
+    w.set_mask(EXEC, 1);
+    (w.v[0][0], w.v[1][0], w.v[2][0], w.v[3][0], w.v[4][0]) = (0, 1, 2, 3, 4);
+    let mut mem = Memory::default();
+    mem.map(base, vec![0; 4096]);
+    let g = run_group(&code, vec![w], 0, mem, 10).unwrap();
+    assert_eq!((g.mem.dword(base).unwrap(), g.mem.dword(base + 4).unwrap()), (1, 0));
 }
 
 /// image_store, 3D with D16 data into a 16_16 float surface: each half copied to its texel's
@@ -231,4 +250,23 @@ fn the_mesh_launch_state() {
     assert_eq!((ws[1].s[3] >> 28, ws[1].s[3] >> 24 & 15, ws[0].s[3] >> 24 & 15), (2, 1, 0));
     assert_eq!((ws[0].s[2], ws[0].s[16], ws[1].v[5][63]), (0, 116, 384));
     assert_eq!(ws[0].exec(), u64::MAX);
+}
+
+/// An image store's components outside DMASK are written 0 (8.2.1 table 41).
+#[test]
+fn an_image_store_writes_zero_to_the_components_dmask_leaves_out() {
+    // image_store v4, v[0:1], s[0:3] dmask:0x1 dim:2D r128
+    let words = [0xf000_0000 | 8 << 18 | 1 << 15 | 0x1 << 8 | 1 << 3, 0 << 16 | 4 << 8 | 0, END];
+    let code = program(&words, &["image_store", "s_endpgm"]);
+    let base = 0x8000u64;
+    // T#: format 77 (32_32_32_32_FLOAT), 1 x 1.
+    let t = [(base >> 8) as u32, 77 << 20, 1 << 31, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 9 << 28];
+    let mut w = Wave::new(32);
+    w.s[..4].copy_from_slice(&t);
+    w.v[4][0] = 0x3f80_0000;
+    w.set_mask(EXEC, 1);
+    let mut mem = Memory::default();
+    mem.map(base, vec![0xee; 16]);
+    let g = run_group(&code, vec![w], 0, mem, 10).unwrap();
+    assert_eq!((0..4).map(|k| g.mem.dword(base + 4 * k).unwrap()).collect::<Vec<_>>(), [0x3f80_0000, 0, 0, 0]);
 }

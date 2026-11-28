@@ -22,9 +22,29 @@ pub(super) fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         (Enc::Sop1, "s_wqm_b64") if s0 == EXEC && d == EXEC => return Ok(()),
         (Enc::Sop1, "s_mov_b64") if d == EXEC && c.exec_saves.contains(&s0) => return Ok(()),
         (Enc::Sop2, "s_and_b64") if d == EXEC && ((s0 == EXEC && c.exec_saves.contains(&s1)) || (s1 == EXEC && c.exec_saves.contains(&s0))) => return Ok(()),
+        (Enc::Sop1, "s_mov_b64") if views::mov64(c, d, s0)? => return Ok(()),
         (Enc::Sop1, "s_mov_b64") if d < 104 && s0 < 104 && matches!((c.sym.get(&s0), c.sym.get(&(s0 + 1))), (Some(Sym::Vb(0)), Some(Sym::Vb(1)))) => {
             set_sym(c, d, Sym::Vb(0))?;
             set_sym(c, d + 1, Sym::Vb(1))?;
+            return Ok(());
+        }
+        // Lane H: a table pointer plus a constant byte offset stays a table pointer (the program
+        // reaches a descriptor further into its table; the high half it pairs with is 0, X-614).
+        (Enc::Sop2, "s_add_u32" | "s_add_i32") if d <= 105 && matches!(c.sym.get(&s0), Some(Sym::Table(_) | Sym::TableAt(..))) && konst_of(c, s1, i.lit).is_some() => {
+            let (t, o) = match c.sym[&s0] { Sym::Table(t) => (t, 0), Sym::TableAt(t, o) => (t, o), _ => unreachable!() };
+            let k = konst_of(c, s1, i.lit).unwrap();
+            set_sym(c, d, Sym::TableAt(t, o.wrapping_add(k)))?;
+            // SCC (the carry) is not known here.
+            c.scc = true;
+            c.scc_junk = true;
+            return Ok(());
+        }
+        // Lane H: a copy of a descriptor's (or table pointer's) two dwords stays symbolic, as
+        // s_mov_b32 copies one (386 compute programs copy a V# this way).
+        (Enc::Sop1, "s_mov_b64") if d < 104 && s0 < 104 && c.sym.contains_key(&s0) && c.sym.contains_key(&(s0 + 1)) => {
+            let (lo, hi) = (c.sym[&s0], c.sym[&(s0 + 1)]);
+            set_sym(c, d, lo)?;
+            set_sym(c, d + 1, hi)?;
             return Ok(());
         }
         // The compiler's raw-view rewrite of a loaded buffer descriptor (guide 8.1.8 Table 35/37:
@@ -141,6 +161,20 @@ pub(super) fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             (None, Some(format!("{e} ? 1u : 0u")))
         }
         Enc::Sopk => match name {
+            // Lane H: S_SETREG_IMM32_B32 (guide 5.8, hardware registers; SIMM16: id 5:0, offset
+            // 10:6, size - 1 15:11). FLAT_SCRATCH_LO/HI (20, 21) set the base only flat and scratch
+            // memory use (both refused by name); MODE round fields (bits 3:0) set to 0 are round to
+            // nearest even, HLSL's own rounding. Other writes are refused naming the register.
+            "s_setreg_imm32_b32" => {
+                let (id, off, size) = (w & 0x3f, w >> 6 & 0x1f, (w >> 11 & 0x1f) + 1);
+                let v = i.lit.ok_or("literal missing")?;
+                let field = if size >= 32 { u32::MAX } else { ((1u32 << size) - 1) << off };
+                return match id {
+                    20 | 21 => Ok(()),
+                    1 if field & !0xf == 0 && v & ((1u32 << size.min(31)) - 1) == 0 => Ok(()),
+                    _ => refuse(format!("{name} of hardware register {id} (bits {off}..{}, value {v:#x})", off + size - 1)),
+                };
+            }
             "s_movk_i32" => (Some(format!("{simm}u")), None),
             "s_cmovk_i32" => {
                 need_scc(c)?;
@@ -196,6 +230,15 @@ pub(super) fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
                     need_scc(c)?;
                     let o = old(c)?;
                     (Some(format!("(scc != 0u ? {a} : {o})")), None)
+                }
+                // Lane H (guide 12.3 SOP1): one bit of D, at S0[4:0], set to 0 or 1; SCC kept.
+                "s_bitset0_b32" => {
+                    let o = old(c)?;
+                    (Some(format!("({o} & ~(1u << ({a} & 31u)))")), None)
+                }
+                "s_bitset1_b32" => {
+                    let o = old(c)?;
+                    (Some(format!("({o} | (1u << ({a} & 31u)))")), None)
                 }
                 _ => return refuse(format!("{name} not lifted yet")),
             }

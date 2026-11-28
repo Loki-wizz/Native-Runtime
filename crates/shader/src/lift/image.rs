@@ -55,6 +55,7 @@ pub(super) fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
             let decl = format!("SamplerState {n} : register(s{}, space{});", st.reg, st.space);
             if !c.decls.contains(&decl) {
                 c.decls.push(decl);
+                c.used_statics.push(st.clone());
             }
             n
         }
@@ -106,7 +107,11 @@ pub(super) fn mimg_addr(c: &mut Ctx, i: &Inst, n: u32, float: bool) -> Result<Ve
     let regs: Vec<u32> = if nsa == 0 { (0..nregs).map(|k| vaddr + k).collect() } else { std::iter::once(vaddr).chain((0..nregs - 1).map(|k| i.w[2 + k as usize / 4] >> (8 * (k % 4)) & 0xff)).collect() };
     let mut v = Vec::new();
     for r in regs {
-        v.push(c.src(256 + r, None)?);
+        // A16 reads each VGPR as two 16-bit halves (the fixed-point position is one).
+        c.word_ok = a16;
+        let x = c.src(256 + r, None);
+        c.word_ok = false;
+        v.push(x?);
     }
     Ok((0..n)
         .map(|k| {
