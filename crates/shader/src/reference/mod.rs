@@ -872,15 +872,18 @@ fn smem(w: &mut Wave, i: &Inst, name: &str, mem: &Memory) -> Result<(), String> 
         let base = d0 | (d1 & 0xffff) << 32;
         let (stride, records) = (d1 >> 16, d2);
         let off = imm as u64 + soff;
-        // ponytail: the guide's bounds rule for scalar buffer reads (m_size) is not explicit;
-        // a read past num_records bytes is refused until a program shows what it expects.
-        if stride == 0 && off + 4 * n as u64 > records {
-            return refuse(format!("buffer read at {off:#x} + {} past num_records {records:#x}", 4 * n));
-        }
         if stride != 0 {
             return refuse("buffer read with a nonzero stride (bounds rule not stated)");
         }
-        (base + off) & !3
+        // Guide 7.5: "If the memory address is out-of-range (clamped), the operation is not
+        // performed for any Dwords that are out-of-range." inferred: such a dword reads 0 (D3D's
+        // rule for an out-of-bounds buffer read, the HLSL side's); num_records counts bytes.
+        let at = (base + off) & !3;
+        for k in 0..n {
+            let v = if (off & !3) + 4 * k as u64 + 4 > records { 0 } else { mem.dword(at + 4 * k as u64)? };
+            sdst(w, sdata + k, v)?;
+        }
+        return Ok(());
     } else {
         let base = w.s[sbase as usize] as u64 | (w.s[sbase as usize + 1] as u64) << 32;
         (base as i64 + imm) as u64 + soff & !3
@@ -1523,6 +1526,21 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         }
         return Ok(());
     }
+    // V_SWAP_B32 (12.8 VOP1 opcode 101): D and S0 (VGPRs) trade values, with their taints.
+    if name == "v_swap_b32" {
+        if !(256..512).contains(&srcs[0]) || sdwa.is_some() || dpp.is_some() {
+            return refuse("a swap with a source that is not a VGPR, or SDWA or DPP");
+        }
+        let (a, b, exec) = (dst as usize, (srcs[0] - 256) as usize, w.exec());
+        for lane in (0..w.lanes as usize).filter(|l| exec >> l & 1 == 1) {
+            (w.v[a][lane], w.v[b][lane]) = (w.v[b][lane], w.v[a][lane]);
+        }
+        for m in [&mut w.approx, &mut w.filtered] {
+            let (x, y) = (m[a], m[b]);
+            (m[a], m[b]) = (x & !exec | y & exec, y & !exec | x & exec);
+        }
+        return Ok(());
+    }
     // V_LSHLREV_B64 / V_LSHRREV_B64 / V_ASHRREV_I64: D.u64 = S1.u64 shifted by S0[5:0].
     if matches!(name, "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64") {
         let exec = w.exec();
@@ -1622,10 +1640,15 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                         _ => return refuse("not executed yet"),
                     }
                 }
-                "u32" | "i32" => {
-                    let (a, b) = (r(0)?, r(1)?);
+                // V_CMP_*_I16 / _U16 (12.9 opcodes 137-175): the low halves, signed or not.
+                "u32" | "i32" | "u16" | "i16" => {
+                    let (a, b) = match ty {
+                        "u16" => (r(0)? & 0xffff, r(1)? & 0xffff),
+                        "i16" => (r(0)? as u16 as i16 as i32 as u32, r(1)? as u16 as i16 as i32 as u32),
+                        _ => (r(0)?, r(1)?),
+                    };
                     let (x, y) = (a as i32, b as i32);
-                    let s = ty == "i32";
+                    let s = ty.starts_with('i');
                     match op {
                         "f" => false,
                         "lt" => if s { x < y } else { a < b },

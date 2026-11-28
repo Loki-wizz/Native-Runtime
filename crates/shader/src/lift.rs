@@ -13,12 +13,12 @@ use crate::store::Program;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
-/// Lane H's compute pieces (shared memory, barriers, console-wave questions).
-#[path = "compute.rs"]
-mod compute;
 /// Lane G: the mesh stage's pieces of the lifter.
 #[path = "ngg/mesh.rs"]
 mod mesh;
+/// Lane H's compute pieces (shared memory, barriers, console-wave questions).
+#[path = "compute.rs"]
+mod compute;
 
 pub const PIXEL: u32 = 0;
 pub const VERTEX: u32 = 1;
@@ -220,8 +220,6 @@ struct Ctx {
     /// Vector registers with only their low half defined (v_fma_mixlo_f16 into a fresh
     /// register): reading them whole is refused until the high half is written.
     half: BTreeSet<u32>,
-    /// Lane H's state (compute.rs).
-    h: compute::State,
     /// Every refusal of the straight walk so far, in program order (it keeps going after one).
     errs: Vec<String>,
     /// Registers (structure::regs numbering) written by a refused instruction: a later refusal
@@ -237,6 +235,8 @@ struct Ctx {
     stage: u32,
     /// Tree mode: instructions whose lane-test copies t{at}_{reg} have been taken.
     snapped: BTreeSet<usize>,
+    /// Lane H's state (compute.rs).
+    h: compute::State,
 }
 
 /// A scalar register is about to take a number: it stops being a symbol or a known constant.
@@ -2680,10 +2680,14 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
                     c.cond.push(t);
                 }
                 "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_setprio" | "s_waitcnt_depctr" => {}
-                "s_barrier" => compute::barrier(&mut c)?,
+                "s_barrier" => {
+                    if let Err(e) = compute::barrier(&mut c) {
+                        c.refused(i, e);
+                    }
+                }
                 _ => return c.stop(format!("{name}")),
             },
-            _ => match compute::wave_inst(&mut c, i, crate::structure::Act::On).and_then(|done| if done { Ok(()) } else { step(&mut c, i, p.stage, weights_ok) }) {
+            _ => match compute::wave_inst(&mut c, i, crate::structure::Act::On).and_then(|w| if w { Ok(()) } else { step(&mut c, i, p.stage, weights_ok) }) {
                 Err(e) => c.refused(i, e),
                 Ok(()) if !c.dead.is_empty() => {
                     for x in crate::structure::regs::regs(i).1 {
