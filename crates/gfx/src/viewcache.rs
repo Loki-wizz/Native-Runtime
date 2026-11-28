@@ -20,7 +20,7 @@ static HITS: host::Counter = host::Counter::new("gfx: views copied from the view
 static MADE: host::Counter = host::Counter::new("gfx: views made into the view cache (first of their kind)");
 static FREED: host::Counter = host::Counter::new("gfx: view cache entries let go (resources released, or unused for 64 presents)");
 
-/// (kind: 0 SRV, 1 UAV; resource; counter; the description's bytes, 0 for none).
+/// (kind: 0 SRV, 1 UAV, 2 CBV; resource; counter; the description's bytes, 0 for none).
 type Key = (u8, usize, usize, [u64; 5]);
 
 struct Entry {
@@ -121,6 +121,13 @@ pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d:
     view(dev, key, res, counter, dest, |at| unsafe {
         (Interface::vtable(dev).CreateUnorderedAccessView)(dev.as_raw(), res, counter, d.map_or(std::ptr::null(), |d| d as *const _), at)
     });
+}
+
+/// A constant-buffer view of `bytes` (rounded up to 256) at card address `gpu` in `res`.
+pub(crate) fn cbv(dev: &ID3D12Device, res: *mut c_void, gpu: u64, bytes: u32, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let d = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: gpu, SizeInBytes: bytes.max(1).next_multiple_of(256) };
+    let key = (2, res as usize, 0, [gpu, d.SizeInBytes as u64, 0, 0, 0]);
+    view(dev, key, res, std::ptr::null_mut(), dest, |at| unsafe { (Interface::vtable(dev).CreateConstantBufferView)(dev.as_raw(), &d, at) });
 }
 
 /// At presents: every 64th, let go of the entries whose resources only the cache still holds.

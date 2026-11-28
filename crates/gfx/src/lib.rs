@@ -1391,6 +1391,34 @@ fn set_heaps(list: *mut c_void) {
     }
 }
 
+/// Real constant buffers (BACKEND.md, the first patch, with lanes X and D): the game's constant
+/// allocations on Direct3D 12's 256-byte line (lane X's patch), its CBV ranges and root CBVs kept
+/// CBVs (roots.rs), slot 17 a real constant-buffer view and slots 41/42 root constant-buffer
+/// views, converted programs reading `cbuffer`s (lane D). `VICTORY_REAL_CONSTANTS=1` until the
+/// three parts ride one train; then the default, with `=0` the raw-view form.
+pub(crate) fn real_constants() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_REAL_CONSTANTS").as_deref() == Ok("1"))
+}
+
+static REAL_CBVS: host::Counter = host::Counter::new("gfx: real constant-buffer views (slot 17, on the 256-byte line)");
+static CBVS_OFF256: host::Counter = host::Counter::new("gfx: constant buffers off Direct3D 12's 256-byte line with real constant buffers on (gathering runs: a null view; a stop otherwise)");
+static ROOT_CBVS_OFF256: host::Counter = host::Counter::new("gfx: root constant buffers off the 256-byte line with real constant buffers on (gathering runs: left unbound; a stop otherwise)");
+
+/// A constant buffer off the 256-byte line with real constant buffers on: named, counted in a
+/// gathering run (true: go on without it), a stop otherwise.
+fn off_256(what: &str, addr: u64, gpu: u64, counter: &'static host::Counter) -> bool {
+    counter.hit();
+    if counter.get() <= 8 {
+        host::log!("gfx: {what} at game address {addr:#x}, card address {gpu:#x}: off the 256-byte line");
+    }
+    let gathering = std::env::var("VICTORY_LISTEN").as_deref() == Ok("1") || matches!(std::env::var("VICTORY_UNWRITTEN").as_deref(), Ok("continue" | "ok"));
+    if !gathering {
+        host::stop!("gfx: a constant buffer off the 256-byte line with real constant buffers on (lane X's alignment patch missed a site)");
+    }
+    true
+}
+
 // exe: C-01#14
 static CBVS: host::Counter = host::Counter::new("gfx: constant-buffer views (raw buffer views over the home)");
 static CBVS_OFF16: host::Counter = host::Counter::new("gfx: constant-buffer views off the 16-byte line (remainder in the table)");
@@ -1424,6 +1452,16 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
         host::log!("gfx: constant buffer at {addr:#x} ({bytes} bytes) has no home");
         host::stop!("gfx: a constant buffer at an address with no home");
     };
+    if real_constants() {
+        views::set_remainder(game, 0);
+        views::set_facts(game, [3, 4, bytes.div_ceil(4), bytes, 0, 0x1688, 1, 0]);
+        if home.gpu != 0 && home.gpu % 256 == 0 {
+            REAL_CBVS.hit();
+            return viewcache::cbv(&dev, home.resource.as_raw(), home.gpu, bytes, h);
+        }
+        off_256("a constant-buffer view", addr, home.gpu, &CBVS_OFF256);
+        return viewcache::cbv(&dev, std::ptr::null_mut(), 0, 0, h);
+    }
     let rem = (home.offset % 16) as u32;
     if rem % 4 != 0 {
         host::log!("gfx: constant buffer at {addr:#x}, home offset {:#x}", home.offset);
@@ -4111,16 +4149,30 @@ unsafe extern "system" fn list_graphics_root_uav(this: *mut c_void, root: u32, a
 /// Slots 41/42, SetCompute/GraphicsRootConstantBufferView(root, address): raw root SRVs (roots.rs).
 unsafe extern "system" fn list_compute_root_cbv(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
+    let gpu = root_view_address(addr, mem::Access::Read);
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetComputeRootShaderResourceView)(r, root, root_view_address(addr, mem::Access::Read))
+        if !real_constants() {
+            return (v.SetComputeRootShaderResourceView)(r, root, gpu);
+        }
+        if gpu % 256 != 0 && off_256("a compute root constant buffer", addr, gpu, &ROOT_CBVS_OFF256) {
+            return;
+        }
+        (v.SetComputeRootConstantBufferView)(r, root, gpu)
     }
 }
 unsafe extern "system" fn list_graphics_root_cbv(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
+    let gpu = root_view_address(addr, mem::Access::Read);
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetGraphicsRootShaderResourceView)(r, root, root_view_address(addr, mem::Access::Read))
+        if !real_constants() {
+            return (v.SetGraphicsRootShaderResourceView)(r, root, gpu);
+        }
+        if gpu % 256 != 0 && off_256("a graphics root constant buffer", addr, gpu, &ROOT_CBVS_OFF256) {
+            return;
+        }
+        (v.SetGraphicsRootConstantBufferView)(r, root, gpu)
     }
 }
 
