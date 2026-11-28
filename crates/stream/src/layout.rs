@@ -23,8 +23,10 @@ pub enum Bit {
     Z(u8),
 }
 
-/// One swizzle pattern: elements of `bpe` bytes, `bits` the element-index bits of a block,
-/// lowest first.
+/// One swizzle pattern: elements of `bpe` bytes, a block of `bw` x `bh` x `bd` of them, the
+/// element index inside the block a GF(2)-linear map of the coordinates: each element-index bit
+/// the XOR of some coordinate bits (a plain mode: one each), the bits at or above the block's
+/// size being the block's own coordinates (the XOR modes' pipe and bank bits, `swizzle`).
 #[derive(Clone, Debug)]
 pub struct Pattern {
     pub bpe: usize,
@@ -32,14 +34,30 @@ pub struct Pattern {
     pub bw: usize,
     pub bh: usize,
     pub bd: usize,
-    /// Offset in elements within the block of column x, row y and plane z.
+    /// Element index within the block of column x, row y and plane z of the block, XORed.
     xterm: Vec<u32>,
     yterm: Vec<u32>,
     zterm: Vec<u32>,
-    bits: Vec<Bit>,
+    /// What bit k of the block's x, y and z coordinates XORs into the element index.
+    hx: Vec<u32>,
+    hy: Vec<u32>,
+    hz: Vec<u32>,
+    /// The map read backwards: the (x, y, z) inside the block that element-index bit i alone
+    /// stands for (a block at block coordinates 0).
+    inv: Vec<(u32, u32, u32)>,
+    /// The coordinates a mip tail's levels are placed by, element bit by element bit: the S
+    /// pattern's of the block's size (kit XG: every XOR mode's tail lies where 64KB_S puts it,
+    /// the mode's own equation applied after: 64KB_S_X's slot 0x8000 is (128, 0), offset
+    /// 0x8400; 64KB_Z_X's slot 0x2000 is (64, 0), offset 0x1400); its own for a plain mode.
+    plain: Vec<(u32, u32, u32)>,
+    /// The largest level a 2D mip tail takes, in elements: half the block's width and its
+    /// height (S, D, R); 64KB_Z_X's smaller (kit XG probes: 64 x 128 at 1, 2 and 4 bytes an
+    /// element, 64 x 64 at 8; inferred beyond them).
+    pub tail_w: usize,
+    pub tail_h: usize,
     /// Elements of a row whose bytes follow one another from an x that is a multiple of it:
-    /// 2^k for the pattern's lowest k element bits X0..X(k-1) (16 bytes for 4KB_S at one byte
-    /// an element; a whole 256-byte line for linear).
+    /// 2^k for the pattern's lowest k element bits X0..X(k-1) alone (16 bytes for 4KB_S at one
+    /// byte an element; a whole 256-byte line for linear).
     run: usize,
 }
 
@@ -50,43 +68,144 @@ impl Pattern {
         let (nx, ny, nz) = (count(Bit::X), count(Bit::Y), count(Bit::Z));
         let has = |want: Bit| bits.iter().filter(|&&b| b == want).count() == 1;
         let whole = |n: usize, axis: fn(u8) -> Bit| (0..n as u8).all(|k| has(axis(k)));
-        if bits.len() > 24 || !bpe.is_power_of_two() || !whole(nx, Bit::X) || !whole(ny, Bit::Y) || !whole(nz, Bit::Z) {
+        if bits.len() > 24 || !whole(nx, Bit::X) || !whole(ny, Bit::Y) || !whole(nz, Bit::Z) {
             return None;
         }
-        let (bw, bh, bd) = (1usize << nx, 1usize << ny, 1usize << nz);
-        let spread = |n: usize, axis: fn(u8) -> Bit| -> Vec<u32> {
-            (0..n as u32)
-                .map(|v| {
-                    bits.iter()
-                        .enumerate()
-                        .filter(|(_, &b)| (0..32).any(|k| b == axis(k) && v >> k & 1 != 0))
-                        .fold(0, |acc, (i, _)| acc | 1 << i)
-                })
-                .collect()
+        let rows: Vec<Vec<Bit>> = bits.iter().map(|&b| vec![b]).collect();
+        Pattern::of_rows(bpe, &rows, 1 << nx, 1 << ny, 1 << nz)
+    }
+
+    /// A pattern from rows: element-index bit i the XOR of `rows[i]`, a block of `bw` x `bh` x
+    /// `bd` elements. None when the map from the block's own coordinate bits is not one to one.
+    pub fn of_rows(bpe: usize, rows: &[Vec<Bit>], bw: usize, bh: usize, bd: usize) -> Option<Pattern> {
+        if rows.len() > 24 || !bpe.is_power_of_two() || !bw.is_power_of_two() || !bh.is_power_of_two() || !bd.is_power_of_two() || bw * bh * bd != 1 << rows.len() {
+            return None;
+        }
+        let (lx, ly, lz) = (bw.trailing_zeros() as u8, bh.trailing_zeros() as u8, bd.trailing_zeros() as u8);
+        // The mask each coordinate bit XORs into the element index.
+        let mask = |want: Bit| -> u32 { rows.iter().enumerate().filter(|(_, r)| r.contains(&want)).fold(0, |m, (i, _)| m | 1 << i) };
+        let low = |n: u8, axis: fn(u8) -> Bit| -> Vec<u32> { (0..n).map(|k| mask(axis(k))).collect() };
+        let high = |from: u8, axis: fn(u8) -> Bit| -> Vec<u32> {
+            let top = rows.iter().flatten().filter_map(|&b| match (b, axis(0)) {
+                (Bit::X(k), Bit::X(_)) | (Bit::Y(k), Bit::Y(_)) | (Bit::Z(k), Bit::Z(_)) => Some(k + 1),
+                _ => None,
+            }).max().unwrap_or(0);
+            (from..top.max(from)).map(|k| mask(axis(k))).collect()
         };
-        let run = 1 << bits.iter().enumerate().take_while(|&(i, &b)| b == Bit::X(i as u8)).count();
-        Some(Pattern { bpe, bw, bh, bd, xterm: spread(bw, Bit::X), yterm: spread(bh, Bit::Y), zterm: spread(bd, Bit::Z), bits: bits.to_vec(), run })
+        let (mx, my, mz) = (low(lx, Bit::X), low(ly, Bit::Y), low(lz, Bit::Z));
+        // Invert the block's own map (Gauss-Jordan over GF(2)): columns are its coordinate bits.
+        let cols: Vec<(u32, (u32, u32, u32))> = mx.iter().enumerate().map(|(k, &m)| (m, (1 << k, 0, 0)))
+            .chain(my.iter().enumerate().map(|(k, &m)| (m, (0, 1 << k, 0))))
+            .chain(mz.iter().enumerate().map(|(k, &m)| (m, (0, 0, 1 << k))))
+            .collect();
+        let n = rows.len();
+        let mut basis: Vec<Option<(u32, (u32, u32, u32))>> = vec![None; n];
+        for (m, c) in cols {
+            let (mut m, mut c) = (m, c);
+            for i in (0..n).rev() {
+                if m >> i & 1 == 0 {
+                    continue;
+                }
+                match basis[i] {
+                    Some((bm, bc)) => {
+                        m ^= bm;
+                        c = (c.0 ^ bc.0, c.1 ^ bc.1, c.2 ^ bc.2);
+                    }
+                    None => {
+                        basis[i] = Some((m, c));
+                        break;
+                    }
+                }
+            }
+        }
+        if basis.iter().any(|b| b.is_none()) {
+            return None;
+        }
+        // Reduce to single bits, lowest first: inv[i] is what element bit i alone stands for.
+        let mut inv: Vec<(u32, u32, u32)> = Vec::with_capacity(n);
+        for i in 0..n {
+            let (m, mut c) = basis[i].unwrap();
+            for (j, d) in inv.iter().enumerate() {
+                if m >> j & 1 != 0 {
+                    c = (c.0 ^ d.0, c.1 ^ d.1, c.2 ^ d.2);
+                }
+            }
+            inv.push(c);
+        }
+        let spread = |masks: &[u32], v: u32| masks.iter().enumerate().filter(|(k, _)| v >> k & 1 != 0).fold(0, |a, (_, &m)| a ^ m);
+        let plain = inv.clone();
+        let (hx, hy, hz) = (high(lx, Bit::X), high(ly, Bit::Y), high(lz, Bit::Z));
+        let k = (0..n).take_while(|&i| mx.get(i) == Some(&(1 << i))).count();
+        let clean = (0..k).all(|i| {
+            let bit = 1u32 << i;
+            mx.iter().enumerate().all(|(j, &m)| j == i || m & bit == 0) && my.iter().chain(&mz).chain(&hx).chain(&hy).chain(&hz).all(|&m| m & bit == 0)
+        });
+        let run = if clean { 1 << k } else { 1 };
+        Some(Pattern {
+            bpe,
+            bw,
+            bh,
+            bd,
+            xterm: (0..bw as u32).map(|v| spread(&mx, v)).collect(),
+            yterm: (0..bh as u32).map(|v| spread(&my, v)).collect(),
+            zterm: (0..bd as u32).map(|v| spread(&mz, v)).collect(),
+            hx,
+            hy,
+            hz,
+            inv,
+            plain,
+            tail_w: bw / 2,
+            tail_h: bh,
+            run,
+        })
+    }
+
+    /// What block coordinate `v` on an axis XORs into the element index (`masks`: that axis's).
+    #[inline]
+    pub(crate) fn high(masks: &[u32], v: usize) -> u32 {
+        let mut a = 0;
+        for (k, &m) in masks.iter().enumerate() {
+            if v >> k & 1 != 0 {
+                a ^= m;
+            }
+        }
+        a
     }
 
     /// The element (x, y) of the block that byte `offset` of the block falls in: the pattern
-    /// read backwards (2D patterns).
+    /// read backwards (2D patterns; a block at block coordinates 0).
     pub fn at(&self, offset: usize) -> (usize, usize) {
-        let e = offset / self.bpe;
-        self.bits.iter().enumerate().filter(|(i, _)| e >> i & 1 != 0).fold((0, 0), |(x, y), (_, b)| match b {
-            Bit::X(k) => (x | 1 << k, y),
-            Bit::Y(k) => (x, y | 1 << k),
-            Bit::Z(_) => (x, y),
-        })
+        let (x, y, _) = self.at3(offset);
+        (x, y)
     }
 
     /// The element (x, y, z) of the block that byte `offset` of the block falls in.
     pub fn at3(&self, offset: usize) -> (usize, usize, usize) {
-        let e = offset / self.bpe;
-        self.bits.iter().enumerate().filter(|(i, _)| e >> i & 1 != 0).fold((0, 0, 0), |(x, y, z), (_, b)| match b {
-            Bit::X(k) => (x | 1 << k, y, z),
-            Bit::Y(k) => (x, y | 1 << k, z),
-            Bit::Z(k) => (x, y, z | 1 << k),
-        })
+        Pattern::back(&self.inv, offset / self.bpe)
+    }
+
+    /// Where byte `offset` of a mip tail's block lies in the plain coordinates its levels are
+    /// placed by (`plain`; `at3` for a plain mode).
+    pub fn tail_at3(&self, offset: usize) -> (usize, usize, usize) {
+        Pattern::back(&self.plain, offset / self.bpe)
+    }
+
+    pub(crate) fn back(m: &[(u32, u32, u32)], e: usize) -> (usize, usize, usize) {
+        let (x, y, z) = m.iter().enumerate().filter(|(i, _)| e >> i & 1 != 0).fold((0, 0, 0), |a, (_, b)| (a.0 ^ b.0, a.1 ^ b.1, a.2 ^ b.2));
+        (x as usize, y as usize, z as usize)
+    }
+
+    /// What block plane `bz` of a volume XORs into its offsets (the XOR modes' z bits above the
+    /// block), in bytes.
+    #[inline]
+    pub fn plane_xor(&self, bz: usize) -> usize {
+        Pattern::high(&self.hz, bz) as usize * self.bpe
+    }
+
+    /// Bits of the 256-byte line's elements that are x bits (the plain modes' row-pitch rule).
+    fn x_bits_in_256(&self) -> usize {
+        let lines = 8 - self.bpe.trailing_zeros() as usize;
+        (0..self.bw.trailing_zeros() as usize).filter(|&k| self.xterm[1 << k] < 1 << lines).count()
     }
 
     pub fn block_bytes(&self) -> usize {
@@ -106,17 +225,27 @@ impl Pattern {
     /// Byte offset of element (x, y) in a level `w` elements wide.
     #[inline]
     pub fn offset(&self, w: usize, x: usize, y: usize) -> usize {
-        let block = (y / self.bh) * w.div_ceil(self.bw) + x / self.bw;
-        block * self.block_bytes() + (self.xterm[x % self.bw] | self.yterm[y % self.bh]) as usize * self.bpe
+        let (bx, by) = (x / self.bw, y / self.bh);
+        let block = by * w.div_ceil(self.bw) + bx;
+        let mut e = self.xterm[x % self.bw] ^ self.yterm[y % self.bh];
+        if !self.hx.is_empty() || !self.hy.is_empty() {
+            e ^= Pattern::high(&self.hx, bx) ^ Pattern::high(&self.hy, by);
+        }
+        block * self.block_bytes() + e as usize * self.bpe
     }
 
     /// Byte offset of element (x, y, z) in a volume level `w` x `h` elements: block planes of
     /// `bd` in z, each block plane's blocks in row-major order.
     #[inline]
     pub fn offset3(&self, w: usize, h: usize, x: usize, y: usize, z: usize) -> usize {
-        let plane = (z / self.bd) * w.div_ceil(self.bw) * h.div_ceil(self.bh);
-        let block = plane + (y / self.bh) * w.div_ceil(self.bw) + x / self.bw;
-        block * self.block_bytes() + (self.xterm[x % self.bw] | self.yterm[y % self.bh] | self.zterm[z % self.bd]) as usize * self.bpe
+        let (bx, by, bz) = (x / self.bw, y / self.bh, z / self.bd);
+        let plane = bz * w.div_ceil(self.bw) * h.div_ceil(self.bh);
+        let block = plane + by * w.div_ceil(self.bw) + bx;
+        let mut e = self.xterm[x % self.bw] ^ self.yterm[y % self.bh] ^ self.zterm[z % self.bd];
+        if !self.hx.is_empty() || !self.hy.is_empty() || !self.hz.is_empty() {
+            e ^= Pattern::high(&self.hx, bx) ^ Pattern::high(&self.hy, by) ^ Pattern::high(&self.hz, bz);
+        }
+        block * self.block_bytes() + e as usize * self.bpe
     }
 }
 
@@ -124,21 +253,22 @@ impl Pattern {
 /// bytes a row of elements.
 pub fn detile(p: &Pattern, src: &[u8], w: usize, h: usize, dst: &mut [u8], pitch: usize) {
     assert!(w > 0 && h > 0 && pitch >= w * p.bpe && dst.len() >= (h - 1) * pitch + w * p.bpe);
-    spans2d(p, w, w, h, |x, y, off, n| dst[y * pitch + x * p.bpe..][..n].copy_from_slice(&src[off..off + n]));
+    spans2d(p, w, w, h, 0, |x, y, off, n| dst[y * pitch + x * p.bpe..][..n].copy_from_slice(&src[off..off + n]));
 }
 
 /// A level from row-major `src` (`pitch` bytes a row) to console layout `dst`.
 pub fn tile(p: &Pattern, src: &[u8], w: usize, h: usize, pitch: usize, dst: &mut [u8]) {
     assert!(dst.len() >= p.level_bytes(w, h) && src.len() >= (h - 1) * pitch + w * p.bpe);
-    spans2d(p, w, w, h, |x, y, off, n| dst[off..off + n].copy_from_slice(&src[y * pitch + x * p.bpe..][..n]));
+    spans2d(p, w, w, h, 0, |x, y, off, n| dst[off..off + n].copy_from_slice(&src[y * pitch + x * p.bpe..][..n]));
 }
 
 /// `spans` for a 2D level from block 0 (no tail, one plane), `wp` elements a row in the layout
 /// (`w`, or a linear chain's wider pitch): the offsets walked block by block and run by run
 /// from the pattern's terms, no division per span; a linear row (runs as wide as its blocks,
 /// blocks one row high) is one span.
-fn spans2d(p: &Pattern, wp: usize, w: usize, h: usize, mut put: impl FnMut(usize, usize, usize, usize)) {
+fn spans2d(p: &Pattern, wp: usize, w: usize, h: usize, slice: usize, mut put: impl FnMut(usize, usize, usize, usize)) {
     let (bb, nbx, r) = (p.block_bytes(), wp.div_ceil(p.bw), p.run.min(p.bw));
+    let sx = Pattern::high(&p.hz, slice);
     if p.bh == 1 && p.bd == 1 && r == p.bw {
         for y in 0..h {
             put(0, y, y * nbx * bb, w * p.bpe);
@@ -146,12 +276,14 @@ fn spans2d(p: &Pattern, wp: usize, w: usize, h: usize, mut put: impl FnMut(usize
         return;
     }
     for y in 0..h {
-        let row = (y / p.bh) * nbx * bb + p.yterm[y % p.bh] as usize * p.bpe;
+        let (by, row) = (y / p.bh, (y / p.bh) * nbx * bb);
+        let ye = p.yterm[y % p.bh] ^ Pattern::high(&p.hy, by) ^ sx;
         let mut x = 0;
         while x < w {
             let n = r.min(w - x);
-            let off = row + (x / p.bw) * bb + p.xterm[x % p.bw] as usize * p.bpe;
-            put(x, y, off, n * p.bpe);
+            let bx = x / p.bw;
+            let e = p.xterm[x % p.bw] ^ ye ^ Pattern::high(&p.hx, bx);
+            put(x, y, row + bx * bb + e as usize * p.bpe, n * p.bpe);
             x += n;
         }
     }
@@ -287,8 +419,28 @@ static PATTERNS: OnceLock<Mutex<HashMap<(u32, usize, bool), Option<&'static Patt
 
 fn pattern(mode: u32, bpe: usize, volume: bool) -> Option<&'static Pattern> {
     *PATTERNS.get_or_init(Default::default).lock().unwrap().entry((mode, bpe, volume)).or_insert_with(|| {
-        let bits = if volume { gfx10_bits_3d(mode, bpe)? } else { gfx10_bits(mode, bpe)? };
-        Some(&*Box::leak(Box::new(Pattern::new(bpe, &bits)?)))
+        if let Some(bits) = if volume { gfx10_bits_3d(mode, bpe) } else { gfx10_bits(mode, bpe) } {
+            return Some(&*Box::leak(Box::new(Pattern::new(bpe, &bits)?)));
+        }
+        // The XOR modes, from the facts table.
+        let le = bpe.trailing_zeros();
+        let &(_, _, _, row, bw, bh, bd) = crate::swizzle::ROWS.iter().find(|r| r.0 == mode && r.1 == if volume { 4 } else { 3 } && r.2 == le)?;
+        let rows: Option<Vec<Vec<Bit>>> = row.split(' ').map(|t| t.split('^').map(parse_bit).collect()).collect();
+        let mut p = Pattern::of_rows(bpe, &rows?, bw, bh, bd)?;
+        // Its tail is placed as the S mode of its block's size places it.
+        let s_mode = match p.block_bytes() {
+            4096 => Some(5),
+            65536 => Some(9),
+            _ => None,
+        };
+        let s_bits = s_mode.and_then(|m| if bd > 1 { gfx10_bits_3d(m, bpe) } else { gfx10_bits(m, bpe) });
+        if let Some(sp) = s_bits.and_then(|b| Pattern::new(bpe, &b)).filter(|sp| (sp.bw, sp.bh, sp.bd) == (bw, bh, bd)) {
+            p.plain = sp.inv;
+        }
+        if mode == 24 {
+            (p.tail_w, p.tail_h) = ((bw / 2).min(64), bh.min(128));
+        }
+        Some(&*Box::leak(Box::new(p)))
     })
 }
 
@@ -323,20 +475,30 @@ pub struct Level {
     /// Elements a row of the level takes in the layout when more than `w` (a linear chain's
     /// levels are sized from their rounded-up dimensions); 0: `w`.
     pub pitch: usize,
+    /// The array slice this copy of a 2D level stands for: the XOR modes fold the slice's
+    /// bits into its blocks (kit XG: 64KB_S_X slice 1 is 0x1000 apart in every block). 0 in a
+    /// shape's own levels; a caller reading slice k sets it on a copy.
+    pub slice: usize,
 }
 
 impl Level {
     /// Byte offset of element (x, y, z) from the level's start (`start`): z a volume's depth.
     #[inline]
     pub fn offset(&self, p: &Pattern, x: usize, y: usize, z: usize) -> usize {
-        let (planes, z) = if self.zplane > 0 { (z / p.bd * self.zplane, z % p.bd) } else { (0, z) };
-        planes
-            + match self.tail {
-                None if self.d > 1 || self.zplane > 0 => p.offset3(self.w.max(self.pitch), self.h, x, y, z),
-                None => p.offset(self.w.max(self.pitch), x, y),
-                Some((ox, oy)) if p.bd > 1 => p.offset3(p.bw, p.bh, ox + x, oy + y, self.tz + z),
-                Some((ox, oy)) => p.offset(p.bw, ox + x, oy + y),
-            }
+        let (planes, xor, z) = if self.zplane > 0 {
+            (z / p.bd * self.zplane, p.plane_xor(z / p.bd), z % p.bd)
+        } else if self.d == 1 {
+            (0, p.plane_xor(self.slice), z)
+        } else {
+            (0, 0, z)
+        };
+        let within = match self.tail {
+            None if self.d > 1 || self.zplane > 0 => p.offset3(self.w.max(self.pitch), self.h, x, y, z),
+            None => p.offset(self.w.max(self.pitch), x, y),
+            Some((ox, oy)) if p.bd > 1 => p.offset3(p.bw, p.bh, ox + x, oy + y, self.tz + z),
+            Some((ox, oy)) => p.offset(p.bw, ox + x, oy + y),
+        };
+        planes + (within ^ xor)
     }
 }
 
@@ -345,7 +507,8 @@ impl Level {
 /// levels share one block, a level joining it once it fits in half a block's width and a
 /// block's height while no more than `room = block log2 - 4` levels remain. In the tail, its
 /// k-th level (k = 0 the largest) starts at byte `TAIL_SLOT[room - 1 - k]` of the block.
-const TAIL_SLOT: [usize; 12] = [0, 256, 512, 768, 1024, 1280, 1536, 2048, 4096, 8192, 16384, 32768];
+// 512 KiB blocks (modes 28, 31: room 15) go on doubling (inferred; the kit sweep proves it).
+const TAIL_SLOT: [usize; 15] = [0, 256, 512, 768, 1024, 1280, 1536, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144];
 
 /// A mip chain in the console layout: the tail block at the chain's base, then the other
 /// levels from the smallest to level 0, each in whole blocks. Sizes in elements. Returns the
@@ -357,12 +520,15 @@ pub fn chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> Option<(Ve
     if mips <= 1 {
         let (w, h) = size(0);
         let len = p.level_bytes(w, h);
-        return Some((vec![Level { w, h, d: 1, start: 0, len, tail: None, zplane: 0, tz: 0, pitch: 0 }], len));
+        return Some((vec![Level { w, h, d: 1, start: 0, len, tail: None, zplane: 0, tz: 0, pitch: 0, slice: 0 }], len));
+    }
+    if block == 256 {
+        return Some(small_block_chain(p, w, h, bc, mips));
     }
     let room = (block.trailing_zeros() as usize).checked_sub(4).filter(|&n| n >= 8)?;
     let fits = |i: u32| {
         let (lw, lh) = size(i);
-        lw <= p.bw / 2 && lh <= p.bh && (mips - i) as usize <= room
+        lw <= p.tail_w && lh <= p.tail_h && (mips - i) as usize <= room
     };
     let tail_from = (0..mips).find(|&i| fits(i)).unwrap_or(mips);
     // Placed from the base up: the tail block, then the smallest outside it, level 0 last.
@@ -370,7 +536,7 @@ pub fn chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> Option<(Ve
     let mut levels: Vec<Level> = (0..mips)
         .map(|i| {
             let (lw, lh) = size(i);
-            Level { w: lw, h: lh, d: 1, start: 0, len: block, tail: None, zplane: 0, tz: 0, pitch: 0 }
+            Level { w: lw, h: lh, d: 1, start: 0, len: block, tail: None, zplane: 0, tz: 0, pitch: 0, slice: 0 }
         })
         .collect();
     for i in (0..tail_from).rev() {
@@ -380,7 +546,8 @@ pub fn chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> Option<(Ve
         at += l.len;
     }
     for i in tail_from..mips {
-        levels[i as usize].tail = Some(p.at(TAIL_SLOT[room - 1 - (i - tail_from) as usize]));
+        let (x, y, _) = p.tail_at3(TAIL_SLOT[room - 1 - (i - tail_from) as usize]);
+        levels[i as usize].tail = Some((x, y));
     }
     Some((levels, at))
 }
@@ -388,7 +555,10 @@ pub fn chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> Option<(Ve
 /// A volume's tail in a 4 KiB thick block (the kit XG's offsets, lane E's oracle test): its
 /// k-th level (k = 0 the largest) at byte `TAIL_SLOT_3D[TAIL_ROOM_3D - 1 - k]` of the block.
 const TAIL_SLOT_3D: [usize; 5] = [0, 256, 512, 768, 2048];
-const TAIL_ROOM_3D: usize = 5;
+/// The same in a 64 KiB thick block (kit XG: a BC1 64x32x16 volume's seven levels at 0x8000,
+/// 0x4000, 0x1000, 0xa00, 0x900, 0x800, 0x300; the lowest three slots inferred from the 4 KiB
+/// block's).
+const TAIL_SLOT_3D_64K: [usize; 10] = [0, 0x100, 0x200, 0x300, 0x800, 0x900, 0xa00, 0x1000, 0x4000, 0x8000];
 
 /// A volume's mip chain (the kit XG's layout, checked texel by texel in lane E's oracle test):
 /// laid out per block plane (`bd` elements deep). A plane holds the tail block first (the
@@ -397,6 +567,41 @@ const TAIL_ROOM_3D: usize = 5;
 /// level 0 has, `slice` bytes apart (a level with fewer planes leaves its place in the rest
 /// unused). Sizes in elements (a block format's 4x4 blocks in x and y; depth in texels).
 /// Returns the levels and the volume's bytes. None for blocks other than 4 KiB.
+/// A mip chain in 256-byte blocks (256B_S, 256B_D; the kit XG's, checked texel by texel in lane
+/// E's oracle test): no mip tail, every level in whole blocks, the smallest level first and
+/// level 0 last.
+fn small_block_chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> (Vec<Level>, usize) {
+    let mut levels: Vec<Level> = (0..mips)
+        .map(|i| {
+            let (lw, lh) = level_elements(w, h, bc, i);
+            // Sized from the dimensions halved and rounded up (a 16-byte 200 x 120's level 4
+            // is 13 x 8 elements of blocks, not 12 x 7).
+            let up = |n: usize| n.div_ceil(1 << i).max(1);
+            let (pw, ph) = if bc { (up(w).div_ceil(4), up(h).div_ceil(4)) } else { (up(w), up(h)) };
+            Level { w: lw, h: lh, d: 1, start: 0, len: p.level_bytes(pw, ph), tail: None, zplane: 0, tz: 0, pitch: pw, slice: 0 }
+        })
+        .collect();
+    let mut at = 0;
+    for l in levels.iter_mut().rev() {
+        l.start = at;
+        at += l.len;
+    }
+    (levels, at)
+}
+
+/// A volume in a thin mode (one plane a block: 64KB_Z_X, 64KB_R_X and the like; the kit XG's,
+/// checked texel by texel): the 2D chain once a plane, planes one after another, a level
+/// `d >> i` planes deep, each plane's blocks XORed by its plane (`Pattern::plane_xor`).
+fn thin_volume_chain(p: &Pattern, w: usize, h: usize, d: usize, bc: bool, mips: u32) -> Option<(Vec<Level>, usize)> {
+    let (mut levels, plane) = chain(p, w, h, bc, mips)?;
+    for (i, l) in levels.iter_mut().enumerate() {
+        l.d = (d >> i).max(1);
+        l.zplane = plane;
+        l.len += (l.d - 1) * plane;
+    }
+    Some((levels, plane * d))
+}
+
 /// A linear volume (the kit XG's, checked texel by texel in lane E's oracle test; gate5d: a
 /// 32x32x36 R32 texture computer): planes one after another, each plane holding every level's
 /// rows as the 2D linear chain lays a level out (the smallest level first, rows on 256-byte
@@ -415,22 +620,28 @@ fn linear_volume_chain(p: &Pattern, w: usize, h: usize, d: usize, bc: bool, mips
 
 fn volume_chain(p: &Pattern, w: usize, h: usize, d: usize, bc: bool, mips: u32) -> Option<(Vec<Level>, usize)> {
     let block = p.block_bytes();
-    if block != 4096 {
-        return None;
-    }
+    let slots: &[usize] = match block {
+        4096 => &TAIL_SLOT_3D,
+        65536 => &TAIL_SLOT_3D_64K,
+        _ => return None,
+    };
+    let room = slots.len();
     let size = |i: u32| {
         let (lw, lh) = level_elements(w, h, bc, i);
         (lw, lh, (d >> i).max(1))
     };
+    // A level fits the tail in the block with its height halved (4 KiB blocks) or its width
+    // halved (64 KiB: kit XG, every element size).
+    let (tw, th) = if block == 4096 { (p.bw, p.bh / 2) } else { (p.bw / 2, p.bh) };
     let fits = |i: u32| {
         let (lw, lh, _) = size(i);
-        lw <= p.bw && lh <= p.bh / 2 && (mips - i) as usize <= TAIL_ROOM_3D
+        lw <= tw && lh <= th && (mips - i) as usize <= room
     };
     let tail_from = (0..mips).find(|&i| fits(i)).unwrap_or(mips);
     let mut levels: Vec<Level> = (0..mips)
         .map(|i| {
             let (lw, lh, ld) = size(i);
-            Level { w: lw, h: lh, d: ld, start: 0, len: block, tail: None, zplane: 0, tz: 0, pitch: 0 }
+            Level { w: lw, h: lh, d: ld, start: 0, len: block, tail: None, zplane: 0, tz: 0, pitch: 0, slice: 0 }
         })
         .collect();
     let mut at = if tail_from < mips { block } else { 0 };
@@ -441,7 +652,7 @@ fn volume_chain(p: &Pattern, w: usize, h: usize, d: usize, bc: bool, mips: u32) 
         at += l.len;
     }
     for i in tail_from..mips {
-        let (x, y, z) = p.at3(TAIL_SLOT_3D[TAIL_ROOM_3D - 1 - (i - tail_from) as usize]);
+        let (x, y, z) = p.tail_at3(slots[room - 1 - (i - tail_from) as usize]);
         let l = &mut levels[i as usize];
         l.tail = Some((x, y));
         l.tz = z;
@@ -472,7 +683,7 @@ fn linear_chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> (Vec<Le
             let (lw, lh) = level_elements(w, h, bc, i);
             let up = |n: usize| n.div_ceil(1 << i).max(1);
             let (pw, ph) = if bc { (up(w).div_ceil(4), up(h).div_ceil(4)) } else { (up(w), up(h)) };
-            Level { w: lw, h: lh, d: 1, start: 0, len: p.level_bytes(pw, ph), tail: None, zplane: 0, tz: 0, pitch: pw }
+            Level { w: lw, h: lh, d: 1, start: 0, len: p.level_bytes(pw, ph), tail: None, zplane: 0, tz: 0, pitch: pw, slice: 0 }
         })
         .collect();
     let mut at = 0;
@@ -493,7 +704,7 @@ pub fn detile_level(p: &Pattern, l: &Level, src: &[u8], dst: &mut [u8], pitch: u
     }
     assert!(pitch >= l.w * p.bpe && dst.len() >= (l.d - 1) * slice_pitch + (l.h - 1) * pitch + l.w * p.bpe);
     if l.tail.is_none() && l.d == 1 && l.zplane == 0 {
-        spans2d(p, l.w.max(l.pitch), l.w, l.h, |x, y, off, n| dst[y * pitch + x * p.bpe..][..n].copy_from_slice(&src[off..off + n]));
+        spans2d(p, l.w.max(l.pitch), l.w, l.h, l.slice, |x, y, off, n| dst[y * pitch + x * p.bpe..][..n].copy_from_slice(&src[off..off + n]));
         return;
     }
     let ox = l.tail.map_or(0, |t| t.0);
@@ -508,7 +719,7 @@ pub fn tile_level(p: &Pattern, l: &Level, src: &[u8], pitch: usize, slice_pitch:
         return;
     }
     if l.tail.is_none() && l.d == 1 && l.zplane == 0 {
-        spans2d(p, l.w.max(l.pitch), l.w, l.h, |x, y, off, n| dst[off..off + n].copy_from_slice(&src[y * pitch + x * p.bpe..][..n]));
+        spans2d(p, l.w.max(l.pitch), l.w, l.h, l.slice, |x, y, off, n| dst[off..off + n].copy_from_slice(&src[y * pitch + x * p.bpe..][..n]));
         return;
     }
     let ox = l.tail.map_or(0, |t| t.0);
@@ -519,11 +730,13 @@ pub fn tile_level(p: &Pattern, l: &Level, src: &[u8], pitch: usize, slice_pitch:
 /// kit's XG texel by texel and in size, mip chains and odd sizes included (lane E's
 /// `xg::tests::element_offsets_agree_with_the_kits_xg`, which asserts this list both ways).
 /// Dimension as D3D12_RESOURCE_DIMENSION: 2 1D, 3 2D, 4 3D.
-pub fn kit_proven(mode: u32, _bpe: usize, dim: i32) -> bool {
+/// Every mode the kit makes a texture of agrees, but the 512 KiB modes (28, 31), whose mip
+/// chains are not read (and 64KB_Z_X has no 16-byte form, 64KB_D_X no 8- or 16-byte volume).
+pub fn kit_proven(mode: u32, bpe: usize, dim: i32) -> bool {
     match dim {
-        2 => mode == 0,
-        3 => matches!(mode, 0 | 5 | 6 | 9 | 10),
-        4 => matches!(mode, 0 | 5),
+        2 => matches!(mode, 0 | 24 | 27),
+        3 => matches!(mode, 0 | 1 | 2 | 5 | 6 | 9 | 10 | 17 | 18 | 21 | 22 | 24 | 25 | 26 | 27),
+        4 => matches!(mode, 0 | 5 | 9 | 17 | 21 | 24 | 25 | 27) || (mode == 26 && bpe <= 4),
         _ => false,
     }
 }
@@ -613,18 +826,96 @@ impl Shape {
         if dim == 4 {
             let pattern = console_3d(mode, bpe)?;
             let d = arrays.max(1) as usize;
+            if mips != 1 && pattern.bd == 1 {
+                // ponytail: the 512 KiB modes' tails are placed by an S pattern of that size not
+                // derived here (kit: modes 28 and 31 disagree on it): their chains are not read.
+                if pattern.block_bytes() > 65536 {
+                    return None;
+                }
+                let mips = if mips == 0 { w.max(h).max(d).max(1).ilog2() + 1 } else { mips as u32 };
+                let (levels, slice) = thin_volume_chain(pattern, w, h, d, bc, mips)?;
+                return Some(Shape { pattern, levels, slice, mips, arrays: 1, bc, rows: (mode, bpe, dim) });
+            }
             if mips != 1 {
                 let mips = if mips == 0 { w.max(h).max(d).max(1).ilog2() + 1 } else { mips as u32 };
                 let (levels, slice) = volume_chain(pattern, w, h, d, bc, mips)?;
                 return Some(Shape { pattern, levels, slice, mips, arrays: 1, bc, rows: (mode, bpe, dim) });
             }
             let len = pattern.volume_bytes(ew, eh, d);
-            return Some(Shape { pattern, levels: vec![Level { w: ew, h: eh, d, start: 0, len, tail: None, zplane: 0, tz: 0, pitch: 0 }], slice: len, mips: 1, arrays: 1, bc, rows: (mode, bpe, dim) });
+            return Some(Shape { pattern, levels: vec![Level { w: ew, h: eh, d, start: 0, len, tail: None, zplane: 0, tz: 0, pitch: 0, slice: 0 }], slice: len, mips: 1, arrays: 1, bc, rows: (mode, bpe, dim) });
         }
         let mips = if mips == 0 { w.max(h).max(1).ilog2() + 1 } else { mips as u32 };
         let pattern = console(mode, bpe)?;
+        if mips > 1 && pattern.block_bytes() > 65536 {
+            return None;
+        }
         let (levels, slice) = if mode == 0 { linear_chain(pattern, w, h, bc, mips) } else { chain(pattern, w, h, bc, mips)? };
         Some(Shape { pattern, levels, slice, mips, arrays: arrays.max(1) as u32, bc, rows: (mode, bpe, dim) })
+    }
+
+    /// Byte offset of level `i` from the texture's base as the console's XG gives it
+    /// (GetMipLevelOffsetBytes): a level's start; in a 2D mip tail, its slot in the tail block
+    /// (a volume's tail levels: the block's start).
+    pub fn mip_offset(&self, i: u32) -> usize {
+        let l = &self.levels[i as usize];
+        if l.tail.is_none() || self.rows.2 == 4 {
+            return l.start;
+        }
+        let first = self.levels.iter().position(|l| l.tail.is_some()).unwrap_or(0);
+        let room = self.pattern.block_bytes().trailing_zeros() as usize - 4;
+        l.start + TAIL_SLOT[room - 1 - (i as usize - first)]
+    }
+
+    /// The element whose bytes start at byte `off` of the texture (GetTexelCoordinate): its level,
+    /// x, y and depth or slice. None for a byte that starts no element.
+    pub fn coordinate(&self, off: usize) -> Option<(u32, usize, usize, usize)> {
+        let p = self.pattern;
+        let (slice, rel) = if self.rows.2 == 4 { (0, off) } else { (off / self.slice, off % self.slice) };
+        if slice >= self.arrays as usize || off % p.bpe != 0 {
+            return None;
+        }
+        for (i, l) in self.levels.iter().enumerate() {
+            if rel < l.start || rel >= l.start + l.len {
+                continue;
+            }
+            let lv = Level { slice, ..l.clone() };
+            let deep = if self.rows.2 == 4 { l.d } else { 1 };
+            let at = |x: usize, y: usize, z: usize| slice * self.slice + l.start + lv.offset(p, x, y, z);
+            // Outside a tail: the block's place and the element in it, read back from the map.
+            if l.tail.is_none() {
+                let (planes, mut within) = if l.zplane > 0 { ((rel - l.start) / l.zplane, (rel - l.start) % l.zplane) } else { (0, rel - l.start) };
+                let (bb, wp) = (p.block_bytes(), l.w.max(l.pitch));
+                let (nbx, nby) = (wp.div_ceil(p.bw), l.h.div_ceil(p.bh));
+                let block = within / bb;
+                within %= bb;
+                let (bz, by, bx) = (block / (nbx * nby), block % (nbx * nby) / nbx, block % nbx);
+                let bz = if l.zplane > 0 { planes } else { bz };
+                let sx = if self.rows.2 == 4 { 0 } else { Pattern::high(&p.hz, slice) };
+                let e = (within / p.bpe) as u32 ^ Pattern::high(&p.hx, bx) ^ Pattern::high(&p.hy, by) ^ Pattern::high(&p.hz, bz) ^ sx;
+                let (x0, y0, z0) = Pattern::back(&p.inv, e as usize);
+                let (x, y, z) = (bx * p.bw + x0, by * p.bh + y0, bz * p.bd + z0);
+                if x < l.w && y < l.h.max(1) && z < deep && at(x, y, z) == off {
+                    return Some((i as u32, x, y, if self.rows.2 == 4 { z } else { slice }));
+                }
+                continue;
+            }
+            // In a tail (a few thousand elements at most): looked for.
+            for z in 0..deep {
+                for y in 0..l.h.max(1) {
+                    for x in 0..l.w {
+                        if at(x, y, z) == off {
+                            return Some((i as u32, x, y, if self.rows.2 == 4 { z } else { slice }));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The block's size in elements (GetSwizzlePatternInfo).
+    pub fn block(&self) -> (usize, usize, usize) {
+        (self.pattern.bw, self.pattern.bh, self.pattern.bd)
     }
 
     /// The bytes of a row of level `i` in the console layout: outside the tail, the level's
@@ -636,7 +927,7 @@ impl Shape {
         let el = match l.tail {
             None => l.w.next_multiple_of(p.bw),
             Some(_) => {
-                let wide_256 = 1usize << p.bits[..8 - p.bpe.trailing_zeros() as usize].iter().filter(|b| matches!(b, Bit::X(_))).count();
+                let wide_256 = 1usize << p.x_bits_in_256();
                 l.w.next_power_of_two().max(wide_256)
             }
         };
@@ -650,6 +941,49 @@ impl Shape {
 pub fn console_size(dim: i32, width: u64, height: u32, arrays: u16, mips: u16, format: u32, layout: u32, samples: u32) -> Option<(u64, u64)> {
     let s = Shape::of(dim, width, height, arrays, mips, format, layout, samples)?;
     Some(((s.slice * s.arrays as usize) as u64, s.pattern.block_bytes() as u64))
+}
+
+/// A texture's console layout from the game's description (its layout word: 0x100 | the
+/// swizzle mode; 0 reads as 4KB_S, as at a streamed texture's description) and subresource
+/// `sub`'s level as a copy that knows its slice. None for what is not read.
+fn subresource(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1, sub: u32) -> Option<(Shape, Level, usize)> {
+    let layout = if d.Layout.0 == 0 { 0x105 } else { d.Layout.0 as u32 };
+    let s = Shape::of(d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0 as u32, layout, d.SampleDesc.Count.max(1))?;
+    let (slice, level) = ((sub / s.mips) as usize, (sub % s.mips) as usize);
+    if slice >= s.arrays as usize {
+        return None;
+    }
+    let l = Level { slice, ..s.levels[level].clone() };
+    let at = slice * s.slice + l.start;
+    Some((s, l, at))
+}
+
+/// Read-backs (a texture the card wrote, copied back into the game's memory, where the game
+/// reads console bytes): subresource `sub` of the texture the game described as `d`, as
+/// linear rows (`pitch` bytes a row of elements, `plane` bytes a plane of a volume: the PC's
+/// copy footprint), written into `console`, the whole texture's bytes in the console layout.
+/// False when its layout is not read or the buffers are too small. Proven both ways against
+/// the kit's XG (CopyIntoSubresource, CopyFromSubresource) in `xg::tests`.
+pub fn rows_to_console(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1, sub: u32, rows: &[u8], pitch: usize, plane: usize, console: &mut [u8]) -> bool {
+    let Some((s, l, at)) = subresource(d, sub) else { return false };
+    let need = (l.d - 1) * plane + (l.h.max(1) - 1) * pitch + l.w * s.pattern.bpe;
+    if rows.len() < need || console.len() < at + l.len {
+        return false;
+    }
+    tile_level(s.pattern, &l, rows, pitch, plane, &mut console[at..at + l.len]);
+    true
+}
+
+/// The other way: subresource `sub` read out of the texture's console bytes `console` as
+/// linear rows into `rows` at those pitches.
+pub fn console_to_rows(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1, sub: u32, console: &[u8], rows: &mut [u8], pitch: usize, plane: usize) -> bool {
+    let Some((s, l, at)) = subresource(d, sub) else { return false };
+    let need = (l.d - 1) * plane + (l.h.max(1) - 1) * pitch + l.w * s.pattern.bpe;
+    if rows.len() < need || console.len() < at + l.len {
+        return false;
+    }
+    detile_level(s.pattern, &l, &console[at..at + l.len], rows, pitch, plane);
+    true
 }
 
 /// Bytes per element of a DXGI format and whether its elements are 4x4 blocks; None for
@@ -679,7 +1013,7 @@ mod tests {
     fn spans_agree_with_the_element_offset() {
         let mut checked = 0;
         for &(dim, w, h, d, mips) in &[(3, 300u64, 37u32, 1u16, 9u16), (3, 64, 64, 6, 7), (3, 1, 1, 1, 1), (3, 129, 3, 1, 4), (4, 40, 24, 9, 5), (4, 16, 16, 16, 1)] {
-            for layout in [0x100, 0x105, 0x106, 0x109, 0x10a] {
+            for layout in [0x100, 0x101, 0x105, 0x106, 0x109, 0x10a, 0x111, 0x115, 0x118, 0x119, 0x11a, 0x11b] {
                 for fmt in [61, 49, 28, 10, 2, 71, 98] {
                     let Some(s) = Shape::of(dim, w, h, d, mips, fmt, layout, 1) else { continue };
                     let src: Vec<u8> = (0..s.slice * s.arrays as usize).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
@@ -786,7 +1120,7 @@ mod tests {
         assert_eq!((&q.xterm, &q.yterm), (&p.xterm, &p.yterm));
         assert!(Pattern::new(16, &[X(0), X(0), Y(0)]).is_none());
         assert!(Pattern::new(16, &[X(1), Y(0)]).is_none());
-        assert!(console(21, 4).is_none() && console(3, 4).is_none());
+        assert!(console(21, 4).is_some() && console(3, 4).is_none(), "4KB_S_X from the facts table; 256B_R not a console mode");
     }
 
     /// addrlib's own figures for a chain: a 256 x 256 BC1 texture (64 x 64 elements of 8 bytes)
@@ -799,14 +1133,14 @@ mod tests {
         assert_eq!((p.bw, p.bh), (32, 16));
         let (ls, total) = chain(p, 64, 64, false, 9).unwrap();
         assert_eq!(total, 4096 + 8192 + 32768);
-        assert_eq!(ls[0], Level { w: 64, h: 64, d: 1, start: 4096 + 8192, len: 32768, tail: None, zplane: 0, tz: 0, pitch: 0 });
-        assert_eq!(ls[1], Level { w: 32, h: 32, d: 1, start: 4096, len: 8192, tail: None, zplane: 0, tz: 0, pitch: 0 });
+        assert_eq!(ls[0], Level { w: 64, h: 64, d: 1, start: 4096 + 8192, len: 32768, tail: None, zplane: 0, tz: 0, pitch: 0, slice: 0 });
+        assert_eq!(ls[1], Level { w: 32, h: 32, d: 1, start: 4096, len: 8192, tail: None, zplane: 0, tz: 0, pitch: 0, slice: 0 });
         let corners: Vec<_> = ls[2..].iter().map(|l| l.tail.unwrap()).collect();
         assert_eq!(corners, [(16, 0), (8, 8), (0, 12), (0, 8), (8, 4), (8, 0), (0, 4)]);
         assert!(ls[2..].iter().all(|l| l.start == 0 && l.len == 4096));
         // One level: whole blocks, no tail. A 256-byte mode with mips is not read.
         assert_eq!(chain(p, 40, 20, false, 1).unwrap().1, 2 * 2 * 4096);
-        assert!(chain(console(1, 8).unwrap(), 8, 8, false, 3).is_none());
+        assert!(chain(console(1, 8).unwrap(), 8, 8, false, 3).is_some(), "256B chains: no tail, levels in whole blocks");
     }
 
     /// A volume round-trips through the thick 4KB_S pattern (8 x 16 x 8 elements of 4 bytes a
@@ -879,14 +1213,14 @@ mod tests {
         assert_eq!(console_size(3, 2048, 2048, 1, 1, 65, 0x100, 1), Some((2048 * 2048, 256)), "c-warp63's A8 2048 x 2048");
     }
 
-    /// A texture in a layout the kit's XG has not proven (256B_S) is counted; a proven one
+    /// A texture in a layout the kit's XG has not proven (a 512 KiB mode, read one level) is counted; a proven one
     /// (64KB_D BC1) is not.
     #[test]
     fn rows_not_checked_are_counted() {
         let before = UNCHECKED.get();
         Shape::of(3, 256, 256, 1, 9, 71, 0x10a, 1).unwrap().reading_files();
         assert_eq!(UNCHECKED.get(), before, "64KB_D is proven");
-        let s = Shape::of(3, 64, 64, 1, 1, 28, 0x101, 1).unwrap();
+        let s = Shape::of(3, 64, 64, 1, 1, 28, 0x11c, 1).unwrap();
         assert_eq!(UNCHECKED.get(), before, "not counted until bytes from the files are read");
         s.reading_files();
         assert!(UNCHECKED.get() > before);
