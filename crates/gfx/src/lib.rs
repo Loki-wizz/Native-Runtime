@@ -823,6 +823,7 @@ fn build(k: usize) -> Box<[usize]> {
             (81, present::frame_statistics as *const () as usize),
             (49, dev_config_knob as *const () as usize),
             (119, dev_removed_dump as *const () as usize),
+            (101, dev_create_state_object as *const () as usize),
         ],
         Kind::Queue => &[
             (16, queue_signal as *const () as usize),
@@ -4149,4 +4150,22 @@ unsafe extern "system" fn create_root_signature_deserializer(data: *const c_void
         Ok(()) => S_OK,
         Err(e) => e.code(),
     }
+}
+
+static STATE_OBJECTS: host::Counter = host::Counter::new("gfx: ray-tracing pipelines asked (device slot 101: answered failed until their libraries are converted; the game goes on without that pipeline)");
+
+/// Device slot 101: CreateStateObject (device, desc, riid, out), the game's ray-tracing
+/// pipelines (desc type 3, with shader config, pipeline config and library subobjects). The
+/// libraries hold console programs that are not converted yet, so the answer is a failure the
+/// game takes cleanly (lane X: any failure outside the device-removed family returns no state
+/// object and skips the properties query); counted and logged once per call.
+unsafe extern "system" fn dev_create_state_object(_this: *mut c_void, desc: *const D3D12_STATE_OBJECT_DESC, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let _ours = crate::ours();
+    STATE_OBJECTS.hit();
+    let (ty, n) = if desc.is_null() { (-1, 0) } else { unsafe { ((*desc).Type.0, (*desc).NumSubobjects) } };
+    host::log!("gfx: a ray-tracing pipeline (state object type {ty}, {n} subobjects) answered failed: its libraries are not converted");
+    if !out.is_null() {
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    E_FAIL
 }

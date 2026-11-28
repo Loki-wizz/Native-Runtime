@@ -249,6 +249,11 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert!(call!(dev, 119, fn(*mut u8, u32, u32) -> HRESULT, record.as_mut_ptr(), 0x80, 0).is_ok());
     assert!(call!(queue, 23, fn(u32) -> HRESULT, 0).is_ok());
     assert!(call!(queue, 24, fn() -> HRESULT,).is_ok());
+    // Device slot 101 (a ray-tracing pipeline) fails cleanly with no object.
+    let mut so: P = 1 as P;
+    let sod = D3D12_STATE_OBJECT_DESC { Type: D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, ..Default::default() };
+    assert_eq!(call!(dev, 101, fn(*const D3D12_STATE_OBJECT_DESC, *const GUID, *mut P) -> HRESULT, &sod, &NO_IID, &mut so), E_FAIL);
+    assert!(so.is_null());
     // Something rt retires while the list records: it must live until that list's submission is done.
     let retired = real_resource(upload).unwrap();
     let refs = |r: &ID3D12Resource| unsafe {
