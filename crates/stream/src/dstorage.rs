@@ -405,7 +405,9 @@ extern "system" fn enqueue_request(this: *mut c_void, req: *const Request) {
         s
     };
     pending.push((seq, r, log));
-    ENQUEUED.hit();
+    if ENQUEUED.hit() == 1 {
+        host::meter::boot("the first DirectStorage request enqueued");
+    }
 }
 
 extern "system" fn enqueue_status(this: *mut c_void, array: *mut c_void, index: u32) {
@@ -468,7 +470,9 @@ fn settle(o: &mut Order) {
         if a.generation[i as usize].load(Ordering::Acquire) == g {
             a.hr[i as usize].store(o.failed, Ordering::Release);
             a.done[i as usize].store(true, Ordering::Release);
-            STATUSES_SET.hit();
+            if STATUSES_SET.hit() == 1 {
+                host::meter::boot("the first DirectStorage status set");
+            }
         } else {
             // The game enqueued a newer status on this entry: that one sets it, when its own
             // requests are done (the older batch's are done by then too: queue order).
