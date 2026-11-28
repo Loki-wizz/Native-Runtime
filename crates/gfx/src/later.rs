@@ -165,4 +165,33 @@ mod tests {
         assert!(!super::urge(0xdead_0002));
         assert_eq!(made.load(SeqCst), 0, "forgotten: never made");
     }
+
+    #[test]
+    fn a_description_bound_before_is_made_ahead_and_another_waits_for_its_bind() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        use std::sync::Arc;
+        let _b = crate::pipelib::BOUND_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (k_before, k_new) = (0x5eed_0001u128, 0x5eed_0002u128);
+        crate::pipelib::bound_before_for_tests(k_before);
+        let ahead = crate::AHEAD.get();
+        let (a, b) = (crate::later_pipeline(), crate::later_pipeline());
+        let (ran_a, ran_b) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let r = ran_a.clone();
+        crate::later_or_at_bind(a, k_before, Box::new(move || {
+            r.fetch_add(1, SeqCst);
+        }));
+        let r = ran_b.clone();
+        crate::later_or_at_bind(b, k_new, Box::new(move || {
+            r.fetch_add(1, SeqCst);
+        }));
+        assert_eq!(crate::AHEAD.get(), ahead + 1);
+        let t = std::time::Instant::now();
+        while ran_a.load(SeqCst) == 0 && t.elapsed().as_secs() < 5 {
+            std::thread::yield_now();
+        }
+        assert_eq!(ran_a.load(SeqCst), 1, "bound in an earlier run: made with no bind");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(ran_b.load(SeqCst), 0, "new: waits for its first bind");
+        assert!(super::forget(b as usize).is_some());
+    }
 }
