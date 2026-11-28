@@ -5166,6 +5166,13 @@ pub(crate) const OWNER_AT: usize = 1 << 63;
 /// whether stream made it, the layout gfx last moved it to; or the game address and its home).
 /// The picture question: a draw that leaves black reads a black, unbound or unfilled source.
 fn bound_views(list: *mut c_void) {
+    // Off unless `VICTORY_VIEWS_LOG=1` (gate6c): at the world's door this dump, with its stream
+    // lookups per view, ran for some 870 mesh pipelines inside one frame, and the game's watchdog
+    // ends a frame that takes 30 s.
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_VIEWS_LOG").as_deref() == Ok("1")) {
+        return;
+    }
     if !cfg!(debug_assertions) {
         return;
     }
