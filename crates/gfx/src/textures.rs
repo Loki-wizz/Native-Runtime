@@ -270,7 +270,7 @@ pub(crate) unsafe fn map(this: *mut c_void, sub: u32, range: *const D3D12_RANGE,
         // failed one goes on with what that memory holds.
         let res = unsafe { typed::<ID3D12Resource>(this) };
         let mode = if out.is_null() { 0 } else { unsafe { *((out as *const u8).add(0x3c) as *const u32) } };
-        if !READ_BACK.get().is_some_and(|f| f(at, res, &d, crate::texture_layout(this).unwrap_or(0), mode)) {
+        if !READ_BACK.get().is_some_and(|f| f(at, res, &d, crate::texture_layout(this).unwrap_or(u32::MAX), mode)) {
             host::stop!("gfx: the processor maps a texture the GPU writes and its read-back failed (the game reads its memory's old bytes)", ());
         }
         if !out.is_null() {
@@ -303,7 +303,7 @@ pub(crate) unsafe fn unmap(this: *mut c_void, _sub: u32, _range: *const D3D12_RA
         // Read back at its map; what the map wrote goes back to the card (stream knows the
         // map's mode).
         if let Some(f) = WRITE_BACK.get() {
-            f(pre(this).at.load(Relaxed), unsafe { typed::<ID3D12Resource>(this) }, &d, crate::texture_layout(this).unwrap_or(0));
+            f(pre(this).at.load(Relaxed), unsafe { typed::<ID3D12Resource>(this) }, &d, crate::texture_layout(this).unwrap_or(u32::MAX));
         }
         return;
     }
