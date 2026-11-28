@@ -465,6 +465,25 @@ mod tests {
                 eprintln!("  at its end: {around:?}");
             }
         }
+        // WALK_OPS=<key>@<first>-<last>: the mnemonics there, one per line (to set against a
+        // listing the console compiler makes from known source).
+        // Several ranges: comma-separated; each block starts with a "range" line.
+        if let Ok(all) = std::env::var("WALK_OPS") {
+            let progs = walk_programs();
+            for at in all.split(',') {
+                let (k, r) = at.split_once('@').unwrap();
+                let (a, b) = r.split_once('-').unwrap();
+                let h = |x: &str| u32::from_str_radix(x.trim_start_matches("0x"), 16).unwrap();
+                let (_, code) = progs.iter().find(|(x, _)| x == k).unwrap();
+                println!("range {at}");
+                for i in code.iter().filter(|i| (h(a)..=h(b)).contains(&i.off)) {
+                    match i.lit {
+                        Some(l) => println!("{:x} {} lit {l:#x}", i.off, i.name().unwrap_or("?")),
+                        None => println!("{:x} {}", i.off, i.name().unwrap_or("?")),
+                    }
+                }
+            }
+        }
         // WALK_AT=<key>@<offset>: the instruction there, its sources and each source's writers.
         if let Ok(at) = std::env::var("WALK_AT") {
             let (k, off) = at.split_once('@').unwrap();
