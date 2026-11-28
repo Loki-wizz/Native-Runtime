@@ -2200,6 +2200,7 @@ fn check_targets(list: *mut c_void) {
     if !pre(list).rt_dirty.swap(false, Relaxed) {
         return;
     }
+    let _part = part(204, "part target formats checked");
     let p = pre(list).pipeline.load(Relaxed);
     if p.is_null() || real_of(p).is_null() {
         return;
@@ -2982,6 +2983,7 @@ fn tell_gpu_use(u: GpuUse) {
             GpuUse::Buffer { va, .. } | GpuUse::Texture { va, .. } => va,
         };
         if (lo..hi).contains(&va) {
+            let _part = part(201, "part stream told of a use (lane E's wire lock)");
             f(u);
         }
     }
@@ -3710,11 +3712,36 @@ pub(crate) fn ours_at(i: usize, name: &'static str) -> Entry {
     }
     e
 }
+/// A part of an entry's work timed on its own (`VICTORY_CALL_COSTS=1`), at table index `i` of
+/// 200 and up: listed with the entries, left out of their total (it is inside one of them).
+pub(crate) struct Timed(Option<(usize, std::time::Instant)>);
+pub(crate) fn part(i: usize, name: &'static str) -> Timed {
+    Timed(call_costs().then(|| {
+        let _ = CALL_NAMES[i].set(name);
+        (i, std::time::Instant::now())
+    }))
+}
+impl Drop for Timed {
+    fn drop(&mut self) {
+        if let Some((i, t)) = self.0.take() {
+            let ns = t.elapsed().as_nanos() as u64;
+            CALL_COSTS[i].0.fetch_add(1, Relaxed);
+            CALL_COSTS[i].1.fetch_add(ns, Relaxed);
+            if ns > 50_000 {
+                CALL_SLOW[i].fetch_add(1, Relaxed);
+            }
+        }
+    }
+}
 impl Drop for Entry {
     fn drop(&mut self) {
         if let Some((i, t)) = self.1.take() {
+            let ns = t.elapsed().as_nanos() as u64;
             CALL_COSTS[i].0.fetch_add(1, Relaxed);
-            CALL_COSTS[i].1.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+            CALL_COSTS[i].1.fetch_add(ns, Relaxed);
+            if ns > 50_000 {
+                CALL_SLOW[i].fetch_add(1, Relaxed);
+            }
         }
         if self.0.take().is_some() {
             IN_GFX.set(false);
@@ -3724,6 +3751,8 @@ impl Drop for Entry {
 
 const CALL_SITES: usize = 256;
 static CALL_COSTS: [(AtomicU64, AtomicU64); CALL_SITES] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; CALL_SITES];
+/// Calls over 50 microseconds, per entry.
+static CALL_SLOW: [AtomicU64; CALL_SITES] = [const { AtomicU64::new(0) }; CALL_SITES];
 static CALL_NAMES: [OnceLock<&'static str>; CALL_SITES] = [const { OnceLock::new() }; CALL_SITES];
 
 /// `VICTORY_CALL_COSTS=1`: each game entry's calls and time (on the game's threads), the top 15
@@ -3738,15 +3767,16 @@ fn call_costs() -> bool {
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                     sec += 1;
-                    let mut v: Vec<(&str, u64, u64)> = (0..CALL_SITES)
+                    let mut v: Vec<(&str, u64, u64, u64)> = (0..CALL_SITES)
                         .filter_map(|i| {
-                            let (n, ns) = (CALL_COSTS[i].0.swap(0, Relaxed), CALL_COSTS[i].1.swap(0, Relaxed));
-                            (n > 0).then(|| (*CALL_NAMES[i].get().unwrap_or(&"?"), n, ns))
+                            let (n, ns, slow) = (CALL_COSTS[i].0.swap(0, Relaxed), CALL_COSTS[i].1.swap(0, Relaxed), CALL_SLOW[i].swap(0, Relaxed));
+                            (n > 0).then(|| (*CALL_NAMES[i].get().unwrap_or(&"?"), n, ns, slow))
                         })
                         .collect();
                     v.sort_by(|a, b| b.2.cmp(&a.2));
-                    let total: u64 = v.iter().map(|x| x.2).sum();
-                    let top: Vec<String> = v.iter().take(15).map(|(name, n, ns)| format!("{name} {n} {:.1} ms", *ns as f64 / 1e6)).collect();
+                    // Parts (names "part ...") are inside entries: not in the total.
+                    let total: u64 = v.iter().filter(|x| !x.0.starts_with("part ")).map(|x| x.2).sum();
+                    let top: Vec<String> = v.iter().take(24).map(|(name, n, ns, slow)| format!("{name} {n} {:.1} ms ({:.1} us a call, {slow} over 50 us)", *ns as f64 / 1e6, *ns as f64 / 1e3 / *n as f64)).collect();
                     host::log!("gfx: calls sec {sec}: {:.1} ms in gfx entries: {}", total as f64 / 1e6, top.join(", "));
                 }
             });
@@ -4361,6 +4391,7 @@ fn submit(this: usize, game: &[usize]) {
             if let Some((f, at)) = pre(l).last_run.lock().unwrap().take() {
                 if f.GetCompletedValue() < at {
                     RUN_AGAIN_WAITS.hit();
+                    let _part = part(207, "part a list's last run waited for at its submit");
                     // At most 2 s: a run held by a wait the game satisfies after this call would
                     // never end (logged; the PC's error then follows).
                     let ev = windows::Win32::System::Threading::CreateEventW(None, false, false, None).unwrap_or_default();
@@ -4372,6 +4403,7 @@ fn submit(this: usize, game: &[usize]) {
             }
         }
         if EXECUTED.fetch_add(1, Relaxed) < upto {
+            let _part = part(206, "part the driver's execute");
             (v.ExecuteCommandLists)(r, real.len() as u32, real.as_ptr());
         } else if first(&EXECUTED_NOT, 8) {
             host::log!("gfx: a submission's lists left out (VICTORY_SUBMITS_UPTO={upto})");
@@ -4495,6 +4527,9 @@ unsafe extern "system" fn queue_signal(this: *mut c_void, fence: *mut c_void, va
     let (q, f) = (this as usize, fence as usize);
     in_order(this, false, move || unsafe {
         let (v, r) = pc::<ID3D12CommandQueue>(q as *mut c_void);
+        if value == u64::MAX {
+            host::log!("gfx: the game signals a fence with all ones on a queue (callers {})", host::callers(6));
+        }
         let hr = (v.Signal)(r, real_of(f as *mut c_void), value);
         if hr.is_err() {
             host::log!("gfx: a queue signal failed {hr:?}");
@@ -4558,6 +4593,10 @@ unsafe extern "system" fn fence_value_cell(this: *mut c_void) -> *mut u64 {
                 let v = unsafe { fence.GetCompletedValue() };
                 at(v);
                 if v == u64::MAX {
+                    // The game takes this value as device removed and traps (gate5j: no Direct3D
+                    // message came with it), so say which it is: a removal, with the reason, or
+                    // a signal of all ones (reason Ok).
+                    host::log!("gfx: a fence the game reads (slot 12) completed at all ones: device removal reason {:?}", device().map(|d| unsafe { d.GetDeviceRemovedReason() }));
                     // ponytail: removal ends the watch; the game reads -1 and takes its removal path.
                     return;
                 }
@@ -4576,6 +4615,9 @@ struct Line([u64; 8]);
 unsafe extern "system" fn fence_signal(this: *mut c_void, value: u64) -> HRESULT {
     let _ours = crate::ours_at(50, "fence_signal");
     unsafe {
+        if value == u64::MAX {
+            host::log!("gfx: the game signals a fence with all ones directly (callers {})", host::callers(6));
+        }
         let (v, r) = pc::<ID3D12Fence>(this);
         (v.Signal)(r, value)
     }
@@ -4865,6 +4907,7 @@ fn label(list: *mut c_void, compute: bool) {
 
 /// Before a draw: the converted vertex programs' constants (draw.rs), when the signature has them.
 fn draw_constants(list: *mut c_void, s2: u32, v0_bias: u32) {
+    let _part = part(203, "part draw constants");
     if engine::on() {
         return engine_apply(list, false);
     }
@@ -4886,6 +4929,7 @@ static ENGINE_ROOT_CBVS_OFF256: host::Counter = host::Counter::new("gfx: engine 
 /// An engine run's draw or dispatch: the pipeline's engine root signature, user data, slot table
 /// and root views on the PC list, from the title's root arguments kept for the list.
 fn engine_apply(list: *mut c_void, compute: bool) {
+    let _part = part(200, "part engine_apply");
     let p = pre(list).pipeline.load(Relaxed);
     let Some((root, layout)) = (!p.is_null()).then(|| pre(p).engine.get()).flatten() else {
         ENGINE_NO_LAYOUT.hit();
@@ -5074,6 +5118,7 @@ unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, f
     label(this, false);
     unsafe {
         let (v, r) = pc::<List>(this);
+        let _part = part(205, "part the driver's draw");
         (v.DrawInstanced)(r, verts, insts, first, first_inst)
     }
 }
@@ -5098,6 +5143,7 @@ unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: 
     label(this, false);
     unsafe {
         let (v, r) = pc::<List>(this);
+        let _part = part(205, "part the driver's draw");
         (v.DrawIndexedInstanced)(r, idx, insts, first, base, first_inst)
     }
 }
@@ -6155,6 +6201,7 @@ fn root_view_address(addr: u64, access: mem::Access) -> u64 {
     if addr == 0 {
         return 0;
     }
+    let _part = part(202, "part root view address (mem::gpu_at)");
     let Some((gpu, _)) = mem::gpu_at(addr, access, 0) else {
         if host::go_on("gfx: a root view at an address with no home (bound to the sink buffer)") {
             host::log!("gfx: root view at {addr:#x} has no home");

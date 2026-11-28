@@ -1633,6 +1633,20 @@ fn twin_sync_cost_on_the_card() {
 /// root signature.
 #[test]
 fn the_worlds_calls_run_through_our_tables_on_warp() {
+    world(false)
+}
+
+/// The world test's calls timed: microseconds a call of ours through the table against the same
+/// Direct3D 12 call made straight on the PC objects. Run alone, in release, with and without the
+/// debug layer:
+///   $env:VICTORY_D3D_DEBUG = "0"; cargo test -p gfx --release --offline call_costs -- --ignored --nocapture
+#[test]
+#[ignore]
+fn call_costs_on_warp() {
+    world(true)
+}
+
+fn world(timing: bool) {
     let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
     let errors_before = debug_errors();
     use_warp();
@@ -1938,6 +1952,97 @@ fn the_worlds_calls_run_through_our_tables_on_warp() {
     gate.store(1, Release);
     wait(2);
     assert_eq!(read(rb_out, 64)[60..64], [1000, 1001, 1002, 1003], "run once the gate opened");
+
+    if timing {
+        // Each family N times through gfx's table, then the same call on the PC objects.
+        const N: usize = 4000;
+        open();
+        call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)].as_ptr());
+        let (pv, pl) = unsafe { pc::<List>(list) };
+        let real_out = unsafe { real_resource(out).unwrap().GetGPUVirtualAddress() };
+        let time = |f: &mut dyn FnMut(usize)| {
+            let t = std::time::Instant::now();
+            for k in 0..N {
+                f(k);
+            }
+            t.elapsed().as_secs_f64() * 1e6 / N as f64
+        };
+        let mut rows: Vec<(&str, f64, f64)> = Vec::new();
+        call!(list, 25, fn(P), vpipe);
+        call!(list, 20, fn(D3D_PRIMITIVE_TOPOLOGY), D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        call!(list, 46, fn(u32, u64), 2, out_va);
+        gset(32, 600);
+        let ours = time(&mut |_| call!(list, 12, fn(u32, u32, u32, u32), 3, 1, 0, 0));
+        let raw = time(&mut |_| unsafe { (pv.DrawInstanced)(pl, 3, 1, 0, 0) });
+        rows.push(("draw (list 12)", ours, raw));
+        let ours = time(&mut |k| call!(list, 40, fn(u32, u32, *const u32, u32), 0, 2, [k as u32, 1].as_ptr(), 0));
+        let raw = time(&mut |k| unsafe { (pv.SetGraphicsRoot32BitConstants)(pl, 0, 2, [k as u32, 1].as_ptr() as *const c_void, 0) });
+        rows.push(("graphics constants (list 40)", ours, raw));
+        let ours = time(&mut |_| call!(list, 46, fn(u32, u64), 2, out_va));
+        let raw = time(&mut |_| unsafe { (pv.SetGraphicsRootUnorderedAccessView)(pl, 2, real_out) });
+        rows.push(("graphics root UAV (list 46)", ours, raw));
+        let ours = time(&mut |_| call!(list, 25, fn(P), vpipe));
+        let raw = time(&mut |_| unsafe { (pv.SetPipelineState)(pl, real_of(vpipe)) });
+        rows.push(("set pipeline (list 25)", ours, raw));
+        let ours = time(&mut |_| call!(list, 35, fn(u32, u64), 3, tab_view as u64));
+        let host_table = views::get().unwrap().host_table(tab_view as u64).unwrap();
+        let raw = time(&mut |_| unsafe { (pv.SetComputeRootDescriptorTable)(pl, 3, host_table) });
+        rows.push(("compute table (list 35)", ours, raw));
+        call!(list, 25, fn(P), cpipe);
+        let ours = time(&mut |_| call!(list, 14, fn(u32, u32, u32), 1, 1, 1));
+        let raw = time(&mut |_| unsafe { (pv.Dispatch)(pl, 1, 1, 1) });
+        rows.push(("dispatch (list 14)", ours, raw));
+        let ours = time(&mut |_| indirect(2, 48));
+        let (rsig, rargs) = (real_of(sigs[2]), real_of(args));
+        let raw = time(&mut |_| unsafe { (pv.ExecuteIndirect)(pl, rsig, 1, rargs, 48, std::ptr::null_mut(), 0) });
+        rows.push(("ExecuteIndirect (list 61)", ours, raw));
+        let ours = time(&mut |k| call!(dev, 71, fn(*const D3D12_RESOURCE_DESC, *const UavAt, usize), &tab_desc, &at, ring + 32 * (200 + k % 1000)));
+        let cpu: ID3D12DescriptorHeap = unsafe { dev12.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1024, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, NodeMask: 0 }) }.unwrap();
+        let (start, incr) = (unsafe { cpu.GetCPUDescriptorHandleForHeapStart() }.ptr, unsafe { dev12.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize);
+        let tab_real = real_resource(tab).unwrap();
+        let raw = time(&mut |k| unsafe { dev12.CreateUnorderedAccessView(&tab_real, None, Some(&at.0), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + (k % 1024) * incr }) });
+        rows.push(("UAV at an address (device 71)", ours, raw));
+        assert!(call!(list, 9, fn() -> HRESULT,).is_ok());
+        // Submits of empty lists, each once (the timed list's commands are never run; a list
+        // submitted again waits for its last run, as the PC runs a list once at a time).
+        let a2 = {
+            let mut a: P = std::ptr::null_mut();
+            assert!(call!(dev, 9, fn(u32, *const GUID, *mut P) -> HRESULT, 0, &NO_IID, &mut a).is_ok());
+            a
+        };
+        let empties: Vec<P> = (0..4 * 256)
+            .map(|_| {
+                let mut l: P = std::ptr::null_mut();
+                assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[0u32, 2, 1, 0], a2, std::ptr::null_mut(), &NO_IID, &mut l).is_ok());
+                assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
+                l
+            })
+            .collect();
+        let t = std::time::Instant::now();
+        for l in &empties[..256] {
+            call!(queue, 35, fn(u32, *const P, u64, u32), 1, l, 0, 0);
+        }
+        let ours = t.elapsed().as_secs_f64() * 1e6 / 256.0;
+        let (qv, ql) = unsafe { pc::<ID3D12CommandQueue>(queue) };
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 3).is_ok());
+        wait(3);
+        let t = std::time::Instant::now();
+        // The same work straight: the list between two timing lists, then a fence signal.
+        let f2: ID3D12Fence = unsafe { dev12.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        for (k, l) in empties[256..].chunks(3).take(256).enumerate() {
+            let r = [real_of(l[0]), real_of(l[1]), real_of(l[2])];
+            unsafe { (qv.ExecuteCommandLists)(ql, 3, r.as_ptr()) };
+            let _ = unsafe { (qv.Signal)(ql, f2.as_raw(), k as u64 + 1) };
+        }
+        let raw = t.elapsed().as_secs_f64() * 1e6 / 256.0;
+        rows.push(("execute (queue 35)", ours, raw));
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 4).is_ok());
+        wait(4);
+        println!("call costs on WARP, debug layer {}: microseconds a call (ours through the table, the same call straight, ours less straight)", if debug_layer_on() { "on" } else { "off" });
+        for (name, ours, raw) in rows {
+            println!("  {ours:>9.2} {raw:>9.2} {:>9.2}  {name}", ours - raw);
+        }
+    }
 
     if debug_layer_on() {
         assert_eq!(debug_errors(), errors_before, "no debug-layer errors");
