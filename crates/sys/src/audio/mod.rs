@@ -208,7 +208,8 @@ fn silent(kind: u32, id: u32) {
         5 => r.extend([(5, id, 0), (2, id, 0)]),
         _ => {
             host::log!("sys: audio command of type {kind} (voice {id})");
-            host::stop!("sys: an audio command of a type not read (X-263 names 1, 3 and 5)");
+            // Its plain result, as every command gets one.
+            host::stop!("sys: an audio command of a type not read (X-263 names 1, 3 and 5)", r.push_back((kind, id, 0)));
         }
     }
 }
@@ -277,7 +278,8 @@ pub(crate) unsafe extern "system" fn map_virtual(p: usize) -> u32 {
         Some(n) => n,
         None => {
             if m.all.len() >= (u32::MAX / 0x1000) as usize {
-                host::stop!("sys: audio hardware addresses: a million blocks mapped at once");
+                // No number left: 0, which the game's ApuMapApuAddress check treats as unmapped.
+                return host::stop!("sys: audio hardware addresses: a million blocks mapped at once", 0);
             }
             m.all.push(0);
             m.all.len() as u32 * 0x1000

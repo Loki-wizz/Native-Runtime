@@ -104,7 +104,8 @@ impl Pages {
             None => {
                 if self.next + count > INDEX_LIMIT {
                     host::log!("mem: XMemAllocatePhysicalPages: {count} pages past the game's 21-bit page numbers ({} in use)", self.next - 1);
-                    host::stop!("mem: physical pages past the game's 21-bit page-number field");
+                    gap!("mem: physical pages past the game's 21-bit page-number field");
+                    return None; // the console's failure: no pages
                 }
                 let f = self.next;
                 self.next += count;

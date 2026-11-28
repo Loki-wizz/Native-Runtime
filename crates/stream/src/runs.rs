@@ -43,6 +43,45 @@ impl Runs {
         self.sizes.len() - 1
     }
 
+    /// `len` units in pieces, from the lowest chunks first (so the highest empty out and can be
+    /// given up, `release_empty`): no run needs to lie in one place (a texture's tiles are
+    /// mapped piece by piece). None when fewer units are free: `add` a chunk of
+    /// `chunk_for(len - free_now())` and take again.
+    pub fn take_pieces(&mut self, len: u64) -> Option<Vec<(usize, u64, u64)>> {
+        if self.free_now() < len {
+            return None;
+        }
+        let (mut out, mut left) = (Vec::new(), len);
+        while left > 0 {
+            let (c, s, l) = self.free[0];
+            let n = l.min(left);
+            if n == l {
+                self.free.remove(0);
+            } else {
+                self.free[0] = (c, s + n, l - n);
+            }
+            out.push((c, s, n));
+            left -= n;
+        }
+        Some(out)
+    }
+
+    /// Units free now.
+    pub fn free_now(&self) -> u64 {
+        self.free.iter().map(|r| r.2).sum()
+    }
+
+    /// Chunks wholly free, all but the lowest one, given up: their indices are returned (never
+    /// used again) for their memory to be released.
+    pub fn release_empty(&mut self) -> Vec<usize> {
+        let empty: Vec<usize> = self.free.iter().filter(|&&(c, s, l)| s == 0 && l > 0 && l == self.sizes[c]).map(|r| r.0).skip(1).collect();
+        for &c in &empty {
+            self.free.retain(|r| r.0 != c);
+            self.sizes[c] = 0;
+        }
+        empty
+    }
+
     /// A run given back; merged with the free runs beside it.
     pub fn give(&mut self, chunk: usize, start: u64, len: u64) {
         let k = self.free.partition_point(|&(c, s, _)| (c, s) < (chunk, start));
@@ -90,5 +129,25 @@ mod tests {
         r.give(big, 0, 200);
         assert_eq!(r.free_units(), r.total(), "every run back");
         assert_eq!(r.take(100, 1), Some((c, 0)), "merged into one run again");
+    }
+
+    /// Pieces come from the lowest chunks first; chunks left wholly free are given up but one.
+    #[test]
+    fn pieces_fill_low_chunks_and_empty_chunks_are_given_up() {
+        let mut r = Runs::new(10);
+        let a = r.add(10);
+        let b = r.add(10);
+        let c = r.add(10);
+        assert_eq!(r.take_pieces(31), None, "more than is free");
+        let p = r.take_pieces(15).unwrap();
+        assert_eq!(p, vec![(a, 0, 10), (b, 0, 5)]);
+        let q = r.take_pieces(8).unwrap();
+        assert_eq!(q, vec![(b, 5, 5), (c, 0, 3)], "split over chunks");
+        for &(k, s, n) in p.iter().chain(&q) {
+            r.give(k, s, n);
+        }
+        assert_eq!(r.release_empty(), vec![b, c], "the lowest empty chunk kept");
+        assert_eq!(r.free_now(), 10);
+        assert_eq!(r.take_pieces(10).unwrap(), vec![(a, 0, 10)]);
     }
 }
