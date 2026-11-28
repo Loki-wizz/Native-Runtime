@@ -32,8 +32,8 @@ fn reg(s: &str) -> Option<Reg> {
 pub(super) fn parse(text: &str) -> Result<Vec<Plan>, String> {
     let hex = |x: &str| u32::from_str_radix(x.trim_start_matches("0x"), 16).map_err(|e| format!("{x}: {e}"));
     text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.split('#').next().unwrap().trim())
+        .filter(|l| !l.is_empty())
         .map(|l| {
             let mut w = l.split_whitespace();
             let (key, range) = (w.next().unwrap(), w.next().ok_or(format!("no range: {l}"))?);
@@ -53,14 +53,19 @@ pub(super) fn parse(text: &str) -> Result<Vec<Plan>, String> {
         .collect()
 }
 
-pub(super) fn plans() -> Vec<Plan> {
-    std::fs::read_to_string(host::paths::sites_dir().join("shader.walk-plans.txt")).ok().and_then(|t| parse(&t).ok()).unwrap_or_default()
+/// The plans in the sites folder (none when the file is absent; a bad line is an error).
+pub(super) fn plans() -> Result<Vec<Plan>, String> {
+    match std::fs::read_to_string(host::paths::sites_dir().join("shader.walk-plans.txt")) {
+        Ok(t) => parse(&t),
+        Err(_) => Ok(Vec::new()),
+    }
 }
 
 /// The region's text for a site whose walk loop starts at `plan.first`, in the hook's terms
 /// (`uint v{n}` / `s{n}`, the structure as `WALK_TLAS`).
 pub(super) fn site_text(code: &[Inst], plan: &Plan) -> Result<String, String> {
-    let s = walks::sites(code).into_iter().find(|s| s.inner.0 == plan.first).ok_or(format!("no walk site with its loop at {:#x}", plan.first))?;
+    // The region starts at the site's outermost walk loop (where its ray is read).
+    let s = walks::sites(code).into_iter().find(|s| s.ray.map(|r| r.entry) == Some(plan.first) || s.inner.0 == plan.first).ok_or(format!("no walk site with its loop at {:#x}", plan.first))?;
     let ray = s.ray.ok_or("the site's ray is not named")?;
     let mask = s.mask.ok_or("the site's mask is not known")?;
     let r = walks::Region { mask, hit: s.hit, origin: ray.origin, dir: ray.dir, tmin: None, tmax: ray.extent, flags: None, hit_out: plan.hit, instance: None, geometry: None, primitive: None, bary: None, far: plan.far };
@@ -73,7 +78,7 @@ mod tests {
 
     #[test]
     fn plan_lines_parse() {
-        let p = parse("# c\nabc 3708-3e1c hit=v18 far=v33\n").unwrap();
+        let p = parse("# c\nabc 3708-3e1c hit=v18 far=v33  # a note\n").unwrap();
         assert_eq!(p, vec![Plan { key: "abc".into(), first: 0x3708, last: 0x3e1c, hit: Some(V + 18), far: Some(V + 33) }]);
         assert!(parse("abc 1-2 x=v1").is_err() && parse("abc 1-2 hit=q1").is_err());
     }
@@ -81,7 +86,7 @@ mod tests {
     /// Every planned site's text compiles in a compute program with PC DXC.
     #[test]
     fn planned_sites_compile() {
-        let plans = plans();
+        let plans = plans().unwrap();
         if plans.is_empty() {
             eprintln!("no walk plans in the sites folder");
             return;
