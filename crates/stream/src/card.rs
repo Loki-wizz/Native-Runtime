@@ -33,8 +33,9 @@ static WRITTEN_MADE: host::Counter = host::Counter::new("stream: processor-writt
 static OVERLAPPED: host::Counter = host::Counter::new("stream: processor-written textures dropped for a newer one over their span");
 static FOREIGN: host::Counter = host::Counter::new("stream: processor-written textures registered over another card texture's home");
 static REWRITES: host::Counter = host::Counter::new("stream: levels of processor-written textures converted again (XG copies, processor maps)");
-static MAPPED: host::Counter = host::Counter::new("stream: textures the processor maps, converted once a frame when their bytes change (X-480)");
-static MAPPED_FRAMES: host::Counter = host::Counter::new("stream: mapped textures converted again (their bytes changed since the last frame)");
+static MAPPED: host::Counter = host::Counter::new("stream: textures the processor maps, converted at each unmap (X-484) and, for Bink's planes, at each decode (X-480, X-582)");
+static MAPPED_FRAMES: host::Counter = host::Counter::new("stream: Bink planes converted at a decode (the set just decoded, X-581)");
+static NOT_BINK: host::Counter = host::Counter::new("stream: mapped textures that are no Bink plane (converted at their unmap only: a write after the unmap does not reach the card)");
 static MAPPED_GONE: host::Counter = host::Counter::new("stream: mapped textures no longer converted (their address's home is no longer theirs: released)");
 static MAPPED_WRITES: host::Counter = host::Counter::new("stream: levels of gfx-made textures converted after a processor map wrote them (X-393)");
 static TILES_FREED: host::Counter = host::Counter::new("stream: 64 KiB card tiles taken back from unmapped texture levels");
@@ -82,14 +83,15 @@ pub struct D3dCard {
     mapped: HashMap<u64, Mapped>,
 }
 
-/// A texture the processor maps: its resource (gfx's), the game's description, where the
-/// processor writes its console bytes (`len` of them), and those bytes as last converted.
+/// A texture the processor maps: its resource (gfx's), the game's description, and where the
+/// processor writes its console bytes (`len` of them).
 struct Mapped {
     res: ID3D12Resource,
     desc: D3D12_RESOURCE_DESC,
     cpu: u64,
     len: usize,
-    last: Vec<u8>,
+    /// Counted as no Bink plane once (`NOT_BINK`).
+    counted: bool,
 }
 
 /// A send's work: made with the pool's lock held (`D3dCard::begin`), filled from the range's
@@ -107,6 +109,8 @@ pub struct Job {
 enum What {
     Levels { va: u64, subs: Vec<u32>, res: ID3D12Resource, desc: D3D12_RESOURCE_DESC, pattern: &'static Pattern, levels: Vec<Level> },
     Buffer { gpu: u64, dst: ID3D12Resource },
+    /// Every subresource of a mapped texture from its console bytes (a Bink decode).
+    Whole { va: u64, res: ID3D12Resource, desc: D3D12_RESOURCE_DESC, pattern: &'static Pattern, levels: Vec<Level>, subs: Vec<u32>, slice: usize },
     /// One subresource's linear rows (an XG copy): no console layout on the way.
     Rows { va: u64, sub: u32, res: ID3D12Resource, bytes: usize },
 }
@@ -131,6 +135,10 @@ impl Job {
             What::Levels { desc, pattern, levels, subs, .. } => fill_levels(&self.up, desc, pattern, levels, subs, &|_| src),
             // SAFETY: the mapping is `len` bytes, the job's own.
             What::Buffer { .. } => unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), self.up.at, self.up.len.min(src.len())) },
+            What::Whole { desc, pattern, levels, subs, slice, .. } => {
+                let mips = desc.MipLevels as u32;
+                fill_levels(&self.up, desc, pattern, levels, subs, &|sub| &src[(sub / mips) as usize * slice + levels[(sub % mips) as usize].start..]);
+            }
             What::Rows { .. } => unreachable!("rows are filled by fill_rows"),
         }
     }
@@ -382,11 +390,69 @@ impl D3dCard {
         let r = match j.what {
             What::Levels { va, subs, res, .. } => self.finish_levels(j.range, va, &subs, &res, j.up),
             What::Buffer { gpu, dst } => self.finish_buffer(j.range, gpu, j.len, dst, j.up),
-            What::Rows { .. } => unreachable!("rows finish in finish_rows"),
+            What::Whole { .. } | What::Rows { .. } => unreachable!("finished by finish_whole and finish_rows"),
         };
         if let Err(e) = r {
             FAILED.hit();
             host::log!("stream: a card copy of {} bytes refused: {e}", j.len);
+        }
+    }
+
+    /// The pool's lock held: uploads for the mapped textures whose bytes are at processor
+    /// addresses `planes` (the set Bink just decoded), each with its console bytes' address
+    /// and length. A texture of stream's own there converts here (none is known).
+    pub fn begin_planes(&mut self, planes: &[u64]) -> Vec<(Job, u64, usize)> {
+        // A plane's address is in its texture's bytes (the game adds the map range's offset).
+        let vas: Vec<u64> = self.mapped.iter().filter(|(_, m)| planes.iter().any(|&p| p >= m.cpu && p < m.cpu + m.len as u64)).map(|(&va, _)| va).collect();
+        let mut jobs = Vec::new();
+        for va in vas {
+            let m = &self.mapped[&va];
+            if only_ours(&m.res) {
+                MAPPED_GONE.hit();
+                self.mapped.remove(&va);
+                continue;
+            }
+            let (res, d, cpu, len) = (m.res.clone(), m.desc, m.cpu, m.len);
+            if !readable(cpu, len as u64) {
+                host::stub!("stream: a Bink plane whose bytes are not readable (not converted)");
+                continue;
+            }
+            if self.textures.contains_key(&va) {
+                host::stub!("stream: a Bink plane that is a texture of stream's own (converted under the lock)");
+                self.processor_wrote(va, cpu, &res, &d);
+                continue;
+            }
+            let pdesc = unsafe { res.GetDesc() };
+            let layout = if d.Layout.0 == 0 { 0x105 } else { d.Layout.0 as u32 };
+            let Some(shape) = layout::Shape::of(d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize.max(1), pdesc.MipLevels, d.Format.0 as u32, layout, d.SampleDesc.Count) else { continue };
+            let subs: Vec<u32> = (0..shape.mips * shape.arrays).collect();
+            let (fps, rows, total) = self.footprints(&pdesc, &subs);
+            match self.upload_buffer(total, fps, rows) {
+                Ok(up) => jobs.push((Job { range: 0, ticket: 0, len: total, up, what: What::Whole { va, res, desc: pdesc, pattern: shape.pattern, levels: shape.levels, subs, slice: shape.slice } }, cpu, len)),
+                Err(e) => {
+                    FAILED.hit();
+                    host::log!("stream: an upload for Bink plane {va:#x} refused: {e}");
+                }
+            }
+        }
+        jobs
+    }
+
+    /// The pool's lock held again: a filled plane copied in, unless gfx released it meanwhile.
+    pub fn finish_whole(&mut self, j: Job) {
+        let What::Whole { va, res, subs, .. } = j.what else { unreachable!("finish_whole on a job that is not a whole texture") };
+        if !self.mapped.get(&va).is_some_and(|m| m.res == res) {
+            STALE_JOBS.hit();
+            return;
+        }
+        match self.copy_levels(&res, &subs, j.up) {
+            Ok(()) => {
+                MAPPED_FRAMES.hit();
+            }
+            Err(e) => {
+                FAILED.hit();
+                host::log!("stream: Bink plane {va:#x} refused: {e}");
+            }
         }
     }
 
@@ -817,8 +883,8 @@ impl D3dCard {
     }
 
     /// The processor maps the texture at game address `va` (gfx's `res`, the game's description
-    /// `d`), its console bytes at processor address `cpu`: from now on they are converted once a
-    /// frame when they change (`mapped_frame`), as the game writes them after the unmap (X-480).
+    /// `d`), its console bytes at processor address `cpu`: converted at each unmap and, for a
+    /// Bink plane, at each decode of its set (`mapped_frame`, `begin_planes`; X-480, X-581).
     pub fn texture_mapped(&mut self, va: u64, cpu: u64, res: &ID3D12Resource, d: &D3D12_RESOURCE_DESC) {
         if self.mapped.get(&va).is_some_and(|m| m.res == *res) {
             return;
@@ -831,23 +897,29 @@ impl D3dCard {
             return;
         };
         MAPPED.hit();
-        self.mapped.insert(va, Mapped { res: res.clone(), desc: *d, cpu, len: shape.slice * shape.arrays as usize, last: Vec::new() });
+        self.mapped.insert(va, Mapped { res: res.clone(), desc: *d, cpu, len: shape.slice * shape.arrays as usize, counted: false });
     }
 
-    /// Once a frame, and at an unmap for that texture (`only`): each mapped texture whose bytes
-    /// changed since its last conversion is converted again; one gfx released (stream holds its
-    /// last reference) is dropped. A texture is known by its own resource, wherever gfx placed it
-    /// (its own home, or inside a larger piece such as the graphics heap).
-    // ponytail: a whole compare of each mapped texture a frame (Bink's planes: a few MB), and
-    // converted after the present, so a plane drawn in the frame it was decoded shows a frame
-    // late; convert at BinkDoFrameAsyncWait's return (X-481) if the video shows it.
-    pub fn mapped_frame(&mut self, only: Option<u64>) {
+    /// At an unmap of the texture at `only`: its bytes, written while it was held, are converted
+    /// (X-484). Once a frame (None): textures gfx released (stream holds the last reference)
+    /// are dropped, and one that is no Bink plane (`planes(at, len)`: whether Bink registered a
+    /// plane in those processor bytes) is counted once. A texture is known by its own resource, wherever gfx
+    /// placed it. Nothing is compared or converted once a frame: Bink's planes convert at its
+    /// decode (`begin_planes`).
+    pub fn mapped_frame(&mut self, only: Option<u64>, planes: &dyn Fn(u64, u64) -> bool) {
         let vas: Vec<u64> = self.mapped.keys().copied().filter(|&va| only.is_none_or(|o| o == va)).collect();
         for va in vas {
-            let m = &self.mapped[&va];
+            let m = self.mapped.get_mut(&va).unwrap();
             if only_ours(&m.res) {
                 MAPPED_GONE.hit();
                 self.mapped.remove(&va);
+                continue;
+            }
+            if only.is_none() {
+                if !m.counted && !planes(m.cpu, m.len as u64) {
+                    m.counted = true;
+                    NOT_BINK.hit();
+                }
                 continue;
             }
             if !readable(m.cpu, m.len as u64) {
@@ -856,16 +928,8 @@ impl D3dCard {
                 self.mapped.remove(&va);
                 continue;
             }
-            // SAFETY: checked readable just now; the game's own bytes at its own address.
-            let now = unsafe { std::slice::from_raw_parts(m.cpu as *const u8, m.len) };
-            if now == &m.last[..] {
-                continue;
-            }
-            let (res, desc, cpu, last) = (m.res.clone(), m.desc, m.cpu, now.to_vec());
-            if self.processor_wrote(va, cpu, &res, &desc) {
-                MAPPED_FRAMES.hit();
-                self.mapped.get_mut(&va).unwrap().last = last;
-            }
+            let (res, desc, cpu) = (m.res.clone(), m.desc, m.cpu);
+            self.processor_wrote(va, cpu, &res, &desc);
         }
     }
 
@@ -1210,10 +1274,11 @@ mod tests {
     /// the card texture from the game's bytes at the address, never from the home, and it
     /// becomes the address's home; a level written again is converted again.
     /// c-warp68's case, smaller: a linear A8 texture gfx made over game memory (its own card
-    /// home), mapped once and written by the processor after (Bink, X-480). Each frame converts
-    /// it when its bytes changed, not when they did not; released (home gone), it is dropped.
+    /// home), mapped and written by the processor. Its unmap converts it (a held map's writes,
+    /// X-484); once a frame converts nothing; as a Bink plane it converts at a decode of its set
+    /// (X-581), outside the lock; released (home gone), it is dropped.
     #[test]
-    fn a_mapped_texture_is_converted_each_frame_its_bytes_change() {
+    fn a_mapped_texture_is_converted_at_its_unmap_and_at_a_bink_decode() {
         let device = warp();
         let mut card = D3dCard::new(device.clone(), |_, _| {}).unwrap();
         let (mapped, va) = game_memory();
@@ -1230,20 +1295,32 @@ mod tests {
         };
         // gfx holds the game's object (here `res` itself); placed anywhere, not only as a home.
         card.texture_mapped(va, va, &res, &d);
-        let lin = fill(mapped, 1);
-        let frames = MAPPED_FRAMES.get();
         assert_eq!(card.mapped.len(), 1);
-        card.mapped_frame(None);
-        assert_eq!(MAPPED_FRAMES.get(), frames + 1, "converted");
+        let lin = fill(mapped, 1);
+        card.mapped_frame(Some(va), &|_, _| false);
         wait_idle(&card);
-        assert!(read_back(&mut card, &res, &pdesc, 3) == lin, "every level");
-        card.mapped_frame(None);
-        assert_eq!(MAPPED_FRAMES.get(), frames + 1, "unchanged bytes: not converted again");
+        assert!(read_back(&mut card, &res, &pdesc, 3) == lin, "converted at its unmap, every level");
+        let (writes, not_bink) = (MAPPED_WRITES.get(), NOT_BINK.get());
+        fill(mapped, 50);
+        card.mapped_frame(None, &|_, _| false);
+        card.mapped_frame(None, &|_, _| false);
+        assert_eq!(MAPPED_WRITES.get(), writes, "nothing converted once a frame");
+        assert_eq!(NOT_BINK.get(), not_bink + 1, "no Bink plane: counted once");
+        // A decode of its set: converted from its bytes, the lock's part apart from the fill.
         let lin = fill(mapped, 77);
-        card.mapped_frame(None);
-        assert!(read_back(&mut card, &res, &pdesc, 3) == lin, "written again after the map: converted again");
+        let frames = MAPPED_FRAMES.get();
+        assert!(card.begin_planes(&[va + 4096]).is_empty(), "another plane's address");
+        let jobs = card.begin_planes(&[va + 16]);
+        assert_eq!(jobs.len(), 1);
+        for (mut j, cpu, len) in jobs {
+            j.fill(unsafe { std::slice::from_raw_parts(cpu as *const u8, len) });
+            card.finish_whole(j);
+        }
+        assert_eq!(MAPPED_FRAMES.get(), frames + 1);
+        wait_idle(&card);
+        assert!(read_back(&mut card, &res, &pdesc, 3) == lin, "converted at the decode");
         drop(res);
-        card.mapped_frame(None);
+        card.mapped_frame(None, &|_, _| true);
         assert!(card.mapped.is_empty(), "released by gfx: dropped");
     }
 

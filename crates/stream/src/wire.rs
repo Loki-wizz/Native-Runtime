@@ -260,12 +260,42 @@ fn texture_mapped(va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D12Res
     }
 }
 
-/// Once a frame (gfx, after a present; None) and at a texture's unmap (its address): mapped
-/// textures whose bytes changed are converted.
+/// Once a frame (gfx, after a present; None: released ones dropped, nothing converted) and at a
+/// texture's unmap (its address: converted).
 fn mapped_frame(only: Option<u64>) {
     let mut g = LIVE.lock().unwrap();
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
-        c.mapped_frame(only);
+        c.mapped_frame(only, &crate::bink::is_plane);
+    }
+}
+
+/// Bink decoded a frame into the planes at processor addresses `planes`: their textures are
+/// converted, the lock held only to make the uploads and record the copies.
+pub fn bink_decoded(planes: &[u64]) {
+    let jobs = {
+        let mut g = LIVE.lock().unwrap();
+        match live(&mut g).and_then(|l| l.card.as_mut()) {
+            Some(c) => c.begin_planes(planes),
+            None => return,
+        }
+    };
+    if jobs.is_empty() {
+        return;
+    }
+    let filled: Vec<Job> = jobs
+        .into_iter()
+        .map(|(mut j, at, len)| {
+            // SAFETY: checked readable at begin; the game's own plane, written by Bink before
+            // the decode call returned.
+            j.fill(unsafe { std::slice::from_raw_parts(at as *const u8, len) });
+            j
+        })
+        .collect();
+    let mut g = LIVE.lock().unwrap();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        for j in filled {
+            c.finish_whole(j);
+        }
     }
 }
 
