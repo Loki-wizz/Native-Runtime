@@ -1,7 +1,7 @@
 //! Bink's decode points (Bink2Scarlett.dll, the game's own DLL): the frame buffers the game
 //! registers, and the calls after which a set of planes holds a new frame. Stream converts the
 //! planes of that set there, from the bytes Bink wrote, and at no other time.
-//! exe: X-480 (the planes are mapped textures), X-581 (the frame-buffer struct), X-582 (every
+//! exe: X-480 (the planes are mapped textures), X-581 (the frame-buffer struct), X-586 (+0x14 advanced at a frame's completion), X-582 (every
 //! asynchronous decode ends in a Wait; one synchronous decode on the seek path), X-583 (a
 //! texture slot and a map per plane; a texture over two planes converts once per plane).
 
@@ -87,14 +87,76 @@ extern "system" fn do_frame(bink: usize) -> usize {
     r
 }
 
-/// A decode ended: the set Bink just wrote (struct +0x14, X-581) is converted.
+/// The set a decode wrote, from the struct's +0x14 at the decode's return: Bink advances it
+/// when a frame completes (X-586), so the set just written is taken to be the one before it
+/// (inferred; `VICTORY_BINK_SET=0` takes +0x14 itself). The two proof counters say which set
+/// changed in a run.
+fn written_set(fb: usize) -> Option<u32> {
+    static AT_INDEX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let (count, idx) = unsafe { ((fb as *const u32).read_unaligned(), ((fb + 0x14) as *const u32).read_unaligned()) };
+    if count == 0 {
+        return None;
+    }
+    if *AT_INDEX.get_or_init(|| std::env::var("VICTORY_BINK_SET").is_ok_and(|v| v == "0")) {
+        Some(idx % count)
+    } else {
+        Some((idx + count - 1) % count)
+    }
+}
+
+static CHANGED_BEFORE: host::Counter = host::Counter::new("stream: Bink decodes whose luma changed in the set before +0x14 (the set converted, unless VICTORY_BINK_SET=0)");
+static CHANGED_AT: host::Counter = host::Counter::new("stream: Bink decodes whose luma changed in the set at +0x14");
+
+/// A sample of a set's first plane (256 words across pitch x height bytes): for the proof
+/// counters only.
+fn luma_sample(fb: usize, set: u32) -> Option<u64> {
+    let (addr, pitch) = *unsafe { planes(fb, set) }.first()?;
+    let height = unsafe { ((fb + 8) as *const u32).read_unaligned() } as u64;
+    let len = pitch as u64 * height;
+    if len < 8 {
+        return None;
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for i in 0..256u64 {
+        // SAFETY: inside the plane Bink writes, the game's own memory.
+        let w = unsafe { ((addr + (i * len / 256).min(len - 8) & !7) as *const u64).read_unaligned() };
+        h = (h ^ w).wrapping_mul(0x100_0000_01b3);
+    }
+    Some(h)
+}
+
+/// The proof: which candidate set's luma changed since this video's last decode.
+fn prove(bink: usize, fb: usize) {
+    static LAST: Mutex<Vec<(usize, u32, u64)>> = Mutex::new(Vec::new());
+    let (count, idx) = unsafe { ((fb as *const u32).read_unaligned(), ((fb + 0x14) as *const u32).read_unaligned()) };
+    if count < 2 {
+        return;
+    }
+    let mut last = LAST.lock().unwrap();
+    for (set, c) in [((idx + count - 1) % count, &CHANGED_BEFORE), (idx % count, &CHANGED_AT)] {
+        let Some(h) = luma_sample(fb, set) else { continue };
+        match last.iter_mut().find(|e| e.0 == bink && e.1 == set) {
+            Some(e) if e.2 != h => {
+                c.hit();
+                e.2 = h;
+            }
+            Some(_) => {}
+            None => last.push((bink, set, h)),
+        }
+    }
+}
+
+/// A decode ended: the set Bink just wrote is converted.
+// ponytail: a catch-up step (several NextFrame/Multi/Wait in one step, X-586) converts at every
+// Wait; convert once at the step's end (the game's stamp) if videos show the cost.
 fn decoded(bink: usize) {
     let Some(fb) = FRAME_BUFFERS.lock().unwrap().iter().find(|&&(b, _)| b == bink).map(|&(_, f)| f) else {
         UNREGISTERED.hit();
         return;
     };
     DECODES.hit();
-    let set = unsafe { ((fb + 0x14) as *const u32).read_unaligned() };
+    prove(bink, fb);
+    let Some(set) = written_set(fb) else { return };
     let addrs: Vec<u64> = unsafe { planes(fb, set) }.into_iter().map(|(a, _)| a).collect();
     crate::wire::bink_decoded(&addrs);
 }
@@ -133,6 +195,11 @@ mod tests {
         REGISTER.store(real_register as *const () as usize, Ordering::Release);
         assert_eq!(register(0xb1, at), 7, "the real function's answer");
         assert!(is_plane(0x1000_1000, 1) && is_plane(0x100f_0000, 0x2000_0000) && !is_plane(0x1000_3000, 0x1000), "every registered plane, and only those");
+        // +0x14 has advanced past the set written (X-586): set 0 named, set 1 written; and the
+        // other way round.
+        assert_eq!(written_set(at), Some(1));
+        fb[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(written_set(fb.as_ptr() as usize), Some(0));
         // A decode of a video never registered converts nothing, counted.
         let before = UNREGISTERED.get();
         decoded(0xdead);
