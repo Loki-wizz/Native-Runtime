@@ -3591,7 +3591,39 @@ fn census(list: *mut c_void, what: std::fmt::Arguments) {
     host::log!("gfx: census present {n}: {what} on {}: pipeline {num} [{progs}] into [{}]; root views [{views}]", object_name(real_of(list)), targets.join(", "));
 }
 
-static WAITING: host::Counter = host::Counter::new("gfx: draws and dispatches skipped waiting for a pipeline being made (theory: 0; only a pipeline not made in 10 s)");
+/// The frame's work (TOP10 a3): draws, dispatches, mesh dispatches, indirect executes and
+/// pipeline binds, an atomic add each, handed to the meter (per-second line) and the totals once
+/// a present.
+pub(crate) const DRAW: usize = 0;
+pub(crate) const DISPATCH: usize = 1;
+pub(crate) const MESH: usize = 2;
+pub(crate) const INDIRECT: usize = 3;
+const BIND: usize = 4;
+static TALLY: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static TALLIED: [host::Counter; 5] = [
+    host::Counter::new("gfx: draws"),
+    host::Counter::new("gfx: dispatches"),
+    host::Counter::new("gfx: mesh dispatches"),
+    host::Counter::new("gfx: indirect executes"),
+    host::Counter::new("gfx: pipelines bound"),
+];
+
+#[inline]
+pub(crate) fn tally(k: usize) {
+    TALLY[k].fetch_add(1, Relaxed);
+}
+
+pub(crate) fn tallies_to_meter() {
+    for (t, c) in TALLY.iter().zip(&TALLIED) {
+        let n = t.swap(0, Relaxed);
+        if n != 0 {
+            c.add(n);
+            host::meter::count(c.name, n, false);
+        }
+    }
+}
+
+static WAITING: host::Counter =host::Counter::new("gfx: draws and dispatches skipped waiting for a pipeline being made (theory: 0; only a pipeline not made in 10 s)");
 static WAITED: host::Counter = host::Counter::new("gfx: draws and dispatches that waited for their pipeline (a first bind on a cold cache)");
 static MADE_HERE: host::Counter = host::Counter::new("gfx: pipelines a draw made on its own thread (no worker had started them)");
 
@@ -5152,6 +5184,7 @@ fn cursor_unmoved(list: *mut c_void) {
 }
 unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, first: u32, first_inst: u32) {
     let _ours = crate::ours_at(61, "list_draw");
+    tally(DRAW);
     cursor_unmoved(this);
     if !ready(this) {
         return;
@@ -5177,6 +5210,7 @@ unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, f
 }
 unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: u32, first: u32, base: i32, first_inst: u32) {
     let _ours = crate::ours_at(62, "list_draw_indexed");
+    tally(DRAW);
     cursor_unmoved(this);
     if !ready(this) {
         return;
@@ -5202,6 +5236,7 @@ unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: 
 }
 unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
     let _ours = crate::ours_at(63, "list_dispatch");
+    tally(DISPATCH);
     cursor_unmoved(this);
     if !ready(this) {
         return;
@@ -5262,6 +5297,10 @@ unsafe extern "system" fn list_dispatch_x(this: *mut c_void, x: u32, y: u32, z: 
     // ceil(n / group size) groups and masks the last group's threads past n.
     // ponytail: the PC runs the last group whole; a bound in the program (lane D) is the full form.
     if flags & 0x20 != 0 {
+        // The group size is known once the pipeline is made: waited for first.
+        if !ready(this) {
+            return;
+        }
         let p = pre(this).pipeline.load(Relaxed);
         let t = if p.is_null() { 0 } else { pre(p).threads.load(Relaxed) };
         let size = [t & 0x1f_ffff, t >> 21 & 0x1f_ffff, t >> 42 & 0x1f_ffff].map(|v| v as u32);
@@ -5321,6 +5360,7 @@ static THREAD_DISPATCHES: host::Counter = host::Counter::new("gfx: DispatchX cal
 /// without its programs is skipped and counted, as draws are); lane G owns the mesh programs.
 unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
     let _ours = crate::ours_at(64, "list_dispatch_mesh");
+    tally(MESH);
     cursor_unmoved(this);
     if !ready(this) {
         return;
@@ -5794,6 +5834,7 @@ unsafe extern "system" fn list_stencil_ref(this: *mut c_void, s: u32) {
 }
 unsafe extern "system" fn list_set_pipeline(this: *mut c_void, p: *mut c_void) {
     let _ours = crate::ours_at(86, "list_set_pipeline");
+    tally(BIND);
     first_bind(p);
     pre(this).pipeline.store(p, Relaxed);
     pre(this).fade_on.store(false, Relaxed);

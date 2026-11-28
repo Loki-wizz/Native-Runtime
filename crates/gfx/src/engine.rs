@@ -210,18 +210,18 @@ pub(crate) fn program(container: &[u8]) -> Result<Program, String> {
         None => String::new(),
     };
     let dir = dir().join("dxil");
-    let cached_bind = || std::fs::read(dir.join(format!("{key}.bind"))).ok();
+    let cached_bind = || cache_read(&dir.join(format!("{key}.bind")));
     let (dxil, bind): (Option<Arc<[u8]>>, Option<Vec<u8>>) = match shader::overrides::find(&key, &profile) {
         Some(o) => {
             OVERRIDES_USED.hit();
             (Some(o.dxil), o.bind.map(|b| b.to_vec()).or_else(cached_bind))
         }
-        None => (std::fs::read(dir.join(format!("{key}.dxil"))).ok().map(Into::into), cached_bind()),
+        None => (cache_read(&dir.join(format!("{key}.dxil"))).map(Into::into), cached_bind()),
     };
     // Not in the offline cache: translated here, on a pipeline worker, and written into it.
     let (dxil, bind) = match (dxil, bind) {
         (None, _) | (_, None) if crate::later::on_worker() && !pair_forms_only(&key) && translate_here(container, &key) => {
-            (std::fs::read(dir.join(format!("{key}.dxil"))).ok().map(Into::into), cached_bind())
+            (cache_read(&dir.join(format!("{key}.dxil"))).map(Into::into), cached_bind())
         }
         x => x,
     };
@@ -267,20 +267,16 @@ fn translate_here(container: &[u8], key: &str) -> bool {
         Ok(files) => {
             static LISTS: Mutex<()> = Mutex::new(());
             let d = dir();
-            for (path, bytes) in &files {
-                let to = d.join(path);
-                if path.ends_with(".tsv") {
-                    let _g = LISTS.lock().unwrap();
-                    use std::io::Write;
-                    let _ = std::fs::OpenOptions::new().append(true).create(true).open(&to).and_then(|mut f| f.write_all(bytes));
-                } else {
-                    // Whole or not at all for the other workers reading the cache: a temporary, renamed.
-                    let _ = to.parent().map(std::fs::create_dir_all);
-                    let tmp = to.with_extension(format!("tmp{}", std::process::id()));
-                    if std::fs::write(&tmp, bytes).is_ok() {
-                        let _ = std::fs::rename(&tmp, &to);
-                    }
-                }
+            let (lists, programs): (Vec<_>, Vec<_>) = files.iter().cloned().partition(|(path, _)| path.ends_with(".tsv"));
+            let _g = LISTS.lock().unwrap();
+            // Into the cache's pack (one writer at a time: lane D's contract), or loose files
+            // where it has none; then the list lines.
+            if let Err(e) = xlate::cachepack::add(&d, &programs) {
+                host::log!("gfx: container {key}: its programs not added to the cache: {e}");
+            }
+            for (path, bytes) in &lists {
+                use std::io::Write;
+                let _ = std::fs::OpenOptions::new().append(true).create(true).open(d.join(path)).and_then(|mut f| f.write_all(bytes));
             }
             TRANSLATED_HERE.hit();
             host::log!("gfx: container {key} translated at run time ({} files, {:.0} ms): written into the cache", files.len(), t.elapsed().as_secs_f64() * 1000.0);
@@ -294,13 +290,23 @@ fn translate_here(container: &[u8], key: &str) -> bool {
     }
 }
 
+/// A file of the shader cache: from its pack (lane D's cachepack, opened once) or, where the
+/// cache has none, the loose file.
+fn cache_read(p: &std::path::Path) -> Option<Vec<u8>> {
+    let d = dir();
+    match p.strip_prefix(&d) {
+        Ok(rel) => xlate::cachepack::read(&d, &rel.to_string_lossy().replace('\\', "/")),
+        Err(_) => std::fs::read(p).ok(),
+    }
+}
+
 /// A program from the files `<base>.dxil` and `<base>.bind` (None: not there), cached by base.
 fn files(base: std::path::PathBuf, key: &str) -> Option<Result<Program, String>> {
     static C: Mutex<Option<HashMap<std::path::PathBuf, Option<Result<Program, String>>>>> = Mutex::new(None);
     if let Some(p) = C.lock().unwrap().get_or_insert_with(HashMap::new).get(&base) {
         return p.clone();
     }
-    let with = |ext: &str| std::fs::read(format!("{}.{ext}", base.display())).ok();
+    let with = |ext: &str| cache_read(std::path::Path::new(&format!("{}.{ext}", base.display())));
     let p = with("dxil").zip(with("bind")).map(|(dxil, b)| {
         parse(&String::from_utf8_lossy(&b)).map(|bind| Program { dxil: dxil.into(), bind: Arc::new(bind), key: key.to_string() }).map_err(|e| {
             host::log!("gfx: engine program {}: {e}", base.display());
@@ -742,8 +748,8 @@ impl Bounded {
     /// `key`'s program with `form` (".tc": bounded; "": the plain one, for comparison).
     pub(crate) fn files(key: &str, form: &str) -> Option<Arc<Bounded>> {
         let d = dir().join("dxil");
-        let dxil = std::fs::read(d.join(format!("{key}{form}.dxil"))).ok()?;
-        let bind = parse(&std::fs::read_to_string(d.join(format!("{key}{form}.bind"))).ok()?).ok()?;
+        let dxil = cache_read(&d.join(format!("{key}{form}.dxil")))?;
+        let bind = parse(&String::from_utf8_lossy(&cache_read(&d.join(format!("{key}{form}.bind")))?)).ok()?;
         Some(Arc::new(Bounded { dxil: dxil.into(), bind, made: OnceLock::new(), queued: Default::default() }))
     }
     /// Its pipeline, root and layout (None: refused, or not made yet: queued at the first ask).
@@ -847,7 +853,7 @@ pub(crate) fn rect_gs(vs: &[u8]) -> Option<Arc<[u8]>> {
     static M: OnceLock<HashMap<String, String>> = OnceLock::new();
     let m = M.get_or_init(|| std::fs::read_to_string(dir().join("rectgs.tsv")).unwrap_or_default().lines().filter_map(|l| l.split_once('\t')).map(|(v, g)| (v.to_string(), g.to_string())).collect());
     let g = m.get(&shader::overrides::digest(vs)?)?;
-    std::fs::read(dir().join("rectgs").join(format!("{g}.dxil"))).ok().map(Into::into)
+    cache_read(&dir().join("rectgs").join(format!("{g}.dxil"))).map(Into::into)
 }
 
 #[cfg(test)]

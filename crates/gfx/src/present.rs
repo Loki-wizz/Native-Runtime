@@ -286,6 +286,7 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
             pr.swap.Present(1, DXGI_PRESENT(0))
         };
         crate::frames::shown(k, &pr.swap);
+        crate::tallies_to_meter();
         host::meter::present();
         crate::programs::frame_done();
         crate::viewcache::frame_done();
