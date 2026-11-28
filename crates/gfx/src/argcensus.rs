@@ -86,11 +86,6 @@ struct Sample {
     words: usize,
     at: At,
     late: bool,
-    /// The list's mark the call fell in (passes.rs), and whether it is one of a key's 8 samples
-    /// (logged when done); the rest are copied only for the stall report, which prints the ones
-    /// at the mark the card is in.
-    mark: usize,
-    logged: bool,
     /// Processor samples: the words as the submit found them (the processor's writes are done by
     /// then; the read when done may show a later frame's).
     at_submit: std::sync::OnceLock<Vec<u32>>,
@@ -194,21 +189,30 @@ unsafe fn census(list: *mut c_void, sites: [usize; 2], kind: Shape, real: *mut c
             true
         }
     };
-    // (Past a key's 8 samples, with pass times on: still copied by the card, for the stall report.)
-    if !take && (by_processor(key.state) || !crate::passes::times_on()) {
-        return;
-    }
     let words = match kind {
         Shape::Draw => 4,
         Shape::DrawIndexed => 5,
         _ => 3,
     };
     let by_processor = by_processor(key.state);
+    // Every call (pass times on): its arguments, copied by the card right before it into the
+    // record's slot of the run's progress buffer, so a stall names the call the card is in.
+    let last = !by_processor && crate::passes::times_on();
+    if !take && !last {
+        return;
+    }
     if !by_processor {
         // Read as a copy source too, from the state the list holds for it (states.rs).
         crate::states::read(list, real, D3D12_RESOURCE_STATE_COPY_SOURCE.0);
     }
     let taken = crate::passes::with_open(list, |rec| {
+        if last {
+            let (v, r) = unsafe { crate::pc::<crate::List>(list) };
+            rec.last_call(v, r, kind, real, off, words as u64 * 4);
+        }
+        if !take {
+            return Some(());
+        }
         let at = if by_processor {
             At::Processor(unsafe { ID3D12Resource::from_raw_borrowed(&real) }?.clone(), off)
         } else {
@@ -218,7 +222,7 @@ unsafe fn census(list: *mut c_void, sites: [usize; 2], kind: Shape, real: *mut c
             unsafe { (v.CopyBufferRegion)(r, dst, at, real, off, words as u64 * 4) };
             At::Card(page, at)
         };
-        rec.census.samples.push(Sample { key, words, at, late, mark: rec.mark_now(), logged: take, at_submit: Default::default() });
+        rec.census.samples.push(Sample { key, words, at, late, at_submit: Default::default() });
         Some(())
     });
     if taken.flatten().is_none() && take {
@@ -274,11 +278,6 @@ fn words(c: &Copies, s: &Sample) -> Option<(Vec<u32>, String)> {
     }
 }
 
-/// A sample in the stall report: a logged one, or any at the mark the card is in.
-fn shown(logged: bool, mark: usize, here: Option<usize>) -> bool {
-    logged || Some(mark) == here
-}
-
 fn line(s: &Sample, w: &[u32], big: bool, tail: &str) -> String {
     format!(
         "gfx: indirect args: site {} (from {}) kind {:?} state {}: {w:?}{}{}{tail}",
@@ -297,7 +296,7 @@ pub(crate) fn done(c: &Copies, quiet: bool) {
         return;
     }
     let mut g = if quiet { ROWS.try_lock().ok() } else { Some(ROWS.lock().unwrap()) };
-    for s in c.samples.iter().filter(|s| s.logged) {
+    for s in &c.samples {
         let Some((w, tail)) = words(c, s) else {
             UNREAD.hit();
             continue;
@@ -320,15 +319,13 @@ pub(crate) fn done(c: &Copies, quiet: bool) {
 /// The stall report: a record whose submission the card has not finished, its samples as the card
 /// has left them (a copy sits right before its call, so the call the card is in has its arguments
 /// read; one the card has not reached reads zero). Nothing is consumed; no lock is taken.
-/// `here`: the mark the card is in (passes.rs), whose every call's arguments are printed, sampled
-/// or not. Returns the words read.
-pub(crate) fn peek(prefix: &str, c: &Copies, here: Option<usize>) -> Vec<Vec<u32>> {
+/// Returns the words read.
+pub(crate) fn peek(prefix: &str, c: &Copies) -> Vec<Vec<u32>> {
     let mut all = Vec::new();
-    for s in c.samples.iter().filter(|s| shown(s.logged, s.mark, here)) {
+    for s in &c.samples {
         if let Some((w, tail)) = words(c, s) {
             let big = huge(s.key.kind, &w);
-            let at = if Some(s.mark) == here { " (THE CALL THE CARD IS IN, or one of its pass's)" } else { "" };
-            host::log!("{prefix}:   {} (its submission not finished: as the card left it){at}{tail}", line(s, &w, big, "").trim_start_matches("gfx: "));
+            host::log!("{prefix}:   {} (its submission not finished: as the card left it){tail}", line(s, &w, big, "").trim_start_matches("gfx: "));
             all.push(w);
         }
     }
@@ -513,7 +510,6 @@ mod tests {
         let was = errors();
         assert!(huge(Shape::Dispatch, &[70000, 1, 1]) && huge(Shape::Mesh, &[2048, 2048, 2]) && huge(Shape::Draw, &[(1 << 24) + 1, 1, 0, 0]));
         assert!(!huge(Shape::Console69, &[2, 1, 1]) && !huge(Shape::DrawIndexed, &[1 << 24, 1, 0, 0, 0]));
-        assert!(shown(true, 3, None) && shown(false, 6, Some(6)) && !shown(false, 5, Some(6)) && !shown(false, 0, None), "the stall prints the samples and every call at the card's mark");
         body(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT, 2, Shape::Dispatch);
         body(&dev, D3D12_COMMAND_LIST_TYPE_COMPUTE, 0x69, Shape::Console69);
         if crate::debug_layer_on() {

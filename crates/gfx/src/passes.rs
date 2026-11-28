@@ -111,7 +111,9 @@ pub(crate) fn device_of(r: *mut c_void) -> Option<ID3D12Device> {
 
 /// The progress words of every record: one read-back buffer for the run, mapped for its life, a
 /// word per record (lanes2 and lanes3: a read-back buffer made per recording, a hundred a frame,
-/// slowed every card memory call of the process until the load stood still).
+/// slowed every card memory call of the process until the load stood still). A record's slot is
+/// `WORDS` words: 0 its progress word; 1-5 the arguments of its last indirect call the card began
+/// and 7 that call's number from 1 (the census, argcensus.rs).
 struct Slots {
     buf: ID3D12Resource,
     ptr: usize,
@@ -124,12 +126,13 @@ static NO_SLOT: host::Counter = host::Counter::new("gfx: pass records with no pr
 
 impl Slots {
     const COUNT: u32 = 1 << 16;
+    const WORDS: usize = 8;
     /// A word for a record on PC list `r`, zeroed (no card copy into it is in flight: its last
     /// record is gone, so its last submission was read).
     fn take(r: *mut c_void) -> Option<u32> {
         let mut g = SLOTS.lock().unwrap();
         if g.is_none() {
-            let buf = device_of(r).and_then(|d| readback(&d, Self::COUNT as u64 * 4))?;
+            let buf = device_of(r).and_then(|d| readback(&d, Self::COUNT as u64 * 4 * Self::WORDS as u64))?;
             let mut p = std::ptr::null_mut();
             unsafe { buf.Map(0, None, Some(&mut p)) }.ok()?;
             *g = Some(Slots { buf, ptr: p as usize, free: Vec::new(), next: 0 });
@@ -140,7 +143,7 @@ impl Slots {
             s.next - 1
         }));
         match slot {
-            Some(i) => unsafe { std::ptr::write_volatile((s.ptr as *mut u32).add(i as usize), 0) },
+            Some(i) => unsafe { std::ptr::write_bytes((s.ptr as *mut u32).add(i as usize * Self::WORDS), 0, Self::WORDS) },
             None => {
                 NO_SLOT.hit();
             }
@@ -155,10 +158,10 @@ impl Slots {
     fn buffer() -> Option<*mut c_void> {
         SLOTS.lock().unwrap().as_ref().map(|s| s.buf.as_raw())
     }
-    /// The word now (try-lock: the stall report reads it).
-    fn read(slot: u32) -> Option<u32> {
+    /// The slot's words now (try-lock: the stall report reads it).
+    fn read(slot: u32) -> Option<[u32; Self::WORDS]> {
         let g = SLOTS.try_lock().ok()?;
-        g.as_ref().map(|s| unsafe { std::ptr::read_volatile((s.ptr as *const u32).add(slot as usize)) })
+        g.as_ref().map(|s| unsafe { std::ptr::read_volatile((s.ptr as *const [u32; Self::WORDS]).add(slot as usize)) })
     }
 }
 
@@ -207,14 +210,9 @@ pub(crate) struct Rec {
     /// into this record's word of the progress buffer (`Slots`), so a submission that never ends
     /// still says which mark the card last passed (the stall report). 0 is "not begun".
     progress: Option<u32>,
+    /// The census's indirect calls (pass times on): each one's mark (index) and kind, by number.
+    calls: Vec<(usize, crate::indirect::Shape)>,
     pub(crate) census: crate::argcensus::Copies,
-}
-
-impl Rec {
-    /// The mark a call made now falls in (its index; the census ties each copy to it).
-    pub(crate) fn mark_now(&self) -> usize {
-        self.marks.len() - 1
-    }
 }
 
 impl Drop for Rec {
@@ -248,15 +246,43 @@ impl Rec {
             self.progress = Slots::take(r);
         }
         if let (Some(slot), Some(from), Some(to)) = (self.progress, numbers(r), Slots::buffer()) {
-            unsafe { (v.CopyBufferRegion)(r, to, slot as u64 * 4, from.as_raw(), (self.stamps % NUMBERS) as u64 * 4, 4) };
+            unsafe { (v.CopyBufferRegion)(r, to, slot as u64 * 4 * Slots::WORDS as u64, from.as_raw(), (self.stamps % NUMBERS) as u64 * 4, 4) };
         }
         true
+    }
+
+    /// An indirect call next (census, pass times on): its `bytes` of arguments at `(real, off)` and
+    /// its number, copied by the card into the record's slot right before the call, so a stall
+    /// reads the arguments of the last call the card began. (Each call's copies overwrite the
+    /// last's; copies of one list run in order on the queue, as the progress words' do.)
+    pub(crate) fn last_call(&mut self, v: &<List as Interface>::Vtable, r: *mut c_void, kind: crate::indirect::Shape, real: *mut c_void, off: u64, bytes: u64) {
+        if self.progress.is_none() {
+            self.progress = Slots::take(r);
+        }
+        let (Some(slot), Some(from), Some(to)) = (self.progress, numbers(r), Slots::buffer()) else { return };
+        self.calls.push((self.marks.len() - 1, kind));
+        let at = slot as u64 * 4 * Slots::WORDS as u64;
+        unsafe { (v.CopyBufferRegion)(r, to, at + 4, real, off, bytes.min(20)) };
+        unsafe { (v.CopyBufferRegion)(r, to, at + 28, from.as_raw(), (self.calls.len() as u32 % NUMBERS) as u64 * 4, 4) };
+    }
+
+    /// The last indirect call the card began: (its number from 1, its mark, kind, arguments).
+    fn last_begun(&self) -> Option<(usize, usize, crate::indirect::Shape, Vec<u32>)> {
+        let w = Slots::read(self.progress?)?;
+        let n = w[7] as usize;
+        let &(mark, kind) = self.calls.get(n.checked_sub(1)?)?;
+        let words = match kind {
+            crate::indirect::Shape::Draw => 4,
+            crate::indirect::Shape::DrawIndexed => 5,
+            _ => 3,
+        };
+        Some((n, mark, kind, w[1..1 + words].to_vec()))
     }
 
     /// What the card has passed of this recording: `None` not begun, else the mark it last passed
     /// (its index and the mark; `None` there: the end, the list is done). Read while in flight.
     fn reached(&self) -> Option<Option<(usize, Mark)>> {
-        let k = Slots::read(self.progress?)?;
+        let k = Slots::read(self.progress?)?[0];
         // (Numbers wrap at NUMBERS: the stamps are fewer in every list seen.)
         (k != 0).then(|| self.marks.get(k as usize - 1).filter(|_| k < self.stamps || self.marks.len() as u32 == self.stamps).map(|m| (k as usize - 1, *m)))
     }
@@ -318,7 +344,7 @@ pub(crate) fn opened(list: *mut c_void) {
     static HOOKED: std::sync::Once = std::sync::Once::new();
     HOOKED.call_once(|| host::on_write(write));
     ANY.store(true, Relaxed);
-    let mut rec = Rec { times, pages: Vec::new(), marks: vec![Mark { pipeline: UNSET, draws: 0, dispatches: 0, indirect: 0, groups: 0 }], stamps: 0, progress: None, census: Default::default() };
+    let mut rec = Rec { times, pages: Vec::new(), marks: vec![Mark { pipeline: UNSET, draws: 0, dispatches: 0, indirect: 0, groups: 0 }], stamps: 0, progress: None, calls: Vec::new(), census: Default::default() };
     if times {
         rec.stamp(v, r);
     }
@@ -533,21 +559,35 @@ pub(crate) fn stall(prefix: &str, fence: Option<&ID3D12Fence>) -> Vec<Vec<u32>> 
             let passes: Vec<String> = rec.marks.iter().map(|m| format!("{} ({} draws, {} dispatches, {} indirect)", shown(m.pipeline), m.draws, m.dispatches, m.indirect)).collect();
             host::log!("{prefix}:   not finished by the card: signal {}: list {name} ran pipelines {}", s.value, if rec.times { passes.join(", ") } else { "(not timed)".into() });
             // Where the card is in this list (the progress marks).
-            let mut here = None;
             if rec.times {
                 let names = NAMES.try_lock().ok();
                 let at = match rec.reached() {
                     None => "not begun by the card".to_string(),
                     Some(None) => "done by the card".to_string(),
                     Some(Some((k, m))) => {
-                        here = Some(k);
                         let programs = names.as_ref().and_then(|n| n.as_ref()).and_then(|n| n.get(&m.pipeline)).map_or("", |s| s.as_str());
                         format!("THE CARD IS HERE: past mark {} of {}, in or after pipeline {} [{programs}] ({} draws, {} dispatches of {} groups, {} indirect)", k + 1, rec.marks.len(), shown(m.pipeline), m.draws, m.dispatches, m.groups, m.indirect)
                     }
                 };
                 host::log!("{prefix}:   card progress: signal {}: list {name}: {at}", s.value);
+                // The last indirect call the card began in it (census on): the one it is in, if
+                // it is in an indirect call.
+                if !rec.calls.is_empty() {
+                    let last = match rec.last_begun() {
+                        None => "none begun by the card".to_string(),
+                        Some((n, k, kind, w)) => format!(
+                            "call {n} of {} (in mark {} of {}, pipeline {}), kind {kind:?}: {w:?}{}",
+                            rec.calls.len(),
+                            k + 1,
+                            rec.marks.len(),
+                            shown(rec.marks[k].pipeline),
+                            if crate::argcensus::huge(kind, &w) { " HUGE" } else { "" }
+                        ),
+                    };
+                    host::log!("{prefix}:   last indirect call begun by the card: signal {}: list {name}: {last}", s.value);
+                }
             }
-            seen.extend(crate::argcensus::peek(prefix, &rec.census, here));
+            seen.extend(crate::argcensus::peek(prefix, &rec.census));
         }
     }
     seen
@@ -644,6 +684,22 @@ pub(crate) mod tests {
             let progs: Vec<_> = (0..3).map(|k| compute(&dev, &format!("RWStructuredBuffer<uint> u : register(u0);\n[numthreads(1,1,1)] void main(uint3 g : SV_GroupID) {{ u[{k} * 16 + g.x] = {k}; }}"))).collect();
             game = progs.iter().zip(101..).map(|((_, p), n)| game_pipeline(p, n)).collect::<Vec<_>>();
 
+            // Three argument records the census's last-call copies read (an upload buffer).
+            let records: ID3D12Resource = unsafe {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 256, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+                };
+                let mut r: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r).unwrap();
+                let r = r.unwrap();
+                let mut p = std::ptr::null_mut();
+                r.Map(0, None, Some(&mut p)).unwrap();
+                std::ptr::copy_nonoverlapping([7u32, 1, 1, 8, 1, 1, 9, 1, 1].as_ptr(), p as *mut u32, 9);
+                r.Unmap(0, None);
+                r
+            };
+
             TEST.set(Some((true, false)));
             let real: List = unsafe { dev.CreateCommandList(0, ty, &alloc, None) }.unwrap();
             let list = wrap(Kind::List, real.clone()) as *mut c_void;
@@ -654,8 +710,12 @@ pub(crate) mod tests {
                     real.SetPipelineState(pso);
                     real.SetComputeRootUnorderedAccessView(0, uav.GetGPUVirtualAddress());
                     pre(list).pipeline.store(g, Relaxed);
-                    for _ in 0..=k {
+                    for j in 0..=k {
                         call(list, Use::Dispatch, k == 2);
+                        if k == 2 {
+                            let (v, r) = crate::pc::<List>(list);
+                            with_open(list, |rec| rec.last_call(v, r, crate::indirect::Shape::Dispatch, records.as_raw(), j as u64 * 12, 12));
+                        }
                         real.Dispatch(4, 1, 1);
                     }
                 }
@@ -673,6 +733,7 @@ pub(crate) mod tests {
             let iv = rec.intervals(ms);
             assert_eq!(rec.stamps, 4, "start, two changes, end");
             assert!(matches!(rec.reached(), Some(None)), "the progress mark reads the end once the card ran the list: {:?}", rec.reached());
+            assert_eq!(rec.last_begun(), Some((3, 2, crate::indirect::Shape::Dispatch, vec![9, 1, 1])), "the last call's number, mark and arguments, as the card copied them");
             let marks: Vec<Mark> = iv.iter().map(|x| x.0).collect();
             assert_eq!(marks, [101, 102, 103].iter().zip(1..).map(|(&p, k)| Mark { pipeline: p, draws: 0, dispatches: k, indirect: if p == 103 { 3 } else { 0 }, groups: 0 }).collect::<Vec<_>>());
             assert!(iv.iter().all(|x| x.1 >= 0.0 && x.1 < 10_000.0), "{iv:?}");
