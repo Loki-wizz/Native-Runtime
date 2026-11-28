@@ -2493,6 +2493,12 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
         _ => None,
     };
     let mut is_streamed = streamed.is_some();
+    // A texture the card never writes (no target or unordered flag) gets its bytes from the
+    // processor through stream's copy queue (written and mapped textures) or from copies: it
+    // stays in the common layout, and the game's barriers on it are dropped, as for streamed ones.
+    let cpu_fed = d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && d.Flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0;
+    let layout = if cpu_fed { D3D12_BARRIER_LAYOUT_COMMON } else { layout };
+    is_streamed |= cpu_fed;
     let hr = match streamed {
         Some(t) => {
             STREAMED.hit();
@@ -2537,12 +2543,6 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             None if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && mem::home(va).is_some() => {
                 IN_PLACE_TEXTURES.hit();
                 let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                // One the card never writes (no target or unordered flag) gets its bytes only from
-                // the processor, through stream's copies (a mapped texture): like a streamed one it
-                // stays in the common layout, and the game's barriers on it are dropped.
-                let gpu_written = d.Flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0;
-                let layout = if gpu_written { layout } else { D3D12_BARRIER_LAYOUT_COMMON };
-                is_streamed |= !gpu_written;
                 let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
                 if hr.is_ok() {
                     mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
