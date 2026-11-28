@@ -194,6 +194,20 @@ pub fn walk_loops(code: &[Inst]) -> Vec<(u32, u32)> {
 /// stack with: DS opcodes 26, 28 and 90, undocumented on the console) found outside every
 /// walk loop. The reference executor never executes a walk, only the program around it, so
 /// each of these is a program it cannot check.
+/// Each walk loop as one region with a single entry and exit and the same lane activity at both
+/// (lane A's opaque ranges): the loop span, plus, after a per-lane walk, the move that restores
+/// exec from the mask saved before the loop (the loop leaves with its lanes switched off).
+pub fn opaque_ranges(code: &[Inst]) -> Vec<(u32, u32)> {
+    walk_loops(code)
+        .into_iter()
+        .map(|(first, last)| {
+            let next = code.iter().position(|i| i.off == last).and_then(|k| code.get(k + 1));
+            let restores = next.is_some_and(|i| matches!(i.name(), Some("s_mov_b32" | "s_mov_b64")) && dest(i) == Some(126));
+            (first, if restores { next.unwrap().off } else { last })
+        })
+        .collect()
+}
+
 pub fn walk_ops_outside(code: &[Inst], spans: &[(u32, u32)]) -> Vec<u32> {
     code.iter()
         .filter(|i| is_bvh(i) || i.enc == Enc::Ds && matches!(i.op, 13 | 14 | 45) /* DS write, write2, read-exchange after the decoder fix (X-536) */)
@@ -421,6 +435,12 @@ mod tests {
         for (k, code) in walk_programs().into_iter().filter(|(k, _)| std::env::var("WALK_SPANS").is_ok_and(|o| o.split(',').any(|x| x == k))) {
             for (span, setup, alone) in lds::walk_setups(&code) {
                 eprintln!("walk region {k} loop {:#x}..={:#x} set-up {setup:x?} stack-only {alone}", span.0, span.1);
+                let at = code.iter().position(|i| i.off == span.1).unwrap_or(0);
+                if let Some(r) = opaque_ranges(&code).into_iter().find(|r| r.0 == span.0) {
+                    eprintln!("  opaque range {:#x}-{:#x}", r.0, r.1);
+                }
+                let around: Vec<String> = code[at.saturating_sub(2)..(at + 5).min(code.len())].iter().map(|i| format!("{:x} {} d{} s{}", i.off, i.name().unwrap_or("?"), i.f(22, 16), i.f(7, 0))).collect();
+                eprintln!("  at its end: {around:?}");
             }
         }
         rows.sort();
