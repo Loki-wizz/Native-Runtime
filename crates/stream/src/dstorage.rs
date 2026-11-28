@@ -11,7 +11,7 @@ use std::fs::File;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::bcpack;
@@ -269,6 +269,10 @@ extern "system" fn open_file(_this: *mut c_void, path: *const u16, riid: *const 
 pub struct StatusArray {
     done: Vec<AtomicBool>,
     hr: Vec<AtomicI32>,
+    /// Per entry, how many statuses the game has enqueued on it: a status sets its entry only
+    /// while it is the last one enqueued there, so an older batch's completion never marks a
+    /// newer batch's entry done early (the game puts every batch of a queue on entry 0).
+    generation: Vec<AtomicU64>,
 }
 
 fn status_vt() -> &'static VTable {
@@ -292,7 +296,11 @@ extern "system" fn create_status_array(_this: *mut c_void, capacity: u32, _name:
     }
     let n = capacity as usize;
     // A fresh entry reads as complete with no error, as nothing is pending on it.
-    let arr = StatusArray { done: (0..n).map(|_| AtomicBool::new(true)).collect(), hr: (0..n).map(|_| AtomicI32::new(S_OK)).collect() };
+    let arr = StatusArray {
+        done: (0..n).map(|_| AtomicBool::new(true)).collect(),
+        hr: (0..n).map(|_| AtomicI32::new(S_OK)).collect(),
+        generation: (0..n).map(|_| AtomicU64::new(0)).collect(),
+    };
     unsafe { *out = make(status_vt(), Arc::new(arr)) };
     S_OK
 }
@@ -318,8 +326,9 @@ struct Order {
     low: u64,
     /// Finished requests at or above `low`.
     above: BTreeSet<u64>,
-    /// Statuses waiting for every request before their sequence number.
-    statuses: VecDeque<(u64, Arc<StatusArray>, u32)>,
+    /// Statuses waiting for every request before their sequence number: (sequence, array,
+    /// entry, the entry's generation when enqueued).
+    statuses: VecDeque<(u64, Arc<StatusArray>, u32, u64)>,
     /// The first failure since the last status, reported by the next one.
     failed: Hr,
     /// Archive reads on record (host::archlog), by sequence: told when their status is set.
@@ -384,9 +393,9 @@ extern "system" fn enqueue_request(this: *mut c_void, req: *const Request) {
     // The sequence is taken and the request made pending under the pending lock: a Submit on
     // another thread between the two would leave the request for a later Submit while a status
     // enqueued after it already waits on it (the game then waits on that status for good).
-    let mut pending = q.pending.lock().unwrap();
+    let mut pending = q.pending.lock().unwrap_or_else(|e| e.into_inner());
     let seq = {
-        let mut o = q.order.lock().unwrap();
+        let mut o = q.order.lock().unwrap_or_else(|e| e.into_inner());
         o.next += 1;
         let s = o.next - 1;
         if log != 0 {
@@ -396,28 +405,35 @@ extern "system" fn enqueue_request(this: *mut c_void, req: *const Request) {
         s
     };
     pending.push((seq, r, log));
-    ENQUEUED.hit();
+    if ENQUEUED.hit() == 1 {
+        host::meter::boot("the first DirectStorage request enqueued");
+    }
 }
 
 extern "system" fn enqueue_status(this: *mut c_void, array: *mut c_void, index: u32) {
     let q = &unsafe { obj::<Queue>(this) }.inner;
     let a = unsafe { obj::<Arc<StatusArray>>(array) }.inner.clone();
-    if let Some(d) = a.done.get(index as usize) {
-        d.store(false, Ordering::Release);
-    }
-    let mut o = q.order.lock().unwrap();
+    let Some(gen) = a.generation.get(index as usize) else {
+        host::log!("stream: a DirectStorage status enqueued on entry {index} of an array of {}", a.done.len());
+        return;
+    };
+    // Under the queue's order lock, so the entry, its generation and `at` agree with the requests
+    // enqueued before it.
+    let mut o = q.order.lock().unwrap_or_else(|e| e.into_inner());
+    let g = gen.fetch_add(1, Ordering::AcqRel) + 1;
+    a.done[index as usize].store(false, Ordering::Release);
     let at = o.next;
-    o.statuses.push_back((at, a, index));
+    o.statuses.push_back((at, a, index, g));
     STATUSES.hit();
     settle(&mut o);
 }
 
 extern "system" fn submit(this: *mut c_void) {
     let q = &unsafe { obj::<Queue>(this) }.inner;
-    let batch = std::mem::take(&mut *q.pending.lock().unwrap());
+    let batch = std::mem::take(&mut *q.pending.lock().unwrap_or_else(|e| e.into_inner()));
     {
         let now = std::time::Instant::now();
-        let mut o = q.order.lock().unwrap();
+        let mut o = q.order.lock().unwrap_or_else(|e| e.into_inner());
         for (seq, ..) in &batch {
             if let Some(x) = o.open.get_mut(seq) {
                 x.2 = Some(now);
@@ -425,7 +441,7 @@ extern "system" fn submit(this: *mut c_void) {
         }
     }
     let w = workers();
-    let mut jobs = w.jobs.lock().unwrap();
+    let mut jobs = w.jobs.lock().unwrap_or_else(|e| e.into_inner());
     for (seq, r, log) in batch {
         jobs.push_back(Job::Request { seq, req: r, order: q.order.clone(), log });
     }
@@ -435,8 +451,11 @@ extern "system" fn submit(this: *mut c_void) {
 
 extern "system" fn close(this: *mut c_void) {
     let q = &unsafe { obj::<Queue>(this) }.inner;
-    if !q.pending.lock().unwrap().is_empty() {
-        host::stub!("stream: a DirectStorage queue closed with requests never submitted");
+    let n = q.pending.lock().unwrap_or_else(|e| e.into_inner()).len();
+    if n > 0 {
+        // Submitted now: their bytes land and the statuses after them settle, never left pending.
+        CLOSED_PENDING.add(n as u64);
+        submit(this);
     }
 }
 
@@ -447,10 +466,18 @@ fn settle(o: &mut Order) {
         o.low += 1;
     }
     while o.statuses.front().is_some_and(|s| s.0 <= o.low) {
-        let (at, a, i) = o.statuses.pop_front().unwrap();
-        a.hr[i as usize].store(o.failed, Ordering::Release);
-        a.done[i as usize].store(true, Ordering::Release);
-        STATUSES_SET.hit();
+        let (at, a, i, g) = o.statuses.pop_front().unwrap();
+        if a.generation[i as usize].load(Ordering::Acquire) == g {
+            a.hr[i as usize].store(o.failed, Ordering::Release);
+            a.done[i as usize].store(true, Ordering::Release);
+            if STATUSES_SET.hit() == 1 {
+                host::meter::boot("the first DirectStorage status set");
+            }
+        } else {
+            // The game enqueued a newer status on this entry: that one sets it, when its own
+            // requests are done (the older batch's are done by then too: queue order).
+            SUPERSEDED.hit();
+        }
         // The archive reads this status covers: the game can see them from now on.
         let covered: Vec<u64> = o.logged.range(..at).map(|(&s, _)| s).collect();
         for s in covered {
@@ -492,6 +519,8 @@ static QUEUES: Mutex<Vec<(std::sync::Weak<Mutex<Order>>, std::sync::Weak<Mutex<V
 static ENQUEUED: host::Counter = host::Counter::new("stream: DirectStorage requests enqueued");
 static FINISHED: host::Counter = host::Counter::new("stream: DirectStorage requests finished (arrived or failed)");
 static STATUSES: host::Counter = host::Counter::new("stream: DirectStorage statuses enqueued");
+static SUPERSEDED: host::Counter = host::Counter::new("stream: DirectStorage statuses whose entry the game enqueued again before they settled (the newer one sets it)");
+static CLOSED_PENDING: host::Counter = host::Counter::new("stream: DirectStorage requests submitted at their queue's close (enqueued, never submitted)");
 static STATUSES_SET: host::Counter = host::Counter::new("stream: DirectStorage statuses set complete");
 
 /// With the run's files (host::on_write: exit, stop, crash, stall): every DirectStorage request
@@ -1006,6 +1035,126 @@ mod tests {
             }
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+
+    /// The game's queue and status array, made through the factory as it makes them: (queue,
+    /// status, enqueue, enqueue status, submit, is complete, close).
+    #[allow(clippy::type_complexity)]
+    unsafe fn game_queue() -> (*mut c_void, *mut c_void, extern "system" fn(*mut c_void, *const Request), extern "system" fn(*mut c_void, *mut c_void, u32), extern "system" fn(*mut c_void), extern "system" fn(*mut c_void, u32) -> u32, extern "system" fn(*mut c_void)) {
+        unsafe {
+            let mut factory = std::ptr::null_mut();
+            assert_eq!(get_factory(&IID_FACTORY, &mut factory), S_OK);
+            let mk_status: extern "system" fn(*mut c_void, u32, *const u8, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x28));
+            let mut status = std::ptr::null_mut();
+            assert_eq!(mk_status(factory, 1, b"fiDeviceDirectStorage\0".as_ptr(), &IID_STATUS, &mut status), S_OK);
+            let mk_queue: extern "system" fn(*mut c_void, *const c_void, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x50));
+            let mut queue = std::ptr::null_mut();
+            assert_eq!(mk_queue(factory, [0u64; 4].as_ptr().cast(), &IID_QUEUE, &mut queue), S_OK);
+            (
+                queue,
+                status,
+                std::mem::transmute(slot(queue, 0x18)),
+                std::mem::transmute(slot(queue, 0x20)),
+                std::mem::transmute(slot(queue, 0x30)),
+                std::mem::transmute(slot(status, 0x18)),
+                std::mem::transmute(slot(queue, 0x40)),
+            )
+        }
+    }
+
+    fn memory_request(src: &[u8], dst: &mut [u8]) -> Request {
+        Request {
+            options: OPT_MEMORY,
+            dest: dst.as_mut_ptr() as u64,
+            dest_page_offset: 0,
+            dest_size: dst.len() as u32,
+            _pad0: 0,
+            source: src.as_ptr() as u64,
+            offset: 0,
+            source_size: src.len() as u32,
+            intermediate_size: 0,
+            tag: 0,
+            name: 0,
+        }
+    }
+
+    /// load-waits.md row 9, as the game runs it on two queues at once: for each id
+    /// EnqueueRequest, then EnqueueStatus(array, entry 0), Submit, and IsComplete(0) polled.
+    /// When it says complete every byte of the batch is in place (never early), and every batch
+    /// completes (never late: within the test's bound).
+    #[test]
+    fn the_games_batches_on_entry_0_complete_in_order_never_early() {
+        let run = || unsafe {
+            let (queue, status, enqueue, enqueue_status, submit, is_complete, _) = game_queue();
+            for batch in 0..150u32 {
+                let k = 1 + batch as usize % 7;
+                let src: Vec<Vec<u8>> = (0..k).map(|i| (0..4096 + i * 512).map(|b| (b as u32 ^ batch.wrapping_mul(31) ^ i as u32) as u8).collect()).collect();
+                let mut dst: Vec<Vec<u8>> = src.iter().map(|s| vec![0u8; s.len()]).collect();
+                for (s, d) in src.iter().zip(dst.iter_mut()) {
+                    enqueue(queue, &memory_request(s, d));
+                }
+                enqueue_status(queue, status, 0);
+                assert_eq!(is_complete(status, 0), 0, "batch {batch}: complete before its Submit");
+                submit(queue);
+                let t = std::time::Instant::now();
+                while is_complete(status, 0) == 0 {
+                    assert!(t.elapsed().as_secs() < 10, "batch {batch}: never completed");
+                    std::thread::yield_now();
+                }
+                for (i, (s, d)) in src.iter().zip(&dst).enumerate() {
+                    assert!(s == d, "batch {batch}: request {i}'s bytes not in place when its status said complete");
+                }
+            }
+        };
+        let a = std::thread::spawn(run);
+        let b = std::thread::spawn(run);
+        a.join().unwrap();
+        b.join().unwrap();
+    }
+
+    /// An older status still pending on an entry the game has enqueued again does not mark it
+    /// done: only the newer one does, once its own requests are done.
+    #[test]
+    fn an_older_status_never_completes_a_newer_one_on_the_same_entry() {
+        let a = Arc::new(StatusArray { done: vec![AtomicBool::new(true)], hr: vec![AtomicI32::new(S_OK)], generation: vec![AtomicU64::new(0)] });
+        let mut o = Order { next: 2, low: 0, above: BTreeSet::new(), statuses: VecDeque::new(), failed: S_OK, logged: BTreeMap::new(), open: BTreeMap::new() };
+        for at in 1..=2 {
+            let g = a.generation[0].fetch_add(1, Ordering::AcqRel) + 1;
+            a.done[0].store(false, Ordering::Release);
+            o.statuses.push_back((at, a.clone(), 0, g));
+        }
+        o.above.insert(0);
+        settle(&mut o);
+        assert!(!a.done[0].load(Ordering::Acquire), "the first batch's requests are done, the second's are not");
+        o.above.insert(1);
+        settle(&mut o);
+        assert!(a.done[0].load(Ordering::Acquire) && o.statuses.is_empty());
+    }
+
+    /// A queue closed with requests the game never submitted: they run and the status after
+    /// them settles (h5); a zero-length page-list request is answered at once.
+    #[test]
+    fn close_submits_what_is_left_and_a_zero_length_request_is_answered() {
+        unsafe {
+            let (queue, status, enqueue, enqueue_status, _, is_complete, close) = game_queue();
+            let src = vec![7u8; 1000];
+            let mut dst = vec![0u8; 1000];
+            enqueue(queue, &memory_request(&src, &mut dst));
+            let mut none = [0u8; 0];
+            let mut zero = memory_request(&src, &mut none);
+            zero.options |= OPT_PAGES;
+            enqueue(queue, &zero);
+            enqueue_status(queue, status, 0);
+            close(queue);
+            let t = std::time::Instant::now();
+            while is_complete(status, 0) == 0 {
+                assert!(t.elapsed().as_secs() < 10, "a request left at close stayed pending");
+                std::thread::yield_now();
+            }
+            assert_eq!(dst, src);
+            assert!(CLOSED_PENDING.get() >= 2);
+        }
     }
 
     trait WideZ {

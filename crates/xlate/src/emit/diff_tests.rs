@@ -829,7 +829,9 @@ float4 ps(G g) : SV_Target { return float4(g.col.xyz, g.face / 128.0); }
 /// cache with this translator's marker and none of the programs, a vertex and a pixel program
 /// made by `cache_files` with that marker and written into it, read back from it and drawn on
 /// WARP, as the PC compile of the same source draws. The files are the ones `translate` and the
-/// validator make, and a marker of another source, or of other switches set, is refused by name. WARP only (never the card).
+/// validator make, and a marker of another source, or of other switches set, is refused by name.
+/// Then the cache as one file (`cachepack`): every program read back from it through one open,
+/// as its file, and the drawn programs are the pack's. WARP only (never the card).
 #[test]
 fn a_forced_miss_made_in_process_draws_as_the_pc_compile() {
     const SRC: &str = "[RootSignature(RS)] float4 ps(V i) : SV_Target { return i.col * 2 - float4(i.uv, 0, 0); }";
@@ -852,9 +854,11 @@ fn a_forced_miss_made_in_process_draws_as_the_pc_compile() {
     let at = marker.find("switches=").expect("the marker names the switches set");
     let other = format!("{}switches=VICTORY_NO_SUCH_SWITCH=1", &marker[..at]);
     let mut made = Vec::new();
+    let mut keys = Vec::new();
     for (entry, profile) in [("vs", "vs_6_5"), ("ps", "ps_6_5")] {
         let c = compile(&console, &dir, SRC, entry, profile);
         let key: String = c[4..20].iter().map(|x| format!("{x:02x}")).collect();
+        keys.push(key.clone());
         assert!(!cache.join(format!("dxil/{key}.dxil")).exists(), "not a miss");
         let err = crate::cache_files(&c, &wrong).unwrap_err();
         assert!(err.contains("another translator"), "{err}");
@@ -878,6 +882,20 @@ fn a_forced_miss_made_in_process_draws_as_the_pc_compile() {
         h.dxil = dxil;
         made.push(h);
     }
+    // The cache as one file (`cachepack`): every program read back through one open, the bytes
+    // its files hold, and drawn from there.
+    let loose = crate::cachepack::loose_files(&cache);
+    let files: Vec<(String, Vec<u8>)> = loose.iter().map(|(rel, f)| (rel.clone(), std::fs::read(f).unwrap())).collect();
+    crate::cachepack::append(&cache.join(crate::cachepack::NAME), &files).unwrap();
+    let pack = cache.join(crate::cachepack::NAME);
+    let opened = crate::cachepack::opens(&pack);
+    for (rel, bytes) in &files {
+        assert_eq!(crate::cachepack::read(&cache, rel).as_ref(), Some(bytes), "{rel} from the pack");
+    }
+    for (h, key) in made.iter_mut().zip(&keys) {
+        h.dxil = crate::cachepack::read(&cache, &format!("dxil/{key}.dxil")).expect("the program in the pack");
+    }
+    assert_eq!(crate::cachepack::opens(&pack) - opened, 1, "one open for every read");
     let [vs_c, ps_c] = &made[..] else { unreachable!() };
     let k = [0.75f32, -1.5, 2.0, 0.125].map(f32::to_bits);
     let dummy = [[9.0f32; 4]];

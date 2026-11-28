@@ -57,6 +57,7 @@ struct Range {
 
 /// Whether the game describes a range again after its tiles get new pages is not read yet;
 /// until it is, a send of a range described before such a remap is counted by name.
+static PAST_WINDOW: host::Counter = host::Counter::new("stream: spans or tiles past the streaming window (left out: a range past the pool, h5)");
 static STALE_SENDS: host::Counter = host::Counter::new("stream: range sent after a remap without a new description");
 
 pub struct Pool {
@@ -108,6 +109,10 @@ impl Pool {
     pub fn map(&mut self, first: u32, pages: &[u32], view: View, card: &mut impl Card) {
         for (k, &page) in pages.iter().enumerate() {
             let i = first as usize + k;
+            if i >= self.tiles.len() {
+                PAST_WINDOW.hit();
+                break;
+            }
             let old = self.tiles[i];
             self.count(old, -1);
             let mut t = old;
@@ -192,7 +197,7 @@ impl Pool {
 
     /// The game unmaps `n` tiles from `view`. Leaving the GPU view frees the card copies.
     pub fn unmap(&mut self, first: u32, n: u32, view: View, card: &mut impl Card) {
-        for i in first as usize..(first + n) as usize {
+        for i in first as usize..(first as usize + n as usize).min(self.tiles.len()) {
             let old = self.tiles[i];
             self.count(old, -1);
             let mut t = old;
@@ -227,9 +232,15 @@ impl Pool {
         }
     }
 
+    /// The window's tiles under a span; a part before or past the window is left out (counted).
     fn tiles_of(&self, gpu: u64, len: u64) -> std::ops::Range<u32> {
-        let first = (gpu - self.gpu_base) / TILE;
-        first as u32..(gpu - self.gpu_base + len).div_ceil(TILE) as u32
+        let n = self.tiles.len() as u64;
+        let lo = gpu.saturating_sub(self.gpu_base);
+        let (first, end) = (lo / TILE, (lo + len).div_ceil(TILE));
+        if gpu < self.gpu_base || end > n {
+            PAST_WINDOW.hit();
+        }
+        first.min(n) as u32..end.min(n) as u32
     }
 
     /// `len` bytes arrived in `pages` (a DirectStorage completion by page list), from byte
@@ -263,7 +274,11 @@ impl Pool {
             // A block counts as arrived once any of its bytes do: texture levels and chunks are
             // whole blocks (X-342); a buffer's partial block is filled by its own request.
             let blocks = (lo / BLOCK..hi.div_ceil(BLOCK)).fold(0u16, |m, b| m | 1 << b);
-            self.tiles[t as usize].arrived |= blocks;
+            let Some(tile) = self.tiles.get_mut(t as usize) else {
+                PAST_WINDOW.hit();
+                continue;
+            };
+            tile.arrived |= blocks;
             let at = self.gpu_base + t as u64 * TILE;
             for &id in self.by_tile.get(&t).into_iter().flatten() {
                 // Only a new arrival clears the sent mark, and only on the ranges it lands in.
@@ -326,6 +341,9 @@ impl Pool {
 
     /// Every 4 KiB block of the span is in the GPU view and has its bytes.
     pub fn complete(&self, gpu: u64, len: u64) -> bool {
+        if gpu < self.gpu_base {
+            return false;
+        }
         let (lo, hi) = (gpu - self.gpu_base, gpu - self.gpu_base + len);
         // A span past the window's tiles is not complete (never sent).
         (lo / BLOCK..hi.div_ceil(BLOCK)).all(|b| {
@@ -387,6 +405,24 @@ mod tests {
         fn window_out(&mut self, tile: u32) {
             self.0.push(format!("out {tile}"));
         }
+    }
+
+    /// A range or map past the window (or before it) is left out and counted, never a panic on
+    /// the worker that met it (h5).
+    #[test]
+    fn spans_past_the_window_are_left_out() {
+        let base = 0x7_0000_0000u64;
+        let mem = vec![0u8; 2 * TILE as usize];
+        let view = |gpu: u64| -> *const u8 { mem[((gpu - base) as usize).min(mem.len() - 1)..].as_ptr() };
+        let mut pool = Pool::new(base, 2 * TILE, 8);
+        let mut card = Win::default();
+        let past = PAST_WINDOW.get();
+        pool.map(1, &[3, 4, 5], View::Gpu, &mut card);
+        pool.unmap(1, 3, View::Gpu, &mut card);
+        pool.describe(7, base + TILE, 4 * TILE, &view, &mut card);
+        assert!(!pool.complete(base + TILE, 4 * TILE) && !pool.complete(base - TILE, TILE));
+        assert!(pool.pages_of(base + 3 * TILE, TILE).is_some_and(|p| p.is_empty()));
+        assert!(PAST_WINDOW.get() > past);
     }
 
     /// The window gets arrived bytes unless every byte is a described texture's; a page leaving

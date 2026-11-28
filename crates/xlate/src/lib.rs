@@ -18,6 +18,8 @@ pub mod bvh;
 /// The engine cache's files for one container (`xlate build`, and the game's process).
 pub mod cache;
 pub use cache::cache_files;
+/// The engine cache's programs as one file (`shader.pack`): gfx reads and adds through it.
+pub mod cachepack;
 // ported from our batch-eco 7bcc900e (the card guard)
 pub mod card;
 pub mod dxbc;

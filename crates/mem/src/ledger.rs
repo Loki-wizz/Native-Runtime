@@ -60,7 +60,7 @@ fn held(owner: &'static str, bytes: i64) {
 }
 
 /// Whether heap properties place memory on the card itself.
-fn local(p: &D3D12_HEAP_PROPERTIES) -> bool {
+pub(crate) fn local(p: &D3D12_HEAP_PROPERTIES) -> bool {
     match p.Type {
         D3D12_HEAP_TYPE_DEFAULT | D3D12_HEAP_TYPE_GPU_UPLOAD => true,
         D3D12_HEAP_TYPE_CUSTOM => p.MemoryPoolPreference == D3D12_MEMORY_POOL_L1,
@@ -111,6 +111,9 @@ pub fn resource(owner: &'static str, r: &ID3D12Resource) {
             d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.SampleDesc.Count, d.Flags.0
         );
         tag(&r.cast().unwrap(), owner, size, Some(what));
+        if crate::residency::streamed_texture(owner, d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            crate::residency::lower(&r.cast().unwrap(), &dev);
+        }
     }
 }
 
@@ -119,6 +122,11 @@ pub fn heap(owner: &'static str, h: &ID3D12Heap) {
     let d = unsafe { h.GetDesc() };
     if local(&d.Properties) {
         tag(&h.cast().unwrap(), owner, d.SizeInBytes, None);
+        if crate::residency::streamed_texture(owner, d.Flags.0 & D3D12_HEAP_FLAG_DENY_BUFFERS.0 != 0) {
+            if let Some(dev) = device_of(h) {
+                crate::residency::lower(&h.cast().unwrap(), &dev);
+            }
+        }
     }
 }
 
