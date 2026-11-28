@@ -3,8 +3,9 @@
 //!   arm of a branch on the wave index (s3[27:24]). The engine makes that branch a per-lane one
 //!   and each arm's barrier a full group barrier (`VICTORY_GROUP_SYNC` 2, the default): a
 //!   barrier in divergent flow, which DXIL leaves undefined.
-//! - `v_readfirstlane` of a value that differs between lanes, in a mesh program: the engine reads
-//!   the host wave's first lane, where the console reads its own wave's first lane.
+//! - `v_readfirstlane` in a mesh program: a console wave may be two host waves of 32, so the
+//!   engine reads the lane's own value where that is the console wave's first lane's, and
+//!   refuses the rest.
 //!
 //! Each draws one triangle whose corners come from what the program computed; the triangle is
 //! where the console's would be only if that value is the console's. WARP only (the card is not
@@ -68,6 +69,12 @@ fn white() -> HostShader {
 /// The texels a 16x16 draw of `ms` lights on WARP, or why it did not draw (a timeout counts: a
 /// barrier some threads never meet can hang the group).
 fn lit_on_warp(ms: &HostShader) -> Result<usize, String> {
+    lit_on(ms, true)
+}
+
+/// As [`lit_on_warp`], on WARP (`warp`) or the card (`Host::card`: "skipped: …" without
+/// `VICTORY_CARD=1`).
+fn lit_on(ms: &HostShader, warp: bool) -> Result<usize, String> {
     if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
         v.validate(&mut ms.dxil.clone()).map_err(|e| format!("validator: {e}"))?;
     }
@@ -76,7 +83,7 @@ fn lit_on_warp(ms: &HostShader) -> Result<usize, String> {
     std::thread::spawn(move || {
         let r = (|| {
             let ps = white();
-            let host = Host::new(true)?;
+            let host = if warp { Host::new(true)? } else { Host::card()? };
             let root = host.root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH), (&ps, D3D12_SHADER_VISIBILITY_PIXEL)])?;
             let pso = host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil)?;
             let texels = host.draw(
@@ -190,29 +197,115 @@ fn lds_handed_across_barriers_in_wave_index_arms() {
     assert_eq!(got, Ok(want));
 }
 
-/// Vertices 32..34 are in the console wave's upper half (the second host wave of 32). Their x
-/// is moved by `v_readfirstlane` of the lane number: 0 on the console (lane 0 is first), so the
-/// triangle is the plain one. A host wave's own first lane (32) moves it off the target.
-#[test]
-#[ignore = "known defect (lane G, 2026-11-28): WARP draws 0 of 55 texels; the engine reads the host wave's first lane"]
-fn readfirstlane_in_a_mesh_program_reads_the_console_waves_first_lane() {
-    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+/// The program of the readfirstlane tests: lane `v1`'s corner (vertices 32..34, the console
+/// wave's upper half, the second host wave of 32), x moved by `moved` (v8, as a float).
+fn moved_corners(head: &[u32], moved: &[u32]) -> Result<HostShader, ShaderError> {
     let mut w = vec![
         0xD765_0001, 0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
         0xD766_0001, 0x0002_02C1, // v_mbcnt_hi_u32_b32 v1, -1, v1
-        0x7E02_0501,              // v_readfirstlane_b32 s1, v1
     ];
+    w.extend(head);
     w.extend(corner_code());
+    w.extend(moved);
     w.extend([
-        0x7E10_0C01, // v_cvt_f32_u32 v8, s1
+        0x7E10_0D08, // v_cvt_f32_u32 v8, v8
         0x0606_1103, // v_add_f32 v3, v3, v8
     ]);
     w.extend(tail(32));
-    let ms = mesh(&w, 64, 0);
+    let native = NativeProgram {
+        stage: HwStage::Ms,
+        wave64: true,
+        vgprs: 12,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ms(MeshIo { outputs: vec![], clip_cntl: 0, threads: 64, max_vertices: 64, max_primitives: 64, topology: 2, lds_bytes: 0 }),
+        code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let osg1 = container::signature(&[element("SV_Position", 3, 0xF)], false);
+    let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+    lower(&native, &Container::parse(&bytes).unwrap())
+}
+
+/// `v_readfirstlane` of the lane number: 0 on the console (lane 0 is first), the host wave's
+/// own first lane (32) in the upper half. No exact form without a group exchange, so the
+/// engine refuses it (lane G, 2026-11-28: none of the 8,291 distinct mesh programs of the
+/// native cache has such a read, `mesh_readfirstlane_by_uniformity`).
+#[test]
+fn readfirstlane_of_a_lane_varying_value_in_a_mesh_program_is_refused() {
+    let r = moved_corners(&[], &[0x7E02_0501, 0x7E10_0201]); // v_readfirstlane_b32 s1, v1; v_mov_b32 v8, s1
+    let e = r.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("first-lane read in a mesh program"), "{e}");
+}
+
+/// A waterfall over the lane number, as the console compiler writes one over a descriptor: each
+/// lane takes the round whose first lane holds its own value, so v8 ends as the lane's own
+/// number and v8 - v1 moves nothing. Drawn on WARP, the triangle is the plain one.
+#[test]
+fn a_mesh_programs_waterfall_reads_the_lanes_own_value_on_warp() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (ms, off) = waterfall_programs();
     let want = expected();
     let got = lit_on_warp(&ms);
-    eprintln!("readfirstlane in a mesh program, upper half's triangle: {got:?} texels, the console's {want}");
+    eprintln!("a mesh program's waterfall over the lane number: {got:?} texels, the console's {want}");
     assert_eq!(got, Ok(want));
+    // (the check can fail: v8 = v1 + 1 moves the triangle off)
+    assert_ne!(lit_on_warp(&off), Ok(want));
+}
+
+/// The waterfall of [`a_mesh_programs_waterfall_reads_the_lanes_own_value_on_warp`] and its
+/// off-by-one control.
+fn waterfall_programs() -> (HostShader, HostShader) {
+    let mut head = vec![
+        0xBE86_047E, // s_mov_b64 s[6:7], exec
+        0x7E02_0501, // LOOP: v_readfirstlane_b32 s1, v1
+        0x7D84_0201, // v_cmp_eq_u32 vcc, s1, v1
+        0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+        0x7E10_0201, // v_mov_b32 v8, s1
+        0x89FE_047E, // s_xor_b64 exec, exec, s[4:5]
+        0xBF89_0000, // s_cbranch_execnz LOOP
+    ];
+    let back = head.len() - 1;
+    head[back] |= (1i32 - back as i32 - 1) as u16 as u32;
+    head.push(0xBEFE_0406); // s_mov_b64 exec, s[6:7]
+    let ms = moved_corners(&head, &[0x4C10_0308]).expect("the waterfall translates"); // v_sub_nc_u32 v8, v8, v1
+    let off = moved_corners(&head, &[0x4C10_0308, 0x4A10_1081]).expect("translates"); // + v_add_nc_u32 v8, 1, v8
+    (ms, off)
+}
+
+/// CARD (`VICTORY_CARD=1`, for the orchestrator to schedule): the two mesh risks on the card's
+/// 32-lane waves, where a console wave64 is two host waves. (1) The LDS hand-off across
+/// `s_barrier`s in the arms of a branch on the wave index: WARP cannot tell whether such
+/// barriers hold (it draws the same with no group wait at all); the card hangs (no result in
+/// 60 s), draws wrong, or draws the console's triangle. Run it with `VICTORY_GROUP_SYNC` 2 (the
+/// default), then 1 and 0 to see which the card needs.
+#[test]
+fn card_lds_handed_across_barriers_in_wave_index_arms() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let want = match lit_on(&corners(0), false) {
+        Err(e) if e.starts_with("skipped") => return eprintln!("{e}"),
+        r => r.expect("the plain triangle draws on the card"),
+    };
+    assert_eq!(lit_on(&handoff(false), false), Ok(0));
+    let got = lit_on(&handoff(true), false);
+    eprintln!("CARD: LDS hand-off across wave-index barriers (VICTORY_GROUP_SYNC {}): {got:?} texels, the console's {want}", super::group_sync());
+    assert_eq!(got, Ok(want));
+}
+
+/// CARD (`VICTORY_CARD=1`): (2) a mesh program's waterfall over the lane number on the card's
+/// 32-lane waves: each lane must end with its own number (the plain triangle), and the
+/// off-by-one control must miss it.
+#[test]
+fn card_a_mesh_programs_waterfall_reads_the_lanes_own_value() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let want = match lit_on(&corners(0), false) {
+        Err(e) if e.starts_with("skipped") => return eprintln!("{e}"),
+        r => r.expect("the plain triangle draws on the card"),
+    };
+    let (ms, off) = waterfall_programs();
+    let got = lit_on(&ms, false);
+    eprintln!("CARD: a mesh program's waterfall over the lane number: {got:?} texels, the console's {want}");
+    assert_eq!(got, Ok(want));
+    assert_ne!(lit_on(&off, false), Ok(want));
 }
 
 /// `with_packed_halves`: two 16-bit rows the console packs per dword (`fp16_pack2`) come out
@@ -518,4 +611,272 @@ fn a_legacy_geometry_program_passes_its_triangle_through_on_warp() {
     }
     assert_eq!(draw(Some(&gs.dxil)), plain);
     assert_ne!(draw(Some(&passing_gs(1).dxil)), plain);
+}
+
+/// (lane G) Blocks of `p` that every thread of the group passes once: on every path from the
+/// entry to an end (taking it out cuts the entry from every end) and in no cycle. A group
+/// barrier there is met by every thread, once.
+pub(super) fn group_once_blocks(p: &ir::Program) -> Vec<bool> {
+    let n = p.blocks.len();
+    let succ = |b: usize| -> Vec<usize> {
+        match p.blocks[b].exit {
+            ir::Exit::Jump(t) => vec![t],
+            ir::Exit::Branch { taken, not_taken } => vec![taken, not_taken],
+            _ => vec![],
+        }
+    };
+    let ends = |b: usize| matches!(p.blocks[b].exit, ir::Exit::End);
+    // reaches an end from the entry avoiding `cut`
+    let reaches_end = |cut: Option<usize>| {
+        let mut seen = vec![false; n];
+        let mut stack = vec![0usize];
+        while let Some(b) = stack.pop() {
+            if Some(b) == cut || seen[b] {
+                continue;
+            }
+            seen[b] = true;
+            if ends(b) {
+                return true;
+            }
+            stack.extend(succ(b));
+        }
+        false
+    };
+    let in_cycle = |b: usize| {
+        let mut seen = vec![false; n];
+        let mut stack = succ(b);
+        while let Some(x) = stack.pop() {
+            if x == b {
+                return true;
+            }
+            if seen[x] {
+                continue;
+            }
+            seen[x] = true;
+            stack.extend(succ(x));
+        }
+        false
+    };
+    if p.blocks.iter().any(|b| !matches!(b.exit, ir::Exit::Jump(_) | ir::Exit::Branch { .. } | ir::Exit::End)) {
+        return vec![false; n];
+    }
+    (0..n).map(|b| !reaches_end(Some(b)) && !in_cycle(b)).collect()
+}
+
+/// `VICTORY_MESH_CENSUS=1`: every `v_readfirstlane_b32` of every mesh program (by digest), by the
+/// engine's own analysis: a waterfall loop's read (the lane's own, exact); a value every lane of
+/// the console wave holds alike (`lane_uniform` in its mesh form); or one that differs between
+/// lanes, at a block the whole group passes once (`group_once_blocks`: a group exchange can go
+/// there) or elsewhere. Scene programs (`scratch\port\scene-programs.tsv`) counted apart.
+#[test]
+fn mesh_readfirstlane_by_uniformity() {
+    if std::env::var_os("VICTORY_MESH_CENSUS").is_none() {
+        return;
+    }
+    let dir = ::host::paths::cache_dir().join("shader");
+    let mut lh_of = std::collections::HashMap::new();
+    for l in std::fs::read_to_string(dir.join("index.tsv")).unwrap().lines().skip(1) {
+        let f: Vec<&str> = l.split('\t').collect();
+        lh_of.insert(f[0].to_string(), f[6].to_string());
+    }
+    let scene_rows: Vec<String> = std::fs::read_to_string(dir.join("../../../scratch/port/scene-programs.tsv"))
+        .unwrap_or_default()
+        .lines()
+        .skip(1)
+        .filter(|l| l.split('\t').nth(2) == Some("mesh"))
+        .filter_map(|l| l.split('\t').nth(1).map(String::from))
+        .collect();
+    let scene: std::collections::HashSet<String> = scene_rows.iter().filter_map(|k| lh_of.get(k)).cloned().collect();
+    eprintln!(
+        "scene mesh rows {}, distinct keys {}, found in the native index {}",
+        scene_rows.len(),
+        scene_rows.iter().collect::<std::collections::HashSet<_>>().len(),
+        scene.len()
+    );
+    #[derive(Default, Debug)]
+    struct Count {
+        programs: usize,
+        sites: [usize; 6],
+        with_varying: usize,
+        with_varying_elsewhere: usize,
+        failed: usize,
+    }
+    let (mut all, mut sc) = (Count::default(), Count::default());
+    let mut eg: Vec<String> = Vec::new();
+    let mut digests = std::collections::HashSet::new();
+    let mut by_name: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
+    for l in std::fs::read_to_string(dir.join("containers.tsv")).unwrap().lines().skip(1) {
+        let f: Vec<&str> = l.split('\t').collect();
+        if !f[2].starts_with("ms") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(dir.join("containers").join(format!("{}.dxbc", f[4]))) else { continue };
+        if !digests.insert(crate::meshfit::key(&bytes)) {
+            continue;
+        }
+        let in_scene = scene.contains(f[4]);
+        let r = (|| {
+            let c = Container::parse(&bytes).ok()?;
+            let n = crate::native_programs(c.part(FourCC::DXIL)?.data).ok()?.into_iter().find(|p| p.stage == HwStage::Ms)?;
+            let p = ir::build(&n.patched_code(), n.wave64, n.vgprs).ok()?;
+            let st = structure::structure(&p).ok()?;
+            let res = resource::track(&p, &n.layout, n.stage, Some(&st)).ok()?;
+            let lanes = super::lower::all_lane_blocks(&st).unwrap_or_else(|| vec![false; p.blocks.len()]);
+            let once = group_once_blocks(&p);
+            let alike = super::lower::lane_uniform(&p, &st, &lanes, None, true);
+            let mut sites = [0usize; 6];
+            for (b, blk) in p.blocks.iter().enumerate() {
+                for (ii, i) in blk.insts.iter().enumerate().filter(|(_, i)| i.name() == "v_readfirstlane_b32") {
+                    let src = i.reads.iter().find(|r| matches!(r.0, ir::Reg::V(_))).map(|r| r.1);
+                    let k = if i.writes.first().is_some_and(|w| res.waterfall.reads.contains(&w.1)) {
+                        0
+                    } else if src.is_none_or(|s| alike.contains(&s)) {
+                        1
+                    } else if super::lower::first_lane_own(&p, &st, b, ii) {
+                        2
+                    } else if super::lower::first_lane_descriptor(&p, b, ii) {
+                        3
+                    } else if once[b] {
+                        4
+                    } else {
+                        5
+                    };
+                    sites[k] += 1;
+                }
+            }
+            Some(sites)
+        })();
+        for (count, on) in [(&mut all, true), (&mut sc, in_scene)] {
+            if !on {
+                continue;
+            }
+            count.programs += 1;
+            match r {
+                Some(s) => {
+                    for k in 0..6 {
+                        count.sites[k] += s[k];
+                    }
+                    count.with_varying += usize::from(s[4] + s[5] > 0);
+                    count.with_varying_elsewhere += usize::from(s[5] > 0);
+                }
+                None => count.failed += 1,
+            }
+        }
+        if let Some(s) = r.filter(|s| s[4] + s[5] > 0) {
+            let base = f[3].split('_').filter(|w| !(w.len() == 8 && w.chars().all(|c| c.is_ascii_hexdigit()))).collect::<Vec<_>>().join("_");
+            let e = by_name.entry(base).or_insert((0, 0, 0));
+            e.0 += 1;
+            e.1 += s[4] + s[5];
+            e.2 += usize::from(in_scene);
+        }
+        if r.is_some_and(|s| s[4] + s[5] > 0) && eg.len() < 12 {
+            eg.push(format!("{} {} {:?}", f[4], f[3], r.unwrap()));
+        }
+    }
+    eprintln!("sites [waterfall, alike, the lane's own exact (waterfall or tested), a descriptor (one per wave by contract), varying where the whole group passes once, varying elsewhere]");
+    eprintln!("all mesh: {all:?}\nscene mesh: {sc:?}\nexamples: {eg:#?}");
+    let mut v: Vec<_> = by_name.into_iter().collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1.1));
+    for (n, (progs, sites, scene)) in v.iter().take(40) {
+        eprintln!("{sites:6} sites {progs:4} programs ({scene} scene) {n}");
+    }
+}
+
+/// `VICTORY_MESH_RFL=<layout hash>`: that mesh program's lane-varying first-lane reads, each with
+/// the chain of instructions that wrote its source (three deep).
+#[test]
+fn mesh_readfirstlane_sources() {
+    let Some(h) = std::env::var_os("VICTORY_MESH_RFL") else { return };
+    let dir = ::host::paths::cache_dir().join("shader");
+    let c = std::fs::read(dir.join("containers").join(format!("{}.dxbc", h.to_string_lossy()))).unwrap();
+    let c = Container::parse(&c).unwrap();
+    let n = crate::native_programs(c.part(FourCC::DXIL).unwrap().data).unwrap().into_iter().find(|p| p.stage == HwStage::Ms).unwrap();
+    let p = ir::build(&n.patched_code(), n.wave64, n.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let lanes = super::lower::all_lane_blocks(&st).unwrap_or_else(|| vec![false; p.blocks.len()]);
+    let alike = super::lower::lane_uniform(&p, &st, &lanes, None, true);
+    let insts: Vec<&ir::Inst> = p.blocks.iter().flat_map(|b| b.insts.iter()).collect();
+    let def = |v: ir::Value| insts.iter().find(|j| j.writes.iter().any(|w| w.1 == v)).copied();
+    fn show(i: &ir::Inst) -> String {
+        format!("{:#x} {} {:?}", i.machine.offset, i.name(), i.reads.iter().filter(|r| !matches!(r.0, ir::Reg::S(126 | 127))).map(|r| format!("{:?}={}", r.0, r.1.0)).collect::<Vec<_>>())
+    }
+    // VICTORY_MESH_RFL_VAL=<id,id,..>: where each value comes from, four deep
+    for id in std::env::var("VICTORY_MESH_RFL_VAL").unwrap_or_default().split(',').filter_map(|x| x.parse::<u32>().ok()) {
+        let mut frontier = vec![(ir::Value(id), 0usize)];
+        while let Some((v, d)) = frontier.pop() {
+            if d > 4 {
+                continue;
+            }
+            let pad = "  ".repeat(d);
+            if let Some(j) = def(v) {
+                let bb = p.blocks.iter().position(|bb| bb.insts.iter().any(|x| std::ptr::eq(x, j))).unwrap();
+                eprintln!("{pad}v{} = b{bb} {}", v.0, show(j));
+                frontier.extend(j.reads.iter().filter(|r| !matches!(r.0, ir::Reg::S(126 | 127))).map(|r| (r.1, d + 1)));
+            } else if let Some((bb, blk, ph)) = p.blocks.iter().enumerate().find_map(|(bb, blk)| blk.phis.iter().find(|ph| ph.value == v).map(|ph| (bb, blk, ph))) {
+                eprintln!("{pad}v{} = phi b{bb} {:?} {:?}", v.0, ph.reg, ph.args.iter().zip(&blk.preds).map(|(a, q)| format!("b{q}:{}", a.0)).collect::<Vec<_>>());
+                frontier.extend(ph.args.iter().map(|a| (*a, d + 1)));
+            } else {
+                eprintln!("{pad}v{} = input", v.0);
+            }
+        }
+    }
+    if let Some(r) = std::env::var("VICTORY_MESH_RFL_AT").ok().and_then(|r| { let (a, b) = r.split_once('-')?; Some((usize::from_str_radix(a, 16).ok()?, usize::from_str_radix(b, 16).ok()?)) }) {
+        for (bn, blk) in p.blocks.iter().enumerate() {
+            for i in blk.insts.iter().filter(|i| (r.0..=r.1).contains(&i.machine.offset)) {
+                eprintln!("b{bn} all-lanes {} {} -> {:?} guard {:?}", lanes[bn], show(i), i.writes.iter().map(|w| w.0).collect::<Vec<_>>(), st.guards[bn][blk.insts.iter().position(|j| std::ptr::eq(j, i)).unwrap()].is_some());
+            }
+        }
+    }
+    for i in insts.iter().filter(|i| i.name() == "v_readfirstlane_b32") {
+        let Some(src) = i.reads.iter().find(|r| matches!(r.0, ir::Reg::V(_))).map(|r| r.1) else { continue };
+        if alike.contains(&src) {
+            continue;
+        }
+        let once = group_once_blocks(&p);
+        let bn = p.blocks.iter().position(|bb| bb.insts.iter().any(|j| std::ptr::eq(j, *i))).unwrap();
+        let ii = p.blocks[bn].insts.iter().position(|j| std::ptr::eq(j, *i)).unwrap();
+        if super::lower::first_lane_own(&p, &st, bn, ii) || std::env::var_os("VICTORY_MESH_RFL_ALL").is_none() && super::lower::first_lane_descriptor(&p, bn, ii) {
+            continue;
+        }
+        eprintln!(
+            "site {} block {bn} of {} once {} all-lanes {} exits {:?}",
+            show(i),
+            p.blocks.len(),
+            once[bn],
+            lanes[bn],
+            p.blocks.iter().map(|b| format!("{:?}", b.exit)).collect::<Vec<_>>()
+        );
+        let mut frontier = vec![src];
+        for depth in 0..3 {
+            let mut next = vec![];
+            for v in frontier {
+                match def(v) {
+                    Some(d) => {
+                        eprintln!("  {}{} (alike: {})", "  ".repeat(depth), show(d), alike.contains(&v));
+                        if d.name() == "v_cndmask_b32" {
+                            let m = d.reads.iter().find(|r| matches!(r.0, ir::Reg::S(c) if c < 106)).and_then(|r| st.masks.get(&r.1).copied());
+                            let e = d.read(ir::Reg::S(126)).and_then(|v| st.masks.get(&v).copied());
+                            let blk = p.blocks.iter().position(|bb| bb.insts.iter().any(|j| std::ptr::eq(j, d))).unwrap();
+                            eprintln!("  {}   mask {:?} exec {:?} reach {:?}", "  ".repeat(depth), m.map(|m| st.bools.support(m)), e.map(|e| st.bools.support(e)), st.bools.support(st.reach[blk]));
+                        }
+                        next.extend(d.reads.iter().filter(|r| matches!(r.0, ir::Reg::V(_))).map(|r| r.1));
+                    }
+                    None => {
+                        let phi = p.blocks.iter().enumerate().find_map(|(bb, blk)| blk.phis.iter().find(|ph| ph.value == v).map(|ph| (bb, blk, ph)));
+                        match phi {
+                            Some((bb, blk, ph)) => {
+                                eprintln!("  {}phi {v:?} at b{bb} {:?} (alike: {})", "  ".repeat(depth), ph.reg, alike.contains(&v));
+                                for (a, q) in ph.args.iter().zip(&blk.preds) {
+                                    eprintln!("  {}  from b{q}: {} (alike: {})", "  ".repeat(depth), def(*a).map_or(format!("{a:?} input or phi"), show), alike.contains(a));
+                                }
+                                next.extend(ph.args.iter().copied());
+                            }
+                            None => eprintln!("  {}an input {v:?}", "  ".repeat(depth)),
+                        }
+                    }
+                }
+            }
+            frontier = next;
+        }
+    }
 }
