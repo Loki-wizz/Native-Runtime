@@ -326,6 +326,31 @@ fn card_only_commit_homes_on_the_card() {
     assert!(matches!(resources::resource_made(c as u64, 4 << 20, flags), resources::ResourceHome::Card));
 }
 
+/// A buffer the card writes in the placeholder area stays a window of the area, so the game's view
+/// past its own length (X-703) lies in memory the card can view, and its release leaves the area's
+/// home; a texture the card writes there gets a card heap of its own.
+#[test]
+fn a_card_written_placeholder_buffer_is_a_window_of_the_area() {
+    let _serial = crate::serial();
+    use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_11_0, Direct3D12::*, Dxgi::*};
+    attach_device(&unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&f.EnumWarpAdapter::<IDXGIAdapter>().unwrap(), D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    });
+    let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let ph = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    assert_eq!(map(ph, &pages(2)), ph);
+    assert!(!matches!(resources::buffer_made(ph as u64, 80, uav), resources::ResourceHome::Card), "a buffer: not a card heap of its own size");
+    let w = home((ph + 80) as u64).expect("past the buffer's end: the area's home");
+    assert!(w.is_buffer() && w.contiguous >= 8);
+    resources::resource_released(ph as u64);
+    assert!(home((ph + 80) as u64).is_some(), "the buffer's release leaves the area's home");
+    assert!(matches!(resources::resource_made((ph + PAGE) as u64, PAGE as u64, uav), resources::ResourceHome::Card), "a texture: a card heap");
+    resources::resource_released((ph + PAGE) as u64);
+}
+
 /// The GPU window shares only the processor window its own thread made just before (the boot's
 /// pair), never one another thread made meanwhile (a parallel test's).
 #[test]
@@ -624,6 +649,11 @@ fn pool_in_pc_takes_unordered_access_and_waits_for_nothing() {
     assert!(w.is_buffer() && w.contiguous >= 8);
     assert!(matches!(resources::resource_made((base + 0x40000) as u64, 0x10000, uav), resources::ResourceHome::Card), "a texture: a card heap");
     resources::resource_released((base + 0x40000) as u64);
+    // The same in the placeholder area: a card-written buffer is its opened PC memory (X-703).
+    let ph = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    assert_eq!(map(ph, &pages(1)), ph);
+    assert!(matches!(resources::buffer_made(ph as u64, 80, uav), resources::ResourceHome::PcMemory), "a placeholder-area buffer: PC memory opened for the card");
+    assert!(home((ph + 80) as u64).is_some_and(|h| h.is_buffer()));
     let h = home((base + 0x1000) as u64).expect("the pool's PC memory opened for the card");
     assert!(h.is_buffer() && h.offset >= 0x1000);
     unsafe {
