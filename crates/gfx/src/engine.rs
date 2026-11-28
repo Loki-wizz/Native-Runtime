@@ -276,14 +276,19 @@ pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'stati
         };
         progs.push((off, stage, p));
     }
-    let vis = |st: &str| match st {
-        "VS" => D3D12_SHADER_VISIBILITY_VERTEX,
-        "PS" => D3D12_SHADER_VISIBILITY_PIXEL,
-        "DS" => D3D12_SHADER_VISIBILITY_DOMAIN,
-        "HS" => D3D12_SHADER_VISIBILITY_HULL,
+    // The stage by its subobject number at its place (the console's: a mesh pipeline puts its
+    // mesh program at the vertex place as 0x18 and its amplification program at the hull place
+    // as 0x17, before pcrange moves them to the PC's numbers).
+    let vis = |off: usize| match u32::from_le_bytes(s[off..off + 4].try_into().unwrap()) {
+        1 => D3D12_SHADER_VISIBILITY_VERTEX,
+        2 => D3D12_SHADER_VISIBILITY_PIXEL,
+        3 => D3D12_SHADER_VISIBILITY_DOMAIN,
+        4 => D3D12_SHADER_VISIBILITY_HULL,
+        0x18 | 0x19 if off == 0x10 => D3D12_SHADER_VISIBILITY_MESH,
+        0x17 | 0x18 => D3D12_SHADER_VISIBILITY_AMPLIFICATION,
         _ => D3D12_SHADER_VISIBILITY_GEOMETRY,
     };
-    let binds: Vec<(D3D12_SHADER_VISIBILITY, &Bind)> = progs.iter().map(|(_, st, p)| (vis(st), &*p.bind)).collect();
+    let binds: Vec<(D3D12_SHADER_VISIBILITY, &Bind)> = progs.iter().map(|(off, _, p)| (vis(*off), &*p.bind)).collect();
     let (root, layout) = root_signature(dev, &binds)?;
     for (off, _, p) in &progs {
         s[off + 8..off + 16].copy_from_slice(&(p.dxil.as_ptr() as u64).to_le_bytes());

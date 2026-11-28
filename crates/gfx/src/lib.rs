@@ -1741,6 +1741,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     let h = dest(h);
     let dev = unsafe { typed::<ID3D12Device>(this) };
     let (addr, bytes) = if desc.is_null() { (0, 0) } else { unsafe { *desc } };
+    views::set_owner(game, OWNER_AT | addr as usize);
     let raw = |first: u64, n: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
         ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -2178,8 +2179,8 @@ unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const 
     let mut real = std::ptr::null_mut();
     let pd = unsafe { *desc };
     let game = GameDesc(pd);
-    let flags1 = pc_desc1(&D3D12_RESOURCE_DESC1 { Flags: pd.Flags, Format: pd.Format, Dimension: pd.Dimension, ..Default::default() }).Flags;
-    let pd = D3D12_RESOURCE_DESC { Flags: flags1, Layout: pc_layout(pd.Dimension, pd.Layout), ..pd };
+    let p1 = pc_desc1(&D3D12_RESOURCE_DESC1 { Flags: pd.Flags, Format: pd.Format, Dimension: pd.Dimension, ..Default::default() });
+    let pd = D3D12_RESOURCE_DESC { Flags: p1.Flags, Format: p1.Format, Layout: pc_layout(pd.Dimension, pd.Layout), ..pd };
     let desc = &pd as *const D3D12_RESOURCE_DESC;
     let hr = unsafe {
         let (v, r) = pc::<ID3D12Device>(this);
@@ -2211,6 +2212,9 @@ unsafe extern "system" fn dev_create_fence(this: *mut c_void, value: u64, flags:
 /// The PC description of a game resource: its flags as the PC's (pcrange: the console's own bits,
 /// 0x20000 seen, X-213, are dropped and logged once per pattern), its format and layout.
 fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
+    // The PC format first: the caps below are the PC format's (the console's D16S8 is made as
+    // D24S8, which takes no unordered access).
+    let d = &D3D12_RESOURCE_DESC1 { Format: pcrange::format(d.Format, "a resource"), ..*d };
     let mut flags = pcrange::resource_flags(d.Flags.0);
     // What this card allows the format (caps): the console lets more formats be targets or be
     // written by shaders. A flag the format can take directly or through a same-size cast (the
@@ -2228,7 +2232,7 @@ fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
             }
         }
     }
-    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(flags), Layout: pc_layout(d.Dimension, d.Layout), Format: pcrange::format(d.Format, "a resource"), ..*d }
+    D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAGS(flags), Layout: pc_layout(d.Dimension, d.Layout), ..*d }
 }
 
 /// What this card allows each format, asked once per format (CheckFeatureSupport).
@@ -3847,6 +3851,12 @@ fn bound_views(list: *mut c_void) {
                 continue;
             }
             let o = views::owner(game);
+            // A constant buffer's first eight words (as floats), from the game's memory.
+            let words = if f[0] == 3 && o & OWNER_AT != 0 && readable(o & !OWNER_AT, 32) {
+                format!("; first words {:?}", unsafe { std::ptr::read_unaligned((o & !OWNER_AT) as *const [f32; 8]) })
+            } else {
+                String::new()
+            };
             let what = if o == 0 {
                 "made over: unknown".to_string()
             } else if o & OWNER_AT != 0 {
@@ -3859,7 +3869,7 @@ fn bound_views(list: *mut c_void) {
             } else {
                 format!("made over {o:#x} (not a resource)")
             };
-            host::log!("gfx: views of pipeline {n}: root table {root} entry {k}: facts {f:?}; {what}");
+            host::log!("gfx: views of pipeline {n}: root table {root} entry {k}: facts {f:?}; {what}{words}");
         }
     }
 }
@@ -4097,6 +4107,10 @@ unsafe extern "system" fn list_resolve_query(this: *mut c_void, heap: *mut c_voi
 /// game's parameters keep their indices (gfx's own come after them, roots.rs).
 unsafe extern "system" fn list_compute_constants(this: *mut c_void, i: u32, n: u32, src: *const c_void, off: u32) {
     let _ours = crate::ours();
+    // ponytail: engine runs make no compute pipelines yet, so their root arguments go nowhere.
+    if engine::on() {
+        return;
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetComputeRoot32BitConstants)(r, i, n, src, off)
@@ -4561,6 +4575,9 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
 unsafe extern "system" fn list_compute_root_signature(this: *mut c_void, s: *mut c_void) {
     let _ours = crate::ours();
     pre(this).compute_root.store(s, Relaxed);
+    if engine::on() {
+        return;
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetComputeRootSignature)(r, real_of(s));
@@ -4627,6 +4644,10 @@ fn table_start(s: *mut c_void, root: u32, h: u64) -> Option<(u32, u32, u32)> {
 /// whenever the list's packet buffer is full, which ours always is.
 unsafe extern "system" fn list_compute_table(this: *mut c_void, root: u32, h: u64) {
     let _ours = crate::ours();
+    // ponytail: engine runs make no compute pipelines yet, so their root arguments go nowhere.
+    if engine::on() {
+        return;
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetComputeRootDescriptorTable)(r, root, table_handle(h));
@@ -4671,6 +4692,10 @@ fn root_view_address(addr: u64, access: mem::Access) -> u64 {
 /// address): the game's address made the card address of its home (the ring place first).
 unsafe extern "system" fn list_compute_root_srv(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
+    // ponytail: engine runs make no compute pipelines yet, so their root arguments go nowhere.
+    if engine::on() {
+        return;
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetComputeRootShaderResourceView)(r, root, root_view_address(addr, mem::Access::Read))
@@ -4688,6 +4713,10 @@ unsafe extern "system" fn list_graphics_root_srv(this: *mut c_void, root: u32, a
 }
 unsafe extern "system" fn list_compute_root_uav(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
+    // ponytail: engine runs make no compute pipelines yet, so their root arguments go nowhere.
+    if engine::on() {
+        return;
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetComputeRootUnorderedAccessView)(r, root, root_view_address(addr, mem::Access::Write))
@@ -4706,6 +4735,10 @@ unsafe extern "system" fn list_graphics_root_uav(this: *mut c_void, root: u32, a
 /// Slots 41/42, SetCompute/GraphicsRootConstantBufferView(root, address): raw root SRVs (roots.rs).
 unsafe extern "system" fn list_compute_root_cbv(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
+    // ponytail: engine runs make no compute pipelines yet, so their root arguments go nowhere.
+    if engine::on() {
+        return;
+    }
     let gpu = root_view_address(addr, mem::Access::Read);
     unsafe {
         let (v, r) = pc::<List>(this);
