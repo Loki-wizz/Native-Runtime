@@ -314,3 +314,161 @@ mod tests {
         assert!(super::parse("root_view\t0\t1\t2\t3\t4\n").is_err(), "an item gfx cannot bind is named");
     }
 }
+
+// --- The list side -------------------------------------------------------------------------------
+// In engine runs the title's root signature and root arguments are not handed to the PC list
+// (the PC list holds the engine root signature of the pipeline that draws): they are kept per
+// list, and every draw writes them into its pipeline's layout.
+
+/// A list's title root arguments (graphics).
+#[derive(Default)]
+pub(crate) struct ListState {
+    tables: HashMap<u32, u64>,
+    consts: HashMap<u32, Vec<u32>>,
+    views: HashMap<u32, u64>,
+    /// The engine root signature on the PC list now (its pointer; 0: none).
+    root: usize,
+}
+
+impl ListState {
+    pub(crate) fn reset(&mut self) {
+        *self = ListState::default();
+    }
+    pub(crate) fn table(&mut self, param: u32, h: u64) {
+        self.tables.insert(param, h);
+    }
+    pub(crate) fn constants(&mut self, param: u32, n: u32, src: *const u32, off: u32) {
+        let v = self.consts.entry(param).or_default();
+        let end = (off + n) as usize;
+        if v.len() < end {
+            v.resize(end, 0);
+        }
+        v[off as usize..end].copy_from_slice(unsafe { std::slice::from_raw_parts(src, n as usize) });
+    }
+    pub(crate) fn view(&mut self, param: u32, addr: u64) {
+        self.views.insert(param, addr);
+    }
+}
+
+static TABLES_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a user-data table the title had not bound (0 given)");
+static SAMPLER_TABLES: host::Counter = host::Counter::new("gfx: engine user-data sampler tables");
+
+/// The user-data value of a table bound at game handle `h`: a view table's first descriptor's
+/// byte offset in the title's heap (slot x 32); a sampler table's (its real handle) slot x 16.
+fn table_value(h: u64) -> u32 {
+    if let Some(v) = crate::views::get().filter(|v| v.game_slot(h as usize).is_some()) {
+        return (h as usize - v.base()) as u32;
+    }
+    SAMPLER_TABLES.hit();
+    let (start, incr) = crate::sampler_heap_gpu().unwrap_or((0, 1));
+    (h.saturating_sub(start) / incr.max(1) * 16) as u32
+}
+
+/// What a draw of an engine pipeline puts on the PC list (the caller makes the calls): its root
+/// signature when it is not there yet, each stage's user data, the slot table, the root views
+/// (our parameter, kind 0 CBV 1 SRV 2 UAV, the title's address).
+pub(crate) struct Apply {
+    pub root: Option<ID3D12RootSignature>,
+    pub user: Vec<(u32, Vec<u32>)>,
+    pub slots: Option<(u32, u64)>,
+    pub views: Vec<(u32, u8, u64)>,
+}
+
+pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout: &Layout) -> Apply {
+    let new_root = (st.root != root.as_raw() as usize).then(|| {
+        st.root = root.as_raw() as usize;
+        root.clone()
+    });
+    let user = layout.user.iter().map(|(param, users, n)| {
+        let mut vals = vec![0u32; *n as usize];
+        for u in users {
+            let v = if u.table {
+                match st.tables.get(&(u.param as u32)) {
+                    Some(&h) => table_value(h),
+                    None => {
+                        TABLES_UNSET.hit();
+                        0
+                    }
+                }
+            } else {
+                st.consts.get(&(u.param as u32)).and_then(|c| c.get(u.in_param as usize)).copied().unwrap_or(0)
+            };
+            if let Some(x) = vals.get_mut(u.dword as usize) {
+                *x = v;
+            }
+        }
+        (*param, vals)
+    }).collect();
+    let views = layout.views.iter().filter_map(|&(gp, kind, i)| st.views.get(&(gp as u32)).map(|&a| (i, kind, a))).collect();
+    Apply { root: new_root, user, slots: layout.slots.and_then(|i| slot_table().map(|t| (i, t.2))), views }
+}
+
+// --- The slot table (the old translator's SLOT_STRIDES at t255 in space 1) ------------------------
+// 2^21 stride dwords (bits 0..29 the bytes per element of the buffer view at that game slot, bit
+// 31 an integer format, bit 30 a signed one), 2^21 title addresses (qwords, 0 here: only programs
+// that walk the memory behind a picked descriptor read them), then 2^21 remap dwords: the host
+// slot each game slot reads, a null view where none is mapped. Indexed by the game slot.
+
+const ENTRIES: usize = 1 << 21;
+const STRIDES: usize = 0;
+const REMAP: usize = ENTRIES * 4 + ENTRIES * 8;
+const BYTES: usize = REMAP + ENTRIES * 4;
+
+static TABLE: OnceLock<Option<(ID3D12Resource, usize, u64)>> = OnceLock::new();
+
+fn slot_table() -> Option<&'static (ID3D12Resource, usize, u64)> {
+    if !on() {
+        return None;
+    }
+    TABLE.get_or_init(|| {
+        let dev = crate::device()?;
+        let views = crate::views::get()?;
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: BYTES as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r) }.ok()?;
+        let r = r?;
+        let mut p = std::ptr::null_mut();
+        unsafe { r.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut p)) }.ok()?;
+        let null = views.null_slot(&dev);
+        unsafe {
+            std::ptr::write_bytes(p as *mut u8, 0, REMAP);
+            std::slice::from_raw_parts_mut((p as usize + REMAP) as *mut u32, ENTRIES).fill(null);
+        }
+        host::log!("gfx: the engine slot table: {} MiB, null view at host slot {null}", BYTES >> 20);
+        let va = unsafe { r.GetGPUVirtualAddress() };
+        Some((r, p as usize, va))
+    })
+    .as_ref()
+}
+
+/// A game slot got host slot `host` (views.rs, at every write and copy).
+pub(crate) fn slot_mapped(game: usize, host: u32) {
+    if let Some(t) = slot_table().filter(|_| game < ENTRIES) {
+        unsafe { *((t.1 + REMAP) as *mut u32).add(game) = host };
+    }
+}
+
+/// A game slot's view facts (views.rs): its buffer stride and integer-ness for the slot table.
+pub(crate) fn slot_facts(game: usize, f: &[u32]) {
+    let Some(t) = slot_table().filter(|_| game < ENTRIES) else { return };
+    let w = if f[0] & 0xff == 1 {
+        let (int, signed) = format_kind(f[4]);
+        (f[1] & ((1 << 30) - 1)) | (int as u32) << 31 | (signed as u32) << 30
+    } else {
+        0
+    };
+    unsafe { *((t.1 + STRIDES) as *mut u32).add(game) = w };
+}
+
+/// Whether a DXGI format is an integer one, and signed (the slot table's bits 31 and 30).
+fn format_kind(f: u32) -> (bool, bool) {
+    match f {
+        3 | 7 | 12 | 17 | 22 | 25 | 30 | 36 | 42 | 47 | 50 | 57 | 62 => (true, false),
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => (true, true),
+        _ => (false, false),
+    }
+}

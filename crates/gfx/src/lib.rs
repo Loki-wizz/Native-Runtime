@@ -663,6 +663,8 @@ struct Pre {
     /// Pipelines made from engine programs: their root signature and where the title's root
     /// arguments go in it (engine.rs).
     engine: OnceLock<(ID3D12RootSignature, Arc<engine::Layout>)>,
+    /// Lists in engine runs: the title's root arguments, kept for the draws (engine.rs).
+    eng: Mutex<engine::ListState>,
     /// Lists (diag): the game handle of each graphics root table bound (roots 0..8).
     tables: [AtomicU64; 8],
     /// Pipelines (diag): draws whose bound views were logged (the first three).
@@ -1691,7 +1693,18 @@ fn set_heaps(list: *mut c_void) {
 /// three parts ride one train; then the default, with `=0` the raw-view form.
 pub(crate) fn real_constants() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_REAL_CONSTANTS").as_deref() == Ok("1"))
+    // Engine runs read a table's constant buffers through real constant-buffer views (xlate,
+    // VICTORY_PORT_CBV off).
+    *ON.get_or_init(|| std::env::var("VICTORY_REAL_CONSTANTS").as_deref() == Ok("1") || engine::on())
+}
+
+/// The shader-visible sampler heap's GPU start and increment (engine user data for sampler
+/// tables).
+pub(crate) fn sampler_heap_gpu() -> Option<(u64, u64)> {
+    let s = SAMPLERS.load(Acquire);
+    let h = unsafe { ID3D12DescriptorHeap::from_raw_borrowed(&s) }?;
+    let dev = device()?;
+    Some((unsafe { h.GetGPUDescriptorHandleForHeapStart() }.ptr, unsafe { dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) } as u64))
 }
 
 static REAL_CBVS: host::Counter = host::Counter::new("gfx: real constant-buffer views (slot 17, on the 256-byte line)");
@@ -3757,6 +3770,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     for t in &p.tables {
         t.store(0, Relaxed);
     }
+    p.eng.lock().unwrap().reset();
     // Pages of a recording that was not submitted: not on the card, back to the pool.
     for (_, s) in std::mem::take(&mut *p.stamp_pages.lock().unwrap()) {
         s.put();
@@ -3876,12 +3890,52 @@ fn label(list: *mut c_void, compute: bool) {
 
 /// Before a draw: the converted vertex programs' constants (draw.rs), when the signature has them.
 fn draw_constants(list: *mut c_void, s2: u32, v0_bias: u32) {
+    if engine::on() {
+        return engine_draw(list);
+    }
     let Some(i) = root_info(pre(list).graphics_root.load(Relaxed)).and_then(|r| r.draw) else { return };
     let at = draw::constants(list, &mut pre(list).draw.lock().unwrap(), s2, v0_bias);
     if let Some(at) = at {
         unsafe {
             let (v, r) = pc::<List>(list);
             (v.SetGraphicsRootConstantBufferView)(r, i, at)
+        }
+    }
+}
+
+static ENGINE_NO_LAYOUT: host::Counter = host::Counter::new("gfx: engine-run draws with a pipeline not made from engine programs (its root arguments not set)");
+static ENGINE_ROOT_CBVS_OFF256: host::Counter = host::Counter::new("gfx: engine root constant buffers off the 256-byte line (not set)");
+
+/// An engine run's draw: the pipeline's engine root signature, user data, slot table and root
+/// views on the PC list, from the title's root arguments kept for the list.
+fn engine_draw(list: *mut c_void) {
+    let p = pre(list).pipeline.load(Relaxed);
+    let Some((root, layout)) = (!p.is_null()).then(|| pre(p).engine.get()).flatten() else {
+        ENGINE_NO_LAYOUT.hit();
+        return;
+    };
+    let a = engine::before_draw(&mut pre(list).eng.lock().unwrap(), root, layout);
+    unsafe {
+        let (v, r) = pc::<List>(list);
+        if let Some(root) = &a.root {
+            (v.SetGraphicsRootSignature)(r, root.as_raw());
+        }
+        for (i, vals) in &a.user {
+            (v.SetGraphicsRoot32BitConstants)(r, *i, vals.len() as u32, vals.as_ptr() as *const c_void, 0);
+        }
+        if let Some((i, va)) = a.slots {
+            (v.SetGraphicsRootShaderResourceView)(r, i, va);
+        }
+        for &(i, kind, addr) in &a.views {
+            let gpu = root_view_address(addr, if kind == 2 { mem::Access::Write } else { mem::Access::Read });
+            match kind {
+                0 if gpu % 256 != 0 => {
+                    off_256("an engine root constant buffer", addr, gpu, &ENGINE_ROOT_CBVS_OFF256);
+                }
+                0 => (v.SetGraphicsRootConstantBufferView)(r, i, gpu),
+                1 => (v.SetGraphicsRootShaderResourceView)(r, i, gpu),
+                _ => (v.SetGraphicsRootUnorderedAccessView)(r, i, gpu),
+            }
         }
     }
 }
@@ -4050,6 +4104,9 @@ unsafe extern "system" fn list_compute_constants(this: *mut c_void, i: u32, n: u
 }
 unsafe extern "system" fn list_graphics_constants(this: *mut c_void, i: u32, n: u32, src: *const c_void, off: u32) {
     let _ours = crate::ours();
+    if engine::on() {
+        return pre(this).eng.lock().unwrap().constants(i, n, src as *const u32, off);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetGraphicsRoot32BitConstants)(r, i, n, src, off)
@@ -4125,6 +4182,11 @@ unsafe extern "system" fn list_quad_sample_mask(this: *mut c_void, mask: u64) {
         QUAD_MASKS.hit();
     }
     pre(this).fade.store(!mask, Relaxed);
+    if engine::on() {
+        // ponytail: the engine's pixel programs take no fade constants; the per-quad mask is the
+        // pipeline's sample mask on the PC, not applied yet.
+        return;
+    }
     if let Some(i) = root_info(pre(this).graphics_root.load(Relaxed)).and_then(|r| r.fade) {
         unsafe {
             let (v, r) = pc::<List>(this);
@@ -4517,6 +4579,11 @@ unsafe extern "system" fn list_compute_root_signature(this: *mut c_void, s: *mut
 unsafe extern "system" fn list_graphics_root_signature(this: *mut c_void, s: *mut c_void) {
     let _ours = crate::ours();
     pre(this).graphics_root.store(s, Relaxed);
+    // Engine runs: the PC list holds the drawing pipeline's engine root signature (set at its
+    // draw), not the title's.
+    if engine::on() {
+        return;
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetGraphicsRootSignature)(r, real_of(s));
@@ -4572,10 +4639,13 @@ unsafe extern "system" fn list_graphics_table(this: *mut c_void, root: u32, h: u
     let _ours = crate::ours();
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetGraphicsRootDescriptorTable)(r, root, table_handle(h));
         if let Some(t) = pre(this).tables.get(root as usize) {
             t.store(h, Relaxed);
         }
+        if engine::on() {
+            return pre(this).eng.lock().unwrap().table(root, h);
+        }
+        (v.SetGraphicsRootDescriptorTable)(r, root, table_handle(h));
         if let Some((p, k, start)) = table_start(pre(this).graphics_root.load(Relaxed), root, h) {
             (v.SetGraphicsRoot32BitConstant)(r, p, start, k);
         }
@@ -4608,6 +4678,9 @@ unsafe extern "system" fn list_compute_root_srv(this: *mut c_void, root: u32, ad
 }
 unsafe extern "system" fn list_graphics_root_srv(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
+    if engine::on() {
+        return pre(this).eng.lock().unwrap().view(root, addr);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetGraphicsRootShaderResourceView)(r, root, root_view_address(addr, mem::Access::Read))
@@ -4622,6 +4695,9 @@ unsafe extern "system" fn list_compute_root_uav(this: *mut c_void, root: u32, ad
 }
 unsafe extern "system" fn list_graphics_root_uav(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
+    if engine::on() {
+        return pre(this).eng.lock().unwrap().view(root, addr);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetGraphicsRootUnorderedAccessView)(r, root, root_view_address(addr, mem::Access::Write))
@@ -4644,6 +4720,9 @@ unsafe extern "system" fn list_compute_root_cbv(this: *mut c_void, root: u32, ad
 }
 unsafe extern "system" fn list_graphics_root_cbv(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
+    if engine::on() {
+        return pre(this).eng.lock().unwrap().view(root, addr);
+    }
     let gpu = root_view_address(addr, mem::Access::Read);
     unsafe {
         let (v, r) = pc::<List>(this);

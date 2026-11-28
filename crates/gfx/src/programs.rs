@@ -410,6 +410,12 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
     LAST.set(n);
     describe_compute(n, cs, root_key);
     let entry = [("CS", digest(cs), cs.len(), cs)];
+    // ponytail: engine runs do not make compute pipelines yet (the engine's compute root
+    // signature and list side follow the graphics ones): skipped and counted.
+    if crate::engine::on() {
+        MISSING_PIPELINES.hit();
+        return Err(record(n, &entry, Some("engine run: compute not bound yet".into())));
+    }
     let Some(dxil) = converted(cs) else {
         if !skip_missing() {
             host::log!("gfx: compute pipeline {n}: CS program not converted (container {}, {} bytes)", hex(&digest(cs)), cs.len());
