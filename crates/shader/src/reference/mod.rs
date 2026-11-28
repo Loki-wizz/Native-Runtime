@@ -1526,6 +1526,21 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
         }
         return Ok(());
     }
+    // V_SWAP_B32 (12.8 VOP1 opcode 101): D and S0 (VGPRs) trade values, with their taints.
+    if name == "v_swap_b32" {
+        if !(256..512).contains(&srcs[0]) || sdwa.is_some() || dpp.is_some() {
+            return refuse("a swap with a source that is not a VGPR, or SDWA or DPP");
+        }
+        let (a, b, exec) = (dst as usize, (srcs[0] - 256) as usize, w.exec());
+        for lane in (0..w.lanes as usize).filter(|l| exec >> l & 1 == 1) {
+            (w.v[a][lane], w.v[b][lane]) = (w.v[b][lane], w.v[a][lane]);
+        }
+        for m in [&mut w.approx, &mut w.filtered] {
+            let (x, y) = (m[a], m[b]);
+            (m[a], m[b]) = (x & !exec | y & exec, y & !exec | x & exec);
+        }
+        return Ok(());
+    }
     // V_LSHLREV_B64 / V_LSHRREV_B64 / V_ASHRREV_I64: D.u64 = S1.u64 shifted by S0[5:0].
     if matches!(name, "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64") {
         let exec = w.exec();
@@ -1625,10 +1640,15 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                         _ => return refuse("not executed yet"),
                     }
                 }
-                "u32" | "i32" => {
-                    let (a, b) = (r(0)?, r(1)?);
+                // V_CMP_*_I16 / _U16 (12.9 opcodes 137-175): the low halves, signed or not.
+                "u32" | "i32" | "u16" | "i16" => {
+                    let (a, b) = match ty {
+                        "u16" => (r(0)? & 0xffff, r(1)? & 0xffff),
+                        "i16" => (r(0)? as u16 as i16 as i32 as u32, r(1)? as u16 as i16 as i32 as u32),
+                        _ => (r(0)?, r(1)?),
+                    };
                     let (x, y) = (a as i32, b as i32);
-                    let s = ty == "i32";
+                    let s = ty.starts_with('i');
                     match op {
                         "f" => false,
                         "lt" => if s { x < y } else { a < b },

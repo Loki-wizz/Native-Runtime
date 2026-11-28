@@ -660,3 +660,18 @@ fn permlanes_swizzle_within_and_across_rows_and_24_bit_mads() {
     }
     assert_eq!(d.v[3][0], 3 * 5 + 7, "the high bytes are not multiplied");
 }
+
+#[test]
+fn sixteen_bit_compares_read_low_halves_and_swap_trades_registers() {
+    // v_cmp_lt_i16 vcc, v1, v2 ; v_cmp_lt_u16 s[4:5]... (VOP3: sdst s4) ; v_swap_b32 v3, v4
+    let u = vop3("v_cmp_lt_u16", 4, [V + 1, V + 2, 0]);
+    let p = [vopc("v_cmp_lt_i16", V + 1, 2), u[0], u[1], vop1("v_swap_b32", 3, V + 4), sopp("s_endpgm", 0)];
+    let mut w = Wave::new(32);
+    // Lane 0: 0xffff (-1 signed, 65535 unsigned) against 1; the high halves differ the other way.
+    (w.v[1][0], w.v[2][0], w.v[3][0], w.v[4][0]) = (0x0000_ffff, 0xffff_0001, 7, 9);
+    w.set_mask(EXEC, 1);
+    let d = exec_prog(&p, w).wave;
+    assert_eq!(d.s[VCC as usize] & 1, 1, "-1 < 1 signed");
+    assert_eq!(d.s[4] & 1, 0, "65535 < 1 is false unsigned");
+    assert_eq!((d.v[3][0], d.v[4][0]), (9, 7));
+}
