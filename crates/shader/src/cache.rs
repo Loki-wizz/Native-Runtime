@@ -133,6 +133,29 @@ pub fn pipeline_keys(containers: &[&[u8]], layout: &[(u32, u32, u32)]) -> Vec<Op
     cands.into_iter().map(|c| if let [k] = &c[..] { Some(k.clone()) } else { None }).collect()
 }
 
+/// The rectangle-list geometry program for a converted vertex program (shader::rectgs; made by
+/// `shader-tool rectgs` into rectgs.tsv and rectgs\<key>.dxil), or None when none is made.
+pub fn rect_gs(vs_key: &str) -> Option<Arc<[u8]>> {
+    static M: OnceLock<HashMap<String, Arc<[u8]>>> = OnceLock::new();
+    let m = M.get_or_init(|| {
+        let dir = host::paths::cache_dir().join("shader");
+        let t = std::fs::read_to_string(dir.join("rectgs.tsv")).unwrap_or_default();
+        let mut by_gs: HashMap<String, Arc<[u8]>> = HashMap::new();
+        t.lines().filter_map(|l| l.split_once('\t')).filter_map(|(v, g)| {
+            let d = match by_gs.get(g) {
+                Some(d) => d.clone(),
+                None => {
+                    let d: Arc<[u8]> = std::fs::read(dir.join("rectgs").join(format!("{g}.dxil"))).ok()?.into();
+                    by_gs.insert(g.to_string(), d.clone());
+                    d
+                }
+            };
+            Some((v.to_string(), d))
+        }).collect()
+    });
+    m.get(vs_key).cloned()
+}
+
 /// The converted DXIL of a program key, or None when it is not converted (yet).
 pub fn dxil_by_key(key: &str) -> Option<Arc<[u8]>> {
     static C: OnceLock<std::sync::Mutex<HashMap<String, Arc<[u8]>>>> = OnceLock::new();
