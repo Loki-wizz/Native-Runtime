@@ -93,7 +93,13 @@ struct Bind {
 /// contract has them (xlate emit/mod.rs: a table's user dword is the byte offset of its first
 /// descriptor, heap bases 0): view table t at byte 0x8000 * (t + 1) (heap slot 1024 (t + 1)),
 /// a sampler-only table at 16 * 128 * (t + 1), all S# zero; heap pointers 0.
-fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, ints: bool, typed: &[(u32, u32)], heap: bool) -> Result<(Vec<u32>, Memory, Vec<Bind>), String> {
+///
+/// With `heap`, also the buffer strides the container program's used-resource table gives
+/// ((table, dword), stride): those descriptors carry the stride, SIZE / stride records and
+/// OOB_SELECT 1, as an indexed (`idxen`) read expects and the engine assumes.
+fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, ints: bool, typed: &[(u32, u32)], heap: Option<&[((u32, u32), u32)]>) -> Result<(Vec<u32>, Memory, Vec<Bind>), String> {
+    let strides = heap.unwrap_or(&[]);
+    let heap = heap.is_some();
     let mut mem = Memory::default();
     let mut user = vec![0u32; n_user];
     let set = |user: &mut Vec<u32>, r: usize, v: u32| -> Result<(), String> {
@@ -172,6 +178,8 @@ fn inputs(p: &shader::store::Program, env: &shader::lift::Env, n_user: usize, in
                 // OOB_SELECT 1 (index against num_records); the PC view is raw with R32_FLOAT facts, as
                 // gfx makes every buffer view (lib.rs, "buffer views made raw").
                 vec![at(n) as u32, (at(n) >> 32) as u32 & 0xffff | 4 << 16, SIZE as u32 / 4, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 1 << 28]
+            } else if let Some(&(_, st)) = strides.iter().find(|x| x.0 == (b.table, b.dword) && x.1 > 0) {
+                vec![at(n) as u32, (at(n) >> 32) as u32 & 0xffff | st << 16, SIZE as u32 / st, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 1 << 28]
             } else {
                 vec![at(n) as u32, (at(n) >> 32) as u32 & 0xffff, SIZE as u32, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 3 << 28]
             }
@@ -336,7 +344,7 @@ fn run_set(stage: &str) {
         for ints in [false, true] {
             // A mesh program's user data: the registers up to its last table or heap pointer.
             let n_user = if mesh { 48 } else { (rsrc2 >> 1 & 31) as usize };
-            let (user, mem, _) = match inputs(&p, env, n_user, ints, &[], false) {
+            let (user, mem, _) = match inputs(&p, env, n_user, ints, &[], None) {
                 Ok(x) => x,
                 Err(e) => { last = Err(format!("inputs: {e}")); break }
             };
@@ -998,7 +1006,7 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
         // The console side, as the run check does (float buffers, then integer ones).
         let mut got = None;
         for ints in [false, true] {
-            let Ok((user, mem, binds)) = inputs(&p, env, (rsrc2 >> 1 & 31) as usize, ints, &typed, false) else { break };
+            let Ok((user, mem, binds)) = inputs(&p, env, (rsrc2 >> 1 & 31) as usize, ints, &typed, None) else { break };
             let Ok(waves) = group::compute_waves(rsrc2, lanes, nt, [0; 3], &user) else { break };
             match group::run_group(&code, waves, lds, mem, 2_000_000) {
                 Ok(g) => {
@@ -1210,7 +1218,7 @@ fn the_scene_sets_mesh_programs_agree_on_warp() {
         let typed = typed_views(&l, env);
         let mut got = None;
         for ints in [false, true] {
-            let Ok((user, mem, binds)) = inputs(&p, env, 48, ints, &typed, false) else { break };
+            let Ok((user, mem, binds)) = inputs(&p, env, 48, ints, &typed, None) else { break };
             let Ok(waves) = group::mesh_waves(64, nt[0] * nt[1] * nt[2], 0, &user) else { break };
             match group::run_group(&code, waves, MESH_LDS, mem, 2_000_000) {
                 Ok(g) => {
@@ -1526,11 +1534,32 @@ fn on_warp_engine(w: &mut Warp, hs: &xlate::emit::HostShader, user: &[u32], bind
     Ok(out)
 }
 
-/// The container's GFX10 compute code (what the engine translates), from its DXIL part.
-fn container_code(container: &[u8]) -> Option<Vec<u8>> {
+/// The container's own compute program (what the engine translates), from its DXIL part: its
+/// code, launch word (COMPUTE_PGM_RSRC2), wave size and user-data layout are its own.
+fn container_program(container: &[u8]) -> Option<xlate::native::NativeProgram> {
     let c = xlate::Container::parse(container).ok()?;
     let part = c.part(xlate::FourCC::DXIL)?;
-    xlate::native::native_programs(part.data).ok()?.into_iter().find(|n| n.stage == xlate::native::HwStage::Cs).map(|n| n.code)
+    xlate::native::native_programs(part.data).ok()?.into_iter().find(|n| n.stage == xlate::native::HwStage::Cs)
+}
+
+/// The container program's user registers: the record's (`user`, laid out by the root
+/// signature, `inputs`) with each root parameter moved to where the container's own layout
+/// puts it (RootParam::user_data, its dwords from the parameter's first).
+fn container_user(user: &[u32], n: usize, rs: &shader::rootsig::RootSig, base: usize, layout: &[xlate::native::RootParam]) -> Vec<u32> {
+    let first = |idx: usize| rs.params.get(..idx).map(|p| p.iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 }).sum::<u32>() as usize);
+    let mut out = vec![0u32; n.max(user.len())];
+    out[..user.len()].copy_from_slice(user);
+    for rp in layout {
+        // A slot past the root signature's parameters: left as the record has it.
+        let Some(from) = first(rp.slot as usize).map(|f| base + f) else { continue };
+        for j in 0..rp.sgprs as usize {
+            if let (Some(&v), Some(o)) = (user.get(from + j), out.get_mut(rp.user_data as usize + j)) {
+                *o = v;
+            }
+        }
+    }
+    out.truncate(n);
+    out
 }
 
 /// Each UAV dword of `pc` against the console memory `mem`: (first mismatch, mismatches,
@@ -1579,9 +1608,12 @@ fn the_engines_compute_programs_agree_with_the_reference() {
     let one = std::env::var("VICTORY_COMPUTE_KEY").ok();
     let (mut translated, mut ran, mut same_code, mut same_out, mut both) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut out_differ: Vec<String> = vec![];
-    // Of the programs compared: the engine agrees with the container's program run, and with
-    // either run.
-    let (mut with_container, mut with_either) = (0usize, 0usize);
+    // Where the container program's entry differs from the record's: launch word, wave size,
+    // thread group, user-data layout.
+    let mut entry_diffs = [0usize; 4];
+    // (c): the engine agrees with the record's run; the keys whose record program stops.
+    let mut with_either = 0usize;
+    let mut record_stops: Vec<String> = vec![];
     let (mut agree, mut near, mut disagree, mut unchecked): (Vec<String>, Vec<(String, String)>, Vec<(String, String)>, BTreeMap<String, Vec<String>>) = Default::default();
     for key in keys.iter().filter(|k| one.as_ref().is_none_or(|o| o == *k)) {
         let mut no = |r: String| unchecked.entry(r).or_default().push(key.clone());
@@ -1601,30 +1633,73 @@ fn the_engines_compute_programs_agree_with_the_reference() {
         };
         // The buffer bindings the engine views typed: their console descriptors typed too.
         let typed: Vec<(u32, u32)> = shader::layout::parse(&p.layout).bindings.iter().filter(|b| b.dwords < 8 && (b.kind == 0x300 && kinds.0 || b.kind == 0x303 && kinds.1)).map(|b| (b.table, b.dword)).collect();
-        let Some(ccode) = container_code(&container) else { no("no compute code in the container".into()); continue };
+        let Some(cprog) = container_program(&container) else { no("no compute code in the container".into()); continue };
+        let xlate::native::StageIo::Cs(cio) = cprog.io else { no("the container's compute program has no dispatch settings".into()); continue };
+        let ccode = cprog.code.clone();
+        // The container's used-resource strides, by (layout table, dword): a parameter's table
+        // index is its place among the root signature's tables.
+        let strides: Vec<((u32, u32), u32)> = {
+            let rs = env.rootsig.as_ref().unwrap();
+            cprog.used.iter().filter(|u| u.root == xlate::native::RootType::Table && u.stride > 0).filter_map(|u| {
+                let t = rs.params.get(..u.slot as usize)?.iter().filter(|x| matches!(x, Param::Table { .. })).count() as u32;
+                Some(((t, u.table_offset_dwords), u.stride))
+            }).collect()
+        };
+        if one.is_some() {
+            eprintln!("{key}: used {:?}", cprog.used.iter().map(|u| (u.kind, u.root, u.slot, u.table_offset_dwords, u.lower_bound, u.stride, u.dwords)).collect::<Vec<_>>());
+        }
         let codes_equal = ccode == p.code;
+        // The two programs' entries: launch word, wave size, thread group, user-data layout.
+        let rs = env.rootsig.as_ref().unwrap();
+        let base = shader::layout::table_base(p.stage).unwrap_or(0) as usize;
+        let record_layout: Vec<(u8, u32)> = {
+            let first = |idx: usize| rs.params[..idx].iter().map(|x| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 }).sum::<u32>();
+            (0..rs.params.len()).map(|k| (k as u8, base as u32 + first(k))).collect()
+        };
+        let layout_moves = cprog.layout.iter().filter(|rp| record_layout.get(rp.slot as usize).is_some_and(|&(_, at)| at != rp.user_data as u32)).count();
+        entry_diffs[0] += (cio.rsrc2 != rsrc2) as usize;
+        entry_diffs[1] += (cprog.wave64 != (lanes == 64)) as usize;
+        entry_diffs[2] += (cio.threads != nt) as usize;
+        entry_diffs[3] += (layout_moves > 0) as usize;
+        if one.is_some() {
+            eprintln!("{key}: record rsrc2 {rsrc2:#x} wave {lanes} threads {nt:?}; container rsrc2 {:#x} wave {} threads {:?}, layout {:?}", cio.rsrc2, if cprog.wave64 { 64 } else { 32 }, cio.threads, cprog.layout.iter().map(|r| (r.slot, r.user_data, r.sgprs)).collect::<Vec<_>>());
+        }
         same_code += codes_equal as usize;
         let (Ok(code), Ok(rcode)) = (shader::isa::decode(&ccode), shader::isa::decode(&p.code)) else { no("decode".into()); continue };
         let lds = (rsrc2 >> 15 & 0x1ff) as usize * 512;
-        let mut got = None;
+        let (cwave, clds) = (if cprog.wave64 { 64 } else { 32 }, (cio.rsrc2 >> 15 & 0x1ff) as usize * 512);
+        // The container's program (what the engine translates) from its own entry: launch
+        // word, wave size, thread group, user data by its layout.
+        let (mut got, mut why) = (None, String::new());
         for ints in [false, true] {
-            let Ok((user, mem, binds)) = inputs(&p, env, (rsrc2 >> 1 & 31) as usize, ints, &typed, true) else { break };
-            let Ok(waves) = group::compute_waves(rsrc2, lanes, nt, [0; 3], &user) else { break };
-            match group::run_group(&rcode, waves, lds, mem.clone(), 2_000_000) {
+            let (user, mem, binds) = match inputs(&p, env, (rsrc2 >> 1 & 31) as usize, ints, &typed, Some(&strides)) {
+                Ok(x) => x,
+                Err(e) => { why = format!("inputs: {e}"); break }
+            };
+            let cuser = container_user(&user, (cio.rsrc2 >> 1 & 31) as usize, rs, base, &cprog.layout);
+            let waves = match group::compute_waves(cio.rsrc2, cwave, cio.threads, [0; 3], &cuser) {
+                Ok(w) => w,
+                Err(e) => { why = format!("launch: {e}"); break }
+            };
+            match group::run_group(&code, waves, clds, mem.clone(), 2_000_000) {
                 Ok(g) => {
-                    got = Some((g, user, binds, mem));
+                    got = Some((g, user, cuser, binds, mem));
                     break;
                 }
-                Err(e) if ["unmapped memory", "past num_records", "outside the"].iter().any(|x| e.contains(x)) => {}
-                Err(_) => break,
+                Err(e) => {
+                    why = e.clone();
+                    if !["unmapped memory", "past num_records", "outside the"].iter().any(|x| e.contains(x)) {
+                        break;
+                    }
+                }
             }
         }
-        let Some((g, user, binds, mem0)) = got else { no("the group runner stops".into()); continue };
+        let Some((g, user, cuser, binds, mem0)) = got else { no(format!("the group runner stops on the container's program: {}", reason(&why))); continue };
         ran += 1;
         if std::env::var_os("VICTORY_COMPARE_TRACE").is_some() {
             eprintln!("engine on WARP: {key}");
         }
-        let pc = match on_warp_engine(&mut w, &hs, &user, &binds) {
+        let pc = match on_warp_engine(&mut w, &hs, &cuser, &binds) {
             Ok(x) => x,
             Err(e) => { no(reason(&e)); continue }
         };
@@ -1638,41 +1713,39 @@ fn the_engines_compute_programs_agree_with_the_reference() {
             no("writes no UAV buffer".into());
             continue;
         }
-        // Container and record code on the same inputs.
-        let mut engine_vs_container = None;
-        if !codes_equal {
-            if let Ok(gr) = group::compute_waves(rsrc2, lanes, nt, [0; 3], &user).and_then(|wv| group::run_group(&code, wv, lds, mem0, 2_000_000)) {
-                both += 1;
-                let console: Vec<(u64, Vec<u8>)> = pc.iter().map(|(a, b)| (*a, (0..b.len() / 4).flat_map(|k| g.mem.dword(a + 4 * k as u64).unwrap_or(0).to_le_bytes()).collect())).collect();
-                engine_vs_container = Some(compare_uavs(&pc, &gr.mem).0.is_none());
-                match compare_uavs(&console, &gr.mem).0 {
-                    None => same_out += 1,
-                    Some(d) => out_differ.push(format!("{key} ({d})")),
-                }
-            }
-        }
+        // (a) the engine against the container's program.
         let (first, count, widest) = compare_uavs(&pc, &g.mem);
-        with_container += (engine_vs_container.unwrap_or(first.is_none())) as usize;
-        with_either += (first.is_none() || engine_vs_container == Some(true)) as usize;
-        if first.is_some() && engine_vs_container == Some(true) {
-            agree.push(format!("{key} (with the container's program, not the record's)"));
-            continue;
-        }
         match first {
             None => agree.push(key.clone()),
             Some(d) if widest <= ULPS => near.push((key.clone(), format!("{d} ({count} dwords, at most {widest} ulps)"))),
             Some(d) => disagree.push((key.clone(), format!("{d} ({count} dwords{})", if widest == u32::MAX { String::new() } else { format!(", at most {widest} ulps") }))),
         }
+        // (b) the container's program against the record's, and (c) the engine against the
+        // record's, from the same inputs (the record's own entry).
+        match group::compute_waves(rsrc2, lanes, nt, [0; 3], &user).and_then(|wv| group::run_group(&rcode, wv, lds, mem0, 2_000_000)) {
+            Ok(gr) => {
+                both += 1;
+                let container: Vec<(u64, Vec<u8>)> = pc.iter().map(|(a, b)| (*a, (0..b.len() / 4).flat_map(|k| g.mem.dword(a + 4 * k as u64).unwrap_or(0).to_le_bytes()).collect())).collect();
+                match compare_uavs(&container, &gr.mem).0 {
+                    None => same_out += 1,
+                    Some(d) => out_differ.push(format!("{key} ({})", d.replace("console", "record").replace("PC", "container"))),
+                }
+                with_either += compare_uavs(&pc, &gr.mem).0.is_none() as usize;
+            }
+            Err(e) => record_stops.push(format!("{key} ({})", reason(&e))),
+        }
     }
     let compared = agree.len() + near.len() + disagree.len();
-    eprintln!("engine compute compare over {} keys: translated {translated}, runs to its end {ran}, compared {compared}, agrees {}, within {ULPS} ulps {}, disagrees {}", keys.len(), agree.len(), near.len(), disagree.len());
-    eprintln!("  container code equal to the stored record's: {same_code} of {translated}; of the {both} that differ and both ran, same outputs on the same inputs: {same_out}");
-    eprintln!("  the engine agrees bit for bit with the record's run {}, with the container program's run {with_container}, with either {with_either} (of {compared} compared)", compared - near.len() - disagree.len() - agree.iter().filter(|a| a.contains("container's program")).count());
-    for a in agree.iter().filter(|a| a.contains("container's program")) {
-        eprintln!("  agrees {a}");
-    }
+    eprintln!("engine compute compare over {} keys: translated {translated}, the container's program runs to its end {ran}, compared {compared}", keys.len());
+    eprintln!("  (a) engine against the container's program: agrees {}, within {ULPS} ulps {}, disagrees {}", agree.len(), near.len(), disagree.len());
+    eprintln!("  (b) container's program against the record's: same outputs {same_out} of {both} (the record's program stopped in {})", record_stops.len());
+    eprintln!("  (c) engine against the record's program: agrees {with_either} of {both}");
+    eprintln!("  container code equal to the stored record's: {same_code} of {translated}; the container's entry differs from the record's in: launch word {}, wave size {}, thread group {}, user-data layout {}", entry_diffs[0], entry_diffs[1], entry_diffs[2], entry_diffs[3]);
     for d in &out_differ {
         eprintln!("  container and record outputs differ: {d}");
+    }
+    for d in &record_stops {
+        eprintln!("  the record's program stops: {d}");
     }
     for (k, d) in &near {
         eprintln!("  within {ULPS} ulps {k}: {d}");
@@ -1699,6 +1772,17 @@ fn record_and_container_code_side_by_side() {
     let c = xlate::Container::parse(&container).unwrap();
     let progs = xlate::native::native_programs(c.part(xlate::FourCC::DXIL).unwrap().data).unwrap();
     eprintln!("record: {} bytes, {} instructions", p.code.len(), shader::isa::decode(&p.code).map(|c| c.len()).unwrap_or(0));
+    let names = |c: &[u8]| shader::isa::decode(c).map(|v| v.iter().map(|i| format!("{:#x} {} {:08x?}", i.off, i.name().unwrap_or("?"), i.w)).collect::<Vec<_>>()).unwrap_or_default();
+    if std::env::var_os("VICTORY_LIST").is_some() {
+        eprintln!("record:
+  {}", names(&p.code).join("
+  "));
+        for n in &progs {
+            eprintln!("container {:?}:
+  {}", n.stage, names(&n.code).join("
+  "));
+        }
+    }
     for n in &progs {
         let first = n.code.iter().zip(&p.code).position(|(a, b)| a != b);
         eprintln!("container {:?}: {} bytes, {} instructions, first differing byte {first:?}, record is a prefix: {}", n.stage, n.code.len(), shader::isa::decode(&n.code).map(|c| c.len()).unwrap_or(0), n.code.starts_with(&p.code) || p.code.starts_with(&n.code));
