@@ -770,6 +770,7 @@ pub(super) fn tinst(c: &mut Ctx, code: &[Inst], k: usize, act: crate::structure:
     if i.enc == Enc::Sopp {
         return match name {
             "s_endpgm" | "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_setprio" | "s_waitcnt_depctr" => Ok(()),
+            "s_round_mode" => round_mode(c, i),
             "s_sendmsg" if stage == NGG => ngg_msg(c, i),
             "s_barrier" if stage == NGG => refuse("s_barrier outside the group cut"),
             "s_barrier" => compute::barrier(c),
