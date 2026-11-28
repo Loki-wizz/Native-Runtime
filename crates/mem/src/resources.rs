@@ -116,6 +116,8 @@ pub(crate) fn piece_ranges() -> Vec<(usize, usize)> {
     PIECES.lock().unwrap().iter().map(|(&lo, p)| (lo, p.len)).collect()
 }
 
+const POOL_TARGETS: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0);
+static POOL_TO_CARD: host::Counter = host::Counter::new("mem: write-only pool resources the card writes, homed in a card heap (the pool in PC memory)");
 static MADE: host::Counter = host::Counter::new("mem: placeholder-area resources made");
 static TO_CARD: host::Counter = host::Counter::new("mem: placeholder-area resources homed in a card heap (targets, shader-written)");
 static IN_PIECE: host::Counter = host::Counter::new("mem: placeholder-area resources homed in a piece on the card");
@@ -137,6 +139,14 @@ pub fn resource_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> Resource
         Some(r) if r.what == "write-only placeholder area" && va + len <= r.base + r.size => r,
         Some(r) if card_only(r.what) && va + len <= r.base + r.size => {
             TO_CARD.hit();
+            return ResourceHome::Card;
+        }
+        // The write-only pool in PC memory (VICTORY_MEM_POOL_IN_PC=1): an upload heap's buffer
+        // takes no unordered access, so what the card writes there (and renders into) is made in
+        // a card heap of its own, as in the placeholder area (gate5a: error 340 on a view into it).
+        Some(r) if r.home == crate::Home::WriteOnlyPool && !crate::card::pool_bytes().1 && flags.0 & POOL_TARGETS.0 != 0 => {
+            POOL_TO_CARD.hit();
+            LIVE.lock().unwrap().insert(va, (len, true));
             return ResourceHome::Card;
         }
         _ => {
