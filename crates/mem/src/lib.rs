@@ -602,15 +602,49 @@ fn status() -> MEMORYSTATUSEX {
     m
 }
 
-/// Answered with this PC's figures: +0 total physical, +8 physical in use, +0x10 commit limit,
-/// +0x18 commit in use (the pairs the callers subtract, exe: B-01.7). The rest stays as the caller
-/// zeroed it: its meaning is not read.
+/// XMEM_WORKING_SET_STATISTICS (kit xmem.h), 0x78 bytes: the game hands a zeroed buffer of
+/// that size (exe: X-422).
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct WorkingSet {
+    pub(crate) game_limit: u64,
+    pub(crate) game_used: u64,
+    pub(crate) tools_limit: u64,
+    pub(crate) tools_used: u64,
+    pub(crate) stack_used: u32,
+    pub(crate) physical_pages: u32,
+    pub(crate) gpu_optimal: [u64; 4],
+    pub(crate) kernel_pool_used: u32,
+    pub(crate) kernel_pool_limit: u32,
+    pub(crate) direct_storage_used: u32,
+    pub(crate) frame_preserve: u32,
+    pub(crate) game_used_peak: u64,
+    pub(crate) page_tables: [u32; 2],
+    pub(crate) reserved: [u64; 2],
+}
+
+/// The kernel pool's limit we answer: fixed, so the game's headroom test (16 MiB, X-422) passes.
+const KERNEL_POOL_LIMIT: u32 = 256 << 20;
+
+/// Each field by the kit's meaning, from this PC: the game's limit and use are physical memory
+/// (B-01.7: the device-removed handler wants 100 MiB free); there is no tools partition (0 of 0:
+/// the tools-to-system transfer FUN_142215fd0 asks is 0 bytes, X-422); the kernel pool a fixed
+/// limit with nothing used; the physical page count and the peak are ours.
 unsafe extern "system" fn working_set_statistics(selector: u32, out: *mut u64) -> i32 {
+    static PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let m = status();
-    let v = [m.ullTotalPhys, m.ullTotalPhys - m.ullAvailPhys, m.ullTotalPageFile, m.ullTotalPageFile - m.ullAvailPageFile];
-    unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), out, 4) };
+    let used = m.ullTotalPhys - m.ullAvailPhys;
+    let ws = WorkingSet {
+        game_limit: m.ullTotalPhys,
+        game_used: used,
+        physical_pages: state().pages.allocated() as u32,
+        kernel_pool_limit: KERNEL_POOL_LIMIT,
+        game_used_peak: PEAK.fetch_max(used, Ordering::Relaxed).max(used),
+        ..Default::default()
+    };
+    unsafe { std::ptr::write_unaligned(out as *mut WorkingSet, ws) };
     if QUESTIONS.hit() <= 16 {
-        host::log!("mem: XMemGetWorkingSetStatistics({selector:#x}) from {:#x}: physical {} of {} MiB in use, commit {} of {} MiB", caller(), v[1] >> 20, v[0] >> 20, v[3] >> 20, v[2] >> 20);
+        host::log!("mem: XMemGetWorkingSetStatistics({selector:#x}) from {:#x}: physical {} of {} MiB in use, no tools partition", caller(), used >> 20, m.ullTotalPhys >> 20);
     }
     1
 }
