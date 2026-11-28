@@ -398,7 +398,11 @@ impl Ctx {
                 if self.exec_saves.contains(&code) || code > 0 && self.exec_saves.contains(&(code - 1)) {
                     return refuse("a copy of exec used as data");
                 }
-                if let Some(x) = self.sym.get(&code) {
+                if let Some(x) = self.sym.get(&code).copied() {
+                    // Lane H: an image descriptor's size words, from lane C's view facts.
+                    if let Some(e) = compute::tsharp_word(self, x) {
+                        return e;
+                    }
                     return refuse(format!("s{code} holds {x:?}, used as a number"));
                 }
                 if self.masks.contains(&code) || code > 0 && !(self.tree && !self.w64) && self.masks.contains(&(code - 1)) {
