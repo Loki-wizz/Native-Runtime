@@ -3652,7 +3652,8 @@ pub(crate) fn tallies_to_meter() {
 }
 
 static WAITING: host::Counter =host::Counter::new("gfx: draws and dispatches skipped waiting for a pipeline being made (theory: 0; only a pipeline not made in 10 s)");
-static WAITED: host::Counter = host::Counter::new("gfx: draws and dispatches that waited for their pipeline (a first bind on a cold cache)");
+pub(crate) static MESH_OVER: host::Counter = host::Counter::new("gfx: mesh dispatches over the PC's group limits (65,535 a side, 2^22 in all: left out)");
+static WAITED: host::Counter =host::Counter::new("gfx: draws and dispatches that waited for their pipeline (a first bind on a cold cache)");
 static MADE_HERE: host::Counter = host::Counter::new("gfx: pipelines a draw made on its own thread (no worker had started them)");
 
 /// A draw or dispatch may go: its pipeline is made (a pipeline made late is set on the PC list
@@ -4468,7 +4469,9 @@ unsafe extern "system" fn dev_create_command_signature(this: *mut c_void, desc: 
     let mut args: Vec<[u32; 4]> = unsafe { std::slice::from_raw_parts(d.pArgumentDescs as *const [u32; 4], d.NumArgumentDescs as usize) }.to_vec();
     for a in &mut args {
         if a[0] == 0x69 {
-            host::log!("gfx: console indirect argument type 0x69 (stride {}) answered as a dispatch", d.ByteStride);
+            // The kit's DISPATCH_SINGLE (L2): three group counts and the dispatch flags of the
+            // signature (0x20: the counts are threads, as DispatchX's).
+            host::log!("gfx: console indirect argument type 0x69 (stride {}, dispatch flags {:#x}) answered as a dispatch", d.ByteStride, a[1]);
             a[0] = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32;
         }
     }
@@ -5475,6 +5478,15 @@ unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, 
     tally(MESH);
     cursor_unmoved(this);
     if !ready(this) {
+        return;
+    }
+    // The PC's mesh dispatch: at most 65,535 groups a side and 2^22 in all; past that the card's
+    // behaviour is undefined (a hang ends the run). Left out, counted, the first 8 named.
+    if x > 65535 || y > 65535 || z > 65535 || x as u64 * y as u64 * z as u64 > 1 << 22 {
+        if MESH_OVER.hit() <= 8 {
+            let p = pre(this).pipeline.load(Relaxed);
+            host::log!("gfx: a mesh dispatch of {x}x{y}x{z} groups (over the PC's limits) with pipeline {}", if p.is_null() { 0 } else { pre(p).number.load(Relaxed) });
+        }
         return;
     }
     uses::count(this, uses::Use::Mesh); // lane H: <run>.pipeline-uses.tsv

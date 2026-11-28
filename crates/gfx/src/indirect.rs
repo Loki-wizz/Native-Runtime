@@ -50,7 +50,8 @@ impl Shape {
 
 pub(crate) static CALLS: host::Counter = host::Counter::new("gfx: ExecuteIndirect calls");
 pub(crate) static ARGUMENT_STATES: host::Counter = host::Counter::new("gfx: ExecuteIndirect argument buffers moved to the indirect-argument state for the call (their legacy state was another)");
-static CONSOLE69: host::Counter = host::Counter::new("gfx: ExecuteIndirect with the console 0x69 signature (answered as a dispatch)");
+static BIG_COUNTS: host::Counter = host::Counter::new("gfx: ExecuteIndirect calls with more commands than the console's 65,535 (named in the log)");
+static CONSOLE69: host::Counter =host::Counter::new("gfx: ExecuteIndirect with the console 0x69 signature (answered as a dispatch)");
 
 /// At slot 41: remember what the game's signature `obj` is. One argument only (the game's five).
 pub(crate) fn signature_made(obj: *mut c_void, args: &[[u32; 4]], stride: u32) {
@@ -94,8 +95,15 @@ pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void
     if let Some(l) = crate::lacking(this) {
         return crate::programs::skipped(l, !shape.draws());
     }
-    if shape == Shape::Console69 {
-        CONSOLE69.hit();
+    // The console takes at most 65,535 commands a call (the kit's limit): a larger count is a
+    // wrong read of the game's call (named, the first 8).
+    if max > 65535 && BIG_COUNTS.hit() <= 8 {
+        host::log!("gfx: ExecuteIndirect {shape:?} with at most {max} commands (over the console's 65,535), count buffer {}", !count.is_null());
+    }
+    if shape == Shape::Console69 && CONSOLE69.hit() <= 8 {
+        let p = crate::pre(this).pipeline.load(std::sync::atomic::Ordering::Relaxed);
+        let t = if p.is_null() { 0 } else { crate::pre(p).threads.load(std::sync::atomic::Ordering::Relaxed) };
+        host::log!("gfx: ExecuteIndirect 0x69 (at most {max}) with pipeline {} of group {}x{}x{}, arguments at +{args_off:#x}, count buffer {}", if p.is_null() { 0 } else { crate::pre(p).number.load(std::sync::atomic::Ordering::Relaxed) }, t & 0x1f_ffff, t >> 21 & 0x1f_ffff, t >> 42 & 0x1f_ffff, !count.is_null());
     }
     if crate::first_draws(this, format_args!("indirect {shape:?} of at most {max}")) {
         return;
@@ -113,16 +121,23 @@ pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void
     // An argument buffer in a legacy state other than indirect arguments (the game made it in
     // the copy state and copies its records in; the console needs no barrier, the PC refuses:
     // ERROR 538, gate5i): moved there for the call and back after.
-    let moved = crate::legacy_state(args).filter(|&s| s != 0 && s & D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0 == 0);
+    // The count buffer the same (the PC reads it as an indirect argument too).
+    let away = |o: *mut c_void| crate::legacy_state(o).filter(|&s| s != 0 && s & D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0 == 0);
+    let moved = away(args);
+    let count_moved = (!count.is_null() && c != a).then(|| away(count)).flatten();
     unsafe {
         let (v, r) = crate::pc::<crate::List>(this);
-        if let Some(s) = moved {
-            ARGUMENT_STATES.hit();
-            crate::legacy_transition(v, r, a, s, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0);
+        for (res, m) in [(a, moved), (c, count_moved)] {
+            if let Some(s) = m {
+                ARGUMENT_STATES.hit();
+                crate::legacy_transition(v, r, res, s, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0);
+            }
         }
         (v.ExecuteIndirect)(r, crate::real_of(sig), max, a, a_off, c, c_off);
-        if let Some(s) = moved {
-            crate::legacy_transition(v, r, a, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0, s);
+        for (res, m) in [(a, moved), (c, count_moved)] {
+            if let Some(s) = m {
+                crate::legacy_transition(v, r, res, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0, s);
+            }
         }
     }
 }
