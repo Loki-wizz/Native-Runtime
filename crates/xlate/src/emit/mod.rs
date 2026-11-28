@@ -137,7 +137,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, TABLE_UAVS_ALL, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_REMAP, SLOT_REMAP_BYTES, SLOT_REMAP_TWIN_BYTES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_E5_TARGETS, USER_QUAD_MASK, quad_mask, with_quad_mask, USER_GROUP_BASE, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constants_raw, e5_export, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    constants_raw, set_constants_raw, set_slot_remap, e5_export, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
     slot_remap, count_unmade, SLOT_UNMADE, UNMADE_BIT, bvh_census, SLOT_BVH_CENSUS, CENSUS_DWORDS, CENSUS_WHAT, CENSUS_LOOP_CAP, page_marks, SLOT_PAGE_MARKS, PAGE_MARK_BYTES, page_marks_root, PAGE_MARKS_ROOT_FLAG, USER_ROOT_MARK, read_marks, SLOT_READ_MARKS, READ_MARK_BITS,
     SLOT_RT_TABLE, RT_VERIFY_RAYS, RT_VERIFY_T, RT_VERIFY_HIT, RT_COUNT_NATIVE, RT_COUNT_CONSOLE, RT_COUNT_TRACES, RT_DWORDS,
     RT_VERIFY_BY_PROGRAM, RT_VERIFY_PROGRAMS, RT_VERIFY_EACH, RT_AFTERHIT_BY_PROGRAM, RT_COUNT_REDIRECTED, RT_COUNT_NOT_REDIRECTED, RT_REDIRECT_MISS,
@@ -1809,7 +1809,17 @@ pub(super) fn two_per_lane_try(
             .collect();
         if more.is_empty() {
             let io = io::raise(p, native)?;
-            let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+            // (which descriptor a console wave reads does not depend on how its branches are
+            // lowered: where the wave-wide paths leave a join open, the console lanes' own paths
+            // say which edge the lanes that read it came by; a sampler built inside an `execz`
+            // skip, CS_AlphTransmissionPrefilterMip)
+            let res = match resource::track(p, &native.layout, native.stage, Some(&st)) {
+                Ok(res) => res,
+                Err(e) => structure::structure(p)
+                    .ok()
+                    .and_then(|own| resource::track(p, &native.layout, native.stage, Some(&own)).ok())
+                    .ok_or(e)?,
+            };
             if !res.waterfall.compares.is_empty() || !res.waterfall.reads.is_empty() {
                 return Err(ShaderError::Unsupported { offset: 0, what: "a waterfall loop with two console lanes per host lane" });
             }

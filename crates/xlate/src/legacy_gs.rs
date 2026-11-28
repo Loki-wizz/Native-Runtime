@@ -1,6 +1,7 @@
 //! (lane G) The console's legacy geometry programs (hardware GS stage, NGG off: the 195
 //! `GS_VoxelizeGeneric` containers) as `gs_6_6`. Facts: ledger X-677 (the GS's launch registers,
-//! the on-chip ESGS and GSVS layouts in LDS, global-table dword 46).
+//! the on-chip ESGS and GSVS layouts in LDS) and X-665 (global-table dword 46, +0xb8: the GSVS
+//! base in LDS in 256-byte units; no ring descriptor, so nothing of it survives on PC).
 //!
 //! On the console the ES half writes each input vertex to LDS, the GS reads its triangle's
 //! three from there, writes each vertex it emits to the GSVS region and sends an emit; the copy
@@ -53,7 +54,11 @@ fn rows(c: &Container, cc: FourCC) -> Result<u32, ShaderError> {
     let (n, base) = (u(0)? as usize, u(4)? as usize);
     let mut top = 0;
     for i in 0..n {
-        top = top.max(u(base + 32 * i + 20)? + 1);
+        // (a system value with no register, SV_PrimitiveID's -1, takes no row)
+        let reg = u(base + 32 * i + 20)?;
+        if reg != u32::MAX {
+            top = top.max(reg + 1);
+        }
     }
     Ok(top)
 }
