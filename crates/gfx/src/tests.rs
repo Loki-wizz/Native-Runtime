@@ -2420,6 +2420,179 @@ fn world(timing: bool) {
     }
 }
 
+/// Buffer views in the form each program reads them (engine runs with the cache's raw twins): the
+/// console's buffer descriptor is an address, a stride, a count and a format, and the instruction
+/// decides how it is read, so one game slot is read raw by one program and structured or typed by
+/// another. The slot's own view keeps the title's form (structured and typed readers read it); a
+/// raw reader reads the slot's raw twin (the slot table's second run), which gfx makes a raw view of
+/// the same bytes wherever the title's view is not raw: at view making (slots 18, 19), and carried by
+/// descriptor copies (slot 24), from the table and from a CPU-only heap of the game's.
+#[test]
+fn buffer_views_in_the_programs_form() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    let errors_before = debug_errors();
+    use_warp();
+    engine::TEST_ENGINE.set(true);
+    let vm: unsafe extern "system" fn(*const u32) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
+    assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let dev12 = device().unwrap();
+    let (_, ring, _) = view_table(dev);
+    let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 1 << 16, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: uav, ..Default::default()
+    };
+    let b = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_COMMON);
+    let srv = |format: DXGI_FORMAT, first: u64, n: u32, stride: u32, flags: D3D12_BUFFER_SRV_FLAGS| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: 0x1688,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: n, StructureByteStride: stride, Flags: flags } },
+    };
+    let at = |k: usize| ring + 32 * (20_000 + k);
+    let make = |d: &D3D12_SHADER_RESOURCE_VIEW_DESC, h: usize| call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), b, d, h);
+    // 0: structured of 16 bytes from byte 48; 1: typed four floats from byte 160; 2: raw; 3: an
+    // unordered structured view of 8 bytes; 4: a copy of 0; 5: a structured view made in a CPU-only
+    // heap and copied in; 6: structured, then made raw over it.
+    let none = D3D12_BUFFER_SRV_FLAG_NONE;
+    make(&srv(DXGI_FORMAT_UNKNOWN, 3, 10, 16, none), at(0));
+    make(&srv(DXGI_FORMAT_R32G32B32A32_FLOAT, 10, 4, 0, none), at(1));
+    make(&srv(DXGI_FORMAT_R32_TYPELESS, 64, 16, 0, D3D12_BUFFER_SRV_FLAG_RAW), at(2));
+    let u = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN, ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: 128, NumElements: 32, StructureByteStride: 8, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_NONE } },
+    };
+    call!(dev, 19, fn(P, P, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, usize), b, std::ptr::null_mut(), &u, at(3));
+    let ty = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    call!(dev, 24, fn(u32, usize, usize, D3D12_DESCRIPTOR_HEAP_TYPE), 1, at(4), at(0), ty);
+    let mut cpu_heap: P = std::ptr::null_mut();
+    assert!(call!(dev, 14, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[0u32, 4, 0, 0], &NO_IID, &mut cpu_heap).is_ok());
+    let cpu = call!(cpu_heap, 9, fn() -> usize,);
+    make(&srv(DXGI_FORMAT_UNKNOWN, 2, 8, 32, none), cpu);
+    call!(dev, 24, fn(u32, usize, usize, D3D12_DESCRIPTOR_HEAP_TYPE), 1, at(5), cpu, ty);
+    make(&srv(DXGI_FORMAT_UNKNOWN, 3, 10, 16, none), at(6));
+    make(&srv(DXGI_FORMAT_R32_TYPELESS, 64, 16, 0, D3D12_BUFFER_SRV_FLAG_RAW), at(6));
+
+    // The contract check: two programs read slot 0, one raw and one structured, and others read
+    // the rest in the forms their bind files say; nothing is named. A structured read of another
+    // element size than the title's view is (no twin can meet it) is named.
+    use engine::contract::*;
+    let check = |views_: &str| {
+        let bind = engine::parse(&format!("stage\tCs\nuser_dwords\t1\nuser\t0\t1\tTable\t0\n{views_}")).unwrap();
+        let (rs, l) = engine::root_signature(&dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind)]).unwrap();
+        let mut st = engine::ListState::default();
+        st.table(1, at(0) as u64);
+        let before = ENTRY_FORM.get();
+        engine::before_draw(&mut st, &rs, &l);
+        ENTRY_FORM.get() - before
+    };
+    let red = [
+        check("view\t1\t0\tsrv\traw\t0\t0\nview\t1\t1\tsrv\traw\t0\t0\nview\t1\t3\tuav\traw\t0\t0\nview\t1\t4\tsrv\traw\t0\t0\nview\t1\t5\tsrv\traw\t0\t0\nview\t1\t2\tsrv\traw\t0\t0\n"),
+        check("view\t1\t0\tsrv\tstructured\t16\t0\nview\t1\t1\tsrv\ttyped\t16\t0\nview\t1\t3\tuav\tstructured\t8\t0\nview\t1\t5\tsrv\tstructured\t32\t0\n"),
+        check("view\t1\t0\tsrv\tstructured\t8\t0\n"),
+    ];
+    println!("ENTRY_FORM per check (raw readers, the title's form, another element size): {red:?}");
+    // The slot table: each slot's own host slot, and the twin a raw reader reads.
+    let v = views::get().unwrap();
+    let runs: Vec<(u32, u32)> = (0..7).map(|k| engine::slot_entries(v.game_slot(at(k)).unwrap()).unwrap()).collect();
+    for k in [0, 1, 3, 4, 5] {
+        assert_ne!(runs[k].0, runs[k].1, "slot {k}: a raw twin of its own: {runs:?}");
+    }
+    for k in [2, 6] {
+        assert_eq!(runs[k].0, runs[k].1, "slot {k}: raw, its twin is its own view: {runs:?}");
+    }
+    // The twins' facts: raw over the same bytes (48 bytes in, 160 long: 4-byte words 12.., 40 of
+    // them), an unordered one for the unordered view.
+    let raw = |n: u32, uav: bool| [1 | (uav as u32) << 8, 4, n, n * 4, 39, 0x1688, 1, 0];
+    assert_eq!(views::twin_facts(at(0)), Some(raw(40, false)));
+    assert_eq!(views::twin_facts(at(1)), Some(raw(16, false)));
+    assert_eq!(views::twin_facts(at(3)), Some(raw(64, true)));
+    assert_eq!(views::twin_facts(at(4)), Some(raw(40, false)), "carried by the copy");
+    assert_eq!(views::twin_facts(at(5)), Some(raw(64, false)), "carried from the CPU-only heap");
+    assert_eq!(views::twin_facts(at(6)), None);
+
+    // On the card (WARP): the bytes through both views of slot 0 and the unordered twin of slot 3,
+    // read by a program that picks them from the heap as the translated ones do (raw through the
+    // twin, structured through the slot's own view). The buffer's word i holds i.
+    unsafe {
+        let real = real_resource(b).unwrap();
+        let mk = |ty: D3D12_HEAP_TYPE, len: u64, f: D3D12_RESOURCE_FLAGS, s: D3D12_RESOURCE_STATES| {
+            let mut r: Option<ID3D12Resource> = None;
+            dev12.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &D3D12_RESOURCE_DESC { Width: len, Flags: f, ..desc }, s, None, &mut r).unwrap();
+            r.unwrap()
+        };
+        let up = mk(D3D12_HEAP_TYPE_UPLOAD, 1 << 16, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let mut p = std::ptr::null_mut();
+        up.Map(0, None, Some(&mut p)).unwrap();
+        for i in 0..(1 << 14) {
+            *(p as *mut u32).add(i) = i as u32;
+        }
+        let o = mk(D3D12_HEAP_TYPE_DEFAULT, 256, uav, D3D12_RESOURCE_STATE_COMMON);
+        let rb = mk(D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let ps = [
+            D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+            D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV, Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 0, RegisterSpace: 0, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+        ];
+        let rs = D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_1, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: 2, pParameters: ps.as_ptr(), Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, ..Default::default() } } };
+        let mut blob: Option<ID3DBlob> = None;
+        D3D12SerializeVersionedRootSignature(&rs, &mut blob, None).unwrap();
+        let blob = blob.unwrap();
+        let root: ID3D12RootSignature = dev12.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())).unwrap();
+        const CS: &str = r#"cbuffer C : register(b0) { uint mode; uint twin; uint own; uint utwin; } RWByteAddressBuffer o : register(u0);
+            [numthreads(1, 1, 1)] void main() {
+                if (mode == 0) { ByteAddressBuffer t = ResourceDescriptorHeap[twin]; StructuredBuffer<uint4> s = ResourceDescriptorHeap[own];
+                    o.Store(0, t.Load(0)); o.Store(4, s[0].x); o.Store(8, t.Load(4)); o.Store(12, s[1].x); }
+                else { RWByteAddressBuffer u = ResourceDescriptorHeap[utwin]; o.Store(16, u.Load(0)); } }"#;
+        let cs = shader::dxc::Dxc::new().expect("dxc").compile(CS, "cs_6_6", &[]).unwrap();
+        let cd = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as _, BytecodeLength: cs.len() }, ..Default::default() };
+        let pipe: ID3D12PipelineState = dev12.CreateComputePipelineState(&cd).unwrap();
+        let _ = std::mem::ManuallyDrop::into_inner(cd.pRootSignature);
+        let q: ID3D12CommandQueue = dev12.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let a: ID3D12CommandAllocator = dev12.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let l: ID3D12GraphicsCommandList = dev12.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+        let tr = |r: &ID3D12Resource, b: D3D12_RESOURCE_STATES, af: D3D12_RESOURCE_STATES| {
+            let w = [0usize, r.as_raw() as usize, 0xffff_ffff | (b.0 as u32 as usize) << 32, af.0 as u32 as usize];
+            l.ResourceBarrier(std::slice::from_raw_parts(w.as_ptr() as *const D3D12_RESOURCE_BARRIER, 1));
+        };
+        l.CopyBufferRegion(&real, 0, &up, 0, 1 << 16);
+        tr(&real, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        l.SetDescriptorHeaps(&[Some(v.host.clone())]);
+        l.SetComputeRootSignature(&root);
+        l.SetPipelineState(&pipe);
+        l.SetComputeRootUnorderedAccessView(1, o.GetGPUVirtualAddress());
+        let k = [0u32, runs[0].1, runs[0].0, runs[3].1];
+        l.SetComputeRoot32BitConstants(0, 4, k.as_ptr() as _, 0);
+        l.Dispatch(1, 1, 1);
+        tr(&real, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        l.SetComputeRoot32BitConstant(0, 1, 0);
+        l.Dispatch(1, 1, 1);
+        tr(&o, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        tr(&real, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        l.CopyBufferRegion(&rb, 0, &o, 0, 256);
+        l.Close().unwrap();
+        q.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+        let f: ID3D12Fence = dev12.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        q.Signal(&f, 1).unwrap();
+        while f.GetCompletedValue() < 1 {
+            std::thread::yield_now();
+        }
+        let mut r = std::ptr::null_mut();
+        rb.Map(0, None, Some(&mut r)).unwrap();
+        let got = std::slice::from_raw_parts(r as *const u32, 5).to_vec();
+        assert_eq!(got, [12, 12, 13, 16, 256], "raw twin and structured view of slot 0 at byte 48; the unordered twin of slot 3 at byte 1024");
+    }
+
+    if on() {
+        assert_eq!(red, [0, 0, 1], "ENTRY_FORM per check: raw readers, the title's form, another element size");
+    }
+    engine::TEST_ENGINE.set(false);
+    if debug_layer_on() {
+        assert_eq!(debug_errors(), errors_before, "no debug-layer errors");
+    }
+}
+
 /// What `world` hands the resource-state tests (lane S).
 struct StatesKit<'a> {
     dev: P,

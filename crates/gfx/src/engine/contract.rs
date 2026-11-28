@@ -243,7 +243,10 @@ fn entry(c: &Ctx, game: usize, at: &str, e: Option<&super::Expect>) {
         return c.fail(&ENTRY_UNWRITTEN, at, "a view (real or null)", &format!("its host slot another game slot's since (the folded ring) at {game:#x}"));
     }
     let Some(e) = e else { return };
-    let f = crate::views::facts(game);
+    // A buffer read as raw bytes (not as a constant buffer) reads the raw twin of its slot where
+    // the slot's view has one (engine.rs `raw_twins`).
+    let twin = (e.form == Form::Raw && e.access != Access::Cbv).then(|| crate::views::twin_facts(game)).flatten();
+    let f = twin.unwrap_or_else(|| crate::views::facts(game));
     let kind = f[0] & 0xff;
     if kind == 0 {
         return; // a null view: reads give 0, which is legal

@@ -1963,6 +1963,7 @@ static CBVS_OFF16: host::Counter = host::Counter::new("gfx: constant-buffer view
 unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u32), h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours_at(11, "dev_create_cbv");
     let game = h.ptr;
+    views::set_twin(game, None);
     let _shown = Shown(h.ptr);
     let Some(h) = dest(h) else { return };
     let dev = unsafe { typed::<ID3D12Device>(this) };
@@ -2066,6 +2067,7 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
     let game = h.ptr;
     views::set_remainder(h.ptr, 0);
     views::set_address(game, 0);
+    views::set_twin(game, None);
     let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
     views::set_facts(h.ptr, srv_facts(rd, unsafe { desc.as_ref() }));
     views::set_owner(h.ptr, res as usize, view_dim(rd, unsafe { desc.as_ref() }.map(|d| d.ViewDimension.0)));
@@ -2089,6 +2091,7 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
             // its element's line in the real buffer.
             if engine::on() {
                 if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0) {
+                    raw_twin(game, real, off, b.NumElements as u64 * elem, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, false);
                     let (f, stride) = title_buffer_form(pc_format((*desc).Format), b.StructureByteStride);
                     let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: f, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, StructureByteStride: stride, ..b } }, ..*desc };
                     return viewcache::srv(dev, real, Some(&d), h);
@@ -2143,6 +2146,7 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
     let game = h.ptr;
     views::set_remainder(h.ptr, 0);
     views::set_address(game, 0);
+    views::set_twin(game, None);
     let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
     views::set_facts(h.ptr, uav_facts(rd, unsafe { desc.as_ref() }));
     views::set_owner(h.ptr, res as usize, view_dim(rd, unsafe { desc.as_ref() }.map(|d| d.ViewDimension.0)));
@@ -2173,6 +2177,7 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             if engine::on() {
                 if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0) {
+                    raw_twin(game, real, off, b.NumElements as u64 * elem, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, true);
                     let (f, stride) = title_buffer_form(pc_format((*desc).Format), b.StructureByteStride);
                     let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: f, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, StructureByteStride: stride, ..b } }, ..*desc };
                     return viewcache::uav(dev, real, std::ptr::null_mut(), Some(&d), h);
@@ -2340,12 +2345,16 @@ unsafe extern "system" fn dev_copy_descriptors_simple(this: *mut c_void, n: u32,
     let _ours = crate::ours_at(16, "dev_copy_descriptors_simple");
     let dev = unsafe { typed::<ID3D12Device>(this) };
     let in_table = |h: D3D12_CPU_DESCRIPTOR_HANDLE| in_heaps(h.ptr).is_none() && views::get().is_some_and(|v| v.host_cpu(h.ptr).is_some());
-    if !in_table(dst) && !in_table(src) {
-        let (Some(d), Some(s)) = (dest(dst), dest(src)) else { return };
-        return unsafe { dev.CopyDescriptorsSimple(n, d, s, ty) };
-    }
     // Game slots are not contiguous on the host: one at a time, at the game's step.
     let step = game_step(ty, (unsafe { dev.GetDescriptorHandleIncrementSize(ty) }) as usize);
+    if !in_table(dst) && !in_table(src) {
+        let (Some(d), Some(s)) = (dest(dst), dest(src)) else { return };
+        // Between the game's CPU-only heaps: the raw twins' sources go with the views.
+        for i in 0..n as usize {
+            views::carry_twin(dst.ptr + i * step, src.ptr + i * step);
+        }
+        return unsafe { dev.CopyDescriptorsSimple(n, d, s, ty) };
+    }
     let (sd, ss) = (step, step);
     for i in 0..n as usize {
         let _shown = Shown(dst.ptr + i * sd);
@@ -3224,6 +3233,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
     let game = h.ptr;
     views::set_remainder(h.ptr, 0);
     views::set_address(game, 0);
+    views::set_twin(game, None);
     let _shown = Shown(h.ptr);
     let Some(h) = dest(h) else { return };
     let dev = unsafe { typed::<ID3D12Device>(this) };
@@ -3239,6 +3249,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
             views::set_address(game, addr + b.FirstElement * elem);
             if engine::on() {
                 if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0) {
+                    raw_twin(game, home.resource.as_raw(), off, b.NumElements as u64 * elem, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, false);
                     let (f, stride) = title_buffer_form(pc_format(v.Format), b.StructureByteStride);
                     let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: f, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, StructureByteStride: stride, ..b } }, ..v };
                     return viewcache::srv(dev, home.resource.as_raw(), Some(&d), h);
@@ -3265,6 +3276,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
     let game = h.ptr;
     views::set_remainder(h.ptr, 0);
     views::set_address(game, 0);
+    views::set_twin(game, None);
     let _shown = Shown(h.ptr);
     let Some(h) = dest(h) else { return };
     let dev = unsafe { typed::<ID3D12Device>(this) };
@@ -3284,6 +3296,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             views::set_address(game, addr + b.FirstElement * elem);
             if engine::on() {
                 if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0) {
+                    raw_twin(game, home.resource.as_raw(), off, b.NumElements as u64 * elem, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, true);
                     let (f, stride) = title_buffer_form(pc_format(v.Format), b.StructureByteStride);
                     let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: f, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, StructureByteStride: stride, ..b } }, ..v };
                     return viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&d), h);
@@ -4287,6 +4300,25 @@ fn raw_span(off: u64, left: u64, bytes: u64) -> (u64, u32, u32) {
     RAW_VIEWS.hit();
     ((off - rem) / 4, (rem + bytes).div_ceil(4).max(1) as u32, rem as u32)
 }
+static TWINS_OFF_LINE: host::Counter = host::Counter::new("gfx: buffer views that are not raw starting off the 4-byte line (no raw twin: a raw read there reads the title's form)");
+
+/// Engine runs, a buffer view in the title's form at game handle `game`: unless it is raw, its raw
+/// twin (views.rs) covers the same `bytes` from byte `off` of `real`, from the 16-byte line below
+/// with the remainder a raw read adds (the console's descriptor is an address, a stride, a count
+/// and a format: the instruction decides whether it is read raw, indexed or typed).
+fn raw_twin(game: usize, real: *mut c_void, off: u64, bytes: u64, raw: bool, uav: bool) {
+    if raw || !engine::raw_twins() {
+        return;
+    }
+    let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&real) }).cloned() else { return };
+    let rem = off % 16;
+    if rem % 4 != 0 {
+        TWINS_OFF_LINE.hit();
+        return;
+    }
+    views::set_twin(game, Some(views::TwinSrc { res: r, first: (off - rem) / 4, n: (rem + bytes).div_ceil(4).max(1) as u32, rem: rem as u32, uav }));
+}
+
 /// The null view in a game view's shape. A buffer view is the null raw one: the game's buffer
 /// descriptions carry a format and a stride together, which the PC refuses on any view (errors
 /// 28 and 342, and the card then removes the device).
@@ -4296,7 +4328,7 @@ fn null_srv(v: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> D3D12_SHADER_RESOURCE_VIEW_D
 fn null_uav(v: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     if v.ViewDimension == D3D12_UAV_DIMENSION_BUFFER { raw_uav(0, 0) } else { D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(v.Format), ..*v } }
 }
-fn raw_srv(first: u64, n: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+pub(crate) fn raw_srv(first: u64, n: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
         ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -4304,7 +4336,7 @@ fn raw_srv(first: u64, n: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
     }
 }
-fn raw_uav(first: u64, n: u32) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+pub(crate) fn raw_uav(first: u64, n: u32) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
         ViewDimension: D3D12_UAV_DIMENSION_BUFFER,

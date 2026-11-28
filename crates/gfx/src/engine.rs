@@ -32,7 +32,18 @@ static MESH_FORM: host::Counter = host::Counter::new("gfx: pipelines skipped: an
 static OVERRIDES_USED: host::Counter = host::Counter::new("gfx: engine programs taken from the override folder");
 
 /// `VICTORY_SHADERS=engine`.
+#[cfg(test)]
+thread_local! {
+    /// Tests: this thread runs as an engine run with the cache's raw twins (`raw_views`), whatever
+    /// the switches say (the slot table and the view makers' engine forms).
+    pub(crate) static TEST_ENGINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(crate) fn on() -> bool {
+    #[cfg(test)]
+    if TEST_ENGINE.get() {
+        return true;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_SHADERS").as_deref() {
         Ok("engine") => true,
@@ -72,6 +83,27 @@ pub(crate) fn port_cbv() -> bool {
     *P.get_or_init(|| {
         on() && std::fs::read_to_string(dir().join("index.tsv")).ok().and_then(|t| t.lines().next().map(|l| l.split('\t').any(|x| x == "port_cbv=1"))).unwrap_or(false)
     })
+}
+
+/// The cache's raw twins (its marker `raw_views=2097152`, xlate `raw_twin`): a program reads every
+/// buffer it reads as raw bytes through a table or from the heap at the twin of its slot, the
+/// slot table's second remap run. gfx makes the twin of a slot whose view is not raw a raw view of
+/// the same bytes (views.rs), so the slot's own view keeps the title's form for the programs that
+/// read it typed or structured.
+pub(crate) fn raw_twins() -> bool {
+    #[cfg(test)]
+    if TEST_ENGINE.get() {
+        return true;
+    }
+    static R: OnceLock<bool> = OnceLock::new();
+    *R.get_or_init(|| {
+        on() && std::fs::read_to_string(dir().join("index.tsv")).ok().and_then(|t| t.lines().next().map(|l| l.split('\t').any(|x| x == format!("raw_views={ENTRIES}")))).unwrap_or(false)
+    })
+}
+
+/// The slot table has the twin run (port 5's constant buffers, or the raw twins).
+fn twin_run() -> bool {
+    port_cbv() || raw_twins()
 }
 
 /// One user-data dword: its place, and the root parameter (and dword in it) that fills it.
@@ -1332,7 +1364,7 @@ const REMAP: usize = ENTRIES * 4 + ENTRIES * 8;
 const TWIN: usize = REMAP + ENTRIES * 4;
 
 fn bytes() -> usize {
-    TWIN + if port_cbv() { ENTRIES * 4 } else { 0 }
+    TWIN + if twin_run() { ENTRIES * 4 } else { 0 }
 }
 
 static TABLE: OnceLock<Option<(ID3D12Resource, usize, u64)>> = OnceLock::new();
@@ -1358,7 +1390,7 @@ fn slot_table() -> Option<&'static (ID3D12Resource, usize, u64)> {
         unsafe {
             std::ptr::write_bytes(p as *mut u8, 0, REMAP);
             std::slice::from_raw_parts_mut((p as usize + REMAP) as *mut u32, ENTRIES).fill(null);
-            if port_cbv() {
+            if twin_run() {
                 std::slice::from_raw_parts_mut((p as usize + TWIN) as *mut u32, ENTRIES).fill(views.null_slot(&dev, true));
             }
         }
@@ -1395,16 +1427,23 @@ pub(crate) fn slot_address_of(game: usize) -> u64 {
     addresses()[game].load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// A game slot got host slot `host` (views.rs, at every write and copy).
-pub(crate) fn slot_mapped(game: usize, host: u32) {
+/// A game slot got host slot `host` (views.rs, at every write and copy), and `twin` the raw twin
+/// of a buffer view that is not raw (None: the twin is the slot's own view, raw where a twin is
+/// read: constant-buffer views made raw, the title's raw buffer views).
+pub(crate) fn slot_mapped(game: usize, host: u32, twin: Option<u32>) {
     if let Some(t) = slot_table().filter(|_| game < ENTRIES) {
         unsafe { *((t.1 + REMAP) as *mut u32).add(game) = host };
-        // Port 5: the twin is the slot's own view, raw where the twin is read (constant-buffer
-        // views made raw, the title's raw buffer views).
-        if port_cbv() {
-            unsafe { *((t.1 + TWIN) as *mut u32).add(game) = host };
+        if twin_run() {
+            unsafe { *((t.1 + TWIN) as *mut u32).add(game) = twin.unwrap_or(host) };
         }
     }
+}
+
+/// The slot table's two runs for game slot `game`: (its host slot, its twin's), for tests.
+#[cfg(test)]
+pub(crate) fn slot_entries(game: usize) -> Option<(u32, u32)> {
+    let t = slot_table().filter(|_| game < ENTRIES && twin_run())?;
+    Some(unsafe { (*((t.1 + REMAP) as *const u32).add(game), *((t.1 + TWIN) as *const u32).add(game)) })
 }
 
 /// A game slot's view facts (views.rs): its buffer stride and integer-ness for the slot table.

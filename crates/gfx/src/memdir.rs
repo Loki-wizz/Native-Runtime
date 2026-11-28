@@ -136,7 +136,7 @@ fn dir() -> Option<&'static Dir> {
         let (f, faults_ptr, faults_va) = buffer(&dev, FAULT_DWORDS as u64 * 4, true)?;
         // View 0: reads zeros, drops writes.
         let null = crate::views::get()?.own_uav(&dev, None)?;
-        crate::engine::slot_mapped(BASE as usize, null);
+        crate::engine::slot_mapped(BASE as usize, null, None);
         host::log!("gfx: the title-memory directory: {} MiB, null view at game slot {BASE} (host slot {null})", (PAGES * 8) >> 20);
         Some(Dir { _dir: d, dir_ptr, dir_va, _faults: f, faults_ptr, faults_va, views: Mutex::new(Views::default()), count: AtomicU32::new(0), make_view: real_view, release: release_view })
     })
@@ -154,7 +154,7 @@ fn dir() -> Option<&'static Dir> {
 fn real_view(r: &ID3D12Resource, first: u64, bytes: u64, n: u32) -> bool {
     let (Some(dev), Some(views)) = (crate::device(), crate::views::get()) else { return false };
     let Some(hs) = views.own_uav(&dev, Some((r, first / 4, (bytes / 4) as u32))) else { return false };
-    crate::engine::slot_mapped((BASE + n) as usize, hs);
+    crate::engine::slot_mapped((BASE + n) as usize, hs, None);
     true
 }
 
@@ -234,7 +234,7 @@ pub fn structure_view(va: u64) -> Option<u32> {
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: va } },
     };
     let host = crate::views::own_view(None, &d)?;
-    crate::engine::slot_mapped((STRUCTURE_BASE + n) as usize, host);
+    crate::engine::slot_mapped((STRUCTURE_BASE + n) as usize, host, None);
     Some(STRUCTURE_BASE + n)
 }
 
