@@ -210,7 +210,8 @@ pub(crate) unsafe fn serialize(d: &D3D12_VERSIONED_ROOT_SIGNATURE_DESC, blob: *m
 }
 
 /// A serialized signature in words, for `<run>.roots.tsv` (diag): its parameters, then its static
-/// samplers, each `kind visibility register/space[+count]`, `;`-separated.
+/// samplers (register/space, visibility, filter, address modes, compare, anisotropy, lod range, bias,
+/// border colour), `;`-separated.
 pub(crate) fn describe(blob: &[u8]) -> (String, String) {
     let vis = |v: D3D12_SHADER_VISIBILITY| ["all", "vs", "hs", "ds", "gs", "ps", "as", "ms"].get(v.0 as usize).copied().unwrap_or("?");
     let kind = |t: D3D12_DESCRIPTOR_RANGE_TYPE| ["t", "u", "b", "s"].get(t.0 as usize).copied().unwrap_or("?");
@@ -247,7 +248,8 @@ pub(crate) fn describe(blob: &[u8]) -> (String, String) {
             ps += "; ";
         }
         for s in params(r.pStaticSamplers, r.NumStaticSamplers) {
-            ss += &format!("s{}/{} {}; ", s.ShaderRegister, s.RegisterSpace, vis(s.ShaderVisibility));
+            ss += &format!("s{}/{} {} filter {:#x} address {}/{}/{} compare {} aniso {} lod {}..{} bias {} border {}; ", s.ShaderRegister, s.RegisterSpace, vis(s.ShaderVisibility),
+                s.Filter.0, s.AddressU.0, s.AddressV.0, s.AddressW.0, s.ComparisonFunc.0, s.MaxAnisotropy, s.MinLOD, s.MaxLOD, s.MipLODBias, s.BorderColor.0);
         }
     }
     (ps, ss)
@@ -312,6 +314,6 @@ mod tests {
         let bytes = unsafe { std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()) };
         let (ps, ss) = describe(bytes);
         assert_eq!(ps, "p0 constants all b502/0 x2; ");
-        assert_eq!(ss, "s3/1 ps; ");
+        assert_eq!(ss, "s3/1 ps filter 0x0 address 1/1/1 compare 1 aniso 0 lod 0..1000 bias 0 border 0; ");
     }
 }
