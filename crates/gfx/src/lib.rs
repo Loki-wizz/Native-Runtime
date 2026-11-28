@@ -718,6 +718,8 @@ struct Pre {
     rt_formats: Mutex<[u32; 8]>,
     /// Command signatures: their shape (indirect.rs) plus one, and their stride above.
     sig: AtomicU64,
+    /// Compute pipelines: their group size, x | y << 21 | z << 42 (0: none known).
+    threads: AtomicU64,
     /// Graphics pipelines: their variants in other target formats (engine.rs Variants).
     variants: OnceLock<Arc<engine::Variants>>,
     /// Lists: the variant of the current pipeline on the PC list (null: the pipeline itself).
@@ -1137,6 +1139,7 @@ fn build(k: usize) -> Box<[usize]> {
             (17, list_copy_resource as *const () as usize),
             (85, textures::list_copy_texture_region_85 as *const () as usize),
             (86, textures::list_copy_resource_86 as *const () as usize),
+            (19, list_resolve as *const () as usize),
             (20, list_topology as *const () as usize),
             (21, list_viewports as *const () as usize),
             (22, list_scissors as *const () as usize),
@@ -3085,6 +3088,8 @@ fn pipeline_made(o: *mut c_void, r: Result<ID3D12PipelineState, programs::Lacks>
     if let Some(v) = programs::take_variants() {
         let _ = pre(o).variants.set(v);
     }
+    let [tx, ty, tz] = programs::take_threads();
+    pre(o).threads.store(tx as u64 | (ty as u64) << 21 | (tz as u64) << 42, Relaxed);
     if let Some(t) = programs::take_programs() {
         let _ = pre(o).programs.set(t);
     }
@@ -4965,11 +4970,28 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
 static DISPATCH_CUT: host::Counter = host::Counter::new("gfx: dispatches past the PC's 65,535 groups in a dimension it cannot run in parts (cut there)");
 static DISPATCH_X_FLAGS: host::Counter = host::Counter::new("gfx: DispatchX calls with console flags (the PC dispatch has none; counted)");
 unsafe extern "system" fn list_dispatch_x(this: *mut c_void, x: u32, y: u32, z: u32, flags: u32) {
-    if flags != 0 && DISPATCH_X_FLAGS.hit() <= 4 {
-        host::log!("gfx: list slot 80: DispatchX {x}x{y}x{z} flags {flags:#x}");
+    if flags != 0 && DISPATCH_X_FLAGS.hit() <= 16 {
+        host::log!("gfx: list slot 80: DispatchX {x}x{y}x{z} flags {flags:#x} from {}", host::callers(3));
+    }
+    // X-699: flag 0x20 (USE_THREAD_DIMENSIONS): the counts are threads; the console launches
+    // ceil(n / group size) groups and masks the last group's threads past n.
+    // ponytail: the PC runs the last group whole; a bound in the program (lane D) is the full form.
+    if flags & 0x20 != 0 {
+        let p = pre(this).pipeline.load(Relaxed);
+        let t = if p.is_null() { 0 } else { pre(p).threads.load(Relaxed) };
+        let size = [t & 0x1f_ffff, t >> 21 & 0x1f_ffff, t >> 42 & 0x1f_ffff].map(|v| v as u32);
+        if size.contains(&0) {
+            host::log!("gfx: DispatchX of {x}x{y}x{z} threads with a pipeline of no known group size");
+            host::stop!("gfx: a DispatchX in threads on a pipeline whose group size gfx does not know");
+        }
+        THREAD_DISPATCHES.hit();
+        let g = |n: u32, s: u32| n.div_ceil(s);
+        return unsafe { list_dispatch(this, g(x, size[0]), g(y, size[1]), g(z, size[2])) };
     }
     unsafe { list_dispatch(this, x, y, z) }
 }
+
+static THREAD_DISPATCHES: host::Counter = host::Counter::new("gfx: DispatchX calls in threads (flag 0x20), made groups of the program's size (the last group runs whole)");
 
 // exe: kit d3d12_xs.h (ID3D12GraphicsCommandList6::DispatchMesh)
 /// List slot 129: DispatchMesh(x, y, z): the mesh path of a draw, the same rules (a mesh pipeline
@@ -5371,6 +5393,29 @@ unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void
         (v.CopyResource)(r, real_of(dst), real_of(src))
     }
 }
+// exe: X-699 (list slot 19, +0x98)
+/// Slot 19, ResolveSubresource(dst, dst subresource, src, src subresource, format): in the given
+/// format, the destination's own where it is made in that format's stand-in or the PC cannot
+/// resolve the format (not seen in the old layer's run into the world).
+unsafe extern "system" fn list_resolve(this: *mut c_void, dst: *mut c_void, dsub: u32, src: *mut c_void, ssub: u32, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) {
+    let _ours = crate::ours_at(117, "list_resolve");
+    still_home(dst, "a resolve into");
+    still_home(src, "a resolve from");
+    RESOLVES.hit();
+    let (rd, rs) = (real_of(dst), real_of(src));
+    let mut f = pcrange::format(format, "a resolve");
+    if let Some(df) = unsafe { ID3D12Resource::from_raw_borrowed(&rd) }.map(|r| unsafe { r.GetDesc() }.Format) {
+        if stand_in(f) == Some(df) || !caps::own(f, D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE.0) {
+            f = df;
+        }
+    }
+    unsafe {
+        let (v, r) = pc::<List>(this);
+        (v.ResolveSubresource)(r, rd, dsub, rs, ssub, f)
+    }
+}
+static RESOLVES: host::Counter = host::Counter::new("gfx: resolves (list slot 19)");
+
 /// Slot 20. The console's rect list (17) has no PC topology: sent raw, the driver hung the card
 /// at the first frame that set it (pcrange).
 unsafe extern "system" fn list_topology(this: *mut c_void, t: D3D_PRIMITIVE_TOPOLOGY) {
