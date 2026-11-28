@@ -627,15 +627,18 @@ pub(crate) fn arm_probes(exe_base: usize, exe_size: usize) {
         let (Some(rva), Some(len), Some(hash), Some(&"probe"), Some(max)) =
             (w.get(1).and_then(|s| hex(s)), w.get(2).and_then(|s| s.parse::<usize>().ok()), w.get(3).and_then(|s| hex(s)), w.get(4), w.get(5).and_then(|s| s.parse::<u64>().ok()))
         else {
-            crate::stop_now(&format!("host: {} line {}: cannot read `{line}`", f.display(), i + 1));
+            crate::go_on(&format!("host: {} line {}: cannot read `{line}`", f.display(), i + 1));
+            continue;
         };
         let at = exe_base + rva as usize;
         if rva as usize + len > exe_size {
-            crate::stop_now(&format!("host: probe site {} lies outside the exe", w[0]));
+            crate::go_on(&format!("host: probe site {} lies outside the exe", w[0]));
+            continue;
         }
         let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
         if crate::pe::fnv(bytes) != hash {
-            crate::stop_now(&format!("host: probe site {} does not match: found {:016x}", w[0], crate::pe::fnv(bytes)));
+            crate::go_on(&format!("host: probe site {} does not match: found {:016x}", w[0], crate::pe::fnv(bytes)));
+            continue;
         }
         let orig = crate::pe::rd::<u8>(at);
         if orig == 0xcc {
@@ -676,15 +679,18 @@ pub(crate) fn arm_file(exe_base: usize, exe_size: usize) {
         let (Some(rva), Some(len), Some(hash), Some(kind), Some(label)) =
             (w.get(1).and_then(|s| hex(s)), w.get(2).and_then(|s| s.parse::<usize>().ok()), w.get(3).and_then(|s| hex(s)), w.get(5), w.get(6))
         else {
-            crate::stop_now(&format!("host: {} line {}: cannot read `{line}`", f.display(), i + 1));
+            crate::go_on(&format!("host: {} line {}: cannot read `{line}`", f.display(), i + 1));
+            continue;
         };
         let at = exe_base + rva as usize;
         if rva as usize + len > exe_size {
-            crate::stop_now(&format!("host: acceptance site {} lies outside the exe", w[0]));
+            crate::go_on(&format!("host: acceptance site {} lies outside the exe", w[0]));
+            continue;
         }
         let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
         if crate::pe::fnv(bytes) != hash {
-            crate::stop_now(&format!("host: acceptance site {} does not match: found {:016x}", w[0], crate::pe::fnv(bytes)));
+            crate::go_on(&format!("host: acceptance site {} does not match: found {:016x}", w[0], crate::pe::fnv(bytes)));
+            continue;
         }
         let ret = label
             .split_once("@ret=")

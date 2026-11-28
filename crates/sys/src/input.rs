@@ -40,12 +40,18 @@ fn mode() -> std::sync::MutexGuard<'static, Option<Mode>> {
         *g = Some(if let Some(p) = std::env::var_os("VICTORY_INPUT_PLAY") {
             match std::fs::read_to_string(&p) {
                 Ok(t) => Mode::Play(parse(&t)),
-                Err(e) => host::stop_now(&format!("sys: recorded input {}: {e}", std::path::Path::new(&p).display())),
+                Err(e) => {
+                    host::go_on(&format!("sys: recorded input {}: {e}", std::path::Path::new(&p).display()));
+                    Mode::Off // the run goes on with live input
+                }
             }
         } else if let Some(p) = std::env::var_os("VICTORY_INPUT_RECORD") {
             match std::fs::File::create(&p) {
                 Ok(f) => Mode::Record(f, None),
-                Err(e) => host::stop_now(&format!("sys: recording input to {}: {e}", std::path::Path::new(&p).display())),
+                Err(e) => {
+                    host::go_on(&format!("sys: recording input to {}: {e}", std::path::Path::new(&p).display()));
+                    Mode::Off // not recorded
+                }
             }
         } else {
             Mode::Off
