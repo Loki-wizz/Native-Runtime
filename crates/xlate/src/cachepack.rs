@@ -144,6 +144,35 @@ pub fn append(path: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
     f.flush().map_err(e)
 }
 
+/// A new pack at `path` (any old one replaced) of `files` (cache path, file), streamed: each file
+/// read and written in turn, then one index and the footer.
+pub fn write_new(path: &Path, files: &[(String, PathBuf)]) -> Result<(), String> {
+    let e = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path).map_err(e)?);
+    let mut at = 0u64;
+    let mut index = Vec::with_capacity(files.len());
+    for (rel, file) in files {
+        let bytes = std::fs::read(file).map_err(|x| format!("{}: {x}", file.display()))?;
+        let head = 4 + rel.len() as u64 + 8;
+        f.write_all(&(rel.len() as u32).to_le_bytes()).map_err(e)?;
+        f.write_all(rel.as_bytes()).map_err(e)?;
+        f.write_all(&(bytes.len() as u64).to_le_bytes()).map_err(e)?;
+        f.write_all(&bytes).map_err(e)?;
+        index.push((rel, at + head, bytes.len() as u64));
+        at += head + bytes.len() as u64;
+    }
+    f.write_all(&(index.len() as u32).to_le_bytes()).map_err(e)?;
+    for (rel, o, size) in index {
+        f.write_all(&(rel.len() as u32).to_le_bytes()).map_err(e)?;
+        f.write_all(rel.as_bytes()).map_err(e)?;
+        f.write_all(&o.to_le_bytes()).map_err(e)?;
+        f.write_all(&size.to_le_bytes()).map_err(e)?;
+    }
+    f.write_all(&at.to_le_bytes()).map_err(e)?;
+    f.write_all(END).map_err(e)?;
+    f.flush().map_err(e)
+}
+
 /// Every program file under `<cache>\shader` (`dxil\`, `meshpairs\`, `rectgs\`) as (cache path, its
 /// file), sorted.
 pub fn loose_files(shader_dir: &Path) -> Vec<(String, PathBuf)> {
@@ -225,6 +254,15 @@ mod tests {
         bad.truncate(second.len() - 3);
         std::fs::write(&p, &bad).unwrap();
         assert!(Pack::open(&p).is_err(), "a pack cut short is refused");
+        // a new pack, streamed, reads as the appends' did
+        std::fs::write(dir.join("a.dxil"), [4, 5]).unwrap();
+        std::fs::write(dir.join("b.dxil"), vec![9; 70_000]).unwrap();
+        write_new(&p, &[("dxil/a.dxil".into(), dir.join("a.dxil")), ("dxil/b.dxil".into(), dir.join("b.dxil"))]).unwrap();
+        let pack = Pack::open(&p).unwrap();
+        assert_eq!(pack.get("dxil/a.dxil").unwrap(), vec![4, 5]);
+        assert_eq!(pack.get("dxil/b.dxil").unwrap(), vec![9; 70_000]);
+        assert_eq!(pack.paths().len(), 2);
+        drop(pack);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -279,14 +279,9 @@ fn pack(dir: &std::path::Path) -> Result<String, String> {
     let t0 = std::time::Instant::now();
     let loose = cachepack::loose_files(dir);
     let path = dir.join(cachepack::NAME);
-    let _ = std::fs::remove_file(&path);
-    // (in parts, so a cache of gigabytes is not all in memory at once)
-    let mut bytes = 0u64;
-    for part in loose.chunks(2048) {
-        let files: Vec<(String, Vec<u8>)> = part.iter().map(|(rel, f)| Ok((rel.clone(), std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?))).collect::<Result<_, String>>()?;
-        bytes += files.iter().map(|f| f.1.len() as u64).sum::<u64>();
-        cachepack::append(&path, &files)?;
-    }
+    // (streamed: a cache of gigabytes is never all in memory)
+    cachepack::write_new(&path, &loose)?;
+    let bytes: u64 = loose.iter().map(|(_, f)| std::fs::metadata(f).map_or(0, |m| m.len())).sum();
     let before = cachepack::opens(&path);
     let p = Pack::open(&path)?;
     let mut differ = 0;
