@@ -70,14 +70,32 @@ unsafe extern "system" fn release(_this: usize) -> u32 {
 /// The methods written so far, by interface: (slot, function).
 fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
     let mut v = vec![(0, query_interface as *const () as usize), (1, add_ref as *const () as usize), (2, release as *const () as usize)];
+    use crate::asyncs as a;
     use crate::tasks as t;
+    use crate::user as u;
     match iface {
         // The task queue (exe: forwarders read, A-05).
+        // The order is the GDK's XAsync functions, then XTaskQueue's, as the argument shapes show.
         "073b7dcb-1fcf-4030-94be-e3c9eb623428" => v.extend([
+            (3, a::get_status as *const () as usize),
+            (4, a::get_result_size as *const () as usize),
+            (5, a::cancel as *const () as usize),
+            (6, a::run as *const () as usize),
+            (7, a::begin as *const () as usize),
+            (9, a::schedule as *const () as usize),
+            (10, a::complete as *const () as usize),
+            (11, a::get_result as *const () as usize),
             (12, t::create as *const () as usize),
+            (13, t::create_composite as *const () as usize),
+            (14, t::get_port as *const () as usize),
+            (15, t::duplicate as *const () as usize),
             (16, t::dispatch as *const () as usize),
             (17, t::close as *const () as usize),
+            (18, t::submit_callback as *const () as usize),
+            (19, t::submit_delayed as *const () as usize),
             (22, t::terminate as *const () as usize),
+            (25, t::get_process_queue as *const () as usize),
+            (26, t::set_process_queue as *const () as usize),
             (29, t::ensure as *const () as usize),
         ]),
         // Networking (exe: forwarders read, A-05): the connectivity hint and its change notice.
@@ -86,8 +104,30 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
             (16, register_change as *const () as usize),
             (17, unregister_change as *const () as usize),
         ]),
-        // Not named yet (A-05): a change-notice registration at slot 33.
-        "01acd177-91f9-4763-a38e-ccbb55ce32e0" => v.extend([(33, register_change as *const () as usize)]),
+        // XUser (exe: forwarders read, A-05; the game asks with the provider's id as the
+        // interface): the GDK's XUser functions in order, as the argument shapes show.
+        "01acd177-91f9-4763-a38e-ccbb55ce32e0" => v.extend([
+            (3, u::duplicate as *const () as usize),
+            (4, u::close as *const () as usize),
+            (5, u::compare as *const () as usize),
+            (7, u::add_async as *const () as usize),
+            (8, u::add_result as *const () as usize),
+            (9, u::get_local_id as *const () as usize),
+            (10, u::find_by_local_id as *const () as usize),
+            (11, u::get_id as *const () as usize),
+            (12, u::find_by_id as *const () as usize),
+            (13, u::is_guest as *const () as usize),
+            (14, u::get_state as *const () as usize),
+            (19, u::age_group as *const () as usize),
+            (20, u::check_privilege as *const () as usize),
+            (21, u::resolve_privilege_async as *const () as usize),
+            (22, u::resolve_privilege_result as *const () as usize),
+            (23, u::token_async as *const () as usize),
+            (24, u::token_size as *const () as usize),
+            (25, u::token_result as *const () as usize),
+            (33, register_change as *const () as usize),
+            (34, unregister_change as *const () as usize),
+        ]),
         // XPackage (exe: forwarders read; slot 4 no arguments -> bool, then a 33-character
         // identifier: IsPackagedProcess, GetCurrentProcessPackageIdentifier).
         "0b9d556e-ab70-43f4-baa0-9999ac4cb040" => v.extend([(4, is_packaged as *const () as usize), (39, enumerate_packages as *const () as usize)]),
