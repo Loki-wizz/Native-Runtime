@@ -51,6 +51,13 @@ pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
 pub const SLOT_REMAP: u32 = SLOT_STRIDES_BYTES;
 /// The [`SLOT_STRIDES`] buffer's length with [`SLOT_REMAP`].
 pub const SLOT_REMAP_BYTES: u32 = SLOT_REMAP + SLOT_STRIDES_COUNT * 4;
+/// With [`slot_remap`] and raw twins ([`set_raw_views`], which must then be
+/// [`SLOT_STRIDES_COUNT`]): the raw twin of view index `i` is index `SLOT_STRIDES_COUNT + i`,
+/// remapped like any view by a second run of [`SLOT_STRIDES_COUNT`] dwords right after the
+/// first (the host slot of index `i`'s raw view, the null slot where none). The buffer is
+/// this long then. Without it the twins of a heap of 1,245,184 title slots would lie past any
+/// host heap.
+pub const SLOT_REMAP_TWIN_BYTES: u32 = SLOT_REMAP_BYTES + SLOT_STRIDES_COUNT * 4;
 
 #[cfg(test)]
 thread_local! {
@@ -71,8 +78,8 @@ thread_local! {
 /// `VICTORY_SLOT_REMAP=1` (off by default): a view picked from the heap by index reads the
 /// host slot the [`SLOT_REMAP`] table gives for that index, instead of the index clamped to
 /// the host heap's null slot, so title slots past NVIDIA's 1,000,000 views reach their views.
-/// Samplers, and raw twins of buffer views (whose index is a host slot already), are not
-/// remapped; strides and view addresses are still read at the shader's own index. Part of
+/// Samplers are not remapped; raw twins of buffer views are, through the table's second run
+/// ([`SLOT_REMAP_TWIN_BYTES`]); strides and view addresses are still read at the shader's own index. Part of
 /// the translation: the shader cache keys on it when set.
 pub fn slot_remap() -> bool {
     #[cfg(test)]
@@ -979,11 +986,12 @@ impl Shader {
         // (the raw twins of buffer views lie past it: such an index comes bounded)
         let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
-        let index = if !sampler && !bounded && slot_remap() {
+        let index = if !sampler && slot_remap() {
             // `VICTORY_SLOT_REMAP`: v = min(index, entries - 1), the host slot is the table's
             // dword v (the null slot where nothing is mapped, so no clamp is needed past it).
+            // A raw twin's index comes bounded in the second run ([`SLOT_REMAP_TWIN_BYTES`]).
             let i32t = self.t.i32;
-            let last = self.m.i32(SLOT_STRIDES_COUNT - 1);
+            let last = self.m.i32(if bounded { 2 * SLOT_STRIDES_COUNT - 1 } else { SLOT_STRIDES_COUNT - 1 });
             let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
             self.m.tag(v, super::bitcode::Tag::Clamp);
             let two = self.m.i32(2);
