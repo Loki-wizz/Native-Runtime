@@ -3698,6 +3698,11 @@ impl<'a> Lower<'a> {
                 };
             }
             Input::Barycentric { kind, index } => return self.barycentric(kind, index),
+            // (a legacy geometry program: the host's own, `primitiveID`)
+            Input::PrimitiveId if crate::legacy_gs::setup().is_some() => {
+                let i32t = self.s.t.i32;
+                return Val::I32(self.s.op(self.s.entry, "primitiveID.i32", Attr::ReadNone, i32t, 108, &[]));
+            }
             Input::PrimitiveId => return Val::Missing("the primitive id"),
             // The console code tests it against 0 (`v_cmp_ne_u32`), as the
             // host's value can be.

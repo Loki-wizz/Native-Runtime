@@ -1809,7 +1809,17 @@ pub(super) fn two_per_lane_try(
             .collect();
         if more.is_empty() {
             let io = io::raise(p, native)?;
-            let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+            // (which descriptor a console wave reads does not depend on how its branches are
+            // lowered: where the wave-wide paths leave a join open, the console lanes' own paths
+            // say which edge the lanes that read it came by; a sampler built inside an `execz`
+            // skip, CS_AlphTransmissionPrefilterMip)
+            let res = match resource::track(p, &native.layout, native.stage, Some(&st)) {
+                Ok(res) => res,
+                Err(e) => structure::structure(p)
+                    .ok()
+                    .and_then(|own| resource::track(p, &native.layout, native.stage, Some(&own)).ok())
+                    .ok_or(e)?,
+            };
             if !res.waterfall.compares.is_empty() || !res.waterfall.reads.is_empty() {
                 return Err(ShaderError::Unsupported { offset: 0, what: "a waterfall loop with two console lanes per host lane" });
             }

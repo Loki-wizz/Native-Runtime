@@ -712,6 +712,92 @@ fn user_data(s: &HostShader, k: &[u32; 4]) -> Vec<u32> {
     data
 }
 
+/// A geometry shader of our own (`gs`: two triangles of each one drawn, a cut between them, a
+/// flat id from the primitive id, per-vertex colours), compiled by the kit to the console's
+/// legacy form (the hardware GS stage: its inputs and outputs in the LDS rings, `s_sendmsg`
+/// emits) and translated (`legacy_gs`), draws as the PC compile of the same source between the
+/// same vertex and pixel programs. WARP only (never the card).
+#[test]
+fn a_kit_geometry_shader_draws_as_the_pc_one() {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_SHADER_VISIBILITY_GEOMETRY, D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_VERTEX};
+    const SRC: &str = r#"
+struct G { float4 pos : SV_Position; nointerpolation uint face : TEXCOORD0; float4 col : TEXCOORD1; };
+[RootSignature(RS)]
+[maxvertexcount(6)]
+void gs(triangle V v[3], inout TriangleStream<G> s, uint id : SV_PrimitiveID) {
+    G o;
+    o.pos = v[0].pos * float4(0.5, 0.5, 1, 1) - float4(0.5, 0, 0, 0); o.face = id * 7 + 1; o.col = float4(v[0].uv, 0.0, 1); s.Append(o);
+    o.pos = v[1].pos * float4(0.5, 0.5, 1, 1) - float4(0.5, 0, 0, 0); o.face = id * 7 + 2; o.col = float4(v[1].uv, 0.5, 1); s.Append(o);
+    o.pos = v[2].pos * float4(0.5, 0.5, 1, 1) - float4(0.5, 0, 0, 0); o.face = id * 7 + 3; o.col = float4(v[2].uv, 1.0, 1); s.Append(o);
+    s.RestartStrip();
+    o.pos = v[0].pos * float4(0.5, 0.5, 1, 1) + float4(0.5, 0, 0, 0); o.face = 100; o.col = v[0].col; s.Append(o);
+    o.pos = v[1].pos * float4(0.5, 0.5, 1, 1) + float4(0.5, 0, 0, 0); o.face = 101; o.col = v[1].col; s.Append(o);
+    o.pos = v[2].pos * float4(0.5, 0.5, 1, 1) + float4(0.5, 0, 0, 0); o.face = 102; o.col = v[2].col * 0.5; s.Append(o);
+}
+[RootSignature(RS)]
+float4 ps(G g) : SV_Target { return float4(g.col.xyz, g.face / 128.0); }
+"#;
+    let Some((console, pc)) = tools() else {
+        eprintln!("no console or PC compiler; skipped");
+        return;
+    };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(true) else {
+        eprintln!("no SM 6.6 WARP device; skipped");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("victory-gs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let kit_gs = compile(&console, &dir, SRC, "gs", "gs_6_5");
+    // the legacy form: the hardware GS stage, its vertices sent by message
+    let c = crate::Container::parse(&kit_gs).unwrap();
+    let programs = crate::native_programs(c.part(crate::FourCC::DXIL).unwrap().data).unwrap();
+    let g = programs.iter().find(|p| p.stage == crate::HwStage::Gs).expect("the kit's legacy geometry stage");
+    let emits = crate::gfx10::decode(&g.code).unwrap().iter().filter(|i| i.name() == Some("s_sendmsg")).count();
+    assert!(emits >= 6, "{emits} messages");
+    let (vs_c, gs_c, ps_c) = (
+        translate(&compile(&console, &dir, SRC, "vs", "vs_6_5")).unwrap(),
+        translate(&kit_gs).unwrap(),
+        translate(&compile(&console, &dir, SRC, "ps", "ps_6_5")).unwrap(),
+    );
+    if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+        for s in [&vs_c, &gs_c, &ps_c] {
+            v.validate(&mut s.dxil.clone()).unwrap();
+        }
+    }
+    let k = [0.75f32, -1.5, 2.0, 0.125].map(f32::to_bits);
+    let dummy = [[9.0f32; 4]];
+    let textures: [(u32, u32, &[[f32; 4]]); 1] = [(1, 1, &dummy)];
+    let vertices = [
+        -1.0, -1.0, 0.5, 1.0, 0.0, 1.0, //
+        -1.0, 3.0, 0.5, 1.0, 0.0, -1.0, //
+        3.0, -1.0, 0.5, 1.0, 2.0, 1.0,
+    ];
+    let draw = |roots| Draw { roots, textures: &textures, samplers: &[], vertices: &vertices, stride: 24, size: (16, 16), mesh_groups: 0 };
+    let root_t = host
+        .root_signature_for(&[(&vs_c, D3D12_SHADER_VISIBILITY_VERTEX), (&gs_c, D3D12_SHADER_VISIBILITY_GEOMETRY), (&ps_c, D3D12_SHADER_VISIBILITY_PIXEL)])
+        .unwrap();
+    let pso_t = host.pipeline_with_gs(&root_t, &vs_c.dxil, Some(&gs_c.dxil), &ps_c.dxil).unwrap();
+    let ours = host
+        .draw(&root_t, &pso_t, &draw(vec![(0, Root::Constants(user_data(&vs_c, &k))), (1, Root::Constants(user_data(&gs_c, &k))), (2, Root::Constants(user_data(&ps_c, &k)))]))
+        .unwrap();
+    let (vs_p, gs_p, ps_p) = (compile(&pc, &dir, SRC, "vs", "vs_6_5"), compile(&pc, &dir, SRC, "gs", "gs_6_5"), compile(&pc, &dir, SRC, "ps", "ps_6_5"));
+    // SAFETY: the PC container carries its root signature.
+    let root_p: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &ps_p) }.unwrap();
+    let pso_p = host.pipeline_with_gs(&root_p, &vs_p, Some(&gs_p), &ps_p).unwrap();
+    let theirs = host
+        .draw(&root_p, &pso_p, &draw(vec![(0, Root::Constants(k.to_vec())), (1, Root::Table { sampler: false, index: 0 }), (2, Root::Table { sampler: true, index: 0 })]))
+        .unwrap();
+    let drawn = theirs.iter().filter(|t| t[3] != 0.0).count();
+    assert!(drawn > 40, "the PC draw covers {drawn} texels");
+    for (n, (a, b)) in ours.iter().zip(&theirs).enumerate() {
+        for ch in 0..4 {
+            assert!((a[ch] - b[ch]).abs() <= 1e-5 * b[ch].abs().max(1.0), "texel ({}, {}) channel {ch}: ours {a:?}, the PC's {b:?}", n % 16, n / 16);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn translated_shaders_draw_as_pc_ones() {
     let Some((console, pc)) = tools() else {
