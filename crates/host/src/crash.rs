@@ -68,15 +68,17 @@ unsafe extern "system" fn stall_watch(_: *mut c_void) -> u32 {
     loop {
         Sleep(1000);
         let p = crate::meter::presents();
-        if p == 0 || p != last {
+        if p != last {
             (last, still) = (p, 0);
             continue;
         }
         still += 1;
-        if still != 30 {
+        // After a present: 30 s without the next. Before the first: 150 s (the start-up and the
+        // driver's one-time waits take about two minutes).
+        if still != if p == 0 { 150 } else { 30 } {
             continue;
         }
-        log!("STALL no present for 30 s after present {p}: every thread's stack follows");
+        log!("STALL no present for {still} s after present {p}: every thread's stack follows");
         let (snap, me) = (CreateToolhelp32Snapshot(4, 0), GetCurrentThreadId());
         if snap == 0 || snap == -1 {
             log!("STALL the thread list could not be taken (the system is short of memory?)");
