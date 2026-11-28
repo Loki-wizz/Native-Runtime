@@ -1323,7 +1323,81 @@ pub fn f16_to_f32(h: u32) -> u32 {
 /// fused, rounded once to the result's size, to nearest even; f16 denormals are kept, f32
 /// sources and results flushed as elsewhere; MIXLO/MIXHI keep the other half of the
 /// destination.
+/// Packed f16 arithmetic (12.x VOP3P: V_PK_ADD/MUL/MIN/MAX/FMA_F16): the low result from the
+/// sources' halves OPSEL picks, negated by NEG; the high result from the halves OPSEL_HI picks,
+/// negated by NEG_HI. Each half is computed exactly (in f64: an f16 product or sum needs at
+/// most 40 significant bits) and rounded once to f16 (round to nearest even; f16 denormals kept,
+/// the guide's "denormals are supported" for F16 ops). MIN and MAX return the non-NaN operand
+/// (IEEE mode off, as the compute programs run) and order -0 below +0 (as V_MIN/MAX_F32 here).
+/// Inline float constants are refused (which half form applies is not stated).
+fn vop3p_f16(w: &mut Wave, i: &Inst, op: &str) -> Result<(), String> {
+    let (dst, neg_hi, opsel, clamp, neg) = (i.f(7, 0) as usize, i.f(10, 8), i.f(13, 11), i.f(15, 15) == 1, i.f(63, 61));
+    let opsel_hi = i.f(59, 59) | i.f(60, 60) << 1 | i.f(14, 14) << 2;
+    let n = if op == "fma" { 3 } else { 2 };
+    let srcs = [i.f(40, 32), i.f(49, 41), i.f(58, 50)];
+    if srcs[..n].iter().any(|&c| (129..256).contains(&c) && !(106..=127).contains(&c)) {
+        return refuse("a packed f16 operation with an inline constant other than 0");
+    }
+    let exec = w.exec();
+    let (mut tainted, mut filt) = (0u64, 0u64);
+    for &c in &srcs[..n] {
+        if c >= 256 {
+            tainted |= w.approx[(c - 256) as usize];
+            filt |= w.filtered[(c - 256) as usize];
+        }
+    }
+    let pick = |a: f64, b: f64, max: bool| -> f64 {
+        if a.is_nan() {
+            return b;
+        }
+        if b.is_nan() {
+            return a;
+        }
+        if a == b {
+            // -0 against +0: max takes +0, min -0.
+            return if (a.is_sign_negative() == max) { b } else { a };
+        }
+        if (a > b) == max { a } else { b }
+    };
+    for lane in 0..w.lanes as usize {
+        if exec >> lane & 1 == 0 {
+            continue;
+        }
+        let mut out = 0u32;
+        for (half, sel, negs) in [(0, opsel, neg), (1, opsel_hi, neg_hi)] {
+            let mut x = [0f64; 3];
+            for k in 0..n {
+                let raw = src(w, i, srcs[k], lane)?;
+                let h = if sel >> k & 1 == 1 { raw >> 16 } else { raw & 0xffff };
+                let v = f32::from_bits(f16_to_f32(h)) as f64;
+                x[k] = if negs >> k & 1 == 1 { -v } else { v };
+            }
+            let mut r = match op {
+                "add" => x[0] + x[1],
+                "mul" => x[0] * x[1],
+                "fma" => x[0] * x[1] + x[2],
+                "min" => pick(x[0], x[1], false),
+                _ => pick(x[0], x[1], true),
+            };
+            if clamp {
+                if r.is_nan() {
+                    return refuse("clamp of a NaN");
+                }
+                r = r.clamp(0.0, 1.0);
+            }
+            out |= f64_to_f16(r) << (16 * half);
+        }
+        w.v[dst][lane] = out;
+    }
+    w.approx[dst] = (w.approx[dst] & !exec) | (tainted & exec);
+    w.filtered[dst] = (w.filtered[dst] & !exec) | (filt & exec);
+    Ok(())
+}
+
 fn vop3p(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
+    if let Some(op) = name.strip_prefix("v_pk_").and_then(|n| n.strip_suffix("_f16")).filter(|o| ["add", "mul", "min", "max", "fma"].contains(o)) {
+        return vop3p_f16(w, i, op);
+    }
     let out = match name {
         "v_fma_mix_f32" => 0,
         "v_fma_mixlo_f16" => 1,
@@ -1799,6 +1873,13 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             "v_or3_b32" => r(0)? | r(1)? | r(2)?,
             "v_xor3_b32" => r(0)? ^ r(1)? ^ r(2)?,
             "v_lshl_add_u32" => (r(0)? << (r(1)? & 31)).wrapping_add(r(2)?),
+            // V_PACK_B32_F16 (12.x): "D[31:16].f16 = S1.f16; D[15:0].f16 = S0.f16", the halves
+            // OPSEL picks (bit 0 source 0's high half, bit 1 source 1's).
+            "v_pack_b32_f16" => {
+                let opsel = i.f(14, 11);
+                let half = |v: u32, hi: bool| if hi { v >> 16 } else { v & 0xffff };
+                half(r(0)?, opsel & 1 == 1) | half(r(1)?, opsel & 2 == 2) << 16
+            }
             // V_PERM_B32 (12.x): each byte of D picks a byte of {S0, S1} (S1 the low dword) by
             // the selector byte of S2: 0-7 that byte, 8-11 the sign of bytes 1, 3, 5, 7 spread,
             // 12 zero, 13 and above 0xff.
