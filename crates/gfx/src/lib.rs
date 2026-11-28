@@ -4000,6 +4000,33 @@ unsafe extern "system" fn list_slot71(_this: *mut c_void, _at: u64, _value: u32,
 unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, value: u64, flush: u32, mode: u32) {
     let _ours = crate::ours_at(38, "list_timestamp_to");
     LIST_TIMESTAMPS.hit();
+    if mode == 0 {
+        // Flags 0 (gate6b): the 64-bit value itself, written when the card reaches this point; the
+        // game gates later GPU work on it (list slot 74). Into PC memory the card writes: by the
+        // card, after every command before it (WriteBufferImmediate, marker-out).
+        static GPU_VALUES: host::Counter = host::Counter::new("gfx: bottom-of-pipe values the card writes into their address's home (list slot 72, flags 0)");
+        static CPU_VALUES: host::Counter = host::Counter::new("gfx: bottom-of-pipe values with no card-written home, written by the processor at the call (earlier than the console)");
+        let (v, r) = unsafe { pc::<List>(this) };
+        match (at % 4 == 0).then(|| mem::home(at as u64)).flatten().filter(|h| h.pc != 0 && h.gpu != 0 && h.contiguous >= 8 && card_writes(&h.resource)) {
+            Some(h) => unsafe {
+                let va = h.resource.GetGPUVirtualAddress() + h.offset;
+                let p = [D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: va, Value: value as u32 }, D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: va + 4, Value: (value >> 32) as u32 }];
+                let m = [D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT; 2];
+                if let Some(l2) = ID3D12GraphicsCommandList2::from_raw_borrowed(&r) {
+                    l2.WriteBufferImmediate(2, p.as_ptr(), Some(m.as_ptr()));
+                }
+                copied_into(v, r, std::ptr::null_mut(), h.resource.as_raw());
+                GPU_VALUES.hit();
+            },
+            None => {
+                // ponytail: no card-written home: the processor writes it now, before the card is
+                // there; hold it to the submission's end (as the timestamps) if a gate opens early.
+                unsafe { (at as *mut u64).write_unaligned(value) };
+                CPU_VALUES.hit();
+            }
+        }
+        return;
+    }
     if mode != 1 {
         host::log!("gfx: list slot 72 with flags {mode:#x} (value {value:#x}, flush {flush:#x}) to {at:#x}");
         host::stop!("gfx: a bottom-of-pipe write that is not a GPU timestamp (list slot 72)", return);
