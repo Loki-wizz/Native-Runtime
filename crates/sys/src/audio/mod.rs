@@ -129,7 +129,9 @@ pub(crate) unsafe extern "system" fn hal_release(_this: usize) -> i32 {
     0
 }
 // (this) only, the first call of the audio release path; the result is not read. The game then
-// signals its own event and waits for its own workers to count down: nothing of ours runs.
+// sets its own event and sleeps while a count it zeroed at create is above zero. Nothing writes
+// that count but the zeroing (exe read: no other reference, and the pointers taken near it go
+// only to AcpHalCreate and XApuConnect, ours, which write their out values alone): no wait.
 pub(crate) unsafe extern "system" fn hal_stop(_this: usize) -> i32 {
     0
 }
