@@ -2020,6 +2020,15 @@ fn world(timing: bool) {
     call!(dev, 19, fn(P, P, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, usize), small, std::ptr::null_mut(), &wide, ring + 32 * 103);
     assert_eq!(viewcache::PAST_END.get(), past + 3);
 
+    // Device slot 18 with gate5n's words: a raw view at element 0x2b1406e (8 bytes off the
+    // 16-byte line), 0x1b30 elements, of the 193,986,560-byte buffer. The PC takes raw views
+    // only from a 16-byte line (error 31, then the device removed): made from the line below,
+    // the 8 bytes in the remainder table for the shader.
+    let heap_wide = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf(193_986_560, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON);
+    let wide_slot = ring + 32 * 104;
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), heap_wide, &raw_srv(0x2b1406e, 0x1b30), wide_slot);
+    assert_eq!(views::remainder(wide_slot), 8, "the 8 bytes the view was moved down by, for the shader");
+
     // Slot 146 with the logs' texture shapes (skipiis1, gate5j): a target parked in PRESENT (31)
     // with no access and sync NONE after, taken up again in the same submission (sync NONE, no
     // access before), cleared on both sides. The PC refuses NONE there when the target is used
