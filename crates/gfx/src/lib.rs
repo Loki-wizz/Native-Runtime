@@ -256,6 +256,13 @@ fn stall_report() {
     }
 }
 
+/// Reports other crates add to gfx's stall and removal reports (stream's copy queue: lane E; stream
+/// depends on gfx, so gfx cannot call it). Each must take no lock that may be held for good.
+static REPORTS: Mutex<Vec<fn() -> String>> = Mutex::new(Vec::new());
+pub fn add_report(f: fn() -> String) {
+    REPORTS.lock().unwrap().push(f);
+}
+
 /// Each queue's own fence, signalled against done, what it would wait on next. try_lock only: it
 /// runs from the stall reporter and from a device removal, where a lock may be held for good.
 fn queues_report(prefix: &str) {
@@ -270,6 +277,12 @@ fn queues_report(prefix: &str) {
             Err(_) => vec!["(lock held)".into()],
         };
         host::log!("{prefix}: {}: signalled {}, done {done:?}, held work {}, waits next {waits:?}", object_name(real_of(q as *mut c_void)), p.signalled.load(Relaxed), queued_work(q as *mut c_void));
+    }
+    drop(qs);
+    if let Ok(rs) = REPORTS.try_lock() {
+        for f in rs.iter() {
+            host::log!("{prefix}: {}", f());
+        }
     }
 }
 
