@@ -86,18 +86,23 @@ fn listeners_hear_maps_and_unmaps() {
     let _serial = crate::serial();
     static SEEN: AtomicUsize = AtomicUsize::new(0);
     static AT: AtomicUsize = AtomicUsize::new(0);
+    // This test's own page frame (section, offset): the listener list is global, so only events
+    // of this test's address and frame count.
+    static FRAME: Mutex<Option<(usize, u64)>> = Mutex::new(None);
     fn heard(e: &MapEvent) {
-        let (MapEvent::Mapped { va, .. } | MapEvent::Unmapped { va, .. }) = *e;
-        {
-            if va == AT.load(Ordering::Relaxed) {
-                SEEN.fetch_add(1, Ordering::Relaxed);
-            }
+        let ours = match *e {
+            MapEvent::Mapped { va, section, offset, .. } => va == AT.load(Ordering::Relaxed) && *FRAME.lock().unwrap() == Some((section, offset)),
+            MapEvent::Unmapped { va, .. } => va == AT.load(Ordering::Relaxed),
+        };
+        if ours {
+            SEEN.fetch_add(1, Ordering::Relaxed);
         }
     }
     let a = va(1 << 20, 0x20402000, 0x3, 0x801);
+    let p = pages(1);
+    *FRAME.lock().unwrap() = page_of(p[0]);
     AT.store(a, Ordering::Relaxed);
     on_map(heard);
-    let p = pages(1);
     assert!(map_pages(a, &p));
     unmap_pages(a, 1);
     assert_eq!(SEEN.load(Ordering::Relaxed), 2);
@@ -308,4 +313,100 @@ fn card_only_commit_homes_on_the_card() {
     assert!(home(c as u64).is_none(), "no PC-memory home for a card-only commit");
     let flags = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     assert!(matches!(resources::resource_made(c as u64, 4 << 20, flags), resources::ResourceHome::Card));
+}
+
+/// The GPU window shares only the processor window its own thread made just before (the boot's
+/// pair), never one another thread made meanwhile (a parallel test's).
+#[test]
+fn a_gpu_window_does_not_share_another_threads_window() {
+    let theirs = std::thread::spawn(|| va(1 << 20, 0x20402000, 0x21, 0x4)).join().unwrap();
+    let mine = va(1 << 20, 0x20402000, 0x3, 0x801);
+    assert_ne!(mine, theirs);
+    let cpu = va(1 << 20, 0x20402000, 0x21, 0x4);
+    assert_eq!(va(1 << 20, 0x20402000, 0x3, 0x801), cpu, "its own thread's twin");
+}
+
+/// Runs `f` on a thread and fails the test if it has not finished in 10 s (a stall).
+fn within_10s(what: &str, f: impl FnOnce() + Send + 'static) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        f();
+        let _ = tx.send(());
+    });
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(), "stalled: {what}");
+}
+
+/// A listener takes a lock of its own (stream's), and a thread holding that lock asks mem for
+/// something (here a listener registration) at the same moment: mem runs listeners with no lock
+/// of its own held, so neither waits for the other.
+#[test]
+fn a_listener_that_locks_does_not_stall_a_thread_holding_its_lock() {
+    use std::sync::atomic::AtomicBool;
+    static THEIRS: Mutex<()> = Mutex::new(());
+    static IN_LISTENER: AtomicBool = AtomicBool::new(false);
+    static AT: AtomicUsize = AtomicUsize::new(0);
+    fn takes_theirs(e: &MapEvent) {
+        let (MapEvent::Mapped { va, .. } | MapEvent::Unmapped { va, .. }) = *e;
+        if va == AT.load(Ordering::Relaxed) {
+            IN_LISTENER.store(true, Ordering::SeqCst);
+            drop(THEIRS.lock().unwrap());
+        }
+    }
+    fn other(_: &MapEvent) {}
+    let a = va(1 << 20, 0x20402000, 0x21, 0x4);
+    AT.store(a, Ordering::Relaxed);
+    on_map(takes_theirs);
+    let p = pages(1);
+    within_10s("a map's listener against a thread holding the listener's lock", move || {
+        let held = THEIRS.lock().unwrap();
+        let mapper = std::thread::spawn(move || assert!(map_pages(a, &p)));
+        while !IN_LISTENER.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        on_map(other); // mem's own lock, wanted while the listener runs
+        drop(held);
+        mapper.join().unwrap();
+    });
+}
+
+/// A dropped home's resource goes to gfx's deferred release, which takes gfx's lock; a thread
+/// holding that lock looks a home up at the same moment. mem drops homes outside its locks.
+#[test]
+fn a_released_home_does_not_stall_a_lookup_from_the_release_hooks_lock_holder() {
+    use std::sync::atomic::AtomicBool;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    static GFX: Mutex<()> = Mutex::new(());
+    static IN_HOOK: AtomicBool = AtomicBool::new(false);
+    fn release_later(_: ID3D12Resource) {
+        IN_HOOK.store(true, Ordering::SeqCst);
+        drop(GFX.lock().unwrap());
+    }
+    set_release_later(release_later);
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 65536, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+    let mut r: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+    let r = r.unwrap();
+    let at = 0x7fff_0000_0000usize; // a game address no test uses
+    set_home(at, 65536, &r, 0);
+    drop(r);
+    within_10s("a home's release against a lookup by the release hook's lock holder", move || {
+        let held = GFX.lock().unwrap();
+        let clearer = std::thread::spawn(move || clear_home(at, 65536));
+        while !IN_HOOK.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let _ = home(at as u64 + 0x100); // mem's homes lock, wanted while the hook waits
+        drop(held);
+        clearer.join().unwrap();
+    });
 }

@@ -37,9 +37,13 @@ pub(super) fn smem(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             }
             return Ok(());
         }
-        let Some(Sym::Table(t)) = c.sym.get(&base).copied() else {
-            return refuse(format!("{name} from s{base}, not a user table"));
+        let (t, at) = match c.sym.get(&base).copied() {
+            Some(Sym::Table(t)) => (t, 0),
+            // Lane H: the table pointer plus a byte offset.
+            Some(Sym::TableAt(t, o)) => (t, o),
+            _ => return refuse(format!("{name} from s{base}, not a user table")),
         };
+        let imm = imm + at;
         if soff != 0x7d {
             return refuse(format!("{name} with a register offset (indexed descriptor)"));
         }
@@ -58,13 +62,24 @@ pub(super) fn smem(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     }
     if name.starts_with("s_buffer_load_dword") {
         let (buf, rem) = raw_view(c, base, name)?;
-        let dynamic = if soff == 0x7d { String::new() } else { format!(" + ({} & ~3u)", c.src(soff, None)?) };
+        // Every dword comes from the one address (the offset register may be a destination:
+        // lane E's 832068aef2d43e1f, s_buffer_load_dwordx2 s[8:9], ..., s8), so it is read once.
+        let dynamic = if soff == 0x7d {
+            String::new()
+        } else {
+            let o = c.src(soff, None)?;
+            writeln!(c.body, "    {{ uint o_ = {o} & ~3u;").unwrap();
+            " + o_".to_string()
+        };
         for j in 0..n {
             let d = sdata + j;
             clobber(c, d)?;
             c.written_s.insert(d);
             c.max_s = c.max_s.max(d);
             writeln!(c.body, "    s{d} = {buf}.Load({}u{dynamic}{rem});", imm + 4 * j).unwrap();
+        }
+        if soff != 0x7d {
+            writeln!(c.body, "    }}").unwrap();
         }
         return Ok(());
     }
@@ -164,6 +179,23 @@ pub(super) fn table_view(c: &mut Ctx, b: usize, name: &str) -> Result<(String, S
         // Constant buffers (0x302) are raw views at tN space S+1000; SRV buffers (0x300) raw
         // views at their own register (lane C: every buffer view raw, remainder per slot).
         let want = match bind.kind {
+            // Real constants: a constant buffer at the game's own b(n) space(s), read by dword
+            // through a view with the raw view's loads (no remainder). 4096 x 16 bytes is
+            // Direct3D 12's largest constant buffer (lane C stops on a bigger one).
+            0x302 if real_constants() => {
+                let (_, space, _) = range_of(c, &bind, Range::Cbv)?;
+                let reg = bind.register;
+                let cb = format!("cb{reg}_{space}");
+                let decl = format!(
+                    "cbuffer {cb} : register(b{reg}, space{space}) {{ uint4 {cb}_c[4096]; }};\n\
+struct {cb}_view {{ uint pad_; uint Load(uint a) {{ return {cb}_c[a >> 4][(a >> 2) & 3u]; }} uint2 Load2(uint a) {{ return uint2(Load(a), Load(a + 4u)); }} uint3 Load3(uint a) {{ return uint3(Load(a), Load(a + 4u), Load(a + 8u)); }} uint4 Load4(uint a) {{ return uint4(Load(a), Load(a + 4u), Load(a + 8u), Load(a + 12u)); }} }};"
+                );
+                if !c.decls.contains(&decl) {
+                    c.decls.push(decl);
+                    writeln!(c.pre, "    {cb}_view {cb}_v = ({cb}_view)0;").unwrap();
+                }
+                return Ok((format!("{cb}_v"), String::new()));
+            }
             0x302 => Range::Cbv,
             0x300 => Range::Srv,
             // Lane H: a UAV (kind 0x303) is lane C's raw RW view, remainder as for the others.
@@ -382,6 +414,9 @@ pub(super) fn mtbuf(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     c.vslots.insert(slot);
     if !idxen {
         return refuse(format!("{name} from a vertex buffer without an index"));
+    }
+    if !offen && soff == 0x7d && !c.fetches.contains(&(slot, off12, dfmt)) {
+        c.fetches.push((slot, off12, dfmt));
     }
     let idx = c.src(256 + vaddr, None)?;
     let mut off = format!("{off12}u");

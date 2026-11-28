@@ -178,13 +178,27 @@ pub(super) fn export(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
 pub(super) fn pixel_prologue(c: &mut Ctx, env: &Env, code: &[Inst], weights_ok: bool) -> Result<(), String> {
     if code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("v_interp") && n.ends_with("f16"))) {
         if !weights_ok {
-            return refuse("f16 interpolation with inputs other than persp_center ones");
+            let modes: BTreeSet<u32> = env.psv_inputs.iter().flatten().filter(|x| x.kind == 0).map(|x| x.interpolation).collect();
+            let kinds: BTreeSet<u32> = env.psv_inputs.iter().flatten().map(|x| x.kind as u32).filter(|&k| k != 0 && k != 3).collect();
+            return refuse(format!("f16 interpolation with inputs other than persp_center ones (DXIL modes {modes:?}, system values {kinds:?})"));
         }
         c.bary = true;
         for (k, comp) in [(0, "y"), (1, "z")] {
             let d = c.vdst(k);
             writeln!(c.body, "    {d} = asuint(bary_.{comp});").unwrap();
         }
+    }
+    // The front face has a block only when the input enable word loads it (bit 12): 996
+    // programs declare SV_IsFrontFace with the word 0xb02, and their code reads the fixed
+    // position right after pos_w (lane X X-633, D-12). Without the word, the declaration decides.
+    let front = match env.ps_ena {
+        Some(e) => e >> 12 & 1 == 1,
+        None => env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().any(|x| x.kind == 13)),
+    };
+    if weights_ok && front && !env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().any(|x| x.kind == 3)) {
+        // Front face without a position: its block follows the weights.
+        let interp = code.iter().any(|i| i.enc == Enc::Vintrp && i.op != 2 || i.name().is_some_and(|n| n.starts_with("v_interp") && n.ends_with("f16")));
+        front_face(code, if interp { 2 } else { 1 })?;
     }
     if weights_ok && env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().any(|x| x.kind == 3)) {
         let interp = code.iter().any(|i| i.enc == Enc::Vintrp && i.op != 2 || i.name().is_some_and(|n| n.starts_with("v_interp") && n.ends_with("f16")));
@@ -202,9 +216,15 @@ pub(super) fn pixel_prologue(c: &mut Ctx, env: &Env, code: &[Inst], weights_ok: 
                     r += 1;
                 }
             }
+            if front {
+                front_face(code, r)?;
+                r += 1;
+            }
             if m & 3 != 0 {
                 c.fixed = Some(r);
             }
+        } else if front {
+            return refuse("pixel inputs: SV_IsFrontFace without the container's SV_Position read mask");
         } else {
         match ins.iter().filter(|&&v| v >= base && v < base + 3).max().map(|h| h - base + 1) {
             None => {}
@@ -220,6 +240,16 @@ pub(super) fn pixel_prologue(c: &mut Ctx, env: &Env, code: &[Inst], weights_ok: 
             Some(_) => return refuse(format!("pixel inputs: z or w before the fixed position (v{} read; which one is not known)", base + 1)),
         }
         }
+    }
+    Ok(())
+}
+
+/// The front-face block (SPI order: after pos_w, before the fixed position; inferred, lane X
+/// D-11): one VGPR. Its value format (which bits say front or back) is not known yet, so a read
+/// of it is refused by name.
+fn front_face(code: &[Inst], r: u32) -> Result<(), String> {
+    if crate::psin::inputs_read(code).contains(&r) {
+        return refuse(format!("reads the front-face input v{r} (its value format is not known yet: lane X D-11)"));
     }
     Ok(())
 }
@@ -267,7 +297,7 @@ pub(super) fn compute_prologue(c: &mut Ctx, p: &Program, env: &Env) -> Result<[u
     let w = |k: usize| u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
     let (r1, r2) = (w(5), w(6));
     if p.stage == COMPUTE {
-        compute::setup(c, r2);
+        compute::setup(c, r2, &p.code);
     }
     if r1 >> 16 & 3 != 0 || r1 >> 23 & 1 != 0 || r1 >> 21 & 1 != 1 {
         return refuse(format!("compute float mode {:#x} (fp32 denormals kept, IEEE mode or no DX10 clamp)", r1 >> 12 & 0xff));

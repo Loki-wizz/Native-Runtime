@@ -51,12 +51,24 @@ pub(super) fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
         None if (0..4).all(|k| c.konst.contains_key(&(ssamp + k))) => {
             let w: Vec<u32> = (0..4).map(|k| c.konst[&(ssamp + k)]).collect();
             let st = static_sampler(&c.statics, &w).map_err(|e| format!("{name}: {e}"))?;
+            // The cache-wide table of static samplers (shader-tool, statics.tsv): gfx writes entry
+            // k at the shader-visible sampler heap's slot STATIC_SAMPLER_TOP - k, so the pipeline's
+            // root signature needs no static samplers of its own.
+            if let Some(t) = super::static_samplers() {
+                let k = t.iter().position(|x| *x == super::sampler_key(&st)).ok_or_else(|| format!("{name}: a static sampler missing from the cache's table"))?;
+                if !c.used_statics.contains(&st) {
+                    c.used_statics.push(st.clone());
+                }
+                format!("((SamplerState)SamplerDescriptorHeap[{}u])", super::STATIC_SAMPLER_TOP - k as u32)
+            } else {
             let n = format!("ss{}_{}", st.reg, st.space);
             let decl = format!("SamplerState {n} : register(s{}, space{});", st.reg, st.space);
             if !c.decls.contains(&decl) {
                 c.decls.push(decl);
+                c.used_statics.push(st.clone());
             }
             n
+            }
         }
         x => return refuse(format!("{name}: sampler s{ssamp} is {x:?}")),
     };
@@ -106,7 +118,11 @@ pub(super) fn mimg_addr(c: &mut Ctx, i: &Inst, n: u32, float: bool) -> Result<Ve
     let regs: Vec<u32> = if nsa == 0 { (0..nregs).map(|k| vaddr + k).collect() } else { std::iter::once(vaddr).chain((0..nregs - 1).map(|k| i.w[2 + k as usize / 4] >> (8 * (k % 4)) & 0xff)).collect() };
     let mut v = Vec::new();
     for r in regs {
-        v.push(c.src(256 + r, None)?);
+        // A16 reads each VGPR as two 16-bit halves (the fixed-point position is one).
+        c.word_ok = a16;
+        let x = c.src(256 + r, None);
+        c.word_ok = false;
+        v.push(x?);
     }
     Ok((0..n)
         .map(|k| {

@@ -26,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW,
 mod draw;
 mod viewcache;
 mod indirect;
+mod pipelib;
 mod present;
 mod programs;
 mod roots;
@@ -216,17 +217,37 @@ fn removal_report() {
             host::log!("gfx: removal page fault at card address {:#x}", pf.PageFaultVA);
         }
     }
+    // What each queue had signalled, finished and was to wait on: a hang before a submission's
+    // first operation is a wait the card could not pass, or work outside these lists.
+    queues_report("gfx: at the removal");
+}
+
+/// Tests: a test that fails on a removed device (the shared WARP one: all tests in the process
+/// see it) prints the removal reason and the card's record with its failure, once.
+#[cfg(test)]
+fn removal_on_panic() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let next = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            static REPORTED: AtomicBool = AtomicBool::new(false);
+            if let Some(dev) = device() {
+                if let Err(e) = unsafe { dev.GetDeviceRemovedReason() } {
+                    host::log!("gfx: test failed on a removed device: {e} (thread {:?})", std::thread::current().name());
+                    if !REPORTED.swap(true, Relaxed) {
+                        removal_report();
+                    }
+                }
+            }
+            next(info)
+        }));
+    });
 }
 
 /// At a stall (host's reporter): each queue's own fence, signalled against done, what it would
 /// wait on next, and the present fence.
 fn stall_report() {
-    for &q in QUEUES.lock().unwrap().iter() {
-        let p = pre(q as *mut c_void);
-        let done = p.fence.get().map(|f| unsafe { f.GetCompletedValue() });
-        let waits: Vec<String> = p.waits.lock().unwrap().iter().map(|(f, v)| format!("{:p} for {v} (done {})", f.as_raw(), unsafe { f.GetCompletedValue() })).collect();
-        host::log!("STALL gfx: {}: signalled {}, done {done:?}, held work {}, waits next {waits:?}", object_name(real_of(q as *mut c_void)), p.signalled.load(Relaxed), queued_work(q as *mut c_void));
-    }
+    queues_report("STALL gfx");
     if let Ok(g) = present::PRESENTER.try_lock() {
         if let Some(pr) = g.as_ref() {
             host::log!("STALL gfx: presents signalled {}, done {}", pr.next, unsafe { pr.fence.GetCompletedValue() });
@@ -236,12 +257,45 @@ fn stall_report() {
     }
 }
 
-fn make_device() -> windows::core::Result<ID3D12Device> {
-    let _ = host::STALL_HOOK.set(stall_report);
-    mem::set_release_later(|r| release_after_recorded(vec![r]));
-    unsafe {
-        // Diag builds and tests: the debug layer, its messages into our log (PLAN 16 A).
-        // `VICTORY_DEBUG_LAYER=0` leaves it off (for isolating a failure).
+/// Reports other crates add to gfx's stall and removal reports (stream's copy queue: lane E; stream
+/// depends on gfx, so gfx cannot call it). Each must take no lock that may be held for good.
+static REPORTS: Mutex<Vec<fn() -> String>> = Mutex::new(Vec::new());
+pub fn add_report(f: fn() -> String) {
+    REPORTS.lock().unwrap().push(f);
+}
+
+/// Each queue's own fence, signalled against done, what it would wait on next. try_lock only: it
+/// runs from the stall reporter and from a device removal, where a lock may be held for good.
+fn queues_report(prefix: &str) {
+    let Ok(qs) = QUEUES.try_lock() else {
+        return host::log!("{prefix}: the queue list's lock is held");
+    };
+    for &q in qs.iter() {
+        let p = pre(q as *mut c_void);
+        let done = p.fence.get().map(|f| unsafe { f.GetCompletedValue() });
+        let waits: Vec<String> = match p.waits.try_lock() {
+            Ok(w) => w.iter().map(|(f, v)| format!("{:p} for {v} (done {})", f.as_raw(), unsafe { f.GetCompletedValue() })).collect(),
+            Err(_) => vec!["(lock held)".into()],
+        };
+        host::log!("{prefix}: {}: signalled {}, done {done:?}, held work {}, waits next {waits:?}", object_name(real_of(q as *mut c_void)), p.signalled.load(Relaxed), queued_work(q as *mut c_void));
+    }
+    drop(qs);
+    if let Ok(rs) = REPORTS.try_lock() {
+        for f in rs.iter() {
+            host::log!("{prefix}: {}", f());
+        }
+    }
+}
+
+
+/// Diag builds and tests: the debug layer, its messages into our log (PLAN 16 A), and the card's
+/// record for a removal (DRED), once, before any device: turning them on while a device exists
+/// removes it (every test in a process shares the one WARP device, so a test's own device made
+/// before another test's `make_device` was lost with DXGI_ERROR_DEVICE_RESET). Tests that make
+/// their own device call this first. `VICTORY_DEBUG_LAYER=0` leaves it off.
+pub(crate) fn debug_first() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
         if cfg!(debug_assertions) && std::env::var("VICTORY_DEBUG_LAYER").as_deref() != Ok("0") {
             // The card's own record of what it was executing, read if the device is removed.
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
@@ -267,6 +321,16 @@ fn make_device() -> windows::core::Result<ID3D12Device> {
                 Err(_) => host::log!("gfx: no debug layer"),
             }
         }
+    });
+}
+
+fn make_device() -> windows::core::Result<ID3D12Device> {
+    let _ = host::STALL_HOOK.set(stall_report);
+    #[cfg(test)]
+    removal_on_panic();
+    mem::set_release_later(|r| release_after_recorded(vec![r]));
+    debug_first();
+    unsafe {
         let mut dev: Option<ID3D12Device> = None;
         if WARP.load(Relaxed) || std::env::var_os("VICTORY_WARP").is_some() {
             let f: IDXGIFactory4 = step("DXGI factory", || CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)))?;
@@ -330,6 +394,8 @@ unsafe extern "system" fn create_device(_adapter: *mut c_void, _params: *const c
             return e.code();
         }
     };
+    // The pipeline library opens and the last run's pipelines are rebuilt while the game loads.
+    pipelib::start(&dev);
     let w = find_window();
     host::log!("gfx: the game's window is {:?}", w.0);
     present::set_window(w);
@@ -508,11 +574,22 @@ fn wrap(kind: Kind, real: impl Interface) -> *mut Obj {
     wrap_raw(kind, real.into_raw())
 }
 
+/// Lane B's object census (`VICTORY_CENSUS_OBJECTS=1`): what the game reads and writes in our
+/// objects' tails is watched from this offset of the game's pointer. Not from +0x18, where the
+/// tail starts: the watched part begins on a page, and the game's pointer and `Pre` stay 16-byte
+/// aligned only with the boundary at +0x20, so the tail's first 8 bytes go unwatched (the
+/// device's byte there is gfx's own, X-112).
+const CENSUS_SHOWN: usize = 0x20;
+
 fn wrap_raw(kind: Kind, real: *mut c_void) -> *mut Obj {
     unsafe {
-        let base = std::alloc::alloc_zeroed(layout(kind));
+        let lay = layout(kind);
+        let base = match mem::census::object(LISTEN_NAMES[kind as usize], PRE + CENSUS_SHOWN, CENSUS_SHOWN, lay.size() - PRE - CENSUS_SHOWN) {
+            Some(b) => b,
+            None => std::alloc::alloc_zeroed(lay),
+        };
         if base.is_null() {
-            std::alloc::handle_alloc_error(layout(kind));
+            std::alloc::handle_alloc_error(lay);
         }
         (base as *mut Pre).write(Pre::default());
         let p = base.add(PRE) as *mut Obj;
@@ -1017,7 +1094,10 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             let k = (*o).kind;
             let base = (o as *mut u8).sub(PRE);
             std::ptr::drop_in_place(base as *mut Pre);
-            std::alloc::dealloc(base, layout(k));
+            // The census's object memory is never given back (mem::census).
+            if !mem::census::objects_on() {
+                std::alloc::dealloc(base, layout(k));
+            }
         }
     }
     n
@@ -1217,10 +1297,32 @@ unsafe extern "system" fn dev_create_heap(this: *mut c_void, desc: *const D3D12_
         return unsafe { make_placed(this, &d, base, out) };
     }
     let dev = unsafe { typed::<ID3D12Device>(this) };
+    // Lane D: the converted programs read their static samplers from a table at the top of the
+    // shader-visible sampler heap (shader::lift::STATIC_SAMPLER_TOP - k for the cache's entry k),
+    // so that heap is made with every slot a shader-visible sampler heap may have.
+    let game_n = d.NumDescriptors;
+    let statics = if d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && d.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE { static_samplers() } else { Vec::new() };
+    if !statics.is_empty() {
+        let all = shader::lift::STATIC_SAMPLER_TOP + 1;
+        if game_n as usize + statics.len() > all as usize {
+            host::log!("gfx: the game's sampler heap ({game_n} slots) and the {} static samplers do not fit in {all}", statics.len());
+            host::stop!("gfx: no room for the static samplers' table in the sampler heap");
+        }
+        d.NumDescriptors = all;
+    }
     let r = unsafe { dev.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&d) };
+    d.NumDescriptors = game_n;
     if let Ok(h) = &r {
         if d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && d.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE {
             let _ = SAMPLERS.compare_exchange(std::ptr::null_mut(), h.as_raw(), AcqRel, Acquire);
+        }
+        if !statics.is_empty() {
+            let (base, inc) = (unsafe { h.GetCPUDescriptorHandleForHeapStart() }.ptr, unsafe { dev.GetDescriptorHandleIncrementSize(d.Type) } as usize);
+            for (k, s) in statics.iter().enumerate() {
+                let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + (shader::lift::STATIC_SAMPLER_TOP as usize - k) * inc };
+                unsafe { dev.CreateSampler(s, at) };
+            }
+            host::log!("gfx: {} static samplers written at the top of the sampler heap", statics.len());
         }
         let real_start = unsafe { h.GetCPUDescriptorHandleForHeapStart() }.ptr;
         let real = unsafe { dev.GetDescriptorHandleIncrementSize(d.Type) } as usize;
@@ -1255,6 +1357,8 @@ unsafe fn make_placed(this: *mut c_void, d: &D3D12_DESCRIPTOR_HEAP_DESC, base: u
     match views::make(unsafe { typed::<ID3D12Device>(this) }, base, d.NumDescriptors as usize) {
         Ok(v) => {
             let end = base + d.NumDescriptors as usize * views::RECORD;
+            // Lane B's writers census: every writer of the game's view records, by name.
+            mem::census::range("gfx: the game's view table", base, end - base);
             match RING_HINTS.lock().unwrap().iter().find(|&&a| (base..end).contains(&(a as usize))) {
                 Some(&a) => views::set_view_ring(a as usize, end - a as usize),
                 None => host::log!("gfx: no buffer marks the view table's ring yet"),
@@ -1309,12 +1413,41 @@ unsafe extern "system" fn dev_create_root_signature(this: *mut c_void, node: u32
         b.hash(&mut h);
         let key = h.finish();
         let _ = pre(unsafe { *out }).root_key.set(key);
+        pipelib::root_made(real_of(unsafe { *out }) as usize, b);
+        record_root(key, b);
         if cfg!(debug_assertions) {
             let w: Vec<u16> = format!("game root signature {key:016x}").encode_utf16().chain([0]).collect();
             let _ = unsafe { typed::<ID3D12RootSignature>(*out).SetName(windows::core::PCWSTR(w.as_ptr())) };
         }
     }
     hr
+}
+
+/// Diag: each distinct root signature, as created (gfx's extended form), in `<run>.roots.tsv`:
+/// key (the pipelines file's root_key), parameters, static samplers.
+fn record_root(key: u64, blob: &[u8]) {
+    use std::io::Write;
+    static FILE: Mutex<Option<(std::collections::HashSet<u64>, Option<std::fs::File>)>> = Mutex::new(None);
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let mut g = FILE.lock().unwrap();
+    let (seen, f) = g.get_or_insert_with(|| {
+        let f = std::env::var_os("VICTORY_RUN").and_then(|run| {
+            let mut p = host::paths::logs_dir().join(run);
+            p.as_mut_os_string().push(".roots.tsv");
+            let mut f = std::fs::File::create(&p).ok()?;
+            let _ = f.write_all(b"root_key\tparameters\tstatic_samplers\n");
+            Some(f)
+        });
+        (std::collections::HashSet::new(), f)
+    });
+    if seen.insert(key) {
+        if let Some(f) = f {
+            let (ps, ss) = roots::describe(blob);
+            let _ = writeln!(f, "{key:016x}\t{ps}\t{ss}");
+        }
+    }
 }
 
 /// A descriptor heap the game made through us (slot 14): its real start, the end of its game
@@ -1368,6 +1501,34 @@ impl Drop for CopyRemainder {
     fn drop(&mut self) {
         views::copy_remainder(self.0, self.1);
     }
+}
+
+/// The cache's static-sampler table (lane D's statics.tsv: filter, address u v w, compare,
+/// anisotropy, border, bits of mip bias, min lod, max lod; the root signature's D3D12 values).
+fn static_samplers() -> Vec<D3D12_SAMPLER_DESC> {
+    let t = std::fs::read_to_string(host::paths::cache_dir().join("shader").join("statics.tsv")).unwrap_or_default();
+    t.lines().filter_map(|l| {
+        let k: Vec<u32> = l.split('\t').filter_map(|x| x.parse().ok()).collect();
+        // The integer border colours (3, 4) need CreateSampler2's UINT border flag: named, not met.
+        if k.len() == 10 && k[6] >= 3 {
+            host::log!("gfx: a static sampler with an integer border colour ({}), given as a float one", k[6]);
+        }
+        (k.len() == 10).then(|| D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER(k[0] as i32),
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE(k[1] as i32),
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE(k[2] as i32),
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE(k[3] as i32),
+            MipLODBias: f32::from_bits(k[7]),
+            // Validated as root static samplers are: 1..16.
+            MaxAnisotropy: k[5].clamp(1, 16),
+            ComparisonFunc: D3D12_COMPARISON_FUNC(k[4].max(1) as i32),
+            // D3D12_STATIC_BORDER_COLOR: transparent black, opaque black, opaque white (and
+            // their integer forms).
+            BorderColor: match k[6] { 0 => [0.0; 4], 1 | 3 => [0.0, 0.0, 0.0, 1.0], _ => [1.0; 4] },
+            MinLOD: f32::from_bits(k[8]),
+            MaxLOD: f32::from_bits(k[9]),
+        })
+    }).collect()
 }
 
 /// The shader-visible sampler heap the game made (its tables bind real handles, X-235).
@@ -2096,8 +2257,10 @@ fn format_bytes(f: u32) -> Option<u64> {
     })
 }
 /// A shader-resource view's facts (views.rs, agreed with lane D) from its description and its
-/// resource's (either may be missing: a default view, a null view).
-fn srv_facts(r: Option<D3D12_RESOURCE_DESC>, v: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> [u32; FACT_WORDS] {
+/// resource's (either may be missing: a default view, a null view). Public for the shader
+/// compares, which fill the binding tables as gfx does. The layout: views.rs `FACT_WORDS`; the
+/// tables (starts b0, remainders t0, facts t1, slot table t2, in REMAINDER_SPACE): roots.rs.
+pub fn srv_facts(r: Option<D3D12_RESOURCE_DESC>, v: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> [u32; FACT_WORDS] {
     let Some(r) = r else { return [0; FACT_WORDS] };
     let format = v.map_or(r.Format.0 as u32, |v| v.Format.0 as u32);
     let map = v.map_or(0x1688, |v| v.Shader4ComponentMapping);
@@ -2117,8 +2280,8 @@ fn srv_facts(r: Option<D3D12_RESOURCE_DESC>, v: Option<&D3D12_SHADER_RESOURCE_VI
     let (most, levels) = v.map_or((0, r.MipLevels as u32), |v| unsafe { std::ptr::read_unaligned(&v.Anonymous as *const _ as *const (u32, u32)) });
     [2, format, r.Width as u32, r.Height, r.DepthOrArraySize as u32, if levels == u32::MAX { r.MipLevels as u32 - most } else { levels }, most, map]
 }
-/// An unordered-access view's facts (views.rs).
-fn uav_facts(r: Option<D3D12_RESOURCE_DESC>, v: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) -> [u32; FACT_WORDS] {
+/// An unordered-access view's facts (views.rs); public like `srv_facts`.
+pub fn uav_facts(r: Option<D3D12_RESOURCE_DESC>, v: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) -> [u32; FACT_WORDS] {
     let Some(r) = r else { return [0; FACT_WORDS] };
     let format = v.map_or(r.Format.0 as u32, |v| v.Format.0 as u32);
     if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -2654,14 +2817,22 @@ unsafe extern "system" fn list_slot71(_this: *mut c_void, _at: usize, _value: u3
 }
 
 // exe: X-439, X-440
-/// List slot 72: (list, address, 0, 0, u32 mode 1), an end-of-pipe timestamp written to a query
+/// List slot 72 (the console's Write64BitValueBottomOfPipeX: destination, value, flush, flags):
+/// the game passes flags GPU_TIMESTAMP (1), so the value is ignored and an end-of-pipe timestamp
+/// is written to the destination. Any other flags (a plain value, or a system timestamp) is a
+/// named stop until seen.
+/// (list, address, 0, 0, u32 mode 1), an end-of-pipe timestamp written to a query
 /// object's slot (query kind 2): a TIMESTAMP query into a page of the list's, the page resolved
 /// once at the list's close (`list_close`, the form Microsoft's samples use: one resolve per
 /// range at the end, none between the game's commands), and each 8 bytes copied to the address
 /// once the submission has completed. Pages are made once and reused (`STAMP_POOL`).
-unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, _x: usize, _y: usize, _mode: u32) -> HRESULT {
+unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, value: usize, flush: usize, mode: u32) -> HRESULT {
     let _ours = crate::ours();
     LIST_TIMESTAMPS.hit();
+    if mode != 1 {
+        host::log!("gfx: list slot 72 with flags {mode:#x} (value {value:#x}, flush {flush:#x}) to {at:#x}");
+        host::stop!("gfx: a bottom-of-pipe write that is not a GPU timestamp (list slot 72)");
+    }
     let (v, r) = unsafe { pc::<List>(this) };
     if unsafe { (v.base__.GetType)(r) } == D3D12_COMMAND_LIST_TYPE_COPY {
         host::stop!("gfx: a timestamp to an address on a copy list (copy-queue timestamps not checked)");
@@ -3671,8 +3842,15 @@ unsafe extern "system" fn list_graphics_constants(this: *mut c_void, i: u32, n: 
 }
 // exe: X-462
 /// List slot 70: OMSetDepthBounds(min, max) (ID3D12GraphicsCommandList1).
+static INVERTED_BOUNDS: host::Counter = host::Counter::new("gfx: depth bounds with min above max (the console passes no pixel; sent as the zero-width range at max)");
+// exe: X-649 (the console writes the pair raw; the PC needs 0 <= min <= max <= 1)
 unsafe extern "system" fn list_depth_bounds(this: *mut c_void, min: f32, max: f32) {
     let _ours = crate::ours();
+    let (mut min, max) = (min.clamp(0.0, 1.0), max.clamp(0.0, 1.0));
+    if min > max {
+        INVERTED_BOUNDS.hit();
+        min = max;
+    }
     match unsafe { typed::<List>(this) }.cast::<ID3D12GraphicsCommandList1>() {
         Ok(l) => unsafe { l.OMSetDepthBounds(min, max) },
         Err(_) => host::stop!("gfx: depth bounds on a list without ID3D12GraphicsCommandList1"),
@@ -3699,16 +3877,19 @@ unsafe extern "system" fn list_shading_rate_image(this: *mut c_void, image: *mut
         Err(_) => host::stop!("gfx: a shading-rate image on a list without ID3D12GraphicsCommandList5"),
     }
 }
-static SLOT75: host::Counter = host::Counter::new("gfx: list slot 75 (a pixel-program flag bit, meaning open: X-528), not done");
+static SLOT75: host::Counter = host::Counter::new("gfx: list slot 75 (force Z order) with 0, the default: nothing to do");
 static CLEAR_BRACKETS: host::Counter = host::Counter::new("gfx: clear-batch brackets (list slot 101), nothing to do on the PC");
 static QUAD_MASKS: host::Counter = host::Counter::new("gfx: per-quad sample masks set (list slot 142, a screen-door fade): passed to the pixel programs at b3 space900");
 
-// exe: X-528 (open)
-/// List slot 75: (u8 flag), bit 46 of the pixel program object's flags, sent when it changes.
-// ponytail: not done; its meaning is open with lane X.
+// exe: X-528
+/// List slot 75: the console's SetPixelShaderDepthForceZOrderX(BOOL), from bit 46 of the pixel
+/// program object's flags. 0 (the default order) needs nothing; 1 forces the late-Z order, which
+/// Direct3D 12 does not offer per draw: a named stop until seen.
 unsafe extern "system" fn list_slot75(_this: *mut c_void, flag: u32) {
-    if SLOT75.hit() <= 2 {
-        host::log!("gfx: list slot 75 flag {flag:#x} (not done, X-528 open)");
+    SLOT75.hit();
+    if flag & 0xff != 0 {
+        host::log!("gfx: list slot 75 (force Z order) with {flag:#x}");
+        host::stop!("gfx: a pixel program forcing its Z order (list slot 75 = 1)");
     }
 }
 // exe: X-529
@@ -3803,8 +3984,15 @@ unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void
         (v.CopyResource)(r, real_of(dst), real_of(src))
     }
 }
+/// The console's rect list (D3D_PRIMITIVE_TOPOLOGY_RECTLIST, an Xbox extension): three corners
+/// per rect, the hardware makes the fourth. The PC has no such topology; sent raw, the driver
+/// hangs the card at the first frame that sets it.
+const RECTLIST: i32 = 17;
+static RECTLISTS: host::Counter = host::Counter::new("gfx: rect lists drawn as triangle lists (one triangle of each rect; emulation pending)");
 unsafe extern "system" fn list_topology(this: *mut c_void, t: D3D_PRIMITIVE_TOPOLOGY) {
     let _ours = crate::ours();
+    // ponytail: half of each rect is drawn; the rect's fourth corner needs a 6-vertex VS form or a GS.
+    let t = if t.0 == RECTLIST { RECTLISTS.hit(); D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST } else { t };
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.IASetPrimitiveTopology)(r, t)
@@ -3929,18 +4117,25 @@ unsafe extern "system" fn resource_desc(this: *mut c_void, out: *mut D3D12_RESOU
     out
 }
 
-static CONSOLE_LAYOUTS: host::Counter = host::Counter::new("gfx: barrier layout 31 (direct-queue read, compute-accessible) taken as COMMON (this runtime lacks it)");
+static CONSOLE_LAYOUTS: host::Counter = host::Counter::new("gfx: barrier layout PRESENT (the console's 31) taken as COMMON (the PC's PRESENT)");
+static COMPUTE_ACCESSIBLE: host::Counter = host::Counter::new("gfx: barrier layout direct-queue read, compute-accessible (the console's 32) taken as GENERIC_READ (this runtime lacks the PC's 31)");
 
 // exe: X-454, X-455, X-456, X-457
-/// A texture barrier layout: the game's values are the PC's. 31 is
-/// DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_ACCESSIBLE, which this runtime does not know: COMMON
-/// gives the same result (perhaps a decompression on the card).
+/// A texture barrier layout. The console's values are the PC's up to 30 (the console's own header);
+/// then the console has 31 PRESENT, which on the PC is COMMON (its frame-end layout for the
+/// targets: "done rendering, ready to present"), and 32 DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_
+/// ACCESSIBLE, the PC's 31, which this machine's runtime refuses (`layout_31_pair_on_this_runtime`):
+/// GENERIC_READ, reads on the direct and compute queues.
 fn console_layout(l: u32) -> u32 {
     match l {
         0..=30 | u32::MAX => l,
         31 => {
             CONSOLE_LAYOUTS.hit();
             layout31()
+        }
+        32 => {
+            COMPUTE_ACCESSIBLE.hit();
+            D3D12_BARRIER_LAYOUT_GENERIC_READ.0 as u32
         }
         _ => {
             host::log!("gfx: a barrier layout {l}");
@@ -3949,16 +4144,11 @@ fn console_layout(l: u32) -> u32 {
     }
 }
 
-static LAYOUT_DISAGREES: host::Counter = host::Counter::new("gfx: barriers out of layout 31 where gfx last recorded another layout for the texture");
+static LAYOUT_DISAGREES: host::Counter = host::Counter::new("gfx: barriers out of layout 31 (PRESENT) where gfx last recorded another layout for the texture");
 
-/// The layout a texture goes to where the game says 31 (DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_
-/// ACCESSIBLE, the game's frame-end layout for its targets). This machine's runtime refuses 31
-/// ("UNKNOWN (31) is incompatible with command list type DIRECT", `layout_31_on_this_runtime`).
-/// COMMON by default: legal on every queue, what the game's 31 allows (direct-queue reads, the
-/// compute queues reading it), and the only layout the present's legacy barriers take. For the
-/// card test `VICTORY_LAYOUT31=generic` (GENERIC_READ, the nearest real layout: reads on direct
-/// and compute queues) or `shader` (SHADER_RESOURCE). The present starts from the layout gfx
-/// last put the surface in (`Pre::layout`), whichever is chosen.
+/// What the console's PRESENT (31) is sent as: COMMON, the PC's PRESENT. The present's legacy
+/// barriers need it. (`VICTORY_LAYOUT31=generic|shader` stays for comparison runs only; both
+/// were run on the card, gate2f and gate2g, and changed nothing.)
 fn layout31() -> u32 {
     static L: OnceLock<u32> = OnceLock::new();
     *L.get_or_init(|| match std::env::var("VICTORY_LAYOUT31").as_deref() {

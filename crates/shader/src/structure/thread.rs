@@ -256,7 +256,22 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
                 Err(("falls into data", code[k].off))
             }
         };
-        let (inst, exit) = if ends(i) {
+        let (inst, exit) = if let Some(last) = super::opaque_at(k) {
+            // An opaque region: one instruction from its start to the one after its last,
+            // activity unchanged; what it may write is data afterwards.
+            let mut b = a.clone();
+            for j in k..=last {
+                for r in may_write(&code[j]) {
+                    if r == SCC {
+                        b.scc = None;
+                    } else if r != EXEC && r != EXEC + 1 {
+                        b.bits.remove(&r);
+                        b.mixed.remove(&r);
+                    }
+                }
+            }
+            (Some((k, a.act)), IExit::Goto(next(last)?, b))
+        } else if ends(i) {
             (None, IExit::End)
         } else if let Some((op, cond)) = branch(i) {
             if !cond {
@@ -480,7 +495,14 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
         if matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopc) && !whole_wave(i) && !quad_helpers(i) {
             let base = n.trim_start_matches("s_").rsplit_once('_').map(|x| x.0).unwrap_or("");
             // An op narrower than the wave (b32 in wave64) reads a mask's half as data.
-            let width_ok = i.enc == Enc::Sopc || wide(i) == w64 || ssrc0(i) == SCC;
+            // A wave32 64-bit op is two words; a word mixing a mask with data reads the mask as
+            // data.
+            let words_ok = split64(i, w64) && (0..2).all(|k| {
+                let m = |c: u32| matches!(c, 128 | 193) || c < 104 && a.get(c + k).is_some();
+                let srcs = if i.enc == Enc::Sop1 { vec![ssrc0(i)] } else { vec![ssrc0(i), ssrc1(i)] };
+                srcs.iter().all(|&c| m(c)) || srcs.iter().all(|&c| !(c < 104 && a.get(c + k).is_some()))
+            });
+            let width_ok = i.enc == Enc::Sopc || wide(i) == w64 || ssrc0(i) == SCC || words_ok;
             let masky = width_ok && matches!(base, "and" | "or" | "xor" | "andn2" | "orn2" | "andn1" | "orn1" | "nand" | "nor" | "xnor" | "mov" | "not" | "cselect" | "cmov" | "wqm" | "quadmask")
                 || n.contains("saveexec")
                 || n.contains("wrexec")
@@ -489,7 +511,11 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
             if !masky {
                 let srcs = if i.enc == Enc::Sop1 { vec![ssrc0(i)] } else { vec![ssrc0(i), ssrc1(i)] };
                 for c in srcs {
-                    if c < 128 && c != 125 && mask(c) && !a.mixed.contains(&c) {
+                    // A register last set to a constant (`s_mov_b64 s, 0`, nearest writer in
+                    // program order) is the same value whatever the grouping: data, which the
+                    // check then proves (a wrong guess fails it, never lifts wrong).
+                    let constant = c < 104 && const_set(code, *k, c);
+                    if c < 128 && c != 125 && mask(c) && !a.mixed.contains(&c) && !constant {
                         mask_data.insert((*k, c));
                     }
                 }
@@ -715,6 +741,40 @@ fn transfer(a: &mut Abs, i: &Inst, k: usize, w64: bool) -> Result<Option<Option<
                 a.scc = Some(new);
                 return Ok(set_exec(a, new));
             }
+            if split64(i, w64) {
+                // Wave32, a 64-bit move or bitwise op: two independent words; a word whose
+                // sources are masks (or constants) is that mask op, one of data stays data.
+                let word = |a: &Abs, c: u32, k: u32| -> Option<B> {
+                    match c {
+                        128 => Some(B::Zero),
+                        193 => Some(B::One),
+                        c if c < 104 => a.get(c + k),
+                        _ => None,
+                    }
+                };
+                a.renew(kk);
+                for k in 0..2 {
+                    let (x, y) = (word(a, ssrc0(i), k), word(a, ssrc1(i), k));
+                    let data = |c: u32| word(a, c, k).is_none();
+                    let r = match base {
+                        "mov" => x,
+                        "not" => x.map(B::not),
+                        _ if data(ssrc0(i)) || data(ssrc1(i)) => None,
+                        _ => op2(base, x.unwrap_or(B::Top), y.unwrap_or(B::Top)).or(Some(B::Var(kk, false))),
+                    };
+                    match r {
+                        Some(r) => {
+                            a.bits.insert(d + k, if r == B::Top { B::Var(kk, false) } else { r });
+                        }
+                        None => wr_data(a, d + k, 1),
+                    }
+                }
+                // scc (when written) is whether the whole 64 bits are nonzero: data.
+                if base != "mov" {
+                    a.scc = None;
+                }
+                return Ok(None);
+            }
             let result: Option<B> = if !is_mask_op {
                 None
             } else if base == "mov" {
@@ -774,6 +834,30 @@ fn transfer(a: &mut Abs, i: &Inst, k: usize, w64: bool) -> Result<Option<Option<
         }
         _ => Ok(None),
     }
+}
+
+/// Whether the nearest instruction before k (in program order) that writes s`r` moves a constant
+/// into it (an inline constant or literal; S_MOV or S_MOVK).
+fn const_set(code: &[Inst], k: usize, r: u32) -> bool {
+    (0..k).rev().find(|&j| may_write(&code[j]).contains(&r)).is_some_and(|j| {
+        let i = &code[j];
+        let n = name(i);
+        n == "s_movk_i32" || (n == "s_mov_b32" || n == "s_mov_b64") && matches!(ssrc0(i), 128..=208 | 240..=248 | 255)
+    })
+}
+
+/// A 64-bit move or bitwise op in a wave32 program on a register pair (not exec): two
+/// independent 32-bit words, each a mask or data.
+pub(crate) fn split64(i: &Inst, w64: bool) -> bool {
+    if w64 || !wide(i) || !matches!(i.enc, Enc::Sop1 | Enc::Sop2) || writes_exec(i) || sdst(i).is_none_or(|d| d >= 104) {
+        return false;
+    }
+    let n = name(i);
+    let base = n.trim_start_matches("s_").rsplit_once('_').map(|x| x.0).unwrap_or("");
+    if i.enc == Enc::Sop1 {
+        return matches!(base, "mov" | "not");
+    }
+    matches!(base, "and" | "or" | "xor" | "andn2" | "orn2" | "nand" | "nor" | "xnor")
 }
 
 /// Exec takes the value `new`: known activity, or a split.

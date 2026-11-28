@@ -13,10 +13,18 @@ pub(super) fn uniform_inputs(c: &Ctx, i: &Inst) -> bool {
     crate::structure::regs::regs(i).0.iter().all(|&r| match r {
         106 | 107 | 126 | 127 | 253 => false,
         // A lane mask held per thread (tree mode's m{r}).
-        r if c.masks.contains(&r) || r > 0 && c.masks.contains(&(r - 1)) => false,
+        r if c.masks.contains(&r) || r > 0 && c.masks.contains(&(r - 1)) && !(c.tree && !c.w64) => false,
         r if r >= 256 => c.uni.contains(&(r - 256)),
         _ => true,
     })
+}
+
+/// A buffer or image load whose address is uniform (scalar registers, constants, VGPRs known
+/// uniform), run in every thread present: every thread reads the same memory, so the value is
+/// uniform (the console compiler then reads it with v_readfirstlane_b32, a copy here).
+pub(super) fn uniform_load(c: &Ctx, i: &Inst) -> bool {
+    let name = i.name().unwrap_or("");
+    matches!(i.enc, Enc::Mubuf | Enc::Mtbuf | Enc::Mimg) && name.contains("load") && !name.contains("atomic") && uniform_inputs(c, i)
 }
 
 /// Record which VGPRs `i` wrote as uniform (`u`) or not.
@@ -59,8 +67,8 @@ pub(super) struct Snap {
 pub(super) fn merge(c: &mut Ctx, states: &[Snap]) {
     let mut m = states[0].clone();
     let mut poison = BTreeSet::new();
-    // A lane mask is a register pair (wave64): its high half goes with it; a descriptor dword
-    // is one register.
+    // A lane mask is a register pair in wave64: its high half goes with it; a descriptor dword
+    // is one register (lane G, 154dc06).
     let pairs: BTreeSet<u32> = states.iter().flat_map(|x| x.masks.iter().copied()).collect();
     for x in &states[1..] {
         for (k, v) in m.sym.clone() {
@@ -91,7 +99,8 @@ pub(super) fn merge(c: &mut Ctx, states: &[Snap]) {
     restore(c, &m);
     for r in poison {
         c.written_s.remove(&r);
-        if pairs.contains(&r) {
+        // A wave64 mask's high half goes with it; a wave32 mask is one register.
+        if pairs.contains(&r) && !(c.tree && !c.w64) {
             c.written_s.remove(&(r + 1));
         }
     }
@@ -271,15 +280,17 @@ pub(super) fn tree_body(c: &mut Ctx, code: &[Inst], stage: u32, weights_ok: bool
             conds.entry(k.at).or_default().insert(k.reg);
         }
         Node::If { test: Test::Wave(k), .. } => {
-            // Lane G's mesh path reads the register's copy (mesh::wave).
-            if stage == NGG {
-                conds.entry(k.at).or_default().insert(k.reg);
-            }
+            // The register's copy where it was made (lane G's mesh::wave and lane H's compute
+            // hooks read it).
+            conds.entry(k.at).or_default().insert(k.reg);
             wave = true;
         }
         _ => {}
     });
-    if !st.mask_data.is_empty() && stage != NGG {
+    // A lane mask read as data is the console wave's mask (check.rs substitutes it). Compute:
+    // lane H's ballot over the threads present (compute::mask_count; the rest refused at the
+    // instruction). Graphics: the card's grouping is not the console's, so refused by name.
+    if !st.mask_data.is_empty() && stage != NGG && stage != COMPUTE {
         return refuse("a lane mask read as data (a ballot, not lifted yet)");
     }
     if stage == NGG {
@@ -332,14 +343,14 @@ pub(super) fn tree_body(c: &mut Ctx, code: &[Inst], stage: u32, weights_ok: bool
 /// Emit nodes; Ok(true) when control falls off the end.
 pub(super) fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], frames: &mut Vec<Frame>, stage: u32, weights_ok: bool, conds: &BTreeMap<usize, BTreeSet<u32>>) -> Result<bool, String> {
     use crate::structure::{ops, Node, Test};
-    fn lane_jump(ns: &[Node], under: bool) -> bool {
+    fn lane_jump(ns: &[Node], under: bool, never_skip: bool) -> bool {
         ns.iter().any(|n| match n {
             Node::Break(_) | Node::Continue(_) => under,
             Node::If { test, then, els } => {
-                let u = under || !matches!(test, Test::Uniform(_));
-                lane_jump(then, u) || lane_jump(els, u)
+                let u = under || !matches!(test, Test::Uniform(_)) && !(never_skip && matches!(test, Test::Wave(_)));
+                lane_jump(then, u, never_skip) || lane_jump(els, u, never_skip)
             }
-            Node::Block(b) | Node::Loop(b) => lane_jump(b, under),
+            Node::Block(b) | Node::Loop(b) => lane_jump(b, under, never_skip),
             _ => false,
         })
     }
@@ -347,7 +358,7 @@ pub(super) fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], 
         // After a node that leaves this frame (or an outer one) under a lane test, the rest of
         // the frame's body runs on fewer threads.
         if let Some(f) = frames.last_mut() {
-            if !f.diverged && lane_jump(std::slice::from_ref(n), false) {
+            if !f.diverged && lane_jump(std::slice::from_ref(n), false, c.never_skip) {
                 f.diverged = true;
                 c.lane_depth += 1;
             }
@@ -430,7 +441,8 @@ pub(super) fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], 
                 // the then arm makes a descriptor is still the entry's data in the else arm).
                 let w0 = c.written_s.clone();
                 c.depth += 1;
-                let lane = !matches!(test, Test::Uniform(_));
+                // A wave test proven never to skip is `if (true)`: every thread takes it together.
+                let lane = !matches!(test, Test::Uniform(_)) && !(c.never_skip && matches!(test, Test::Wave(_)));
                 c.lane_depth += lane as u32;
                 let hk = compute::enter_if(c, test);
                 writeln!(c.body, "    if ({e}) {{").unwrap();
@@ -641,6 +653,84 @@ pub(super) fn is_mask_operand(c: &Ctx, code: u32) -> bool {
 
 /// Exec writers and operations on lane masks, per thread (RDNA 2 guide 12.3 SOP1 saveexec and
 /// wrexec forms, 12.2 SOP2 bit-wise ops, 12.4 SOPC; the structurer's per-thread model).
+/// Wave32, a 64-bit move or bitwise op on a register pair (structure::thread::split64): each
+/// 32-bit word on its own, a word of masks per thread (the console's lane bits of both words are
+/// the threads' own), a word of data as data (guide 12.2/12.3: D = S0 op S1 over 64 bits). scc,
+/// whether all 64 bits are nonzero, is then data not known per thread.
+fn split_op(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    use crate::structure::ops;
+    let name = i.name().unwrap();
+    let base = name.trim_start_matches("s_").rsplit_once('_').map(|x| x.0).unwrap_or("");
+    let d = ops::sdst(i).unwrap();
+    let srcs: Vec<u32> = if i.enc == Enc::Sop1 { vec![ops::ssrc0(i)] } else { vec![ops::ssrc0(i), ops::ssrc1(i)] };
+    for k in 0..2u32 {
+        let mask_word = |c: &Ctx, x: u32| x < 104 && is_mask_operand(c, x + k);
+        if srcs.iter().any(|&x| mask_word(c, x)) {
+            if srcs.iter().any(|&x| !mask_word(c, x) && !matches!(x, 128 | 193)) {
+                return refuse(format!("{name}: word {k} combines a lane mask with data"));
+            }
+            let mut v = Vec::new();
+            for &x in &srcs {
+                v.push(match x {
+                    128 => "false".to_string(),
+                    193 => "true".to_string(),
+                    x => mask_src(c, x + k, None)?,
+                });
+            }
+            let e = match (base, v.get(1)) {
+                ("mov", _) => v[0].clone(),
+                ("not", _) => format!("!{}", v[0]),
+                ("and", Some(b)) => format!("({} && {b})", v[0]),
+                ("or", Some(b)) => format!("({} || {b})", v[0]),
+                ("xor", Some(b)) => format!("({} != {b})", v[0]),
+                ("andn2", Some(b)) => format!("({} && !{b})", v[0]),
+                ("orn2", Some(b)) => format!("({} || !{b})", v[0]),
+                ("nand", Some(b)) => format!("!({} && {b})", v[0]),
+                ("nor", Some(b)) => format!("!({} || {b})", v[0]),
+                ("xnor", Some(b)) => format!("({} == {b})", v[0]),
+                _ => return refuse(format!("{name} on a lane mask")),
+            };
+            writeln!(c.body, "    {{ bool r_ = {e};").unwrap();
+            set_mask(c, d + k)?;
+            writeln!(c.body, "    m{} = r_; }}", d + k).unwrap();
+        } else {
+            let mut v = Vec::new();
+            for &x in &srcs {
+                v.push(match x {
+                    128 => "0u".to_string(),
+                    193 => "0xffffffffu".to_string(),
+                    x if x < 104 => c.src(x + k, None)?,
+                    x => return refuse(format!("{name}: operand {x} in a 64-bit op on a wave32 mask pair")),
+                });
+            }
+            let e = match (base, v.get(1)) {
+                ("mov", _) => v[0].clone(),
+                ("not", _) => format!("(~{})", v[0]),
+                ("and", Some(b)) => format!("({} & {b})", v[0]),
+                ("or", Some(b)) => format!("({} | {b})", v[0]),
+                ("xor", Some(b)) => format!("({} ^ {b})", v[0]),
+                ("andn2", Some(b)) => format!("({} & ~{b})", v[0]),
+                ("orn2", Some(b)) => format!("({} | ~{b})", v[0]),
+                ("nand", Some(b)) => format!("(~({} & {b}))", v[0]),
+                ("nor", Some(b)) => format!("(~({} | {b}))", v[0]),
+                ("xnor", Some(b)) => format!("(~({} ^ {b}))", v[0]),
+                _ => return refuse(format!("{name} on data")),
+            };
+            let r = d + k;
+            writeln!(c.body, "    {{ uint r_ = {e};").unwrap();
+            clobber(c, r)?;
+            c.written_s.insert(r);
+            c.max_s = c.max_s.max(r);
+            writeln!(c.body, "    s{r} = r_; }}").unwrap();
+        }
+    }
+    if base != "mov" {
+        c.scc = true;
+        c.scc_junk = true;
+    }
+    Ok(())
+}
+
 pub(super) fn mask_op(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     use crate::structure::ops;
     c.gl.mask_scc = Some(c.cur);
@@ -652,6 +742,9 @@ pub(super) fn mask_op(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     // Lane G: a 32-bit compare of a copied lane scc (one bit per thread) is not a mask op of
     // the other width.
     let scc_cmp = i.enc == Enc::Sopc && [ops::ssrc0(i), ops::ssrc1(i)].iter().any(|r| c.gl.scc_copies.contains(r));
+    if crate::structure::thread::split64(i, c.w64) {
+        return split_op(c, i);
+    }
     if w != c.w64 && !scc_cmp {
         return refuse(format!("{name}: a lane-mask op of the other wave width"));
     }
@@ -792,6 +885,7 @@ pub(super) fn tinst(c: &mut Ctx, code: &[Inst], k: usize, act: crate::structure:
     if i.enc == Enc::Sopp {
         return match name {
             "s_endpgm" | "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_setprio" | "s_waitcnt_depctr" => Ok(()),
+            "s_round_mode" => round_mode(c, i),
             "s_sendmsg" if stage == NGG => ngg_msg(c, i),
             "s_barrier" if stage == NGG => refuse("s_barrier outside the group cut"),
             "s_barrier" => compute::barrier(c),
@@ -876,7 +970,9 @@ pub(super) fn tinst(c: &mut Ctx, code: &[Inst], k: usize, act: crate::structure:
         // S_CSELECT_B64 of all-ones and zero (guide 12.2 SOP2): a mask every lane of the wave
         // gets alike from scc; in tree mode a mask register (lane G: mesh programs use it in
         // v_cndmask and mask ops).
-        || c.tree && name == "s_cselect_b64" && [ops::ssrc0(i), ops::ssrc1(i)].iter().all(|x| matches!(x, 128 | 193));
+        || c.tree && name == "s_cselect_b64" && [ops::ssrc0(i), ops::ssrc1(i)].iter().all(|x| matches!(x, 128 | 193))
+        // Wave32, a 64-bit op on a pair with a mask in either word (split_op).
+        || crate::structure::thread::split64(i, c.w64) && [ops::ssrc0(i), ops::ssrc1(i)].iter().any(|&x| x < 104 && (is_mask_operand(c, x) || is_mask_operand(c, x + 1)));
     if touches {
         return mask_op(c, i).map_err(|e| if e.starts_with("a lane-mask operation") { format!("{e} in {name}") } else { e });
     }

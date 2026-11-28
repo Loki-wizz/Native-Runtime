@@ -25,6 +25,65 @@ struct Live {
 }
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+
+/// The wire lock, taken with the taker's site recorded: a wait past 2 s logs who holds it (its
+/// site and thread), once per wait, then keeps waiting. For the card hang where threads wait on
+/// this lock and the holder is not found (lane C, gate2c).
+macro_rules! wire_lock {
+    () => {
+        WireGuard::take(concat!(file!(), ":", line!()))
+    };
+}
+
+static HOLDER: Mutex<(&'static str, u32)> = Mutex::new(("", 0));
+static LONG_WAITS: host::Counter = host::Counter::new("stream: waits of over 2 s for the wire lock");
+
+struct WireGuard(std::sync::MutexGuard<'static, Option<Live>>);
+
+impl WireGuard {
+    fn take(site: &'static str) -> WireGuard {
+        let start = std::time::Instant::now();
+        let mut told = false;
+        let g = loop {
+            match LIVE.try_lock() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) if told => break LIVE.lock().unwrap_or_else(|e| e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if start.elapsed() > std::time::Duration::from_secs(2) {
+                        told = true;
+                        LONG_WAITS.hit();
+                        let (h, t) = *HOLDER.lock().unwrap_or_else(|e| e.into_inner());
+                        let me = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+                        host::log!("stream: the wire lock waited 2 s at {site} (thread {me}); held from {h} by thread {t}{}", if t == me { ": the same thread (a re-entry)" } else { "" });
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        };
+        *HOLDER.lock().unwrap_or_else(|e| e.into_inner()) = (site, unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
+        WireGuard(g)
+    }
+}
+
+impl Drop for WireGuard {
+    fn drop(&mut self) {
+        *HOLDER.lock().unwrap_or_else(|e| e.into_inner()) = ("", 0);
+    }
+}
+
+impl std::ops::Deref for WireGuard {
+    type Target = Option<Live>;
+    fn deref(&self) -> &Option<Live> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for WireGuard {
+    fn deref_mut(&mut self) -> &mut Option<Live> {
+        &mut self.0
+    }
+}
 static START: Once = Once::new();
 
 static NO_CARD: host::Counter = host::Counter::new("stream: card sends before the device (dropped)");
@@ -119,7 +178,7 @@ fn live(g: &mut Option<Live>) -> Option<&mut Live> {
 }
 
 fn on_pool(e: &mem::PoolEvent) {
-    let mut g = LIVE.lock().unwrap();
+    let mut g = wire_lock!();
     let Some(l) = live(&mut g) else { return };
     let view = |v: mem::PoolView| match v {
         mem::PoolView::Cpu => View::Cpu,
@@ -143,7 +202,7 @@ fn at(gpu: u64) -> *const u8 {
 fn on_gpu_use(u: gfx::GpuUse) {
     match u {
         gfx::GpuUse::Buffer { va, len } => {
-            let mut g = LIVE.lock().unwrap();
+            let mut g = wire_lock!();
             let Some(l) = live(&mut g) else { return };
             let next = &mut l.next_id;
             let id = *l.ids.entry((va, len, false)).or_insert_with(|| {
@@ -157,7 +216,7 @@ fn on_gpu_use(u: gfx::GpuUse) {
             report(l);
         }
         gfx::GpuUse::Texture { va, desc } => {
-            let mut g = LIVE.lock().unwrap();
+            let mut g = wire_lock!();
             let Some(l) = live(&mut g) else { return };
             describe_texture(l, va, desc);
         }
@@ -222,7 +281,7 @@ pub fn console_size(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DES
 /// then put on the copy queue under the lock.
 fn convert(range: u64, gpu: u64, len: u64, ticket: u64) {
     let (mut job, pages): (Job, Vec<u32>) = {
-        let mut g = LIVE.lock().unwrap();
+        let mut g = wire_lock!();
         let Some(l) = live(&mut g) else { return };
         if !l.pool.complete(gpu, len) {
             return;
@@ -236,7 +295,7 @@ fn convert(range: u64, gpu: u64, len: u64, ticket: u64) {
         return;
     };
     job.fill(&src);
-    let mut g = LIVE.lock().unwrap();
+    let mut g = wire_lock!();
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
         c.finish(job);
     }
@@ -246,7 +305,7 @@ fn convert(range: u64, gpu: u64, len: u64, ticket: u64) {
 /// copied in through mem's own view of the page without it, the copy recorded under it.
 fn convert_page(tile: u32, gen: u64, page: u32, lo: u64, hi: u64) {
     let job = {
-        let mut g = LIVE.lock().unwrap();
+        let mut g = wire_lock!();
         live(&mut g).and_then(|l| l.card.as_mut()).and_then(|c| c.begin_page(tile, gen, lo, hi))
     };
     let Some(mut job) = job else { return };
@@ -256,7 +315,7 @@ fn convert_page(tile: u32, gen: u64, page: u32, lo: u64, hi: u64) {
     };
     // SAFETY: mem's view of the whole 64 KiB page; `hi` is at most the page's end.
     job.fill(unsafe { std::slice::from_raw_parts(at.add(lo as usize), (hi - lo) as usize) });
-    let mut g = LIVE.lock().unwrap();
+    let mut g = wire_lock!();
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
         c.finish_page(job);
     }
@@ -300,7 +359,7 @@ static XG_UNMATCHED: host::Counter = host::Counter::new("xg: copies into an addr
 /// `src` holds every row of that level at those pitches, for the length of the call.
 pub unsafe fn xg_rows(base: u64, sub: u32, src: *const u8, pitch: usize, plane: usize) -> bool {
     let job = {
-        let mut g = LIVE.lock().unwrap();
+        let mut g = wire_lock!();
         live(&mut g).and_then(|l| l.card.as_mut()).and_then(|c| c.begin_rows(base, sub))
     };
     let Some(mut job) = job else {
@@ -309,7 +368,7 @@ pub unsafe fn xg_rows(base: u64, sub: u32, src: *const u8, pitch: usize, plane: 
     };
     // SAFETY: the caller vouches for `src`.
     unsafe { job.fill_rows(src, pitch, plane) };
-    let mut g = LIVE.lock().unwrap();
+    let mut g = wire_lock!();
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
         c.finish_rows(job);
     }
@@ -320,7 +379,7 @@ pub unsafe fn xg_rows(base: u64, sub: u32, src: *const u8, pitch: usize, plane: 
 /// game writes them (the pool's processor window for an address in the GPU window, the game's
 /// own move; else the address itself), converted once a frame from now on.
 fn texture_mapped(va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) {
-    let mut g = LIVE.lock().unwrap();
+    let mut g = wire_lock!();
     let Some(l) = live(&mut g) else {
         host::stub!("stream: a texture mapped before the pool exists (not converted)");
         return;
@@ -335,7 +394,7 @@ fn texture_mapped(va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D12Res
 /// Once a frame (gfx, after a present; None: released ones dropped, nothing converted) and at a
 /// texture's unmap (its address: converted).
 fn mapped_frame(only: Option<u64>) {
-    let mut g = LIVE.lock().unwrap();
+    let mut g = wire_lock!();
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
         c.mapped_frame(only, &crate::bink::is_plane);
     }
@@ -345,7 +404,7 @@ fn mapped_frame(only: Option<u64>) {
 /// converted, the lock held only to make the uploads and record the copies.
 pub fn bink_decoded(planes: &[u64]) {
     let jobs = {
-        let mut g = LIVE.lock().unwrap();
+        let mut g = wire_lock!();
         match live(&mut g).and_then(|l| l.card.as_mut()) {
             Some(c) => c.begin_planes(planes),
             None => return,
@@ -363,7 +422,7 @@ pub fn bink_decoded(planes: &[u64]) {
             j
         })
         .collect();
-    let mut g = LIVE.lock().unwrap();
+    let mut g = wire_lock!();
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
         for j in filled {
             c.finish_whole(j);
@@ -373,7 +432,7 @@ pub fn bink_decoded(planes: &[u64]) {
 
 /// A DirectStorage completion wrote `len` bytes at `va`.
 pub fn arrived_at(va: u64, len: u64) {
-    let mut g = LIVE.lock().unwrap();
+    let mut g = wire_lock!();
     let Some(l) = live(&mut g) else { return };
     let base = if va >= l.cpu && va < l.cpu + l.window {
         l.cpu
@@ -394,7 +453,7 @@ pub fn arrived_at(va: u64, len: u64) {
 /// byte `off` of the first.
 pub fn arrived_pages(pages: &[u64], off: u64, len: u64) {
     let idx: Vec<u32> = pages.iter().filter_map(|&p| mem::pool_page(p)).collect();
-    let mut g = LIVE.lock().unwrap();
+    let mut g = wire_lock!();
     let Some(l) = live(&mut g) else { return };
     match l.card.as_mut() {
         Some(c) => l.pool.arrived(&idx, off, len, &at, c),
@@ -405,6 +464,22 @@ pub fn arrived_pages(pages: &[u64], off: u64, len: u64) {
 
 #[cfg(test)]
 mod tests {
+    /// A wait of over 2 s for the wire lock is logged with the holder's site; the waiter then
+    /// gets the lock when the holder lets go.
+    #[test]
+    fn a_long_wait_for_the_wire_lock_names_its_holder() {
+        let before = LONG_WAITS.get();
+        let held = wire_lock!();
+        let t = std::thread::spawn(|| {
+            let _g = wire_lock!();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(2300));
+        assert_eq!(HOLDER.lock().unwrap().0.split(':').next(), Some(file!()), "the holder's site is recorded");
+        drop(held);
+        t.join().unwrap();
+        assert!(LONG_WAITS.get() > before, "the long wait was counted");
+    }
+
     use super::*;
     use std::ffi::c_void;
 
@@ -446,7 +521,7 @@ mod tests {
         assert_eq!(unsafe { scatter(vas.as_ptr(), 3, p[..3].as_ptr()) }, 1);
         assert!(mem::map_pages(gpu + 3 * mem::PAGE, &p[1..3]));
         {
-            let g = LIVE.lock().unwrap();
+            let g = wire_lock!();
             let l = g.as_ref().expect("the pool came alive at the first event");
             assert_eq!((l.pool.system_pages, l.pool.graphics_pages), (1, 2));
         }
@@ -476,14 +551,14 @@ mod tests {
         assert_eq!(NO_CARD.get(), before + 1);
         // A worker reads the range through mem's own view of the pages, in a row or gathered.
         let va = (gpu + 3 * mem::PAGE + 0x100) as u64;
-        let pages = LIVE.lock().unwrap().as_ref().unwrap().pool.pages_of(va, data.len() as u64).unwrap();
+        let pages = wire_lock!().as_ref().unwrap().pool.pages_of(va, data.len() as u64).unwrap();
         assert_eq!(pages.len(), 2);
         assert!(source(&pages, va, data.len() as u64).unwrap()[..] == data[..], "the range through mem's view");
         let at: Vec<*mut u8> = pages.iter().map(|&p| mem::page_bytes(mem::pool_page_number(p).unwrap()).unwrap()).collect();
         assert!(gather(&at, 0x100, data.len()) == data, "and gathered page by page");
         // Leaving the GPU window turns the two graphics pages back into system pages.
         mem::unmap_pages(gpu + 3 * mem::PAGE, 2);
-        let g = LIVE.lock().unwrap();
+        let g = wire_lock!();
         assert_eq!((g.as_ref().unwrap().pool.system_pages, g.as_ref().unwrap().pool.graphics_pages), (3, 0));
     }
 }

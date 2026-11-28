@@ -34,6 +34,8 @@ use tree::*;
 mod stage;
 use stage::*;
 mod prelude;
+// Lane F: walk regions as ray queries.
+mod rt;
 /// Lane G: descriptor forms built in scalar registers (G13).
 mod views;
 use prelude::*;
@@ -68,6 +70,18 @@ pub struct Lifted {
     /// Some descriptor-heap index is computed (ResourceDescriptorHeap[hdN] /
     /// SamplerDescriptorHeap[hdN]).
     pub heap_by_index: bool,
+    /// The container's static samplers the program declares (as `s{reg}, space{space}`), and its
+    /// root constants (register, dwords, root parameter index; space 0): what the pipeline's root
+    /// signature must hold. The game sets root constants by parameter index, so a runtime
+    /// signature with them at another register needs that parameter moved to this register.
+    /// gfx builds a variant of the game's root signature with the missing ones (audit A8: the
+    /// game may create the pipeline with another program's root signature).
+    pub statics: Vec<crate::rootsig::Sampler>,
+    pub root_constants: Vec<(u32, u32, u32)>,
+    /// Vertex fetches at a fixed place: (input slot, byte offset in the vertex, buffer data
+    /// format). gfx picks among a container's store variants by matching them to the pipeline's
+    /// input layout (lane X D-04: legacy-vertex variants follow the input layout).
+    pub fetches: Vec<(u32, u32, u32)>,
 }
 
 /// A register-bound global: `name : register(<kind><reg>, space<space>)`.
@@ -102,6 +116,9 @@ pub struct Env {
     /// A mesh program's output limits (lane B, `ngg::emit::psv_mesh`): vertices, primitives,
     /// topology.
     pub mesh: Option<[u32; 3]>,
+    /// A pixel program's input enable word from its container's program blob (fssm.rs; bit 12
+    /// the front face, bits 8..11 the position components; D-12).
+    pub ps_ena: Option<u32>,
 }
 
 impl Env {
@@ -114,6 +131,7 @@ impl Env {
             psv_inputs: chunk(b"PSV0").and_then(|c| crate::sig::psv(c).ok()).map(|p| p.inputs),
             numthreads: chunk(b"PSV0").and_then(crate::sig::psv_numthreads),
             mesh: chunk(b"PSV0").and_then(crate::ngg::emit::psv_mesh),
+            ps_ena: crate::container::fssm(dxbc).and_then(|m| crate::fssm::stage(&m, 5)).and_then(|s| s.ps_ena),
             pos_read: chunk(b"ISG1").and_then(|c| crate::sig::elements(c).ok()).and_then(|e| e.iter().find(|x| x.system_value == 1).map(|x| x.rw_mask)),
         }
     }
@@ -124,6 +142,9 @@ impl Env {
 enum Sym {
     /// The pointer of user table T (a 32-bit address).
     Table(u32),
+    /// Lane H: user table T's pointer plus a byte offset (`s_add_u32 d, table, k`): loads through
+    /// it read the table at that offset.
+    TableAt(u32, u32),
     /// Dword k of the descriptor named by binding b.
     Desc(usize, u32),
     /// Half h (0 low, 1 high) of the 64-bit address of root descriptor parameter p.
@@ -148,6 +169,30 @@ enum Sym {
     HeapDesc(u32, u32, bool),
 }
 
+/// The register space root constants are declared in, at b{root parameter index} (gfx roots.rs
+/// moves the game's constants parameters there).
+pub const ROOT_CONSTANT_SPACE: u32 = 901;
+
+/// Static samplers: entry k of the cache-wide table (statics.tsv) sits at the shader-visible
+/// sampler heap's slot STATIC_SAMPLER_TOP - k (gfx makes that heap 2048 slots, the most a
+/// shader-visible sampler heap may have; the game asks for 128).
+pub const STATIC_SAMPLER_TOP: u32 = 2047;
+static STATIC_TABLE: std::sync::OnceLock<Vec<[u32; 10]>> = std::sync::OnceLock::new();
+
+/// A static sampler's state without its register: filter, address u v w, compare, anisotropy,
+/// border, and the bits of mip bias, min lod and max lod.
+pub fn sampler_key(s: &crate::rootsig::Sampler) -> [u32; 10] {
+    [s.filter, s.address[0], s.address[1], s.address[2], s.compare, s.anisotropy, s.border, s.mip_bias.to_bits(), s.min_lod.to_bits(), s.max_lod.to_bits()]
+}
+
+/// Set once, before lifting: the static samplers are then read from the sampler heap's table.
+/// Without it (unit tests) they stay `register(s, space)` declarations.
+pub fn set_static_samplers(t: Vec<[u32; 10]>) {
+    let _ = STATIC_TABLE.set(t);
+}
+pub fn static_samplers() -> Option<&'static Vec<[u32; 10]>> {
+    STATIC_TABLE.get()
+}
 pub const DXC_ARGS: &[&str] = &["-Gis", "-denorm", "ftz", "-HV", "2021", "-O3"];
 /// The reference check's arguments on WARP: the same program, with the exact fused multiply-add
 /// (WARP does not fuse FMad; the card does, see the prelude's fmaf).
@@ -263,6 +308,12 @@ struct Ctx {
     snapped: BTreeSet<usize>,
     /// Lane H's state (compute.rs).
     h: compute::State,
+    /// f16 results round toward zero (s_round_mode), else to nearest even.
+    f16_rtz: bool,
+    /// Static samplers and root constants the program declares (Lifted::statics, root_constants).
+    used_statics: Vec<crate::rootsig::Sampler>,
+    used_rc: Vec<(u32, u32, u32)>,
+    fetches: Vec<(u32, u32, u32)>,
 }
 
 /// A scalar register is about to take a number: it stops being a symbol or a known constant.
@@ -274,7 +325,9 @@ fn clobber(c: &mut Ctx, r: u32) -> Result<(), String> {
     c.sym.remove(&r);
     c.konst.remove(&r);
     c.masks.remove(&r);
-    if r > 0 {
+    // A wave64 mask pair starting one below holds r too; a wave32 mask is one register (tree
+    // mode knows the size).
+    if r > 0 && !(c.tree && !c.w64) {
         c.masks.remove(&(r - 1));
     }
     Ok(())
@@ -288,9 +341,10 @@ fn set_sym(c: &mut Ctx, r: u32, x: Sym) -> Result<(), String> {
     c.sym.insert(r, x);
     c.written_s.remove(&r);
     c.konst.remove(&r);
-    // A lane mask held in this register (or the pair it starts) is gone (lane G).
+    // A lane mask held in this register (or the wave64 pair it ends) is gone (lane G); a wave32
+    // mask is one register (tree mode knows the size).
     c.masks.remove(&r);
-    if r > 0 {
+    if r > 0 && !(c.tree && !c.w64) {
         c.masks.remove(&(r - 1));
     }
     Ok(())
@@ -375,7 +429,9 @@ impl Ctx {
                 if let Some(x) = self.sym.get(&code) {
                     return refuse(format!("s{code} holds {x:?}, used as a number"));
                 }
-                if self.masks.contains(&code) || code > 0 && self.masks.contains(&(code - 1)) {
+                // The high word of a wave64 mask pair too; a wave32 mask is one register (tree
+                // mode knows the size).
+                if self.masks.contains(&code) || code > 0 && !(self.tree && !self.w64) && self.masks.contains(&(code - 1)) {
                     // Lane H: the console wave's mask, asked of the group.
                     return compute::mask_value(self, code);
                 }
@@ -391,7 +447,7 @@ impl Ctx {
             256..=511 => {
                 let v = code - 256;
                 if self.half.contains(&v) && !self.low_ok {
-                    return refuse(format!("reads v{v} with only its low half written"));
+                    return refuse(format!("reads v{v} with only its low half written (at {:#x})", self.off));
                 }
                 if self.fixed == Some(v) && !self.written_v.contains(&v) {
                     if !self.word_ok {
@@ -425,6 +481,26 @@ pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
     lift_with(key, p, &Env::default())
 }
 
+/// VICTORY_REAL_CONSTANTS=1 at conversion: constant buffers are read as real constant buffers
+/// at the game's own register (lane C binds CBVs there; the game's constants are on the 256-byte
+/// line by lane X's patch). Off: raw views plus a remainder. The cache records which
+/// (index.tsv's first line, `constants=real` / `constants=raw`), and gfx stops on a mismatch.
+pub fn real_constants() -> bool {
+    std::env::var("VICTORY_REAL_CONSTANTS").is_ok_and(|v| v == "1")
+}
+
+/// S_ROUND_MODE (guide 12.5 SOPP; MODE.FP_ROUND: bits 1:0 fp32, 3:2 fp16 and fp64; 0 nearest
+/// even, 3 toward zero): the f16 results after it round toward zero (`c.f16_rtz`). fp32 rounding
+/// other than nearest even, and toward +/- infinity, are refused by name.
+fn round_mode(c: &mut Ctx, i: &Inst) -> Result<(), String> {
+    let m = i.w[0] & 0xffff;
+    if m & 3 != 0 || !matches!(m >> 2 & 3, 0 | 3) || m >> 4 != 0 {
+        return refuse(format!("s_round_mode {m:#x} (fp32 rounding other than nearest even, or f16 toward an infinity)"));
+    }
+    c.f16_rtz = m >> 2 & 3 == 3;
+    Ok(())
+}
+
 /// Separates a refusal from the tree walk's own reason.
 pub const TREE_WHY: &str = " [tree: ";
 /// Separates the refusals of one program (the straight walk records every one it meets; the
@@ -452,7 +528,7 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
             // The tree walk's refusal for this program and this build of the crate, remembered
             // (the structurer is the slow part, and it runs again for every program it accepts).
             let tk = key.bytes().map(u32::from).chain(p.code.chunks(4).map(|w| u32::from_le_bytes([w[0], w[1], *w.get(2).unwrap_or(&0), *w.get(3).unwrap_or(&0)])))
-                .fold(0x84222325cbf29ce4u64, |h, w| (h ^ w as u64).wrapping_mul(0x100000001b3));
+                .fold(0x84222325cbf29ce4u64 ^ real_constants() as u64, |h, w| (h ^ w as u64).wrapping_mul(0x100000001b3));
             let tc = &caches()[1];
             let tree = match tc.get(tk) {
                 Some(t) => Err(t),
@@ -475,7 +551,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
         sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), views: Vec::new(), view_list: Vec::new(), vslots: BTreeSet::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
-        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: None, iid: false, bary: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), uni: BTreeSet::new(), never_skip: false, votes: BTreeSet::new(), wave_scc: BTreeSet::new(), wave_any_at: BTreeSet::new(), w64: false, cur: 0, off: 0, low_ok: false, errs: Vec::new(), dead: BTreeSet::new(), stage: p.stage, snapped: BTreeSet::new(), ngg: None, gl: Default::default(), h: Default::default() };
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: None, iid: false, bary: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), uni: BTreeSet::new(), never_skip: false, votes: BTreeSet::new(), wave_scc: BTreeSet::new(), wave_any_at: BTreeSet::new(), w64: false, cur: 0, off: 0, low_ok: false, errs: Vec::new(), dead: BTreeSet::new(), stage: p.stage, snapped: BTreeSet::new(), f16_rtz: false, used_statics: Vec::new(), used_rc: Vec::new(), fetches: Vec::new(), ngg: None, gl: Default::default(), h: Default::default() };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
@@ -525,8 +601,19 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
             }
         }
         // Root constants arrive in user registers: dword j of root constant bR in base + off + j.
+        // Every root constants parameter arrives, layout record or not: the program's own blob
+        // (fssm.rs, root row kind 0) puts b500's four dwords at the same first register in
+        // programs whose layout has no 0x41 record for it.
+        let mut consts = lay.constants.clone();
+        for (k, x) in rs.params.iter().enumerate() {
+            if let Param::Constants { reg, .. } = x {
+                if !consts.iter().any(|&(_, i)| i as usize == k) {
+                    consts.push((*reg, k as u32));
+                }
+            }
+        }
         if let Some(base) = layout::table_base(p.stage) {
-            for &(reg, idx) in &lay.constants {
+            for &(reg, idx) in &consts {
                 let Some(&Param::Constants { reg: r0, num }) = rs.params.get(idx as usize) else {
                     return refuse(format!("root constants b{reg}: parameter {idx} is not root constants"));
                 };
@@ -534,14 +621,19 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
                     return refuse(format!("root constants b{reg}: parameter {idx} is b{r0}"));
                 }
                 let off = first(idx as usize);
-                let names: Vec<String> = (0..num).map(|j| format!("rc{reg}_{j}")).collect();
-                c.decls.push(format!("cbuffer rc{reg} : register(b{reg}, space0) {{ uint {}; }};", names.join(", ")));
+                // By parameter index, the game's own key for root constants (it sets them with
+                // SetGraphicsRoot32BitConstants(index)): gfx rewrites each game constants
+                // parameter k to b{k} in ROOT_CONSTANT_SPACE (lanes H and C), so the register the
+                // program's own root signature names (which differs from the pipeline's) is unused.
+                let names: Vec<String> = (0..num).map(|j| format!("rc{idx}_{j}")).collect();
+                c.decls.push(format!("cbuffer rc{idx} : register(b{idx}, space{ROOT_CONSTANT_SPACE}) {{ uint {}; }};", names.join(", ")));
+                c.used_rc.push((reg, num, idx));
                 for j in 0..num {
                     let r = base + off + j;
                     c.sym.remove(&r);
                     c.written_s.insert(r);
                     c.max_s = c.max_s.max(r);
-                    writeln!(c.body, "    s{r} = rc{reg}_{j};").unwrap();
+                    writeln!(c.body, "    s{r} = rc{idx}_{j};").unwrap();
                 }
             }
         }
@@ -549,7 +641,9 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     // persp_center in v0/v1 is the first block when the container's pixel inputs are only
     // linear or constant: no sample or centroid block comes before it. SV_Position (PSV kind
     // 3) is allowed: the position blocks come after every interpolation block.
-    let weights_ok = env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().all(|x| (x.kind == 0 && matches!(x.interpolation, 1 | 2)) || x.kind == 3));
+    // SV_ClipDistance read by a pixel program (PSV kind 6) is an interpolated attribute like any
+    // other; SV_IsFrontFace (13) is a block after the position ones (stage.rs).
+    let weights_ok = env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().all(|x| (matches!(x.kind, 0 | 6) && matches!(x.interpolation, 1 | 2)) || matches!(x.kind, 3 | 13)));
     // The stage's launch state: what its entry registers hold (one function per stage).
     let numthreads = match p.stage {
         PIXEL => { pixel_prologue(&mut c, env, &code, weights_ok)?; None }
@@ -613,6 +707,11 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
                     c.cond.push(t);
                 }
                 "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_setprio" | "s_waitcnt_depctr" => {}
+                "s_round_mode" => {
+                    if let Err(e) = round_mode(&mut c, i) {
+                        c.refused(i, e);
+                    }
+                }
                 "s_barrier" => {
                     if let Err(e) = compute::barrier(&mut c) {
                         c.refused(i, e);
@@ -690,6 +789,18 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
             c.outs.push((format!("nointerpolation float4 pf{n} : ATTRFLAT{n};"), format!("pf{n}")));
         }
     }
+    // Screen-door fade (list slot 142; lane C's root constants at b3): the game's per-quad sample
+    // mask, 16 bits a pixel, pixel (x & 1, y & 1) at bit 16 * ((y & 1) * 2 + (x & 1)) (AMD's
+    // PA_SC_AA_MASK layout), written as the pixel's coverage. All ones (lane C's default) is no
+    // fade. VICTORY_FADE_MASK=0: not declared (a root signature without the parameter).
+    let fade = p.stage == PIXEL && c.ngg.is_none() && std::env::var("VICTORY_FADE_MASK").map_or(true, |v| v != "0");
+    let ins = if fade {
+        writeln!(h, "cbuffer lane_c_fade : register(b3, space{LANE_C_SPACE}) {{ uint2 fade_; }};").unwrap();
+        let pos = if ins.starts_with("In ") { String::new() } else { format!("{}float4 fpos_ : SV_Position", if ins.is_empty() { "" } else { ", " }) };
+        format!("{ins}{pos}{}out uint cov_ : SV_Coverage", if ins.is_empty() && pos.is_empty() { "" } else { ", " })
+    } else {
+        ins
+    };
     // A pixel program with no colour export (null export only) declares no colour output.
     let void = c.outs.is_empty();
     // Lane H: groupshared memory and helpers (typed image access serves every stage).
@@ -731,6 +842,10 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     }
     if c.pos_used {
         writeln!(h, "    uint pos_fixed_ = (uint(i.pos_.x) & 0xffffu) | (uint(i.pos_.y) << 16);").unwrap();
+    }
+    if fade {
+        let q = if ins.starts_with("In ") { "i.pos_" } else { "fpos_" };
+        writeln!(h, "    cov_ = (((uint({q}.y) & 1u) != 0u ? fade_.y : fade_.x) >> ((uint({q}.x) & 1u) * 16u)) & 0xffffu;").unwrap();
     }
     h.push_str(&c.pre);
     if c.tree {
@@ -790,11 +905,15 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
         views: c.view_list.clone(),
         vertex_slots: c.vslots.iter().copied().collect(),
         heap_by_index: c.nheap > 0,
+        statics: c.used_statics.clone(),
+        root_constants: c.used_rc.clone(),
+        fetches: c.fetches.clone(),
     })
 }
 
 /// One instruction other than a scalar branch or stop (SOPP), as either walk runs it.
 fn step(c: &mut Ctx, i: &Inst, stage: u32, weights_ok: bool) -> Result<(), String> {
+    let uni_load = uniform_load(c, i);
     let name = i.name().unwrap();
     match i.enc {
         Enc::Smem => smem(c, i)?,
@@ -823,8 +942,9 @@ fn step(c: &mut Ctx, i: &Inst, stage: u32, weights_ok: bool) -> Result<(), Strin
         Enc::Vop3p if name.starts_with("v_fma_mix") => fma_mix(c, i)?,
         Enc::Vop3p => compute::vop3p(c, i)?,
     }
-    // Any other vector write (loads, interpolation, compares into VGPRs): not known uniform.
-    uniform_after(c, i, false);
+    // Any other vector write (interpolation, compares into VGPRs, loads from per-thread
+    // addresses): not known uniform.
+    uniform_after(c, i, uni_load);
     Ok(())
 }
 
@@ -856,7 +976,7 @@ mod tests {
         // Null export only: no colour output is declared.
         let n = prog(PIXEL, &[0xf800_0890, 0x8080_8080, 0xbf81_0000, isa::S_CODE_END]);
         let ln = lift("t", &n).unwrap();
-        assert!(ln.hlsl.contains("void main()") && !ln.hlsl.contains("SV_Target"), "{}", ln.hlsl);
+        assert!(ln.hlsl.contains("void main(float4 fpos_ : SV_Position, out uint cov_ : SV_Coverage)") && !ln.hlsl.contains("SV_Target"), "{}", ln.hlsl);
         d.compile(&ln.hlsl, ln.profile, DXC_ARGS).unwrap();
         // v_mov_b32 v0, v5 reads v5 before any write.
         let q = prog(PIXEL, &[0x7e00_0305, 0xbf81_0000, isa::S_CODE_END]);
@@ -1238,6 +1358,19 @@ mod tests {
         crate::dxc::Dxc::new().unwrap().compile(&l.hlsl, l.profile, DXC_ARGS).unwrap();
     }
 
+    // v_mov_b32 v1, 1.0 ; v_mov_b32_sdwa v8, v1 (dst_sel WORD_0, dst_unused PRESERVE: v8 was
+    // never written, so only its low half is defined) ; v_cvt_f32_f16 v2, v8 (low half: fine) ;
+    // exp mrt0 v2 ; s_endpgm. A full read of v8 instead is refused.
+    #[test]
+    fn sdwa_word0_kept_into_an_unwritten_register() {
+        let p = prog(PIXEL, &[0x7e02_02f2, 0x7e10_02f9, 0x0006_1401, 0x7e04_1708, 0xf800_0801, 0x8080_8002, 0xbf81_0000, isa::S_CODE_END]);
+        let l = lift("t", &p).unwrap();
+        assert!(l.hlsl.contains("v8 = ((("), "{}", l.hlsl);
+        crate::dxc::Dxc::new().unwrap().compile(&l.hlsl, l.profile, DXC_ARGS).unwrap();
+        let q = prog(PIXEL, &[0x7e02_02f2, 0x7e10_02f9, 0x0006_1401, 0xf800_0801, 0x8080_8008, 0xbf81_0000, isa::S_CODE_END]);
+        assert!(lift("t", &q).err().unwrap().contains("reads v8 with only its low half written"));
+    }
+
     // Pixel quad_perm: v_mov_b32 v1, 1.0 ; v_subrev_f32 v2, v1 (DPP quad_perm 0x55: every lane
     // reads quad lane 1), v1 ; exp mrt0 v2 ; s_endpgm. The quad read, compiled by DXC.
     #[test]
@@ -1245,6 +1378,16 @@ mod tests {
         let p = prog(PIXEL, &[0x7e02_02f2, 0x0a04_02fa, 0xff00_5501, 0xf800_0801, 0x8080_8002, 0xbf81_0000, isa::S_CODE_END]);
         let l = lift("t", &p).unwrap();
         assert!(l.hlsl.contains("QuadReadLaneAt(v1, 1u)"), "{}", l.hlsl);
+        crate::dxc::Dxc::new().unwrap().compile(&l.hlsl, l.profile, DXC_ARGS).unwrap();
+    }
+
+    // v_mov v1, 0xffff ; v_mov v2, 1 ; v_cmp_le_i16 vcc, v1, v2 (-1 <= 1 as i16) ;
+    // v_mov v4, 1.0 ; v_cndmask v3, 0, v4, vcc ; exp mrt0 v3 ; s_endpgm.
+    #[test]
+    fn i16_compare_reads_signed_low_halves() {
+        let p = prog(PIXEL, &[0x7e02_02ff, 0x0000_ffff, 0x7e04_0281, 0x7d16_0501, 0x7e08_02f2, 0x0206_0880, 0xf800_0801, 0x8080_8003, 0xbf81_0000, isa::S_CODE_END]);
+        let l = lift("t", &p).unwrap();
+        assert!(l.hlsl.contains("asint(asuint(asint(v1 << 16u) >> 16)) <= asint(asuint(asint(v2 << 16u) >> 16))"), "{}", l.hlsl);
         crate::dxc::Dxc::new().unwrap().compile(&l.hlsl, l.profile, DXC_ARGS).unwrap();
     }
 
