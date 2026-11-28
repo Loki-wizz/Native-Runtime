@@ -78,6 +78,11 @@ unsafe extern "system" fn stall_watch(_: *mut c_void) -> u32 {
         }
         log!("STALL no present for 30 s after present {p}: every thread's stack follows");
         let (snap, me) = (CreateToolhelp32Snapshot(4, 0), GetCurrentThreadId());
+        if snap == 0 || snap == -1 {
+            log!("STALL the thread list could not be taken (the system is short of memory?)");
+            crate::stop_counts();
+            continue;
+        }
         let mut e = ThreadEntry { size: 28, usage: 0, tid: 0, pid: 0, pri: 0, delta: 0, flags: 0 };
         let mut more = Thread32First(snap, &mut e);
         while more != 0 {
