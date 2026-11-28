@@ -122,15 +122,10 @@ pub(crate) unsafe extern "system" fn handle_open(_this: usize, out: *mut usize) 
 }
 pub(crate) unsafe extern "system" fn handle_close(_this: usize, _h: usize) {}
 
-static URIS: host::Counter = host::Counter::new("sys: XLaunchUri (answered: logged, not opened)");
-// 1b339674 slot 3: XLaunchUri(user, URI text) (exe: X-669; the game passes its copy of the text,
-// and a failure stops it, its error path does not return). Logged and answered done; nothing is
-// opened, since the console's URIs (its store and help pages) have no PC target.
-pub(crate) unsafe extern "system" fn launch_uri(_this: usize, _user: usize, uri: *const i8) -> i32 {
-    URIS.hit();
-    let t = if uri.is_null() { String::new() } else { std::ffi::CStr::from_ptr(uri).to_string_lossy().into_owned() };
-    host::log!("sys: XLaunchUri {t}: not opened");
-    S_OK
+// 1b339674 slot 3 (user handle, out handle): a failure stops the game (its error path does not
+// return); a handle of ours (exe: read by lane B, to be validated (B-11)).
+pub(crate) unsafe extern "system" fn user_handle(_this: usize, _user: usize, out: *mut usize) -> i32 {
+    put(out, &DEFERRAL as *const u8 as usize)
 }
 
 /// XSystemAnalyticsInfo: OS version, hosting OS version (each four u16: major, minor, build,
@@ -167,24 +162,16 @@ pub(crate) unsafe extern "system" fn capture_status(_this: usize, _user: usize, 
 }
 
 const E_NOT_SUPPORTED: i32 = 0x8007_0032u32 as i32;
-// eaf669df slots 7, 8, 17, 18, 19: XGameUI's player profile card (7 begin, 8 result) and text
-// entry (17 begin, 18 result size, 19 result) (exe: X-669). Not offered: the begins fail and the
-// game logs and drops the task, and asks for no result after a failed begin.
-pub(crate) unsafe extern "system" fn game_ui_unsupported(_this: usize) -> i32 {
+// eaf669df slots 7, 8, 17, 18, 19: the console's package service, which a PC install has none of.
+// The begins (7, 17) fail and the game takes its own logged failure path; their results are then
+// never asked for (exe: read by lane B, to be validated (B-11)).
+pub(crate) unsafe extern "system" fn package_service(_this: usize) -> i32 {
     E_NOT_SUPPORTED
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// XLaunchUri leaves the game's text as it is (X-669) and answers done.
-    #[test]
-    fn a_uri_launch_is_answered_done_and_its_text_kept() {
-        let uri = *b"ms-windows-store://pdp ";
-        unsafe { assert_eq!(launch_uri(0, 1, uri.as_ptr().cast()), S_OK) };
-        assert_eq!(&uri, b"ms-windows-store://pdp ");
-    }
 
     #[test]
     fn small_answers() {

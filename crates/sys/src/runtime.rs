@@ -281,16 +281,16 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
         // Persistent local storage (exe: forwarders read; slot 4 (size, buffer, used) and the
         // game falls back to G:\settings when it is empty: GetPath).
         "41a4e10c-5a7e-41d9-8c37-37bde62a07d6" => v.extend([(4, storage_path as *const () as usize), (5, n::space_info as *const () as usize)]),
-        // The runtime's feature query, game events (exe: read by lane B, to be validated (B-11));
-        // XLaunchUri and the screen-timeout deferral pair (X-669).
+        // The runtime's feature query, game events, the accessibility handle pair (exe: read by
+        // lane B, to be validated (B-11)).
         "8836fe87-edb9-4fe3-8dad-05f0d2cd5b40" => v.extend([(3, n::feature_available as *const () as usize)]),
         "bbfbdcc7-bfe7-409b-a5ca-edf054960b4d" => v.extend([(3, n::game_event as *const () as usize)]),
-        "1b339674-328d-4283-a200-3171f18d3639" => v.extend([(3, n::launch_uri as *const () as usize), (4, n::handle_open as *const () as usize), (5, n::handle_close as *const () as usize)]),
-        // XSystemGetAnalyticsInfo, XAppCapture's screenshot (B-11), XGameUI's profile card and text
-        // entry (X-669).
+        "1b339674-328d-4283-a200-3171f18d3639" => v.extend([(3, n::user_handle as *const () as usize), (4, n::handle_open as *const () as usize), (5, n::handle_close as *const () as usize)]),
+        // XSystemGetAnalyticsInfo, XAppCapture's status, the package service (exe: read by lane B, to
+        // be validated (B-11)).
         "b884675d-b738-4a9c-815d-9a9a1e0c6c9b" => v.extend([(3, n::analytics_info as *const () as usize)]),
         "22e672d7-b4e3-406c-bd50-8f0d25236f9e" => v.extend([(5, n::capture_status as *const () as usize)]),
-        "eaf669df-5542-4590-99a3-8dc061f837cc" => v.extend([7, 8, 17, 18, 19].map(|k| (k, n::game_ui_unsupported as *const () as usize))),
+        "eaf669df-5542-4590-99a3-8dc061f837cc" => v.extend([7, 8, 17, 18, 19].map(|k| (k, n::package_service as *const () as usize))),
         // XDisplay (exe: forwarders read; slot 4 (preference, 12-byte info) -> result, and on
         // result 1 the game copies the info and turns HDR on: TryEnableHdrMode).
         "35f07670-706e-4bfb-9476-090798c5ebf3" => v.extend([(4, hdr_mode as *const () as usize)]),
