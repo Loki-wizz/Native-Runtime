@@ -13,3 +13,5 @@ windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Di
 windows = { workspace = true, features = ["Win32_System_Threading", "Win32_Security"] }
 # The compute compare fills the facts table with gfx's own builders.
 gfx.workspace = true
+# The engine compare translates with the conversion engine itself.
+xlate = { path = "../xlate", features = ["host"] }
