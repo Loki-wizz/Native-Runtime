@@ -146,6 +146,29 @@ impl Views {
             Err(other) => other - 1,
         }
     }
+    /// A host slot of its own holding a null view, for what the engine's slot table maps no game
+    /// slot to (engine.rs).
+    pub(crate) fn null_slot(&self, dev: &ID3D12Device) -> u32 {
+        let n = self.next.fetch_add(1, Relaxed);
+        let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+        };
+        for base in [self.host_cpu, self.mirror_cpu] {
+            unsafe { dev.CreateShaderResourceView(None, Some(&d), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + n as usize * self.incr }) };
+        }
+        n
+    }
+    /// The game slot index of a game address in the table.
+    pub(crate) fn game_slot(&self, game: usize) -> Option<usize> {
+        self.slot_of(game)
+    }
+    /// The game table's base address (a view table's user-data value is its offset from here).
+    pub(crate) fn base(&self) -> usize {
+        self.base
+    }
     /// The mirror (CPU-only) handle for a game CPU address in the table: where views are written.
     pub(crate) fn host_cpu(&self, game: usize) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         self.slot_of(game).map(|s| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + self.host_slot(s) as usize * self.incr })
@@ -165,6 +188,7 @@ impl Views {
         if let Some(s) = self.slot_of(game) {
             let hs = self.host_slot(s);
             self.mark(hs);
+            crate::engine::slot_mapped(s, hs);
             let h = hs as usize * self.incr;
             let (to, from) = (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + h }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + h });
             unsafe { dev.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
@@ -311,6 +335,9 @@ static SIDE: std::sync::Mutex<std::collections::BTreeMap<usize, (u32, [u32; FACT
 
 /// Set the facts of the view at game address `game`.
 pub(crate) fn set_facts(game: usize, f: [u32; FACT_WORDS]) {
+    if let Some(s) = get().and_then(|v| v.slot_of(game)) {
+        crate::engine::slot_facts(s, &f);
+    }
     if let (Some(v), Some(r)) = (get(), REMAINDERS.get()) {
         match v.slot_at(game) {
             Some(h) => unsafe { *(r.facts_ptr as *mut [u32; FACT_WORDS]).add(h as usize) = f },

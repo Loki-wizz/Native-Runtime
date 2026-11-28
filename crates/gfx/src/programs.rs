@@ -170,10 +170,32 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
         let (p, len) = (word(&s, off + 8) as usize, word(&s, off + 16) as usize);
         (p != 0 && len != 0).then(|| (off, stage, unsafe { std::slice::from_raw_parts(p as *const u8, len) }))
     }).collect();
-    cache_matches_constants();
-    let keys = shader::cache::pipeline_keys(&present.iter().map(|x| x.2).collect::<Vec<_>>(), &elems);
+    // VICTORY_SHADERS=engine: every stage's engine program and the engine root signature
+    // (engine.rs); the lifter's cache is not read.
+    let engine = if crate::engine::on() {
+        let every: Vec<_> = present.iter().map(|&(_, st, c)| (st, digest(c), c.len(), c)).collect();
+        match crate::engine::stream(dev, &mut s, &present, &mut keep) {
+            Ok(e) => {
+                all = every;
+                Some(e)
+            }
+            Err(why) => {
+                if MISSING_PIPELINES.hit() <= 8 {
+                    host::log!("gfx: pipeline {n}: {why}");
+                }
+                if !skip_missing() {
+                    host::stop!("gfx: a pipeline whose programs the engine does not have (diag: VICTORY_MISSING_PROGRAMS=skip)");
+                }
+                return Err(record(n, &every, Some(why)));
+            }
+        }
+    } else {
+        cache_matches_constants();
+        None
+    };
+    let keys = if engine.is_some() { vec![None::<String>; present.len()] } else { shader::cache::pipeline_keys(&present.iter().map(|x| x.2).collect::<Vec<_>>(), &elems) };
     let mut vs_key = None;
-    for (&(off, stage, c), key) in present.iter().zip(keys) {
+    for (&(off, stage, c), key) in present.iter().zip(keys).filter(|_| engine.is_none()) {
         if stage == "VS" {
             vs_key = key.clone();
         }
@@ -204,7 +226,7 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
     // three-vertex rect into a four-vertex strip.
     match crate::pcrange::stream(&mut s, &elems.iter().map(|e| e.2).collect::<Vec<_>>()) {
         Ok(false) => {}
-        Ok(true) => match vs_key.as_deref().and_then(shader::cache::rect_gs) {
+        Ok(true) => match if engine.is_some() { present.iter().find(|x| x.1 == "VS").and_then(|x| crate::engine::rect_gs(x.2)) } else { vs_key.as_deref().and_then(shader::cache::rect_gs) } {
             Some(gs) => {
                 s[0x78..0x80].copy_from_slice(&(gs.as_ptr() as u64).to_le_bytes());
                 s[0x80..0x88].copy_from_slice(&(gs.len() as u64).to_le_bytes());
@@ -231,6 +253,7 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
     match crate::errors_expected(|| crate::pipelib::graphics(&mut s, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })) {
         Ok(p) => {
             name(&p, n);
+            LAST_ENGINE.set(engine);
             Ok(p)
         }
         Err(e) => {
@@ -255,6 +278,12 @@ static RECT_NO_GS: host::Counter = host::Counter::new("gfx: rect-list pipelines 
 
 thread_local! {
     static LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The engine root signature and layout of the pipeline this thread made last (None: lifter).
+    static LAST_ENGINE: std::cell::Cell<Option<(ID3D12RootSignature, std::sync::Arc<crate::engine::Layout>)>> = const { std::cell::Cell::new(None) };
+}
+/// The engine root signature and layout of the pipeline this thread made last, once.
+pub(crate) fn take_engine() -> Option<(ID3D12RootSignature, std::sync::Arc<crate::engine::Layout>)> {
+    LAST_ENGINE.take()
 }
 /// The number of the pipeline this thread made last (its labels).
 pub(crate) fn last_number() -> u64 {
@@ -381,6 +410,12 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
     LAST.set(n);
     describe_compute(n, cs, root_key);
     let entry = [("CS", digest(cs), cs.len(), cs)];
+    // ponytail: engine runs do not make compute pipelines yet (the engine's compute root
+    // signature and list side follow the graphics ones): skipped and counted.
+    if crate::engine::on() {
+        MISSING_PIPELINES.hit();
+        return Err(record(n, &entry, Some("engine run: compute not bound yet".into())));
+    }
     let Some(dxil) = converted(cs) else {
         if !skip_missing() {
             host::log!("gfx: compute pipeline {n}: CS program not converted (container {}, {} bytes)", hex(&digest(cs)), cs.len());
