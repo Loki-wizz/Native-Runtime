@@ -290,9 +290,10 @@ fn set_sym(c: &mut Ctx, r: u32, x: Sym) -> Result<(), String> {
     c.sym.insert(r, x);
     c.written_s.remove(&r);
     c.konst.remove(&r);
-    // A lane mask held in this register (or the pair it starts) is gone (lane G).
+    // A lane mask held in this register (or the wave64 pair it ends) is gone (lane G); a wave32
+    // mask is one register (tree mode knows the size).
     c.masks.remove(&r);
-    if r > 0 {
+    if r > 0 && !(c.tree && !c.w64) {
         c.masks.remove(&(r - 1));
     }
     Ok(())
@@ -377,7 +378,9 @@ impl Ctx {
                 if let Some(x) = self.sym.get(&code) {
                     return refuse(format!("s{code} holds {x:?}, used as a number"));
                 }
-                if self.masks.contains(&code) || code > 0 && self.masks.contains(&(code - 1)) {
+                // The high word of a wave64 mask pair too; a wave32 mask is one register (tree
+                // mode knows the size).
+                if self.masks.contains(&code) || code > 0 && self.masks.contains(&(code - 1)) && !(self.tree && !self.w64) {
                     // Lane H: the console wave's mask, asked of the group.
                     return compute::mask_value(self, code);
                 }

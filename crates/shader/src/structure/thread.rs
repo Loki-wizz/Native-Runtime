@@ -495,7 +495,14 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
         if matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopc) && !whole_wave(i) && !quad_helpers(i) {
             let base = n.trim_start_matches("s_").rsplit_once('_').map(|x| x.0).unwrap_or("");
             // An op narrower than the wave (b32 in wave64) reads a mask's half as data.
-            let width_ok = i.enc == Enc::Sopc || wide(i) == w64 || ssrc0(i) == SCC;
+            // A wave32 64-bit op is two words; a word mixing a mask with data reads the mask as
+            // data.
+            let words_ok = split64(i, w64) && (0..2).all(|k| {
+                let m = |c: u32| matches!(c, 128 | 193) || c < 104 && a.get(c + k).is_some();
+                let srcs = if i.enc == Enc::Sop1 { vec![ssrc0(i)] } else { vec![ssrc0(i), ssrc1(i)] };
+                srcs.iter().all(|&c| m(c)) || srcs.iter().all(|&c| !(c < 104 && a.get(c + k).is_some()))
+            });
+            let width_ok = i.enc == Enc::Sopc || wide(i) == w64 || ssrc0(i) == SCC || words_ok;
             let masky = width_ok && matches!(base, "and" | "or" | "xor" | "andn2" | "orn2" | "andn1" | "orn1" | "nand" | "nor" | "xnor" | "mov" | "not" | "cselect" | "cmov" | "wqm" | "quadmask")
                 || n.contains("saveexec")
                 || n.contains("wrexec")
@@ -730,6 +737,40 @@ fn transfer(a: &mut Abs, i: &Inst, k: usize, w64: bool) -> Result<Option<Option<
                 a.scc = Some(new);
                 return Ok(set_exec(a, new));
             }
+            if split64(i, w64) {
+                // Wave32, a 64-bit move or bitwise op: two independent words; a word whose
+                // sources are masks (or constants) is that mask op, one of data stays data.
+                let word = |a: &Abs, c: u32, k: u32| -> Option<B> {
+                    match c {
+                        128 => Some(B::Zero),
+                        193 => Some(B::One),
+                        c if c < 104 => a.get(c + k),
+                        _ => None,
+                    }
+                };
+                a.renew(kk);
+                for k in 0..2 {
+                    let (x, y) = (word(a, ssrc0(i), k), word(a, ssrc1(i), k));
+                    let data = |c: u32| word(a, c, k).is_none();
+                    let r = match base {
+                        "mov" => x,
+                        "not" => x.map(B::not),
+                        _ if data(ssrc0(i)) || data(ssrc1(i)) => None,
+                        _ => op2(base, x.unwrap_or(B::Top), y.unwrap_or(B::Top)).or(Some(B::Var(kk, false))),
+                    };
+                    match r {
+                        Some(r) => {
+                            a.bits.insert(d + k, if r == B::Top { B::Var(kk, false) } else { r });
+                        }
+                        None => wr_data(a, d + k, 1),
+                    }
+                }
+                // scc (when written) is whether the whole 64 bits are nonzero: data.
+                if base != "mov" {
+                    a.scc = None;
+                }
+                return Ok(None);
+            }
             let result: Option<B> = if !is_mask_op {
                 None
             } else if base == "mov" {
@@ -789,6 +830,20 @@ fn transfer(a: &mut Abs, i: &Inst, k: usize, w64: bool) -> Result<Option<Option<
         }
         _ => Ok(None),
     }
+}
+
+/// A 64-bit move or bitwise op in a wave32 program on a register pair (not exec): two
+/// independent 32-bit words, each a mask or data.
+pub(crate) fn split64(i: &Inst, w64: bool) -> bool {
+    if w64 || !wide(i) || !matches!(i.enc, Enc::Sop1 | Enc::Sop2) || writes_exec(i) || sdst(i).is_none_or(|d| d >= 104) {
+        return false;
+    }
+    let n = name(i);
+    let base = n.trim_start_matches("s_").rsplit_once('_').map(|x| x.0).unwrap_or("");
+    if i.enc == Enc::Sop1 {
+        return matches!(base, "mov" | "not");
+    }
+    matches!(base, "and" | "or" | "xor" | "andn2" | "orn2" | "nand" | "nor" | "xnor")
 }
 
 /// Exec takes the value `new`: known activity, or a split.
