@@ -5231,7 +5231,7 @@ fn draw_constants(list: *mut c_void, s2: u32, v0_bias: u32) {
 static FADED_SOLID: host::Counter = host::Counter::new("gfx: engine draws with a screen-door mask drawn solid (their pixel program has no fade form, or the pipeline none)");
 static DISPATCH_PARTS: host::Counter = host::Counter::new("gfx: engine dispatch parts past the first (dispatches of more than 65,535 groups in x)");
 static ENGINE_NO_LAYOUT: host::Counter = host::Counter::new("gfx: engine-run draws with a pipeline not made from engine programs (its root arguments not set)");
-static ENGINE_ROOT_CBVS_OFF256: host::Counter = host::Counter::new("gfx: engine root constant buffers off the 256-byte line (not set)");
+static ENGINE_ROOT_CBVS_OFF256: host::Counter = host::Counter::new("gfx: engine root constant buffers off the 256-byte line (bound at the sink: zeros)");
 
 /// An engine run's draw or dispatch: the pipeline's engine root signature, user data, slot table
 /// and root views on the PC list, from the title's root arguments kept for the list.
@@ -5317,7 +5317,9 @@ fn engine_apply(list: *mut c_void, compute: bool) {
         for &(_, i, kind, addr, gpu, _) in &a.views {
             match kind {
                 0 if gpu % 256 != 0 => {
+                    // Never left unset (a root view has no bounds): the sink's zeros.
                     off_256("an engine root constant buffer", addr, gpu, &ENGINE_ROOT_CBVS_OFF256);
+                    cbv(r, i, sink_va());
                 }
                 0 => cbv(r, i, gpu),
                 1 => srv(r, i, gpu),
