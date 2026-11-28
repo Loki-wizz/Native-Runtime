@@ -908,6 +908,7 @@ unsafe extern "system" fn entry_thread(arg: *mut c_void) -> u32 {
 
 const OVERRIDES: &[(&str, fn() -> usize)] = &[
     ("Sleep", || crate::timer::sleep as *const () as usize),
+    ("VirtualFree", || virtual_free as *const () as usize),
     ("LoadLibraryExW", || load_library_ex_w as *const () as usize),
     ("LoadLibraryExA", || load_library_ex_a as *const () as usize),
     ("LoadLibraryW", || load_library_w as *const () as usize),
@@ -1388,6 +1389,21 @@ unsafe extern "system" fn close_handle(h: isize) -> i32 {
     crate::archlog::close(h as usize);
     CloseHandle(h)
 }
+
+/// Told of every VirtualFree the game (or its DLLs) makes, before Windows frees the range: mem
+/// forgets what it noted there, since the address can be another allocation's at once
+/// (mem::freed sets it).
+pub static FREE_HOOK: std::sync::OnceLock<fn(usize, usize, u32)> = std::sync::OnceLock::new();
+unsafe extern "system" fn virtual_free(addr: usize, size: usize, kind: u32) -> i32 {
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn VirtualFree(addr: usize, size: usize, kind: u32) -> i32;
+    }
+    if let Some(f) = FREE_HOOK.get() {
+        f(addr, size, kind);
+    }
+    VirtualFree(addr, size, kind)
+}
 unsafe extern "system" fn get_file_attributes_w(p: *const u16) -> u32 {
     let (pc, _) = pc_path(p);
     let a = GetFileAttributesW(arg(p, &pc));
@@ -1557,6 +1573,21 @@ mod tests {
     /// VICTORY_ARCHIVE_LOG: an archive opened and read through the game's file calls is
     /// tracked by its handle (offset, bytes, first bytes), and forgotten at its close; the
     /// calls answer as Windows does.
+    #[test]
+    fn the_games_virtual_free_is_told_to_mem_first_then_done_by_windows() {
+        #[link(name = "kernel32", kind = "raw-dylib")]
+        extern "system" {
+            fn VirtualAlloc(addr: usize, size: usize, kind: u32, protect: u32) -> usize;
+        }
+        static SEEN: Mutex<Vec<(usize, usize, u32)>> = Mutex::new(Vec::new());
+        let _ = FREE_HOOK.set(|a, s, k| SEEN.lock().unwrap().push((a, s, k)));
+        let p = unsafe { VirtualAlloc(0, 0x10000, 0x3000, 0x04) };
+        assert_ne!(p, 0);
+        assert_ne!(unsafe { virtual_free(p, 0, 0x8000) }, 0, "Windows released it");
+        assert!(SEEN.lock().unwrap().contains(&(p, 0, 0x8000)), "mem was told first");
+        assert_eq!(unsafe { virtual_free(p, 0, 0x8000) }, 0, "a second release fails as Windows says");
+    }
+
     #[test]
     fn archive_reads_are_logged_and_answered_as_windows_answers() {
         std::env::set_var("VICTORY_ARCHIVE_LOG", "1");

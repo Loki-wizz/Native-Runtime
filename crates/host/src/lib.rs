@@ -16,6 +16,7 @@ pub mod archlog;
 mod bind;
 mod crash;
 pub use crash::{callers, STALL_HOOK};
+pub use bind::FREE_HOOK;
 mod listen;
 pub use crash::place;
 pub use listen::{listen, listen_table, on_write, run_name};
