@@ -2547,7 +2547,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             }
             unsafe { (Interface::vtable(&dev).CreatePlacedResource2)(dev.as_raw(), heap.as_raw(), offset, &d, layout, clear, cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) }
         }
-        mem::ResourceHome::InPlace => match (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER).then(|| mem::resource_spans(va, d.Width)).flatten() {
+        mem::ResourceHome::PcMemory => match (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER).then(|| mem::resource_spans(va, d.Width)).flatten() {
             // A buffer over several of mem's parts (the graphics heap's, X-216): one real resource per part.
             Some(spans) => match make_parts(&dev, va, &d, layout, &spans) {
                 Ok(ps) => {

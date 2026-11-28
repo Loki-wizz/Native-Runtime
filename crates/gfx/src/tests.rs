@@ -400,7 +400,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     // part on its home's buffer at the home's offset; the card home goes with the resource.
     let made_va = 0x5200_0000_0000u64;
     mem::set_home(made_va as usize, 4096, &parts[1], 512);
-    let spans = [mem::Span { offset: 0, len: 4096, home: mem::ResourceHome::InPlace }, mem::Span { offset: 4096, len: 8192, home: mem::ResourceHome::Card }];
+    let spans = [mem::Span { offset: 0, len: 4096, home: mem::ResourceHome::PcMemory }, mem::Span { offset: 4096, len: 8192, home: mem::ResourceHome::Card }];
     let dev10: ID3D12Device10 = device().unwrap().cast().unwrap();
     let ps = make_parts(&dev10, made_va, &D3D12_RESOURCE_DESC1 { Width: 12288, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..rb }, D3D12_BARRIER_LAYOUT_UNDEFINED, &spans).unwrap();
     assert_eq!((ps[0].res.as_raw(), ps[0].res_off, ps[0].card), (parts[1].as_raw(), 512, false));
