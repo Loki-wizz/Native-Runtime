@@ -1276,7 +1276,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             let mut objs: Vec<windows::core::IUnknown> = Vec::new();
             if !(*o).real.is_null() {
                 if let Some(t) = ((*o).kind == Kind::Resource).then(|| twin::remove((*o).real as usize)).flatten() {
-                    objs.push(t.into());
+                    objs.extend(t.resources().map(|r| r.clone().into()));
                 }
                 if (*o).kind == Kind::Resource && pre(this).at.load(Relaxed) != 0 {
                     if let Some(s) = GFX_HOMES.write().unwrap().as_mut() {
@@ -2057,8 +2057,22 @@ fn uav_on_dropped(real: *mut c_void, desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_D
         if twin::VIEWS.get() <= 8 {
             host::log!("gfx: a depth twin view: game format {} dimension {} on {}x{}x{} format {}", v.Format.0, v.ViewDimension.0, d.Width, d.Height, d.DepthOrArraySize, d.Format.0);
         }
-        v.Format = twin::view_format(pc_format(v.Format), &t);
-        return Some((Some(t), v));
+        // The plane it names: the twin of that plane, its plane 0.
+        let plane = twin::view_plane(&v);
+        unsafe {
+            if v.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D {
+                v.Anonymous.Texture2D.PlaneSlice = 0;
+            } else if v.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY {
+                v.Anonymous.Texture2DArray.PlaneSlice = 0;
+            }
+        }
+        let Some(r) = t.plane(plane).cloned() else {
+            twin::NO_PLANE.hit();
+            v.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+            return Some((None, v));
+        };
+        v.Format = twin::view_format(pc_format(v.Format), &r);
+        return Some((Some(r), v));
     }
     UAV_ON_DROPPED.hit();
     host::log!("gfx: an unordered-access view on {}x{}x{} format {} ({} levels), made without the flag: the view is null, its writes are lost; from {}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.MipLevels, host::callers(4));
@@ -5390,7 +5404,7 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
             if uav && d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
                 // A depth texture's shader writes are its twin's; another without the flag
                 // takes none (the barrier for every resource).
-                w[1] = twin::of(w[1]).map_or(0, |t| t.as_raw() as usize);
+                w[1] = twin::of(w[1]).filter(|t| t.resources().count() == 1).and_then(|t| t.resources().next().map(|r| r.as_raw() as usize)).unwrap_or(0);
             } else if !uav {
                 let before = pcrange::legal_for((w[2] >> 32) as u32 as i32, d.Flags.0, false);
                 let after = pcrange::legal_for(w[3] as u32 as i32, d.Flags.0, false);
@@ -5539,7 +5553,7 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
     let groups = unsafe { std::slice::from_raw_parts(groups, n as usize) };
     let mut lists: Vec<(u32, u32, Vec<u64>)> = Vec::new();
     // Depth twins' copies (twin.rs): before the batch, after it.
-    let mut twin_ops: Vec<(twin::Op, ID3D12Resource, ID3D12Resource, [u64; 3])> = Vec::new();
+    let mut twin_ops: Vec<(twin::Op, ID3D12Resource, Arc<twin::Twin>, [u64; 3])> = Vec::new();
     for g in groups {
         let (ty, count, at) = (g[0] as u32, (g[0] >> 32) as u32, g[1] as *const u64);
         let (words, res) = match ty {
@@ -5662,8 +5676,10 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
             }
             unsafe { (Interface::vtable(&l).Barrier)(l.as_raw(), out.len() as u32, out.as_ptr() as *const D3D12_BARRIER_GROUP) };
             for (op, d, t, sub) in &twin_ops {
-                if *op == twin::Op::Enter {
-                    twin::enter(&l, d, t, *sub);
+                match op {
+                    twin::Op::Enter => twin::enter(&l, d, t, *sub),
+                    twin::Op::Inside => twin::inside(&l, t),
+                    twin::Op::Leave => {}
                 }
             }
         }
