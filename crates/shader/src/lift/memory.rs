@@ -58,13 +58,24 @@ pub(super) fn smem(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     }
     if name.starts_with("s_buffer_load_dword") {
         let (buf, rem) = raw_view(c, base, name)?;
-        let dynamic = if soff == 0x7d { String::new() } else { format!(" + ({} & ~3u)", c.src(soff, None)?) };
+        // Every dword comes from the one address (the offset register may be a destination:
+        // lane E's 832068aef2d43e1f, s_buffer_load_dwordx2 s[8:9], ..., s8), so it is read once.
+        let dynamic = if soff == 0x7d {
+            String::new()
+        } else {
+            let o = c.src(soff, None)?;
+            writeln!(c.body, "    {{ uint o_ = {o} & ~3u;").unwrap();
+            " + o_".to_string()
+        };
         for j in 0..n {
             let d = sdata + j;
             clobber(c, d)?;
             c.written_s.insert(d);
             c.max_s = c.max_s.max(d);
             writeln!(c.body, "    s{d} = {buf}.Load({}u{dynamic}{rem});", imm + 4 * j).unwrap();
+        }
+        if soff != 0x7d {
+            writeln!(c.body, "    }}").unwrap();
         }
         return Ok(());
     }
