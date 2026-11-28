@@ -37,6 +37,7 @@ mod programs;
 mod roots;
 mod stamps;
 mod textures;
+mod twin;
 pub use textures::{castable_formats, on_processor_textures};
 mod views;
 pub use roots::CONSTANT_SPACE;
@@ -1252,6 +1253,9 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             // the game's release says it is done with it, not that the card is.
             let mut objs: Vec<windows::core::IUnknown> = Vec::new();
             if !(*o).real.is_null() {
+                if let Some(t) = ((*o).kind == Kind::Resource).then(|| twin::remove((*o).real as usize)).flatten() {
+                    objs.push(t.into());
+                }
                 objs.push(windows::core::IUnknown::from_raw((*o).real));
             }
             // Our resources go first, then mem may reuse its range (lane B).
@@ -1974,8 +1978,8 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
                 return viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null_uav(d)), h);
             }
         }
-        if let Some(null) = uav_on_dropped(real_of(res), desc.as_ref()) {
-            return viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null), h);
+        if let Some((r, v)) = uav_on_dropped(real_of(res), desc.as_ref()) {
+            return viewcache::uav(dev, r.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()), std::ptr::null_mut(), Some(&v), h);
         }
         viewcache::uav(dev, real_of(res), real_of(counter), desc.as_ref(), h)
     }
@@ -1984,11 +1988,11 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
 static UAV_ON_DROPPED: host::Counter = host::Counter::new("gfx: unordered-access views on a texture whose UAV flag was dropped (made null: its shader writes are lost; run-judged)");
 
 /// A texture view for writing on a resource made without the flag (the format cannot take it
-/// on this card, `caps::dropped`): counted and named by size and format, and answered with a
-/// null view of the same shape, so the device is never handed an invalid view. A run where this
-/// fires needs the PC form for the surface (a typeless sibling that can be written, copied
-/// where the use switches).
-fn uav_on_dropped(real: *mut c_void, desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
+/// on this card, `caps::dropped`): a depth texture with a twin has it made on the twin (twin.rs);
+/// any other is counted and named by size and format, and answered with a null view of the same
+/// shape, so the device is never handed an invalid view. A run where that fires needs the PC form
+/// for the surface. (The resource to make the view on, none for null; the view.)
+fn uav_on_dropped(real: *mut c_void, desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) -> Option<(Option<ID3D12Resource>, D3D12_UNORDERED_ACCESS_VIEW_DESC)> {
     if real.is_null() {
         return None;
     }
@@ -1997,11 +2001,24 @@ fn uav_on_dropped(real: *mut c_void, desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_D
     if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 {
         return None;
     }
+    if let Some(t) = twin::of(real as usize) {
+        twin::VIEWS.hit();
+        let mut v = desc.copied().unwrap_or(D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_UAV { ArraySize: d.DepthOrArraySize as u32, ..Default::default() } },
+            ..Default::default()
+        });
+        if twin::VIEWS.get() <= 8 {
+            host::log!("gfx: a depth twin view: game format {} dimension {} on {}x{}x{} format {}", v.Format.0, v.ViewDimension.0, d.Width, d.Height, d.DepthOrArraySize, d.Format.0);
+        }
+        v.Format = twin::view_format(pc_format(v.Format), &t);
+        return Some((Some(t), v));
+    }
     UAV_ON_DROPPED.hit();
     host::log!("gfx: an unordered-access view on {}x{}x{} format {} ({} levels), made without the flag: the view is null, its writes are lost; from {}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.MipLevels, host::callers(4));
     let mut v = desc.copied().unwrap_or(D3D12_UNORDERED_ACCESS_VIEW_DESC { ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, ..Default::default() });
     v.Format = if v.Format.0 == 0 { windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT } else { pc_format(v.Format) };
-    Some(v)
+    Some((None, v))
 }
 unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_RENDER_TARGET_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours();
@@ -2015,6 +2032,9 @@ unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, de
         let mut real = real_of(res);
         if let Some(d) = d.as_mut() {
             d.Format = packed_view(real, d.Format);
+        }
+        if !real.is_null() && kind_of(res) == Some(Kind::Resource) && twin::of(real as usize).is_some() {
+            twin::TARGETS.hit();
         }
         if !viewcache::target_fits(real, d.map_or(0, |d| d.ViewDimension.0), false) {
             // A null target needs a description with a format.
@@ -2821,7 +2841,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&raw_uav(first, n)), h)
         }
         AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, true, addr) => match uav_on_dropped(t.as_raw(), Some(&v)) {
-            Some(null) => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null), h),
+            Some((r, v)) => viewcache::uav(dev, r.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()), std::ptr::null_mut(), Some(&v), h),
             None => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
         },
         _ => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null_uav(&v)), h),
@@ -3564,6 +3584,7 @@ fn set_view_remainder(game: usize, rem: u32) {
     views::set_remainder(game, rem);
 }
 
+static TWIN_LINES: AtomicU32 = AtomicU32::new(0);
 static MADE_AT: host::Counter = host::Counter::new("gfx: resources made at a game address (slot 133)");
 
 // exe: X-210, X-212, X-214, X-216, X-217
@@ -3605,11 +3626,21 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     // stays in the common layout, and the game's barriers on it are dropped, as for streamed ones.
     let cpu_fed = d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && d.Flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0;
     let layout = if cpu_fed { D3D12_BARRIER_LAYOUT_COMMON } else { layout };
-    // A depth texture the console also lets shaders write (its unordered or target flag went in
-    // `pc_desc1`) cannot start in those layouts on a PC (error 524; the game traps on the failure).
+    // A depth texture the console also lets shaders write (its unordered flag went in `pc_desc1`):
+    // a colour twin the shaders write (twin.rs).
+    let twin = twin::wanted(unsafe { (*desc).Flags.0 }, &d).then(|| twin::make(&dev, &d)).flatten();
+    if twin.is_some() && first(&TWIN_LINES, 400) {
+        host::log!("gfx: a depth twin for {va:#x}: {}x{}x{} format {} ({} levels), game layout {}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.MipLevels, layout.0);
+    }
+    // It cannot start in the unordered or target layouts on a PC (error 524; the game traps on the
+    // failure): with a twin it rests in the common one (the twin is live), else depth-write.
     let layout = if d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0 && (layout == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS || layout == D3D12_BARRIER_LAYOUT_RENDER_TARGET) {
-        DEPTH_WRITTEN.hit();
-        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE
+        if twin.is_some() {
+            D3D12_BARRIER_LAYOUT_COMMON
+        } else {
+            DEPTH_WRITTEN.hit();
+            D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE
+        }
     } else {
         layout
     };
@@ -3707,6 +3738,9 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && d.Width >= 1 << 28 {
         let k = HEAP_WIDE.hit();
         host::log!("gfx: heap-wide buffer {k} at {va:#x}, {} MiB", d.Width >> 20);
+    }
+    if let Some(t) = twin {
+        twin::add(real as usize, t);
     }
     let o = wrap(Kind::Resource, unsafe { ID3D12Resource::from_raw(real) });
     pre(o as *mut c_void).at.store(va, Relaxed);
@@ -5140,6 +5174,7 @@ pub(crate) fn texture_layout(o: *mut c_void) -> Option<u32> {
     }
 }
 
+static TWIN_BARRIER_LINES: AtomicU32 = AtomicU32::new(0);
 static DEPTH_WRITTEN: host::Counter = host::Counter::new("gfx: depth textures the console lets shaders write: unordered or target layouts taken as depth-write (the shader writes do not reach them yet)");
 static ENHANCED_BARRIERS: host::Counter = host::Counter::new("gfx: enhanced barriers (list slot 146)");
 
@@ -5171,6 +5206,8 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
     // offset and size); a group is {u32 type, u32 count, pointer}.
     let groups = unsafe { std::slice::from_raw_parts(groups, n as usize) };
     let mut lists: Vec<(u32, u32, Vec<u64>)> = Vec::new();
+    // Depth twins' copies (twin.rs): before the batch, after it.
+    let mut twin_ops: Vec<(twin::Op, ID3D12Resource, ID3D12Resource, [u64; 3])> = Vec::new();
     for g in groups {
         let (ty, count, at) = (g[0] as u32, (g[0] >> 32) as u32, g[1] as *const u64);
         let (words, res) = match ty {
@@ -5221,7 +5258,16 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 // names depth-write on that side (sync all, access and layout depth-stencil write).
                 // ponytail: the shader writes the console makes there do not reach the texture; the
                 // PC form is a twin colour texture copied into the depth one (lane C).
-                if [before, after].iter().any(|&l| l == 2 || l == 3) && unsafe { ID3D12Resource::from_raw_borrowed(&real_of(o)) }.is_some_and(|r| unsafe { r.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0) {
+                let twinned = [before, after].iter().any(|&l| l == 2 || l == 3).then(|| twin::of(real_of(o) as usize)).flatten();
+                if let Some(t) = twinned {
+                    let sub = [e[4], e[5], e[6]];
+                    if let Some(op) = twin::rewrite(&mut e, &t, &mut before, &mut after) {
+                        if TWIN_BARRIER_LINES.fetch_add(1, Relaxed) < 64 {
+                            host::log!("gfx: present {}: depth twin {op:?} on {o:p}, game layouts {gb} -> {ga}, subresources {sub:x?}", host::meter::presents());
+                        }
+                        twin_ops.push((op, unsafe { typed::<ID3D12Resource>(o) }.clone(), t, sub));
+                    }
+                } else if [before, after].iter().any(|&l| l == 2 || l == 3) && unsafe { ID3D12Resource::from_raw_borrowed(&real_of(o)) }.is_some_and(|r| unsafe { r.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0) {
                     DEPTH_WRITTEN.hit();
                     for (side, l) in [(0u32, &mut before), (32, &mut after)] {
                         if *l == 2 || *l == 3 {
@@ -5259,7 +5305,19 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
         return;
     }
     match unsafe { typed::<List>(this) }.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(l) => unsafe { (Interface::vtable(&l).Barrier)(l.as_raw(), out.len() as u32, out.as_ptr() as *const D3D12_BARRIER_GROUP) },
+        Ok(l) => {
+            for (op, d, t, sub) in &twin_ops {
+                if *op == twin::Op::Leave {
+                    twin::leave(&l, d, t, *sub);
+                }
+            }
+            unsafe { (Interface::vtable(&l).Barrier)(l.as_raw(), out.len() as u32, out.as_ptr() as *const D3D12_BARRIER_GROUP) };
+            for (op, d, t, sub) in &twin_ops {
+                if *op == twin::Op::Enter {
+                    twin::enter(&l, d, t, *sub);
+                }
+            }
+        }
         Err(_) => host::stop!("gfx: enhanced barriers on a list without ID3D12GraphicsCommandList7"),
     }
 }
