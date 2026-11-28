@@ -22,6 +22,8 @@ const TYPE_RECT: u32 = 0x13;
 
 static RECTLISTS: host::Counter = host::Counter::new("gfx: rect-list topology (17) set as a triangle list (the rect pipeline's geometry program makes the 4th corner)");
 static RECT_PIPELINES: host::Counter = host::Counter::new("gfx: rect-list pipelines (topology type 0x13) made as triangle pipelines");
+static D16S8_FORMATS: host::Counter = host::Counter::new("gfx: the console's 16-bit depth with stencil (D16_UNORM_S8_UINT family) made as the PC's 24-bit one");
+static MESH_STREAMS: host::Counter = host::Counter::new("gfx: pipeline streams with the console's mesh or amplification subobject numbers moved to the PC's");
 static FEEDBACK_FORMATS: host::Counter = host::Counter::new("gfx: the console's sampler-feedback format numbers translated to the PC's");
 static NO_SYNC_QUERIES: host::Counter = host::Counter::new("gfx: the console's no-sync query heaps made as the plain kind");
 
@@ -40,13 +42,20 @@ pub(crate) fn topology(t: D3D_PRIMITIVE_TOPOLOGY) -> D3D_PRIMITIVE_TOPOLOGY {
     }
 }
 
-/// A DXGI format number as the PC's: its own, or the console's sampler-feedback numbers (187,
-/// 188) moved to the PC's (189, 190). None for the console's own formats (116..120, and 189..191:
+/// A DXGI format number as the PC's: its own; the console's sampler-feedback numbers (187,
+/// 188) moved to the PC's (189, 190); the console's 16-bit depth-stencil family (118
+/// D16_UNORM_S8_UINT, 119 R16_UNORM_X8_TYPELESS, 120 X16_TYPELESS_G8_UINT; the game handles 118
+/// as a depth format, X-655) as the PC's 24-bit family (45, 46, 47: more depth precision, the
+/// same stencil). None for the console's other own formats (116, 117: 7E3 and 6E4 floats; 189..191:
 /// R10G10B10_SNORM_A2_UNORM, R4G4_UNORM, R24G8_UNORM, numbers the PC uses for other formats)
 /// and unknown numbers.
 fn format_number(v: u32) -> Option<u32> {
     match v {
         0..=115 | 130..=132 => Some(v),
+        118..=120 => {
+            D16S8_FORMATS.hit();
+            Some(v - 118 + 45)
+        }
         187 | 188 => {
             FEEDBACK_FORMATS.hit();
             Some(v + 2)
@@ -60,7 +69,7 @@ pub(crate) fn format(f: DXGI_FORMAT, at: &str) -> DXGI_FORMAT {
     match format_number(f.0 as u32) {
         Some(v) => DXGI_FORMAT(v as i32),
         None => {
-            host::log!("gfx: format {} in {at} (116..120 and 189..191 are the console's own)", f.0);
+            host::log!("gfx: format {} in {at} (116, 117 and 189..191 are the console's own)", f.0);
             host::stop!("gfx: a format the PC lacks (console-only or unknown)");
         }
     }
@@ -208,6 +217,26 @@ pub(crate) fn stream(s: &mut [u8], layout_formats: &[u32]) -> Result<bool, Strin
     }
     let u = |s: &[u8], o: usize| u32::from_le_bytes(s[o..o + 4].try_into().unwrap());
     let bad = |what: &str, v: u32| Err(format!("pipeline {what} {v} is not one of the PC's"));
+    // The subobject numbers at their fixed places (X-160). The console numbers amplification and
+    // mesh one below the PC (0x17, 0x18 against 0x18, 0x19): a mesh pipeline's stream has 0x18 at
+    // the first stage place and 0x17 at the fourth (X-655), which the PC would read as
+    // amplification and nothing. The others mean the same on both.
+    let mut mesh = false;
+    for (o, pc) in [(0x00, 0), (0x10, 1), (0x28, 2), (0x40, 3), (0x58, 4), (0x70, 5), (0x88, 8), (0x1d8, 9), (0x1e0, 10), (0x210, 0x15), (0x250, 0x11), (0x260, 0xc), (0x278, 0xe), (0x280, 0xf), (0x2a8, 0x10)] {
+        let v = match u(s, o) {
+            0x17 if o == 0x58 => 0x18,
+            0x18 if o == 0x10 => 0x19,
+            v if v == pc => v,
+            v => return bad(&format!("subobject number at +{o:#x} (expected {pc:#x})"), v),
+        };
+        if v != u(s, o) {
+            mesh = true;
+            s[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    if mesh {
+        MESH_STREAMS.hit();
+    }
     for i in 0..8 {
         let b = 0x94 + 40 * i;
         if u(s, b) != 0 {
@@ -279,6 +308,9 @@ mod tests {
     fn plain() -> Vec<u8> {
         let mut s = vec![0u8; 0x2b0];
         let mut put = |o: usize, v: u32| s[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        for (o, t) in [(0x10, 1), (0x28, 2), (0x40, 3), (0x58, 4), (0x70, 5), (0x88, 8), (0x1d8, 9), (0x1e0, 10), (0x210, 0x15), (0x250, 0x11), (0x260, 0xc), (0x278, 0xe), (0x280, 0xf), (0x2a8, 0x10)] {
+            put(o, t);
+        }
         put(0x1e4, 3);
         put(0x1e8, 1);
         put(0x27c, 3);
@@ -316,6 +348,21 @@ mod tests {
         let mut s = plain();
         s[0x27c..0x280].copy_from_slice(&0x20u32.to_le_bytes());
         assert!(super::stream(&mut s, &[]).is_err());
+        // A mesh pipeline's console subobject numbers: moved to the PC's.
+        let mut s = plain();
+        s[0x10..0x14].copy_from_slice(&0x18u32.to_le_bytes());
+        s[0x58..0x5c].copy_from_slice(&0x17u32.to_le_bytes());
+        assert_eq!(super::stream(&mut s, &[]), Ok(false));
+        assert_eq!((w(&s, 0x10), w(&s, 0x58)), (0x19, 0x18));
+        // A subobject number out of its place: refused.
+        let mut s = plain();
+        s[0x28..0x2c].copy_from_slice(&0x1au32.to_le_bytes());
+        assert!(super::stream(&mut s, &[]).is_err());
+        // The console's 16-bit depth-stencil: the PC's 24-bit one.
+        let mut s = plain();
+        s[0x2ac..0x2b0].copy_from_slice(&118u32.to_le_bytes());
+        assert_eq!(super::stream(&mut s, &[]), Ok(false));
+        assert_eq!(w(&s, 0x2ac), 45);
         // The console's 189..191 are its own formats, not the PC's.
         let mut s = plain();
         s[0x284..0x288].copy_from_slice(&191u32.to_le_bytes());

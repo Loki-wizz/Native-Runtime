@@ -2301,7 +2301,7 @@ fn buffer_elem(format: u32) -> u64 {
 
 /// Whether `n` bytes at `p` can be read (committed, readable), to log what a pointer argument holds.
 #[allow(dead_code)]
-fn readable(p: usize, n: usize) -> bool {
+pub(crate) fn readable(p: usize, n: usize) -> bool {
     use windows::Win32::System::Memory::*;
     if p < 0x10000 {
         return false;
@@ -3642,6 +3642,15 @@ pub(crate) fn first_draws(list: *mut c_void, what: std::fmt::Arguments) -> bool 
     n >= from
 }
 
+/// A draw on a list whose topology is the rect list: draw.rs logs and counts it.
+fn rect_draw(list: *mut c_void, first: u32, indexed: bool) {
+    let st = pre(list).draw.lock().unwrap();
+    if st.rect {
+        let p = pre(list).pipeline.load(Relaxed);
+        draw::rect_draw(&st, if p.is_null() { 0 } else { pre(p).number.load(Relaxed) }, first, indexed);
+    }
+}
+
 fn label(list: *mut c_void, compute: bool) {
     if !cfg!(debug_assertions) {
         return;
@@ -3744,6 +3753,7 @@ unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, f
         return;
     }
     draw_constants(this, first, first);
+    rect_draw(this, first, false);
     label(this, false);
     unsafe {
         let (v, r) = pc::<List>(this);
@@ -3760,6 +3770,7 @@ unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: 
         return;
     }
     draw_constants(this, base as u32, 0);
+    rect_draw(this, 0, true);
     label(this, false);
     unsafe {
         let (v, r) = pc::<List>(this);
@@ -3982,6 +3993,7 @@ unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void
 /// at the first frame that set it (pcrange).
 unsafe extern "system" fn list_topology(this: *mut c_void, t: D3D_PRIMITIVE_TOPOLOGY) {
     let _ours = crate::ours();
+    pre(this).draw.lock().unwrap().rect = t.0 == pcrange::RECTLIST;
     let t = pcrange::topology(t);
     unsafe {
         let (v, r) = pc::<List>(this);
