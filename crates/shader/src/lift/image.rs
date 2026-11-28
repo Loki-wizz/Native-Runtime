@@ -55,6 +55,7 @@ pub(super) fn mimg(c: &mut Ctx, i: &Inst, stage: u32) -> Result<(), String> {
             let decl = format!("SamplerState {n} : register(s{}, space{});", st.reg, st.space);
             if !c.decls.contains(&decl) {
                 c.decls.push(decl);
+                c.used_statics.push(st.clone());
             }
             n
         }

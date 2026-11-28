@@ -66,6 +66,14 @@ pub struct Lifted {
     /// Some descriptor-heap index is computed (ResourceDescriptorHeap[hdN] /
     /// SamplerDescriptorHeap[hdN]).
     pub heap_by_index: bool,
+    /// The container's static samplers the program declares (as `s{reg}, space{space}`), and its
+    /// root constants (register, dwords, root parameter index; space 0): what the pipeline's root
+    /// signature must hold. The game sets root constants by parameter index, so a runtime
+    /// signature with them at another register needs that parameter moved to this register.
+    /// gfx builds a variant of the game's root signature with the missing ones (audit A8: the
+    /// game may create the pipeline with another program's root signature).
+    pub statics: Vec<crate::rootsig::Sampler>,
+    pub root_constants: Vec<(u32, u32, u32)>,
 }
 
 /// A register-bound global: `name : register(<kind><reg>, space<space>)`.
@@ -263,6 +271,9 @@ struct Ctx {
     h: compute::State,
     /// f16 results round toward zero (s_round_mode), else to nearest even.
     f16_rtz: bool,
+    /// Static samplers and root constants the program declares (Lifted::statics, root_constants).
+    used_statics: Vec<crate::rootsig::Sampler>,
+    used_rc: Vec<(u32, u32, u32)>,
 }
 
 /// A scalar register is about to take a number: it stops being a symbol or a known constant.
@@ -497,7 +508,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
         sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), views: Vec::new(), view_list: Vec::new(), vslots: BTreeSet::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
-        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: None, iid: false, bary: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), uni: BTreeSet::new(), never_skip: false, votes: BTreeSet::new(), wave_scc: BTreeSet::new(), wave_any_at: BTreeSet::new(), w64: false, cur: 0, off: 0, low_ok: false, errs: Vec::new(), dead: BTreeSet::new(), stage: p.stage, snapped: BTreeSet::new(), f16_rtz: false, ngg: None, gl: Default::default(), h: Default::default() };
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: None, iid: false, bary: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), uni: BTreeSet::new(), never_skip: false, votes: BTreeSet::new(), wave_scc: BTreeSet::new(), wave_any_at: BTreeSet::new(), w64: false, cur: 0, off: 0, low_ok: false, errs: Vec::new(), dead: BTreeSet::new(), stage: p.stage, snapped: BTreeSet::new(), f16_rtz: false, used_statics: Vec::new(), used_rc: Vec::new(), ngg: None, gl: Default::default(), h: Default::default() };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
@@ -558,6 +569,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
                 let off = first(idx as usize);
                 let names: Vec<String> = (0..num).map(|j| format!("rc{reg}_{j}")).collect();
                 c.decls.push(format!("cbuffer rc{reg} : register(b{reg}, space0) {{ uint {}; }};", names.join(", ")));
+                c.used_rc.push((reg, num, idx));
                 for j in 0..num {
                     let r = base + off + j;
                     c.sym.remove(&r);
@@ -833,6 +845,8 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
         views: c.view_list.clone(),
         vertex_slots: c.vslots.iter().copied().collect(),
         heap_by_index: c.nheap > 0,
+        statics: c.used_statics.clone(),
+        root_constants: c.used_rc.clone(),
     })
 }
 
