@@ -1,13 +1,13 @@
-//! Sound (lane E): the console's Opus decode unit (XApu) answered by Windows' in-box Opus
-//! decoder (Media Foundation), behind `VICTORY_SOUND=1`; off, the silent unit answers exactly as
-//! before. exe: X-492..X-495, X-503 (lane X, request E-05).
+//! Sound: the game's Opus voices decoded by Windows' in-box Opus decoder (Media Foundation),
+//! with `VICTORY_SOUND=1`; off, every voice command gets an empty result (mod.rs).
+//! exe: X-492..X-495, X-503 (request E-05).
 //!
 //! The game submits one Opus packet a command (without its u16 length prefix, at most 0x280
 //! bytes) and wants 960 float samples a channel back in its voice's 0x1e00-byte output buffer:
 //! a mono packet into the 0xf00 half the command names, a stereo one interleaved from the
 //! buffer's start (inferred from the sizes, X-503). The result {3, id, +0x34 bytes written}
 //! hands the samples to the game's own mixer. A start resets the voice's decoder. The commands
-//! run in order on one worker, as the unit runs them beside the game; nothing waits on them.
+//! run in order on one worker beside the game's threads; nothing waits on them.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Sender};
