@@ -112,11 +112,18 @@ pub(super) fn tree(c: &mut Ctx, code: &[Inst], body: &[Node], frames: &mut Vec<F
 pub(super) fn arm(c: &mut Ctx, test: &Test, then: bool) {
     let key = format!("{:?}/{test:?}/{then}", c.gl.path);
     c.gl.path.push(format!("{test:?}/{then}"));
+    // Both arms start from the if's entry (the last instruction run, for `inst`'s SCC vote).
+    if then {
+        c.gl.prevs.push(c.gl.prev);
+    } else {
+        c.gl.prev = c.gl.prevs.last().copied().flatten();
+    }
     let seg = c.gl.seg;
-    let kept = c.gl.arms.get(&key).filter(|x| x.0 + 1 == seg).and_then(|x| x.1.downcast_ref::<(Snap, BTreeSet<u32>)>()).cloned();
-    if let Some((snap, w)) = kept {
+    let kept = c.gl.arms.get(&key).filter(|x| x.0 + 1 == seg).and_then(|x| x.1.downcast_ref::<(Snap, BTreeSet<u32>, Option<usize>)>()).cloned();
+    if let Some((snap, w, prev)) = kept {
         restore(c, &snap);
         c.written_s = w;
+        c.gl.prev = prev;
     }
 }
 
@@ -124,7 +131,10 @@ pub(super) fn arm(c: &mut Ctx, test: &Test, then: bool) {
 pub(super) fn arm_done(c: &mut Ctx, test: &Test, then: bool) {
     c.gl.path.pop();
     let key = format!("{:?}/{test:?}/{then}", c.gl.path);
-    let st: Box<dyn std::any::Any> = Box::new((snap(c), c.written_s.clone()));
+    if !then {
+        c.gl.prevs.pop();
+    }
+    let st: Box<dyn std::any::Any> = Box::new((snap(c), c.written_s.clone(), c.gl.prev));
     c.gl.arms.insert(key, (c.gl.seg, st));
 }
 
@@ -174,13 +184,15 @@ pub(super) fn wave(at: usize, reg: u32) -> String {
 /// a lane read writes its SGPR whatever exec holds (guide 12.8, 12.12): every thread takes it.
 pub(super) fn inst(c: &mut Ctx, i: &Inst, stage: u32, weights_ok: bool) -> Result<bool, String> {
     launch_s3(c, i)?;
-    // Just past a voted mask op (its vote published at the point before this): SCC is the
-    // console wave's answer.
-    if c.cur > 0 && c.scc_junk && c.gl.mask_scc == Some(c.cur - 1) && c.gl.scc_votes.contains(&(c.cur - 1)) {
-        writeln!(c.body, "    scc = {} ? 1u : 0u;", group::wave_answer(c.cur - 1, 253, "gi")).unwrap();
+    // The first instruction after a voted mask op (its vote published at the point before
+    // this; vector ops between may be absent from this copy of the code): SCC is the console
+    // wave's answer.
+    if let Some(m) = c.gl.prev.filter(|&p| c.scc_junk && c.gl.mask_scc == Some(p) && c.gl.scc_votes.contains(&p)) {
+        writeln!(c.body, "    scc = {} ? 1u : 0u;", group::wave_answer(m, 253, "gi")).unwrap();
         c.scc = true;
         c.scc_junk = false;
     }
+    c.gl.prev = Some(c.cur);
     if matches!(i.name(), Some("v_readfirstlane_b32" | "v_readlane_b32")) {
         step(c, i, stage, weights_ok)?;
         return Ok(true);
