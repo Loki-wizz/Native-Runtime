@@ -235,6 +235,13 @@ fn the_card_reads_game_addresses_at_their_homes() {
     assert!(resources::on_card(gh, 4 << 20) || resources::graphics_heap_refused() > 0, "moved at its first map, or the refusal counted");
     assert!(resource_spans(gh as u64, 4 << 20).is_none(), "one home: not split");
     assert_eq!((b.offset - a.offset, a.contiguous), (1 << 20, 4 << 20), "at the game's offsets, contiguous to its end");
+    // A streamed texture's home over the placeholder's page (PC layout on the card): a copy of the
+    // game's bytes there reads the page under it (home_covering, gfx's list slot 62).
+    let tdesc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+    let mut t: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &tdesc, D3D12_RESOURCE_STATE_COMMON, None, &mut t) }.unwrap();
+    set_home(ph + 2 * PAGE, PAGE, &t.unwrap(), 0);
+    assert!(!home(cases[1] as u64).unwrap().is_buffer(), "the texture is the home at its address");
 
     unsafe {
         let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
@@ -262,9 +269,11 @@ fn the_card_reads_game_addresses_at_their_homes() {
         .unwrap();
         let rb = rb.unwrap();
         for (i, &at) in cases.iter().enumerate() {
-            let h = home(at as u64).unwrap_or_else(|| panic!("no home for case {i}"));
+            let h = home_covering(at as u64, 8, Access::Read).unwrap_or_else(|| panic!("no home for case {i}"));
             assert_eq!(h.gpu, h.resource.GetGPUVirtualAddress() + h.offset);
-            assert_eq!(gpu_address(at as u64), Some(h.gpu));
+            if i != 1 {
+                assert_eq!(gpu_address(at as u64), Some(h.gpu));
+            }
             assert!(h.contiguous >= 8);
             l.CopyBufferRegion(&rb, (i * 8) as u64, &h.resource, h.offset, 8);
         }
@@ -280,6 +289,7 @@ fn the_card_reads_game_addresses_at_their_homes() {
         let got = std::slice::from_raw_parts(out as *const u64, 4);
         assert_eq!(got, &[0x1111_0000, 0x1111_0001, 0x1111_0002, 0x1111_0003]);
     }
+    clear_home(ph + 2 * PAGE, PAGE);
 }
 
 #[test]

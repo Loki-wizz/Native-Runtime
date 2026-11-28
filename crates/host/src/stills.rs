@@ -62,8 +62,22 @@ fn from_window() -> bool {
 
 /// Whether present `n` (counted from 1) wants its surface read back for a still.
 pub fn wanted(n: u64) -> bool {
-    frames().contains(&n) && std::env::var_os("VICTORY_RUN").is_some() && !from_window()
+    if std::env::var_os("VICTORY_RUN").is_none() || from_window() {
+        return false;
+    }
+    if frames().contains(&n) {
+        return true;
+    }
+    // On request: a file `still-now` in the logs folder asks for the next present's still (a
+    // guided run looks at the screen before its next key); the file is taken away.
+    let ask = crate::paths::logs_dir().join("still-now");
+    if ask.exists() && std::fs::remove_file(&ask).is_ok() {
+        ASKED.lock().unwrap_or_else(|e| e.into_inner()).push(n);
+        return true;
+    }
+    false
 }
+static ASKED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
 
 /// Present `n`'s still: `grab` waits for the read-back and returns the pixels (run on the
 /// stills thread).
@@ -73,7 +87,7 @@ pub fn give(n: u64, grab: Grab) {
 
 /// After present `n` (counted from 1): a still if `n` is one of the frames.
 pub(crate) fn after_present(n: u64) {
-    if !frames().contains(&n) {
+    if !frames().contains(&n) && !ASKED.lock().unwrap_or_else(|e| e.into_inner()).contains(&n) {
         return;
     }
     let Some(run) = std::env::var_os("VICTORY_RUN") else { return };
