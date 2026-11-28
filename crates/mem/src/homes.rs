@@ -185,11 +185,14 @@ pub fn set_home(va: usize, len: usize, resource: &ID3D12Resource, offset: u64) {
     {
         let mut g = INNER.write().unwrap();
         let over: Vec<usize> = g.range(..va + len).rev().take_while(|(&b, x)| b + x.len > va || b >= va).filter(|(&b, x)| b + x.len > va).map(|(&b, _)| b).collect();
-        gone.extend(over.into_iter().filter_map(|b| g.remove(&b)));
-        gone.extend(g.insert(va, e));
+        gone.extend(over.into_iter().filter_map(|b| g.remove(&b).map(|x| (b, x))));
+        gone.extend(g.insert(va, e).map(|x| (va, x)));
     }
+    // (the replaced homes' ranges too: their pages past this one's lose their home)
+    let mut ranges: Vec<(usize, usize)> = gone.iter().map(|(b, x)| (*b, x.len)).collect();
     drop(gone); // outside the lock: a dropped home's resource goes to gfx's deferred release
-    changed(&[(va, len)]);
+    ranges.push((va, len));
+    changed(&ranges);
 }
 
 /// Register an enclosing home: `[va, va+len)` lives in `resource` from `offset` wherever no home

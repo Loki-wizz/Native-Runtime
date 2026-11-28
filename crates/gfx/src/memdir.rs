@@ -35,14 +35,61 @@ struct Dir {
     _faults: ID3D12Resource,
     faults_ptr: usize,
     faults_va: u64,
-    /// (home resource, 4 GiB window) -> view number.
-    views: Mutex<HashMap<(usize, u64), u32>>,
-    /// Home resources held while a view names them.
-    held: Mutex<Vec<ID3D12Resource>>,
+    /// The views and what names them (one lock with the entries' writes).
+    views: Mutex<Views>,
+    /// The highest view number made (the programs' bound).
     count: AtomicU32,
     /// Makes view `n` (game slot BASE + n) over `bytes` of a home from byte `first` (tests: none).
     make_view: fn(&ID3D12Resource, u64, u64, u32) -> bool,
+    /// Lets a view's home go (tests: at once).
+    release: fn(ID3D12Resource, u32),
 }
+/// (lane H) The directory's views: each over a home (or a 4 GiB window of it), held while an
+/// entry names it. When none does, the home goes to gfx's deferred release and the number comes
+/// back for reuse once every list recorded until then has run.
+#[derive(Default)]
+struct Views {
+    by_key: HashMap<(usize, u64), u32>,
+    /// By view number: (key, the home, entries naming it).
+    slots: Vec<Option<((usize, u64), ID3D12Resource, u32)>>,
+}
+/// View numbers free for reuse (their last lists have run).
+static FREE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static FREED: host::Counter = host::Counter::new("gfx: title-memory views let go when no page named their home any more");
+
+/// Page `page`'s entry set to `new`, the views' counts kept (the views' lock held).
+fn set_entry(d: &Dir, v: &mut Views, page: u64, new: [u32; 2]) {
+    let e = unsafe { &mut *(d.dir_ptr as *mut [u32; 2]).add(page as usize) };
+    let old = *e;
+    *e = new;
+    if new[0] != 0 {
+        if let Some(Some(s)) = v.slots.get_mut(new[0] as usize) {
+            s.2 += 1;
+        }
+    }
+    if old[0] != 0 {
+        let n = old[0] as usize;
+        let gone = match v.slots.get_mut(n) {
+            Some(Some(s)) => {
+                s.2 -= 1;
+                s.2 == 0
+            }
+            _ => false,
+        };
+        if gone {
+            let (key, res, _) = v.slots[n].take().unwrap();
+            v.by_key.remove(&key);
+            FREED.hit();
+            (d.release)(res, n as u32);
+        }
+    }
+}
+
+/// A home let go after the lists that may read it, then its number free again.
+fn release_view(r: ID3D12Resource, n: u32) {
+    crate::release_after_recorded_then(vec![r], Box::new(move || FREE.lock().unwrap_or_else(|e| e.into_inner()).push(n)));
+}
+
 unsafe impl Send for Dir {}
 unsafe impl Sync for Dir {}
 
@@ -91,7 +138,7 @@ fn dir() -> Option<&'static Dir> {
         let null = crate::views::get()?.own_uav(&dev, None)?;
         crate::engine::slot_mapped(BASE as usize, null);
         host::log!("gfx: the title-memory directory: {} MiB, null view at game slot {BASE} (host slot {null})", (PAGES * 8) >> 20);
-        Some(Dir { _dir: d, dir_ptr, dir_va, _faults: f, faults_ptr, faults_va, views: Mutex::new(HashMap::new()), held: Mutex::new(Vec::new()), count: AtomicU32::new(0), make_view: real_view })
+        Some(Dir { _dir: d, dir_ptr, dir_va, _faults: f, faults_ptr, faults_va, views: Mutex::new(Views::default()), count: AtomicU32::new(0), make_view: real_view, release: release_view })
     })
     .as_ref()
     .inspect(|d| {
@@ -155,9 +202,10 @@ fn rename(d: &Dir, va: usize, len: usize) {
                 AHEAD.hit();
             }
             _ => {
-                let e = unsafe { &mut *(d.dir_ptr as *mut [u32; 2]).add(page as usize) };
-                if *e != [0, 0] {
-                    *e = [0, 0];
+                let mut v = d.views.lock().unwrap_or_else(|e| e.into_inner());
+                let e = unsafe { *(d.dir_ptr as *const [u32; 2]).add(page as usize) };
+                if e != [0, 0] {
+                    set_entry(d, &mut v, page, [0, 0]);
                     UNNAMED.hit();
                 }
             }
@@ -278,32 +326,39 @@ fn name(d: &Dir, page: u64, h: &mem::GpuHome) -> Result<(), &'static str> {
         return Err("across a 4 GiB window of its home");
     }
     let key = (windows::core::Interface::as_raw(&h.resource) as usize, window);
-    let n = {
-        let mut v = d.views.lock().unwrap();
-        match v.get(&key) {
-            Some(&n) => n,
-            None => {
-                let n = d.count.load(Relaxed) + 1;
-                if n > VIEWS {
-                    if VIEWS_FULL.hit() == 1 {
-                        host::log!("gfx: the title-memory directory's {VIEWS} views are all taken: pages of further homes stay unnamed (counted)");
-                    }
-                    return Err("past the directory's views");
+    let mut v = d.views.lock().unwrap_or_else(|e| e.into_inner());
+    let n = match v.by_key.get(&key) {
+        Some(&n) => n,
+        None => {
+            let reuse = FREE.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let n = reuse.unwrap_or(d.count.load(Relaxed) + 1);
+            if n > VIEWS {
+                if VIEWS_FULL.hit() == 1 {
+                    host::log!("gfx: the title-memory directory's {VIEWS} views are all taken: pages of further homes stay unnamed (counted)");
                 }
-                let first = window << 32;
-                let bytes = (rd.Width - first).min(1 << 32);
-                if !(d.make_view)(&h.resource, first, bytes, n) {
-                    return Err("its view could not be made");
-                }
-                d.held.lock().unwrap().push(h.resource.clone());
-                v.insert(key, n);
-                d.count.store(n, Relaxed);
-                n
+                return Err("past the directory's views");
             }
+            let first = window << 32;
+            let bytes = (rd.Width - first).min(1 << 32);
+            if !(d.make_view)(&h.resource, first, bytes, n) {
+                if let Some(n) = reuse {
+                    FREE.lock().unwrap_or_else(|e| e.into_inner()).push(n);
+                }
+                return Err("its view could not be made");
+            }
+            if v.slots.len() <= n as usize {
+                v.slots.resize(n as usize + 1, None);
+            }
+            v.slots[n as usize] = Some((key, h.resource.clone(), 0));
+            v.by_key.insert(key, n);
+            if reuse.is_none() {
+                d.count.store(n, Relaxed);
+            }
+            host::meter::gauge("gfx: title-memory directory views live", v.by_key.len() as f64);
+            n
         }
     };
-    let e = unsafe { (d.dir_ptr as *mut [u32; 2]).add(page as usize) };
-    unsafe { *e = [n, (h.offset & 0xffff_ffff) as u32] };
+    set_entry(d, &mut v, page, [n, (h.offset & 0xffff_ffff) as u32]);
     Ok(())
 }
 
@@ -364,9 +419,12 @@ mod tests {
         fn no_view(_: &ID3D12Resource, _: u64, _: u64, _: u32) -> bool {
             true
         }
+        fn let_go(_: ID3D12Resource, n: u32) {
+            FREE.lock().unwrap().push(n);
+        }
         let (dir_res, dir_ptr, dir_va) = buffer(&dev, PAGES as u64 * 8, false).expect("the directory");
         let (faults_res, faults_ptr, faults_va) = buffer(&dev, FAULT_DWORDS as u64 * 4, true).expect("the faults buffer");
-        let d = Dir { _dir: dir_res, dir_ptr, dir_va, _faults: faults_res, faults_ptr, faults_va, views: Mutex::new(HashMap::new()), held: Mutex::new(Vec::new()), count: AtomicU32::new(0), make_view: no_view };
+        let d = Dir { _dir: dir_res, dir_ptr, dir_va, _faults: faults_res, faults_ptr, faults_va, views: Mutex::new(Views::default()), count: AtomicU32::new(0), make_view: no_view, release: let_go };
         let entry = |p: u64| unsafe { *(d.dir_ptr as *const [u32; 2]).add(p as usize) };
         // A home at page P + its first 0x400 bytes skipped (the game's address 0x400 into the buffer).
         let va: usize = 0x12_3450_0000;
@@ -404,12 +462,25 @@ mod tests {
         homes_changed(va, 16 << 16);
         assert_eq!(entry(p + 1), [0, 0], "not before the bind");
         rename_pending(&d);
-        assert_eq!(entry(p + 1), [3, 0x10000]);
+        assert_eq!(entry(p + 1), [1, 0x10000], "view 1 freed by the clear, its number reused");
         assert_eq!(entry(p + 8), [2, 0], "the inner home still wins its page");
         mem::clear_outer_home(va);
         mem::clear_home(va + (8 << 16), 1 << 16);
         rename(&d, va, 16 << 16);
         assert!((0..16).all(|k| entry(p + k) == [0, 0]));
-        assert_eq!(d.count.load(Relaxed), 3, "one view a home resource");
+        assert_eq!(d.count.load(Relaxed), 2, "one view a home resource, numbers reused once free");
+        // Every view let go once no page named it; the numbers come back.
+        assert!(d.views.lock().unwrap().by_key.is_empty(), "no home held");
+        let mut free = FREE.lock().unwrap().clone();
+        free.sort();
+        assert_eq!(free, [1, 2]);
+        // A new home takes a freed number, not a new one.
+        let r4 = home(1 << 16);
+        mem::set_home(va, 1 << 16, &r4, 0);
+        rename(&d, va, 1 << 16);
+        assert!(entry(p)[0] <= 2 && entry(p)[0] >= 1, "{:?}", entry(p));
+        assert_eq!(d.count.load(Relaxed), 2);
+        mem::clear_home(va, 1 << 16);
+        rename(&d, va, 1 << 16);
     }
 }
