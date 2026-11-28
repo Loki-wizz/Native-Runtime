@@ -319,10 +319,10 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     unsafe { views::copy_record(table + 7 * 32, ring - table, table, 0) };
     call!(dev, 24, fn(u32, usize, usize, u32), 2, ring + 32, table + 7 * 32, 0);
     call!(dev, 17, fn(*const (u64, u32), usize), std::ptr::null(), table + 9 * 32);
-    assert_eq!(host_slot_of((ring - table) / 32), Some(1_000_000 - 262_144));
+    assert_eq!(host_slot_of((ring - table) / 32), Some(views::host_slots() - 262_144));
     // The slot table (t2 space 900): ring slots and written persistent slots give their host slot,
     // a slot never written gives u32::MAX.
-    assert_eq!(views::slot_table_entry((ring - table) / 32), 1_000_000 - 262_144);
+    assert_eq!(views::slot_table_entry((ring - table) / 32), views::host_slots() - 262_144);
     assert_eq!(views::slot_table_entry(7), host_slot_of(7).unwrap());
     assert_eq!(views::slot_table_entry(100), u32::MAX);
     // A root signature with one two-view table, bound from the ring.
