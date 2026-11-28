@@ -143,6 +143,12 @@ pub(crate) unsafe extern "system" fn apu_enqueue(_h: usize, cmd: *const u32, _x:
     if opus::on() && opus::enqueue(cmd as *const u8) {
         return 0;
     }
+    silent(kind, id);
+    0
+}
+
+/// The answers without decode (sound off): each command gets the results the game handles.
+fn silent(kind: u32, id: u32) {
     if COMMANDS.hit() <= 3 {
         host::log!("sys: audio command type {kind} voice {id} (silent)");
     }
@@ -150,27 +156,28 @@ pub(crate) unsafe extern "system" fn apu_enqueue(_h: usize, cmd: *const u32, _x:
     match kind {
         1 | 3 => r.push_back((kind, id, 0)),
         5 => r.extend([(5, id, 0), (2, id, 0)]),
-        _ => host::stub!("sys: an audio command of a type not read yet (taken, no result)"),
+        _ => {
+            host::log!("sys: audio command of type {kind} (voice {id})");
+            host::stop!("sys: an audio command of a type not read (X-263 names 1, 3 and 5)");
+        }
     }
-    0
 }
 // XApuGetResultCount(handle, 0) -> how many results wait.
 pub(crate) unsafe extern "system" fn apu_result_count(_h: usize, _x: usize) -> u32 {
     RESULTS.lock().unwrap_or_else(|e| e.into_inner()).len() as u32
 }
-// XApuDequeueResult(handle, 0x20-byte record {type, id, ...}) -> HRESULT.
+/// The result record the game hands XApuDequeueResult: 0x40 bytes, a submit's bytes written at
+/// +0x34 (exe: X-495).
+const RESULT_BYTES: usize = 0x40;
+
+// XApuDequeueResult(handle, record {type, id, ..., +0x34 bytes written}) -> HRESULT.
 pub(crate) unsafe extern "system" fn apu_dequeue(_h: usize, rec: *mut u32) -> i32 {
     let Some((kind, id, bytes)) = RESULTS.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
         return 0x8000_4005u32 as i32;
     };
     if !rec.is_null() {
-        if opus::on() {
-            // The 0x40-byte record; a submit's +0x34 is the bytes written (X-495).
-            std::ptr::write_bytes(rec as *mut u8, 0, 0x40);
-            *rec.add(0x34 / 4) = bytes;
-        } else {
-            std::ptr::write_bytes(rec as *mut u8, 0, 0x20);
-        }
+        std::ptr::write_bytes(rec as *mut u8, 0, RESULT_BYTES);
+        *rec.add(0x34 / 4) = bytes;
         *rec = kind;
         *rec.add(1) = id;
     }
@@ -247,15 +254,16 @@ mod tests {
     #[test]
     fn every_voice_command_gets_the_results_the_game_handles() {
         unsafe {
-            for cmd in [[1u32, 7], [3, 7], [5, 7]] {
-                apu_enqueue(0, cmd.as_ptr(), 0);
+            // The silent answers directly: with VICTORY_SOUND=1 the enqueue hands them to the decode.
+            for (kind, id) in [(1u32, 7), (3, 7), (5, 7)] {
+                silent(kind, id);
             }
             assert_eq!(apu_result_count(0, 0), 4);
-            let mut rec = [0xffu32; 8];
+            let mut rec = [0xffu32; RESULT_BYTES / 4];
             let mut got = Vec::new();
             while apu_dequeue(0, rec.as_mut_ptr()) == 0 {
                 got.push((rec[0], rec[1]));
-                assert_eq!(rec[2..], [0; 6], "the rest of the record is zero");
+                assert_eq!(rec[2..], [0; RESULT_BYTES / 4 - 2], "the rest of the record is zero");
             }
             assert_eq!(got, [(1, 7), (3, 7), (5, 7), (2, 7)], "the stop frees the id last");
         }
