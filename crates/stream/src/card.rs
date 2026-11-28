@@ -114,7 +114,6 @@ type Run = (usize, u64, u64);
 /// texture's land in it (copied once, on the copy queue), and gives it back when its page leaves
 /// the GPU view. A tile with no card memory reads zeros (counted where binds resolve).
 struct Window {
-    base: u64,
     part_tiles: u64,
     parts: Vec<ID3D12Resource>,
     /// Card memory of each window tile that has some.
@@ -519,26 +518,12 @@ impl D3dCard {
         for (k, r) in parts.iter().enumerate() {
             WINDOW_PARTS.hit();
             let at = base + k as u64 * part;
-            mem::set_outer_home(at as usize, part.min(size - k as u64 * part) as usize, r, 0);
+            mem::set_outer_home_filled(at as usize, part.min(size - k as u64 * part) as usize, r, 0, window_filled);
         }
         let words = (size / tile).div_ceil(64) as usize;
         let _ = FILLED.set((base, size, (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect()));
-        self.window = Some(Window { base, part_tiles: part / tile, parts, runs: HashMap::new(), gens: HashMap::new() });
+        self.window = Some(Window { part_tiles: part / tile, parts, runs: HashMap::new(), gens: HashMap::new() });
         Ok(())
-    }
-
-    /// The window's parts register again where a clear of homes from `va` took them (mem's
-    /// clear drops outer homes that start in the span).
-    fn keep_window(&self, va: u64, len: u64) {
-        let Some(w) = self.window.as_ref() else { return };
-        let part = w.part_tiles * crate::pool::TILE;
-        for (k, r) in w.parts.iter().enumerate() {
-            let at = w.base + k as u64 * part;
-            if at >= va && at < va + len.max(1) {
-                let n = r.clone();
-                mem::set_outer_home(at as usize, unsafe { n.GetDesc() }.Width as usize, &n, 0);
-            }
-        }
     }
 
     /// One tile of card memory for the window, from a heap that holds buffers.
@@ -947,7 +932,6 @@ impl D3dCard {
             self.forgotten.push(id);
         }
         mem::clear_home(va as usize, t.len as usize);
-        self.keep_window(va, t.len);
         self.dropped.push(t.res.into());
         for run in t.heaps.into_values().chain(t.packed_heap) {
             self.retire_run(true, run);
@@ -1888,13 +1872,12 @@ mod tests {
         card.finish_page(j);
         assert_eq!(STALE_JOBS.get(), stale + 1);
         assert!(!window_filled(base + 2 * TILE));
-        // A clear of homes at the window's base keeps its outer home.
+        // A clear of homes at the window's base keeps its outer home (mem's clears are inner).
         mem::clear_home(base as usize, 4096);
-        card.keep_window(base, 4096);
         assert!(mem::home(base + 8).is_some_and(|h| h.offset == 8), "the window's home kept");
         pool.unmap(0, 16, View::Both, &mut card);
         drain_pages(&mut card, &bytes);
-        mem::clear_home(base as usize, window as usize);
+        mem::clear_outer_home(base as usize);
     }
 
     /// On the software renderer: a range's bytes reach a card buffer, which becomes its home;
