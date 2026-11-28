@@ -257,6 +257,20 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert!(call!(dev, 119, fn(*mut u8, u32, u32) -> HRESULT, record.as_mut_ptr(), 0x80, 0).is_ok());
     assert!(call!(queue, 23, fn(u32) -> HRESULT, 0).is_ok());
     assert!(call!(queue, 24, fn() -> HRESULT,).is_ok());
+    // Device slot 101 (a ray-tracing pipeline) fails cleanly with no object.
+    let mut so: P = 1 as P;
+    let sod = D3D12_STATE_OBJECT_DESC { Type: D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, ..Default::default() };
+    assert_eq!(call!(dev, 101, fn(*const D3D12_STATE_OBJECT_DESC, *const GUID, *mut P) -> HRESULT, &sod, &NO_IID, &mut so), E_FAIL);
+    assert!(so.is_null());
+    // A depth-stencil surface the game also writes (format 19 with both flags): the UAV flag is
+    // dropped at creation, and a view for writing on it is counted, named and made null.
+    let ds = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G8X24_TYPELESS,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() };
+    let depth = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &ds, D3D12_RESOURCE_STATE_COMMON);
+    let before = UAV_ON_DROPPED.get();
+    let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32_UINT, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, ..Default::default() };
+    call!(dev, 19, fn(P, P, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, usize), depth, std::ptr::null_mut(), &uav, view0 + 32 * 100);
+    assert_eq!(UAV_ON_DROPPED.get(), before + 1, "a view for writing on the dropped flag is counted");
     // Something rt retires while the list records: it must live until that list's submission is done.
     let retired = real_resource(upload).unwrap();
     let refs = |r: &ID3D12Resource| unsafe {

@@ -79,7 +79,8 @@ pub struct BatchedDesc2 {
 }
 
 /// Where the game's bytes live on the card: (game address, byte count) to the real GPU address.
-/// The call is also the bind: the owner of the home may send arrived bytes to the card here.
+/// The call is also the bind: `rt::mem_home` tells stream of the range first, so bytes that
+/// arrived in the streaming pool reach the card before the build reads them.
 pub type Home<'a> = &'a dyn Fn(u64, u64) -> Option<u64>;
 
 fn index_bytes(f: DXGI_FORMAT) -> u64 {
