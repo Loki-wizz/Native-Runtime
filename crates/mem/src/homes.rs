@@ -91,8 +91,17 @@ impl Entry {
         let buffer = unsafe { r.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
         // A placed resource answers with its heap's properties; a reserved one fails (tiles on the card).
         let mut p = D3D12_HEAP_PROPERTIES::default();
-        let pc = unsafe { r.GetHeapProperties(Some(&mut p), None) }.is_ok() && !crate::ledger::local(&p);
-        Entry { len, res: Res(r.clone()), offset, gpu: if buffer { unsafe { r.GetGPUVirtualAddress() } } else { 0 }, filled: None, pc: if pc { pc_class(va) } else { 0 } }
+        // Buffers only: a texture's home is on the card, and asking a reserved texture raises
+        // Direct3D error 901 at every home set (boot1: 15,531 of them, the start screen at 4 fps).
+        let pc = buffer && unsafe { r.GetHeapProperties(Some(&mut p), None) }.is_ok() && !crate::ledger::local(&p);
+        Entry { pc: if pc { pc_class(va) } else { 0 }, ..Entry::on_card(len, r, offset) }
+    }
+
+    /// A home over tiles (stream's window parts: reserved buffers, on the card): its heap is not
+    /// asked (a reserved resource has none; asking raises Direct3D error 901).
+    fn on_card(len: usize, r: &ID3D12Resource, offset: u64) -> Entry {
+        let buffer = unsafe { r.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+        Entry { len, res: Res(r.clone()), offset, gpu: if buffer { unsafe { r.GetGPUVirtualAddress() } } else { 0 }, filled: None, pc: 0 }
     }
 
     fn gpu_at(&self, base: usize, va: usize, bytes: u64) -> (u64, u64) {
@@ -270,7 +279,7 @@ pub fn set_outer_home(va: usize, len: usize, resource: &ID3D12Resource, offset: 
 /// `set_outer_home`, with `filled(address)` saying whether that address's bytes are there
 /// yet: every lookup into it that finds them missing is counted (it reads zeros).
 pub fn set_outer_home_filled(va: usize, len: usize, resource: &ID3D12Resource, offset: u64, filled: fn(u64) -> bool) {
-    set_outer(va, Entry { filled: Some(filled), ..Entry::new(va, len, resource, offset) });
+    set_outer(va, Entry { filled: Some(filled), ..Entry::on_card(len, resource, offset) });
 }
 
 /// Enclosing homes that overlap one another, set together (stream's window parts, lane E: each
@@ -282,7 +291,7 @@ pub fn set_outer_homes_filled(parts: &[(usize, usize, ID3D12Resource)], filled: 
         let mut g = OUTER.write().unwrap();
         let (keep, gone) = std::mem::take(&mut *g).into_iter().partition(|(b, x)| parts.iter().all(|(va, len, _)| b + x.len <= *va || *b >= va + len));
         *g = keep;
-        g.extend(parts.iter().map(|(va, len, r)| (*va, Entry { filled: Some(filled), ..Entry::new(*va, *len, r, 0) })));
+        g.extend(parts.iter().map(|(va, len, r)| (*va, Entry { filled: Some(filled), ..Entry::on_card(*len, r, 0) })));
         gone
     };
     let mut ranges: Vec<(usize, usize)> = gone.iter().map(|(b, e)| (*b, e.len)).collect();

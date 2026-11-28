@@ -162,6 +162,15 @@ pub fn make_heap(device: &ID3D12Device, tiles: u64, flags: D3D12_HEAP_FLAGS) -> 
 pub const TEXTURE_TILES: D3D12_HEAP_FLAGS = D3D12_HEAP_FLAGS(D3D12_HEAP_FLAG_DENY_BUFFERS.0 | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES.0);
 pub const WINDOW_HEAP: D3D12_HEAP_FLAGS = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
 
+/// A small-texture heap: 64 MiB in 4 KiB units.
+const SMALL_CHUNK: u64 = 16384;
+static SMALL_MADE: host::Counter = host::Counter::new("stream: small streamed textures placed at 4 KiB in shared heaps (no 64 KiB tile per level)");
+
+fn small_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SMALL_TEXTURES").map_or(true, |v| v != "0"))
+}
+
 static STALE_JOBS: host::Counter = host::Counter::new("stream: sends dropped at their finish (the range was freed or sent again meanwhile)");
 static UNKNOWN_AS_4KB_S: host::Counter = host::Counter::new("stream: streamed textures with Layout UNKNOWN read as 4KB_S (inferred from the game's texture sizes)");
 static WRITTEN_MADE: host::Counter = host::Counter::new("stream: processor-written textures made on the card (outside the streaming window)");
@@ -201,9 +210,17 @@ struct Slot {
 }
 
 pub struct D3dCard {
+    /// Small textures' heaps, in 4 KiB units, and runs going back after the card's last use.
+    small_tiles: Runs,
+    small_heaps: Vec<Option<ID3D12Heap>>,
+    /// Small textures placed (`VICTORY_SMALL_TEXTURES`; a test of reserved levels turns it off).
+    small_ok: bool,
+    retire_small: VecDeque<(u64, gfx::CardMark, Run)>,
     /// The batch being recorded (its value already taken: `value`), submitted by `flush`.
     open: Option<Slot>,
     batched: u32,
+    /// When the open batch was opened (the flusher's watch logs one left open too long).
+    open_since: Option<std::time::Instant>,
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
@@ -488,6 +505,8 @@ struct Tex {
     source: Option<u64>,
     /// The pool ranges over its levels.
     ranges: Vec<u64>,
+    /// A small texture placed in a shared heap at 4 KiB alignment: its run of 4 KiB units.
+    small: Option<Run>,
 }
 
 /// A pool range over a texture: subresources whose console bytes are the range's bytes.
@@ -576,7 +595,7 @@ impl D3dCard {
             let _ = fence.SetName(windows::core::w!("stream copy fence"));
         }
         let _ = COPY_FENCE.set(fence.clone());
-        Ok(D3dCard { open: None, batched: 0, device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new() })
+        Ok(D3dCard { open: None, batched: 0, open_since: None, device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), retire_small: VecDeque::new() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
@@ -587,6 +606,7 @@ impl D3dCard {
         let mut s = self.new_slot()?;
         self.value += 1;
         s.value = self.value;
+        self.open_since = Some(std::time::Instant::now());
         Ok(s)
     }
 
@@ -644,6 +664,9 @@ impl D3dCard {
     /// The open batch submitted and signalled (nothing to do without one).
     pub fn flush(&mut self) -> windows::core::Result<()> {
         let Some(s) = self.open.take() else { return Ok(()) };
+        if let Some(t) = self.open_since.take() {
+            host::meter::count("stream: microseconds copy batches stayed open", t.elapsed().as_micros() as u64, false);
+        }
         BATCHES.hit();
         BATCHED.add(self.batched as u64);
         self.batched = 0;
@@ -909,6 +932,61 @@ impl D3dCard {
         for c in self.page_tiles.release_empty() {
             self.page_heaps[c] = None;
             HEAPS_GIVEN_UP.hit();
+        }
+        while self.retire_small.front().is_some_and(|r| r.0 <= done && r.1.passed()) {
+            let (_, _, (c, s, n)) = self.retire_small.pop_front().unwrap();
+            self.small_tiles.give(c, s, n);
+        }
+        for c in self.small_tiles.release_empty() {
+            self.small_heaps[c] = None;
+            HEAPS_GIVEN_UP.hit();
+        }
+    }
+
+    /// A placed texture at 4 KiB alignment in a small-texture heap, when the card allows the
+    /// small alignment for it (all of it in 64 KiB): the resource and its run.
+    fn small(&mut self, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Resource, Run)> {
+        if !self.small_ok {
+            return None;
+        }
+        let d = D3D12_RESOURCE_DESC { Alignment: 4096, Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, ..*desc };
+        let info = unsafe { self.device.GetResourceAllocationInfo(0, &[d]) };
+        if info.Alignment != 4096 || info.SizeInBytes == u64::MAX || info.SizeInBytes > 65536 {
+            return None;
+        }
+        let units = info.SizeInBytes.div_ceil(4096);
+        let (c, at) = match self.small_tiles.take(units, 1) {
+            Some(r) => r,
+            None => {
+                let size = self.small_tiles.chunk_for(units);
+                let h = make_heap(&self.device, size.div_ceil(16), TEXTURE_TILES).ok()?;
+                self.small_heaps.push(Some(h));
+                self.small_tiles.add(size.div_ceil(16) * 16);
+                self.small_tiles.take(units, 1)?
+            }
+        };
+        let cast = gfx::castable_formats(d.Format, false);
+        let d1 = D3D12_RESOURCE_DESC1 { Dimension: d.Dimension, Alignment: 4096, Width: d.Width, Height: d.Height, DepthOrArraySize: d.DepthOrArraySize, MipLevels: d.MipLevels, Format: d.Format, SampleDesc: d.SampleDesc, Layout: d.Layout, Flags: d.Flags, ..Default::default() };
+        let made = (|| -> windows::core::Result<ID3D12Resource> {
+            let dev: ID3D12Device10 = self.device.cast()?;
+            let heap = self.small_heaps[c].as_ref().expect("a run's heap is held while the run is");
+            let mut r: Option<ID3D12Resource> = None;
+            unsafe { dev.CreatePlacedResource2(heap, at * 4096, &d1, D3D12_BARRIER_LAYOUT_COMMON, None, (!cast.is_empty()).then_some(&cast[..]), &mut r)? };
+            Ok(r.unwrap())
+        })();
+        match made {
+            Ok(r) => {
+                SMALL_MADE.hit();
+                Some((r, (c, at, units)))
+            }
+            Err(e) => {
+                self.small_tiles.give(c, at, units);
+                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                    host::log!("stream: a small texture ({}x{} format {}) not placed: {e}", d.Width, d.Height, d.Format.0);
+                }
+                None
+            }
         }
     }
 
@@ -1215,10 +1293,16 @@ impl D3dCard {
             return Vec::new();
         };
         let len = slice as u64 * slices as u64;
-        let reserved = if slices == 1 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D { self.reserved(&desc).ok() } else { None };
-        let (res, reserved) = match reserved {
-            Some(r) => (r, true),
-            None => match self.committed(&desc) {
+        // A small texture (all of it in 64 KiB) placed at 4 KiB in a shared heap, as a PC engine
+        // pools its small textures: reserved, each level would take a 64 KiB tile of its own
+        // (gate5j: 13,341 filled streamed textures of 256 MB in about 1.2 GB of tiles).
+        let small = self.small(&desc);
+        let reserved = if small.is_none() && slices == 1 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D { self.reserved(&desc).ok() } else { None };
+        let small_run = small.as_ref().map(|s| s.1);
+        let (res, reserved) = match (small, reserved) {
+            (Some((r, _)), _) => (r, false),
+            (None, Some(r)) => (r, true),
+            (None, None) => match self.committed(&desc) {
                 Ok(r) => (r, false),
                 Err(e) => {
                     FAILED.hit();
@@ -1268,7 +1352,7 @@ impl D3dCard {
         let ids = ranges.iter().map(|r| r.2).collect();
         note_fill(va, MADE_POOL, len);
         crate::ledger::made(va, crate::ledger::Route::Streamed, desc_tuple(d), len, proven);
-        self.textures.insert(va, Tex { res, desc, game, len, pattern, levels, reserved, tiling, packed, heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: None, ranges: ids });
+        self.textures.insert(va, Tex { res, desc, game, len, pattern, levels, reserved, tiling, packed, heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: None, ranges: ids, small: small_run });
         ranges
     }
 
@@ -1319,6 +1403,9 @@ impl D3dCard {
             unsafe { self.queue.UpdateTileMappings(&t.res, 1, None, None, None, 1, Some(&D3D12_TILE_RANGE_FLAG_NULL), None, None, D3D12_TILE_MAPPING_FLAG_NONE) };
         }
         self.let_go(t.res);
+        if let Some(run) = t.small {
+            self.retire_small.push_back((self.value + 1, gfx::card_mark(), run));
+        }
         for run in t.heaps.into_values().chain(t.packed_heap).flatten() {
             self.retire_run(true, run);
         }
@@ -1532,7 +1619,7 @@ impl D3dCard {
         WRITTEN_MADE.hit();
         crate::ledger::made(va, crate::ledger::Route::ProcessorWritten, desc_tuple(d), len, proof(&shape));
         note_fill(va, MADE_WRITTEN, len);
-        self.textures.insert(va, Tex { res: res.clone(), desc, game: (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1)), len, pattern: shape.pattern, levels: shape.levels, reserved: false, tiling: Vec::new(), packed: D3D12_PACKED_MIP_INFO::default(), heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: Some(va), ranges: Vec::new() });
+        self.textures.insert(va, Tex { res: res.clone(), desc, game: (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1)), len, pattern: shape.pattern, levels: shape.levels, reserved: false, tiling: Vec::new(), packed: D3D12_PACKED_MIP_INFO::default(), heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: Some(va), ranges: Vec::new(), small: None });
         let all: Vec<u32> = (0..shape.mips * shape.arrays).collect();
         if !self.convert_source(va, &all) {
             return false;
@@ -1789,6 +1876,13 @@ impl D3dCard {
         self.queue.clone()
     }
 
+    /// The open batch: (its fence value, how long it has been open, its copies, the value
+    /// the queue has passed).
+    pub fn open_batch(&self) -> Option<(u64, std::time::Duration, u32, u64)> {
+        let s = self.open.as_ref()?;
+        Some((s.value, self.open_since.map_or(std::time::Duration::ZERO, |t| t.elapsed()), self.batched, unsafe { self.fence.GetCompletedValue() }))
+    }
+
     pub fn idle(&self) -> bool {
         self.open.is_none() && unsafe { self.fence.GetCompletedValue() >= self.value }
     }
@@ -1997,6 +2091,8 @@ mod tests {
         };
         let device = warp();
         let mut card = D3dCard::new(device, |_, _| {}).unwrap();
+        // Reserved levels are what this checks: no small texture placed whole.
+        card.small_ok = false;
         let (base, window) = (0x7_4000_0000u64, 16 * TILE);
         let mut mem_bytes = vec![0u8; window as usize];
         let mut pool = Pool::new(base, window, 16);
@@ -2319,6 +2415,100 @@ mod tests {
         let inline = HEAPS_INLINE.get();
         card.tile_run((TILE_CHUNK / 2) as u32).unwrap();
         assert_eq!(HEAPS_INLINE.get(), inline, "served by the heap made ahead");
+    }
+
+    /// A small streamed texture is placed at 4 KiB in a shared heap, not reserved (no 64 KiB
+    /// tile per level); its bytes convert into it; dropped, its run goes back once the card is
+    /// past it, and a large texture is still reserved.
+    #[test]
+    fn small_textures_are_placed_at_4_kib() {
+        let device = warp();
+        let mut card = D3dCard::new(device.clone(), |_, _| {}).unwrap();
+        let (_mapped, va) = game_memory();
+        let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x100), ..Default::default() };
+        let mut ids = 0u64;
+        card.texture(va, &d, &mut |_, _| { ids += 1; ids });
+        let t = &card.textures[&va];
+        if t.small.is_none() {
+            eprintln!("SKIPPED: the device gave no 4 KiB alignment");
+            mem::clear_home(0, 0);
+            return;
+        }
+        assert!(!t.reserved, "placed, not reserved");
+        let (res, desc) = (t.res.clone(), t.desc);
+        let shape = layout::Shape::of(3, 64, 64, 1, 1, 61, 0x100, 1).unwrap();
+        let bytes: Vec<u8> = (0..shape.slice).map(|i| (i * 11) as u8).collect();
+        card.convert_into(&res, &desc, &shape.pattern, &shape.levels, &[0], &|_| &bytes[..]).unwrap();
+        wait_idle(&mut card);
+        let mut lin = vec![0u8; 64 * 64];
+        layout::detile_level(shape.pattern, &shape.levels[0], &bytes, &mut lin, 64, 0);
+        assert!(read_back(&mut card, &res, &desc, 1)[0] == lin, "its bytes on the card");
+        drop(res);
+        let free = card.small_tiles.free_units();
+        // Described again at another format family: the old one dropped, its run retired.
+        let d2 = D3D12_RESOURCE_DESC1 { Format: DXGI_FORMAT_R16_UNORM, ..d };
+        card.texture(va, &d2, &mut |_, _| { ids += 1; ids });
+        assert_eq!(card.retire_small.len(), 1, "the old run retired");
+        let big = va + 0x40000;
+        let d3 = D3D12_RESOURCE_DESC1 { Width: 1024, Height: 1024, MipLevels: 1, ..d };
+        card.texture(big, &d3, &mut |_, _| { ids += 1; ids });
+        assert!(card.textures[&big].small.is_none(), "a large texture is not small");
+        wait_idle(&mut card);
+        let t = std::time::Instant::now();
+        while !card.retire_small.is_empty() {
+            assert!(t.elapsed().as_secs() < 20, "the run never went back");
+            // A copy to move the queue's fence past the retire point, then reclaim.
+            card.convert_into(&res_of(&card, big), &card.textures[&big].desc.clone(), &shape.pattern, &shape.levels, &[], &|_| &bytes[..]).ok();
+            wait_idle(&mut card);
+            card.reclaim();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = free;
+        assert_eq!(card.small_tiles.total() - card.small_tiles.free_units(), card.textures[&va].small.unwrap().2, "only the new texture's run is in use: the old one is free again");
+        mem::clear_home(0, 0);
+    }
+
+    fn res_of(card: &D3dCard, va: u64) -> ID3D12Resource {
+        card.textures[&va].res.clone()
+    }
+
+    /// A game queue that waits as gfx makes it wait (the value the card's `wait` names): a
+    /// copy left in the open batch holds it, the batch's submission frees it, and the open
+    /// batch is named with its value (the flusher's watch) until then.
+    #[test]
+    fn a_queue_waiting_on_an_open_batch_runs_once_it_is_submitted() {
+        static WAITS: Mutex<Vec<(ID3D12Fence, u64)>> = Mutex::new(Vec::new());
+        fn wait(f: &ID3D12Fence, v: u64) {
+            WAITS.lock().unwrap().push((f.clone(), v));
+        }
+        use std::sync::Mutex;
+        let device = warp();
+        let mut card = D3dCard::new(device.clone(), wait).unwrap();
+        let d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+        let res = card.committed(&d).unwrap();
+        let shape = layout::Shape::of(3, 64, 64, 1, 1, 61, 0x100, 1).unwrap();
+        let bytes = vec![7u8; shape.slice];
+        card.convert_into(&res, &d, &shape.pattern, &shape.levels, &[0], &|_| &bytes[..]).unwrap();
+        let (fence, v) = WAITS.lock().unwrap().last().cloned().expect("the copy named its value");
+        let (bv, _, n, _) = card.open_batch().expect("the copy is in the open batch");
+        assert_eq!((bv, n), (v, 1), "the value waited for is the open batch's");
+        // The game's queue: waits for the value, then marks that its next lists ran.
+        let game: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }) }.unwrap();
+        let ran: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        unsafe {
+            game.Wait(&fence, v).unwrap();
+            game.Signal(&ran, 1).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(unsafe { ran.GetCompletedValue() }, 0, "held while the batch is open");
+        assert!(BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire), "the flusher is told");
+        card.flush().unwrap();
+        let t = std::time::Instant::now();
+        while unsafe { ran.GetCompletedValue() } < 1 {
+            assert!(t.elapsed().as_secs() < 10, "the game's queue never ran after the batch's submission");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(card.open_batch().is_none());
     }
 
     #[test]

@@ -208,19 +208,70 @@ impl Card for NoCard {
 
 /// Submits an open copy batch about once a millisecond (the game's queues wait for its value).
 fn flusher() {
+    let mut last_watch = std::time::Instant::now();
     loop {
         std::thread::sleep(std::time::Duration::from_millis(1));
-        if crate::card::HEAPS_LOW.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            make_heaps_ahead();
+        let r = std::panic::catch_unwind(|| {
+            if crate::card::HEAPS_LOW.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                make_heaps_ahead();
+            }
+            if crate::card::BATCH_OPEN.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                flush_step();
+            }
+        });
+        if r.is_err() {
+            FLUSHER_PANICKED.hit();
+            host::log!("stream: the flusher's step panicked (it goes on)");
         }
-        if crate::card::BATCH_OPEN.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            let mut g = wire_lock!();
-            if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
-                if let Err(e) = c.flush() {
-                    host::log!("stream: a copy batch refused: {e}");
-                }
+        if last_watch.elapsed() >= std::time::Duration::from_millis(100) {
+            last_watch = std::time::Instant::now();
+            let _ = std::panic::catch_unwind(watch_holds);
+        }
+    }
+}
+
+static FLUSHER_PANICKED: host::Counter = host::Counter::new("stream: flusher steps that panicked (the flusher goes on)");
+static LONG_BATCHES: host::Counter = host::Counter::new("stream: copy batches seen open over 50 ms (the game's queues wait for their value)");
+static LONG_TICKETS: host::Counter = host::Counter::new("stream: gate tickets seen unpassed over 500 ms (the game's queues wait for them)");
+
+/// What the flusher does with an open batch: submitted.
+fn flush_step() {
+    let mut g = wire_lock!();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        if let Err(e) = c.flush() {
+            host::log!("stream: a copy batch refused: {e}");
+        }
+    }
+}
+
+/// Every 100 ms: a batch open over 50 ms or a ticket unpassed over 500 ms is counted and its
+/// first lines logged with what holds it (the game's queues wait for both).
+fn watch_holds() {
+    static LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let line = |m: String| {
+        if LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+            host::log!("{m}");
+        }
+    };
+    if let Ok(mut g) = LIVE.try_lock() {
+        if let Some(c) = g.as_mut().and_then(|l| l.card.as_mut()) {
+            if let Some((v, age, n, done)) = c.open_batch().filter(|b| b.1 > std::time::Duration::from_millis(50)) {
+                LONG_BATCHES.hit();
+                line(format!("stream: copy batch {v} open {} ms with {n} copies (the queue has passed {done}; flusher flag {})", age.as_millis(), crate::card::BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire)));
             }
         }
+    }
+    let (head, last, queued) = {
+        let q = CONV.lock().unwrap_or_else(|e| e.into_inner());
+        (q.0.front().map(|x| (x.1, x.2.elapsed())), q.1, q.0.len())
+    };
+    let now = CONV_NOW.lock().unwrap_or_else(|e| e.into_inner()).map(|(k, t, at)| (k, t, at.elapsed()));
+    let passed = PASSED_TO.load(std::sync::atomic::Ordering::Acquire);
+    let long = now.is_some_and(|n| n.2 > std::time::Duration::from_millis(500)) || head.is_some_and(|h| h.1 > std::time::Duration::from_millis(500));
+    if long && passed < last {
+        LONG_TICKETS.hit();
+        let gate = GATE.get().map(|g| unsafe { g.0.GetCompletedValue() });
+        line(format!("stream: gate tickets handed to {last}, passed to {passed} (fence {gate:?}); the converter on {now:?}; {queued} queued, the oldest {head:?}"));
     }
 }
 
@@ -251,6 +302,7 @@ pub fn start() {
         gfx::on_console_size(console_size);
         gfx::on_processor_textures(texture_mapped, mapped_frame);
         gfx::on_texture_read_back(crate::readback::texture_read);
+        gfx::on_texture_write_back(crate::readback::texture_unmapped);
         // gfx's stall and removal reports name the copy queue's state; its bound-views log names
         // what stream filled behind each view (lane C).
         gfx::add_report(crate::card::copy_queue_report);
@@ -676,7 +728,10 @@ unsafe impl Send for Gate {}
 unsafe impl Sync for Gate {}
 
 /// The queue and the last ticket given.
-static CONV: Mutex<(std::collections::VecDeque<(Conv, u64)>, u64)> = Mutex::new((std::collections::VecDeque::new(), 0));
+static CONV: Mutex<(std::collections::VecDeque<(Conv, u64, std::time::Instant)>, u64)> = Mutex::new((std::collections::VecDeque::new(), 0));
+/// The converter's item now: (kind, ticket, since).
+static CONV_NOW: Mutex<Option<(&'static str, u64, std::time::Instant)>> = Mutex::new(None);
+static PASSED_TO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CONV_READY: std::sync::Condvar = std::sync::Condvar::new();
 static GATE: std::sync::OnceLock<Gate> = std::sync::OnceLock::new();
 static CONVERTER: Once = Once::new();
@@ -719,7 +774,7 @@ fn hand(c: Conv, gated: bool) -> Result<(), Conv> {
         } else {
             0
         };
-        q.0.push_back((c, t));
+        q.0.push_back((c, t, std::time::Instant::now()));
         t
     };
     CONVERTER.call_once(|| {
@@ -736,7 +791,7 @@ fn hand(c: Conv, gated: bool) -> Result<(), Conv> {
 
 fn converter() {
     loop {
-        let (c, t) = {
+        let (c, t, at) = {
             let mut q = CONV.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if let Some(x) = q.0.pop_front() {
@@ -745,6 +800,13 @@ fn converter() {
                 q = CONV_READY.wait(q).unwrap_or_else(|e| e.into_inner());
             }
         };
+        let kind = match c {
+            Conv::Mapped(..) => "a first map",
+            Conv::Frame(Some(_)) => "an unmap",
+            Conv::Frame(None) => "the once-a-frame pass",
+            Conv::Planes(_) => "a Bink decode",
+        };
+        *CONV_NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some((kind, t, std::time::Instant::now()));
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match c {
             Conv::Mapped(va, res, d) => texture_mapped_now(va, &res, &d),
             Conv::Frame(only) => mapped_frame_now(only),
@@ -754,8 +816,17 @@ fn converter() {
             CONV_PANICKED.hit();
         }
         if t != 0 {
-            pass(t);
+            if std::panic::catch_unwind(|| pass(t)).is_err() {
+                CONV_PANICKED.hit();
+                // The gate never left behind: passed on the processor.
+                if let Some(g) = GATE.get() {
+                    let _ = unsafe { g.0.Signal(t) };
+                }
+            }
+            PASSED_TO.store(t, std::sync::atomic::Ordering::Release);
+            host::meter::count("stream: gate ticket microseconds, handed to passed", at.elapsed().as_micros() as u64, false);
         }
+        *CONV_NOW.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 

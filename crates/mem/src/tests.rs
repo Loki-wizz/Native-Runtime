@@ -687,6 +687,58 @@ fn only_streamed_textures_are_marked_for_demotion_first() {
     assert_eq!(lowered(), before + 1, "the texture heap only");
 }
 
+/// Reserved resources, debug layer on (its own process: `cargo test -p mem reserved -- --ignored`):
+/// a home set on a reserved texture, stream's window parts over a reserved buffer, and the ledger
+/// handed a reserved texture raise no Direct3D message (gate boot1: error 901 at every home set).
+#[test]
+#[ignore]
+fn reserved_resources_take_homes_and_the_ledger_with_no_debug_message() {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_11_0, Direct3D12::*, Dxgi::Common::*, Dxgi::*};
+    let dev: ID3D12Device = unsafe {
+        let mut dbg: Option<ID3D12Debug> = None;
+        D3D12GetDebugInterface(&mut dbg).unwrap();
+        dbg.unwrap().EnableDebugLayer();
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&f.EnumWarpAdapter::<IDXGIAdapter>().unwrap(), D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    let q: ID3D12InfoQueue = dev.cast().unwrap();
+    attach_device(&dev);
+    let reserved = |d: D3D12_RESOURCE_DESC| {
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateReservedResource(&d, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let one = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+    let tex = reserved(D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 256, Height: 256, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: one, Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..Default::default() });
+    let buf = reserved(D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 1 << 20, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: one, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() });
+    let before = unsafe { q.GetNumStoredMessages() };
+    let c = va(4 << 20, 0x20003000, 0x183, 0x22004);
+    set_home(c, 1 << 16, &tex, 0);
+    assert_eq!(home(c as u64).map(|h| h.pc), Some(0), "a texture's home is the card's");
+    set_outer_homes_filled(&[(c + (1 << 20), 1 << 20, buf.clone())], |_| true);
+    assert_eq!(home((c + (1 << 20)) as u64).map(|h| h.pc), Some(0), "a window over tiles is the card's");
+    ledger::resource("reserved test", &tex);
+    let messages: Vec<String> = (before..unsafe { q.GetNumStoredMessages() }).filter_map(|i| unsafe {
+        let mut n = 0;
+        q.GetMessage(i, None, &mut n).ok()?;
+        let mut b = vec![0u8; n];
+        let m = b.as_mut_ptr() as *mut D3D12_MESSAGE;
+        q.GetMessage(i, Some(m), &mut n).ok()?;
+        Some(String::from_utf8_lossy(std::slice::from_raw_parts((*m).pDescription, (*m).DescriptionByteLength)).into_owned())
+    }).collect();
+    assert!(messages.is_empty(), "debug layer: {messages:?}");
+    // The layer does report it: asking the reserved buffer directly is one message.
+    let mut p = D3D12_HEAP_PROPERTIES::default();
+    let n = unsafe { q.GetNumStoredMessages() };
+    let _ = unsafe { buf.GetHeapProperties(Some(&mut p), None) };
+    assert!(unsafe { q.GetNumStoredMessages() } > n, "the debug layer reports a reserved resource asked for its heap");
+    clear_home(c, 1 << 16);
+    clear_outer_home(c + (1 << 20));
+}
+
 /// VICTORY_MEM_POOL_IN_PC=1 on the software renderer, debug layer on (its own process: the pool is
 /// one per process; `cargo test -p mem pool_in_pc -- --ignored`): with the device there first, the
 /// pool is answered at once in PC memory (no fence, no driver wait), takes the game's
