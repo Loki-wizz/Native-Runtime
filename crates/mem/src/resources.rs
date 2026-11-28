@@ -176,7 +176,11 @@ fn made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> Resourc
     };
     MADE.hit();
     let targets = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    let target = flags.0 & targets.0 != 0;
+    // A texture the card writes gets a card heap of its own. A buffer stays a window of the area
+    // (a piece, or the opened PC memory): the game sub-allocates its small buffers out of one
+    // resource and views them past their own length up to the arena's end (X-703, gate5g), which
+    // a card heap of the buffer's own size refuses.
+    let target = flags.0 & targets.0 != 0 && !buffer;
     {
         let mut live = LIVE.lock().unwrap();
         if let Some((&b, &(l, _))) = live.range(..va + len).next_back().filter(|(&b, &(l, _))| b + l > va) {

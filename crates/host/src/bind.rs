@@ -952,6 +952,15 @@ unsafe extern "system" fn entry_thread(arg: *mut c_void) -> u32 {
 
 const OVERRIDES: &[(&str, fn() -> usize)] = &[
     ("Sleep", || crate::timer::sleep as *const () as usize),
+    // The wait watcher (waits.rs): the game's waits held in their thread's slot, its objects named.
+    ("WaitForSingleObject", || crate::waits::wait_one as *const () as usize),
+    ("WaitForSingleObjectEx", || crate::waits::wait_one_ex as *const () as usize),
+    ("WaitForMultipleObjects", || crate::waits::wait_many as *const () as usize),
+    ("CreateEventW", || crate::waits::create_event_w as *const () as usize),
+    ("CreateEventA", || crate::waits::create_event_a as *const () as usize),
+    ("CreateSemaphoreW", || crate::waits::create_semaphore_w as *const () as usize),
+    ("CreateSemaphoreExW", || crate::waits::create_semaphore_ex_w as *const () as usize),
+    ("CreateMutexA", || crate::waits::create_mutex_a as *const () as usize),
     ("VirtualFree", || virtual_free as *const () as usize),
     ("LoadLibraryExW", || load_library_ex_w as *const () as usize),
     ("LoadLibraryExA", || load_library_ex_a as *const () as usize),

@@ -101,24 +101,8 @@ unsafe extern "system" fn stall_watch(_: *mut c_void) -> u32 {
                 // Held suspended for the register read and the walk (its stack must not move under
                 // the unwinder: walking a running thread faulted in ntdll); the walk allocates
                 // nothing, so a lock the thread holds is never needed while it is held.
-                let h = OpenThread(0x1a, 0, e.tid); // suspend/resume, get context, query
-                let mut ctx = Context([0; 1232]);
-                wr(ctx.0.as_mut_ptr() as usize + 0x30, 0x10_000bu32); // CONTEXT_FULL
-                let mut frames = [0usize; 28];
-                let mut k = 0;
-                let ok = h != 0 && SuspendThread(h) != u32::MAX && {
-                    let ok = GetThreadContext(h, &mut ctx) != 0;
-                    if ok {
-                        k = walk_into(&mut ctx, &mut frames);
-                    }
-                    ResumeThread(h);
-                    ok
-                };
-                if h != 0 {
-                    close(h);
-                }
-                if ok {
-                    log!("  thread {}: {}", e.tid, frames[..k].iter().map(|&a| place(a)).collect::<Vec<_>>().join(" <- "));
+                if let Some(s) = thread_stack(e.tid, 28) {
+                    log!("  thread {}: {s}", e.tid);
                 }
             }
             more = Thread32Next(snap, &mut e);
@@ -128,6 +112,33 @@ unsafe extern "system" fn stall_watch(_: *mut c_void) -> u32 {
             f();
         }
         crate::stop_counts();
+    }
+}
+
+/// Another thread's stack, `n` frames at most: the thread is held suspended for the register
+/// read and the walk (its stack must not move under the unwinder: walking a running thread
+/// faulted in ntdll); the walk allocates nothing, so a lock the thread holds is never needed
+/// while it is held. None if it cannot be opened or read.
+pub(crate) fn thread_stack(tid: u32, n: usize) -> Option<String> {
+    unsafe {
+        let h = OpenThread(0x1a, 0, tid); // suspend/resume, get context, query
+        if h == 0 {
+            return None;
+        }
+        let mut ctx = Context([0; 1232]);
+        wr(ctx.0.as_mut_ptr() as usize + 0x30, 0x10_000bu32); // CONTEXT_FULL
+        let mut frames = [0usize; 28];
+        let mut k = 0;
+        let ok = SuspendThread(h) != u32::MAX && {
+            let ok = GetThreadContext(h, &mut ctx) != 0;
+            if ok {
+                k = walk_into(&mut ctx, &mut frames[..n.min(28)]);
+            }
+            ResumeThread(h);
+            ok
+        };
+        close(h);
+        ok.then(|| frames[..k].iter().map(|&a| place(a)).collect::<Vec<_>>().join(" <- "))
     }
 }
 
