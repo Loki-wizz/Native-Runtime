@@ -706,6 +706,8 @@ struct Pre {
     /// Lists: submitted since the last reset (a second submit without a reset runs the same
     /// recording again).
     submitted_once: std::sync::atomic::AtomicBool,
+    /// Lists: the stand-ins of held submissions that still run this list's PC list.
+    stand_ins: Mutex<Vec<usize>>,
     /// Queues: fences this queue waits on before its next execute (`wait_before_next_submits`).
     waits: Mutex<Vec<(ID3D12Fence, u64)>>,
     /// Queues: the timestamps that time each submission (lane A's meter).
@@ -4673,6 +4675,90 @@ unsafe extern "system" fn dev_create_command_signature(this: *mut c_void, desc: 
 /// Slot 35: (count, lists, the frame's token, flags). The token and flags are the console's
 /// frame bookkeeping; the lists go to the real queue as they are.
 // exe: X-122
+/// Stand-in list objects with no PC list of their own (a held submission's view of one list).
+static SHELLS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Closed PC lists free for a game list to take at its reset: (type, list, its last run).
+static SPARE_LISTS: Mutex<Vec<(i32, usize, Option<(ID3D12Fence, u64)>)>> = Mutex::new(Vec::new());
+/// PC lists a reset left with their held submissions: (list, type, stand-ins still to run it).
+static DETACHED: Mutex<Vec<(usize, i32, usize)>> = Mutex::new(Vec::new());
+static SHARED: host::Counter = host::Counter::new("gfx: lists of a held submission given a stand-in (it takes the submission's holds, copies out, pages and last run; the PC list is shared)");
+static DETACHED_AT_RESET: host::Counter = host::Counter::new("gfx: list resets with a submission still held: the game's list took a spare PC list (no wait for the hold)");
+
+/// A held submission's own view of the game's list `l`: a stand-in that names the same PC list
+/// and takes what belongs to this submission. The game's list keeps its PC list (the game runs
+/// one closed list again every frame without a reset, gate6q), and takes a spare only if it is
+/// reset while the submission is still held (`list_reset`). gate6o: the game thread sat in that
+/// reset until the hold ended and never recorded the list whose value opens the gate.
+unsafe fn share_with_stand_in(l: *mut c_void) -> *mut c_void {
+    let s = SHELLS.lock().unwrap().pop().map(|s| s as *mut c_void).unwrap_or_else(|| wrap_raw(Kind::List, std::ptr::null_mut()) as *mut c_void);
+    let mut pending = pre(l).stand_ins.lock().unwrap();
+    unsafe { (*(s as *mut Obj)).real = real_of(l) };
+    let (a, b) = (pre(l), pre(s));
+    *b.last_run.lock().unwrap() = a.last_run.lock().unwrap().take();
+    *b.held.lock().unwrap() = std::mem::take(&mut *a.held.lock().unwrap());
+    *b.copy_outs.lock().unwrap() = std::mem::take(&mut *a.copy_outs.lock().unwrap());
+    *b.stamp_pages.lock().unwrap() = std::mem::take(&mut *a.stamp_pages.lock().unwrap());
+    // The game's list lives until its stand-ins are done.
+    unsafe { (*(l as *mut Obj)).refs.fetch_add(1, AcqRel) };
+    pending.push(s as usize);
+    drop(pending);
+    OPEN_LISTS.lock().unwrap().retain(|&o| o != l as usize);
+    SHARED.hit();
+    s
+}
+
+/// On the queue's worker, once the stand-in's lists have gone to the queue.
+unsafe fn stand_in_done(l: *mut c_void, s: *mut c_void) {
+    let x = real_of(s) as usize;
+    let run = pre(s).last_run.lock().unwrap().take();
+    {
+        let mut pending = pre(l).stand_ins.lock().unwrap();
+        if let Some(i) = pending.iter().position(|&p| p == s as usize) {
+            // Still the game's list's PC list: this run is its last.
+            pending.swap_remove(i);
+            *pre(l).last_run.lock().unwrap() = run;
+        } else {
+            // Left behind at a reset: free for another list when its last stand-in is done.
+            let mut d = DETACHED.lock().unwrap();
+            if let Some(i) = d.iter().position(|e| e.0 == x) {
+                d[i].2 -= 1;
+                if d[i].2 == 0 {
+                    let e = d.swap_remove(i);
+                    SPARE_LISTS.lock().unwrap().push((e.1, e.0, run));
+                }
+            }
+        }
+    }
+    unsafe { (*(s as *mut Obj)).real = std::ptr::null_mut() };
+    SHELLS.lock().unwrap().push(s as usize);
+    unsafe { release(l) };
+}
+
+/// A closed PC list of `like`'s type for the game's list to record on: a spare, or a new one.
+unsafe fn spare_list(like: *mut c_void) -> Option<(*mut c_void, i32, Option<(ID3D12Fence, u64)>)> {
+    let (v, r) = unsafe { pc::<List>(like) };
+    let ty = unsafe { (v.base__.GetType)(r) };
+    let spare = {
+        let mut p = SPARE_LISTS.lock().unwrap();
+        p.iter().position(|x| x.0 == ty.0).map(|i| p.swap_remove(i))
+    };
+    if let Some((_, list, run)) = spare {
+        return Some((list as *mut c_void, ty.0, run));
+    }
+    unsafe {
+        let list = List::from_raw_borrowed(&r)?;
+        let mut dev: Option<ID3D12Device> = None;
+        list.GetDevice(&mut dev).ok()?;
+        let dev = dev?;
+        let a: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).ok()?;
+        let n: List = dev.CreateCommandList(0, ty, &a, None).ok()?;
+        n.Close().ok()?;
+        // Its first allocator lives as long as the list (the game's reset names its own).
+        std::mem::forget(a);
+        Some((n.into_raw(), ty.0, None))
+    }
+}
+
 unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const *mut c_void, _token: u64, _flags: u32) {
     let _ours = crate::ours_at(42, "queue_execute");
     host::frames::submitted();
@@ -4698,9 +4784,8 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
     if gates.iter().all(|g| g.is_empty()) && !queued_work(this) {
         return submit(q, &game);
     }
-    for &l in &game {
-        pre(l as *mut c_void).queued.fetch_add(1, AcqRel);
-    }
+    // Each list as a stand-in of this submission (the game's list goes on recording).
+    let lists: Vec<usize> = game.iter().map(|&l| unsafe { share_with_stand_in(l as *mut c_void) } as usize).collect();
     in_order(this, true, move || {
         let mut from = 0;
         for (i, g) in gates.iter().enumerate() {
@@ -4709,16 +4794,16 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
             }
             if i > from {
                 BEFORE_GATE.hit();
-                submit(q, &game[from..i]);
+                submit(q, &lists[from..i]);
                 from = i;
             }
             for &(at, value) in g {
                 wait_gate(at, value);
             }
         }
-        submit(q, &game[from..]);
-        for &l in &game {
-            pre(l as *mut c_void).queued.fetch_sub(1, AcqRel);
+        submit(q, &lists[from..]);
+        for (&l, &s) in game.iter().zip(&lists) {
+            unsafe { stand_in_done(l as *mut c_void, s as *mut c_void) };
             let _g = SUBMITTED.0.lock().unwrap();
             SUBMITTED.1.notify_all();
         }
@@ -5146,6 +5231,25 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     host::frames::issuing();
     // A submission of this list still on a queue worker must reach the real queue first (a real
     // list may be reset only once executed). A wait of ours, metered.
+    // A submission of this list still held on a queue worker keeps the PC list it was recorded
+    // on; the game's list takes a closed spare and records on at once.
+    {
+        let mut pending = pre(this).stand_ins.lock().unwrap();
+        if !pending.is_empty() {
+            if let Some((spare, ty, run)) = unsafe { spare_list(this) } {
+                DETACHED.lock().unwrap().push((real_of(this) as usize, ty, pending.len()));
+                pending.clear();
+                unsafe { (*(this as *mut Obj)).real = spare };
+                *pre(this).last_run.lock().unwrap() = run;
+                DETACHED_AT_RESET.hit();
+            }
+        }
+    }
+    // No spare could be made: the reset waits for the held submissions, as it did.
+    while !pre(this).stand_ins.lock().unwrap().is_empty() {
+        let g = SUBMITTED.0.lock().unwrap();
+        let _ = SUBMITTED.1.wait_timeout(g, std::time::Duration::from_millis(1)).unwrap();
+    }
     if pre(this).queued.load(Acquire) > 0 {
         let start = std::time::Instant::now();
         let mut tries = 0u32;
