@@ -107,6 +107,11 @@ impl Warp {
         unsafe {
             let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
             let a: IDXGIAdapter1 = f.EnumWarpAdapter().unwrap();
+            // The debug layer names why a pipeline or a list is refused.
+            let mut d: Option<ID3D12Debug> = None;
+            if D3D12GetDebugInterface(&mut d).is_ok() {
+                d.unwrap().EnableDebugLayer();
+            }
             let mut dev: Option<ID3D12Device> = None;
             D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut dev).unwrap();
             let dev = dev.unwrap();
@@ -217,6 +222,25 @@ impl Warp {
     }
 }
 
+/// The debug layer's errors since the last call.
+fn messages(dev: &ID3D12Device) -> String {
+    unsafe {
+        let Ok(q) = dev.cast::<ID3D12InfoQueue>() else { return String::new() };
+        let mut out = vec![];
+        for i in 0..q.GetNumStoredMessages() {
+            let mut n = 0;
+            let _ = q.GetMessage(i, None, &mut n);
+            let mut buf = vec![0u64; n.div_ceil(8)];
+            let m = buf.as_mut_ptr() as *mut D3D12_MESSAGE;
+            if q.GetMessage(i, Some(m), &mut n).is_ok() && (*m).Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
+                out.push(String::from_utf8_lossy(std::slice::from_raw_parts((*m).pDescription as *const u8, (*m).DescriptionByteLength.saturating_sub(1))).into_owned());
+            }
+        }
+        q.ClearStoredMessages();
+        out.join(" | ")
+    }
+}
+
 fn root_from(dev: &ID3D12Device, blob: &[u8]) -> Result<ID3D12RootSignature, String> {
     unsafe { dev.CreateRootSignature(0, blob) }.map_err(|e| format!("root signature: {e}"))
 }
@@ -225,7 +249,7 @@ fn pipeline(dev: &ID3D12Device, root: &ID3D12RootSignature, cs: &[u8]) -> Result
     let pd = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as *const c_void, BytecodeLength: cs.len() }, ..Default::default() };
     let pso = unsafe { dev.CreateComputePipelineState(&pd) };
     drop(std::mem::ManuallyDrop::into_inner(pd.pRootSignature));
-    pso.map_err(|e| format!("pipeline refused: {e}"))
+    pso.map_err(|e| format!("pipeline refused: {e} {}", messages(dev)))
 }
 
 /// The root constants' values: 3, 5, 7, 11, 13, ...
@@ -333,7 +357,11 @@ fn one(w: &mut Warp, pc_dxc: &shader::dxc::Dxc, path: &Path, stage: &str) -> (St
         Ok(Err(e)) => return ("translator refused".into(), e.to_string()),
         Err(_) => return ("translator refused".into(), "translator panic".into()),
     };
-    let pc = match pc_dxc.compile(&text, profile, &["-HV", "2021"]) {
+    // A `<name>.ref.hlsl` beside the source is what the PC side runs instead: the construct's
+    // meaning written without it, where the PC cannot run it as it is (a wave width the PC
+    // device does not have).
+    let pc_text = std::fs::read_to_string(path.with_extension("ref.hlsl")).unwrap_or(text);
+    let pc = match pc_dxc.compile(&pc_text, profile, &["-HV", "2021"]) {
         Ok(d) => d,
         Err(e) => return ("PC compiler refused".into(), e.lines().next().unwrap_or("").to_string()),
     };
@@ -375,7 +403,7 @@ fn kit_round_trip() {
     let mut files: Vec<(String, PathBuf)> = vec![];
     for stage in ["cs", "ps", "vs", "ms", "gs", "rt"] {
         let Ok(rd) = std::fs::read_dir(dir.join(stage)) else { continue };
-        let mut v: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "hlsl")).collect();
+        let mut v: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "hlsl") && !p.to_string_lossy().ends_with(".ref.hlsl")).collect();
         v.sort();
         files.extend(v.into_iter().map(|p| (stage.to_string(), p)));
     }
