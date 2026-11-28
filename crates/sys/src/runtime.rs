@@ -72,6 +72,7 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
     let mut v = vec![(0, query_interface as *const () as usize), (1, add_ref as *const () as usize), (2, release as *const () as usize)];
     use crate::asyncs as a;
     use crate::tasks as t;
+    use crate::saves as g;
     use crate::user as u;
     match iface {
         // The task queue (exe: forwarders read, A-05).
@@ -130,6 +131,36 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
         ]),
         // XPackage (exe: forwarders read; slot 4 no arguments -> bool, then a 33-character
         // identifier: IsPackagedProcess, GetCurrentProcessPackageIdentifier).
+        // XSystem (exe: X-590..X-593).
+        "1861cf2e-e18b-4834-a9f5-b4a4e6efb4cf" | "e349bd1a-fc20-4e40-b99c-4178cc6b409f" => v.extend([
+            (3, console_id as *const () as usize),
+            (4, sandbox_id as *const () as usize),
+            (5, app_device_id as *const () as usize),
+        ]),
+        // XGameSave (exe: X-590..X-593, the public header's order).
+        "1bfff3af-f14a-40a3-8e35-9ada906593f9" | "704c3f58-e629-4cc2-b197-30511b996fe2" => v.extend([
+            (4, g::initialize_async as *const () as usize),
+            (5, g::initialize_result as *const () as usize),
+            (6, g::close_provider as *const () as usize),
+            (8, g::quota_async as *const () as usize),
+            (9, g::quota_result as *const () as usize),
+            (11, g::delete_async as *const () as usize),
+            (12, g::delete_result as *const () as usize),
+            (13, g::container_info as *const () as usize),
+            (14, g::enumerate_containers as *const () as usize),
+            (16, g::create_container as *const () as usize),
+            (17, g::close_container as *const () as usize),
+            (19, g::enumerate_blobs as *const () as usize),
+            (20, g::read_blobs as *const () as usize),
+            (21, g::read_async as *const () as usize),
+            (22, g::read_result as *const () as usize),
+            (23, g::create_update as *const () as usize),
+            (24, g::close_update as *const () as usize),
+            (25, g::write_blob as *const () as usize),
+            (26, g::delete_blob as *const () as usize),
+            (28, g::submit_async as *const () as usize),
+            (29, g::submit_result as *const () as usize),
+        ]),
         "0b9d556e-ab70-43f4-baa0-9999ac4cb040" => v.extend([(4, is_packaged as *const () as usize), (39, enumerate_packages as *const () as usize)]),
         // Persistent local storage (exe: forwarders read; slot 4 (size, buffer, used) and the
         // game falls back to G:\settings when it is empty: GetPath).
@@ -279,6 +310,31 @@ pub(crate) unsafe extern "system" fn storage_path(_this: usize, size: usize, buf
     std::ptr::copy_nonoverlapping(s.as_ptr(), buf, s.len());
     *buf.add(s.len()) = 0;
     0
+}
+
+/// A text answer into the game's (size, buffer, out used) with its terminating zero.
+unsafe fn put_text(s: &str, size: usize, buf: *mut u8, used: *mut usize) -> i32 {
+    if !used.is_null() {
+        *used = s.len() + 1;
+    }
+    if buf.is_null() || size < s.len() + 1 {
+        return 0x8007_007au32 as i32; // ERROR_INSUFFICIENT_BUFFER
+    }
+    std::ptr::copy_nonoverlapping(s.as_ptr(), buf, s.len());
+    *buf.add(s.len()) = 0;
+    0
+}
+
+// XSystem (exe: X-590..X-593). One PC: fixed ids of the GDK's sizes (console id 0x27 and app
+// device id 0x2d bytes with the zero); the sandbox is retail.
+pub(crate) unsafe extern "system" fn console_id(_this: usize, size: usize, buf: *mut u8, used: *mut usize) -> i32 {
+    put_text(&"0".repeat(0x26), size, buf, used)
+}
+pub(crate) unsafe extern "system" fn sandbox_id(_this: usize, size: usize, buf: *mut u8, used: *mut usize) -> i32 {
+    put_text("RETAIL", size, buf, used)
+}
+pub(crate) unsafe extern "system" fn app_device_id(_this: usize, size: usize, buf: *mut u8, used: *mut usize) -> i32 {
+    put_text(&"0".repeat(0x2c), size, buf, used)
 }
 
 /// XDisplayTryEnableHdrMode(preference, info) -> XDisplayHdrModeResult: disabled (2). The
