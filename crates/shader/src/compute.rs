@@ -21,9 +21,12 @@ pub(super) struct State {
     lds_used: bool,
     /// Ballots emitted so far (names b{n}_lo / b{n}_hi; any ballot needs bal_).
     ballots: u32,
-    /// Some thread may end while others go on (an end under a lane test, found before the tree
-    /// is emitted): a barrier is then not group-uniform in HLSL, so barriers are refused.
+    /// Some thread may have ended while others go on (an end under a lane test or a group split,
+    /// or in a loop): a barrier is then not group-uniform in HLSL, so barriers are refused.
     pub(super) partial_end: bool,
+    ldepth: u32,
+    gdepth: u32,
+    frames: Vec<u8>,
     /// HLSL helper functions (typed image access), in order of first use.
     helpers: Vec<String>,
     /// A typed buffer load through a RW view: amd_fmt and vb_bytes for RWByteAddressBuffer.
@@ -35,7 +38,7 @@ pub(super) struct State {
 }
 
 /// Compute launch: the LDS allocation from the dispatch blob's word 6 (read as
-/// COMPUTE_PGM_RSRC2), bits 23:15 in 512-byte units. Inferred from the data (request H-01 to
+/// COMPUTE_PGM_RSRC2), bits 23:15 in 512-byte units (exe: X-587, from the data; request H-01 to
 /// lane X): the 480 compute programs that use LDS memory all have it non-zero, the 2,204 others
 /// zero; no DS immediate offset reaches the end it gives, and 210 programs pass half of it.
 pub(super) fn setup(c: &mut Ctx, rsrc2: u32) {
@@ -94,58 +97,102 @@ fn converged(c: &Ctx, what: &str) -> Result<(), String> {
     if c.group == 0 {
         return refuse(format!("{what} outside compute"));
     }
-    if c.lane_depth > 0 {
+    if c.h.ldepth > 0 {
         return refuse(format!("{what} under a lane test"));
     }
     if c.h.partial_end {
-        return refuse(format!("{what} in a program where some threads end before others"));
+        return refuse(format!("{what} after some threads may have ended"));
     }
-    if c.group > c.wave && (c.depth > 0 || !c.cond.is_empty()) {
+    if c.h.gdepth > 0 || multi(c) && !c.cond.is_empty() {
         return refuse(format!("{what} inside a branch or loop of a group of several waves"));
     }
     Ok(())
 }
 
-/// Whether the tree can end some threads while others go on: an end under a lane test, or after
-/// a jump out of the enclosing frame under one (the frame's rest then runs on fewer threads).
-/// With several waves in a group (`multi`), wave-uniform and wave-level tests count as well.
-/// Guide 4.3: on the console a barrier then waits for the surviving waves only; HLSL asks for
-/// group-uniform flow, so such programs keep their barriers refused by name.
-pub(super) fn partial_end(ns: &[crate::structure::Node], multi: bool) -> bool {
-    use crate::structure::{Node, Test};
-    fn split(t: &Test, multi: bool) -> bool {
-        multi || matches!(t, Test::Lane(_))
+/// Tree mode: the group's convergence as the tree is emitted (lane D's lane_depth also counts
+/// wave-level ifs, which keep a console wave together). `ldepth`: enclosing lane ifs and frames
+/// left by a break under one. `gdepth`, only when a group holds several console waves:
+/// enclosing wave and uniform ifs, loops, and frames left by a break under those. `frames`: per
+/// open frame, what its divergence added (1 lane, 2 group).
+fn multi(c: &Ctx) -> bool {
+    c.group > c.wave
+}
+
+pub(super) fn enter_if(c: &mut Ctx, t: &crate::structure::Test) -> (bool, bool) {
+    let lane = matches!(t, crate::structure::Test::Lane(_));
+    let group = !lane && multi(c);
+    c.h.ldepth += lane as u32;
+    c.h.gdepth += group as u32;
+    (lane, group)
+}
+
+pub(super) fn leave_if(c: &mut Ctx, k: (bool, bool)) {
+    c.h.ldepth -= k.0 as u32;
+    c.h.gdepth -= k.1 as u32;
+}
+
+/// A loop in a multi-wave group may run different counts per wave; a loop holding an end may
+/// end some threads while others go round again.
+pub(super) fn enter_frame(c: &mut Ctx, is_loop: bool, body: &[crate::structure::Node]) {
+    fn ends(ns: &[crate::structure::Node]) -> bool {
+        use crate::structure::Node;
+        ns.iter().any(|n| match n {
+            Node::End => true,
+            Node::If { then, els, .. } => ends(then) || ends(els),
+            Node::Block(b) | Node::Loop(b) => ends(b),
+            _ => false,
+        })
     }
-    fn jumps(n: &Node, under: bool, multi: bool) -> bool {
+    if is_loop && ends(body) {
+        c.h.partial_end = true;
+    }
+    let g = is_loop && multi(c);
+    c.h.gdepth += g as u32;
+    c.h.frames.push(if g { 4 } else { 0 });
+}
+
+pub(super) fn leave_frame(c: &mut Ctx) {
+    let f = c.h.frames.pop().unwrap_or(0);
+    c.h.ldepth -= (f & 1) as u32;
+    c.h.gdepth -= (f >> 1 & 1) as u32 + (f >> 2 & 1) as u32;
+}
+
+/// Before node `n` of the innermost frame's body: a break or continue under a test in `n`
+/// leaves the rest of the frame to fewer threads.
+pub(super) fn frame_node(c: &mut Ctx, n: &crate::structure::Node) {
+    use crate::structure::{Node, Test};
+    fn jumps(n: &Node, under: bool, multi: bool, lane_only: bool) -> bool {
         match n {
             Node::Break(_) | Node::Continue(_) => under,
             Node::If { test, then, els } => {
-                let u = under || split(test, multi);
-                then.iter().chain(els.iter()).any(|x| jumps(x, u, multi))
+                let split = match test {
+                    Test::Lane(_) => true,
+                    _ => !lane_only && multi,
+                };
+                let u = under || split;
+                then.iter().chain(els.iter()).any(|x| jumps(x, u, multi, lane_only))
             }
-            Node::Block(b) | Node::Loop(b) => b.iter().any(|x| jumps(x, under, multi)),
+            Node::Block(b) | Node::Loop(b) => b.iter().any(|x| jumps(x, under, multi, lane_only)),
             _ => false,
         }
     }
-    fn walk(ns: &[Node], mut under: bool, multi: bool) -> bool {
-        for n in ns {
-            let hit = match n {
-                Node::End => under,
-                Node::If { test, then, els } => {
-                    let u = under || split(test, multi);
-                    walk(then, u, multi) || walk(els, u, multi)
-                }
-                Node::Block(b) | Node::Loop(b) => walk(b, under, multi),
-                _ => false,
-            };
-            if hit {
-                return true;
-            }
-            under |= jumps(n, false, multi);
-        }
-        false
+    let m = multi(c);
+    let Some(f) = c.h.frames.last_mut() else { return };
+    if *f & 1 == 0 && jumps(n, false, m, true) {
+        *f |= 1;
+        c.h.ldepth += 1;
     }
-    walk(ns, false, multi)
+    if *f & 2 == 0 && m && jumps(n, false, m, false) {
+        *f |= 2;
+        c.h.gdepth += 1;
+    }
+}
+
+/// An end reached while other threads of the group may go on.
+pub(super) fn end(c: &mut Ctx) {
+    if c.h.ldepth > 0 || c.h.gdepth > 0 {
+        c.h.partial_end = true;
+    }
 }
 
 /// S_BARRIER (guide 12.5 SOPP, 4.3): every wave of the group waits for the others.
@@ -884,27 +931,65 @@ mod tests {
         }
         let d = crate::dxc::Dxc::new().unwrap();
         d.compile(&l.hlsl, l.profile, DXC_ARGS).unwrap();
+        // s_mov_b32 s0, 1 ; s_cmp_eq_u32 s0, 1 ; s_cbranch_scc0 +1 ; s_barrier ; s_endpgm: the
+        // barrier under a wave-uniform branch is group-uniform for one wave per group only.
+        let br = [0xbe80_0381, 0xbf06_8100, 0xbf84_0001, 0xbf8a_0000, 0xbf81_0000, isa::S_CODE_END];
+        assert!(lift_with("t", &cs(&br, 0), &env).is_ok());
+        let two = Env { numthreads: Some([128, 1, 1]), ..Default::default() };
+        assert!(lift_with("t", &cs(&br, 0), &two).err().unwrap().contains("group of several waves"));
         // The same code with no LDS allocation is refused by name.
         assert!(lift_with("t", &cs(&words, 0), &env).err().unwrap().contains("no LDS allocation"));
     }
 
-    #[test]
-    fn an_end_under_a_lane_test_is_a_partial_end() {
-        use crate::structure::{Node, Test};
-        let lane = |b| Node::If { test: Test::Lane(crate::structure::thread::Cond { reg: 126, at: 0 }), then: b, els: vec![] };
-        let uni = |b| Node::If { test: Test::Uniform(0), then: b, els: vec![] };
-        assert!(partial_end(&[lane(vec![Node::End]), Node::End], false));
-        assert!(!partial_end(&[uni(vec![Node::End]), Node::End], false));
-        assert!(partial_end(&[uni(vec![Node::End]), Node::End], true));
-        assert!(partial_end(&[Node::Block(vec![lane(vec![Node::Break(0)]), Node::End]), Node::End], false));
-        assert!(!partial_end(&[Node::Code(vec![]), Node::End], false));
-    }
 }
 
 #[cfg(test)]
 mod corpus {
     use crate::isa::{self, Enc};
     use std::collections::BTreeMap;
+
+    /// The tree shape of H_KEYS (structurer nodes, code runs collapsed), to see where ends sit.
+    #[test]
+    #[ignore]
+    fn tree_shape() {
+        use crate::structure::{Node, Test};
+        fn show(ns: &[Node], d: usize, code: &[crate::isa::Inst], out: &mut String) {
+            for n in ns {
+                let pad = "  ".repeat(d);
+                match n {
+                    Node::Code(v) => {
+                        let names: Vec<&str> = v.iter().map(|&(k, _)| code[k].name().unwrap_or("?")).filter(|n| n.starts_with("s_barrier") || n.starts_with("ds_") || n.contains("readfirstlane") || n.contains("store") || n.contains("atomic")).collect();
+                        out.push_str(&format!("{pad}code {} [{}]\n", v.len(), names.join(" ")));
+                    }
+                    Node::If { test, then, els } => {
+                        out.push_str(&format!("{pad}if {}\n", match test { Test::Lane(_) => "lane", Test::Wave(_) => "wave", Test::Uniform(_) => "uniform" }));
+                        show(then, d + 1, code, out);
+                        out.push_str(&format!("{pad}else\n"));
+                        show(els, d + 1, code, out);
+                    }
+                    Node::Block(b) => {
+                        out.push_str(&format!("{pad}block\n"));
+                        show(b, d + 1, code, out);
+                    }
+                    Node::Loop(b) => {
+                        out.push_str(&format!("{pad}loop\n"));
+                        show(b, d + 1, code, out);
+                    }
+                    x => out.push_str(&format!("{pad}{x:?}\n")),
+                }
+            }
+        }
+        for k in std::env::var("H_KEYS").unwrap_or_default().split(',').filter(|k| !k.is_empty()) {
+            let b = std::fs::read(crate::programs_dir().join(format!("{k}.prog"))).unwrap();
+            let p = crate::store::Program::from_bytes(&b).unwrap();
+            let code = isa::decode(&p.code).unwrap();
+            let w = u32::from_le_bytes(p.extra[0][16..20].try_into().unwrap()) >> 20 & 1 == 0;
+            let t = crate::structure::structure(&code, w, 4).unwrap();
+            let mut out = String::new();
+            show(&t.body, 0, &code, &mut out);
+            println!("{k} wave64 {w}:\n{out}");
+        }
+    }
 
     /// DXC's whole message for the lifted HLSL of H_KEYS (the lift report keeps its first line).
     #[test]

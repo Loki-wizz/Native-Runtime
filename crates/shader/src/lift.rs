@@ -2414,7 +2414,6 @@ fn tree_body(c: &mut Ctx, code: &[Inst], stage: u32, weights_ok: bool) -> Result
             writeln!(c.pre, "    bool t{at}_{r} = false;").unwrap();
         }
     }
-    c.h.partial_end = stage == COMPUTE && compute::partial_end(&st.body, c.group > c.wave);
     let mut frames: Vec<Frame> = Vec::new();
     tnodes(c, code, &st.body, &mut frames, stage, weights_ok, &conds)?;
     Ok(())
@@ -2442,6 +2441,7 @@ fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], frames: &mu
                 f.diverged = true;
                 c.lane_depth += 1;
             }
+            compute::frame_node(c, n);
         }
         match n {
             Node::Code(v) => {
@@ -2479,6 +2479,7 @@ fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], frames: &mu
                 c.depth += 1;
                 let lane = !matches!(test, Test::Uniform(_));
                 c.lane_depth += lane as u32;
+                let hk = compute::enter_if(c, test);
                 writeln!(c.body, "    if ({e}) {{").unwrap();
                 let r1 = tnodes(c, code, then, frames, stage, weights_ok, conds)?;
                 let s1 = snap(c);
@@ -2489,6 +2490,7 @@ fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], frames: &mu
                 writeln!(c.body, "    }}").unwrap();
                 c.depth -= 1;
                 c.lane_depth -= lane as u32;
+                compute::leave_if(c, hk);
                 match (r1, r2) {
                     (true, true) => merge(c, &[s1, s2]),
                     (true, false) => restore(c, &s1),
@@ -2527,6 +2529,7 @@ fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], frames: &mu
                 let (r, f) = loop {
                     let entry = snap(c);
                     frames.push(Frame { is_loop, diverged: false, breaks: Vec::new(), conts: Vec::new() });
+                    compute::enter_frame(c, is_loop, b);
                     c.depth += 1;
                     writeln!(c.body, "    {}", if is_loop { "[loop] for (;;) {" } else { "do {" }).unwrap();
                     let r = tnodes(c, code, b, frames, stage, weights_ok, conds)?;
@@ -2536,6 +2539,7 @@ fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], frames: &mu
                     writeln!(c.body, "    {}", if is_loop { "}" } else { "} while (false);" }).unwrap();
                     c.depth -= 1;
                     let f = frames.pop().unwrap();
+                    compute::leave_frame(c);
                     if f.conts.iter().all(|x| *x == entry) {
                         break (r, f);
                     }
@@ -2594,6 +2598,7 @@ fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], frames: &mu
                 return Ok(false);
             }
             Node::End => {
+                compute::end(c);
                 writeln!(c.body, "@@END@@").unwrap();
                 return Ok(false);
             }
