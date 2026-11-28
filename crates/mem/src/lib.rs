@@ -24,7 +24,7 @@ mod watch;
 
 pub use budget::set_streamed;
 pub use card::{attach_device, write_only_heaps, WINDOW};
-pub use homes::{clear_home, gpu_address, home, home_for, set_home, slow_line, Access, GpuHome};
+pub use homes::{clear_home, gpu_address, home, home_for, set_home, set_outer_home, slow_line, Access, GpuHome};
 pub use pages::{MapEvent, PAGE};
 pub use resources::{resource_made, resource_released, resource_spans, ResourceHome, Span};
 pub use residue::graphics_page_sent;
