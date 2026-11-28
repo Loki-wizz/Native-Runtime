@@ -2262,6 +2262,19 @@ unsafe extern "system" fn dev_allocation_info(out: *mut D3D12_RESOURCE_ALLOCATIO
         .collect();
     let ds: Vec<D3D12_RESOURCE_DESC> = ds1.iter().map(|d| GameDesc::of1(d).0).collect();
     unsafe { *out = allocation_of(typed::<ID3D12Device>(this), &ds1) };
+    // The game packs its own fixed pools by these sizes. A texture we make larger than the
+    // console's (D16S8 as D32S8, a packed 16-bit target as R8G8B8A8) is still answered at the
+    // console's size, or the pool overflows and the game traps (gate5c, +0x2473e88: a 33 MB
+    // target past the end of a 712 MB pool). Our real texture is a resource of its own.
+    if let ([g], [pc]) = (unsafe { params(descs, n) }.as_slice(), ds1.as_slice()) {
+        if let Some(sd) = size_desc(g.Format, pc) {
+            let a = allocation_of(unsafe { typed::<ID3D12Device>(this) }, &[sd]);
+            if a.SizeInBytes != u64::MAX && a.SizeInBytes < unsafe { (*out).SizeInBytes } {
+                CONSOLE_SIZED.hit();
+                unsafe { *out = a };
+            }
+        }
+    }
     // A texture stream reads in the console layout: the console's own size (the game packs its
     // textures by it); the rest keep the PC's answer.
     if let (Some(f), [d]) = (CONSOLE_SIZE.get(), unsafe { params(descs, n) }.as_slice()) {
@@ -2650,6 +2663,29 @@ mod caps {
 }
 
 /// Size and alignment of textures as gfx makes them (with their castable formats), buffers as is.
+static CONSOLE_SIZED: host::Counter = host::Counter::new("gfx: textures made larger than the console's, sized for the game at the console's size");
+
+/// The description that has the console's size for a texture we make in a larger PC format:
+/// the console's D16S8 (118..120) sized as D24S8, a packed 16-bit colour format sized as itself.
+fn size_desc(game: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, pc: &D3D12_RESOURCE_DESC1) -> Option<D3D12_RESOURCE_DESC1> {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    match game.0 {
+        118..=120 => Some(D3D12_RESOURCE_DESC1 { Format: DXGI_FORMAT(game.0 - 118 + 45), ..*pc }),
+        85 | 86 | 115 if pc.Format != game => Some(D3D12_RESOURCE_DESC1 { Format: game, Flags: D3D12_RESOURCE_FLAG_NONE, ..*pc }),
+        _ => None,
+    }
+}
+
+/// The bytes of the game's address range a texture's home covers: the console-sized answer the
+/// game was given (`size_desc`), else the PC's.
+fn game_len(dev: &ID3D12Device, game: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, pc: &D3D12_RESOURCE_DESC1) -> u64 {
+    let full = allocation_of(dev, &[*pc]).SizeInBytes;
+    match size_desc(game, pc).map(|sd| allocation_of(dev, &[sd]).SizeInBytes) {
+        Some(n) if n != u64::MAX && n < full => n,
+        _ => full,
+    }
+}
+
 fn allocation_of(dev: &ID3D12Device, ds: &[D3D12_RESOURCE_DESC1]) -> D3D12_RESOURCE_ALLOCATION_INFO {
     let casts: Vec<Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT>> = ds.iter().map(casts).collect();
     let counts: Vec<u32> = casts.iter().map(|c| c.len() as u32).collect();
@@ -3958,7 +3994,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
         Ok(d) => d,
         Err(e) => return e.code(),
     };
-    let len = allocation_of(&dev.cast().unwrap(), &[d]).SizeInBytes;
+    let len = game_len(&dev.cast().unwrap(), unsafe { (*desc).Format }, &d);
     if let Some(&(lo, hi, f)) = GPU_USE.get() {
         if (lo..hi).contains(&va) {
             // The game's own description (console layout and flags: stream places the levels by them).
