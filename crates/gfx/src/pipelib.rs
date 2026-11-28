@@ -523,7 +523,8 @@ fn warm_up(dev: &ID3D12Device, rows: Vec<(u128, Row)>) {
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some((key, row)) = rows.get(i) else { break };
-                    match rebuild(dev, &roots, *key, row) {
+                    // A refused rebuild is a stale row, not a debug-layer stop.
+                    match crate::errors_expected(|| rebuild(dev, &roots, *key, row)) {
                         Some(p) => {
                             WARMED.hit();
                             keep_warmed(*key, &p);
