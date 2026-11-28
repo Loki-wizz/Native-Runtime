@@ -248,6 +248,15 @@ pub(crate) mod d3d_ledger {
 
 static REAL_DEVICE: OnceLock<ID3D12Device> = OnceLock::new();
 
+/// The pipeline prebuild (`victory-prebuild`): every description in `lists` built into this
+/// cache's pipeline library, before the game starts (pipelib.rs). Its report.
+pub fn prebuild(lists: &[std::path::PathBuf]) -> String {
+    match the_device() {
+        Ok(d) => pipelib::prebuild(&d, lists),
+        Err(e) => format!("prebuild: no device: {e}"),
+    }
+}
+
 /// The one real device, made at the first of the game's two calls that need it: its
 /// ConfigureVirtualMemoryX, which runs before its memory pools are taken (X-74, X-77), or its
 /// device creation.
