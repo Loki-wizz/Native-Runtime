@@ -226,6 +226,7 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
         let (alloc, list, done_at) = &pr.ring[slot];
         if pr.fence.GetCompletedValue() < *done_at {
             pr.fence.SetEventOnCompletion(*done_at, pr.event)?;
+            let _wait = host::meter::waiting();
             WaitForSingleObject(pr.event, INFINITE);
         }
         let back: ID3D12Resource = pr.swap.GetBuffer(pr.swap.GetCurrentBackBufferIndex())?;
@@ -280,7 +281,10 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
             pr.swap.SetSourceSize(shown.0, shown.1)?;
             pr.shown = shown;
         }
-        let hr = pr.swap.Present(1, DXGI_PRESENT(0));
+        let hr = {
+            let _wait = host::meter::waiting();
+            pr.swap.Present(1, DXGI_PRESENT(0))
+        };
         crate::frames::shown(k, &pr.swap);
         host::meter::present();
         crate::programs::frame_done();
@@ -484,6 +488,9 @@ pub(crate) unsafe extern "system" fn set_frame_interval(_dev: *mut c_void, _outp
     let _ours = crate::ours();
     host::log!("gfx: frame interval {length_us} us, period {period}, flags {flags:#x}");
     INTERVAL_US.store(length_us, Relaxed);
+    if pace_on() {
+        host::meter::pacing(length_us);
+    }
     S_OK
 }
 
@@ -512,16 +519,21 @@ fn clock_us() -> u64 {
     ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
 }
 
+fn pace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FRAME_PACE").as_deref() != Ok("0"))
+}
+
 /// A frame-event wait as the console's: it returns at the next boundary of the frame interval the
 /// game set (an origin event at offset 0 is the interval's start), once per boundary, so the game
 /// loop runs at the console's rate and not at the PC's (gate4c: about 300 presents a second
 /// against the game's 33,333 us). `VICTORY_FRAME_PACE=0`: not held. False: the timeout came first.
 fn paced_wait(timeout_ms: u32) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let len = INTERVAL_US.load(Relaxed) as u64;
-    if len == 0 || !*ON.get_or_init(|| std::env::var("VICTORY_FRAME_PACE").as_deref() != Ok("0")) {
+    if len == 0 || !pace_on() {
         return true;
     }
+    let _wait = host::meter::waiting();
     let now = clock_us();
     let target = next_boundary(now, len, NEXT_US.load(Relaxed));
     if target - now > timeout_ms as u64 * 1000 {
@@ -562,7 +574,10 @@ pub(crate) unsafe extern "system" fn wait_frame_event(_dev: *mut c_void, _ty: u3
         if h == 0 {
             EARLY_WAITS.hit();
         } else {
-            let r = unsafe { WaitForSingleObjectEx(HANDLE(h as *mut c_void), timeout_ms, true) };
+            let r = {
+                let _wait = host::meter::waiting();
+                unsafe { WaitForSingleObjectEx(HANDLE(h as *mut c_void), timeout_ms, true) }
+            };
             if r == WAIT_TIMEOUT {
                 return HRESULT::from_win32(WAIT_TIMEOUT.0);
             }
