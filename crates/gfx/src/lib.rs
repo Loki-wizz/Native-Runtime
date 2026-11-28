@@ -38,6 +38,7 @@ pub use memdir::{set_rt_table, structure_view};
 mod pcrange;
 mod programs;
 mod roots;
+mod sched;
 mod stamps;
 mod states;
 mod textures;
@@ -70,6 +71,8 @@ static EXPORTS: &[host::Export] = &[
     host::Export { dll: "d3d12_xs.dll", name: "D3D12CreateRootSignatureDeserializer", addr: create_root_signature_deserializer as *const c_void },
     // exe: X-241. The six inlined descriptor copies (sites in gfx.patches.txt).
     host::Export { dll: "site", name: "gfx_copy_record", addr: views::copy_record as *const c_void },
+    // exe: X-442. The frame gate's writer hook (sched.rs; its site is the orchestrator's to add).
+    host::Export { dll: "site", name: "gfx_gate_written", addr: sched::gate_written as *const c_void },
 ];
 
 static WARP: AtomicBool = AtomicBool::new(false);
@@ -711,8 +714,6 @@ struct Pre {
     fence: OnceLock<ID3D12Fence>,
     signalled: AtomicU64,
     waiting: Mutex<Vec<(u64, Arc<Held>)>>,
-    /// Queues: the worker that keeps this queue's work in order behind a held submit (slot 74).
-    worker: OnceLock<Worker>,
     /// Root signatures: a hash of the blob (pipeline records and labels).
     root_key: OnceLock<u64>,
     /// Pipelines: the number gfx gave it (labels; the pipelines file's first_pipeline).
@@ -721,13 +722,9 @@ struct Pre {
     cell: OnceLock<usize>,
     /// Lists: timestamp pages this recording wrote (slot 72); queues: those submitted, by value.
     stamp_pages: Mutex<Vec<(u64, StampPage)>>,
-    /// Lists: submissions of this list queued on a worker, not yet given to the real queue.
-    queued: AtomicU64,
     /// Lists: submitted since the last reset (a second submit without a reset runs the same
     /// recording again).
     submitted_once: std::sync::atomic::AtomicBool,
-    /// Lists: the stand-ins of held submissions that still run this list's PC list.
-    stand_ins: Mutex<Vec<usize>>,
     /// Queues: fences this queue waits on before its next execute (`wait_before_next_submits`).
     waits: Mutex<Vec<(ID3D12Fence, u64)>>,
     /// Queues: the timestamps that time each submission (lane A's meter).
@@ -766,9 +763,6 @@ struct Pre {
     marked: AtomicUsize,
     /// Lists: the pipeline or the targets changed since the last draw's format check.
     rt_dirty: AtomicBool,
-    /// Lists: the queue fence and value of their last submission (a list runs again only once
-    /// that one is done: Direct3D 12's rule, error 553; the console's runs it at once).
-    last_run: Mutex<Option<(ID3D12Fence, u64)>>,
     /// Pipelines: their programs (census).
     programs: OnceLock<String>,
     /// Lists: the render targets and depth target bound (census: real resource, format, size).
@@ -813,8 +807,8 @@ struct Pre {
     parts: OnceLock<Vec<Part>>,
     /// Lists: the vertex buffers and draw-constant page (draw.rs).
     draw: Mutex<draw::DrawState>,
-    /// Lists: the memory waits recorded (slot 74): (address, value), kept at submit.
-    memory_waits: Mutex<Vec<(usize, u64)>>,
+    /// Lists: the PC lists of the recording, its waits and value writes, its state (sched.rs).
+    sched: Mutex<sched::ListSched>,
     /// Lists: the game's last graphics root signature.
     graphics_root: AtomicPtr<c_void>,
     /// Root signatures: where our parameters are (roots.rs).
@@ -1044,9 +1038,9 @@ fn release_later(objs: Vec<windows::core::IUnknown>, then: Option<Box<dyn FnOnce
 
 /// Let go of what every queue has finished with.
 fn drain() {
+    deliver_all();
     for &q in QUEUES.lock().unwrap().iter() {
         let p = pre(q as *mut c_void);
-        deliver_stamps(p);
         let mut waiting = p.waiting.lock().unwrap();
         if !waiting.is_empty() {
             let done = unsafe { p.fence.get().unwrap().GetCompletedValue() };
@@ -1279,6 +1273,10 @@ fn build(k: usize) -> Box<[usize]> {
     assert_eq!(t.len(), SLOTS);
     for &(s, f) in slots {
         t[s] = f;
+    }
+    // Lists: the calls that put state on the PC list are kept for the PC list after a cut.
+    if k == Kind::List {
+        sched::keep_table(&mut t);
     }
     // The call listener (host): each method of the kind's table, named as lane X's sites are.
     host::listen_table(LISTEN_NAMES[k as usize], &mut t);
@@ -1610,6 +1608,7 @@ unsafe extern "system" fn dev_create_list_console(this: *mut c_void, desc: *cons
                 name_object(&o, &format!("game list {} type {}", LISTS.fetch_add(1, Relaxed), w[0]));
             }
             opened(*out);
+            sched::reset(*out, alloc);
             set_heaps(*out);
             if !pipeline.is_null() {
                 first_bind(pipeline);
@@ -3802,108 +3801,44 @@ fn caller() -> usize {
     f[0] as usize
 }
 
-static MEMORY_WAITS: host::Counter = host::Counter::new("gfx: GPU waits on memory (list slot 74), kept at submit");
-static MEMORY_WAITS_BLOCKED: host::Counter = host::Counter::new("gfx: submits held on a queue worker for a gate the processor had not yet opened");
+static MEMORY_WAITS: host::Counter = host::Counter::new("gfx: GPU waits on memory (list slot 74), queue waits on the cell's fence at their place in the list (sched.rs)");
 
-// exe: X-441, X-442, X-443
-/// List slot 74: (list, address, u32 compare 7 = greater or equal, u64 value, u32 1): the card
-/// waits until the u64 at the address reaches the value. The processor opens it (the frame gate:
-/// the end-of-frame flush writes the frame counter), so the submit holding the list waits for it
-/// on the processor before the lists go to the queue.
-unsafe extern "system" fn list_wait_memory(this: *mut c_void, at: usize, op: u32, value: u64, _x: u32) {
+// exe: X-441, X-442, X-470
+/// List slot 74, the kit's Wait64BitValueX(address, compare, value, flags): the card's front end
+/// stops at this point of the list until the u64 at the address compares true. The game passes
+/// compare 7 (greater or equal) with flags 1 (the PFP engine: X-441, the frame gate and a compute
+/// pass's cell on the direct list) or 0 (a direct pass's cell on the compute list); flags 2 (also
+/// the CE) and a poll interval in the high half are the same condition on the PC. The list is cut
+/// here: the part before it goes to the queue at once, a queue wait on the cell's fence stands
+/// before the rest (sched.rs).
+unsafe extern "system" fn list_wait_memory(this: *mut c_void, at: usize, op: u32, value: u64, flags: u32) {
     let _ours = crate::ours_at(36, "list_wait_memory");
     MEMORY_WAITS.hit();
     if op != 7 {
         host::log!("gfx: a memory wait with compare {op} at {at:#x} for {value}");
         host::stop!("gfx: a memory wait with a compare other than greater-or-equal (waited as greater-or-equal)", ());
     }
-    if MEMORY_WAITS.get() == 1 {
-        host::log!("gfx: first gate wait recorded on thread {}", unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
+    static FLAGS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let mut seen = FLAGS.lock().unwrap();
+    if !seen.contains(&flags) {
+        seen.push(flags);
+        host::log!("gfx: memory waits with flags {flags:#x} (first at {at:#x} for {value}, thread {})", unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
     }
-    pre(this).memory_waits.lock().unwrap().push((at, value));
+    drop(seen);
+    if flags & 0xfffc != 0 {
+        host::stop!("gfx: a memory wait with flags the kit does not name (waited as the plain wait)", ());
+    }
+    unsafe { sched::wait(this, at, value) };
 }
 
-/// A queue's worker (X-441..443): the card's wait on a gate the processor opens later is waited
-/// here, off the game's threads, and everything after it on that queue (submits, signals) follows
-/// in order. Lists go to the real queue as the game closed them; nothing is recorded again.
-struct Worker {
-    tx: Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
-    pending: AtomicU64,
+/// Whether the queue has work held behind it: nothing of ours holds a queue's work (sched.rs).
+pub(crate) fn queued_work(_q: *mut c_void) -> bool {
+    false
 }
 
-fn worker(q: *mut c_void) -> &'static Worker {
-    pre(q).worker.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
-        std::thread::Builder::new().name("gfx queue worker".into()).spawn(move || {
-            for job in rx {
-                job();
-            }
-        }).unwrap();
-        host::log!("gfx: a queue worker started (a submit waits on a gate)");
-        Worker { tx: Mutex::new(tx), pending: AtomicU64::new(0) }
-    })
-}
-
-/// Whether the queue has work held on its worker (later work must follow it).
-pub(crate) fn queued_work(q: *mut c_void) -> bool {
-    pre(q).worker.get().is_some_and(|w| w.pending.load(Acquire) > 0)
-}
-
-/// Run `f` now, or (when `hold` or something is held already) on the queue's worker, in order.
-pub(crate) fn in_order(q: *mut c_void, hold: bool, f: impl FnOnce() + Send + 'static) {
-    if !hold && !queued_work(q) {
-        return f();
-    }
-    let w = worker(q);
-    w.pending.fetch_add(1, AcqRel);
-    QUEUED_WORK.hit();
-    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
-        f();
-        w.pending.fetch_sub(1, AcqRel);
-    });
-    w.tx.lock().unwrap().send(job).unwrap();
-}
-
-/// Told by the queue workers each time a held submission reaches the real queue (list resets wait).
-static SUBMITTED: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::Condvar::new());
-static RESETS_WAITED: host::Counter = host::Counter::new("gfx: list resets that waited for their queued submission (ours)");
-static QUEUED_WORK: host::Counter = host::Counter::new("gfx: queue work kept in order on a queue worker (behind a held submit)");
-
-/// On the queue's worker: wait until the u64 at `at` reaches `value` (the processor opens it).
-fn wait_gate(at: usize, value: u64) {
-    let p = at as *const std::sync::atomic::AtomicU64;
-    if unsafe { &*p }.load(Acquire) >= value {
-        return;
-    }
-    MEMORY_WAITS_BLOCKED.hit();
-    static NG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if first(&NG, 600) {
-        host::log!("gfx: a gate at {at:#x} waits for {value} (reads {})", unsafe { &*p }.load(Acquire));
-    }
-    let start = std::time::Instant::now();
-    let mut tries = 0u32;
-    while unsafe { &*p }.load(Acquire) < value {
-        // ponytail: 10 s, then submitted without its gate (gate6h: four gates of one frame
-        // never opened, 10 s each, past the game's 30 s watchdog). The hold is too wide: the
-        // console waits in the middle of a list, we hold the whole submission, so a write
-        // another queue's gate needs can sit behind our own hold. Narrow the hold to the list
-        // with the wait (HANDOFF-2026-11-28.md) and put the long limit back.
-        if start.elapsed() > std::time::Duration::from_secs(10) {
-            host::log!("gfx: a gate at {at:#x} for {value} still reads {} after 10 s", unsafe { &*p }.load(Acquire));
-            host::stop!("gfx: a submit's gate not open in 10 s (submitted without it)", break);
-        }
-        // A few tries, then the thread sleeps (the gate is plain memory: nothing signals it).
-        tries += 1;
-        if tries < 64 {
-            std::thread::yield_now();
-        } else {
-            deliver_all();
-            std::thread::sleep(std::time::Duration::from_micros(250));
-        }
-    }
-    // The console's card waits the same; not our time.
-    host::meter::count("gfx: submits held for their gate", 1, false);
-    host::meter::count("gfx: gate wait, microseconds", start.elapsed().as_micros() as u64, false);
+/// Run `f` in the queue's order: at once (nothing of ours holds a queue's work, sched.rs).
+pub(crate) fn in_order(_q: *mut c_void, _hold: bool, f: impl FnOnce() + Send + 'static) {
+    f()
 }
 
 thread_local! {
@@ -4035,11 +3970,12 @@ unsafe extern "system" fn list_slot71(_this: *mut c_void, _at: u64, _value: u32,
     LIST_MARKERS.hit();
 }
 
-// exe: X-439, X-440
-/// List slot 72 (the console's Write64BitValueBottomOfPipeX: destination, value, flush, flags):
-/// the game passes flags GPU_TIMESTAMP (1), so the value is ignored and an end-of-pipe timestamp
-/// is written to the destination. Any other flags (a plain value, or a system timestamp) is a
-/// named stop until seen.
+// exe: X-439, X-440, X-467
+/// List slot 72 (the kit's Write64BitValueBottomOfPipeX: destination, value, flush, flags). The
+/// game passes flags GPU_TIMESTAMP (1) at its timestamp queries (X-439; the value ignored) and
+/// flags 0 with the frame number and flush 0x800 after a pass (two sites, a pass object's cell
+/// that another queue's slot 74 waits for: sched.rs). SYSTEM_TIMESTAMP (2) is a named stop: no
+/// site passes it.
 /// (list, address, 0, 0, u32 mode 1), an end-of-pipe timestamp written to a query
 /// object's slot (query kind 2): a TIMESTAMP query into a page of the list's, the page resolved
 /// once at the list's close (`list_close`, the form Microsoft's samples use: one resolve per
@@ -4065,8 +4001,13 @@ unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, value:
         pages.last_mut().unwrap().1.values.push((at, value));
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if first(&N, 600) {
-            host::log!("gfx: value {value} to {at:#x} recorded on list {this:p} (slot 72, flags 0)");
+            host::log!("gfx: value {value} to {at:#x} recorded on list {this:p} (slot 72, flags 0, flush {flush:#x})");
         }
+        drop(pages);
+        // The card's order: the cell's fence is signalled by the queue after the work before
+        // this point (the list is cut here; sched.rs). The flush (0x800, the L2 write-back) is
+        // the fence's: the queue's signal makes the work before it visible to the queues that wait.
+        unsafe { sched::write(this, at, value) };
         return;
     }
     if mode != 1 {
@@ -4192,17 +4133,33 @@ impl StampPage {
 
 static STAMP_PAGES: host::Counter = host::Counter::new("gfx: timestamp pages made (list slot 72)");
 static GPU_STAMPS: host::Counter = host::Counter::new("gfx: timestamps the card resolves into their address's home (PC memory it writes)");
-static HELD_FOR_STAMPS: host::Counter = host::Counter::new("gfx: game signals held until the timestamps before them reached their addresses (nothing of ours writes after the game's fence)");
 static STAMPS_DELIVERED: host::Counter = host::Counter::new("gfx: timestamps copied to their game address after their submission");
 
-/// Copy the timestamps of every completed submission of this queue to their game addresses.
-fn deliver_stamps(q: &Pre) {
-    let Some(fence) = q.fence.get() else { return };
+/// What the card made for the game's memory in every completed submission of this queue, put
+/// there: timestamps and values (slot 72) and copies out of a texture's home (slot 62). Called
+/// at each submit and before the game is told a fence passed (fence slots 8, 9, 12): the game
+/// reads these bytes only after its fence (X-468; the readback helper waits on its fence), so
+/// nothing of ours writes there after the game could see the work done, and no signal is held.
+/// The copies out are returned, to be made outside the queue list's lock (a read-back goes
+/// through stream, which may call back into gfx).
+#[must_use]
+fn deliver_stamps(q: &Pre) -> Vec<CopyOut> {
+    let Some(fence) = q.fence.get() else { return Vec::new() };
+    let done = unsafe { fence.GetCompletedValue() };
+    let outs: Vec<CopyOut> = {
+        let mut c = q.copy_outs.lock().unwrap();
+        if c.iter().any(|(v, _)| *v <= done) {
+            let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut *c).into_iter().partition(|(v, _)| *v <= done);
+            *c = waiting;
+            ready.into_iter().map(|(_, o)| o).collect()
+        } else {
+            Vec::new()
+        }
+    };
     let mut pages = q.stamp_pages.lock().unwrap();
     if pages.is_empty() {
-        return;
+        return outs;
     }
-    let done = unsafe { fence.GetCompletedValue() };
     let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut *pages).into_iter().partition(|(value, _)| *value <= done);
     *pages = waiting;
     drop(pages);
@@ -4225,13 +4182,24 @@ fn deliver_stamps(q: &Pre) {
         }
         s.put();
     }
+    outs
+}
+
+/// Copies out of a texture's home, made: the texture's card bytes read back into the game's
+/// memory, then to the copy's destination.
+fn copy_out(outs: Vec<CopyOut>) {
+    for c in outs {
+        if !textures::read_back(c.tex as *mut c_void) {
+            COPIES_OUT_FAILED.hit();
+        }
+        unsafe { std::ptr::copy(c.src as *const u8, c.dst as *mut u8, c.bytes as usize) };
+    }
 }
 
 /// Every queue's finished timestamps and values delivered now (a gate may be waiting on one).
 fn deliver_all() {
-    for &q in QUEUES.lock().unwrap().iter() {
-        deliver_stamps(pre(q as *mut c_void));
-    }
+    let outs: Vec<CopyOut> = QUEUES.lock().unwrap().iter().flat_map(|&q| deliver_stamps(pre(q as *mut c_void))).collect();
+    copy_out(outs);
 }
 
 
@@ -4602,37 +4570,6 @@ impl Drop for CopyOut {
 static COPIES_OUT: host::Counter = host::Counter::new("gfx: memory copies out of a texture's home read back in list order (list slot 62: stream's read-back, before the game's next signal)");
 static COPIES_OUT_FAILED: host::Counter = host::Counter::new("gfx: copies out of a texture's home whose read-back failed (the destination gets the game memory's old bytes)");
 
-/// On the queue's worker: the card past `value` on the queue's own fence (10 s at most), then
-/// each copy out made.
-/// On a queue's worker: until the queue's own fence reaches `value` (at most 10 s, then `late`).
-fn wait_queue(q: *mut c_void, value: u64, late: &'static str) {
-    let fence = pre(q).fence.get().unwrap();
-    unsafe {
-        if fence.GetCompletedValue() < value {
-            let ev = windows::Win32::System::Threading::CreateEventW(None, false, false, None).unwrap_or_default();
-            if fence.SetEventOnCompletion(value, ev).is_err() || windows::Win32::System::Threading::WaitForSingleObject(ev, 10_000) != WAIT_OBJECT_0 {
-                host::go_on(late);
-            }
-            let _ = CloseHandle(ev);
-        }
-    }
-}
-
-/// Timestamps on the queue the processor still has to copy to the game's memory.
-fn has_cpu_stamps(q: &Pre) -> bool {
-    q.stamp_pages.lock().unwrap().iter().any(|(_, s)| !s.values.is_empty() || s.outs.iter().any(|&a| a != 0))
-}
-
-fn copy_outs_then(q: *mut c_void, value: u64, outs: Vec<CopyOut>) {
-    wait_queue(q, value, "gfx: copies out of a texture's home: the card not past their submission in 10 s (made anyway)");
-    for c in outs {
-        if !textures::read_back(c.tex as *mut c_void) {
-            COPIES_OUT_FAILED.hit();
-        }
-        unsafe { std::ptr::copy(c.src as *const u8, c.dst as *mut u8, c.bytes as usize) };
-    }
-}
-
 /// Slot 39, CreateQueryHeap: the device setup makes its timestamp heaps here.
 unsafe extern "system" fn dev_create_query_heap(this: *mut c_void, desc: *const D3D12_QUERY_HEAP_DESC, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let _ours = crate::ours_at(40, "dev_create_query_heap");
@@ -4686,98 +4623,15 @@ unsafe extern "system" fn dev_create_command_signature(this: *mut c_void, desc: 
 // --- Queue. ---------------------------------------------------------------------------------
 
 /// Slot 35: (count, lists, the frame's token, flags). The token and flags are the console's
-/// frame bookkeeping; the lists go to the real queue as they are.
+/// frame bookkeeping; the lists go to the real queue in the game's order, each game list as its
+/// PC lists with their waits and value writes between them (sched.rs). Nothing is held: a wait
+/// is the queue's.
 // exe: X-122
-/// Stand-in list objects with no PC list of their own (a held submission's view of one list).
-static SHELLS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-/// Closed PC lists free for a game list to take at its reset: (type, list, its last run).
-static SPARE_LISTS: Mutex<Vec<(i32, usize, Option<(ID3D12Fence, u64)>)>> = Mutex::new(Vec::new());
-/// PC lists a reset left with their held submissions: (list, type, stand-ins still to run it).
-static DETACHED: Mutex<Vec<(usize, i32, usize)>> = Mutex::new(Vec::new());
-static SHARED: host::Counter = host::Counter::new("gfx: lists of a held submission given a stand-in (it takes the submission's holds, copies out, pages and last run; the PC list is shared)");
-static DETACHED_AT_RESET: host::Counter = host::Counter::new("gfx: list resets with a submission still held: the game's list took a spare PC list (no wait for the hold)");
-
-/// A held submission's own view of the game's list `l`: a stand-in that names the same PC list
-/// and takes what belongs to this submission. The game's list keeps its PC list (the game runs
-/// one closed list again every frame without a reset, gate6q), and takes a spare only if it is
-/// reset while the submission is still held (`list_reset`). gate6o: the game thread sat in that
-/// reset until the hold ended and never recorded the list whose value opens the gate.
-unsafe fn share_with_stand_in(l: *mut c_void) -> *mut c_void {
-    let s = SHELLS.lock().unwrap().pop().map(|s| s as *mut c_void).unwrap_or_else(|| wrap_raw(Kind::List, std::ptr::null_mut()) as *mut c_void);
-    let mut pending = pre(l).stand_ins.lock().unwrap();
-    unsafe { (*(s as *mut Obj)).real = real_of(l) };
-    let (a, b) = (pre(l), pre(s));
-    *b.last_run.lock().unwrap() = a.last_run.lock().unwrap().take();
-    *b.held.lock().unwrap() = std::mem::take(&mut *a.held.lock().unwrap());
-    *b.copy_outs.lock().unwrap() = std::mem::take(&mut *a.copy_outs.lock().unwrap());
-    *b.stamp_pages.lock().unwrap() = std::mem::take(&mut *a.stamp_pages.lock().unwrap());
-    // The game's list lives until its stand-ins are done.
-    unsafe { (*(l as *mut Obj)).refs.fetch_add(1, AcqRel) };
-    pending.push(s as usize);
-    drop(pending);
-    OPEN_LISTS.lock().unwrap().retain(|&o| o != l as usize);
-    SHARED.hit();
-    s
-}
-
-/// On the queue's worker, once the stand-in's lists have gone to the queue.
-unsafe fn stand_in_done(l: *mut c_void, s: *mut c_void) {
-    let x = real_of(s) as usize;
-    let run = pre(s).last_run.lock().unwrap().take();
-    {
-        let mut pending = pre(l).stand_ins.lock().unwrap();
-        if let Some(i) = pending.iter().position(|&p| p == s as usize) {
-            // Still the game's list's PC list: this run is its last.
-            pending.swap_remove(i);
-            *pre(l).last_run.lock().unwrap() = run;
-        } else {
-            // Left behind at a reset: free for another list when its last stand-in is done.
-            let mut d = DETACHED.lock().unwrap();
-            if let Some(i) = d.iter().position(|e| e.0 == x) {
-                d[i].2 -= 1;
-                if d[i].2 == 0 {
-                    let e = d.swap_remove(i);
-                    SPARE_LISTS.lock().unwrap().push((e.1, e.0, run));
-                }
-            }
-        }
-    }
-    unsafe { (*(s as *mut Obj)).real = std::ptr::null_mut() };
-    SHELLS.lock().unwrap().push(s as usize);
-    unsafe { release(l) };
-}
-
-/// A closed PC list of `like`'s type for the game's list to record on: a spare, or a new one.
-unsafe fn spare_list(like: *mut c_void) -> Option<(*mut c_void, i32, Option<(ID3D12Fence, u64)>)> {
-    let (v, r) = unsafe { pc::<List>(like) };
-    let ty = unsafe { (v.base__.GetType)(r) };
-    let spare = {
-        let mut p = SPARE_LISTS.lock().unwrap();
-        p.iter().position(|x| x.0 == ty.0).map(|i| p.swap_remove(i))
-    };
-    if let Some((_, list, run)) = spare {
-        return Some((list as *mut c_void, ty.0, run));
-    }
-    unsafe {
-        let list = List::from_raw_borrowed(&r)?;
-        let mut dev: Option<ID3D12Device> = None;
-        list.GetDevice(&mut dev).ok()?;
-        let dev = dev?;
-        let a: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).ok()?;
-        let n: List = dev.CreateCommandList(0, ty, &a, None).ok()?;
-        n.Close().ok()?;
-        // Its first allocator lives as long as the list (the game's reset names its own).
-        std::mem::forget(a);
-        Some((n.into_raw(), ty.0, None))
-    }
-}
-
 unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const *mut c_void, _token: u64, _flags: u32) {
     let _ours = crate::ours_at(42, "queue_execute");
     host::frames::submitted();
     let game: Vec<usize> = unsafe { std::slice::from_raw_parts(lists, n as usize) }.iter().map(|&l| l as usize).collect();
-    // A measure for the stand-in design (HANDOFF-2026-11-28.md): does the game run a closed list
-    // again without resetting it?
+    // Measured (gate6q): the game runs one closed list again once a frame without a reset.
     static RUN_TWICE: host::Counter = host::Counter::new("gfx: lists executed again without a reset since their last execute (the same recording run twice)");
     for &l in &game {
         if pre(l as *mut c_void).submitted_once.swap(true, Relaxed) {
@@ -4786,77 +4640,35 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
             }
         }
     }
-    // Each list's own gates (the kit's Wait64BitValueX: the card's front end stops at that point of
-    // the list until the memory compares true). Lists BEFORE a gated list go to the queue first: the
-    // console has run them when it reaches the wait, and one of them may hold the write another
-    // queue's gate needs (gate6h: two queues held each other when the whole submission was held).
-    // ponytail: a wait in the middle of a list is still taken at its list's start; splitting the
-    // list at the wait is the exact form (HANDOFF-2026-11-28.md, item 4).
-    let gates: Vec<Vec<(usize, u64)>> = game.iter().map(|&l| std::mem::take(&mut *pre(l as *mut c_void).memory_waits.lock().unwrap())).collect();
-    let q = this as usize;
-    if gates.iter().all(|g| g.is_empty()) && !queued_work(this) {
-        return submit(q, &game);
-    }
-    // Each list as a stand-in of this submission (the game's list goes on recording).
-    let lists: Vec<usize> = game.iter().map(|&l| unsafe { share_with_stand_in(l as *mut c_void) } as usize).collect();
-    in_order(this, true, move || {
-        let mut from = 0;
-        for (i, g) in gates.iter().enumerate() {
-            if g.is_empty() {
-                continue;
-            }
-            if i > from {
-                BEFORE_GATE.hit();
-                submit(q, &lists[from..i]);
-                from = i;
-            }
-            for &(at, value) in g {
-                wait_gate(at, value);
-            }
-        }
-        submit(q, &lists[from..]);
-        for (&l, &s) in game.iter().zip(&lists) {
-            unsafe { stand_in_done(l as *mut c_void, s as *mut c_void) };
-            let _g = SUBMITTED.0.lock().unwrap();
-            SUBMITTED.1.notify_all();
-        }
-    });
+    // The processor may have opened a gate since the last call (the frame gate, X-442).
+    sched::cpu_cells();
+    submit(this as usize, &game);
 }
 
-static BEFORE_GATE: host::Counter = host::Counter::new("gfx: parts of a submission sent to the queue before a later list's gate (the lists ahead of the wait)");
-
-/// The game's lists to the real queue (after their gates, on the worker when one is held).
-static RUN_AGAIN_WAITS: host::Counter = host::Counter::new("gfx: lists submitted again before their last run finished (waited for it: the PC runs a list once at a time)");
-
+/// The game's lists to the real queue.
 fn submit(this: usize, game: &[usize]) {
     let this = this as *mut c_void;
     let game: Vec<*mut c_void> = game.iter().map(|&l| l as *mut c_void).collect();
     let game = &game[..];
-    let mut real: Vec<*mut c_void> = game.iter().map(|&l| real_of(l)).collect();
+    let parts: Vec<sched::Part> = game.iter().flat_map(|&l| sched::parts(l)).collect();
     let q = pre(this);
     let fence = q.fence.get().unwrap();
     // The card's time on this submission: our timestamps before and after the game's lists.
     let mut stamps = q.stamps.lock().unwrap();
-    if let Some(st) = stamps.as_mut() {
+    let bracket = stamps.as_mut().and_then(|st| {
         st.collect(unsafe { fence.GetCompletedValue() });
-        if let Some((begin, end)) = st.bracket() {
-            real.insert(0, begin);
-            real.push(end);
-        }
-    }
+        st.bracket()
+    });
     unsafe {
         let (v, r) = pc::<ID3D12CommandQueue>(this);
         // The graphics heap's chunks handed out since the last submit, copied to their ring places
         // first; they belong to the value signalled after these lists (lane B).
-        // ponytail: behind a held submit this runs on the worker, so chunks the game hands out for
-        // later lists meanwhile go with this value; a block is reused after it, not theirs (a ring
-        // wrap inside that window would be early; mem owning chunks per submit is the fix).
         mem::ring_flush(fence, q.signalled.load(Relaxed) + 1);
         // The first submissions in full (the card's stop after frame one): lists, waits, signal.
         static SUBMITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if first(&SUBMITS, 48) {
             let waits: Vec<String> = q.waits.lock().unwrap().iter().map(|(f, v)| format!("{:p} for {v} (done {})", f.as_raw(), f.GetCompletedValue())).collect();
-            let names: Vec<String> = real.iter().map(|&l| object_name(l)).collect();
+            let names: Vec<String> = parts.iter().map(|p| object_name(p.list)).collect();
             host::log!("gfx: submit on {} (signal {}, done {}): lists {names:?}, waits {waits:?}", object_name(real_of(this)), q.signalled.load(Relaxed) + 1, fence.GetCompletedValue());
         }
         for (f, value) in std::mem::take(&mut *q.waits.lock().unwrap()) {
@@ -4865,30 +4677,16 @@ fn submit(this: usize, game: &[usize]) {
                 host::log!("gfx: a queue wait before submit failed {hr:?}");
             }
         }
+        // A PC list runs once at a time (Direct3D's rule; the console runs it again at once).
+        sched::ran_before(&parts);
         // Diag: `VICTORY_SUBMITS_UPTO=<n>` executes the lists of the first n submissions only (the
         // signals still follow): a card hang bisected by submission.
         let upto = submits_upto();
-        for &l in game {
-            if let Some((f, at)) = pre(l).last_run.lock().unwrap().take() {
-                if f.GetCompletedValue() < at {
-                    RUN_AGAIN_WAITS.hit();
-                    let _part = part(207, "part a list's last run waited for at its submit");
-                    // At most 2 s: a run held by a wait the game satisfies after this call would
-                    // never end (logged; the PC's error then follows).
-                    let ev = windows::Win32::System::Threading::CreateEventW(None, false, false, None).unwrap_or_default();
-                    if f.SetEventOnCompletion(at, ev).is_ok() && windows::Win32::System::Threading::WaitForSingleObject(ev, 2000) != WAIT_OBJECT_0 {
-                        host::log!("gfx: a list submitted again: its last run (value {at}) not done after 2 s");
-                    }
-                    let _ = CloseHandle(ev);
-                }
-            }
-        }
-        if EXECUTED.fetch_add(1, Relaxed) < upto {
-            let _part = part(206, "part the driver's execute");
-            (v.ExecuteCommandLists)(r, real.len() as u32, real.as_ptr());
-        } else if first(&EXECUTED_NOT, 8) {
+        let run = EXECUTED.fetch_add(1, Relaxed) < upto;
+        if !run && first(&EXECUTED_NOT, 8) {
             host::log!("gfx: a submission's lists left out (VICTORY_SUBMITS_UPTO={upto})");
         }
+        sched::run(this, &parts, bracket.map(|b| b.0), bracket.map(|b| b.1), run);
         let value = q.signalled.load(Relaxed) + 1;
         if let Some(st) = stamps.as_mut() {
             st.submitted(value, format!("queue {this:p}, {} lists {:x?}", game.len(), game.iter().map(|&l| object_name(real_of(l))).take(40).collect::<Vec<_>>()), game.iter().map(|&l| l as usize).collect());
@@ -4899,8 +4697,8 @@ fn submit(this: usize, game: &[usize]) {
         }
         q.signalled.store(value, Release);
         frames::submitted(fence, value);
+        sched::ran(&parts, fence, value);
         for &l in game {
-            *pre(l).last_run.lock().unwrap() = Some((fence.clone(), value));
             let outs = std::mem::take(&mut *pre(l).copy_outs.lock().unwrap());
             if !outs.is_empty() {
                 q.copy_outs.lock().unwrap().extend(outs.into_iter().map(|(_, c)| (value, c)));
@@ -4919,6 +4717,7 @@ fn submit(this: usize, game: &[usize]) {
             q.stamp_pages.lock().unwrap().extend(moved);
         }
     }
+    drop(stamps);
     drain();
 }
 
@@ -5011,39 +4810,24 @@ fn opened(list: *mut c_void) {
     }
 }
 // exe: X-125
-/// Slot 16: Signal(fence, value).
+/// Slot 16: Signal(fence, value), to the real queue at once. What the card made for the game's
+/// memory before it (timestamps, values, copies out) is put there before the game is told the
+/// fence passed (fence slots 8, 9 and 12: `deliver_all`), so the signal is never held.
 unsafe extern "system" fn queue_signal(this: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
     let _ours = crate::ours_at(44, "queue_signal");
-    let (q, f) = (this as usize, fence as usize);
-    // Copies out of a texture's home submitted before this signal: made on the queue's worker
-    // once the card is past them, then the signal (later work on the queue follows in order).
-    // (Taken in order: behind a held submit they are queued when it runs.)
-    // Timestamps (slot 72) the processor copies to their addresses: the same, so nothing of ours
-    // writes into the game's memory after its fence says the work is done (a later write landed
-    // in memory the game had freed and reused).
-    let hold = !pre(this).copy_outs.lock().unwrap().is_empty() || has_cpu_stamps(pre(this));
-    in_order(this, hold, move || unsafe {
-        let outs = std::mem::take(&mut *pre(q as *mut c_void).copy_outs.lock().unwrap());
-        let at = outs.iter().map(|o| o.0).max().unwrap_or(0);
-        if !outs.is_empty() {
-            copy_outs_then(q as *mut c_void, at, outs.into_iter().map(|o| o.1).collect());
-        }
-        let stamps_at = pre(q as *mut c_void).stamp_pages.lock().unwrap().iter().filter(|(_, s)| !s.values.is_empty() || s.outs.iter().any(|&a| a != 0)).map(|(v, _)| *v).max();
-        if let Some(at) = stamps_at {
-            HELD_FOR_STAMPS.hit();
-            wait_queue(q as *mut c_void, at, "gfx: timestamps to the game's addresses: the card not past their submission in 10 s (copied anyway)");
-            deliver_stamps(pre(q as *mut c_void));
-        }
-        let (v, r) = pc::<ID3D12CommandQueue>(q as *mut c_void);
+    // The processor may have opened a gate since the last call (the frame gate, X-442).
+    sched::cpu_cells();
+    unsafe {
+        let (v, r) = pc::<ID3D12CommandQueue>(this);
         if value == u64::MAX {
             host::log!("gfx: the game signals a fence with all ones on a queue (callers {})", host::callers(6));
         }
-        let hr = (v.Signal)(r, real_of(f as *mut c_void), value);
+        let hr = (v.Signal)(r, real_of(fence), value);
         if hr.is_err() {
             host::log!("gfx: a queue signal failed {hr:?}");
             host::stop!("gfx: the game's queue signal failed", ());
         }
-    });
+    }
     S_OK
 }
 // exe: C-01#15
@@ -5066,19 +4850,23 @@ unsafe extern "system" fn allocator_reset(this: *mut c_void) -> HRESULT {
         (v.Reset)(r)
     }
 }
+/// Fence slot 8, GetCompletedValue: what the card made for the game's memory up to that value is
+/// put there first (`deliver_all`).
 unsafe extern "system" fn fence_completed(this: *mut c_void) -> u64 {
     let _ours = crate::ours_at(47, "fence_completed");
-    unsafe {
+    let v = unsafe {
         let (v, r) = pc::<ID3D12Fence>(this);
         (v.GetCompletedValue)(r)
-    }
+    };
+    deliver_all();
+    v
 }
+/// Fence slot 9, SetEventOnCompletion: the event is set once the value is reached and the game's
+/// memory has what the card made before it (sched.rs).
 unsafe extern "system" fn fence_set_event(this: *mut c_void, value: u64, event: HANDLE) -> HRESULT {
     let _ours = crate::ours_at(48, "fence_set_event");
-    unsafe {
-        let (v, r) = pc::<ID3D12Fence>(this);
-        (v.SetEventOnCompletion)(r, value, event)
-    }
+    let f = unsafe { typed::<ID3D12Fence>(this) }.clone();
+    sched::set_event_after_delivery(f, value, event).map_or_else(|e| e.code(), |()| S_OK)
 }
 static FENCE_CELLS: host::Counter = host::Counter::new("gfx: fence value cells the game reads (fence slot 12), each kept by a watcher thread");
 
@@ -5099,6 +4887,8 @@ unsafe extern "system" fn fence_value_cell(this: *mut c_void) -> *mut u64 {
             let event = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.unwrap();
             loop {
                 let v = unsafe { fence.GetCompletedValue() };
+                // What the card made for the game's memory up to v, there before the game sees v.
+                deliver_all();
                 at(v);
                 if v == u64::MAX {
                     // The game takes this value as device removed and traps (gate5j: no Direct3D
@@ -5244,46 +5034,8 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     let _ours = crate::ours_at(58, "list_reset");
     host::frames::issuing();
     states::reset(this);
-    // A submission of this list still on a queue worker must reach the real queue first (a real
-    // list may be reset only once executed). A wait of ours, metered.
-    // A submission of this list still held on a queue worker keeps the PC list it was recorded
-    // on; the game's list takes a closed spare and records on at once.
-    {
-        let mut pending = pre(this).stand_ins.lock().unwrap();
-        if !pending.is_empty() {
-            if let Some((spare, ty, run)) = unsafe { spare_list(this) } {
-                DETACHED.lock().unwrap().push((real_of(this) as usize, ty, pending.len()));
-                pending.clear();
-                unsafe { (*(this as *mut Obj)).real = spare };
-                *pre(this).last_run.lock().unwrap() = run;
-                DETACHED_AT_RESET.hit();
-            }
-        }
-    }
-    // No spare could be made: the reset waits for the held submissions, as it did.
-    while !pre(this).stand_ins.lock().unwrap().is_empty() {
-        let g = SUBMITTED.0.lock().unwrap();
-        let _ = SUBMITTED.1.wait_timeout(g, std::time::Duration::from_millis(1)).unwrap();
-    }
-    if pre(this).queued.load(Acquire) > 0 {
-        let start = std::time::Instant::now();
-        let mut tries = 0u32;
-        while pre(this).queued.load(Acquire) > 0 {
-            tries += 1;
-            if tries < 64 {
-                std::thread::yield_now();
-                continue;
-            }
-            // Then blocked until a queue worker hands a submission on (a timeout covers a missed one).
-            let g = SUBMITTED.0.lock().unwrap();
-            if pre(this).queued.load(Acquire) > 0 {
-                let _ = SUBMITTED.1.wait_timeout(g, std::time::Duration::from_millis(1)).unwrap();
-            }
-        }
-        RESETS_WAITED.hit();
-        host::meter::count("gfx: list reset wait for its queued submission, microseconds", start.elapsed().as_micros() as u64, false);
-        host::meter::wait_ours(start.elapsed().as_secs_f64() * 1000.0);
-    }
+    // A new recording: the last one's PC lists to the pool; nothing waits for the card (sched.rs).
+    unsafe { sched::reset(this, alloc) };
     opened(this);
     let p = pre(this);
     p.submitted_once.store(false, Relaxed);
@@ -5300,7 +5052,6 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
         d.reset();
         d.vbs = Default::default();
     }
-    p.memory_waits.lock().unwrap().clear();
     uploads_reset(this);
     p.fade.store(0, Relaxed);
     for t in &p.tables {

@@ -1053,6 +1053,11 @@ static SIGNATURE_CHANGES: host::Counter = host::Counter::new("gfx: engine title 
 static ARGS_CARRIED: host::Counter = host::Counter::new("gfx: engine draws reading a root argument bound on the list only before its root signature last changed (the console reads the new signature's place: right only where it is the old one's)");
 
 impl ListState {
+    /// The list records on a new PC list (sched.rs, a cut): the engine root signature is set
+    /// again at the next draw.
+    pub(crate) fn new_pc_list(&mut self) {
+        self.root = 0;
+    }
     /// Set{Compute,Graphics}RootSignature. The console's rule (xgs12_10.dll, both functions):
     /// the list takes the signature's parameter-to-place map and writes the heap bases at its
     /// places; no root argument is cleared, and each later bind is written at the place the

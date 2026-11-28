@@ -1,0 +1,712 @@
+//! The console's waits on memory and its bottom-of-pipe values as PC fences (lane W).
+//!
+//! The kit (d3d12_xs.h): list slot 74 `Wait64BitValueX(Address, ComparisonFunc, ReferenceValue,
+//! Flags)` stops the card's front end at that point of the list until the u64 at the address
+//! compares true (the console driver emits WAIT_REG_MEM64 into that list's own stream; flags 1
+//! picks the PFP engine, 2 adds a CE wait: both are the same condition on the PC). List slot 72
+//! `Write64BitValueBottomOfPipeX(Destination, Value, Flush, Flags)` with flags 0 writes the value
+//! once the work before it is done (RELEASE_MEM). The game uses the pair across queues (exe: X-439,
+//! X-441, X-470): a direct list writes a pass object's cell with the frame number and a compute
+//! list waits for it, and the other way round; and the card waits for the frame gate, a cell the
+//! processor writes when its arena flush is done (X-442, X-551).
+//!
+//! The PC form, with no time limit and nothing held on a processor thread:
+//! - Each cell has one PC fence, made at first sight with the cell's bytes as its value (the
+//!   console compares the memory itself, so bytes that already pass let the wait through). A pass
+//!   object's cell is one of a fixed table of 128 u64 slots the game hands out from a free list
+//!   and zeroes when it takes one (lane W's hand-back): the cells are few and stay put, and since
+//!   every wait asks for the current frame number, a slot taken again whose fence still holds an
+//!   older frame's number lets no wait through early.
+//! - A game list is a run of PC lists, cut at each wait and at each value write (`cut`). At
+//!   submit (`run`) each part goes to the queue as it comes; a wait is a queue Wait on its cell's
+//!   fence before the part after it, a write a queue Signal of its cell's fence after the work
+//!   before it. Lists ahead of a wait are not held: they are already on the queue.
+//! - The PC list after a cut has none of the list's state, so the state the game set is set
+//!   again on it through the game's own entries (`Keep`), and the engine's draw-time binds are
+//!   told the PC list is new.
+//! - A cell no list writes (the frame gate) is signalled from the processor with its bytes when
+//!   gfx sees the processor's write: at the writer's hook (`gate_written`, a site after the
+//!   game's flush job writes the gate) and at the game's every submit and signal.
+//! - The only processor wait left is the PC's own rule: a list may not run again before its last
+//!   run ended (`ran_before`); it has no limit and names what it waits for.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering::*};
+use std::sync::Mutex;
+
+use windows::core::{Interface, BOOL};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT, WAIT_OBJECT_0};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+
+use crate::{List, Obj};
+
+static CELLS_MADE: host::Counter = host::Counter::new("gfx: cells the card waits on or writes (list slots 74, 72), each with a PC fence");
+pub(crate) static CUTS: host::Counter = host::Counter::new("gfx: lists cut at a wait or a value write (the part before goes to the queue first)");
+static QUEUE_WAITS: host::Counter = host::Counter::new("gfx: queue waits on a cell's fence (list slot 74 not yet true at submit)");
+static PASSED: host::Counter = host::Counter::new("gfx: memory waits already true at submit (no queue wait)");
+static CELL_SIGNALS: host::Counter = host::Counter::new("gfx: cell fences signalled by a queue after the work before a value write (list slot 72, flags 0)");
+static CPU_SIGNALS: host::Counter = host::Counter::new("gfx: cell fences signalled by the processor (a cell the game's processor writes: the frame gate)");
+static GATE_HOOKS: host::Counter = host::Counter::new("gfx: frame-gate writer hooks (gfx_gate_written)");
+static REPLAYED: host::Counter = host::Counter::new("gfx: state calls set again on the PC list after a cut");
+pub(crate) static RAN_BEFORE: host::Counter = host::Counter::new("gfx: lists submitted again before their last run ended (waited for it, no limit: the PC runs a list once at a time)");
+static LOWER: host::Counter = host::Counter::new("gfx: value writes lower than their cell's last (a fence only rises: later waits on it may pass early)");
+
+// --- Cells. ---------------------------------------------------------------------------------
+
+struct Cell {
+    fence: ID3D12Fence,
+    /// A list writes it (slot 72): only queues signal it.
+    gpu: bool,
+    /// The last value a queue was told to signal, and that queue (the stall report's other end).
+    last: Option<(usize, u64)>,
+    /// Queue waits issued on it: (queue, value), pruned once passed.
+    waits: Vec<(usize, u64)>,
+}
+
+static CELLS: Mutex<Option<HashMap<usize, Cell>>> = Mutex::new(None);
+
+/// The u64 at a game address, as the card reads it.
+fn bytes(at: usize) -> u64 {
+    u64::from_le_bytes(unsafe { std::ptr::read_volatile(at as *const [u8; 8]) })
+}
+
+/// `f` on the cell at `at`, made at first sight with a fence at the cell's bytes.
+fn with_cell<R>(at: usize, f: impl FnOnce(&mut Cell) -> R) -> Option<R> {
+    let mut g = CELLS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    if !m.contains_key(&at) {
+        let fence: ID3D12Fence = match crate::device().map(|d| unsafe { d.CreateFence(bytes(at), D3D12_FENCE_FLAG_NONE) }) {
+            Some(Ok(f)) => f,
+            _ => {
+                host::log!("gfx: no fence could be made for the cell at {at:#x}");
+                return host::stop!("gfx: a cell's fence could not be made (its waits and writes left out)", None);
+            }
+        };
+        if CELLS_MADE.hit() <= 64 {
+            host::log!("gfx: cell {at:#x} first seen with {} in it", bytes(at));
+        }
+        m.insert(at, Cell { fence, gpu: false, last: None, waits: Vec::new() });
+        static REPORT: std::sync::Once = std::sync::Once::new();
+        REPORT.call_once(|| crate::add_report(report));
+    }
+    Some(f(m.get_mut(&at).unwrap()))
+}
+
+/// The processor may have written a cell: each cell no list writes whose bytes are past its fence
+/// has its fence signalled with them. Cheap (a handful of cells); called at the writer's hook and
+/// at every submit and signal of the game's.
+pub(crate) fn cpu_cells() {
+    let g = CELLS.lock().unwrap();
+    let Some(m) = g.as_ref() else { return };
+    for (&at, c) in m.iter().filter(|(_, c)| !c.gpu) {
+        let v = bytes(at);
+        if v > unsafe { c.fence.GetCompletedValue() } && v != u64::MAX {
+            CPU_SIGNALS.hit();
+            if let Err(e) = unsafe { c.fence.Signal(v) } {
+                host::log!("gfx: signalling the cell at {at:#x} with {v} failed: {e}");
+            }
+        }
+    }
+}
+
+// exe: X-442, X-551
+/// The frame gate's writer hook (a call-hook site after the game's flush job writes the gate; the
+/// hand-back names it): the processor's write has landed.
+pub(crate) unsafe extern "system" fn gate_written(_ret: usize, _a: usize, _b: usize, _c: usize, _d: usize) {
+    GATE_HOOKS.hit();
+    cpu_cells();
+}
+
+/// The stall report's lines: every queue wait not passed, with both ends (who waits for what,
+/// what the cell reads, who last wrote it). try_lock only (crate::queues_report).
+fn report() -> String {
+    let Ok(mut g) = CELLS.try_lock() else { return "gfx: cells: the lock is held".into() };
+    let Some(m) = g.as_mut() else { return String::new() };
+    let mut out = Vec::new();
+    for (&at, c) in m.iter_mut() {
+        let done = unsafe { c.fence.GetCompletedValue() };
+        c.waits.retain(|&(_, v)| v > done);
+        for &(q, v) in &c.waits {
+            let by = match (c.gpu, c.last) {
+                (false, _) => "the processor (the frame gate: its writer hook or the next submit or signal)".to_string(),
+                (true, Some((wq, wv))) => format!("queue {} with {wv}", crate::object_name(crate::real_of(wq as *mut c_void))),
+                (true, None) => "a list not yet submitted".to_string(),
+            };
+            out.push(format!("cell {at:#x} reads {}, its fence {done}: queue {} waits for {v}; written by {by}", bytes(at), crate::object_name(crate::real_of(q as *mut c_void))));
+        }
+    }
+    if out.is_empty() { "gfx: cells: no queue waits on a cell".into() } else { format!("gfx: cells: {}", out.join("; ")) }
+}
+
+// --- A game list's PC lists. -------------------------------------------------------------------
+
+/// One PC list of a game list's recording: the waits before it, the list (one reference, ours),
+/// the value writes after it.
+struct Seg {
+    waits: Vec<(usize, u64)>,
+    list: usize,
+    writes: Vec<(usize, u64)>,
+}
+
+/// A game list's recording beyond the PC list it records on now (`Obj::real`).
+#[derive(Default)]
+pub(crate) struct ListSched {
+    /// The PC lists before the one recording now.
+    segs: Vec<Seg>,
+    /// The waits before the PC list recording now, and the writes after it.
+    waits: Vec<(usize, u64)>,
+    writes: Vec<(usize, u64)>,
+    /// The recording's allocator (real), for the PC lists after a cut.
+    alloc: usize,
+    keep: Keep,
+    /// Queries begun and not ended (a cut inside one is refused by Direct3D).
+    open_queries: i32,
+}
+
+impl Drop for ListSched {
+    fn drop(&mut self) {
+        for s in self.segs.drain(..) {
+            give_back(s.list);
+        }
+    }
+}
+
+/// Closed PC lists free to record on: (type, list). Taken only once their last run ended.
+static POOL: Mutex<Vec<(i32, usize)>> = Mutex::new(Vec::new());
+/// Each PC list's last run: its queue's fence and value.
+static LAST_RUN: Mutex<Option<HashMap<usize, (ID3D12Fence, u64)>>> = Mutex::new(None);
+
+fn done(list: usize) -> bool {
+    LAST_RUN.lock().unwrap().as_ref().and_then(|m| m.get(&list)).is_none_or(|(f, v)| unsafe { f.GetCompletedValue() } >= *v)
+}
+
+fn give_back(list: usize) {
+    let raw = list as *mut c_void;
+    let ty = unsafe { List::from_raw_borrowed(&raw) }.map_or(0, |l| unsafe { l.GetType() }.0);
+    POOL.lock().unwrap().push((ty, list));
+}
+
+/// A PC list of type `ty` recording on `alloc` with `pipeline`: a pooled one whose last run
+/// ended, or a new one.
+fn recording(ty: D3D12_COMMAND_LIST_TYPE, alloc: usize, pipeline: *mut c_void) -> Option<usize> {
+    let alloc = alloc as *mut c_void;
+    let a = unsafe { ID3D12CommandAllocator::from_raw_borrowed(&alloc) }?;
+    let p = unsafe { ID3D12PipelineState::from_raw_borrowed(&pipeline) };
+    let pooled = {
+        let mut pool = POOL.lock().unwrap();
+        pool.iter().position(|&(t, l)| t == ty.0 && done(l)).map(|i| pool.swap_remove(i).1)
+    };
+    if let Some(l) = pooled {
+        let raw = l as *mut c_void;
+        let list = unsafe { List::from_raw_borrowed(&raw) }.unwrap();
+        if let Err(e) = unsafe { list.Reset(a, p) } {
+            host::log!("gfx: a pooled PC list's reset failed: {e}");
+            return host::stop!("gfx: a pooled PC list could not be reset", None);
+        }
+        return Some(l);
+    }
+    static MADE: AtomicUsize = AtomicUsize::new(0);
+    let dev = crate::device()?;
+    let made: windows::core::Result<List> = unsafe { dev.CreateCommandList(0, ty, a, p) };
+    match made {
+        Ok(l) => {
+            if let Ok(o) = l.cast::<ID3D12Object>() {
+                crate::name_object(&o, &format!("cut list {} type {}", MADE.fetch_add(1, Relaxed), ty.0));
+            }
+            Some(l.into_raw() as usize)
+        }
+        Err(e) => {
+            host::log!("gfx: a PC list after a cut could not be made: {e}");
+            host::stop!("gfx: no PC list for the part after a cut", None)
+        }
+    }
+}
+
+/// The game list `l` was made or reset on `alloc`: a new recording. Its earlier PC lists go to
+/// the pool; a PC list whose last run has not ended is swapped for one that has, so the new
+/// recording never waits for the card (Direct3D lets a list reset while it runs, not run twice).
+pub(crate) unsafe fn reset(l: *mut c_void, alloc: *mut c_void) {
+    let mut s = crate::pre(l).sched.lock().unwrap();
+    for g in s.segs.drain(..) {
+        give_back(g.list);
+    }
+    s.waits.clear();
+    s.writes.clear();
+    s.keep = Keep::default();
+    s.open_queries = 0;
+    s.alloc = crate::real_of(alloc) as usize;
+    let now = crate::real_of(l) as usize;
+    if now != 0 && !done(now) {
+        let raw = now as *mut c_void;
+        let ty = unsafe { List::from_raw_borrowed(&raw).unwrap().GetType() };
+        // A closed PC list for the game's reset: a pooled one, or a new one closed at once.
+        let other = recording(ty, s.alloc, std::ptr::null_mut()).filter(|&x| {
+            let raw = x as *mut c_void;
+            unsafe { List::from_raw_borrowed(&raw).unwrap().Close() }.is_ok()
+        });
+        if let Some(x) = other {
+            set_real(l, x);
+            give_back(now);
+            SWAPS.hit();
+        }
+    }
+}
+
+pub(crate) static SWAPS: host::Counter = host::Counter::new("gfx: list resets while their last run is on the card: recorded on another PC list (no wait)");
+
+/// The game list's PC list is now `x`.
+fn set_real(l: *mut c_void, x: usize) {
+    unsafe { std::sync::atomic::AtomicPtr::from_ptr(&raw mut (*(l as *mut Obj)).real).store(x as *mut c_void, Release) };
+}
+
+/// List slot 74 at its place in the list: the part recorded so far is cut off, the wait stands
+/// before the rest.
+pub(crate) unsafe fn wait(l: *mut c_void, at: usize, value: u64) {
+    if unsafe { cut(l) } {
+        crate::pre(l).sched.lock().unwrap().waits.push((at, value));
+    }
+}
+
+/// List slot 72 (flags 0) at its place: the value is the cell's after the work before it.
+pub(crate) unsafe fn write(l: *mut c_void, at: usize, value: u64) {
+    crate::pre(l).sched.lock().unwrap().writes.push((at, value));
+    unsafe { cut(l) };
+}
+
+// ponytail: every wait and write cuts, also right after another cut (an empty PC list between a
+// write and a wait); a count of work since the last cut would save that list.
+/// End the game list's PC list here and record on a new one with the same state.
+unsafe fn cut(l: *mut c_void) -> bool {
+    let p = crate::pre(l);
+    let (v, r) = unsafe { crate::pc::<List>(l) };
+    let ty = unsafe { (v.base__.GetType)(r) };
+    let (alloc, open) = {
+        let s = p.sched.lock().unwrap();
+        (s.alloc, s.open_queries)
+    };
+    if open > 0 {
+        host::log!("gfx: a wait or value write inside {open} open queries on list {l:p}");
+        host::stop!("gfx: a cut inside an open query (the query would end on another PC list; not cut)", return false);
+    }
+    if alloc == 0 {
+        host::log!("gfx: a wait or value write on list {l:p} whose allocator gfx was not told");
+        return host::stop!("gfx: a cut on a list with no known allocator (not cut)", false);
+    }
+    // The pipeline on the PC list now (a fade form is set again at its next draw).
+    let pipeline = p.pc_pipeline.load(Relaxed);
+    // The part after a cut runs in an ExecuteCommandLists of its own, where every buffer starts
+    // in COMMON: this PC list returns them there, as at the game's close (lane S, states.rs).
+    crate::states::close(l);
+    let hr = unsafe { (v.Close)(r) };
+    if hr.is_err() {
+        host::log!("gfx: closing list {l:p}'s PC list at a cut failed {hr:?}");
+    }
+    let Some(new) = recording(ty, alloc, pipeline) else {
+        // The list stays closed: the game's next calls on it fail on the PC. Named above.
+        return false;
+    };
+    set_real(l, new);
+    CUTS.hit();
+    let calls = {
+        let mut s = p.sched.lock().unwrap();
+        let (waits, writes) = (std::mem::take(&mut s.waits), std::mem::take(&mut s.writes));
+        s.segs.push(Seg { waits, list: r as usize, writes });
+        s.keep.calls.clone()
+    };
+    // The PC list's own state again: our heaps, then the game's calls in their order; the
+    // engine's binds and fade form are set again at the next draw.
+    p.fade_on.store(false, Relaxed);
+    p.rt_dirty.store(true, Relaxed);
+    p.eng.lock().unwrap().new_pc_list();
+    p.ceng.lock().unwrap().new_pc_list();
+    crate::set_heaps(l);
+    for (slot, _, a) in &calls {
+        REPLAYED.hit();
+        unsafe { replay(l, *slot, a) };
+    }
+    true
+}
+
+/// One part of a submission: the waits before a PC list, the list, the writes after it.
+pub(crate) struct Part {
+    waits: Vec<(usize, u64)>,
+    pub(crate) list: *mut c_void,
+    writes: Vec<(usize, u64)>,
+}
+
+/// The game list's PC lists in order, with their waits and writes (the same each time a closed
+/// list runs again).
+pub(crate) fn parts(l: *mut c_void) -> Vec<Part> {
+    let s = crate::pre(l).sched.lock().unwrap();
+    let mut v: Vec<Part> = s.segs.iter().map(|g| Part { waits: g.waits.clone(), list: g.list as *mut c_void, writes: g.writes.clone() }).collect();
+    v.push(Part { waits: s.waits.clone(), list: crate::real_of(l), writes: s.writes.clone() });
+    v
+}
+
+/// Before a submission: each PC list whose last run has not ended is waited for (Direct3D runs a
+/// list once at a time; the console runs it again at once). No limit; after a second it names
+/// the list and what the card is waiting on, every five seconds.
+pub(crate) fn ran_before(parts: &[Part]) {
+    for p in parts {
+        let Some((f, at)) = LAST_RUN.lock().unwrap().as_ref().and_then(|m| m.get(&(p.list as usize))).cloned() else { continue };
+        if unsafe { f.GetCompletedValue() } >= at {
+            continue;
+        }
+        RAN_BEFORE.hit();
+        let _part = crate::part(207, "part a list's last run waited for at its submit");
+        let ev = unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default();
+        if unsafe { f.SetEventOnCompletion(at, ev) }.is_err() {
+            host::log!("gfx: waiting for a list's last run could not be set up");
+        } else {
+            let mut waited = 0u32;
+            while unsafe { WaitForSingleObject(ev, if waited == 0 { 1000 } else { 5000 }) } != WAIT_OBJECT_0 {
+                waited += 1;
+                host::log!("gfx: PC list {} runs again: its last run (value {at}) has not ended; the card waits on: {}", crate::object_name(p.list), report());
+            }
+        }
+        let _ = unsafe { CloseHandle(ev) };
+    }
+}
+
+/// The submission's PC lists to the queue `q`, in order: each wait a queue Wait before the part
+/// after it, each write a queue Signal after the work before it. `run` false: the lists are left
+/// out (`VICTORY_SUBMITS_UPTO`), the waits and writes still go.
+pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_void>, end: Option<*mut c_void>, run: bool) {
+    let queue = unsafe { ID3D12CommandQueue::from_raw_borrowed(&(*(q as *const Obj)).real) }.unwrap();
+    let mut batch: Vec<*mut c_void> = begin.into_iter().collect();
+    let flush = |batch: &mut Vec<*mut c_void>| {
+        if run && !batch.is_empty() {
+            unsafe { execute(q, queue, batch) };
+        }
+        batch.clear();
+    };
+    for p in parts {
+        if !p.waits.is_empty() {
+            flush(&mut batch);
+            for &(at, value) in &p.waits {
+                wait_cell(q, queue, at, value);
+            }
+        }
+        batch.push(p.list);
+        if !p.writes.is_empty() {
+            flush(&mut batch);
+            for &(at, value) in &p.writes {
+                signal_cell(q, queue, at, value);
+            }
+        }
+    }
+    batch.extend(end);
+    flush(&mut batch);
+}
+
+/// Every real ExecuteCommandLists of a game submission: one call per run of PC lists between two
+/// waits or writes. Lane S's state check before ExecuteCommandLists and lane I2's card instrument
+/// at submit go here (the instrument at done: `ran`).
+unsafe fn execute(_q: *mut c_void, queue: &ID3D12CommandQueue, lists: &[*mut c_void]) {
+    let _part = crate::part(206, "part the driver's execute");
+    unsafe { (Interface::vtable(queue).ExecuteCommandLists)(queue.as_raw(), lists.len() as u32, lists.as_ptr()) };
+}
+
+fn wait_cell(q: *mut c_void, queue: &ID3D12CommandQueue, at: usize, value: u64) {
+    cpu_cells();
+    let fence = with_cell(at, |c| {
+        // Bytes that already compare true let the console's wait through, whoever wrote them.
+        let done = unsafe { c.fence.GetCompletedValue() };
+        if done >= value || bytes(at) >= value {
+            return None;
+        }
+        c.waits.retain(|&(_, v)| v > done);
+        c.waits.push((q as usize, value));
+        Some((c.fence.clone(), c.gpu))
+    });
+    let Some(Some((fence, gpu))) = fence else {
+        PASSED.hit();
+        return;
+    };
+    QUEUE_WAITS.hit();
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if crate::first(&N, 32) {
+        host::log!("gfx: queue {} waits for cell {at:#x} >= {value} (reads {}; {})", crate::object_name(crate::real_of(q)), bytes(at), if gpu { "a list writes it" } else { "the processor writes it: it opens at its writer hook or the game's next submit or signal" });
+    }
+    if let Err(e) = unsafe { queue.Wait(&fence, value) } {
+        host::log!("gfx: a queue wait on the cell at {at:#x} failed: {e}");
+    }
+}
+
+fn signal_cell(q: *mut c_void, queue: &ID3D12CommandQueue, at: usize, value: u64) {
+    let fence = with_cell(at, |c| {
+        c.gpu = true;
+        if c.last.is_some_and(|(_, v)| value < v) && LOWER.hit() <= 4 {
+            host::log!("gfx: cell {at:#x} written {value} after {}", c.last.unwrap().1);
+        }
+        c.last = Some((q as usize, value));
+        c.fence.clone()
+    });
+    let Some(fence) = fence else { return };
+    CELL_SIGNALS.hit();
+    if let Err(e) = unsafe { queue.Signal(&fence, value) } {
+        host::log!("gfx: a queue signal of the cell at {at:#x} failed: {e}");
+    }
+}
+
+/// After the submission's own signal: each PC list's last run is that value.
+pub(crate) fn ran(parts: &[Part], fence: &ID3D12Fence, value: u64) {
+    let mut g = LAST_RUN.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    for p in parts {
+        m.insert(p.list as usize, (fence.clone(), value));
+    }
+}
+
+/// Fence slot 9 (SetEventOnCompletion): the game's event is set once the value is reached and
+/// what the card wrote for the game's memory before it is there (`deliver_all`).
+// ponytail: a thread per call (the game does not call it, X-470; tests do); a shared waiter if it
+// ever shows in a run.
+pub(crate) fn set_event_after_delivery(fence: ID3D12Fence, value: u64, event: HANDLE) -> windows::core::Result<()> {
+    if unsafe { fence.GetCompletedValue() } >= value {
+        crate::deliver_all();
+        return unsafe { SetEvent(event) };
+    }
+    let ours = unsafe { CreateEventW(None, false, false, None) }?;
+    unsafe { fence.SetEventOnCompletion(value, ours) }?;
+    let (ours, event) = (ours.0 as usize, event.0 as usize);
+    std::thread::spawn(move || unsafe {
+        WaitForSingleObject(HANDLE(ours as *mut c_void), u32::MAX);
+        crate::deliver_all();
+        let _ = SetEvent(HANDLE(event as *mut c_void));
+        let _ = CloseHandle(HANDLE(ours as *mut c_void));
+    });
+    Ok(())
+}
+
+// --- The state a PC list after a cut needs again (`Keep`). ------------------------------------
+
+#[derive(Clone)]
+enum Args {
+    U(u32),
+    Ptr(usize),
+    Viewports(Vec<D3D12_VIEWPORT>),
+    Rects(Vec<RECT>),
+    Blend(Option<[f32; 4]>),
+    Heaps(Vec<usize>),
+    Root(u32, u64),
+    Const(u32, u32, u32),
+    Consts(u32, Vec<u32>, u32),
+    Index(Option<D3D12_INDEX_BUFFER_VIEW>),
+    Vertex(u32, Option<Vec<D3D12_VERTEX_BUFFER_VIEW>>, u32),
+    Targets(Vec<D3D12_CPU_DESCRIPTOR_HANDLE>, BOOL, Option<D3D12_CPU_DESCRIPTOR_HANDLE>),
+    Bounds(f32, f32),
+    Rate(i32, Option<[i32; 2]>),
+}
+
+/// The game's state calls since the recording began, the last per (slot, key), in their order.
+#[derive(Default)]
+struct Keep {
+    calls: Vec<(usize, u64, Args)>,
+    compute_root: usize,
+    graphics_root: usize,
+}
+
+/// The list slots whose calls put state on the PC list.
+const KEPT: [usize; 26] = [20, 21, 22, 23, 24, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 50, 70, 126, 127];
+const COMPUTE_ARGS: [usize; 6] = [35, 37, 39, 41, 43, 45];
+const GRAPHICS_ARGS: [usize; 6] = [36, 38, 40, 42, 44, 46];
+
+/// The list table's own entries under ours (`keep_table`).
+static ORIG: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 256];
+
+/// The list table: the kept slots and the query brackets go through ours first.
+pub(crate) fn keep_table(t: &mut [usize]) {
+    let ours: [(usize, usize); 28] = [
+        (20, k20 as *const () as usize), (21, k21 as *const () as usize), (22, k22 as *const () as usize), (23, k23 as *const () as usize),
+        (24, k24 as *const () as usize), (32, k32 as *const () as usize), (33, k33 as *const () as usize), (34, k34 as *const () as usize),
+        (35, k_root::<35> as *const () as usize), (36, k_root::<36> as *const () as usize), (37, k_const::<37> as *const () as usize), (38, k_const::<38> as *const () as usize),
+        (39, k_consts::<39> as *const () as usize), (40, k_consts::<40> as *const () as usize), (41, k_root::<41> as *const () as usize), (42, k_root::<42> as *const () as usize),
+        (43, k_root::<43> as *const () as usize), (44, k_root::<44> as *const () as usize), (45, k_root::<45> as *const () as usize), (46, k_root::<46> as *const () as usize),
+        (47, k47 as *const () as usize), (48, k48 as *const () as usize), (50, k50 as *const () as usize), (70, k70 as *const () as usize),
+        (126, k126 as *const () as usize), (127, k127 as *const () as usize), (28, k28 as *const () as usize), (29, k29 as *const () as usize),
+    ];
+    debug_assert!(KEPT.iter().all(|k| ours.iter().any(|o| o.0 == *k)));
+    for (s, f) in ours {
+        ORIG[s].store(t[s], Relaxed);
+        t[s] = f;
+    }
+}
+
+/// The fence value of the cell at `at` (tests).
+#[cfg(test)]
+pub(crate) fn cell_done(at: usize) -> Option<u64> {
+    CELLS.lock().unwrap().as_ref()?.get(&at).map(|c| unsafe { c.fence.GetCompletedValue() })
+}
+
+/// The entry under ours at a list slot (0: none of ours there).
+#[cfg(test)]
+pub(crate) fn under(slot: usize) -> usize {
+    ORIG[slot].load(Relaxed)
+}
+
+fn orig<F: Copy>(slot: usize) -> F {
+    let f = ORIG[slot].load(Relaxed);
+    assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<usize>());
+    unsafe { std::mem::transmute_copy(&f) }
+}
+
+/// A state call kept: the last per (slot, key); a root signature that changes drops the
+/// arguments bound under the old one (Direct3D's rule).
+fn keep(l: *mut c_void, slot: usize, key: u64, a: Args) {
+    let mut s = crate::pre(l).sched.lock().unwrap();
+    let k = &mut s.keep;
+    match (slot, &a) {
+        // The same root signature again keeps its place, ahead of its arguments.
+        (33, Args::Ptr(p)) if k.compute_root == *p && *p != 0 => return,
+        (34, Args::Ptr(p)) if k.graphics_root == *p && *p != 0 => return,
+        (33, Args::Ptr(p)) => {
+            k.compute_root = *p;
+            k.calls.retain(|c| !COMPUTE_ARGS.contains(&c.0));
+        }
+        (34, Args::Ptr(p)) => {
+            k.graphics_root = *p;
+            k.calls.retain(|c| !GRAPHICS_ARGS.contains(&c.0));
+        }
+        _ => {}
+    }
+    k.calls.retain(|c| (c.0, c.1) != (slot, key));
+    k.calls.push((slot, key, a));
+}
+
+type P = *mut c_void;
+
+/// Root signatures and arguments are the PC list's own state only outside engine runs; in engine
+/// runs they are the list's `Pre` state, bound at each draw (engine.rs), and need no keeping.
+fn roots_kept() -> bool {
+    !crate::engine::on()
+}
+
+unsafe fn replay(l: P, slot: usize, a: &Args) {
+    unsafe {
+        match (slot, a) {
+            (20, Args::U(t)) => orig::<unsafe extern "system" fn(P, i32)>(20)(l, *t as i32),
+            (21, Args::Viewports(v)) => orig::<unsafe extern "system" fn(P, u32, *const D3D12_VIEWPORT)>(21)(l, v.len() as u32, v.as_ptr()),
+            (22, Args::Rects(v)) => orig::<unsafe extern "system" fn(P, u32, *const RECT)>(22)(l, v.len() as u32, v.as_ptr()),
+            (23, Args::Blend(f)) => orig::<unsafe extern "system" fn(P, *const [f32; 4])>(23)(l, f.as_ref().map_or(std::ptr::null(), |f| f as *const _)),
+            (24, Args::U(s)) => orig::<unsafe extern "system" fn(P, u32)>(24)(l, *s),
+            (32, Args::Heaps(h)) => orig::<unsafe extern "system" fn(P, u32, *const usize)>(32)(l, h.len() as u32, h.as_ptr()),
+            (33 | 34 | 127, Args::Ptr(p)) => orig::<unsafe extern "system" fn(P, P)>(slot)(l, *p as P),
+            (35 | 36 | 41..=46, Args::Root(i, h)) => orig::<unsafe extern "system" fn(P, u32, u64)>(slot)(l, *i, *h),
+            (37 | 38, Args::Const(i, v, o)) => orig::<unsafe extern "system" fn(P, u32, u32, u32)>(slot)(l, *i, *v, *o),
+            (39 | 40, Args::Consts(i, v, o)) => orig::<unsafe extern "system" fn(P, u32, u32, *const u32, u32)>(slot)(l, *i, v.len() as u32, v.as_ptr(), *o),
+            (47, Args::Index(v)) => orig::<unsafe extern "system" fn(P, *const D3D12_INDEX_BUFFER_VIEW)>(47)(l, v.as_ref().map_or(std::ptr::null(), |v| v as *const _)),
+            (48, Args::Vertex(start, v, n)) => orig::<unsafe extern "system" fn(P, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW)>(48)(l, *start, *n, v.as_ref().map_or(std::ptr::null(), |v| v.as_ptr())),
+            (50, Args::Targets(rts, single, ds)) => orig::<unsafe extern "system" fn(P, u32, *const D3D12_CPU_DESCRIPTOR_HANDLE, BOOL, *const D3D12_CPU_DESCRIPTOR_HANDLE)>(50)(
+                l,
+                rts.len() as u32,
+                if rts.is_empty() { std::ptr::null() } else { rts.as_ptr() },
+                *single,
+                ds.as_ref().map_or(std::ptr::null(), |d| d as *const _),
+            ),
+            (70, Args::Bounds(a, b)) => orig::<unsafe extern "system" fn(P, f32, f32)>(70)(l, *a, *b),
+            (126, Args::Rate(r, c)) => orig::<unsafe extern "system" fn(P, i32, *const [i32; 2])>(126)(l, *r, c.as_ref().map_or(std::ptr::null(), |c| c as *const _)),
+            _ => unreachable!("gfx: a kept call of slot {slot} in another form"),
+        }
+    }
+}
+
+unsafe fn slice<T: Copy>(p: *const T, n: u32) -> Vec<T> {
+    if p.is_null() || n == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(p, n as usize) }.to_vec() }
+}
+
+unsafe extern "system" fn k20(l: P, t: i32) {
+    keep(l, 20, 0, Args::U(t as u32));
+    unsafe { orig::<unsafe extern "system" fn(P, i32)>(20)(l, t) }
+}
+unsafe extern "system" fn k21(l: P, n: u32, v: *const D3D12_VIEWPORT) {
+    keep(l, 21, 0, Args::Viewports(unsafe { slice(v, n) }));
+    unsafe { orig::<unsafe extern "system" fn(P, u32, *const D3D12_VIEWPORT)>(21)(l, n, v) }
+}
+unsafe extern "system" fn k22(l: P, n: u32, v: *const RECT) {
+    keep(l, 22, 0, Args::Rects(unsafe { slice(v, n) }));
+    unsafe { orig::<unsafe extern "system" fn(P, u32, *const RECT)>(22)(l, n, v) }
+}
+unsafe extern "system" fn k23(l: P, f: *const [f32; 4]) {
+    keep(l, 23, 0, Args::Blend((!f.is_null()).then(|| unsafe { *f })));
+    unsafe { orig::<unsafe extern "system" fn(P, *const [f32; 4])>(23)(l, f) }
+}
+unsafe extern "system" fn k24(l: P, s: u32) {
+    keep(l, 24, 0, Args::U(s));
+    unsafe { orig::<unsafe extern "system" fn(P, u32)>(24)(l, s) }
+}
+unsafe extern "system" fn k32(l: P, n: u32, h: *const usize) {
+    keep(l, 32, 0, Args::Heaps(unsafe { slice(h, n) }));
+    unsafe { orig::<unsafe extern "system" fn(P, u32, *const usize)>(32)(l, n, h) }
+}
+unsafe extern "system" fn k33(l: P, s: P) {
+    roots_kept().then(|| keep(l, 33, 0, Args::Ptr(s as usize)));
+    unsafe { orig::<unsafe extern "system" fn(P, P)>(33)(l, s) }
+}
+unsafe extern "system" fn k34(l: P, s: P) {
+    roots_kept().then(|| keep(l, 34, 0, Args::Ptr(s as usize)));
+    unsafe { orig::<unsafe extern "system" fn(P, P)>(34)(l, s) }
+}
+unsafe extern "system" fn k_root<const S: usize>(l: P, i: u32, h: u64) {
+    roots_kept().then(|| keep(l, S, i as u64, Args::Root(i, h)));
+    unsafe { orig::<unsafe extern "system" fn(P, u32, u64)>(S)(l, i, h) }
+}
+unsafe extern "system" fn k_const<const S: usize>(l: P, i: u32, v: u32, o: u32) {
+    roots_kept().then(|| keep(l, S, i as u64 | (o as u64) << 32, Args::Const(i, v, o)));
+    unsafe { orig::<unsafe extern "system" fn(P, u32, u32, u32)>(S)(l, i, v, o) }
+}
+unsafe extern "system" fn k_consts<const S: usize>(l: P, i: u32, n: u32, src: *const u32, o: u32) {
+    roots_kept().then(|| keep(l, S, i as u64 | (o as u64) << 16 | (n as u64) << 40, Args::Consts(i, unsafe { slice(src, n) }, o)));
+    unsafe { orig::<unsafe extern "system" fn(P, u32, u32, *const u32, u32)>(S)(l, i, n, src, o) }
+}
+unsafe extern "system" fn k47(l: P, v: *const D3D12_INDEX_BUFFER_VIEW) {
+    keep(l, 47, 0, Args::Index((!v.is_null()).then(|| unsafe { *v })));
+    unsafe { orig::<unsafe extern "system" fn(P, *const D3D12_INDEX_BUFFER_VIEW)>(47)(l, v) }
+}
+unsafe extern "system" fn k48(l: P, start: u32, n: u32, v: *const D3D12_VERTEX_BUFFER_VIEW) {
+    keep(l, 48, start as u64 | (n as u64) << 32, Args::Vertex(start, (!v.is_null()).then(|| unsafe { slice(v, n) }), n));
+    unsafe { orig::<unsafe extern "system" fn(P, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW)>(48)(l, start, n, v) }
+}
+unsafe extern "system" fn k50(l: P, n: u32, rts: *const D3D12_CPU_DESCRIPTOR_HANDLE, single: BOOL, ds: *const D3D12_CPU_DESCRIPTOR_HANDLE) {
+    // One range (`single`): the game passes the first handle only.
+    let count = if single.as_bool() { n.min(1) } else { n };
+    let mut kept = unsafe { slice(rts, count) };
+    if single.as_bool() && !kept.is_empty() {
+        kept.resize(n as usize, kept[0]);
+    }
+    keep(l, 50, 0, Args::Targets(kept, single, (!ds.is_null()).then(|| unsafe { *ds })));
+    unsafe { orig::<unsafe extern "system" fn(P, u32, *const D3D12_CPU_DESCRIPTOR_HANDLE, BOOL, *const D3D12_CPU_DESCRIPTOR_HANDLE)>(50)(l, n, rts, single, ds) }
+}
+unsafe extern "system" fn k70(l: P, a: f32, b: f32) {
+    keep(l, 70, 0, Args::Bounds(a, b));
+    unsafe { orig::<unsafe extern "system" fn(P, f32, f32)>(70)(l, a, b) }
+}
+unsafe extern "system" fn k126(l: P, r: i32, c: *const [i32; 2]) {
+    keep(l, 126, 0, Args::Rate(r, (!c.is_null()).then(|| unsafe { *c })));
+    unsafe { orig::<unsafe extern "system" fn(P, i32, *const [i32; 2])>(126)(l, r, c) }
+}
+unsafe extern "system" fn k127(l: P, image: P) {
+    keep(l, 127, 0, Args::Ptr(image as usize));
+    unsafe { orig::<unsafe extern "system" fn(P, P)>(127)(l, image) }
+}
+
+/// Queries that bracket draws (occlusion, pipeline statistics, stream output): a cut inside one
+/// is refused (a query begins and ends on one PC list). Timestamps have no begin.
+fn brackets(ty: i32) -> bool {
+    ty != D3D12_QUERY_TYPE_TIMESTAMP.0
+}
+unsafe extern "system" fn k28(l: P, heap: P, ty: i32, i: u32) {
+    if brackets(ty) {
+        crate::pre(l).sched.lock().unwrap().open_queries += 1;
+    }
+    unsafe { orig::<unsafe extern "system" fn(P, P, i32, u32)>(28)(l, heap, ty, i) }
+}
+unsafe extern "system" fn k29(l: P, heap: P, ty: i32, i: u32) {
+    if brackets(ty) {
+        let mut s = crate::pre(l).sched.lock().unwrap();
+        s.open_queries = (s.open_queries - 1).max(0);
+    }
+    unsafe { orig::<unsafe extern "system" fn(P, P, i32, u32)>(29)(l, heap, ty, i) }
+}

@@ -572,7 +572,9 @@ fn the_game_start_runs_through_our_tables_on_warp() {
             uploaded = up as usize;
             // The other slots the old layer's run called and ours stopped on: answered by ours now.
             for (k, f) in [(80, list_dispatch_x as usize), (129, list_dispatch_mesh as usize), (28, list_begin_query as usize), (37, list_compute_constant as usize), (38, list_graphics_constant as usize)] {
-                assert_eq!(unsafe { slot(list, k) }, f, "list slot {k}");
+                // Slots whose calls are kept for a cut (sched.rs) have ours over the entry.
+                let at = unsafe { slot(list, k) };
+                assert!(at == f || crate::sched::under(k) == f, "list slot {k}");
             }
             call!(list, 33, fn(P), root);
             restore_compute(list);
@@ -655,8 +657,8 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         assert!(call!(fence, 9, fn(u64, HANDLE) -> HRESULT, frame, event).is_ok());
         unsafe { WaitForSingleObject(event, INFINITE) };
         assert_eq!(call!(fence, 8, fn() -> u64,), frame);
-        // The timestamp is at its address once the game's fence says the frame is done (the signal
-        // was held until it was copied), not at some later call.
+        // The timestamp is at its address once the game's fence says the frame is done (put there
+        // before the fence's event was set, the signal not held), not at some later call.
         assert_ne!(unsafe { std::ptr::read_volatile(&*stamp) }, 0, "frame {frame}'s slot-72 timestamp absent when its fence signalled");
         if frame == 1 {
             let r = real_resource(readback).unwrap();
@@ -672,7 +674,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     unsafe { std::ptr::write_volatile(&mut *stamp, 0x5a5a_5a5a) };
     drain();
     assert_eq!(unsafe { std::ptr::read_volatile(&*stamp) }, 0x5a5a_5a5a, "a timestamp written after its fence");
-    assert!(HELD_FOR_STAMPS.get() >= 2);
+    assert!(STAMPS_DELIVERED.get() >= 2);
     let mut freq = 0u64;
     assert!(call!(queue, 18, fn(*mut u64) -> HRESULT, &mut freq).is_ok());
     assert!(freq > 0);
@@ -1965,7 +1967,8 @@ fn world(timing: bool) {
     assert_eq!((m[8192], m[8193]), (0, 0), "an occlusion query over no draws");
     assert!(m[8194] != 0 || m[8195] != 0, "a timestamp resolved");
 
-    // Slot 74: a list that waits on a memory value; its submit is held until the processor opens it.
+    // Slot 74: a list that waits on a memory value the processor writes (the frame gate): the
+    // queue waits on the cell's fence until the processor's write is seen (the writer's hook).
     let gate = Box::new(std::sync::atomic::AtomicU64::new(0));
     open();
     call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)].as_ptr());
@@ -1979,6 +1982,7 @@ fn world(timing: bool) {
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert!(call!(fence, 8, fn() -> u64,) < 2, "held while the gate is shut");
     gate.store(1, Release);
+    unsafe { crate::sched::gate_written(0, 0, 0, 0, 0) };
     wait(2);
     assert_eq!(read(rb_out, 64)[60..64], [1000, 1001, 1002, 1003], "run once the gate opened");
 
@@ -2615,5 +2619,302 @@ fn the_empty_ray_tracing_registry_finds_nothing() {
         let mut p = std::ptr::null_mut();
         r.Map(0, None, Some(&mut p)).unwrap();
         assert!(std::slice::from_raw_parts(p as *const u32, 20).iter().all(|&w| w == 0));
+    }
+}
+
+/// Lane W (sched.rs): the console's waits on memory (list slot 74) and bottom-of-pipe values
+/// (slot 72, flags 0) as fences in the console's order, through our tables on WARP with the
+/// debug layer:
+/// (a) a list reset while its submission waits on the card, then the list that opens its gate
+///     recorded and submitted: no wait of ours, both recordings run, in order;
+/// (b) the same closed list executed twice with a hold between;
+/// (c) two lists in one submission, the second gated: the first's effect lands while the gate
+///     is shut;
+/// (d) a wait in the middle of a list: the first half's effect lands before the gate opens, and
+///     the second half runs with the state set before the wait (no binds after it);
+/// (e) a value written on one queue releases a wait on another;
+/// (f) a timestamp and a value are in the game's memory when the game's fence cell says done.
+#[test]
+fn waits_and_writes_keep_the_consoles_order_on_warp() {
+    use std::sync::atomic::AtomicU64;
+    use std::time::{Duration, Instant};
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    let errors_before = debug_errors();
+    use_warp();
+    let vm: unsafe extern "system" fn(*const u32) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
+    assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let dev12 = device().unwrap();
+    let queue = |ty: u32| {
+        let mut q: P = std::ptr::null_mut();
+        assert!(call!(dev, 8, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[ty, 0, 0, 1], &NO_IID, &mut q).is_ok());
+        q
+    };
+    let (dq, cq) = (queue(0), queue(2));
+    let alloc = |ty: u32| {
+        let mut a: P = std::ptr::null_mut();
+        assert!(call!(dev, 9, fn(u32, *const GUID, *mut P) -> HRESULT, ty, &NO_IID, &mut a).is_ok());
+        a
+    };
+    let list = |ty: u32, a: P| {
+        let mut l: P = std::ptr::null_mut();
+        assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[ty, 2, 1, 0], a, std::ptr::null_mut(), &NO_IID, &mut l).is_ok());
+        l
+    };
+    let fence = || {
+        let mut f: P = std::ptr::null_mut();
+        assert!(call!(dev, 36, fn(u64, u32, *const GUID, *mut P) -> HRESULT, 0, 0, &NO_IID, &mut f).is_ok());
+        f
+    };
+    let (fd, fc) = (fence(), fence());
+    let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+
+    // One compute program: out[c.x + i] = c.y + i, or with c.z an atomic count at word c.z.
+    let ser: unsafe extern "system" fn(*const D3D12_VERSIONED_ROOT_SIGNATURE_DESC, *mut Option<ID3DBlob>, *mut Option<ID3DBlob>) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12SerializeVersionedRootSignature").unwrap().addr) };
+    let ps = [
+        D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+        D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV, Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 0, RegisterSpace: 0, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+    ];
+    let rs = D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_1, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: 2, pParameters: ps.as_ptr(), ..Default::default() } } };
+    let mut blob: Option<ID3DBlob> = None;
+    assert!(unsafe { ser(&rs, &mut blob, std::ptr::null_mut()) }.is_ok());
+    let blob = blob.unwrap();
+    let mut root: P = std::ptr::null_mut();
+    assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob.GetBufferPointer(), blob.GetBufferSize(), &NO_IID, &mut root).is_ok());
+    const CS: &str = r#"cbuffer C : register(b0, space901) { uint4 c; } RWByteAddressBuffer dst : register(u0);
+        [numthreads(4, 1, 1)] void main(uint3 t : SV_DispatchThreadID) { if (c.z != 0) { if (t.x == 0) { uint o; dst.InterlockedAdd(c.z * 4, 1, o); } return; } dst.Store((c.x + t.x) * 4, c.y + t.x); }"#;
+    let cs = shader::dxc::Dxc::new().expect("dxc").compile(CS, "cs_6_0", &[]).unwrap();
+    let cd = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(unsafe { typed::<ID3D12RootSignature>(root) }.clone())),
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as *const c_void, BytecodeLength: cs.len() },
+        ..Default::default()
+    };
+    let pipe = wrap(Kind::Pipeline, unsafe { dev12.CreateComputePipelineState::<ID3D12PipelineState>(&cd) }.unwrap()) as P;
+    let _ = std::mem::ManuallyDrop::into_inner(cd.pRootSignature);
+
+    let buf = |heap: D3D12_HEAP_TYPE, f: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+        let d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 4096, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: f, ..Default::default()
+        };
+        committed(dev, heap, &d, state)
+    };
+    // A program's output and its read-back.
+    let pair = || (buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON), buf(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST));
+    let read = |r: P| {
+        let mut p: *mut u32 = std::ptr::null_mut();
+        assert!(call!(r, 8, fn(u32, *const D3D12_RANGE, *mut *mut u32) -> HRESULT, 0, std::ptr::null(), &mut p).is_ok());
+        let v = unsafe { std::slice::from_raw_parts(p, 4) }.to_vec();
+        call!(r, 9, fn(u32, *const D3D12_RANGE), 0, std::ptr::null());
+        v
+    };
+    // The game's view table and a sampler heap: every list binds both first.
+    let (_, _, vheap) = view_table(dev);
+    let mut sheap: P = std::ptr::null_mut();
+    assert!(call!(dev, 14, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[1u32, 0x80, 1, 0], &NO_IID, &mut sheap).is_ok());
+    let open = |l: P, a: P| {
+        assert!(call!(l, 10, fn(P, P) -> HRESULT, a, std::ptr::null_mut()).is_ok());
+        call!(l, 32, fn(u32, *const P), 2, [vheap, sheap].as_ptr());
+        call!(l, 33, fn(P), root);
+        call!(l, 25, fn(P), pipe);
+    };
+    let barrier = |l: P, r: P, b: D3D12_RESOURCE_STATES, a: D3D12_RESOURCE_STATES| call!(l, 26, fn(u32, *const [usize; 4]), 1, [transition(r, b, a)].as_ptr());
+    let consts = |l: P, tag: u32, count_at: u32| call!(l, 39, fn(u32, u32, *const u32, u32), 0, 3, [0, tag, count_at].as_ptr(), 0);
+    let dispatch = |l: P| call!(l, 14, fn(u32, u32, u32), 1, 1, 1);
+    let copy_out = |l: P, (out, rb): (P, P)| {
+        barrier(l, out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        call!(l, 86, fn(P, P, u32), rb, out, 0);
+        barrier(l, out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    };
+    // A dispatch writing tag.. into the pair's output, read back, the output left common.
+    let work = |l: P, (out, rb): (P, P), tag: u32| {
+        barrier(l, out, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        call!(l, 45, fn(u32, u64), 1, call!(out, 11, fn() -> u64,));
+        consts(l, tag, 0);
+        dispatch(l);
+        copy_out(l, (out, rb));
+    };
+    let wait74 = |l: P, cell: &AtomicU64, v: u64, flags: u32| call!(l, 74, fn(usize, u32, u64, u32), cell.as_ptr() as usize, 7, v, flags);
+    let write72 = |l: P, cell: &AtomicU64, v: u64| call!(l, 72, fn(usize, u64, u32, u32), cell.as_ptr() as usize, v, 0x800, 0);
+    let close = |l: P| assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
+    let exec = |q: P, ls: &[P]| call!(q, 35, fn(u32, *const P, u64, u32), ls.len() as u32, ls.as_ptr(), 0, 0);
+    let signal = |q: P, f: P, v: u64| assert!(call!(q, 16, fn(P, u64) -> HRESULT, f, v).is_ok());
+    let done = |f: P| call!(f, 8, fn() -> u64,);
+    let finished = |f: P, v: u64| {
+        assert!(call!(f, 9, fn(u64, HANDLE) -> HRESULT, v, event).is_ok());
+        assert_eq!(unsafe { WaitForSingleObject(event, 10_000) }, windows::Win32::Foundation::WAIT_OBJECT_0, "the card reached {v}");
+    };
+    let until = |what: &str, f: &dyn Fn() -> bool| {
+        let t = Instant::now();
+        while !f() {
+            assert!(t.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    // The processor opens a gate as the game's flush job does, then the writer's hook runs.
+    let open_gate = |g: &AtomicU64, v: u64| {
+        g.store(v, Release);
+        unsafe { crate::sched::gate_written(0, 0, 0, 0, 0) };
+    };
+    let tags = |t: u32| vec![t, t + 1, t + 2, t + 3];
+
+    // (c) Two lists in one submission, the second behind a gate the processor opens.
+    let (g1, x1) = (Box::new(AtomicU64::new(0)), Box::new(AtomicU64::new(0)));
+    let (p1, p2) = (pair(), pair());
+    let (l1, l2) = (list(0, alloc(0)), list(0, alloc(0)));
+    close(l1);
+    close(l2);
+    open(l1, alloc(0));
+    work(l1, p1, 100);
+    write72(l1, &x1, 1);
+    close(l1);
+    open(l2, alloc(0));
+    wait74(l2, &g1, 1, 1);
+    work(l2, p2, 200);
+    close(l2);
+    exec(dq, &[l1, l2]);
+    signal(dq, fd, 1);
+    until("(c) the first list's value signalled while the second waits", &|| crate::sched::cell_done(x1.as_ptr() as usize).is_some_and(|v| v >= 1));
+    assert_eq!(read(p1.1), tags(100), "(c) the first list ran while the gate was shut");
+    assert_eq!(done(fd), 0, "(c) the second list waits for its gate");
+    open_gate(&g1, 1);
+    finished(fd, 1);
+    assert_eq!(read(p2.1), tags(200), "(c) the second list ran once the gate opened");
+
+    // (d) A wait in the middle of a list; the half after it binds nothing.
+    let g2 = Box::new(AtomicU64::new(0));
+    let (p3a, p3b) = (pair(), pair());
+    let l3 = list(0, alloc(0));
+    close(l3);
+    open(l3, alloc(0));
+    barrier(l3, p3a.0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    call!(l3, 45, fn(u32, u64), 1, call!(p3a.0, 11, fn() -> u64,));
+    consts(l3, 300, 0);
+    dispatch(l3);
+    copy_out(l3, p3a);
+    barrier(l3, p3a.0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    consts(l3, 400, 0);
+    // The same root signature again: it keeps its place ahead of its arguments.
+    call!(l3, 33, fn(P), root);
+    let cuts = crate::sched::CUTS.get();
+    wait74(l3, &g2, 1, 1);
+    assert_eq!(crate::sched::CUTS.get(), cuts + 1, "(d) the list is cut at its wait");
+    dispatch(l3);
+    barrier(l3, p3a.0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    call!(l3, 86, fn(P, P, u32), p3b.1, p3a.0, 0);
+    barrier(l3, p3a.0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    close(l3);
+    exec(dq, &[l3]);
+    signal(dq, fd, 2);
+    until("(d) the half before the wait ran", &|| read(p3a.1) == tags(300));
+    assert_eq!((done(fd), read(p3b.1)), (1, vec![0; 4]), "(d) the half after the wait waits for its gate");
+    open_gate(&g2, 1);
+    finished(fd, 2);
+    assert_eq!(read(p3b.1), tags(400), "(d) the half after the wait ran with the state set before it");
+
+    // (e) and (f): a value written on the direct queue releases a wait on the compute queue; the
+    // value and a timestamp are in memory when the direct fence's cell says done.
+    let x2 = Box::new(AtomicU64::new(0));
+    let stamp = Box::new(AtomicU64::new(0));
+    let (p4, p5, p6) = (pair(), pair(), pair());
+    let (c0, c1, d1) = (list(2, alloc(2)), list(2, alloc(2)), list(0, alloc(0)));
+    for l in [c0, c1, d1] {
+        close(l);
+    }
+    open(c0, alloc(2));
+    work(c0, p6, 550);
+    close(c0);
+    open(c1, alloc(2));
+    wait74(c1, &x2, 5, 0);
+    work(c1, p4, 500);
+    close(c1);
+    open(d1, alloc(0));
+    work(d1, p5, 600);
+    write72(d1, &x2, 5);
+    call!(d1, 72, fn(usize, u64, u32, u32), stamp.as_ptr() as usize, 0, 0, 1);
+    close(d1);
+    exec(cq, &[c0]);
+    signal(cq, fc, 1);
+    exec(cq, &[c1]);
+    signal(cq, fc, 2);
+    finished(fc, 1);
+    assert_eq!(done(fc), 1, "(e) the compute list waits for the direct queue's value");
+    exec(dq, &[d1]);
+    signal(dq, fd, 3);
+    finished(fc, 2);
+    assert_eq!((read(p4.1), read(p5.1), read(p6.1)), (tags(500), tags(600), tags(550)), "(e) both queues' lists ran");
+    let cell = call!(fd, 12, fn() -> *mut u64,);
+    until("(f) the direct fence's cell reaches 3", &|| unsafe { std::ptr::read_volatile(cell) } >= 3);
+    assert_eq!(x2.load(Acquire), 5, "(f) the value is in memory when the fence's cell says done");
+    assert_ne!(stamp.load(Acquire), 0, "(f) the timestamp is in memory when the fence's cell says done");
+
+    // (a) A list reset while its submission waits on the card, then the list that opens its
+    // gate recorded and submitted after the list's next recording: nothing of ours waits.
+    let x3 = Box::new(AtomicU64::new(0));
+    let (p7, p8) = (pair(), pair());
+    let (l4, d2) = (list(2, alloc(2)), list(0, alloc(0)));
+    close(l4);
+    close(d2);
+    open(l4, alloc(2));
+    wait74(l4, &x3, 7, 0);
+    work(l4, p7, 700);
+    close(l4);
+    exec(cq, &[l4]);
+    signal(cq, fc, 3);
+    let (swaps, ran) = (crate::sched::SWAPS.get(), crate::sched::RAN_BEFORE.get());
+    open(l4, alloc(2));
+    assert_eq!(crate::sched::SWAPS.get(), swaps + 1, "(a) the reset took another PC list (its own is on the card)");
+    work(l4, p8, 800);
+    close(l4);
+    exec(cq, &[l4]);
+    signal(cq, fc, 4);
+    open(d2, alloc(0));
+    write72(d2, &x3, 7);
+    close(d2);
+    exec(dq, &[d2]);
+    signal(dq, fd, 4);
+    finished(fc, 4);
+    assert_eq!((read(p7.1), read(p8.1)), (tags(700), tags(800)), "(a) both recordings ran");
+    assert_eq!(crate::sched::RAN_BEFORE.get(), ran, "(a) no wait of ours for the card");
+
+    // (b) The same closed list executed twice with a hold between: the second execution waits
+    // for the first (the rule of the PC), which the gate holds; the gate opens once it waits.
+    let g3 = Arc::new(AtomicU64::new(0));
+    let p9 = pair();
+    let l5 = list(2, alloc(2));
+    close(l5);
+    open(l5, alloc(2));
+    wait74(l5, &g3, 1, 0);
+    barrier(l5, p9.0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    call!(l5, 45, fn(u32, u64), 1, call!(p9.0, 11, fn() -> u64,));
+    consts(l5, 0, 1);
+    dispatch(l5);
+    copy_out(l5, p9);
+    close(l5);
+    exec(cq, &[l5]);
+    signal(cq, fc, 5);
+    let ran = crate::sched::RAN_BEFORE.get();
+    let g = g3.clone();
+    let opener = std::thread::spawn(move || {
+        let t = Instant::now();
+        while crate::sched::RAN_BEFORE.get() == ran {
+            assert!(t.elapsed() < Duration::from_secs(10), "(b) the second execution waits for the first");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        g.store(1, Release);
+        unsafe { crate::sched::gate_written(0, 0, 0, 0, 0) };
+    });
+    exec(cq, &[l5]);
+    signal(cq, fc, 6);
+    opener.join().unwrap();
+    finished(fc, 6);
+    assert_eq!(read(p9.1)[1], 2, "(b) the closed list ran twice");
+
+    if debug_layer_on() {
+        assert_eq!(debug_errors(), errors_before, "no debug-layer errors");
     }
 }
