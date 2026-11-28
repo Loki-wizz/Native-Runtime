@@ -352,14 +352,21 @@ fn open(dev: &ID3D12Device) -> Option<Lib> {
 
 static LOAD_MISSES: host::Counter = host::Counter::new("gfx: pipeline library loads that failed for a key it holds (theory: 0)");
 
+/// The library's calls one at a time (load, store, serialize). Loads on many threads from a library
+/// opened from its file end the process in the runtime (pass 2 of the prebuild, with and without
+/// the debug layer: an access violation within 30 s; one at a time, 220,076 loads, none refused).
+/// ponytail: loads wait behind a serialize (about 2 s for 400 MB), which runs only after a pipeline was made.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
 /// `key`'s pipeline from the library, only if the library holds it.
 fn load<T>(key: u128, f: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<T>) -> Option<T> {
     // A library busy storing or serializing is a miss (the pipeline is made), never a wait: the
     // game's threads do not stand behind the driver's work under the library's lock (gate4a's
     // 30-second stall stood in this lock while the driver compiled).
     // With pipelines made on workers (later.rs) only workers load: they wait their turn (a miss
-    // would compile what the library holds; c-async1: 100,007 busy misses with 16 workers).
-    let g = if crate::later::on() {
+    // would compile what the library holds; c-async1: 100,007 busy misses with 16 workers). The
+    // prebuild waits too (its first cold build made 154,042 for 56,675 keys).
+    let g = if crate::later::on() || prebuilding() {
         LIB.lock().unwrap()
     } else {
         match LIB.try_lock() {
@@ -373,7 +380,10 @@ fn load<T>(key: u128, f: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows
     let lib = g.as_ref().filter(|l| l.held.contains(&key)).map(|l| l.lib.clone())?;
     drop(g);
     let n = name(key);
-    let r = f(&lib, PCWSTR(n.as_ptr())).ok();
+    let r = {
+        let _one = ONE_AT_A_TIME.lock().unwrap();
+        f(&lib, PCWSTR(n.as_ptr())).ok()
+    };
     if r.is_none() {
         LOAD_MISSES.hit();
     }
@@ -411,7 +421,12 @@ fn store(key: u128, p: &ID3D12PipelineState) {
 
 fn store_in(l: &mut Lib, key: u128, p: &ID3D12PipelineState) {
     let n = name(key);
-    if !l.held.contains(&key) && unsafe { l.lib.StorePipeline(PCWSTR(n.as_ptr()), p) }.is_ok() {
+    if !l.held.contains(&key) && unsafe {
+        let _one = ONE_AT_A_TIME.lock().unwrap();
+        l.lib.StorePipeline(PCWSTR(n.as_ptr()), p)
+    }
+    .is_ok()
+    {
         l.held.insert(key);
         l.dirty = true;
     }
@@ -554,8 +569,11 @@ pub(crate) fn flush() {
             }
         }
         if let Some(l) = g.as_mut().filter(|l| l.dirty) {
+            let one = ONE_AT_A_TIME.lock().unwrap();
             let mut b = vec![0u8; unsafe { l.lib.GetSerializedSize() }];
-            if unsafe { l.lib.Serialize(&mut b) }.is_ok() {
+            let written = unsafe { l.lib.Serialize(&mut b) }.is_ok();
+            drop(one);
+            if written {
                 let mut f = l.header.to_vec();
                 f.extend_from_slice(&(l.held.len() as u64).to_le_bytes());
                 for k in &l.held {
@@ -781,7 +799,10 @@ struct Description {
     stream: Vec<u8>,
 }
 
-fn read_descriptions(lists: &[PathBuf], seen: &mut HashSet<String>) -> Vec<Description> {
+/// One description per pipeline: a run's first column hashes the stream with its padding, so
+/// the same pipeline comes back under many keys (85 lists, 2,437,666 rows, 56,675 pipelines);
+/// rows are told apart by their fields with the padding zeroed.
+fn read_descriptions(lists: &[PathBuf], seen: &mut HashSet<u128>) -> Vec<Description> {
     let mut out = Vec::new();
     for p in lists {
         let Ok(t) = std::fs::read_to_string(p) else {
@@ -790,7 +811,7 @@ fn read_descriptions(lists: &[PathBuf], seen: &mut HashSet<String>) -> Vec<Descr
         };
         for l in t.lines().skip(1) {
             let c: Vec<&str> = l.split('\t').collect();
-            if c.len() < 6 || !seen.insert(c[0].to_string()) {
+            if c.len() < 6 {
                 continue;
             }
             let stages = c[3].split(';').filter(|x| !x.is_empty()).filter_map(|x| {
@@ -805,7 +826,18 @@ fn read_descriptions(lists: &[PathBuf], seen: &mut HashSet<String>) -> Vec<Descr
                 let f: Vec<u32> = it.map(|v| v.parse().ok()).collect::<Option<_>>()?;
                 Some((name, f.try_into().ok()?))
             });
-            let stream = (0..c[5].len() / 2).map(|i| u8::from_str_radix(&c[5][2 * i..2 * i + 2], 16).ok()).collect::<Option<Vec<u8>>>();
+            let stream = (0..c[5].len() / 2).map(|i| u8::from_str_radix(&c[5][2 * i..2 * i + 2], 16).ok()).collect::<Option<Vec<u8>>>().map(|mut s| {
+                if s.len() >= 0x2b0 {
+                    for r in padding() {
+                        s[r].fill(0);
+                    }
+                }
+                s
+            });
+            let fresh = stream.as_ref().is_some_and(|s| seen.insert(hash(&[c[2].as_bytes(), b"\t", c[3].as_bytes(), b"\t", c[4].as_bytes(), b"\t", s].concat())));
+            if !fresh {
+                continue;
+            }
             if let (Some(root_key), Some(stream)) = (u64::from_str_radix(c[2], 16).ok(), stream) {
                 out.push(Description { root_key, stages: stages.collect(), layout: layout.collect(), stream });
             }
@@ -846,6 +878,7 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
     *LIB.lock().unwrap() = open(dev);
     let held_before = LIB.lock().unwrap().as_ref().map_or(0, |l| l.held.len());
     let rows = read_descriptions(lists, &mut HashSet::new());
+    host::log!("gfx: prebuild: {} descriptions read in {:.1} s; the library holds {held_before}", rows.len(), t0.elapsed().as_secs_f64());
     let containers = host::paths::cache_dir().join("shader").join("containers");
     let cache: Mutex<HashMap<String, Option<std::sync::Arc<Vec<u8>>>>> = Mutex::new(HashMap::new());
     let container = |hash: &str, digest: &[u8; 16]| -> Option<std::sync::Arc<Vec<u8>>> {
@@ -911,12 +944,13 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
         }
     });
     let build_s = t1.elapsed().as_secs_f64();
-    let made_keys: String = PREBUILD_MADE.lock().unwrap().iter().map(|k| hex(*k) + "
-").collect();
+    host::log!("gfx: prebuild: built in {build_s:.1} s; writing the library");
+    let made_keys: String = PREBUILD_MADE.lock().unwrap().iter().map(|k| hex(*k) + "\n").collect();
     let _ = std::fs::write(dir().join("prebuild-made.txt"), made_keys);
     let t2 = std::time::Instant::now();
     flush();
     let flush_s = t2.elapsed().as_secs_f64();
+    host::log!("gfx: prebuild: library written in {flush_s:.1} s");
     let held = LIB.lock().unwrap().as_ref().map_or(0, |l| l.held.len());
     let size = LIB.lock().unwrap().as_ref().and_then(|l| std::fs::metadata(lib_file(&l.header)).ok()).map_or(0, |m| m.len());
     let (made, loaded, unkeyed, misses) = (MADE.get() - made0, LOADED.get() - loaded0, UNKEYED.get() - unkeyed0, LOAD_MISSES.get() - miss0);
