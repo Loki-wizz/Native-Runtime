@@ -338,7 +338,9 @@ fn split(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>, path: &[(Te
                 let joined = join(a, b)?;
                 let n = joined.len();
                 for (k, (sa, sb, p)) in joined.into_iter().enumerate() {
-                    if !(sa.is_empty() && sb.is_empty()) {
+                    // The first part always stands, so a kept uniform answer is taken where the
+                    // test is (later parts reuse it).
+                    if k == 0 || !(sa.is_empty() && sb.is_empty()) {
                         push(&mut segs, Node::If { test: *test, then: sa, els: sb });
                     }
                     if k + 1 < n {
@@ -399,27 +401,35 @@ fn join(a: Segments, b: Segments) -> Result<Vec<(Vec<Node>, Vec<Node>, Option<Po
     }
     let mut out = Vec::new();
     let n = ia.len();
+    // The reads a sync publishes, by instruction.
+    fn reads(o: &Option<Vec<Op>>) -> BTreeSet<usize> {
+        o.iter().flatten().filter_map(|x| if let Op::Read { at, .. } = x { Some(*at) } else { None }).collect()
+    }
     for (j, (xa, xb)) in ia.into_iter().zip(ib).enumerate() {
-        let m = xa.len().max(xb.len());
-        let mut xa = xa.into_iter();
-        let mut xb = xb.into_iter();
-        for k in 0..m {
-            let (sa, pa) = xa.next().unwrap_or_default();
-            let (sb, pb) = xb.next().unwrap_or_default();
-            let point = if k + 1 < m {
-                // The same instruction's point in both arms (a lane test's two copies) is one.
-                let mut ops = pa.unwrap_or_default();
-                for o in pb.unwrap_or_default() {
-                    merge_op(&mut ops, o);
-                }
-                Some(Point::Sync(ops))
-            } else if j + 1 < n {
-                Some(Point::Barrier)
-            } else {
-                None
-            };
-            out.push((sa, sb, point));
+        // Each arm's syncs in order; a lane read's two copies (one per arm) must meet at one
+        // sync, so an arm whose next sync holds a read the other arm reaches later waits (an
+        // empty segment) while the other goes on.
+        let (mut xa, mut xb) = (std::collections::VecDeque::from(xa), std::collections::VecDeque::from(xb));
+        loop {
+            let (more_a, more_b) = (xa.len() > 1, xb.len() > 1);
+            if !more_a && !more_b {
+                break;
+            }
+            let later = |x: &std::collections::VecDeque<(Vec<Node>, Option<Vec<Op>>)>, r: &BTreeSet<usize>| x.iter().skip(1).any(|e| !reads(&e.1).is_disjoint(r));
+            let (ra, rb) = (xa.front().map(|e| reads(&e.1)).unwrap_or_default(), xb.front().map(|e| reads(&e.1)).unwrap_or_default());
+            let wait_a = !more_a || more_b && !ra.is_empty() && ra.is_disjoint(&rb) && later(&xb, &ra);
+            let wait_b = !more_b || more_a && !rb.is_empty() && ra.is_disjoint(&rb) && later(&xa, &rb) && !wait_a;
+            let (sa, pa) = if wait_a { Default::default() } else { xa.pop_front().unwrap() };
+            let (sb, pb) = if wait_b { Default::default() } else { xb.pop_front().unwrap() };
+            let mut ops = pa.unwrap_or_default();
+            for o in pb.unwrap_or_default() {
+                merge_op(&mut ops, o);
+            }
+            out.push((sa, sb, Some(Point::Sync(ops))));
         }
+        let (sa, _) = xa.pop_front().unwrap_or_default();
+        let (sb, _) = xb.pop_front().unwrap_or_default();
+        out.push((sa, sb, if j + 1 < n { Some(Point::Barrier) } else { None }));
     }
     Ok(out)
 }
@@ -433,8 +443,22 @@ pub fn meets(code: &[Inst]) -> std::collections::HashSet<usize> {
 /// The program as segments between group-level points; wave tests left after `known_waves`
 /// get votes.
 pub fn cut(code: &[Inst], body: &[Node]) -> Result<Segments, String> {
-    let b = simplify(&known_waves(code, body), code.len());
-    split(&b, code, &wave_tests(&b), &[])
+    let b = simplify(&branch_copies(code, &known_waves(code, body)), code.len());
+    let segs = split(&b, code, &wave_tests(&b), &[])?;
+    // Copies of one lane read padded to different syncs would publish twice: refused.
+    let mut seen = BTreeSet::new();
+    for (_, p) in &segs {
+        if let Some(Point::Sync(ops)) = p {
+            for o in ops {
+                if let Op::Read { at, .. } = o {
+                    if !seen.insert(*at) {
+                        return Err("copies of one lane read at different sync points".into());
+                    }
+                }
+            }
+        }
+    }
+    Ok(segs)
 }
 
 /// Whether skipping the code an execz branch at `at` jumps over changes nothing a thread can see
@@ -473,6 +497,21 @@ pub fn idle_use(code: &[Inst], at: usize) -> Option<(u32, usize)> {
     }
     // Forward from every way out of the region: a read of a written register before it is
     // written again outside the region is a use.
+    // SCC (253 here) written by scalar ALU work other than moves; read by selects, carries,
+    // scc branches and VOP3 operand 253 (guide 13.1). M0 is read by s_sendmsg too.
+    const SCC: u32 = 253;
+    let writes_scc = |i: &Inst| matches!(i.enc, crate::isa::Enc::Sop2 | crate::isa::Enc::Sopc | crate::isa::Enc::Sopk) || i.enc == crate::isa::Enc::Sop1 && !name(i).starts_with("s_mov");
+    let reads_scc = |i: &Inst| {
+        let n = name(i);
+        n.starts_with("s_cselect") || n.starts_with("s_cbranch_scc") || n.starts_with("s_addc") || n.starts_with("s_subb") || n.starts_with("s_cmov")
+            || i.enc == crate::isa::Enc::Vop3 && [i.f(40, 32), i.f(49, 41), i.f(58, 50)].contains(&SCC)
+            || matches!(i.enc, crate::isa::Enc::Sop1 | crate::isa::Enc::Sop2 | crate::isa::Enc::Sopc) && (i.f(7, 0) == SCC || i.f(15, 8) == SCC)
+    };
+    if region.clone().any(|k| writes_scc(&code[k])) {
+        written.insert(SCC);
+    }
+    let reads = |i: &Inst, r: u32| if r == SCC { reads_scc(i) } else { crate::structure::ops::sreads(i).contains(&r) || r == 124 && name(i) == "s_sendmsg" };
+    let kills = |i: &Inst, r: u32| if r == SCC { writes_scc(i) } else { crate::mask::writes(i, r) };
     for r in written {
         let mut seen = vec![false; code.len()];
         let mut work: Vec<usize> = region.clone().flat_map(|k| crate::mask::successors(code, &index, k)).filter(|s| !region.contains(s)).collect();
@@ -480,16 +519,43 @@ pub fn idle_use(code: &[Inst], at: usize) -> Option<(u32, usize)> {
             if std::mem::replace(&mut seen[k], true) {
                 continue;
             }
-            if crate::structure::ops::sreads(&code[k]).contains(&r) {
+            if reads(&code[k], r) {
                 return Some((r, k));
             }
-            if crate::mask::writes(&code[k], r) {
+            if kills(&code[k], r) {
                 continue;
             }
             work.extend(crate::mask::successors(code, &index, k).into_iter().filter(|s| !region.contains(s)));
         }
     }
     None
+}
+
+/// A lane or wave test taken at a branch reads its register as it stands at the branch, which
+/// no `Code` holds: the branch itself goes into the code before the if (it emits nothing; the
+/// lifter takes the test's copy after it, and a vote stands right there).
+pub fn branch_copies(code: &[Inst], ns: &[Node]) -> Vec<Node> {
+    let mut out = Vec::new();
+    for x in ns {
+        match x {
+            Node::If { test, then, els } => {
+                if let Test::Lane(c) | Test::Wave(c) = test {
+                    if code.get(c.at).is_some_and(|i| crate::structure::ops::branch(i).is_some()) {
+                        let entry = (c.at, crate::structure::Act::On);
+                        match out.last_mut() {
+                            Some(Node::Code(v)) => v.push(entry),
+                            _ => out.push(Node::Code(vec![entry])),
+                        }
+                    }
+                }
+                out.push(Node::If { test: *test, then: branch_copies(code, then), els: branch_copies(code, els) });
+            }
+            Node::Block(b) => out.push(Node::Block(branch_copies(code, b))),
+            Node::Loop(b) => out.push(Node::Loop(branch_copies(code, b))),
+            o => out.push(o.clone()),
+        }
+    }
+    out
 }
 
 /// Wave tests of exec where exec is known at lift time (`exec_at`): the wave's answer is
@@ -528,6 +594,8 @@ pub struct Lift {
     /// Declarations before the entry (point storage, group-shared memory).
     pub decl: String,
     pub lds: bool,
+    /// Registers holding a copied lane scc (one bit per thread).
+    pub scc_copies: BTreeSet<u32>,
     /// Instructions that read s3 as it was at launch.
     pub s3_launch: BTreeSet<usize>,
 }
@@ -617,16 +685,46 @@ pub fn repeated_uniform(segs: &Segments) -> BTreeSet<usize> {
 /// The console wave's exec at instruction `k`, when every write reaching it is a constant or a
 /// copy of a saved constant (`s_mov_b64 exec, 1 / -1 / sN` with `s_mov_b64 sN, exec`).
 pub fn exec_at(code: &[Inst], k: usize) -> Option<u64> {
-    fn of(code: &[Inst], k: usize, r: u32, depth: u32) -> Option<u64> {
+    let index: std::collections::HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.off, k)).collect();
+    let mut preds = vec![Vec::new(); code.len()];
+    for j in 0..code.len() {
+        for s in crate::mask::successors(code, &index, j) {
+            preds[s].push(j);
+        }
+    }
+    // The instructions whose write of `r` reaches `k`; for exec every exec writer counts
+    // (compares with an x, saveexec and wrexec forms, not only those naming exec as SDST).
+    let reaching = |k: usize, r: u32| -> Option<Vec<usize>> {
+        let writes = |i: &Inst| if r == 126 { crate::structure::ops::writes_exec(i) } else { crate::mask::writes(i, r) };
+        let mut seen = vec![false; code.len()];
+        let mut work = preds[k].clone();
+        let mut out = Vec::new();
+        if work.is_empty() {
+            return None; // the launch value
+        }
+        while let Some(j) = work.pop() {
+            if std::mem::replace(&mut seen[j], true) {
+                continue;
+            }
+            if writes(&code[j]) {
+                out.push(j);
+            } else if preds[j].is_empty() {
+                return None;
+            } else {
+                work.extend(preds[j].iter().copied());
+            }
+        }
+        Some(out)
+    };
+    fn of(code: &[Inst], k: usize, r: u32, depth: u32, reaching: &dyn Fn(usize, u32) -> Option<Vec<usize>>) -> Option<u64> {
         if depth > 8 {
             return None;
         }
-        let index: std::collections::HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.off, k)).collect();
         let mut val = None;
-        for w in crate::mask::reaching_writes(code, code[k].off, r) {
-            let j = *index.get(&w)?;
+        for j in reaching(k, r)? {
             let i = &code[j];
-            // SOP1 S_MOV_B64: SDST [22:16], SSRC0 [7:0] (guide 13.1 table 67).
+            // SOP1 S_MOV_B64: SDST [22:16], SSRC0 [7:0] (guide 13.1 table 67); any other writer
+            // of the register leaves it unknown.
             if name(i) != "s_mov_b64" || i.enc != crate::isa::Enc::Sop1 || i.f(22, 16) != r {
                 return None;
             }
@@ -634,8 +732,8 @@ pub fn exec_at(code: &[Inst], k: usize) -> Option<u64> {
                 // Inline integers 0..64 and -1 (guide 13.1, SSRC0 128-192, 193).
                 c @ 128..=192 => (c - 128) as u64,
                 193 => u64::MAX,
-                126 => of(code, j, 126, depth + 1)?,
-                s @ 0..=104 => of(code, j, s, depth + 1)?,
+                126 => of(code, j, 126, depth + 1, reaching)?,
+                s @ 0..=104 => of(code, j, s, depth + 1, reaching)?,
                 _ => return None,
             };
             if val.is_some_and(|x| x != v) {
@@ -645,7 +743,7 @@ pub fn exec_at(code: &[Inst], k: usize) -> Option<u64> {
         }
         val
     }
-    of(code, k, 126, 0)
+    of(code, k, 126, 0, &reaching)
 }
 
 /// The lane `v_readfirstlane_b32` at `k` reads: the first set in a known exec (lane 0 when
@@ -841,6 +939,26 @@ mod tests {
         assert_eq!(repeated_uniform(&s), BTreeSet::from([2]));
         let looped = vec![Node::Loop(vec![on(&[0]), Node::Break(0)])];
         assert!(cut(&c, &looped).unwrap_err().contains("loop"));
+    }
+
+    /// An exec a compare narrows is not known at lift time; a saved constant restored is.
+    #[test]
+    fn exec_after_a_compare_is_unknown() {
+        // s_mov_b64 exec, -1; v_cmpx; v_readfirstlane; s_mov_b64 exec, 1; v_readfirstlane.
+        let mut c = code(&["s_mov_b64", "v_cmpx_gt_u32", "v_readfirstlane_b32", "s_mov_b64", "v_readfirstlane_b32", "s_endpgm"]);
+        // SOP1 words: 0xbe << 24 | sdst << 16 | op << 8 | ssrc0, with the op from the name table.
+        let sop1 = |op: u16, d: u32, s: u32| 0xbe80_0000 | d << 16 | (op as u32) << 8 | s;
+        let mov = c[0].op;
+        c[0].w = vec![sop1(mov, 126, 193)];
+        c[3].w = vec![sop1(mov, 126, 129)];
+        for (k, i) in c.iter_mut().enumerate() {
+            i.w.truncate(1);
+            i.off = 4 * k as u32;
+        }
+        assert_eq!(exec_at(&c, 1), Some(u64::MAX), "the s_mov before the compare reaches it");
+        assert_eq!(exec_at(&c, 2), None, "v_cmpx narrows exec");
+        assert_eq!(exec_at(&c, 4), Some(1));
+        assert_eq!(first_lane(&c, 4), Ok(0));
     }
 
     /// Every NGG program's tree (wave64) cut at its points; refusals counted by reason, and the
