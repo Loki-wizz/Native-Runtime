@@ -17,6 +17,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::layout::{self, Level, Pattern};
 use crate::pool::Card;
+use crate::runs::Runs;
 
 static SENT: host::Counter = host::Counter::new("stream: ranges copied to the card");
 static SENT_BYTES: host::Counter = host::Counter::new("stream: bytes copied to the card");
@@ -77,11 +78,30 @@ pub struct D3dCard {
     /// Streamed textures by game address, and the pool ranges over their levels.
     textures: HashMap<u64, Tex>,
     tex_ranges: HashMap<u64, TexRange>,
-    /// Ranges of textures since replaced at their address: their sends go nowhere.
-    dead: HashSet<u64>,
+    /// Ranges of textures dropped since the last `take_forgotten`: wire takes them out of the
+    /// pool, so no send names them again.
+    forgotten: Vec<u64>,
     /// Textures the processor maps and writes (X-478, X-480), by game address.
     mapped: HashMap<u64, Mapped>,
+    /// Card memory for reserved textures: tile runs from a few large heaps.
+    tiles: Runs,
+    tile_heaps: Vec<ID3D12Heap>,
+    /// Staging: byte runs from a few large upload buffers, mapped for good.
+    uploads: Runs,
+    upload_chunks: Vec<(ID3D12Resource, usize)>,
+    /// Runs given back once the copy queue passes a value: (value, tiles or uploads, run).
+    retire: VecDeque<(u64, bool, Run)>,
 }
+
+/// A run of a `Runs`: (chunk, start, length).
+type Run = (usize, u64, u64);
+
+/// Tiles in a new heap of card memory (64 MiB), bytes in a new upload buffer (64 MiB); a larger
+/// request gets a piece its own size.
+const TILE_CHUNK: u64 = 1024;
+const UPLOAD_CHUNK: u64 = 64 << 20;
+static TILE_HEAPS: host::Counter = host::Counter::new("stream: card heaps made for streamed textures' tiles (64 MiB, more as needed)");
+static UPLOAD_CHUNKS: host::Counter = host::Counter::new("stream: upload buffers made for staging (64 MiB, more as needed)");
 
 /// A texture the processor maps: its resource (gfx's), the game's description, and where the
 /// processor writes its console bytes (`len` of them).
@@ -117,7 +137,9 @@ enum What {
 
 /// An upload buffer, mapped, and the footprints of the subresources it holds (none: a buffer's).
 struct Upload {
+    /// The chunk the run is in, and the run (footprint offsets are from the chunk's start).
     buf: ID3D12Resource,
+    run: Run,
     at: *mut u8,
     len: usize,
     fps: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
@@ -155,7 +177,7 @@ impl Job {
         for z in 0..depth {
             for y in 0..rows {
                 // SAFETY: the footprint is inside the mapping; the caller vouches for `src`.
-                unsafe { std::ptr::copy_nonoverlapping(src.add(z * plane + y * pitch), self.up.at.add(fp.Offset as usize + (z * rows + y) * row), bytes) };
+                unsafe { std::ptr::copy_nonoverlapping(src.add(z * plane + y * pitch), self.up.at.add(fp.Offset as usize - self.up.run.1 as usize + (z * rows + y) * row), bytes) };
             }
         }
     }
@@ -165,8 +187,10 @@ impl Job {
 fn fill_levels<'a>(up: &Upload, desc: &D3D12_RESOURCE_DESC, pattern: &Pattern, levels: &[Level], subs: &[u32], span: &dyn Fn(u32) -> &'a [u8]) {
     let mips = desc.MipLevels as u32;
     let bc = layout::element(desc.Format.0 as u32).is_some_and(|e| e.1);
-    // SAFETY: the mapping is `len` bytes, written only here until its copy is recorded.
+    // SAFETY: the run is `len` bytes of the chunk's mapping, written only here until its copy
+    // is recorded; footprint offsets are from the chunk's start.
     let all = unsafe { std::slice::from_raw_parts_mut(up.at, up.len) };
+    let base = up.run.1 as usize;
     for (k, &sub) in subs.iter().enumerate() {
         let l = &levels[(sub % mips) as usize];
         let (fp, rows) = (&up.fps[k], up.rows[k] as usize);
@@ -174,7 +198,7 @@ fn fill_levels<'a>(up: &Upload, desc: &D3D12_RESOURCE_DESC, pattern: &Pattern, l
         // The PC's element counts of this level (its footprint) bound the console's.
         let fw = if bc { (fp.Footprint.Width as usize).div_ceil(4) } else { fp.Footprint.Width as usize };
         let lvl = Level { w: l.w.min(fw), h: l.h.min(rows), ..l.clone() };
-        layout::detile_level(pattern, &lvl, &span(sub)[..l.len], &mut all[fp.Offset as usize..], pitch, pitch * rows);
+        layout::detile_level(pattern, &lvl, &span(sub)[..l.len], &mut all[fp.Offset as usize - base..], pitch, pitch * rows);
     }
 }
 
@@ -192,12 +216,14 @@ struct Tex {
     packed: D3D12_PACKED_MIP_INFO,
     /// Card memory of each standard subresource that has its bytes, and of the packed levels
     /// with the subresources that hold it.
-    heaps: HashMap<u32, ID3D12Heap>,
-    packed_heap: Option<ID3D12Heap>,
+    heaps: HashMap<u32, Run>,
+    packed_heap: Option<Run>,
     packed_by: HashSet<u32>,
     /// A texture the game writes itself: the buffer and offset its console bytes are read from.
     /// A texture the game writes itself: the processor address its console bytes are read at.
     source: Option<u64>,
+    /// The pool ranges over its levels.
+    ranges: Vec<u64>,
 }
 
 /// A pool range over a texture: subresources whose console bytes are the range's bytes.
@@ -263,11 +289,12 @@ impl D3dCard {
     pub fn new(device: ID3D12Device, wait: fn(&ID3D12Fence, u64)) -> windows::core::Result<D3dCard> {
         let queue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })? };
         let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
-        Ok(D3dCard { device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), dead: HashSet::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new() })
+        Ok(D3dCard { device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
     fn slot(&mut self) -> windows::core::Result<Slot> {
+        self.reclaim();
         let done = unsafe { self.fence.GetCompletedValue() };
         if self.slots.front().is_some_and(|s| s.value <= done) {
             let mut s = self.slots.pop_front().unwrap();
@@ -345,12 +372,48 @@ impl D3dCard {
         (fps, rows, total)
     }
 
-    /// An upload buffer of `len` bytes, mapped.
-    fn upload_buffer(&self, len: u64, fps: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, rows: Vec<u32>) -> windows::core::Result<Upload> {
-        let buf = buffer(&self.device, D3D12_HEAP_TYPE_UPLOAD, len.max(1), D3D12_RESOURCE_STATE_GENERIC_READ)?;
-        let mut p = std::ptr::null_mut();
-        unsafe { buf.Map(0, None, Some(&mut p))? };
-        Ok(Upload { buf, at: p.cast(), len: len as usize, fps, rows })
+    /// `len` bytes of staging, from an upload chunk (made if none has room), placed at the
+    /// alignment texture footprints need.
+    fn upload_buffer(&mut self, len: u64, mut fps: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, rows: Vec<u32>) -> windows::core::Result<Upload> {
+        let n = len.max(1);
+        let align = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
+        let (c, start) = match self.uploads.take(n, align) {
+            Some(r) => r,
+            None => {
+                let size = self.uploads.chunk_for(n);
+                let buf = buffer(&self.device, D3D12_HEAP_TYPE_UPLOAD, size, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+                let mut p = std::ptr::null_mut();
+                unsafe { buf.Map(0, None, Some(&mut p))? };
+                UPLOAD_CHUNKS.hit();
+                self.upload_chunks.push((buf, p as usize));
+                let c = self.uploads.add(size);
+                self.uploads.take(n, align).filter(|r| r.0 == c).expect("a new chunk holds the run")
+            }
+        };
+        for fp in &mut fps {
+            fp.Offset += start;
+        }
+        let (buf, p) = &self.upload_chunks[c];
+        Ok(Upload { buf: buf.clone(), run: (c, start, n), at: (*p + start as usize) as *mut u8, len: len as usize, fps, rows })
+    }
+
+    /// Runs of tiles and staging whose last use the copy queue has passed go back.
+    fn reclaim(&mut self) {
+        let done = unsafe { self.fence.GetCompletedValue() };
+        while self.retire.front().is_some_and(|r| r.0 <= done) {
+            let (_, tile, (c, s, n)) = self.retire.pop_front().unwrap();
+            if tile {
+                self.tiles.give(c, s, n);
+            } else {
+                self.uploads.give(c, s, n);
+            }
+        }
+    }
+
+    /// A run given back once the next submission has passed (the game may still read tiles
+    /// through lists in flight; a staging run's copy is the one just submitted).
+    fn retire_run(&mut self, tile: bool, run: Run) {
+        self.retire.push_back((self.value + 1, tile, run));
     }
 
     /// The pool's lock held: the objects queued send `ticket` needs, made (the card copy of a
@@ -385,6 +448,7 @@ impl D3dCard {
     pub fn finish(&mut self, j: Job) {
         if self.tickets.get(&j.range) != Some(&j.ticket) {
             STALE_JOBS.hit();
+            self.uploads.give(j.up.run.0, j.up.run.1, j.up.run.2);
             return;
         }
         let r = match j.what {
@@ -443,6 +507,7 @@ impl D3dCard {
         let What::Whole { va, res, subs, .. } = j.what else { unreachable!("finish_whole on a job that is not a whole texture") };
         if !self.mapped.get(&va).is_some_and(|m| m.res == res) {
             STALE_JOBS.hit();
+            self.uploads.give(j.up.run.0, j.up.run.1, j.up.run.2);
             return;
         }
         match self.copy_levels(&res, &subs, j.up) {
@@ -485,6 +550,7 @@ impl D3dCard {
         let What::Rows { va, sub, res, .. } = j.what else { unreachable!("finish_rows on a job that is not rows") };
         if !self.textures.get(&va).is_some_and(|t| t.res == res) {
             STALE_JOBS.hit();
+            self.uploads.give(j.up.run.0, j.up.run.1, j.up.run.2);
             return;
         }
         match self.copy_levels(&res, &[sub], j.up) {
@@ -499,12 +565,12 @@ impl D3dCard {
     }
 
     fn finish_buffer(&mut self, range: u64, gpu: u64, len: u64, dst: ID3D12Resource, up: Upload) -> windows::core::Result<()> {
-        unsafe { up.buf.Unmap(0, None) };
         let s = self.slot()?;
         // A buffer in the common state is promoted to a copy destination by the copy and decays
         // back to common when the submission ends, ready for any queue to read.
-        unsafe { s.list.CopyBufferRegion(&dst, 0, &up.buf, 0, len) };
+        unsafe { s.list.CopyBufferRegion(&dst, 0, &up.buf, up.run.1, len) };
         self.submit(s, up.buf, false)?;
+        self.retire_run(false, up.run);
         SENT.hit();
         SENT_BYTES.add(len);
         self.copies.insert(range, (gpu, len, dst, self.value));
@@ -624,10 +690,8 @@ impl D3dCard {
                 self.tex_ranges.insert(r, TexRange { tex: va, subs: vec![a * mips + i as u32], len: l.len as u64, held: false });
             }
         }
-        for (_, _, r) in &ranges {
-            self.dead.remove(r);
-        }
-        self.textures.insert(va, Tex { res, desc, game, len, pattern, levels, reserved, tiling, packed, heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: None });
+        let ids = ranges.iter().map(|r| r.2).collect();
+        self.textures.insert(va, Tex { res, desc, game, len, pattern, levels, reserved, tiling, packed, heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: None, ranges: ids });
         ranges
     }
 
@@ -656,37 +720,53 @@ impl D3dCard {
         Ok(r.unwrap())
     }
 
-    /// A texture at `va` replaced by another: its ranges go dead, its memory goes at the next
-    /// fence.
+    /// A texture at `va` replaced by another: its ranges are forgotten (`take_forgotten`), its
+    /// memory goes at the next fence.
     fn drop_texture(&mut self, va: u64) {
         let Some(t) = self.textures.remove(&va) else { return };
-        let gone: Vec<u64> = self.tex_ranges.iter().filter(|(_, r)| r.tex == va).map(|(&id, _)| id).collect();
-        for id in gone {
-            let r = self.tex_ranges.remove(&id).unwrap();
-            if r.held {
+        for &id in &t.ranges {
+            if let Some(r) = self.tex_ranges.remove(&id).filter(|r| r.held) {
                 self.on_card -= r.len;
             }
-            self.dead.insert(id);
             self.tickets.remove(&id);
+            self.forgotten.push(id);
         }
         mem::clear_home(va as usize, t.len as usize);
         self.dropped.push(t.res.into());
-        self.dropped.extend(t.heaps.into_values().map(|h| h.into()));
-        self.dropped.extend(t.packed_heap.map(|h| h.into()));
+        for run in t.heaps.into_values().chain(t.packed_heap) {
+            self.retire_run(true, run);
+        }
     }
 
-    /// Card memory for tiles `start..start+n` of `res` (None: take it back).
-    fn map_tiles(&self, res: &ID3D12Resource, start: u32, n: u32, heap: Option<&ID3D12Heap>) {
+    /// Card memory for tiles `start..start+n` of `res`: tile run `run` (None: take it back).
+    fn map_tiles(&self, res: &ID3D12Resource, start: u32, n: u32, run: Option<Run>) {
         let at = D3D12_TILED_RESOURCE_COORDINATE { X: start, ..Default::default() };
         let size = D3D12_TILE_REGION_SIZE { NumTiles: n, ..Default::default() };
-        let flags = if heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
-        let zero = 0u32;
-        unsafe { self.queue.UpdateTileMappings(res, 1, Some(&at), Some(&size), heap, 1, Some(&flags), Some(&zero), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE) };
+        let flags = if run.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
+        let (heap, offset) = match run {
+            Some((c, s, _)) => (Some(&self.tile_heaps[c]), s as u32),
+            None => (None, 0),
+        };
+        unsafe { self.queue.UpdateTileMappings(res, 1, Some(&at), Some(&size), heap, 1, Some(&flags), Some(&offset), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE) };
     }
 
-    fn heap(&self, tiles: u32) -> windows::core::Result<ID3D12Heap> {
+    /// `n` tiles of card memory, from a tile heap (made if none has room).
+    fn tile_run(&mut self, n: u32) -> windows::core::Result<Run> {
+        let n = n as u64;
+        if let Some((c, s)) = self.tiles.take(n, 1) {
+            return Ok((c, s, n));
+        }
+        let size = self.tiles.chunk_for(n);
+        self.tile_heaps.push(self.heap(size)?);
+        TILE_HEAPS.hit();
+        let c = self.tiles.add(size);
+        let (c2, s) = self.tiles.take(n, 1).filter(|r| r.0 == c).expect("a new heap holds the run");
+        Ok((c2, s, n))
+    }
+
+    fn heap(&self, tiles: u64) -> windows::core::Result<ID3D12Heap> {
         let d = D3D12_HEAP_DESC {
-            SizeInBytes: tiles as u64 * 65536,
+            SizeInBytes: tiles * 65536,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Flags: D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES,
             ..Default::default()
@@ -708,14 +788,15 @@ impl D3dCard {
             (s.StartTileIndexInOverallResource, s.WidthInTiles * s.HeightInTiles as u32 * s.DepthInTiles as u32)
         };
         if (packed && t.packed_heap.is_none()) || (!packed && !t.heaps.contains_key(&sub)) {
-            let h = self.heap(n)?;
-            self.map_tiles(&t.res, start, n, Some(&h));
+            let res = t.res.clone();
+            let run = self.tile_run(n)?;
+            self.map_tiles(&res, start, n, Some(run));
             TILES_MAPPED.add(n as u64);
             let t = self.textures.get_mut(&va).unwrap();
             if packed {
-                t.packed_heap = Some(h);
+                t.packed_heap = Some(run);
             } else {
-                t.heaps.insert(sub, h);
+                t.heaps.insert(sub, run);
             }
         }
         if packed {
@@ -744,14 +825,15 @@ impl D3dCard {
 
     /// A filled upload of subresources `subs` copied into `res`.
     fn copy_levels(&mut self, res: &ID3D12Resource, subs: &[u32], up: Upload) -> windows::core::Result<()> {
-        unsafe { up.buf.Unmap(0, None) };
         let s = self.slot()?;
         for (k, &sub) in subs.iter().enumerate() {
             let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: unsafe { std::mem::transmute_copy(res) }, Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub } };
             let from = D3D12_TEXTURE_COPY_LOCATION { pResource: unsafe { std::mem::transmute_copy(&up.buf) }, Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: up.fps[k] } };
             unsafe { s.list.CopyTextureRegion(&dst, 0, 0, 0, &from, None) };
         }
+        let run = up.run;
         self.submit(s, up.buf, true)?;
+        self.retire_run(false, run);
         LEVELS_SENT.add(subs.len() as u64);
         Ok(())
     }
@@ -815,7 +897,7 @@ impl D3dCard {
             }
         };
         WRITTEN_MADE.hit();
-        self.textures.insert(va, Tex { res: res.clone(), desc, game: (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1)), len, pattern: shape.pattern, levels: shape.levels, reserved: false, tiling: Vec::new(), packed: D3D12_PACKED_MIP_INFO::default(), heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: Some(va) });
+        self.textures.insert(va, Tex { res: res.clone(), desc, game: (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1)), len, pattern: shape.pattern, levels: shape.levels, reserved: false, tiling: Vec::new(), packed: D3D12_PACKED_MIP_INFO::default(), heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: Some(va), ranges: Vec::new() });
         let all: Vec<u32> = (0..shape.mips * shape.arrays).collect();
         if !self.convert_source(va, &all) {
             return false;
@@ -987,11 +1069,10 @@ impl D3dCard {
             }
         }
         let res = t.res.clone();
-        for (start, n, h) in back {
+        for (start, n, run) in back {
             self.map_tiles(&res, start, n, None);
             TILES_FREED.add(n as u64);
-            // The game may still have lists in flight that read it: keep it to the next fence.
-            self.dropped.push(h.into());
+            self.retire_run(true, run);
         }
     }
 
@@ -1000,6 +1081,16 @@ impl D3dCard {
         let Some(t) = self.textures.get(&va) else { return 0 };
         let std: u32 = t.heaps.keys().map(|&s| t.tiling[s as usize].WidthInTiles * t.tiling[s as usize].HeightInTiles as u32).sum();
         std + if t.packed_heap.is_some() { t.packed.NumTilesForPackedMips } else { 0 }
+    }
+
+    /// Ranges of textures dropped since the last call, for wire to take out of the pool.
+    pub fn take_forgotten(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.forgotten)
+    }
+
+    /// Whether `range` is a texture range of ours now.
+    pub fn has_range(&self, range: u64) -> bool {
+        self.tex_ranges.contains_key(&range)
     }
 
     /// The card copy of a range, if it has one (tests and the scorecard).
@@ -1017,9 +1108,6 @@ impl Card for D3dCard {
     /// Queued for a stream worker (wire): only the range and its place are kept here; the bytes
     /// are read by the worker, through mem's own view of the pool's pages.
     fn send(&mut self, range: u64, gpu: u64, bytes: &[u8]) {
-        if self.dead.contains(&range) {
-            return;
-        }
         if !self.tex_ranges.contains_key(&range) {
             // The old copy holds the old bytes: the range is read where the game wrote it
             // until the new copy has passed its fence.
@@ -1247,6 +1335,17 @@ mod tests {
             assert_eq!(card.tiles_held(t.1), 0, "{}: unmapped, no memory", t.0);
         }
         assert_eq!(card.on_card, 0);
+        // Sub-allocated: one heap held every texture's tiles, one upload buffer the staging, and
+        // every run comes back once the queue has passed the next submission.
+        assert_eq!((card.tile_heaps.len(), card.upload_chunks.len()), (1, 1));
+        unsafe {
+            card.value += 1;
+            card.queue.Signal(&card.fence, card.value).unwrap();
+        }
+        wait_idle(&card);
+        card.reclaim();
+        assert_eq!(card.tiles.free_units(), card.tiles.total(), "every tile run back");
+        assert_eq!(card.uploads.free_units(), card.uploads.total(), "every staging run back");
         // Bytes before the description: the description converts nothing on its own thread;
         // the ranges are queued for a worker, which converts them. (A texture of another size at
         // the same address is a new one.)
@@ -1255,10 +1354,19 @@ mod tests {
         pool.arrived_span(va - base, *len as u64, &view, &mut card);
         let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: *w / 2, Height: *h / 2, DepthOrArraySize: 1, MipLevels: *mips - 1, Format: DXGI_FORMAT(*fmt), SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0), ..Default::default() };
         let (unknown, sent) = (UNKNOWN_AS_4KB_S.get(), LEVELS_SENT.get());
-        for (gpu, len, id) in card.texture(*va, &d, &mut |_, _| {
+        let (described, old_ranges) = (pool.ranges(), all_ranges[0].len());
+        let ranges = card.texture(*va, &d, &mut |_, _| {
             ids += 1;
             ids
-        }) {
+        });
+        // What wire does: the replaced texture's ranges leave the pool before the new ones come.
+        let gone = card.take_forgotten();
+        assert_eq!(gone.len(), old_ranges, "{name}: every range of the replaced texture forgotten");
+        for id in gone {
+            pool.forget(id);
+        }
+        assert_eq!(pool.ranges(), described - old_ranges);
+        for (gpu, len, id) in ranges {
             pool.describe(id, gpu, len, &view, &mut card);
         }
         assert!(!card.queued.is_empty(), "{name}: complete at its description, queued for a worker");
