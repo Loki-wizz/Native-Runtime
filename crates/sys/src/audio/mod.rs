@@ -119,6 +119,9 @@ unsafe extern "system" fn hal_third(_this: usize, kind: u32, mask: u32, _all: u3
     host::log!("sys: audio unit method 2 (kind {kind}, mask {mask:#x}, size {})", if size.is_null() { 0 } else { *size });
     0
 }
+unsafe extern "system" fn hal_release(_this: usize) -> i32 {
+    0
+}
 pub(crate) unsafe extern "system" fn hal_create(out: *mut usize) -> i32 {
     static OBJ: OnceLock<usize> = OnceLock::new();
     if out.is_null() {
@@ -128,6 +131,9 @@ pub(crate) unsafe extern "system" fn hal_create(out: *mut usize) -> i32 {
         let mut table: Vec<usize> = (0..32).map(|i| match i {
             0 => hal_first as *const () as usize,
             2 => hal_third as *const () as usize,
+            // On the release path, just before the game drops the object; the result is not
+            // read (exe: ANSWERS.tsv, AcpHal object slot 5). Nothing of ours to let go.
+            5 => hal_release as *const () as usize,
             _ => host::unwritten("sys: audio unit (AcpHal object)", &format!("slot {i}")) as usize,
         }).collect();
         host::listen_table("acphal object", &mut table);

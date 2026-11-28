@@ -103,6 +103,8 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
     use crate::asyncs as a;
     use crate::tasks as t;
     use crate::saves as g;
+    use crate::net as n;
+    use crate::package as p;
     use crate::speech as sp;
     use crate::store as s;
     use crate::user as u;
@@ -133,6 +135,14 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
         ]),
         // Networking (exe: forwarders read, A-05): the connectivity hint and its change notice.
         "bf2346b2-39af-4658-b5ea-44713c7e83b3" => v.extend([
+            // exe: read by lane B, to be validated (B-11).
+            (3, n::udp_port as *const () as usize),
+            (4, n::udp_port_async as *const () as usize),
+            (5, n::udp_port_result as *const () as usize),
+            (8, n::security_async as *const () as usize),
+            (9, n::security_size as *const () as usize),
+            (10, n::security_result as *const () as usize),
+            (14, n::verify_certificates as *const () as usize),
             (15, connectivity_hint as *const () as usize),
             (16, register_change as *const () as usize),
             (17, unregister_change as *const () as usize),
@@ -192,6 +202,34 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
             (55, s::updates_async as *const () as usize),
             (56, s::updates_count as *const () as usize),
             (57, s::updates_result as *const () as usize),
+            // exe: read by lane B, to be validated (B-11).
+            (33, s::consumable_balance_async as *const () as usize),
+            (34, s::consumable_balance_result as *const () as usize),
+            (35, s::report_fulfilment_async as *const () as usize),
+            (37, s::collections_id_async as *const () as usize),
+            (38, s::id_size as *const () as usize),
+            (39, s::collections_id_result as *const () as usize),
+            (40, s::purchase_id_async as *const () as usize),
+            (41, s::id_size as *const () as usize),
+            (42, s::purchase_id_result as *const () as usize),
+            (49, s::purchase_ui_async as *const () as usize),
+            (53, s::redeem_ui_async as *const () as usize),
+            (60, s::install_async as *const () as usize),
+            (61, s::install_updates_result as *const () as usize),
+            (62, s::install_async as *const () as usize),
+            (63, s::install_count as *const () as usize),
+            (64, s::install_result as *const () as usize),
+            (65, s::package_identifier as *const () as usize),
+            (66, s::register as *const () as usize),
+            (67, s::unregister as *const () as usize),
+            (68, s::register as *const () as usize),
+            (69, s::unregister as *const () as usize),
+            (75, s::product_page_ui_async as *const () as usize),
+        ]),
+        // XStore, later additions (exe: read by lane B, to be validated (B-11)).
+        "2d42fea5-e71d-4b76-97cd-c50afbb3ae5d" => v.extend([
+            (71, s::license_for_durables_async as *const () as usize),
+            (72, s::license_for_durables_result as *const () as usize),
         ]),
         // XGameSave (exe: X-590..X-593, the public header's order).
         "1bfff3af-f14a-40a3-8e35-9ada906593f9" | "704c3f58-e629-4cc2-b197-30511b996fe2" => v.extend([
@@ -217,10 +255,34 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
             (28, g::submit_async as *const () as usize),
             (29, g::submit_result as *const () as usize),
         ]),
-        "0b9d556e-ab70-43f4-baa0-9999ac4cb040" => v.extend([(4, is_packaged as *const () as usize), (39, enumerate_packages as *const () as usize)]),
+        // The rest: a complete install (exe: read by lane B, to be validated (B-11)).
+        "0b9d556e-ab70-43f4-baa0-9999ac4cb040" => v.extend([
+            (3, p::current_identifier as *const () as usize),
+            (4, is_packaged as *const () as usize),
+            (5, p::create_monitor as *const () as usize),
+            (6, p::close as *const () as usize),
+            (7, p::progress as *const () as usize),
+            (9, p::register_progress as *const () as usize),
+            (12, p::chunk_availability as *const () as usize),
+            (14, p::chunks_noop as *const () as usize),
+            (16, p::install_chunks_async as *const () as usize),
+            (17, p::install_chunks_result as *const () as usize),
+            (18, p::estimate_download as *const () as usize),
+            (19, p::chunks_noop as *const () as usize),
+            (25, p::mount_path as *const () as usize),
+            (26, p::close as *const () as usize),
+            (37, p::mount_async as *const () as usize),
+            (38, p::mount_result as *const () as usize),
+            (39, enumerate_packages as *const () as usize),
+        ]),
         // Persistent local storage (exe: forwarders read; slot 4 (size, buffer, used) and the
         // game falls back to G:\settings when it is empty: GetPath).
-        "41a4e10c-5a7e-41d9-8c37-37bde62a07d6" => v.extend([(4, storage_path as *const () as usize)]),
+        "41a4e10c-5a7e-41d9-8c37-37bde62a07d6" => v.extend([(4, storage_path as *const () as usize), (5, n::space_info as *const () as usize)]),
+        // The runtime's feature query, game events, the accessibility handle pair (exe: read by
+        // lane B, to be validated (B-11)).
+        "8836fe87-edb9-4fe3-8dad-05f0d2cd5b40" => v.extend([(3, n::feature_available as *const () as usize)]),
+        "bbfbdcc7-bfe7-409b-a5ca-edf054960b4d" => v.extend([(3, n::game_event as *const () as usize)]),
+        "1b339674-328d-4283-a200-3171f18d3639" => v.extend([(4, n::handle_open as *const () as usize), (5, n::handle_close as *const () as usize)]),
         // XDisplay (exe: forwarders read; slot 4 (preference, 12-byte info) -> result, and on
         // result 1 the game copies the info and turns HDR on: TryEnableHdrMode).
         "35f07670-706e-4bfb-9476-090798c5ebf3" => v.extend([(4, hdr_mode as *const () as usize)]),

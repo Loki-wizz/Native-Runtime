@@ -541,6 +541,13 @@ pub(crate) unsafe fn on_exception(code: u32, at: usize, ctx: usize) -> Option<i3
             } else if ACCEPTS.hit() <= 4 {
                 crate::log!("host: listener: accepted {label}");
             }
+            if !fail && orig != 0xcc {
+                // An ok site is judged once: it goes for good (some sit on polling paths, and
+                // each hit costs two exceptions).
+                crate::pe::wr(at, orig);
+                WATCHES.write().unwrap_or_else(|e| e.into_inner()).retain(|w| w.addr != at);
+                return Some(CONTINUE);
+            }
             if orig == 0xcc {
                 if gather() == Gather::Stop {
                     return None; // the game's own trap: it goes on to the crash report, named
@@ -660,10 +667,12 @@ mod tests {
             ANSWER.store(0, Ordering::SeqCst);
             assert_eq!(f(), 0);
             assert_eq!(f(), 0, "the watch was put back after the first hit");
+            ANSWER.store(5, Ordering::SeqCst);
+            assert_eq!(f(), 1, "an ok site, once judged, is gone");
             let sites = SITES.lock().unwrap();
             let s = sites.iter().find(|s| s.table == "check table").unwrap();
             let c = s.callers.lock().unwrap();
-            assert_eq!((c[0].calls, c[0].accepted, c[0].rejected), (3, 1, 2));
+            assert_eq!((c[0].calls, c[0].accepted, c[0].rejected), (4, 1, 2));
             assert_eq!(c[0].ret, ret);
             assert_eq!(label_at(code + 25).as_deref(), Some("check table:3_answer@ret=test"));
         }

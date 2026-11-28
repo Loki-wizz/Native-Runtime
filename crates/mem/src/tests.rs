@@ -145,7 +145,7 @@ fn alloc_goes_to_default_then_through_the_hooks() {
     let p = unsafe { alloc(0x80, 0) };
     assert!(!p.is_null());
     unsafe { free(p, 0) };
-    assert_eq!(exports().iter().filter(|e| e.dll == "xmem.dll").count(), 12);
+    assert_eq!(exports().iter().filter(|e| e.dll == "xmem.dll").count(), 13);
     // Handed down: the title's hooks answer, with the size and attributes as asked.
     static SEEN: [AtomicUsize; 3] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
     unsafe extern "system" fn hook_alloc(size: usize, attrs: u64) -> *mut c_void {
