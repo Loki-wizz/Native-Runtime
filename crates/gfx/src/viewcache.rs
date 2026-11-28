@@ -107,9 +107,10 @@ fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, de
     unsafe { dev.CopyDescriptorsSimple(1, dest, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
 }
 
-/// Whether real resource `res` is a texture with a single plane.
+/// Whether real resource `res` is a texture with a single plane, or no resource at all (a null
+/// view has one plane: the game's stencil-plane view of a texture gfx answers null).
 fn one_plane(res: *mut c_void) -> bool {
-    unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() }).is_some_and(|d| d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && !crate::planar(d.Format))
+    unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() }).is_none_or(|d| d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && !crate::planar(d.Format))
 }
 
 /// A shader-resource view (None: the resource's default view).
