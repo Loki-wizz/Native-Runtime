@@ -475,6 +475,8 @@ pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'stati
             "Vs" => off == 0x10 && number == 1,
             "Ms" => off == 0x10 && matches!(number, 0x18 | 0x19),
             "Ps" => off == 0x28,
+            // Lane G's legacy geometry programs (0535c90): the title's vertex program feeds them.
+            "Gs" => off == 0x70,
             _ => false,
         };
         if !fits {
