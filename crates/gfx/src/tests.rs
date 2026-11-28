@@ -839,6 +839,13 @@ fn load_probe(warp: bool) {
     }
     let base = t.elapsed().as_secs_f64() * 1e3;
     println!("  {:>8.3} ms   3700 calls  {:>7.3} us a call  driver baseline: the same view made directly (not through gfx), once", base, base * 1e3 / 3700.0);
+    // And a descriptor copy (what a cached view costs): one made view copied 3,700 times.
+    let t = std::time::Instant::now();
+    for k in 0..3700 {
+        unsafe { dev12.CopyDescriptorsSimple(1, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + (1 + k % 4095) * incr }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start }, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    }
+    let copy = t.elapsed().as_secs_f64() * 1e3;
+    println!("  {:>8.3} ms   3700 calls  {:>7.3} us a call  driver baseline: a descriptor copy", copy, copy * 1e3 / 3700.0);
     println!("  {:>8.3} ms  card time (timestamps around the frame's commands)", per(card));
     assert!(sum > 0.0);
 }

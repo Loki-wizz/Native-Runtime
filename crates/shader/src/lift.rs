@@ -395,6 +395,9 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         writeln!(c.body, "    {{ uint t_ = {a}; {d0} = {b}; {d1} = t_; }}").unwrap();
         return Ok(());
     }
+    if name == "v_readfirstlane_b32" {
+        return readfirstlane(c, i, None);
+    }
     // V_READLANE_B32 (RDNA 2 guide 12.12): an SGPR takes S0 of lane S1 mod the wave size,
     // whatever exec holds. Through the lane exchange: the wave's first thread is gi rounded down
     // to the wave size.
@@ -472,7 +475,7 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let mut s = Vec::new();
     let nsrc = match (i.enc, name) {
         (_, "v_mov_b32" | "v_bfrev_b32" | "v_not_b32" | "v_floor_f32" | "v_ceil_f32" | "v_trunc_f32" | "v_fract_f32" | "v_rndne_f32" | "v_cvt_f32_u32" | "v_cvt_f32_i32" | "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_log_f32" | "v_exp_f32" | "v_rcp_f32" | "v_rsq_f32" | "v_sqrt_f32") => 1,
-        (_, "v_mad_f32" | "v_fma_f32" | "v_lshl_add_u32" | "v_lshl_or_b32" | "v_and_or_b32" | "v_or3_b32" | "v_bfe_u32" | "v_bfe_i32" | "v_bfi_b32" | "v_min3_f32" | "v_max3_f32") => 3,
+        (_, "v_mad_f32" | "v_fma_f32" | "v_lshl_add_u32" | "v_lshl_or_b32" | "v_and_or_b32" | "v_or3_b32" | "v_xor3_b32" | "v_bfe_u32" | "v_bfe_i32" | "v_bfi_b32" | "v_min3_f32" | "v_max3_f32") => 3,
         (_, "v_mac_f32" | "v_fmac_f32") => 2,
         _ => 2,
     };
@@ -549,6 +552,8 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         "v_lshl_or_b32" => format!("(({} << ({} & 31u)) | {})", s[0], s[1], s[2]),
         "v_and_or_b32" => format!("(({} & {}) | {})", s[0], s[1], s[2]),
         "v_or3_b32" => format!("({} | {} | {})", s[0], s[1], s[2]),
+        // V_XOR3_B32 (guide 12.12 VOP3, opcode 376): bitwise XOR of three inputs.
+        "v_xor3_b32" => format!("({} ^ {} ^ {})", s[0], s[1], s[2]),
         // Guide 12.12 VOP3 V_BFE_U32 / V_BFE_I32: the field at S1[4:0], S2[4:0] bits wide (0
         // gives 0). The guide's V_BFE_I32 line shows no sign extension; S_BFE_I32's does, and
         // the signed form is the compiler's signed extract: sign extended (inferred).
@@ -1332,8 +1337,9 @@ fn mimg_load(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let (nsa, dim, dmask) = (i.f(2, 1), i.f(5, 3), i.f(11, 8));
     let (r128, tfe, lwe) = (i.f(15, 15), i.f(16, 16), i.f(17, 17));
     let (vaddr, vdata, srsrc, a16, d16) = (i.f(39, 32), i.f(47, 40), i.f(52, 48) * 4, i.f(62, 62), i.f(63, 63));
-    if r128 | tfe | lwe | a16 | d16 != 0 {
-        return refuse(format!("{name} with r128, tfe, lwe, a16 or d16"));
+    if r128 | tfe | lwe | d16 != 0 || a16 == 1 && nsa != 0 {
+        let bits: Vec<&str> = [(r128, "r128"), (tfe, "tfe"), (lwe, "lwe"), (a16, "a16"), (d16, "d16"), (nsa.min(1), "nsa")].iter().filter(|b| b.0 != 0).map(|b| b.1).collect();
+        return refuse(format!("{name} with {} (dim {dim}, dmask {dmask:#x})", bits.join("+")));
     }
     let (tex, n) = match dim {
         0 => ("Texture1D", 1),
@@ -1343,11 +1349,7 @@ fn mimg_load(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         5 => ("Texture2DArray", 3),
         _ => return refuse(format!("{name} of dimension {dim}")),
     };
-    let regs: Vec<u32> = if nsa == 0 { (0..n).map(|k| vaddr + k).collect() } else { std::iter::once(vaddr).chain((0..n - 1).map(|k| i.w[2 + k as usize / 4] >> (8 * (k % 4)) & 0xff)).collect() };
-    let mut a = Vec::new();
-    for r in regs {
-        a.push(format!("int({})", c.src(256 + r, None)?));
-    }
+    let a = load_address(c, i, vaddr, n, nsa, a16 == 1)?;
     let at = format!("int{}({}, 0)", n + 1, a.join(", "));
     let t = match c.sym.get(&srsrc).copied() {
         Some(Sym::Desc(b, 0)) if c.bindings[b].kind == 0x300 => {
@@ -1381,6 +1383,25 @@ fn mimg_load(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     }
     writeln!(c.body, "    }}").unwrap();
     Ok(())
+}
+
+/// An image op's integer address components (no sampler): one VGPR each, at VADDR on (or the
+/// NSA list); with A16 (guide 8.2 "A16 Instructions", PDF page 74, and table 41) 16-bit UINT
+/// components, two a VGPR, the first in bits 15:0 and the next in 31:16 (NSA refused with it).
+fn load_address(c: &mut Ctx, i: &Inst, vaddr: u32, n: u32, nsa: u32, a16: bool) -> Result<Vec<String>, String> {
+    let mut a = Vec::new();
+    if a16 {
+        for k in 0..n {
+            let v = c.src(256 + vaddr + k / 2, None)?;
+            a.push(format!("int(({v} >> {}u) & 0xffffu)", 16 * (k % 2)));
+        }
+        return Ok(a);
+    }
+    let regs: Vec<u32> = if nsa == 0 { (0..n).map(|k| vaddr + k).collect() } else { std::iter::once(vaddr).chain((0..n - 1).map(|k| i.w[2 + k as usize / 4] >> (8 * (k % 4)) & 0xff)).collect() };
+    for r in regs {
+        a.push(format!("int({})", c.src(256 + r, None)?));
+    }
+    Ok(a)
 }
 
 /// V_FMA_MIX_F32 / V_FMA_MIXLO_F16 / V_FMA_MIXHI_F16 (RDNA 2 guide, 12.10 VOP3P): a fused
@@ -1489,7 +1510,8 @@ fn mimg_store(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let (r128, tfe, lwe) = (i.f(15, 15), i.f(16, 16), i.f(17, 17));
     let (vaddr, vdata, srsrc, a16, d16) = (i.f(39, 32), i.f(47, 40), i.f(52, 48) * 4, i.f(62, 62), i.f(63, 63));
     if r128 | tfe | lwe | a16 | d16 != 0 {
-        return refuse(format!("{name} with r128, tfe, lwe, a16 or d16"));
+        let bits: Vec<&str> = [(r128, "r128"), (tfe, "tfe"), (lwe, "lwe"), (a16, "a16"), (d16, "d16")].iter().filter(|b| b.0 != 0).map(|b| b.1).collect();
+        return refuse(format!("{name} with {} (dim {dim}, dmask {dmask:#x})", bits.join("+")));
     }
     let (tex, n) = match dim {
         0 => ("RWTexture1D", 1),
@@ -1544,6 +1566,54 @@ fn exchange(c: &mut Ctx, name: &str, val: &str, row: u32) -> Result<(), String> 
     }
     c.exchange = true;
     writeln!(c.body, "    GroupMemoryBarrierWithGroupSync(); lane_x[gi] = {val}; GroupMemoryBarrierWithGroupSync();").unwrap();
+    Ok(())
+}
+
+/// V_READFIRSTLANE_B32 (RDNA 2 guide 12.8 VOP1, PDF page 137; the same opcode in VOP3): an
+/// SGPR takes S0 of lane FindFirst1fromLSB(exec), lane 0 when exec is zero, whatever exec
+/// says of that lane. A scalar or constant S0 is the value itself. Straight code (exec is every
+/// live thread): in compute with a known wave size of whole waves, the wave's first thread
+/// through the lane exchange (exact); elsewhere WaveReadLaneFirst. Tree mode (`active` is this
+/// thread's exec bit): every thread takes part, a ballot of the bits picks the lane, so the
+/// SGPR reaches inactive threads too, as on the console.
+/// inferred: outside known-size compute the PC wave may be smaller than the console's, so the
+/// lane is the first of the PC wave: exact for a wave-uniform value and for the one-value-at-a-
+/// time loops the instruction is used in; a different value for a non-uniform one in waves
+/// over the PC wave's size. ponytail: helper pixels, which the console's exec holds, take no
+/// part in HLSL's wave operations.
+fn readfirstlane(c: &mut Ctx, i: &Inst, active: Option<&str>) -> Result<(), String> {
+    let name = "v_readfirstlane_b32";
+    if i.ext != Ext::None {
+        return refuse(format!("{name} with {:?}", i.ext));
+    }
+    let (d, s0) = match i.enc {
+        Enc::Vop1 => (i.f(24, 17), i.f(8, 0)),
+        Enc::Vop3 if i.f(15, 8) == 0 && i.f(63, 59) == 0 => (i.f(7, 0), i.f(40, 32)),
+        _ => return refuse(format!("{name} with modifiers")),
+    };
+    if d > 105 {
+        return refuse(format!("{name} into s{d} (a special register)"));
+    }
+    let v = c.src(s0, i.lit)?;
+    let e = if s0 < 256 {
+        v
+    } else if let Some(a) = active {
+        writeln!(c.body, "    {{ uint4 b_ = WaveActiveBallot({a}); uint l_ = b_.x != 0u ? firstbitlow(b_.x) : b_.y != 0u ? 32u + firstbitlow(b_.y) : b_.z != 0u ? 64u + firstbitlow(b_.z) : b_.w != 0u ? 96u + firstbitlow(b_.w) : WaveReadLaneFirst(WaveGetLaneIndex()); rfl_ = WaveReadLaneAt({v}, l_); }}").unwrap();
+        if !c.pre.contains("uint rfl_") {
+            writeln!(c.pre, "    uint rfl_ = 0u;").unwrap();
+        }
+        "rfl_".to_string()
+    } else if c.wave != 0 && c.group != 0 && c.group % c.wave == 0 && c.cond.is_empty() && c.depth == 0 {
+        let wv = c.wave;
+        exchange(c, name, &v, wv)?;
+        format!("lane_x[gi & ~{}u]", wv - 1)
+    } else {
+        format!("WaveReadLaneFirst({v})")
+    };
+    clobber(c, d)?;
+    c.written_s.insert(d);
+    c.max_s = c.max_s.max(d);
+    writeln!(c.body, "    s{d} = {e};").unwrap();
     Ok(())
 }
 
@@ -1963,7 +2033,8 @@ pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
             }
             match lift_mode(key, p, env, true) {
                 Ok(l) => Ok(l),
-                Err(t) if t.starts_with("structure: ") || t.starts_with("STRUCTURE-NONE") => Err(e),
+                // LIFT_TREE_WHY=1: say why the tree walk did not take it (a work sheet).
+                Err(t) if t.starts_with("structure: ") || t.starts_with("STRUCTURE-NONE") => Err(if std::env::var_os("LIFT_TREE_WHY").is_some() { format!("{e} [tree: {}]", t.lines().next().unwrap_or("")) } else { e }),
                 Err(t) => Err(t),
             }
         }
@@ -2786,6 +2857,15 @@ fn tinst(c: &mut Ctx, code: &[Inst], k: usize, act: crate::structure::Act, stage
             _ if ops::branch(i).is_some() => Ok(()),
             _ => refuse(name.to_string()),
         };
+    }
+    // A wave-level read: every thread takes part, with its own exec bit.
+    if name == "v_readfirstlane_b32" {
+        let a = match act {
+            Act::Off => "false",
+            Act::On => "true",
+            Act::Run => "act_",
+        };
+        return readfirstlane(c, i, Some(a));
     }
     if sim::vector(i) {
         if act == Act::Off {
