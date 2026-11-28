@@ -665,6 +665,8 @@ struct Pre {
     engine: OnceLock<(ID3D12RootSignature, Arc<engine::Layout>)>,
     /// Lists in engine runs: the title's root arguments, kept for the draws (engine.rs).
     eng: Mutex<engine::ListState>,
+    /// The same for compute.
+    ceng: Mutex<engine::ListState>,
     /// Lists (diag): the game handle of each graphics root table bound (roots 0..8).
     tables: [AtomicU64; 8],
     /// Pipelines (diag): draws whose bound views were logged (the first three).
@@ -2831,6 +2833,9 @@ unsafe extern "system" fn dev_create_compute(this: *mut c_void, desc: *const D3D
         }
     };
     pre(o as *mut c_void).number.store(programs::last_number(), Relaxed);
+    if let Some(e) = programs::take_engine() {
+        let _ = pre(o as *mut c_void).engine.set(e);
+    }
     unsafe { *out = o as *mut c_void };
     S_OK
 }
@@ -3847,6 +3852,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
         t.store(0, Relaxed);
     }
     p.eng.lock().unwrap().reset();
+    p.ceng.lock().unwrap().reset();
     // Pages of a recording that was not submitted: not on the card, back to the pool.
     for (_, s) in std::mem::take(&mut *p.stamp_pages.lock().unwrap()) {
         s.put();
@@ -3973,7 +3979,7 @@ fn label(list: *mut c_void, compute: bool) {
 /// Before a draw: the converted vertex programs' constants (draw.rs), when the signature has them.
 fn draw_constants(list: *mut c_void, s2: u32, v0_bias: u32) {
     if engine::on() {
-        return engine_draw(list);
+        return engine_apply(list, false);
     }
     let Some(i) = root_info(pre(list).graphics_root.load(Relaxed)).and_then(|r| r.draw) else { return };
     let at = draw::constants(list, &mut pre(list).draw.lock().unwrap(), s2, v0_bias);
@@ -3988,25 +3994,30 @@ fn draw_constants(list: *mut c_void, s2: u32, v0_bias: u32) {
 static ENGINE_NO_LAYOUT: host::Counter = host::Counter::new("gfx: engine-run draws with a pipeline not made from engine programs (its root arguments not set)");
 static ENGINE_ROOT_CBVS_OFF256: host::Counter = host::Counter::new("gfx: engine root constant buffers off the 256-byte line (not set)");
 
-/// An engine run's draw: the pipeline's engine root signature, user data, slot table and root
-/// views on the PC list, from the title's root arguments kept for the list.
-fn engine_draw(list: *mut c_void) {
+/// An engine run's draw or dispatch: the pipeline's engine root signature, user data, slot table
+/// and root views on the PC list, from the title's root arguments kept for the list.
+fn engine_apply(list: *mut c_void, compute: bool) {
     let p = pre(list).pipeline.load(Relaxed);
     let Some((root, layout)) = (!p.is_null()).then(|| pre(p).engine.get()).flatten() else {
         ENGINE_NO_LAYOUT.hit();
         return;
     };
-    let a = engine::before_draw(&mut pre(list).eng.lock().unwrap(), root, layout);
+    let a = engine::before_draw(&mut if compute { &pre(list).ceng } else { &pre(list).eng }.lock().unwrap(), root, layout);
     unsafe {
         let (v, r) = pc::<List>(list);
+        let (sig, consts, cbv, srv, uav) = if compute {
+            (v.SetComputeRootSignature, v.SetComputeRoot32BitConstants, v.SetComputeRootConstantBufferView, v.SetComputeRootShaderResourceView, v.SetComputeRootUnorderedAccessView)
+        } else {
+            (v.SetGraphicsRootSignature, v.SetGraphicsRoot32BitConstants, v.SetGraphicsRootConstantBufferView, v.SetGraphicsRootShaderResourceView, v.SetGraphicsRootUnorderedAccessView)
+        };
         if let Some(root) = &a.root {
-            (v.SetGraphicsRootSignature)(r, root.as_raw());
+            sig(r, root.as_raw());
         }
         for (i, vals) in &a.user {
-            (v.SetGraphicsRoot32BitConstants)(r, *i, vals.len() as u32, vals.as_ptr() as *const c_void, 0);
+            consts(r, *i, vals.len() as u32, vals.as_ptr() as *const c_void, 0);
         }
         if let Some((i, va)) = a.slots {
-            (v.SetGraphicsRootShaderResourceView)(r, i, va);
+            srv(r, i, va);
         }
         for &(i, kind, addr) in &a.views {
             let gpu = root_view_address(addr, if kind == 2 { mem::Access::Write } else { mem::Access::Read });
@@ -4014,9 +4025,9 @@ fn engine_draw(list: *mut c_void) {
                 0 if gpu % 256 != 0 => {
                     off_256("an engine root constant buffer", addr, gpu, &ENGINE_ROOT_CBVS_OFF256);
                 }
-                0 => (v.SetGraphicsRootConstantBufferView)(r, i, gpu),
-                1 => (v.SetGraphicsRootShaderResourceView)(r, i, gpu),
-                _ => (v.SetGraphicsRootUnorderedAccessView)(r, i, gpu),
+                0 => cbv(r, i, gpu),
+                1 => srv(r, i, gpu),
+                _ => uav(r, i, gpu),
             }
         }
     }
@@ -4133,6 +4144,9 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
         return;
     }
     label(this, true);
+    if engine::on() {
+        engine_apply(this, true);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.Dispatch)(r, x, y, z)
@@ -4164,7 +4178,7 @@ unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, 
     bound_views(this);
     label(this, false);
     if engine::on() {
-        engine_draw(this);
+        engine_apply(this, false);
     }
     unsafe {
         let (v, r) = pc::<ID3D12GraphicsCommandList6>(this);
@@ -4197,6 +4211,9 @@ unsafe extern "system" fn list_begin_query(this: *mut c_void, heap: *mut c_void,
 /// List slots 37/38: one root constant; the game's parameters keep their indices (roots.rs).
 unsafe extern "system" fn list_compute_constant(this: *mut c_void, i: u32, value: u32, off: u32) {
     let _ours = crate::ours();
+    if engine::on() {
+        return pre(this).ceng.lock().unwrap().constants(i, 1, &value, off);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetComputeRoot32BitConstant)(r, i, value, off)
@@ -4204,6 +4221,9 @@ unsafe extern "system" fn list_compute_constant(this: *mut c_void, i: u32, value
 }
 unsafe extern "system" fn list_graphics_constant(this: *mut c_void, i: u32, value: u32, off: u32) {
     let _ours = crate::ours();
+    if engine::on() {
+        return pre(this).eng.lock().unwrap().constants(i, 1, &value, off);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetGraphicsRoot32BitConstant)(r, i, value, off)
@@ -4339,9 +4359,8 @@ unsafe extern "system" fn list_resolve_query(this: *mut c_void, heap: *mut c_voi
 /// game's parameters keep their indices (gfx's own come after them, roots.rs).
 unsafe extern "system" fn list_compute_constants(this: *mut c_void, i: u32, n: u32, src: *const c_void, off: u32) {
     let _ours = crate::ours();
-    // ponytail: engine runs make no compute pipelines yet, so their root arguments go nowhere.
     if engine::on() {
-        return;
+        return pre(this).ceng.lock().unwrap().constants(i, n, src as *const u32, off);
     }
     unsafe {
         let (v, r) = pc::<List>(this);
@@ -4876,9 +4895,8 @@ fn table_start(s: *mut c_void, root: u32, h: u64) -> Option<(u32, u32, u32)> {
 /// whenever the list's packet buffer is full, which ours always is.
 unsafe extern "system" fn list_compute_table(this: *mut c_void, root: u32, h: u64) {
     let _ours = crate::ours();
-    // ponytail: engine runs make no compute pipelines yet, so their root arguments go nowhere.
     if engine::on() {
-        return;
+        return pre(this).ceng.lock().unwrap().table(root, h);
     }
     unsafe {
         let (v, r) = pc::<List>(this);
@@ -4924,9 +4942,8 @@ fn root_view_address(addr: u64, access: mem::Access) -> u64 {
 /// address): the game's address made the card address of its home (the ring place first).
 unsafe extern "system" fn list_compute_root_srv(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
-    // ponytail: engine runs make no compute pipelines yet, so their root arguments go nowhere.
     if engine::on() {
-        return;
+        return pre(this).ceng.lock().unwrap().view(root, addr);
     }
     unsafe {
         let (v, r) = pc::<List>(this);
@@ -4945,9 +4962,8 @@ unsafe extern "system" fn list_graphics_root_srv(this: *mut c_void, root: u32, a
 }
 unsafe extern "system" fn list_compute_root_uav(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
-    // ponytail: engine runs make no compute pipelines yet, so their root arguments go nowhere.
     if engine::on() {
-        return;
+        return pre(this).ceng.lock().unwrap().view(root, addr);
     }
     unsafe {
         let (v, r) = pc::<List>(this);
@@ -4967,9 +4983,8 @@ unsafe extern "system" fn list_graphics_root_uav(this: *mut c_void, root: u32, a
 /// Slots 41/42, SetCompute/GraphicsRootConstantBufferView(root, address): raw root SRVs (roots.rs).
 unsafe extern "system" fn list_compute_root_cbv(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
-    // ponytail: engine runs make no compute pipelines yet, so their root arguments go nowhere.
     if engine::on() {
-        return;
+        return pre(this).ceng.lock().unwrap().view(root, addr);
     }
     let gpu = root_view_address(addr, mem::Access::Read);
     unsafe {

@@ -314,6 +314,23 @@ pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'stati
     Ok((root, layout))
 }
 
+static ENGINE_COMPUTE: host::Counter = host::Counter::new("gfx: compute pipelines made from engine programs (VICTORY_SHADERS=engine)");
+
+/// A compute pipeline's engine program: its root signature, layout and DXIL.
+pub(crate) fn compute(dev: &ID3D12Device, cs: &[u8]) -> Result<(ID3D12RootSignature, Arc<Layout>, Arc<[u8]>), String> {
+    let Some(p) = program(cs) else {
+        ENGINE_MISSING.hit();
+        return Err("CS: no engine program".into());
+    };
+    if p.bind.stage != "Cs" {
+        MESH_FORM.hit();
+        return Err(format!("CS: an engine program in {} form", p.bind.stage));
+    }
+    let (root, layout) = root_signature(dev, &[(D3D12_SHADER_VISIBILITY_ALL, &*p.bind)])?;
+    ENGINE_COMPUTE.hit();
+    Ok((root, layout, p.dxil.clone()))
+}
+
 /// The engine cache's rect geometry program for a vertex program (its rectgs.tsv by digest).
 pub(crate) fn rect_gs(vs: &[u8]) -> Option<Arc<[u8]>> {
     static M: OnceLock<HashMap<String, String>> = OnceLock::new();
