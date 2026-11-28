@@ -2350,6 +2350,19 @@ struct Part {
     card: bool,
 }
 
+/// A buffer's parts from the homes over its bytes, in order; None where a byte has no home.
+fn home_parts(va: u64, len: u64) -> Option<Vec<Part>> {
+    let mut ps = Vec::new();
+    let mut at = 0;
+    while at < len {
+        let h = mem::home(va + at).filter(|h| h.contiguous > 0)?;
+        let n = h.contiguous.min(len - at);
+        ps.push(Part { offset: at, len: n, res: h.resource, res_off: h.offset, card: false });
+        at += n;
+    }
+    Some(ps)
+}
+
 static SPLIT: host::Counter = host::Counter::new("gfx: game resources made as several real ones (one per home)");
 
 /// The real resources behind a game buffer over several of `mem`'s parts (lane B's spans): the
@@ -3288,6 +3301,14 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             Some(h) if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && h.contiguous >= d.Width => {
                 real = h.resource.clone().into_raw();
                 parts = Some(vec![Part { offset: 0, len: d.Width, res: h.resource, res_off: h.offset, card: false }]);
+                S_OK
+            }
+            // A buffer over several homes (one ends inside it, the next begins there): one part
+            // per home, as for a buffer over several of mem's parts.
+            Some(_) if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && let Some(ps) = home_parts(va, d.Width) => {
+                SPLIT.hit();
+                real = ps[0].res.clone().into_raw();
+                parts = Some(ps);
                 S_OK
             }
             h => {

@@ -23,6 +23,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 static ENGINE_PIPELINES: host::Counter = host::Counter::new("gfx: pipelines made from engine programs (VICTORY_SHADERS=engine)");
 static ENGINE_MISSING: host::Counter = host::Counter::new("gfx: pipelines skipped: a stage with no engine program");
+static MESH_FORM: host::Counter = host::Counter::new("gfx: pipelines skipped: an engine program in mesh form (mesh pipelines not made yet)");
 static OVERRIDES_USED: host::Counter = host::Counter::new("gfx: engine programs taken from the override folder");
 
 /// `VICTORY_SHADERS=engine`.
@@ -274,6 +275,13 @@ pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'stati
             ENGINE_MISSING.hit();
             return Err(format!("{stage}: no engine program"));
         };
+        // ponytail: a program in mesh form (the console's NGG vertex programs, translated as
+        // mesh shaders) needs a mesh pipeline and its draws as DispatchMesh: not made yet,
+        // the pipeline is skipped by name.
+        if p.bind.stage != "Vs" && p.bind.stage != "Ps" {
+            MESH_FORM.hit();
+            return Err(format!("{stage}: an engine program in {} form (mesh pipelines not made yet)", p.bind.stage));
+        }
         progs.push((off, stage, p));
     }
     // The stage by its subobject number at its place (the console's: a mesh pipeline puts its
