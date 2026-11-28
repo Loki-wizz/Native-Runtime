@@ -2235,6 +2235,28 @@ fn world(timing: bool) {
     assert!(l.slots.is_some() && l.remainders.is_some() && l.slots != l.remainders && l.views.is_empty());
     assert!(views::remainders_va().is_some());
 
+    // Lane G's USER_ROOT_LIMIT (Other(272)): the bytes behind each root view to the end of its
+    // home. A view 256 bytes into the 4096-byte arguments home has 3840; one 2 bytes off the
+    // 4-byte line is bound at the line below with 2 more; under 16 bytes, no home, or a view the
+    // title never bound: the sink buffer and 0.
+    let bind = engine::parse(concat!(
+        "stage\tCs\nuser_dwords\t5\n",
+        "user\t0\t3\tOther(272)\t0\nuser\t1\t5\tOther(272)\t0\nuser\t2\t6\tOther(272)\t0\nuser\t3\t7\tOther(272)\t0\nuser\t4\t8\tOther(272)\t0\n",
+        "root_srv\t3\nroot_srv\t5\nroot_uav\t6\nroot_srv\t7\nroot_srv\t8\n",
+    )).unwrap();
+    let (rs, l) = engine::root_signature(&dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind)]).unwrap();
+    let mut st = engine::ListState::default();
+    st.view(3, args_va as u64 + 0x100);
+    st.view(5, args_va as u64 + 4090);
+    st.view(7, 0x5300_0000_0000);
+    st.view(8, args_va as u64 + 0x102);
+    let a = engine::before_draw(&mut st, &rs, &l);
+    assert_eq!(a.user[0].1, vec![3840, 0, 0, 0, 3840]);
+    let args_gpu = unsafe { real_resource(args).unwrap().GetGPUVirtualAddress() };
+    // The root signature's order: the SRVs (3, 5, 7, 8), then the UAV (6).
+    let gpus: Vec<u64> = a.views.iter().map(|v| v.4).collect();
+    assert_eq!(gpus, vec![args_gpu + 0x100, sink_va(), sink_va(), args_gpu + 0x100, sink_va()]);
+
     // a3: the frame's work reaches the totals at a present (other tests add too: at least ours).
     tallies_to_meter();
     for (k, least) in [(DISPATCH, 4), (INDIRECT, 5)] {

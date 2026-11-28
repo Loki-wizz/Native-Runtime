@@ -5200,8 +5200,7 @@ fn engine_apply(list: *mut c_void, compute: bool) {
         if let Some((i, va)) = a.remainders {
             srv(r, i, va);
         }
-        for &(i, kind, addr) in &a.views {
-            let gpu = root_view_address(addr, if kind == 2 { mem::Access::Write } else { mem::Access::Read });
+        for &(_, i, kind, addr, gpu, _) in &a.views {
             match kind {
                 0 if gpu % 256 != 0 => {
                     off_256("an engine root constant buffer", addr, gpu, &ENGINE_ROOT_CBVS_OFF256);
@@ -6461,27 +6460,38 @@ fn root_view_address(addr: u64, access: mem::Access) -> u64 {
     if addr == 0 {
         return 0;
     }
+    root_view(addr, access).0
+}
+
+static ROOT_VIEWS_SHORT: host::Counter = host::Counter::new("gfx: root views with under 16 bytes behind them (bound to the sink buffer, limit 0)");
+
+/// A root view's card address and the bytes behind it to the end of its home, saturated to
+/// u32::MAX (lane G's USER_ROOT_LIMIT: no access of the program leaves them). No home, a
+/// texture's home or under 16 bytes: the sink buffer and 0 (every read gives 0, no write lands).
+pub(crate) fn root_view(addr: u64, access: mem::Access) -> (u64, u32) {
     let _part = part(202, "part root view address (mem::gpu_at)");
-    let Some((gpu, _)) = mem::gpu_at(addr, access, 0) else {
+    let Some((gpu, bytes)) = mem::gpu_at(addr, access, 0).filter(|&(gpu, _)| gpu != 0) else {
         if host::go_on("gfx: a root view at an address with no home (bound to the sink buffer)") {
             host::log!("gfx: root view at {addr:#x} has no home");
         }
-        return sink_va();
+        return (sink_va(), 0);
     };
-    if gpu % 4 != 0 {
-        if host::go_on("gfx: a root view off the 4-byte line (bound at the line below)") {
-            host::log!("gfx: root view at {addr:#x}, card address {gpu:#x}");
-        }
-        return gpu & !3;
+    let bytes = bytes + gpu % 4;
+    if gpu % 4 != 0 && host::go_on("gfx: a root view off the 4-byte line (bound at the line below)") {
+        host::log!("gfx: root view at {addr:#x}, card address {gpu:#x}");
     }
-    gpu
+    if bytes < 16 {
+        ROOT_VIEWS_SHORT.hit();
+        return (sink_va(), 0);
+    }
+    (gpu & !3, bytes.min(u32::MAX as u64) as u32)
 }
 
 /// What a root view, index or vertex buffer with no home is bound to: a zeroed card buffer of
 /// `SINK` bytes the card may read and write (0: none could be made).
 // ponytail: one 4 MiB buffer; a game view larger than it reads past it (none seen).
 const SINK: u64 = 4 << 20;
-fn sink_va() -> u64 {
+pub(crate) fn sink_va() -> u64 {
     static S: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
     S.get_or_init(|| {
         let dev = device()?;

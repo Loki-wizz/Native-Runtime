@@ -107,6 +107,9 @@ pub(crate) enum UserKind {
     /// Lane D's USER_DISPATCH_THREADS (0x10f): `in_param` 0..2 the thread counts of a DispatchX
     /// in threads (X-699), u32::MAX for any other dispatch (all run).
     DispatchThreads,
+    /// Lane G's USER_ROOT_LIMIT (0x110): the bytes behind the root view at title root parameter
+    /// `param`, to the end of its home (0: none; the view is then the sink buffer).
+    RootLimit,
 }
 
 /// A program's `.bind`.
@@ -159,6 +162,7 @@ pub(crate) fn parse(text: &str) -> Result<Bind, String> {
                     Some("Other(270)") => UserKind::Fp16Targets,
                     Some("Other(271)") => UserKind::DispatchThreads,
                     Some("Other(256)") => UserKind::MemoryBase,
+                    Some("Other(272)") => UserKind::RootLimit,
                     other => return Err(format!("user data of kind {other:?}")),
                 };
                 b.user.push(User { dword: n(1)?, param: n(2)? as u8, kind, in_param: n(4)? });
@@ -982,7 +986,7 @@ impl ListState {
 }
 
 static MEMORY_UNMADE: host::Counter = host::Counter::new("gfx: title-memory binds with no directory (it could not be made: the program reads zeros)");
-static VIEWS_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a root view the title had not bound (left unset: the program reads nothing there)");
+static VIEWS_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a root view the title had not bound (the sink buffer, limit 0: the program reads 0 there)");
 static RT_TABLE_UNSET: host::Counter = host::Counter::new("gfx: engine draws that trace with no ray-tracing registry yet (t249 left unset)");
 static TABLES_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a user-data table the title had not bound (0 given)");
 static SAMPLER_TABLES: host::Counter = host::Counter::new("gfx: engine user-data sampler tables");
@@ -1000,12 +1004,13 @@ fn table_value(h: u64) -> u32 {
 
 /// What a draw of an engine pipeline puts on the PC list (the caller makes the calls): its root
 /// signature when it is not there yet, each stage's user data, the slot table, the root views
-/// (our parameter, kind 0 CBV 1 SRV 2 UAV, the title's address).
+/// (title parameter, our parameter, kind 0 CBV 1 SRV 2 UAV, the title's address, its card address,
+/// the bytes behind it).
 pub(crate) struct Apply {
     pub root: Option<ID3D12RootSignature>,
     pub user: Vec<(u32, Vec<u32>)>,
     pub slots: Option<(u32, u64)>,
-    pub views: Vec<(u32, u8, u64)>,
+    pub views: Vec<(u8, u32, u8, u64, u64, u32)>,
     /// Title memory: (directory parameter, its address, faults parameter, its address).
     pub memory: Option<(u32, u64, u32, u64)>,
     /// Native ray tracing's registry: (parameter, its address).
@@ -1023,6 +1028,23 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
         st.root = root.as_raw() as usize;
         root.clone()
     });
+    // The root views first: their card addresses and the bytes behind each (RootLimit). One the
+    // title had not bound is the sink buffer with 0 bytes (a program's read there gives 0).
+    // (title parameter, our parameter, kind, title address, card address, bytes behind it)
+    let views: Vec<(u8, u32, u8, u64, u64, u32)> = layout.views.iter().map(|&(gp, kind, i)| {
+        let access = if kind == 2 { mem::Access::Write } else { mem::Access::Read };
+        match get(&st.views, gp as u32).filter(|&a| a != 0) {
+            Some(a) => {
+                let (gpu, limit) = crate::root_view(a, access);
+                (gp, i, kind, a, gpu, limit)
+            }
+            None => {
+                VIEWS_UNSET.hit();
+                (gp, i, kind, 0, crate::sink_va(), 0)
+            }
+        }
+    }).collect();
+    let limit_of = |param: u8| views.iter().find(|v| v.0 == param).map_or(0, |v| v.5);
     let mut bufs = std::mem::take(&mut st.user_buf);
     bufs.resize_with(layout.user.len(), Default::default);
     let mut user = bufs;
@@ -1042,6 +1064,7 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
                 UserKind::QuadMask { high } => if high { (st.quad_mask >> 32) as u32 } else { st.quad_mask as u32 },
                 UserKind::Fp16Targets => st.fp16,
                 UserKind::DispatchThreads => st.threads.get(u.in_param as usize).copied().unwrap_or(u32::MAX),
+                UserKind::RootLimit => limit_of(u.param),
                 UserKind::MemoryBase => match u.in_param {
                     0 => crate::memdir::BASE,
                     1 => st.memory.map_or(0, |m| m.2),
@@ -1057,13 +1080,6 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
             }
         }
     }
-    let views = layout.views.iter().filter_map(|&(gp, kind, i)| match get(&st.views, gp as u32) {
-        Some(a) => Some((i, kind, a)),
-        None => {
-            VIEWS_UNSET.hit();
-            None
-        }
-    }).collect();
     let memory = layout.memory.zip(st.memory).map(|((dp, fp), (dv, fv, _))| (dp, dv, fp, fv));
     let rt = layout.rt.and_then(|i| match crate::memdir::rt_table() {
         0 => {
