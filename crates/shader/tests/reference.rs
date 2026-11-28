@@ -818,7 +818,7 @@ fn resources_with(l: &shader::lift::Lifted, p: &shader::store::Program, env: &sh
     }
     // User tables: one 4 KiB table each, zero (unbound) except the buffer descriptors.
     let spaces: Vec<u32> = rs.params.iter().filter_map(|x| if let Param::Table { space, .. } = x { Some(*space) } else { None }).collect();
-    let mut tables = vec![vec![0u8; 4096]; spaces.len()];
+    let mut tables = vec![vec![0u8; 1 << 16]; spaces.len()];
     // Heap view (k, i) is range i of the k-th table that holds views (lane C's order).
     let view_tables: Vec<usize> = rs.params.iter().filter_map(|x| if let Param::Table { ranges, .. } = x { Some(ranges) } else { None }).enumerate().filter(|(_, r)| !r.iter().all(|x| x.0 == shader::rootsig::Range::Sampler)).map(|(t, _)| t).collect();
     let tables_ranges: Vec<&Vec<(shader::rootsig::Range, u32)>> = rs.params.iter().filter_map(|x| if let Param::Table { ranges, .. } = x { Some(ranges) } else { None }).collect();
