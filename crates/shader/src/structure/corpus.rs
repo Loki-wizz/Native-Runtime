@@ -193,7 +193,7 @@ fn trees_match_the_wave() {
                     eprintln!("slow: {key} {:.0} s", t0.elapsed().as_secs_f64());
                 }
                 let waves = r.as_ref().map(|(t, _)| count_wave(&t.body)).unwrap_or(0);
-                results.lock().unwrap().push((key.clone(), prog.stage, format!("{:?}", f.wave), r.map(|(_, n)| n), waves));
+                results.lock().unwrap().push((key.clone(), prog.stage, format!("{:?}", f.wave), r.map(|(t, _)| t.caps), waves));
                 if k % 200 == 0 {
                     eprintln!("{k} of {}", ps.len());
                 }
@@ -205,20 +205,20 @@ fn trees_match_the_wave() {
     rs.sort_by(|a, b| a.0.cmp(&b.0));
     let mut why: BTreeMap<String, (usize, String)> = BTreeMap::new();
     let (mut ok, mut ok_wave) = (0, 0);
-    let mut tsv = String::from("key\tstage\twave\tverdict\twave_tests\treason\n");
+    let mut tsv = String::from("key\tstage\twave\tverdict\twave_tests\tseeds_compared\tseeds_capped\trun_instructions\tall_run\tskip_searches_cut\treason\n");
     for (key, stage, wave, r, waves) in &rs {
         match r {
-            Ok(_) => {
+            Ok(c) => {
                 ok += 1;
                 if *waves > 0 {
                     ok_wave += 1;
                 }
-                tsv.push_str(&format!("{key}\t{stage}\t{wave}\tstructured\t{waves}\t\n"));
+                tsv.push_str(&format!("{key}\t{stage}\t{wave}\tstructured\t{waves}\t{}\t{}\t{}\t{}\t{}\t\n", c.seeds_compared, c.seeds_capped, c.run_instructions, c.all_run, c.skip_searches_cut));
             }
             Err(e) => {
                 let class = e.split(':').next().unwrap().to_string();
                 let class = if class.starts_with("seed") { format!("mismatch: {}", e.split(": ").nth(1).map(|x| x.split(" is").next().unwrap().replace(|c: char| c.is_ascii_digit(), "#")).unwrap_or(class)) } else { e.split(" (at").next().unwrap().to_string() };
-                tsv.push_str(&format!("{key}\t{stage}\t{wave}\trefused\t\t{e}\n"));
+                tsv.push_str(&format!("{key}\t{stage}\t{wave}\trefused\t\t\t\t\t\t\t{e}\n"));
                 let en = why.entry(class).or_insert((0, String::new()));
                 en.0 += 1;
                 if en.1.is_empty() {

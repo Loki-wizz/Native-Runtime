@@ -669,10 +669,7 @@ fn lift(out: &str) -> Result<(), String> {
     for l in std::fs::read_to_string(dir.join("index.tsv")).map_err(|e| e.to_string())?.lines().skip(1) {
         let f: Vec<&str> = l.split('\t').collect();
         let Ok(d) = std::fs::read(dir.join("containers").join(format!("{}.dxbc", f[6]))) else { continue };
-        let rootsig = shader::container::chunk(&d, b"PRIV").and_then(|c| shader::rootsig::decode(c, tag).ok());
-        let psv_inputs = shader::container::chunk(&d, b"PSV0").and_then(|c| shader::sig::psv(c).ok()).map(|p| p.inputs);
-        let numthreads = shader::container::chunk(&d, b"PSV0").and_then(shader::sig::psv_numthreads);
-        envs.insert(f[0].to_string(), shader::lift::Env { rootsig, psv_inputs, numthreads });
+        envs.insert(f[0].to_string(), shader::lift::Env::from_container(&d, tag));
         hash_of.insert(f[0].to_string(), f[6].to_string());
     }
     let no_env = shader::lift::Env::default();
@@ -694,6 +691,7 @@ fn lift(out: &str) -> Result<(), String> {
                     let Some((key, p)) = progs.get(k) else { break };
                     let env = envs.get(key.as_str()).unwrap_or(&no_env);
                     let trace = std::env::var_os("LIFT_TRACE").is_some();
+                    let t0 = std::time::Instant::now();
                     if trace {
                         eprintln!("start {key}");
                     }
@@ -712,13 +710,14 @@ fn lift(out: &str) -> Result<(), String> {
                         Ok(signed)
                     });
                     if trace {
-                        eprintln!("end {key}");
+                        eprintln!("end {key} {} {}", t0.elapsed().as_millis(), match &r { Ok(_) => "ok".to_string(), Err(e) => e.chars().take(60).collect() });
                     }
                     results.lock().unwrap().push((k, r));
                 }
             });
         }
     });
+    shader::lift::save_structure_cache();
     let mut results = results.into_inner().unwrap();
     results.sort_by_key(|r| r.0);
     if only.is_some() {

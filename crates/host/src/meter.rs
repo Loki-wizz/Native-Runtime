@@ -307,6 +307,17 @@ pub(crate) fn scorecard() {
         named.iter().map(|(k, v, lo)| format!("- {v} {k}{}", if *lo { " (left out)" } else { "" })).collect::<Vec<_>>().join("\n"),
         gauges.iter().map(|(k, v, m)| format!("- {k}: {} ({})", num(*v), num(*m))).collect::<Vec<_>>().join("\n"),
         counts.iter().map(|(k, v)| format!("- {v} {k}")).collect::<Vec<_>>().join("\n"));
+    let md = if crate::listen::on() {
+        let (j, r, u) = crate::listen::totals();
+        md.replacen("
+
+## Named counts", &format!("
+| Listened calls judged / rejected / unjudged | {j} / {r} / {u} |
+
+## Named counts"), 1)
+    } else {
+        md
+    };
     let dir = crate::paths::logs_dir();
     let _ = std::fs::create_dir_all(&dir);
     for (ext, text) in [("score.json", json), ("score.md", md)] {

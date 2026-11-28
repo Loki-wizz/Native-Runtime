@@ -18,6 +18,8 @@ struct Live {
     /// Range ids by (address, length, a texture's): a range is one bound span or one texture
     /// level's (or tail's) bytes.
     ids: HashMap<(u64, u64, bool), u64>,
+    /// The last id given (ids are never given twice: the table shrinks).
+    next_id: u64,
 }
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
@@ -29,7 +31,21 @@ static ARRIVED_OUTSIDE: host::Counter = host::Counter::new("stream: bytes arrive
 
 /// Tells mem the pool's figures for the loader's budget word: system pages held, and bytes
 /// stream has copied to the card.
+/// Ranges of dropped textures leave the pool and the id table.
+fn forget(l: &mut Live) {
+    let Some(c) = l.card.as_mut() else { return };
+    let gone: std::collections::HashSet<u64> = c.take_forgotten().into_iter().collect();
+    if gone.is_empty() {
+        return;
+    }
+    for &id in &gone {
+        l.pool.forget(id);
+    }
+    l.ids.retain(|_, id| !gone.contains(id) || c.has_range(*id));
+}
+
 fn report(l: &mut Live) {
+    forget(l);
     if let Some(c) = l.card.as_mut() {
         for (range, gpu, len, ticket) in c.take_queued() {
             crate::dstorage::on_worker(Box::new(move || convert(range, gpu, len, ticket)));
@@ -68,7 +84,7 @@ fn live(g: &mut Option<Live>) -> Option<&mut Live> {
         let w = mem::pool_windows()?;
         host::log!("stream: pool windows: processor {:#x}, GPU {:#x}, {} GiB each, {} pages", w.cpu, w.gpu, w.window >> 30, w.pages);
         gfx::on_gpu_use(w.gpu as u64, (w.gpu + w.window) as u64, on_gpu_use);
-        *g = Some(Live { pool: Pool::new(w.gpu as u64, w.window as u64, w.pages), cpu: w.cpu as u64, gpu: w.gpu as u64, window: w.window as u64, card: None, ids: HashMap::new() });
+        *g = Some(Live { pool: Pool::new(w.gpu as u64, w.window as u64, w.pages), cpu: w.cpu as u64, gpu: w.gpu as u64, window: w.window as u64, card: None, ids: HashMap::new(), next_id: 0 });
     }
     let l = g.as_mut()?;
     if let Some(c) = l.card.as_mut() {
@@ -112,8 +128,11 @@ fn on_gpu_use(u: gfx::GpuUse) {
         gfx::GpuUse::Buffer { va, len } => {
             let mut g = LIVE.lock().unwrap();
             let Some(l) = live(&mut g) else { return };
-            let n = l.ids.len() as u64;
-            let id = *l.ids.entry((va, len, false)).or_insert(n);
+            let next = &mut l.next_id;
+            let id = *l.ids.entry((va, len, false)).or_insert_with(|| {
+                *next += 1;
+                *next
+            });
             match l.card.as_mut() {
                 Some(c) => l.pool.describe(id, va, len, &at, c),
                 None => l.pool.describe(id, va, len, &at, &mut NoCard),
@@ -134,11 +153,17 @@ fn on_gpu_use(u: gfx::GpuUse) {
                 report(l);
                 return;
             }
-            let ids = &mut l.ids;
+            let (ids, next) = (&mut l.ids, &mut l.next_id);
             let ranges = c.texture(va, &desc, &mut |gpu, len| {
-                let n = ids.len() as u64;
-                *ids.entry((gpu, len, true)).or_insert(n)
+                *ids.entry((gpu, len, true)).or_insert_with(|| {
+                    *next += 1;
+                    *next
+                })
             });
+            // A replaced texture's ranges go before the new ones are described (an id the new
+            // texture took again is described afresh).
+            forget(l);
+            let Some(c) = l.card.as_mut() else { return };
             for (gpu, len, id) in ranges {
                 l.pool.describe(id, gpu, len, &at, c);
             }
