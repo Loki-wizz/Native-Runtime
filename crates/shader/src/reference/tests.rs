@@ -700,3 +700,18 @@ fn a_filtered_3d_sample_weights_eight_texels_and_is_marked_filtered() {
     assert_eq!((f32::from_bits(d.wave.v[10][0]), f32::from_bits(d.wave.v[10][1])), (5.5, 7.25));
     assert_eq!(d.wave.filtered[10] & 3, 3);
 }
+
+#[test]
+fn sixteen_bit_mads_refuse_clamp_and_inline_float_sources() {
+    let mut w = Wave::new(32);
+    w.set_mask(EXEC, 1);
+    let mut c = vop3("v_mad_u32_u16", 3, [V + 1, V + 2, V + 4]);
+    c[0] |= 1 << 15; // CLMP
+    let words = [c[0], c[1], isa::S_CODE_END];
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    assert!(run(&code, w.clone(), &Memory::default(), 10).is_err(), "clamp");
+    let f = vop3("v_mad_u32_u16", 3, [242, V + 2, V + 4]); // 1.0 as S0
+    let words = [f[0], f[1], isa::S_CODE_END];
+    let code = isa::decode(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    assert!(run(&code, w, &Memory::default(), 10).err().unwrap().contains("inline float"));
+}

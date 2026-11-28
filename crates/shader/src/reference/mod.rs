@@ -1089,6 +1089,7 @@ fn salu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                     "s_nand_b64" => !(a & b),
                     "s_nor_b64" => !(a | b),
                     "s_xnor_b64" => !(a ^ b),
+                    // reviewed by lane A: S0 and S1 are 32-bit operands, D 64-bit; no SCC.
                     "s_bfm_b64" => {
                         let (a, b) = (src(w, i, c0, 0)? & 63, src(w, i, c1, 0)? & 63);
                         return sdst64(w, d, ((1u64 << a).wrapping_sub(1)) << b);
@@ -1699,7 +1700,12 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             "v_mul_hi_i32" => ((r(0)? as i32 as i64 * r(1)? as i32 as i64) >> 32) as u32,
             // V_MAD_U32_U16 / V_MAD_I32_I16 (opcodes 883, 885): D = S0.16 * S1.16 + S2.32, the
             // halves by OPSEL.
+            // reviewed by lane A: CLAMP is refused above (an integer operation's modifier); an
+            // inline float constant (240-248) as a 16-bit source has no stated form, refused.
             "v_mad_u32_u16" | "v_mad_i32_i16" => {
+                if srcs[..2].iter().any(|c| (240..=248).contains(c)) {
+                    return refuse("an inline float constant as a 16-bit integer source");
+                }
                 let h = |x: u32, k: u32| if opsel >> k & 1 == 1 { x >> 16 } else { x & 0xffff };
                 let (a, b) = (h(r(0)?, 0), h(r(1)?, 1));
                 if name == "v_mad_u32_u16" {
@@ -1724,6 +1730,7 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
             "v_min_i32" => (r(0)? as i32).min(r(1)? as i32) as u32,
             "v_max_i32" => (r(0)? as i32).max(r(1)? as i32) as u32,
             "v_mul_lo_u32" => r(0)?.wrapping_mul(r(1)?),
+            // reviewed by lane A
             "v_mul_hi_u32" => ((r(0)? as u64 * r(1)? as u64) >> 32) as u32,
             "v_mul_u32_u24" => (r(0)? & 0xff_ffff).wrapping_mul(r(1)? & 0xff_ffff),
             "v_mul_i32_i24" => ((r(0)? << 8) as i32 >> 8).wrapping_mul((r(1)? << 8) as i32 >> 8) as u32,
@@ -1758,6 +1765,7 @@ fn valu(w: &mut Wave, i: &Inst, name: &str) -> Result<(), String> {
                 let (a, b, c) = (r(0)? as i32, r(1)? as i32, r(2)? as i32);
                 a.max(b).min(a.min(b).max(c)) as u32
             }
+            // reviewed by lane A: ABS and NEG as sign-bit operations (`sign_ok`), OMOD and CLAMP refused.
             "v_cndmask_b32" => {
                 if cin.unwrap() == 1 { r(1)? } else { r(0)? }
             }
