@@ -79,6 +79,29 @@ pub fn psv_numthreads(d: &[u8]) -> Option<[u32; 3]> {
     (info >= 48).then(|| Some([u32at(d, 40).ok()?, u32at(d, 44).ok()?, u32at(d, 48).ok()?])).flatten()
 }
 
+/// A mesh program's PSV0 facts (public DXIL container format, PSVRuntimeInfo0..1; stage 13):
+/// the union's MSInfo (group-shared bytes, view-ID-dependent bytes, payload bytes, then u16 max
+/// output vertices and primitives at +12/+14) and PSVRuntimeInfo1's MS1Info (primitive
+/// signature vectors at +26, output topology at +27: 1 lines, 2 triangles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mesh {
+    pub groupshared: u32,
+    pub payload: u32,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub prim_vectors: u32,
+    pub topology: u32,
+}
+
+pub fn psv_mesh(d: &[u8]) -> Option<Mesh> {
+    let info = u32at(d, 0).ok()? as usize;
+    if info < 36 || *d.get(4 + 24)? != 13 {
+        return None;
+    }
+    let h = |o: usize| d.get(4 + o..4 + o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u32);
+    Some(Mesh { groupshared: u32at(d, 4).ok()?, payload: u32at(d, 12).ok()?, max_vertices: h(12)?, max_primitives: h(14)?, prim_vectors: *d.get(4 + 26)? as u32, topology: *d.get(4 + 27)? as u32 })
+}
+
 pub fn psv(d: &[u8]) -> Result<Psv, String> {
     let info = u32at(d, 0)? as usize;
     if info < 36 {

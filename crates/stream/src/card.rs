@@ -31,7 +31,11 @@ static UNKNOWN_AS_4KB_S: host::Counter = host::Counter::new("stream: streamed te
 static WRITTEN_MADE: host::Counter = host::Counter::new("stream: processor-written textures made on the card (outside the streaming window)");
 static OVERLAPPED: host::Counter = host::Counter::new("stream: processor-written textures dropped for a newer one over their span");
 static FOREIGN: host::Counter = host::Counter::new("stream: processor-written textures registered over another card texture's home");
-static REWRITES: host::Counter = host::Counter::new("stream: levels of processor-written textures converted again (XG copies)");
+static REWRITES: host::Counter = host::Counter::new("stream: levels of processor-written textures converted again (XG copies, processor maps)");
+static MAPPED: host::Counter = host::Counter::new("stream: textures the processor maps, converted once a frame when their bytes change (X-480)");
+static MAPPED_FRAMES: host::Counter = host::Counter::new("stream: mapped textures converted again (their bytes changed since the last frame)");
+static MAPPED_GONE: host::Counter = host::Counter::new("stream: mapped textures no longer converted (their address's home is no longer theirs: released)");
+static MAPPED_WRITES: host::Counter = host::Counter::new("stream: levels of gfx-made textures converted after a processor map wrote them (X-393)");
 static TILES_FREED: host::Counter = host::Counter::new("stream: 64 KiB card tiles taken back from unmapped texture levels");
 
 /// One submission's own objects, reused once the queue has passed its fence value.
@@ -66,6 +70,18 @@ pub struct D3dCard {
     tex_ranges: HashMap<u64, TexRange>,
     /// Ranges of textures since replaced at their address: their sends go nowhere.
     dead: HashSet<u64>,
+    /// Textures the processor maps and writes (X-478, X-480), by game address.
+    mapped: HashMap<u64, Mapped>,
+}
+
+/// A texture the processor maps: its resource (gfx's), the game's description, where the
+/// processor writes its console bytes (`len` of them), and those bytes as last converted.
+struct Mapped {
+    res: ID3D12Resource,
+    desc: D3D12_RESOURCE_DESC,
+    cpu: u64,
+    len: usize,
+    last: Vec<u8>,
 }
 
 /// A streamed texture: its card resource and where its levels lie in the console bytes.
@@ -101,6 +117,17 @@ struct TexRange {
 // SAFETY: Direct3D 12 devices, queues and resources may be used from any thread; the card is
 // used under the pool's lock.
 unsafe impl Send for D3dCard {}
+
+/// Only stream still holds `r` (gfx released the game's object): its reference count, read as
+/// an AddRef answers it, is ours plus the one just taken.
+fn only_ours(r: &ID3D12Resource) -> bool {
+    unsafe {
+        let raw = r.as_raw();
+        let n = (Interface::vtable(r).base__.base__.base__.base__.AddRef)(raw);
+        (Interface::vtable(r).base__.base__.base__.base__.Release)(raw);
+        n <= 2
+    }
+}
 
 /// Every byte of `[va, va+len)` is committed and readable by the processor.
 fn readable(va: u64, len: u64) -> bool {
@@ -142,7 +169,7 @@ impl D3dCard {
     pub fn new(device: ID3D12Device, wait: fn(&ID3D12Fence, u64)) -> windows::core::Result<D3dCard> {
         let queue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })? };
         let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
-        Ok(D3dCard { device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), dead: HashSet::new(), describing: false, deferred: Vec::new() })
+        Ok(D3dCard { device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), dead: HashSet::new(), describing: false, deferred: Vec::new(), mapped: HashMap::new() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
@@ -415,14 +442,21 @@ impl D3dCard {
     /// bytes from the start of that level's span) into an upload buffer and copies them in.
     fn upload_levels<'a>(&mut self, va: u64, subs: &[u32], span: &dyn Fn(u32) -> &'a [u8]) -> windows::core::Result<()> {
         let t = &self.textures[&va];
-        let mips = t.desc.MipLevels as u32;
-        let bc = layout::element(t.desc.Format.0 as u32).is_some_and(|e| e.1);
+        let (res, desc, pattern, levels) = (t.res.clone(), t.desc, t.pattern, t.levels.clone());
+        self.convert_into(&res, &desc, pattern, &levels, subs, span)
+    }
+
+    /// Subresources `subs` of card texture `res` (described `desc`) from console bytes in
+    /// `pattern`'s layout, levels placed as `levels`, each sub's bytes from `span(sub)`.
+    fn convert_into<'a>(&mut self, res: &ID3D12Resource, desc: &D3D12_RESOURCE_DESC, pattern: &Pattern, levels: &[Level], subs: &[u32], span: &dyn Fn(u32) -> &'a [u8]) -> windows::core::Result<()> {
+        let mips = desc.MipLevels as u32;
+        let bc = layout::element(desc.Format.0 as u32).is_some_and(|e| e.1);
         let mut fps = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); subs.len()];
         let mut rows = vec![0u32; subs.len()];
         let mut total = 0u64;
         for (k, &sub) in subs.iter().enumerate() {
             let mut size = 0u64;
-            unsafe { self.device.GetCopyableFootprints(&t.desc, sub, 1, 0, Some(&mut fps[k]), Some(&mut rows[k]), None, Some(&mut size)) };
+            unsafe { self.device.GetCopyableFootprints(desc, sub, 1, 0, Some(&mut fps[k]), Some(&mut rows[k]), None, Some(&mut size)) };
             total = total.next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64);
             fps[k].Offset = total;
             total += size;
@@ -436,17 +470,17 @@ impl D3dCard {
             src.Map(0, None, Some(&mut p))?;
             let up = std::slice::from_raw_parts_mut(p.cast::<u8>(), total as usize);
             for (k, &sub) in subs.iter().enumerate() {
-                let l = &t.levels[(sub % mips) as usize];
+                let l = &levels[(sub % mips) as usize];
                 let pitch = fps[k].Footprint.RowPitch as usize;
                 // The PC's element counts of this level (its footprint) bound the console's.
                 let fw = if bc { (fps[k].Footprint.Width as usize).div_ceil(4) } else { fps[k].Footprint.Width as usize };
                 let lvl = Level { w: l.w.min(fw), h: l.h.min(rows[k] as usize), ..l.clone() };
                 let dst = &mut up[fps[k].Offset as usize..];
-                layout::detile_level(t.pattern, &lvl, &span(sub)[..l.len], dst, pitch, pitch * rows[k] as usize);
+                layout::detile_level(pattern, &lvl, &span(sub)[..l.len], dst, pitch, pitch * rows[k] as usize);
             }
             src.Unmap(0, None);
         }
-        let res = t.res.clone();
+        let res = res.clone();
         let s = self.slot()?;
         for (k, &sub) in subs.iter().enumerate() {
             let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: unsafe { std::mem::transmute_copy(&res) }, Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub } };
@@ -535,6 +569,106 @@ impl D3dCard {
             REWRITES.add(subs.len() as u64);
         }
         done
+    }
+
+    /// The processor wrote a mapped texture at game address `va`, its console bytes at processor
+    /// address `cpu` (X-480): every subresource is converted again. A texture of stream's own
+    /// converts from its source; one gfx made (`res`, the game's description `d`) from the bytes
+    /// at `cpu`. False when not converted.
+    fn processor_wrote(&mut self, va: u64, cpu: u64, res: &ID3D12Resource, d: &D3D12_RESOURCE_DESC) -> bool {
+        if let Some(t) = self.textures.get(&va) {
+            if t.source.is_none() {
+                host::log!("stream: the processor wrote a streamed texture at {va:#x}");
+                host::stub!("stream: a processor write into a streamed texture (its levels are sent from the files; not sent again)");
+                return false;
+            }
+            let arrays = if t.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { t.desc.DepthOrArraySize.max(1) as u32 };
+            let all: Vec<u32> = (0..arrays * t.levels.len() as u32).collect();
+            return self.rewrite(va, &all);
+        }
+        let pdesc = unsafe { res.GetDesc() };
+        let layout = if d.Layout.0 == 0 {
+            UNKNOWN_AS_4KB_S.hit();
+            0x105
+        } else {
+            d.Layout.0 as u32
+        };
+        let Some(shape) = layout::Shape::of(d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize.max(1), pdesc.MipLevels, d.Format.0 as u32, layout, d.SampleDesc.Count) else {
+            host::log!("stream: mapped texture at {va:#x} not read: dim {} {}x{}x{} levels {} format {} layout {:#x}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0);
+            host::stub!("stream: a mapped texture whose layout or format is not read (not converted)");
+            return false;
+        };
+        let len = shape.slice * shape.arrays as usize;
+        if !readable(cpu, len as u64) {
+            host::log!("stream: mapped texture at {va:#x}: its {len} bytes are not all readable at {cpu:#x}");
+            host::stub!("stream: a mapped texture whose bytes are not all readable (not converted)");
+            return false;
+        }
+        let subs: Vec<u32> = (0..shape.mips * shape.arrays).collect();
+        // SAFETY: checked readable just now; the game's own bytes at its own address.
+        let whole = unsafe { std::slice::from_raw_parts(cpu as *const u8, len) };
+        let (mips, slice) = (shape.mips, shape.slice);
+        let r = self.convert_into(res, &pdesc, shape.pattern, &shape.levels, &subs, &|sub| &whole[(sub / mips) as usize * slice + shape.levels[(sub % mips) as usize].start..]);
+        if let Err(e) = r {
+            FAILED.hit();
+            host::log!("stream: mapped texture {va:#x} refused: {e}");
+            return false;
+        }
+        MAPPED_WRITES.add(subs.len() as u64);
+        true
+    }
+
+    /// The processor maps the texture at game address `va` (gfx's `res`, the game's description
+    /// `d`), its console bytes at processor address `cpu`: from now on they are converted once a
+    /// frame when they change (`mapped_frame`), as the game writes them after the unmap (X-480).
+    pub fn texture_mapped(&mut self, va: u64, cpu: u64, res: &ID3D12Resource, d: &D3D12_RESOURCE_DESC) {
+        if self.mapped.get(&va).is_some_and(|m| m.res == *res) {
+            return;
+        }
+        let layout = if d.Layout.0 == 0 { 0x105 } else { d.Layout.0 as u32 };
+        let mips = unsafe { res.GetDesc() }.MipLevels;
+        let Some(shape) = layout::Shape::of(d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize.max(1), mips, d.Format.0 as u32, layout, d.SampleDesc.Count) else {
+            host::log!("stream: mapped texture at {va:#x} not read: dim {} {}x{}x{} format {} layout {:#x}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Layout.0);
+            host::stub!("stream: a mapped texture whose layout or format is not read (not converted)");
+            return;
+        };
+        MAPPED.hit();
+        self.mapped.insert(va, Mapped { res: res.clone(), desc: *d, cpu, len: shape.slice * shape.arrays as usize, last: Vec::new() });
+    }
+
+    /// Once a frame, and at an unmap for that texture (`only`): each mapped texture whose bytes
+    /// changed since its last conversion is converted again; one gfx released (stream holds its
+    /// last reference) is dropped. A texture is known by its own resource, wherever gfx placed it
+    /// (its own home, or inside a larger piece such as the graphics heap).
+    // ponytail: a whole compare of each mapped texture a frame (Bink's planes: a few MB), and
+    // converted after the present, so a plane drawn in the frame it was decoded shows a frame
+    // late; convert at BinkDoFrameAsyncWait's return (X-481) if the video shows it.
+    pub fn mapped_frame(&mut self, only: Option<u64>) {
+        let vas: Vec<u64> = self.mapped.keys().copied().filter(|&va| only.is_none_or(|o| o == va)).collect();
+        for va in vas {
+            let m = &self.mapped[&va];
+            if only_ours(&m.res) {
+                MAPPED_GONE.hit();
+                self.mapped.remove(&va);
+                continue;
+            }
+            if !readable(m.cpu, m.len as u64) {
+                host::log!("stream: mapped texture at {va:#x}: its bytes are no longer readable at {:#x}", m.cpu);
+                host::stub!("stream: a mapped texture whose bytes are no longer readable (no longer converted)");
+                self.mapped.remove(&va);
+                continue;
+            }
+            // SAFETY: checked readable just now; the game's own bytes at its own address.
+            let now = unsafe { std::slice::from_raw_parts(m.cpu as *const u8, m.len) };
+            if now == &m.last[..] {
+                continue;
+            }
+            let (res, desc, cpu, last) = (m.res.clone(), m.desc, m.cpu, now.to_vec());
+            if self.processor_wrote(va, cpu, &res, &desc) {
+                MAPPED_FRAMES.hit();
+                self.mapped.get_mut(&va).unwrap().last = last;
+            }
+        }
     }
 
     /// Converts subresources of a processor-written texture from its source.
@@ -882,6 +1016,44 @@ mod tests {
     /// another card texture (not mappable: a default-heap texture over the span): a view makes
     /// the card texture from the game's bytes at the address, never from the home, and it
     /// becomes the address's home; a level written again is converted again.
+    /// c-warp68's case, smaller: a linear A8 texture gfx made over game memory (its own card
+    /// home), mapped once and written by the processor after (Bink, X-480). Each frame converts
+    /// it when its bytes changed, not when they did not; released (home gone), it is dropped.
+    #[test]
+    fn a_mapped_texture_is_converted_each_frame_its_bytes_change() {
+        let device = warp();
+        let mut card = D3dCard::new(device.clone(), |_, _| {}).unwrap();
+        let (mapped, va) = game_memory();
+        let d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 300, Height: 5, DepthOrArraySize: 1, MipLevels: 3, Format: DXGI_FORMAT_A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x100), Flags: D3D12_RESOURCE_FLAGS(0x300000), ..Default::default() };
+        let pdesc = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, Flags: D3D12_RESOURCE_FLAG_NONE, ..d };
+        let res = card.committed(&pdesc).unwrap();
+        let shape = layout::Shape::of(3, 300, 5, 1, 3, 65, 0x100, 1).unwrap();
+        let fill = |mapped: &mut [u8], seed: u8| -> Vec<Vec<u8>> {
+            shape.levels.iter().map(|l| {
+                let lin: Vec<u8> = (0..l.w * l.h).map(|i| (i as u8).wrapping_mul(13).wrapping_add(seed)).collect();
+                layout::tile_level(shape.pattern, l, &lin, l.w, 0, &mut mapped[l.start..]);
+                lin
+            }).collect()
+        };
+        // gfx holds the game's object (here `res` itself); placed anywhere, not only as a home.
+        card.texture_mapped(va, va, &res, &d);
+        let lin = fill(mapped, 1);
+        let frames = MAPPED_FRAMES.get();
+        assert_eq!(card.mapped.len(), 1);
+        card.mapped_frame(None);
+        assert_eq!(MAPPED_FRAMES.get(), frames + 1, "converted");
+        wait_idle(&card);
+        assert!(read_back(&mut card, &res, &pdesc, 3) == lin, "every level");
+        card.mapped_frame(None);
+        assert_eq!(MAPPED_FRAMES.get(), frames + 1, "unchanged bytes: not converted again");
+        let lin = fill(mapped, 77);
+        card.mapped_frame(None);
+        assert!(read_back(&mut card, &res, &pdesc, 3) == lin, "written again after the map: converted again");
+        drop(res);
+        card.mapped_frame(None);
+        assert!(card.mapped.is_empty(), "released by gfx: dropped");
+    }
+
     #[test]
     fn a_written_texture_is_converted_at_its_view_and_again_at_a_rewrite() {
         let device = warp();

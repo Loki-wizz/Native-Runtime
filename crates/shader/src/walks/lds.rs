@@ -1,28 +1,21 @@
-//! The walk programs' three undocumented LDS opcodes, 26, 28 and 90 (lane F). The guides name
-//! 26 and 28 GDS-only semaphore operations (RDNA 1 guide 12.13, PDF page 215) and leave 90
-//! out; every use in these programs has GDS = 0, so neither documented meaning can hold. Their
-//! meanings are inferred from the programs, as hypotheses each test below can refute (the
-//! orchestrator's rule, no outside source): see `tests::lds_opcode_meanings`.
-//!
-//! Inferred, each with the rivals it rules out (a load, a store, a two-slot store, an atomic,
-//! a store returning the previous value):
-//! - 26: store DATA0 at ADDR + the 16-bit OFFSET (the walk's push). Only ADDR and DATA0 vary;
-//!   a return into VDST (v0) would clobber a v0 the program reads afterwards (1,278 of 1,279);
-//!   per site three of them and one 90 at one shared offset. An atomic (and, min) agrees
-//!   wherever the slot already holds -1, and differs only on slots no store has written yet.
+//! The walk programs' LDS stack operations (lane F). Before the decoder fix (lane D 7613089,
+//! lane X X-536: the DS opcode is bits 25:18 and GDS bit 17, one bit above the guide's Table 94)
+//! they decoded as 26, 28 and 90, numbers the guides name GDS-only semaphores or leave out. Their
+//! meanings were then inferred blind from the programs (`tests::lds_opcode_meanings`, every test
+//! below run against load, store, two-slot store, atomic and store-with-return rivals), and the
+//! survivors are exactly the guide's meanings of the corrected numbers, so the test now stands
+//! as evidence that the corrected decode reads these programs right:
+//! - 13 DS_WRITE_B32 (the push): only ADDR and DATA0 vary; per site three of them and one pop at
+//!   one shared offset.
+//! - 14 DS_WRITE2_B32: DATA0 at ADDR + OFFSET0 * 4, DATA1 at ADDR + OFFSET1 * 4; read as one byte
+//!   offset, 3 uses would be unaligned. The wave-uniform walks' pop is 55 DS_READ2_B32 at the
+//!   same slots.
+//! - 45 DS_WRXCHG_RTN_B32 (the pop): returns the slot, leaves DATA0 (-1, read by nothing else)
+//!   there; VDST is always read, first by the walk's continue test.
 //!   Stack geometry (`Form`): the wave-uniform walks address a ring, `pointer & 0x3fc`, the
 //!   pointer stepping by 128 and compared itself for emptiness; the per-lane walks address
 //!   `index << 2`, the index a 9- or 10-bit field of a state register, over a -1 bottom the
 //!   set-up stores before the loop (78 loops; the wave-uniform 319 show no bottom).
-//! - 28: store DATA0 at ADDR + OFFSET0 * 4 and DATA1 at ADDR + OFFSET1 * 4 (two slots). ADDR,
-//!   DATA0 and DATA1 vary and VDST never does; read as one byte offset, 3 uses would be
-//!   unaligned dword accesses; three per wave-uniform site, at the offsets the site's pop uses.
-//! - 90: return the dword at ADDR + OFFSET into VDST and store DATA0 there (the walk's pop).
-//!   DATA0 is the constant -1 in all 397 uses and read by nothing else (a load would leave it
-//!   dead); VDST is always read, first by the walk's continue test (0 < value); in the per-lane
-//!   walks -1 is also the bottom the set-up stores. An or-with-return of -1 is the same
-//!   operation; rivals that leave another value differ only when a slot is read again before
-//!   it is pushed again (a wrapped ring), which no program decides statically.
 //!
 //! Counted statically (per loop and per use), not path by path: balance on every path waits
 //! for lane A's structurer.
@@ -66,9 +59,8 @@ fn mem_dwords(name: &str) -> u32 {
 }
 
 /// The VGPRs an instruction reads and writes, from the documented fields (VOP1/2/C/3/3P,
-/// VINTRP, DS, MUBUF/MTBUF, MIMG, FLAT/GLOBAL/SCRATCH, EXP). The three undocumented DS opcodes
-/// take their field shape (`tests::lds_opcode_meanings`): 26 reads ADDR and DATA0; 28 ADDR,
-/// DATA0 and DATA1; 90 reads ADDR and DATA0 and writes VDST.
+/// VINTRP, DS, MUBUF/MTBUF, MIMG, FLAT/GLOBAL/SCRATCH, EXP). DS operands follow the op's guide
+/// name.
 pub fn vgprs(i: &Inst) -> (Vec<u32>, Vec<u32>) {
     let name = i.name().unwrap_or("");
     let (mut r, mut w) = (Vec::new(), Vec::new());
@@ -128,16 +120,13 @@ pub fn vgprs(i: &Inst) -> (Vec<u32>, Vec<u32>) {
         Enc::Ds => {
             let (addr, d0, d1, vd) = (i.f(39, 32), i.f(47, 40), i.f(55, 48), i.f(63, 56));
             let (reads_data, data1, ret) = match (i.op, name) {
-                (26, _) => (true, false, 0),
-                (28, _) => (true, true, 0),
-                (90, _) => (true, false, 1),
                 (_, n) if n.starts_with("ds_read") => (false, false, mem_dwords(n)),
                 (_, n) if n.starts_with("ds_swizzle") || n.contains("permute") => (true, false, 1),
                 (_, n) if n.starts_with("ds_append") || n.starts_with("ds_consume") => (false, false, 1),
                 (_, n) if n.starts_with("ds_nop") || n.starts_with("ds_gws") => (false, false, 0),
                 (_, n) => (true, n.contains("2_") || n.contains("2st64_") || n.contains("cmpst") || n.contains("mskor"), if n.contains("rtn") { mem_dwords(n) } else { 0 }),
             };
-            let per = if name.contains("64") && !(i.op == 26 || i.op == 28 || i.op == 90) { 2 } else { 1 };
+            let per = if name.contains("64") { 2 } else { 1 };
             if !name.starts_with("ds_append") && !name.starts_with("ds_consume") && !name.starts_with("ds_gws") && !name.starts_with("ds_nop") {
                 r.push(addr);
             }
@@ -293,11 +282,11 @@ pub fn predecessors(succ: &[Vec<usize>]) -> Vec<Vec<usize>> {
     p
 }
 
-/// Whether instruction `k` is a walk's stack set-up store: op 26 outside the walk loops, before
+/// Whether instruction `k` is a walk's stack set-up store: a DS_WRITE_B32 outside the walk loops, before
 /// one, storing -1 on every path (the stack's bottom, read by the empty pop's continue test).
 pub fn is_sentinel(code: &[Inst], pred: &[Vec<usize>], loops: &[(u32, u32)], k: usize) -> bool {
     let i = &code[k];
-    if !(i.enc == Enc::Ds && i.op == 26) || loops.iter().any(|&(t, b)| (t..=b).contains(&i.off)) || !loops.iter().any(|l| l.0 > i.off) {
+    if !(i.enc == Enc::Ds && i.op == 13) || loops.iter().any(|&(t, b)| (t..=b).contains(&i.off)) || !loops.iter().any(|l| l.0 > i.off) {
         return false;
     }
     let (pd, _) = producers(code, pred, k, i.f(47, 40));
@@ -307,8 +296,8 @@ pub fn is_sentinel(code: &[Inst], pred: &[Vec<usize>], loops: &[(u32, u32)], k: 
 /// The set-up of sentinel store `k`: the store, the producers of its address and data, and,
 /// grown to a fixed point, every reader of those outside the loops whose own results are read
 /// only by the set-up and the loops (copies of the stack pointer): stack-only work. Second:
-/// whether that is proven, i.e. nothing outside the set-up and the loops reads a register the
-/// set-up writes. Instructions need not be contiguous: scalar work between them stays outside.
+/// whether that is proven, i.e. nothing outside the set-up, the loops and other walks' sentinel
+/// stores reads a register the set-up writes. Instructions need not be contiguous: scalar work between them stays outside.
 pub fn setup(code: &[Inst], succ: &[Vec<usize>], pred: &[Vec<usize>], loops: &[(u32, u32)], k: usize) -> (BTreeSet<usize>, bool) {
     let in_loops = |j: usize| loops.iter().any(|&(t, b)| (t..=b).contains(&code[j].off));
     let i = &code[k];
@@ -335,7 +324,8 @@ pub fn setup(code: &[Inst], succ: &[Vec<usize>], pred: &[Vec<usize>], loops: &[(
     let mut alone = true;
     for &j in &chain {
         for r in vgprs(&code[j]).1 {
-            for &x in forward(code, succ, j, r).1.iter().filter(|&&x| !chain.contains(&x) && !in_loops(x)) {
+            // Another walk's sentinel store reusing the lane offset is stack-only work too.
+            for &x in forward(code, succ, j, r).1.iter().filter(|&&x| !chain.contains(&x) && !in_loops(x) && !is_sentinel(code, pred, loops, x)) {
                 alone = false;
                 if std::env::var_os("LDS_WHY").is_some() {
                     eprintln!("set-up register v{r} (written by {:?} at {:x}) read outside the region by {:?} at {:x}", code[j].name(), code[j].off, code[x].name(), code[x].off);
@@ -376,11 +366,11 @@ pub enum Form {
     Indexed(u32),
 }
 
-/// The address form of every push (26) and pop (90) inside the walk loops, in order.
+/// The address form of every push (13) and pop (45) inside the walk loops, in order.
 pub fn stack_forms(code: &[Inst], pred: &[Vec<usize>], loops: &[(u32, u32)]) -> Vec<Option<Form>> {
     let mut out = vec![];
     for (k, i) in code.iter().enumerate() {
-        if !(i.enc == Enc::Ds && matches!(i.op, 26 | 90) && loops.iter().any(|&(t, b)| (t..=b).contains(&i.off))) {
+        if !(i.enc == Enc::Ds && matches!(i.op, 13 | 45) && loops.iter().any(|&(t, b)| (t..=b).contains(&i.off))) {
             continue;
         }
         let (pa, _) = producers(code, pred, k, i.f(39, 32));
@@ -404,7 +394,7 @@ pub fn stack_forms(code: &[Inst], pred: &[Vec<usize>], loops: &[(u32, u32)]) -> 
 
 /// One past the largest stack byte a push or pop can reach, from the forms and offsets.
 pub fn stack_end(code: &[Inst], pred: &[Vec<usize>], loops: &[(u32, u32)]) -> Option<u32> {
-    let ops = code.iter().filter(|i| i.enc == Enc::Ds && matches!(i.op, 26 | 90) && loops.iter().any(|&(t, b)| (t..=b).contains(&i.off)));
+    let ops = code.iter().filter(|i| i.enc == Enc::Ds && matches!(i.op, 13 | 45) && loops.iter().any(|&(t, b)| (t..=b).contains(&i.off)));
     let mut end = 0;
     for (i, f) in ops.zip(stack_forms(code, pred, loops)) {
         let off = i.f(15, 8) << 8 | i.f(7, 0);
@@ -440,12 +430,12 @@ mod tests {
             let sites = super::super::sites(code);
             let inside = |off: u32| loops.iter().any(|&(t, b)| (t..=b).contains(&off));
             for (k, i) in code.iter().enumerate() {
-                if !(ds(i, 26) || ds(i, 28) || ds(i, 90)) {
+                if !(ds(i, 13) || ds(i, 14) || ds(i, 45)) {
                     continue;
                 }
                 let op = i.op;
-                *ev.entry(match op { 26 => "op 26 uses", 28 => "op 28 uses", _ => "op 90 uses" }).or_default() += 1;
-                for (f, v) in [("gds", i.f(16, 16)), ("data0", i.f(47, 40)), ("data1", i.f(55, 48)), ("vdst", i.f(63, 56))] {
+                *ev.entry(match op { 13 => "op 13 uses", 14 => "op 14 uses", _ => "op 45 uses" }).or_default() += 1;
+                for (f, v) in [("gds", i.f(17, 17)), ("data0", i.f(47, 40)), ("data1", i.f(55, 48)), ("vdst", i.f(63, 56))] {
                     fields.entry((op, f)).or_default().insert(v);
                 }
                 let (o0, o1) = (i.f(7, 0), i.f(15, 8));
@@ -453,13 +443,13 @@ mod tests {
                 // access must be a multiple of 4; as two dword slots (the two-slot form) the two
                 // must differ.
                 if (o1 << 8 | o0) % 4 != 0 {
-                    *ev.entry(match op { 26 => "op 26 offset not dword-aligned as one byte offset", 28 => "op 28 offset not dword-aligned as one byte offset", _ => "op 90 offset not dword-aligned as one byte offset" }).or_default() += 1;
+                    *ev.entry(match op { 13 => "op 13 offset not dword-aligned as one byte offset", 14 => "op 14 offset not dword-aligned as one byte offset", _ => "op 45 offset not dword-aligned as one byte offset" }).or_default() += 1;
                 }
-                if op == 28 && o0 == o1 {
-                    *ev.entry("op 28 slots equal").or_default() += 1;
+                if op == 14 && o0 == o1 {
+                    *ev.entry("op 14 slots equal").or_default() += 1;
                 }
                 // Producers of the data operands the field shape names.
-                let data: Vec<u32> = match op { 28 => vec![i.f(47, 40), i.f(55, 48)], _ => vec![i.f(47, 40)] };
+                let data: Vec<u32> = match op { 14 => vec![i.f(47, 40), i.f(55, 48)], _ => vec![i.f(47, 40)] };
                 for d in data {
                     if producers(code, &pred, k, d).1 {
                         *ev.entry("a data operand without a producer on some path").or_default() += 1;
@@ -467,34 +457,34 @@ mod tests {
                 }
                 // A rival that returns into VDST (v0 for 26 and 28) would overwrite v0; the
                 // program reads v0 afterwards expecting its earlier value.
-                if op != 90 && forward(code, &succ, k, i.f(63, 56)).0.read {
-                    *ev.entry(match op { 26 => "op 26: VDST read afterwards with its earlier value", _ => "op 28: VDST read afterwards with its earlier value" }).or_default() += 1;
+                if op != 45 && forward(code, &succ, k, i.f(63, 56)).0.read {
+                    *ev.entry(match op { 13 => "op 13: VDST read afterwards with its earlier value", _ => "op 14: VDST read afterwards with its earlier value" }).or_default() += 1;
                 }
-                if op == 90 {
+                if op == 45 {
                     let d0 = i.f(47, 40);
                     let (p, _) = producers(code, &pred, k, d0);
                     if !p.is_empty() && p.iter().all(|&j| code[j].name() == Some("v_mov_b32") && code[j].f(8, 0) == 0xc1) {
-                        *ev.entry("op 90: DATA0 is the constant -1 on every path").or_default() += 1;
+                        *ev.entry("op 45: DATA0 is the constant -1 on every path").or_default() += 1;
                     }
                     // Under a load, DATA0's producer would be dead: its only reader is this op.
                     if p.iter().all(|&j| forward(code, &succ, j, d0).1.iter().all(|&x| x == k)) {
-                        *ev.entry("op 90: DATA0's value read by nothing else").or_default() += 1;
+                        *ev.entry("op 45: DATA0's value read by nothing else").or_default() += 1;
                     }
                     let (reach, readers) = forward(code, &succ, k, i.f(63, 56));
                     if reach.read {
-                        *ev.entry("op 90: VDST read afterwards").or_default() += 1;
+                        *ev.entry("op 45: VDST read afterwards").or_default() += 1;
                     }
                     for j in readers {
                         *first_use.entry(code[j].name().unwrap_or("?").to_string()).or_default() += 1;
                     }
                 }
                 if !inside(i.off) {
-                    *ev.entry(match op { 26 => "op 26 outside the walk loops", 28 => "op 28 outside the walk loops", _ => "op 90 outside the walk loops" }).or_default() += 1;
+                    *ev.entry(match op { 13 => "op 13 outside the walk loops", 14 => "op 14 outside the walk loops", _ => "op 45 outside the walk loops" }).or_default() += 1;
                     // The stack sentinel: -1 stored before a loop.
                     let (p, _) = producers(code, &pred, k, i.f(47, 40));
                     let before = loops.iter().any(|l| l.0 > i.off);
-                    if op == 26 && before && !p.is_empty() && p.iter().all(|&j| code[j].name() == Some("v_mov_b32") && code[j].f(8, 0) == 0xc1) {
-                        *ev.entry("op 26 before a walk loop storing -1 (the stack's bottom)").or_default() += 1;
+                    if op == 13 && before && !p.is_empty() && p.iter().all(|&j| code[j].name() == Some("v_mov_b32") && code[j].f(8, 0) == 0xc1) {
+                        *ev.entry("op 13 before a walk loop storing -1 (the stack's bottom)").or_default() += 1;
                     }
                 }
             }
@@ -505,30 +495,30 @@ mod tests {
                 let here: Vec<_> = sites.iter().filter(|s| (t..=b).contains(&s.at)).collect();
                 let uniform = here.iter().filter(|s| !s.vector).count();
                 *ev.entry("walk loops").or_default() += 1;
-                if n(26) == 3 * here.len() && n(90) == here.len() && n(28) == 3 * uniform {
-                    *ev.entry("walk loops with 3 op 26 and 1 op 90 per site, 3 op 28 per wave-uniform site").or_default() += 1;
+                if n(13) == 3 * here.len() && n(45) == here.len() && n(14) == 3 * uniform {
+                    *ev.entry("walk loops with 3 op 13 and 1 op 45 per site, 3 op 14 per wave-uniform site").or_default() += 1;
                 }
-                let x2 = code.iter().filter(|i| i.enc == Enc::Ds && i.name() == Some("ds_wrxchg2_rtn_b64") && (t..=b).contains(&i.off)).map(|i| (i.f(7, 0), i.f(15, 8))).collect::<BTreeSet<_>>();
-                for (kk, i) in code.iter().enumerate().filter(|(_, i)| i.name() == Some("ds_wrxchg2_rtn_b64") && (t..=b).contains(&i.off)) {
+                let x2 = code.iter().filter(|i| i.enc == Enc::Ds && i.name() == Some("ds_read2_b32") && (t..=b).contains(&i.off)).map(|i| (i.f(7, 0), i.f(15, 8))).collect::<BTreeSet<_>>();
+                for (kk, i) in code.iter().enumerate().filter(|(_, i)| i.name() == Some("ds_read2_b32") && (t..=b).contains(&i.off)) {
                     let used: Vec<bool> = (0..4).map(|q| forward(code, &succ, kk, i.f(63, 56) + q).0.read).collect();
                     let d: Vec<(u32, u32)> = vec![(i.f(47, 40), i.f(55, 48))];
                     let consts: Vec<String> = [i.f(47, 40), i.f(47, 40) + 1, i.f(55, 48), i.f(55, 48) + 1].iter().map(|&r| { let (p, _) = producers(code, &pred, kk, r); p.iter().map(|&j| format!("{}:{:x}", code[j].name().unwrap_or("?"), code[j].f(8, 0))).collect::<Vec<_>>().join("|") }).collect();
                     *pairs.entry(format!("wrxchg2 returned regs read {used:?}, data {d:?} from {consts:?}")).or_default() += 1;
                 }
                 if uniform > 0 {
-                    *pairs.entry(format!("op 28 {:?} / ds_wrxchg2_rtn_b64 {:?} (count {})", offs(28), x2, code.iter().filter(|i| i.name() == Some("ds_wrxchg2_rtn_b64") && (t..=b).contains(&i.off)).count())).or_default() += 1;
+                    *pairs.entry(format!("op 14 {:?} / ds_read2_b32 {:?} (count {})", offs(14), x2, code.iter().filter(|i| i.name() == Some("ds_read2_b32") && (t..=b).contains(&i.off)).count())).or_default() += 1;
                 }
                 // Geometry: each push's and pop's address is `pointer & mask`; the pointer steps.
-                for (kk, i) in code.iter().enumerate().filter(|(_, i)| (ds(i, 26) || ds(i, 90)) && (t..=b).contains(&i.off)) {
+                for (kk, i) in code.iter().enumerate().filter(|(_, i)| (ds(i, 13) || ds(i, 45)) && (t..=b).contains(&i.off)) {
                     let (pa, _) = producers(code, &pred, kk, i.f(39, 32));
                     let g: Vec<String> = pa.iter().map(|&j| {
                         let x = &code[j];
                         let lit = x.lit.map(|l| format!("{l:#x}")).unwrap_or_else(|| format!("c{}", x.f(8, 0)));
                         format!("{}:{lit}", x.name().unwrap_or("?"))
                     }).collect();
-                    *geom.entry(format!("{} addr from {g:?}", if ds(i, 26) { "push" } else { "pop" })).or_default() += 1;
+                    *geom.entry(format!("{} addr from {g:?}", if ds(i, 13) { "push" } else { "pop" })).or_default() += 1;
                 }
-                for (kk, i) in code.iter().enumerate().filter(|(_, i)| ds(i, 90) && (t..=b).contains(&i.off)) {
+                for (kk, i) in code.iter().enumerate().filter(|(_, i)| ds(i, 45) && (t..=b).contains(&i.off)) {
                     let (pa, _) = producers(code, &pred, kk, i.f(39, 32));
                     for &j in &pa {
                         // The pointer (or index): the address producer's VGPR source.
@@ -543,7 +533,7 @@ mod tests {
                         }
                     }
                 }
-                for (kk, i) in code.iter().enumerate().filter(|(_, i)| (ds(i, 26) || ds(i, 90)) && (t..=b).contains(&i.off) && uniform == 0) {
+                for (kk, i) in code.iter().enumerate().filter(|(_, i)| (ds(i, 13) || ds(i, 45)) && (t..=b).contains(&i.off) && uniform == 0) {
                     let (pa, _) = producers(code, &pred, kk, i.f(39, 32));
                     for &j in &pa {
                         let idx = code[j].f(16, 9);
@@ -552,10 +542,10 @@ mod tests {
                         *geom.entry(format!("per-lane index from {d:?}")).or_default() += 1;
                     }
                 }
-                let neg1 = code.iter().enumerate().filter(|(kk, i)| ds(i, 26) && (t..=b).contains(&i.off) && { let (p, _) = producers(code, &pred, *kk, i.f(47, 40)); !p.is_empty() && p.iter().all(|&j| code[j].name() == Some("v_mov_b32") && code[j].f(8, 0) == 0xc1) }).count();
+                let neg1 = code.iter().enumerate().filter(|(kk, i)| ds(i, 13) && (t..=b).contains(&i.off) && { let (p, _) = producers(code, &pred, *kk, i.f(47, 40)); !p.is_empty() && p.iter().all(|&j| code[j].name() == Some("v_mov_b32") && code[j].f(8, 0) == 0xc1) }).count();
                 *geom.entry(format!("{} loop: in-loop pushes of -1: {neg1}", if uniform > 0 { "wave-uniform" } else { "per-lane" })).or_default() += 1;
-                if offs(26) == offs(90) && offs(26).len() == 1 {
-                    *ev.entry("walk loops whose op 26 and op 90 share one offset").or_default() += 1;
+                if offs(13) == offs(45) && offs(13).len() == 1 {
+                    *ev.entry("walk loops whose op 13 and op 45 share one offset").or_default() += 1;
                 }
             }
         }
@@ -577,12 +567,12 @@ mod tests {
             }
             let stack_end = stack_end.unwrap_or(u32::MAX);
             for (k, i) in code.iter().enumerate() {
-                if !(ds(i, 26) || ds(i, 28) || ds(i, 90)) || in_loops(k) {
+                if !(ds(i, 13) || ds(i, 14) || ds(i, 45)) || in_loops(k) {
                     continue;
                 }
                 if !is_sentinel(code, &pred, &loops, k) {
                     outside_progs.insert(key.clone());
-                    *ev.entry("uses of 26, 28, 90 outside every walk region (loop and set-up)").or_default() += 1;
+                    *ev.entry("uses of 13, 14, 45 outside every walk region (loop and set-up)").or_default() += 1;
                     continue;
                 }
                 *ev.entry("set-ups (sentinel stores before a walk loop)").or_default() += 1;
@@ -608,7 +598,7 @@ mod tests {
                 }
                 *ev.entry(if past { "LDS reads outside walk loops proven past the stack" } else { "LDS reads outside walk loops not proven apart from the stack" }).or_default() += 1;
                 if !past && std::env::var_os("LDS_WHY").is_some() {
-                    eprintln!("unproven LDS read {:?} at {:x} base {base:?} offsets {}/{} stack end {stack_end:#x} after a barrier {}", i.name(), i.off, i.f(7, 0), i.f(15, 8), code[..k].iter().rev().take_while(|x| !(x.enc == Enc::Ds && x.op == 90)).any(|x| x.name() == Some("s_barrier")));
+                    eprintln!("unproven LDS read {:?} at {:x} base {base:?} offsets {}/{} stack end {stack_end:#x} after a barrier {}", i.name(), i.off, i.f(7, 0), i.f(15, 8), code[..k].iter().rev().take_while(|x| !(x.enc == Enc::Ds && x.op == 45)).any(|x| x.name() == Some("s_barrier")));
                 }
             }
         }
@@ -619,7 +609,7 @@ mod tests {
         }
         let mut fu: Vec<_> = first_use.into_iter().collect();
         fu.sort_by(|a, b| b.1.cmp(&a.1));
-        eprintln!("op 90's VDST first read by: {fu:?}");
+        eprintln!("op 45's VDST first read by: {fu:?}");
         if std::env::var_os("LDS_WHY").is_some() {
             for (k, v) in &pairs {
                 eprintln!("wave-uniform loops {v}: {k}");
@@ -633,31 +623,31 @@ mod tests {
         let e = |k: &str| ev.get(k).copied().unwrap_or(0);
         let one = |op: u16, f: &str| fields[&(op, f)].len() == 1;
         // Field shape: the operands each opcode takes (a field that never varies is unused).
-        assert!(one(26, "gds") && one(28, "gds") && one(90, "gds") && fields[&(26, "gds")].contains(&0), "GDS = 0 everywhere: the guide's GDS-only meanings cannot hold");
-        assert!(!one(26, "data0") && one(26, "data1") && one(26, "vdst"), "26: ADDR and DATA0 only");
-        assert!(!one(28, "data0") && !one(28, "data1") && one(28, "vdst"), "28: ADDR, DATA0 and DATA1");
-        assert!(!one(90, "data0") && one(90, "data1") && !one(90, "vdst"), "90: ADDR, DATA0 and VDST");
-        assert_eq!((e("op 26 uses"), e("op 28 uses"), e("op 90 uses")), (1279, 963, 397));
+        assert!(one(13, "gds") && one(14, "gds") && one(45, "gds") && fields[&(13, "gds")].contains(&0), "GDS = 0 everywhere: the guide's GDS-only meanings cannot hold");
+        assert!(!one(13, "data0") && one(13, "data1") && one(13, "vdst"), "13: ADDR and DATA0 only");
+        assert!(!one(14, "data0") && !one(14, "data1") && one(14, "vdst"), "14: ADDR, DATA0 and DATA1");
+        assert!(!one(45, "data0") && one(45, "data1") && !one(45, "vdst"), "45: ADDR, DATA0 and VDST");
+        assert_eq!((e("op 13 uses"), e("op 14 uses"), e("op 45 uses")), (1279, 963, 397));
         // Rivals that return into VDST (v0 for 26 and 28) would clobber a v0 read afterwards.
-        assert_eq!((e("op 26: VDST read afterwards with its earlier value"), e("op 28: VDST read afterwards with its earlier value")), (1278, 963));
+        assert_eq!((e("op 13: VDST read afterwards with its earlier value"), e("op 14: VDST read afterwards with its earlier value")), (1278, 963));
         // 28 as one address: 3 uses would be unaligned dword accesses; as two slots none clash.
-        assert_eq!((e("op 26 offset not dword-aligned as one byte offset"), e("op 28 offset not dword-aligned as one byte offset"), e("op 90 offset not dword-aligned as one byte offset"), e("op 28 slots equal")), (0, 3, 0, 0));
+        assert_eq!((e("op 13 offset not dword-aligned as one byte offset"), e("op 14 offset not dword-aligned as one byte offset"), e("op 45 offset not dword-aligned as one byte offset"), e("op 14 slots equal")), (0, 3, 0, 0));
         assert_eq!(e("a data operand without a producer on some path"), 0);
-        // 90: DATA0 is -1 and read by nothing else (a load would make it dead); VDST is used,
+        // 45: DATA0 is -1 and read by nothing else (a load would make it dead); VDST is used,
         // first by the walk's continue test.
-        assert_eq!((e("op 90: DATA0 is the constant -1 on every path"), e("op 90: DATA0's value read by nothing else"), e("op 90: VDST read afterwards")), (397, 397, 397));
+        assert_eq!((e("op 45: DATA0 is the constant -1 on every path"), e("op 45: DATA0's value read by nothing else"), e("op 45: VDST read afterwards")), (397, 397, 397));
         // Stack discipline: per site three pushes and one pop at one shared offset.
-        assert_eq!((e("walk loops"), e("walk loops with 3 op 26 and 1 op 90 per site, 3 op 28 per wave-uniform site"), e("walk loops whose op 26 and op 90 share one offset")), (397, 397, 397));
+        assert_eq!((e("walk loops"), e("walk loops with 3 op 13 and 1 op 45 per site, 3 op 14 per wave-uniform site"), e("walk loops whose op 13 and op 45 share one offset")), (397, 397, 397));
         // Decision 1: the set-ups and what they prove.
-        assert_eq!((e("set-ups (sentinel stores before a walk loop)"), e("set-ups whose registers are read only by the set-up and the walk loops")), (78, 76));
-        assert_eq!((e("LDS reads outside walk loops proven past the stack"), e("LDS reads outside walk loops not proven apart from the stack"), unproven_lds_progs.len()), (14, 14, 4));
+        assert_eq!((e("set-ups (sentinel stores before a walk loop)"), e("set-ups whose registers are read only by the set-up and the walk loops")), (78, 78));
+        assert_eq!((e("LDS reads outside walk loops proven past the stack"), e("LDS reads outside walk loops not proven apart from the stack"), unproven_lds_progs.len()), (9, 13, 4));
         // Stack geometry, derived per push and pop from its address's producers.
         assert_eq!((e("stack addresses pointer & 0x3fc"), e("stack addresses bfe(state, 2, w) << 2"), e("stack addresses of another form")), (1276, 312, 0));
         // The regions lane A builds: loop span plus set-up offsets, from the public function.
         let setups: Vec<_> = progs.iter().flat_map(|(_, c)| walk_setups(c)).collect();
-        assert_eq!((setups.len(), setups.iter().filter(|s| !s.1.is_empty()).count(), setups.iter().filter(|s| !s.1.is_empty() && s.2).count()), (397, 78, 76));
+        assert_eq!((setups.len(), setups.iter().filter(|s| !s.1.is_empty()).count(), setups.iter().filter(|s| !s.1.is_empty() && s.2).count()), (397, 78, 78));
         // Decision 3: uses outside every region, refused by name until understood.
-        assert_eq!((e("uses of 26, 28, 90 outside every walk region (loop and set-up)"), outside_progs.len()), (16, 8));
+        assert_eq!((e("uses of 13, 14, 45 outside every walk region (loop and set-up)"), outside_progs.len()), (16, 8));
 
     }
 }

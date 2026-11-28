@@ -266,7 +266,7 @@ mod tests {
         }
         let at = |o: usize| u64::from_le_bytes(lay[o..o + 8].try_into().unwrap());
         let level = |i: usize, f: usize| PLANE + LEVEL + i * LEVEL_BYTES + f;
-        let (levels, slice) = layout::chain(layout::console(5, 8).unwrap(), 64, 64, 9).unwrap();
+        let (levels, slice) = layout::chain(layout::console(5, 8).unwrap(), 64, 64, false, 9).unwrap();
         assert_eq!(at(PLANE + 0x10), slice as u64);
         for (i, l) in levels.iter().enumerate() {
             assert_eq!((at(level(i, 0)), at(level(i, 8))), (l.len as u64, l.start as u64), "level {i}");

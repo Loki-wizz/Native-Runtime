@@ -1129,14 +1129,16 @@ fn lifted_pairs_agree_with_the_reference_executor() {
     let warp = Warp::new();
     let pairs = game_pairs();
     let env = |k: &str| envs.get(k).unwrap_or(&no_env);
-    let lift = |k: &String| progs.get(k).and_then(|p| shader::lift::lift_with(k, p, env(k)).ok());
+    // One conversion per program, not one per pair it appears in (the orchestrator's train fix).
+    let lifted: std::collections::HashMap<&String, shader::lift::Lifted> = pairs.iter().flat_map(|(v, p)| [v, p]).collect::<std::collections::BTreeSet<_>>().into_iter().filter_map(|k| Some((k, shader::lift::lift_with(k, progs.get(k)?, env(k)).ok()?))).collect();
+    let lift = |k: &String| lifted.get(k);
     let (mut both, mut checked, mut varying, mut components) = (0, 0, 0, 0);
     let mut unchecked = vec![];
     let mut bad = vec![];
     for (vk, pk) in &pairs {
         let (Some(vl), Some(pl)) = (lift(vk), lift(pk)) else { continue };
         both += 1;
-        match check_pair(&dxc, &warp, (vk, &vl, &progs[vk], env(vk)), (pk, &pl, &progs[pk], env(pk))) {
+        match check_pair(&dxc, &warp, (vk, vl, &progs[vk], env(vk)), (pk, pl, &progs[pk], env(pk))) {
             Ok((t, differs)) => {
                 checked += 1;
                 varying += differs as usize;

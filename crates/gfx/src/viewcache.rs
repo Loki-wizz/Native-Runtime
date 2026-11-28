@@ -1,0 +1,151 @@
+//! Views made once, as a PC renderer makes them: each distinct (kind, resource, description) is
+//! created once into a processor-only heap of ours and copied to wherever the game writes it
+//! after that. A copy costs a small fraction of a create (the load probe: 0.04 us against
+//! 1.8 us on the software renderer). `VICTORY_VIEW_CACHE=0` makes every view directly instead.
+//!
+//! An entry holds a reference on its resources, so their addresses cannot be reused under it.
+//! Every 64 presents the entries whose resources only the cache still holds, and those not used
+//! in the last 64 presents (views of per-frame data at addresses that do not come back), are
+//! let go and their slots reused: the cache holds about 64 presents' distinct views at most.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::Mutex;
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D12::*;
+
+const CHUNK: u32 = 1 << 16;
+
+static HITS: host::Counter = host::Counter::new("gfx: views copied from the view cache (made before)");
+static MADE: host::Counter = host::Counter::new("gfx: views made into the view cache (first of their kind)");
+static FREED: host::Counter = host::Counter::new("gfx: view cache entries let go (resources released, or unused for 64 presents)");
+
+/// (kind: 0 SRV, 1 UAV; resource; counter; the description's bytes, 0 for none).
+type Key = (u8, usize, usize, [u64; 5]);
+
+struct Entry {
+    slot: u32,
+    /// The present it was last used at.
+    used: u64,
+    _res: Option<ID3D12Resource>,
+    _counter: Option<ID3D12Resource>,
+}
+
+#[derive(Default)]
+struct Cache {
+    map: HashMap<Key, Entry>,
+    heaps: Vec<(ID3D12DescriptorHeap, usize)>,
+    next: u32,
+    free: Vec<u32>,
+    incr: usize,
+}
+
+static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VIEW_CACHE").as_deref() != Ok("0"))
+}
+
+fn words<T>(d: Option<&T>) -> [u64; 5] {
+    let mut w = [0u64; 5];
+    if let Some(d) = d {
+        let n = std::mem::size_of::<T>().min(40);
+        unsafe { std::ptr::copy_nonoverlapping(d as *const T as *const u8, w.as_mut_ptr() as *mut u8, n) };
+    }
+    w
+}
+
+fn owned(p: *mut c_void) -> Option<ID3D12Resource> {
+    unsafe { ID3D12Resource::from_raw_borrowed(&p) }.cloned()
+}
+
+/// The view at `key` copied to `dest`, made with `make` into the cache the first time.
+fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, dest: D3D12_CPU_DESCRIPTOR_HANDLE, make: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE)) {
+    if !on() {
+        return make(dest);
+    }
+    // ponytail: one lock for every thread; shard by key if the probe shows it contended.
+    let mut g = CACHE.lock().unwrap();
+    let c = g.get_or_insert_with(|| Cache { incr: unsafe { dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize, ..Default::default() });
+    let now = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
+    let slot = match c.map.get_mut(&key) {
+        Some(e) => {
+            HITS.hit();
+            e.used = now;
+            e.slot
+        }
+        None => {
+            let slot = match c.free.pop() {
+                Some(s) => s,
+                None => {
+                    let s = c.next;
+                    if s / CHUNK == c.heaps.len() as u32 {
+                        let h: ID3D12DescriptorHeap = match unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: CHUNK, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, NodeMask: 0 }) } {
+                            Ok(h) => h,
+                            Err(e) => {
+                                host::log!("gfx: a view cache heap failed: {e}");
+                                drop(g);
+                                return make(dest);
+                            }
+                        };
+                        let start = unsafe { h.GetCPUDescriptorHandleForHeapStart() }.ptr;
+                        c.heaps.push((h, start));
+                    }
+                    c.next += 1;
+                    s
+                }
+            };
+            make(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c.heaps[(slot / CHUNK) as usize].1 + (slot % CHUNK) as usize * c.incr });
+            MADE.hit();
+            c.map.insert(key, Entry { slot, used: now, _res: owned(res), _counter: owned(counter) });
+            slot
+        }
+    };
+    let from = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c.heaps[(slot / CHUNK) as usize].1 + (slot % CHUNK) as usize * c.incr };
+    unsafe { dev.CopyDescriptorsSimple(1, dest, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+}
+
+/// A shader-resource view (None: the resource's default view).
+pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let key = (0, res as usize, 0, words(d));
+    view(dev, key, res, std::ptr::null_mut(), dest, |at| unsafe {
+        (Interface::vtable(dev).CreateShaderResourceView)(dev.as_raw(), res, d.map_or(std::ptr::null(), |d| d as *const _), at)
+    });
+}
+
+/// An unordered-access view (None: the resource's default view).
+pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let key = (1, res as usize, counter as usize, words(d));
+    view(dev, key, res, counter, dest, |at| unsafe {
+        (Interface::vtable(dev).CreateUnorderedAccessView)(dev.as_raw(), res, counter, d.map_or(std::ptr::null(), |d| d as *const _), at)
+    });
+}
+
+/// At presents: every 64th, let go of the entries whose resources only the cache still holds.
+pub(crate) fn frame_done() {
+    let now = PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if now % 64 != 0 {
+        return;
+    }
+    let mut g = CACHE.lock().unwrap();
+    let Some(c) = g.as_mut() else { return };
+    let refs = |r: &Option<ID3D12Resource>| {
+        r.as_ref().map_or(2, |r| unsafe {
+            let v = Interface::vtable(r);
+            (v.base__.base__.base__.base__.AddRef)(r.as_raw());
+            (v.base__.base__.base__.base__.Release)(r.as_raw())
+        })
+    };
+    let mut gone = Vec::new();
+    c.map.retain(|_, e| {
+        let keep = now - e.used <= 64 && refs(&e._res) > 1 && refs(&e._counter) > 1;
+        if !keep {
+            gone.push(e.slot);
+        }
+        keep
+    });
+    FREED.add(gone.len() as u64);
+    c.free.extend(gone);
+}
