@@ -260,8 +260,16 @@ fn record(n: u64, progs: &[(&'static str, [u8; 16], usize, &[u8])], refused: Opt
         }
         rows.push(i);
     }
-    // Rewritten at each such pipeline (counts exact if the run stops), and at presents.
-    write_list(&m);
+    // Rewritten at most once a second here, and at presents: rewriting the whole file at every
+    // such pipeline, under this lock, held the game's pipeline threads for over 30 s in the
+    // burst of about 26,000 after the first frame (the card runs' stall). A stop within the
+    // second loses that second's counts.
+    static WRITTEN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut w = WRITTEN.lock().unwrap();
+    if w.is_none_or(|t| t.elapsed().as_secs_f64() >= 1.0) {
+        *w = Some(std::time::Instant::now());
+        write_list(&m);
+    }
     Lacks(rows)
 }
 

@@ -236,6 +236,7 @@ fn stall_report() {
 
 fn make_device() -> windows::core::Result<ID3D12Device> {
     let _ = host::STALL_HOOK.set(stall_report);
+    mem::set_release_later(|r| release_after_recorded(vec![r]));
     unsafe {
         // Diag builds and tests: the debug layer, its messages into our log (PLAN 16 A).
         // `VICTORY_DEBUG_LAYER=0` leaves it off (for isolating a failure).
@@ -590,8 +591,40 @@ pub fn restore_compute(game_list: *mut c_void) {
     }
 }
 
-/// Things to release once the card is past every list recorded so far (`release_after_recorded`).
-struct Held(#[allow(dead_code)] Vec<ID3D12Resource>);
+/// Things to release once the card is past every list recorded so far (`release_after_recorded`):
+/// card objects, then an action that gives their memory back (run after the objects go).
+struct Held {
+    objs: Vec<windows::core::IUnknown>,
+    then: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.objs.clear();
+        if let Some(f) = self.then.take() {
+            f();
+        }
+    }
+}
+
+/// A point in the card's work: passed once everything recorded or given to a queue before it
+/// has run (`card_mark`).
+pub struct CardMark(Arc<AtomicBool>);
+
+impl CardMark {
+    pub fn passed(&self) -> bool {
+        self.0.load(Acquire)
+    }
+}
+
+/// A mark now: for memory a list may reach through something other than a held object (tile
+/// runs remapped to another texture).
+pub fn card_mark() -> CardMark {
+    let done = Arc::new(AtomicBool::new(false));
+    let d = done.clone();
+    release_later(Vec::new(), Some(Box::new(move || d.store(true, Release))));
+    CardMark(done)
+}
 
 static OPEN_LISTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static QUEUES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -603,15 +636,28 @@ pub static HELD: host::Counter = host::Counter::new("gfx: resources held for rel
 /// A resource the list's recording uses: held until the list's submission completes.
 pub(crate) fn hold_with_list(list: *mut c_void, r: ID3D12Resource) {
     HELD.hit();
-    pre(list).held.lock().unwrap().push(Arc::new(Held(vec![r])));
+    pre(list).held.lock().unwrap().push(Arc::new(Held { objs: vec![r.into()], then: None }));
 }
 
-pub fn release_after_recorded(items: Vec<ID3D12Resource>) {
+/// The one deferred release for card memory (rt's retired structures, stream's dropped
+/// textures and copies, mem's replaced homes, gfx's released objects): the objects are released
+/// when every list made or reset before this call has been submitted and completed (or
+/// discarded) and every queue has finished what it was given before this call.
+pub fn release_after_recorded<T: Into<windows::core::IUnknown>>(items: Vec<T>) {
     if items.is_empty() {
         return;
     }
-    HELD.add(items.len() as u64);
-    let h = Arc::new(Held(items));
+    release_later(items.into_iter().map(Into::into).collect(), None);
+}
+
+/// `release_after_recorded`, then `then` (memory given back once the objects over it are gone).
+pub fn release_after_recorded_then<T: Into<windows::core::IUnknown>>(items: Vec<T>, then: Box<dyn FnOnce() + Send>) {
+    release_later(items.into_iter().map(Into::into).collect(), Some(then));
+}
+
+fn release_later(objs: Vec<windows::core::IUnknown>, then: Option<Box<dyn FnOnce() + Send>>) {
+    HELD.add(objs.len() as u64);
+    let h = Arc::new(Held { objs, then });
     for &l in OPEN_LISTS.lock().unwrap().iter() {
         pre(l as *mut c_void).held.lock().unwrap().push(h.clone());
     }
@@ -918,8 +964,11 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     let n = unsafe { (*o).refs.fetch_sub(1, AcqRel) } - 1;
     if n == 0 {
         unsafe {
+            // The real object (and a split resource's parts) outlive every list recorded so far:
+            // the game's release says it is done with it, not that the card is.
+            let mut objs: Vec<windows::core::IUnknown> = Vec::new();
             if !(*o).real.is_null() {
-                drop(windows::core::IUnknown::from_raw((*o).real));
+                objs.push(windows::core::IUnknown::from_raw((*o).real));
             }
             // Our resources go first, then mem may reuse its range (lane B).
             let at = pre(this).at.load(Relaxed);
@@ -927,6 +976,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
                 if p.card {
                     mem::clear_home((at + p.offset) as usize, p.len as usize);
                 }
+                objs.push(p.res.into());
             }
             let hooked = pre(this).hooked.load(Relaxed);
             let own = pre(this).own_home.load(Relaxed);
@@ -935,9 +985,16 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             }
             if hooked != 0 {
                 mem::clear_home(at as usize, hooked as usize);
-                mem::xmem_free(at as *mut c_void, COMMITTED_ATTRS);
-            } else if at != 0 {
-                mem::resource_released(at);
+                // The memory under it is given back after the resource, once the card is past.
+                let at = at as usize;
+                release_after_recorded_then(objs, Box::new(move || {
+                    mem::xmem_free(at as *mut c_void, COMMITTED_ATTRS);
+                }));
+            } else {
+                release_after_recorded(objs);
+                if at != 0 {
+                    mem::resource_released(at);
+                }
             }
             let k = (*o).kind;
             let base = (o as *mut u8).sub(PRE);
@@ -1371,8 +1428,41 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     viewcache::srv(&dev, home.resource.as_raw(), Some(&d), h);
 }
 
+/// Diag, kept on: a resource gfx made as its address's own card home must still be that home
+/// where the game uses it. Another home there means what the game renders into or copies and
+/// what its views at the address read have parted (a processor-written texture of stream's took
+/// the address), and a list may reach memory given back: a named stop.
+fn still_home(o: *mut c_void, what: &str) {
+    if !cfg!(debug_assertions) || o.is_null() || kind_of(o) != Some(Kind::Resource) || pre(o).own_home.load(Relaxed) == 0 {
+        return;
+    }
+    let at = pre(o).at.load(Relaxed);
+    let home = mem::home(at);
+    if home.as_ref().is_some_and(|h| h.resource.as_raw() == real_of(o)) {
+        return;
+    }
+    let now = home.map_or("none".to_string(), |h| format!("{:p} at offset {:#x}", h.resource.as_raw(), h.offset));
+    // A gathering run (VICTORY_LISTEN=1, VICTORY_UNWRITTEN=continue or ok) counts it, logs it once
+    // per address with both resources, and goes on: the run is for everything after it too.
+    static GATHERING: OnceLock<bool> = OnceLock::new();
+    let gathering = *GATHERING.get_or_init(|| std::env::var("VICTORY_LISTEN").as_deref() == Ok("1") || matches!(std::env::var("VICTORY_UNWRITTEN").as_deref(), Ok("continue" | "ok")));
+    if gathering {
+        STALE_HOMES.hit();
+        static SEEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+        if SEEN.lock().unwrap().get_or_insert_with(Default::default).insert(at) {
+            host::log!("gfx: {what} of the resource at {at:#x} ({:p}, its own card home), whose home there is now {now} (gathering run: counted, the run goes on)", real_of(o));
+        }
+        return;
+    }
+    host::log!("gfx: {what} of the resource at {at:#x} ({:p}, its own card home), whose home there is now {now}", real_of(o));
+    host::stop!("gfx: a resource used after another took its address's home (a barrier, view or copy that no longer reaches what the game's views read)");
+}
+
+static STALE_HOMES: host::Counter = host::Counter::new("gfx: barriers, views and copies of a resource after another took its address's home (gathering runs; a stop otherwise)");
+
 unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours();
+    still_home(res, "a shader-resource view");
     let game = h.ptr;
     views::set_remainder(h.ptr, 0);
     let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
@@ -1402,6 +1492,7 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
 }
 unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours();
+    still_home(res, "an unordered-access view");
     let game = h.ptr;
     views::set_remainder(h.ptr, 0);
     let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
@@ -1437,6 +1528,7 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
 }
 unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_RENDER_TARGET_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours();
+    still_home(res, "a render-target view");
     let _shown = Shown(h.ptr);
     let h = dest(h);
     unsafe {
@@ -1446,6 +1538,7 @@ unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, de
 }
 unsafe extern "system" fn dev_create_dsv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_DEPTH_STENCIL_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours();
+    still_home(res, "a depth-stencil view");
     let _shown = Shown(h.ptr);
     let h = dest(h);
     unsafe {
@@ -1978,6 +2071,11 @@ fn readable(p: usize, n: usize) -> bool {
 
 static VIEWS_AT: host::Counter = host::Counter::new("gfx: shader-resource views made at a GPU address (slot 70)");
 static VIEWS_AT_LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A bind by address outside a view (ray-tracing build inputs): stream is told first, as for views.
+pub fn tell_buffer_use(va: u64, len: u64) {
+    tell_gpu_use(GpuUse::Buffer { va, len })
+}
 
 /// A game address in the streaming window: `stream` (lane E) is told of the use first, so it can
 /// give the address a home.
@@ -3535,6 +3633,8 @@ unsafe extern "system" fn list_slot128(_this: *mut c_void, rec: *const [u32; 2])
 
 unsafe extern "system" fn list_copy_buffer_region(this: *mut c_void, dst: *mut c_void, dst_off: u64, src: *mut c_void, src_off: u64, n: u64) {
     let _ours = crate::ours();
+    still_home(dst, "a buffer copy into");
+    still_home(src, "a buffer copy from");
     unsafe {
         let (v, r) = pc::<List>(this);
         // A split resource's bytes are in several real ones: copy part by part.
@@ -3563,6 +3663,9 @@ unsafe fn location(l: *const D3D12_TEXTURE_COPY_LOCATION) -> D3D12_TEXTURE_COPY_
 }
 unsafe extern "system" fn list_copy_texture_region(this: *mut c_void, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX) {
     let _ours = crate::ours();
+    // The location's resource pointer is its first word.
+    still_home(unsafe { *(dst as *const *mut c_void) }, "a texture copy into");
+    still_home(unsafe { *(src as *const *mut c_void) }, "a texture copy from");
     unsafe {
         let (d, s) = (location(dst), location(src));
         let (v, r) = pc::<List>(this);
@@ -3571,6 +3674,8 @@ unsafe extern "system" fn list_copy_texture_region(this: *mut c_void, dst: *cons
 }
 unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void, src: *mut c_void) {
     let _ours = crate::ours();
+    still_home(dst, "a resource copy into");
+    still_home(src, "a resource copy from");
     unsafe {
         if is_split(dst) || is_split(src) {
             host::stop!("gfx: a whole-resource copy of a split resource");
@@ -3630,6 +3735,9 @@ unsafe extern "system" fn list_set_pipeline(this: *mut c_void, p: *mut c_void) {
 /// Slot 26, ResourceBarrier: the barriers with their resources replaced by the real ones.
 unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D12_RESOURCE_BARRIER) {
     let _ours = crate::ours();
+    for k in 0..n as usize {
+        still_home(unsafe { *((b as *const u8).add(32 * k + 8) as *const *mut c_void) }, "a barrier");
+    }
     // A barrier is 32 bytes: type, flags, then resource pointers at 8 (and 16 for aliasing).
     // A split resource's barrier is one per part: a UAV barrier goes to every part (shaders write
     // the in-place parts too); a transition only to card parts, as the others are processor-visible
@@ -3758,6 +3866,7 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 continue;
             }
             let o = e[res] as *mut c_void;
+            still_home(o, "an enhanced barrier");
             if ty == 1 && kind_of(o) == Some(Kind::Resource) && pre(o).streamed.load(Relaxed) {
                 STREAMED_BARRIERS.hit();
                 continue;
