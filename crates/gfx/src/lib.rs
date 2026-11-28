@@ -1332,6 +1332,11 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         }
     }
     if n == 0 {
+        // A queue leaves the queue list first: drain and the waits walk it (a freed queue there
+        // was read after its release: lane X's census found Release untested).
+        if unsafe { (*o).kind } == Kind::Queue {
+            QUEUES.lock().unwrap().retain(|&q| q != this as usize);
+        }
         unsafe {
             // The real object (and a split resource's parts) outlive every list recorded so far:
             // the game's release says it is done with it, not that the card is.

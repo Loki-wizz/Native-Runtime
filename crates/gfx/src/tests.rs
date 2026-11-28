@@ -2160,6 +2160,28 @@ fn world(timing: bool) {
         }
     }
 
+    // Release (slot 2) on a fresh queue, command signature, heap and fence (lane X's census:
+    // untested), each to no references; the device's slot 0 (QueryInterface) and slot 2 on the
+    // reference it adds.
+    let mut q2: P = std::ptr::null_mut();
+    assert!(call!(dev, 8, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[0u32, 0, 0, 1], &NO_IID, &mut q2).is_ok());
+    let mut sig2: P = std::ptr::null_mut();
+    assert!(call!(dev, 41, fn(*const Sig, P, *const GUID, *mut P) -> HRESULT, &Sig(12, 1, &[2u32, 0, 0, 0], 0), std::ptr::null_mut(), &NO_IID, &mut sig2).is_ok());
+    let mut heap2: P = std::ptr::null_mut();
+    assert!(call!(dev, 14, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[0u32, 16, 0, 0], &NO_IID, &mut heap2).is_ok());
+    let mut fence2: P = std::ptr::null_mut();
+    assert!(call!(dev, 36, fn(u64, u32, *const GUID, *mut P) -> HRESULT, 0, 0, &NO_IID, &mut fence2).is_ok());
+    // The queue first: the others' calls after it walk the queue list (a freed queue there was
+    // read after its release).
+    for (o, what) in [(q2, "queue"), (sig2, "signature"), (heap2, "heap"), (fence2, "fence")] {
+        assert_eq!(call!(o, 2, fn() -> u32,), 0, "the {what} released: no references left");
+    }
+    assert!(!QUEUES.lock().unwrap().contains(&(q2 as usize)), "a released queue leaves the queue list");
+    let mut again: P = std::ptr::null_mut();
+    assert!(call!(dev, 0, fn(*const GUID, *mut P) -> HRESULT, &ID3D12Device::IID, &mut again).is_ok());
+    assert!(!again.is_null());
+    assert!(call!(again, 2, fn() -> u32,) > 0, "the device keeps its other references");
+
     // a3: the frame's work reaches the totals at a present (other tests add too: at least ours).
     tallies_to_meter();
     for (k, least) in [(DISPATCH, 4), (INDIRECT, 5)] {
