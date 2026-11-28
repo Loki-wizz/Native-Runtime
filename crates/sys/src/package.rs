@@ -85,8 +85,8 @@ pub(crate) unsafe extern "system" fn register_progress(_this: usize, _m: usize, 
 pub(crate) unsafe extern "system" fn chunk_availability(_this: usize, _id: *const i8, _n: u32, _sel: usize, out: *mut u32) -> i32 {
     put(out, 0)
 }
-// Slot 14: XPackageChangeChunkInstallOrder(id, selector count, selectors); slot 19 (called once a
-// chunk is Ready: the uninstall of the chunks asked for, inferred): nothing to change.
+// Slot 14: XPackageChangeChunkInstallOrder(id, selector count, selectors); slot 19:
+// XPackageUninstallChunks (lane X B-11, inferred: called once a chunk is Ready). Nothing to change.
 pub(crate) unsafe extern "system" fn chunks_noop(_this: usize, _id: *const i8, _n: u32, _sel: usize) -> i32 {
     S_OK
 }

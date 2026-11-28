@@ -59,7 +59,7 @@ fn the_boot_sequence_is_answered_without_a_stop() {
     let virtual_alloc = call!("XMemVirtualAlloc" as extern "system" fn(usize, usize, u32, u64, u32) -> usize);
     let alloc_pages = call!("XMemAllocatePhysicalPages" as unsafe extern "system" fn(u64, *mut u64, *mut u64) -> i32);
     let map = call!("XMemMapPhysicalPages" as unsafe extern "system" fn(usize, u64, *const u64) -> usize);
-    let scatter = call!("XMemMapPhysicalPagesScatter" as unsafe extern "system" fn(*const u64, u32, *const u64) -> i32);
+    let scatter = call!("XMemMapPhysicalPagesScatter" as unsafe extern "system" fn(*const u64, usize, *const u64) -> i32);
     let stats = call!("XMemGetWorkingSetStatistics" as unsafe extern "system" fn(u32, *mut u64) -> i32);
     let tools = call!("XMemIsToolsMemAvailable" as extern "system" fn() -> i32);
     let transfer = call!("XMemTransferMemory" as extern "system" fn(u32, u64) -> i32);
@@ -109,7 +109,7 @@ fn the_boot_sequence_is_answered_without_a_stop() {
                     }
                     _ => {
                         let vas: Vec<u64> = (0..c).map(|i| (va + i * PAGE) as u64).collect();
-                        assert_eq!(unsafe { scatter(vas.as_ptr(), c as u32, pp) }, 1, "{at}");
+                        assert_eq!(unsafe { scatter(vas.as_ptr(), c as usize, pp) }, 1, "{at}");
                     }
                 }
             }
