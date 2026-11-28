@@ -201,8 +201,18 @@ pub fn on_texture_write_back(f: WriteBack) {
 /// Stream registers how a texture the card writes is read back into the game's memory.
 pub fn on_texture_read_back(f: ReadBack) {
     if READ_BACK.set(f).is_err() {
-        host::stop!("gfx: on_texture_read_back registered twice");
+        host::stop!("gfx: on_texture_read_back registered twice (the first kept)", ());
     }
+}
+
+/// Stream's read-back of game texture `o` (its card bytes into the game's memory at its address,
+/// in the console layout); false with none registered or a failed one.
+pub(crate) fn read_back(o: *mut c_void) -> bool {
+    let p = pre(o);
+    let (at, Some(d)) = (p.at.load(Relaxed), p.game_desc.get().map(|g| g.0)) else { return false };
+    let l = crate::texture_layout(o).unwrap_or(0);
+    let r = unsafe { typed::<ID3D12Resource>(o) };
+    READ_BACK.get().is_some_and(|f| f(at, r, &d, l))
 }
 
 /// Once a frame (after a present): stream converts the mapped textures whose bytes changed.

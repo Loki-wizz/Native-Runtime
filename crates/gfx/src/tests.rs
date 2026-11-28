@@ -1143,13 +1143,9 @@ fn engine_buffer_views_keep_the_titles_form_on_their_line() {
     assert_eq!(title_first(48, 1000, 24, 10, false), Some(2));
     assert_eq!(title_first(40, 1000, 24, 10, false), None);
     assert_eq!(title_first(48, 200, 24, 10, false), None);
-    // raw: the exact start (engine programs add no remainder), first element in 4-byte units
+    // raw: 16-byte line, first element in 4-byte units
     assert_eq!(title_first(32, u64::MAX, 4, 8, true), Some(8));
-    assert_eq!(title_first(36, u64::MAX, 4, 8, true), Some(9));
-    assert_eq!(title_first(38, u64::MAX, 4, 8, true), None);
-    // the raw form: from the 16-byte line with the remainder, or (engine runs) the exact start
-    assert_eq!(raw_span_on(40, u64::MAX, 16, 16), (8, 6, 8));
-    assert_eq!(raw_span_on(40, u64::MAX, 16, 4), (10, 4, 0));
+    assert_eq!(title_first(36, u64::MAX, 4, 8, true), None);
     // the console's views carry a format and a stride: typed where they agree, else structured
     assert_eq!(title_buffer_form(DXGI_FORMAT_R8G8B8A8_UNORM, 4), (DXGI_FORMAT_R8G8B8A8_UNORM, 0));
     assert_eq!(title_buffer_form(DXGI_FORMAT_R8G8B8A8_UNORM, 16), (DXGI_FORMAT_UNKNOWN, 16));
@@ -2024,6 +2020,15 @@ fn world(timing: bool) {
     call!(dev, 19, fn(P, P, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, usize), small, std::ptr::null_mut(), &wide, ring + 32 * 103);
     assert_eq!(viewcache::PAST_END.get(), past + 3);
 
+    // Device slot 18 with gate5n's words: a raw view at element 0x2b1406e (8 bytes off the
+    // 16-byte line), 0x1b30 elements, of the 193,986,560-byte buffer. The PC takes raw views
+    // only from a 16-byte line (error 31, then the device removed): made from the line below,
+    // the 8 bytes in the remainder table for the shader.
+    let heap_wide = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf(193_986_560, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON);
+    let wide_slot = ring + 32 * 104;
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), heap_wide, &raw_srv(0x2b1406e, 0x1b30), wide_slot);
+    assert_eq!(views::remainder(wide_slot), 8, "the 8 bytes the view was moved down by, for the shader");
+
     // Slot 146 with the logs' texture shapes (skipiis1, gate5j): a target parked in PRESENT (31)
     // with no access and sync NONE after, taken up again in the same submission (sync NONE, no
     // access before), cleared on both sides. The PC refuses NONE there when the target is used
@@ -2068,6 +2073,33 @@ fn world(timing: bool) {
     submit(6);
     wait(6);
     assert_eq!((DEPTH_PLANE_UNLIKE.get(), textures::SELF_COPIES.get()), (unlike + 1, selfs + 1));
+
+    // Slot 62 out of a texture the card writes (c4): stream's read-back (here one writing a
+    // pattern into the game's memory at the texture's address) made once the card is past the
+    // copy's submission, then the bytes to the destination, before the game's signal passes.
+    fn pattern_read_back(at: u64, _: &ID3D12Resource, _: &D3D12_RESOURCE_DESC, _: u32) -> bool {
+        for (i, b) in unsafe { std::slice::from_raw_parts_mut(at as *mut u8, 4096) }.iter_mut().enumerate() {
+            *b = i as u8 ^ 0x5a;
+        }
+        true
+    }
+    on_texture_read_back(pattern_read_back);
+    let mut game_mem = vec![0u8; 4096];
+    let mut dst_mem = vec![0u8; 256];
+    let (tva, at0) = (game_mem.as_mut_ptr() as u64, pre(rt).at.load(Relaxed));
+    pre(rt).at.store(tva, Relaxed);
+    TEXTURES_AT.write().unwrap().insert(tva, (rt as usize, 4096));
+    mem::set_home(tva as usize, 4096, &real_resource(rt).unwrap(), 0);
+    let outs = COPIES_OUT.get();
+    open();
+    call!(list, 62, fn(u64, u64, u64, u32), dst_mem.as_mut_ptr() as u64, tva + 256, 256, 0);
+    submit(7);
+    wait(7);
+    assert_eq!(COPIES_OUT.get(), outs + 1);
+    assert!(dst_mem.iter().enumerate().all(|(i, &b)| b == (i + 256) as u8 ^ 0x5a), "the texture's bytes read back before the signal passed");
+    mem::clear_home(tva as usize, 4096);
+    TEXTURES_AT.write().unwrap().remove(&tva);
+    pre(rt).at.store(at0, Relaxed);
 
     if timing {
         // Each family N times through gfx's table, then the same call on the PC objects.
@@ -2140,8 +2172,8 @@ fn world(timing: bool) {
         }
         let ours = t.elapsed().as_secs_f64() * 1e6 / 256.0;
         let (qv, ql) = unsafe { pc::<ID3D12CommandQueue>(queue) };
-        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 7).is_ok());
-        wait(7);
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 8).is_ok());
+        wait(8);
         let t = std::time::Instant::now();
         // The same work straight: the list between two timing lists, then a fence signal.
         let f2: ID3D12Fence = unsafe { dev12.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
@@ -2152,8 +2184,8 @@ fn world(timing: bool) {
         }
         let raw = t.elapsed().as_secs_f64() * 1e6 / 256.0;
         rows.push(("execute (queue 35)", ours, raw));
-        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 8).is_ok());
-        wait(8);
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 9).is_ok());
+        wait(9);
         println!("call costs on WARP, debug layer {}: microseconds a call (ours through the table, the same call straight, ours less straight)", if debug_layer_on() { "on" } else { "off" });
         for (name, ours, raw) in rows {
             println!("  {ours:>9.2} {raw:>9.2} {:>9.2}  {name}", ours - raw);
@@ -2181,6 +2213,13 @@ fn world(timing: bool) {
     assert!(call!(dev, 0, fn(*const GUID, *mut P) -> HRESULT, &ID3D12Device::IID, &mut again).is_ok());
     assert!(!again.is_null());
     assert!(call!(again, 2, fn() -> u32,) > 0, "the device keeps its other references");
+
+    // An engine program declaring the remainder table (t244 space 1) beside the slot table gets
+    // a root SRV of its own, bound with the table's address.
+    let bind = engine::parse("stage\tCs\nroot_srv\t255\nroot_srv\t244\n").unwrap();
+    let (_, l) = engine::root_signature(&dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind)]).unwrap();
+    assert!(l.slots.is_some() && l.remainders.is_some() && l.slots != l.remainders && l.views.is_empty());
+    assert!(views::remainders_va().is_some());
 
     // a3: the frame's work reaches the totals at a present (other tests add too: at least ours).
     tallies_to_meter();
