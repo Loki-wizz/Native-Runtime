@@ -138,6 +138,30 @@ fn batching() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_COPY_BATCH").map_or(true, |v| v != "0"))
 }
 
+static HEAPS_INLINE: host::Counter = host::Counter::new("stream: tile heaps made inline, under the wire lock (none was made ahead)");
+static HEAPS_AHEAD: host::Counter = host::Counter::new("stream: tile heaps made ahead, off the wire lock (e3)");
+/// A take left the tiles low: wire's flusher makes a heap ahead.
+pub static HEAPS_LOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A card heap of `tiles` 64 KiB tiles, in mem's ledger as stream's.
+pub fn make_heap(device: &ID3D12Device, tiles: u64, flags: D3D12_HEAP_FLAGS) -> windows::core::Result<ID3D12Heap> {
+    let d = D3D12_HEAP_DESC {
+        SizeInBytes: tiles * 65536,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        Flags: flags,
+        ..Default::default()
+    };
+    let mut h: Option<ID3D12Heap> = None;
+    unsafe { device.CreateHeap(&d, &mut h)? };
+    let h = h.unwrap();
+    mem::ledger::heap("stream: tile heaps", &h);
+    Ok(h)
+}
+
+/// The flags of the two kinds of tile heap: textures' and the window's.
+pub const TEXTURE_TILES: D3D12_HEAP_FLAGS = D3D12_HEAP_FLAGS(D3D12_HEAP_FLAG_DENY_BUFFERS.0 | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES.0);
+pub const WINDOW_HEAP: D3D12_HEAP_FLAGS = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+
 static STALE_JOBS: host::Counter = host::Counter::new("stream: sends dropped at their finish (the range was freed or sent again meanwhile)");
 static UNKNOWN_AS_4KB_S: host::Counter = host::Counter::new("stream: streamed textures with Layout UNKNOWN read as 4KB_S (inferred from the game's texture sizes)");
 static WRITTEN_MADE: host::Counter = host::Counter::new("stream: processor-written textures made on the card (outside the streaming window)");
@@ -793,10 +817,13 @@ impl D3dCard {
     /// One tile of card memory for the window, from a heap that holds buffers.
     fn page_run(&mut self) -> windows::core::Result<Run> {
         if let Some((c, s)) = self.page_tiles.take(1, 1) {
+            if self.page_tiles.free_now() < TILE_CHUNK / 2 {
+                HEAPS_LOW.store(true, std::sync::atomic::Ordering::Release);
+            }
             return Ok((c, s, 1));
         }
         let size = self.page_tiles.chunk_for(1);
-        self.page_heaps.push(Some(self.heap_of(size, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS)?));
+        self.page_heaps.push(Some(self.heap_of(size, WINDOW_HEAP)?));
         TILE_HEAPS.hit();
         let c = self.page_tiles.add(size);
         let (c2, s) = self.page_tiles.take(1, 1).filter(|r| r.0 == c).expect("a new heap holds the tile");
@@ -1322,6 +1349,9 @@ impl D3dCard {
     fn tile_run(&mut self, n: u32) -> windows::core::Result<Vec<Run>> {
         let n = n as u64;
         if let Some(p) = self.tiles.take_pieces(n) {
+            if self.tiles.free_now() < TILE_CHUNK / 2 {
+                HEAPS_LOW.store(true, std::sync::atomic::Ordering::Release);
+            }
             return Ok(p);
         }
         let size = self.tiles.chunk_for(n - self.tiles.free_now());
@@ -1332,21 +1362,33 @@ impl D3dCard {
     }
 
     fn heap(&self, tiles: u64) -> windows::core::Result<ID3D12Heap> {
-        self.heap_of(tiles, D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES)
+        self.heap_of(tiles, TEXTURE_TILES)
     }
 
     fn heap_of(&self, tiles: u64, flags: D3D12_HEAP_FLAGS) -> windows::core::Result<ID3D12Heap> {
-        let d = D3D12_HEAP_DESC {
-            SizeInBytes: tiles * 65536,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Flags: flags,
-            ..Default::default()
-        };
-        let mut h: Option<ID3D12Heap> = None;
-        unsafe { self.device.CreateHeap(&d, &mut h)? };
-        let h = h.unwrap();
-        mem::ledger::heap("stream: tile heaps", &h);
-        Ok(h)
+        HEAPS_INLINE.hit();
+        make_heap(&self.device, tiles, flags)
+    }
+
+    /// e3: what heaps to make ahead (off the lock, by wire's flusher): (device, tile heap
+    /// tiles if the texture tiles run low, window heap tiles if the window's run low). Low is
+    /// under half a heap free, so a heap made ahead never meets another wholly free one and is
+    /// never given straight back (`release_empty` keeps the lowest empty heap).
+    pub fn heaps_wanted(&self) -> (ID3D12Device, Option<u64>, Option<u64>) {
+        let low = |r: &Runs, any: bool| (any && r.free_now() < TILE_CHUNK / 2).then(|| r.chunk_for(1));
+        (self.device.clone(), low(&self.tiles, !self.tile_heaps.is_empty()), low(&self.page_tiles, self.window.is_some()))
+    }
+
+    /// A heap made ahead joins the tile heaps (`pages`: the window's).
+    pub fn add_heap(&mut self, h: ID3D12Heap, tiles: u64, pages: bool) {
+        HEAPS_AHEAD.hit();
+        if pages {
+            self.page_heaps.push(Some(h));
+            self.page_tiles.add(tiles);
+        } else {
+            self.tile_heaps.push(Some(h));
+            self.tiles.add(tiles);
+        }
     }
 
     /// Gives a reserved texture's subresource card memory if it has none (the packed levels
@@ -2234,7 +2276,7 @@ mod tests {
         let shape = layout::Shape::of(3, 64, 64, 1, 1, 61, 0x100, 1).unwrap();
         let bytes: Vec<u8> = (0..shape.slice).map(|i| (i * 7) as u8).collect();
         let n = 512u32;
-        let mut run = |card: &mut D3dCard, each: bool| -> f64 {
+        let run = |card: &mut D3dCard, each: bool| -> f64 {
             let t = std::time::Instant::now();
             for _ in 0..n {
                 card.convert_into(&res, &d, &shape.pattern, &shape.levels, &[0], &|_| &bytes[..]).unwrap();
@@ -2255,6 +2297,28 @@ mod tests {
         };
         assert!(read_back(&mut card, &res, &d, 1)[0] == lin, "the batched copies' bytes");
         assert!(batched < each, "{batched} us batched against {each} us alone");
+    }
+
+    /// e3: tiles taken until under half a heap is free ask for a heap ahead; one made off the
+    /// card's lock and added serves the next takes with no heap made inline.
+    #[test]
+    fn tile_heaps_are_made_ahead_when_tiles_run_low() {
+        let device = warp();
+        let mut card = D3dCard::new(device.clone(), |_, _| {}).unwrap();
+        assert_eq!(card.heaps_wanted().1, None, "no heap yet: nothing to keep ahead of");
+        card.tile_run(1).unwrap();
+        assert_eq!(card.heaps_wanted().1, None, "a heap nearly all free");
+        HEAPS_LOW.store(false, std::sync::atomic::Ordering::Release);
+        card.tile_run((TILE_CHUNK / 2) as u32).unwrap();
+        assert!(HEAPS_LOW.load(std::sync::atomic::Ordering::Acquire), "the take marked the tiles low");
+        let (dev, tiles, _) = card.heaps_wanted();
+        let n = tiles.expect("a heap wanted");
+        let h = make_heap(&dev, n, TEXTURE_TILES).unwrap();
+        card.add_heap(h, n, false);
+        assert_eq!(card.heaps_wanted().1, None, "enough free again");
+        let inline = HEAPS_INLINE.get();
+        card.tile_run((TILE_CHUNK / 2) as u32).unwrap();
+        assert_eq!(HEAPS_INLINE.get(), inline, "served by the heap made ahead");
     }
 
     #[test]

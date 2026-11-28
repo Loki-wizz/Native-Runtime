@@ -210,6 +210,9 @@ impl Card for NoCard {
 fn flusher() {
     loop {
         std::thread::sleep(std::time::Duration::from_millis(1));
+        if crate::card::HEAPS_LOW.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            make_heaps_ahead();
+        }
         if crate::card::BATCH_OPEN.swap(false, std::sync::atomic::Ordering::AcqRel) {
             let mut g = wire_lock!();
             if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
@@ -217,6 +220,26 @@ fn flusher() {
                     host::log!("stream: a copy batch refused: {e}");
                 }
             }
+        }
+    }
+}
+
+/// e3: the heaps the card runs low on, made without the lock (a 64 MiB CreateHeap takes
+/// milliseconds) and then added under it: a mapping call of the game's never makes one.
+fn make_heaps_ahead() {
+    let want = live(&mut wire_lock!()).and_then(|l| l.card.as_ref()).map(|c| c.heaps_wanted());
+    let Some((dev, tiles, pages)) = want else { return };
+    let made: Vec<_> = [(tiles, false, crate::card::TEXTURE_TILES), (pages, true, crate::card::WINDOW_HEAP)]
+        .into_iter()
+        .filter_map(|(n, p, f)| n.and_then(|n| crate::card::make_heap(&dev, n, f).ok().map(|h| (h, n, p))))
+        .collect();
+    if made.is_empty() {
+        return;
+    }
+    let mut g = wire_lock!();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        for (h, n, p) in made {
+            c.add_heap(h, n, p);
         }
     }
 }
