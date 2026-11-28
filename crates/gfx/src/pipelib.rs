@@ -352,6 +352,12 @@ fn open(dev: &ID3D12Device) -> Option<Lib> {
 
 static LOAD_MISSES: host::Counter = host::Counter::new("gfx: pipeline library loads that failed for a key it holds (theory: 0)");
 
+/// The library's calls one at a time (load, store, serialize). Loads on many threads from a library
+/// opened from its file end the process in the runtime (pass 2 of the prebuild, with and without
+/// the debug layer: an access violation within 30 s; one at a time, 220,076 loads, none refused).
+/// ponytail: loads wait behind a serialize (about 2 s for 400 MB), which runs only after a pipeline was made.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
 /// `key`'s pipeline from the library, only if the library holds it.
 fn load<T>(key: u128, f: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<T>) -> Option<T> {
     // A library busy storing or serializing is a miss (the pipeline is made), never a wait: the
@@ -370,7 +376,10 @@ fn load<T>(key: u128, f: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows
     let lib = g.as_ref().filter(|l| l.held.contains(&key)).map(|l| l.lib.clone())?;
     drop(g);
     let n = name(key);
-    let r = f(&lib, PCWSTR(n.as_ptr())).ok();
+    let r = {
+        let _one = ONE_AT_A_TIME.lock().unwrap();
+        f(&lib, PCWSTR(n.as_ptr())).ok()
+    };
     if r.is_none() {
         LOAD_MISSES.hit();
     }
@@ -408,7 +417,12 @@ fn store(key: u128, p: &ID3D12PipelineState) {
 
 fn store_in(l: &mut Lib, key: u128, p: &ID3D12PipelineState) {
     let n = name(key);
-    if !l.held.contains(&key) && unsafe { l.lib.StorePipeline(PCWSTR(n.as_ptr()), p) }.is_ok() {
+    if !l.held.contains(&key) && unsafe {
+        let _one = ONE_AT_A_TIME.lock().unwrap();
+        l.lib.StorePipeline(PCWSTR(n.as_ptr()), p)
+    }
+    .is_ok()
+    {
         l.held.insert(key);
         l.dirty = true;
     }
@@ -551,8 +565,11 @@ pub(crate) fn flush() {
             }
         }
         if let Some(l) = g.as_mut().filter(|l| l.dirty) {
+            let one = ONE_AT_A_TIME.lock().unwrap();
             let mut b = vec![0u8; unsafe { l.lib.GetSerializedSize() }];
-            if unsafe { l.lib.Serialize(&mut b) }.is_ok() {
+            let written = unsafe { l.lib.Serialize(&mut b) }.is_ok();
+            drop(one);
+            if written {
                 let mut f = l.header.to_vec();
                 f.extend_from_slice(&(l.held.len() as u64).to_le_bytes());
                 for k in &l.held {
