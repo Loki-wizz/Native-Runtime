@@ -91,17 +91,38 @@ V main(uint id : SV_VertexID) {
 }
 
 /// The lifted pixel stage with its `Out` reinterpreted as uint4 targets.
-fn pixel_stage(hlsl: &str, outs: &[(String, String)], has_in: bool) -> String {
-    let mut s = hlsl.replace("Out main(In i)", "Out lifted(In i)").replace("Out main()", "Out lifted()");
-    s += "struct OutU {\n";
+/// Whether the console program itself reads the pixel position (its input registers are not
+/// modelled yet). Lane C's fade test (`cov_ = ...`) reads it too; that line is ours, not the
+/// console's.
+fn reads_position(hlsl: &str) -> bool {
+    hlsl.lines().any(|x| x.contains("i.pos_") && !x.trim_start().starts_with("cov_ ="))
+}
+
+fn pixel_stage(hlsl: &str, outs: &[(String, String)], _has_in: bool) -> String {
+    // The wrapper takes the lifted entry's own parameters, whatever they are (In i, the
+    // position, lane C's coverage output), and passes them through.
+    let params = main_params(hlsl);
+    let decl: Vec<String> = params.iter().map(|(t, n, sem)| if sem.is_empty() { format!("{t} {n}") } else { format!("{t} {n} : {sem}") }).collect();
+    let args: Vec<&str> = params.iter().map(|p| p.1.as_str()).collect();
+    let mut s = hlsl.replacen("Out main(", "Out lifted(", 1);
+    s += "struct OutU {
+";
     for (f, _) in outs {
-        s += &format!("    uint4 {f} : SV_Target{};\n", &f[1..]);
+        s += &format!("    uint4 {f} : SV_Target{};
+", &f[1..]);
     }
-    s += &format!("}};\nOutU main({}) {{\n    Out o = lifted({});\n    OutU u;\n", if has_in { "In i" } else { "" }, if has_in { "i" } else { "" });
+    s += &format!("}};
+OutU main({}) {{
+    Out o = lifted({});
+    OutU u;
+", decl.join(", "), args.join(", "));
     for (f, _) in outs {
-        s += &format!("    u.{f} = asuint(o.{f});\n");
+        s += &format!("    u.{f} = asuint(o.{f});
+");
     }
-    s + "    return u;\n}\n"
+    s + "    return u;
+}
+"
 }
 
 /// The reference's exports as the HLSL fields would hold them: `o{n}` for colour target n.
@@ -1090,7 +1111,7 @@ fn check_vertex(dxc: &shader::dxc::Dxc, warp: &Warp, key: &str, l: &shader::lift
 /// reference fed the same values as P0, P10, P20.
 fn check_pixel(dxc: &shader::dxc::Dxc, warp: &Warp, l: &shader::lift::Lifted, key: &str, p: &shader::store::Program, env: &shader::lift::Env) -> Result<Tally, String> {
     let ins = inputs(&l.hlsl);
-    if l.hlsl.contains("i.pos_") {
+    if reads_position(&l.hlsl) {
         return Err("reads the position (its input registers are not modelled yet)".into());
     }
     let (sregs, mut mem, bufs) = timed(RES, || resources(l, p, env))?;
@@ -1150,7 +1171,7 @@ fn vertex_pair_stage(hlsl: &str) -> String {
 /// pixel program as P0, P10, P20. Returns the comparison and whether a parameter the pixel
 /// program reads differs between the vertices.
 fn check_pair(dxc: &shader::dxc::Dxc, warp: &Warp, (vk, vl, vp, venv): (&str, &shader::lift::Lifted, &shader::store::Program, &shader::lift::Env), (pk, pl, pp, penv): (&str, &shader::lift::Lifted, &shader::store::Program, &shader::lift::Env)) -> Result<(Tally, bool), String> {
-    if pl.void || pl.hlsl.contains("i.pos_") || !vl.outputs.iter().any(|(f, _)| f == "pos") {
+    if pl.void || reads_position(&pl.hlsl) || !vl.outputs.iter().any(|(f, _)| f == "pos") {
         return Err("pixel program void or reading the position, or vertex program without one".into());
     }
     vertex_inputs_ok(vl)?;
