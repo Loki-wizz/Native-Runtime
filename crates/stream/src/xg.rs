@@ -146,13 +146,9 @@ extern "system" fn element_offset(p: *mut c_void, plane: u32, mip: u32, x: u64, 
     }
     let (x, y, z) = (x as usize, y as usize, z as usize);
     let at = s.levels.get(mip as usize).filter(|l| plane == 0 && sample == 0 && x < l.w && y < l.h.max(1) && z < if l.d > 1 { l.d } else { s.arrays as usize }).map(|l| {
-        let p = s.pattern;
-        let (slice, inner) = match l.tail {
-            None if l.d > 1 => (0, p.offset3(l.w, l.h, x, y, z)),
-            None => (z, p.offset(l.w, x, y)),
-            Some((ox, oy)) => (z, p.offset(p.bw, ox + x, oy + y)),
-        };
-        (slice * s.slice + l.start + inner) as u64
+        // A volume's z is in the level (its planes); an array's the slice.
+        let (slice, z) = if l.d > 1 || l.zplane > 0 { (0, z) } else { (z, 0) };
+        (slice * s.slice + l.start + l.offset(s.pattern, x, y, z)) as u64
     });
     match at {
         Some(at) => {
@@ -327,6 +323,112 @@ mod tests {
 
     unsafe fn slot<F>(c: *mut c_void, at: usize) -> F {
         unsafe { std::mem::transmute_copy(&(*(*c.cast::<*const [*const c_void; 16]>()))[at / 8]) }
+    }
+
+    /// Debugging aid (VICTORY_KIT_PROBE=dim,w,h,d,levels,format): the kit XG's level offsets,
+    /// size, and each level's element (x, y, z) offsets for its first block.
+    #[test]
+    fn kit_probe() {
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        let Ok(spec) = std::env::var("VICTORY_KIT_PROBE") else { return };
+        let v: Vec<u32> = spec.split(',').map(|x| x.parse().unwrap()).collect();
+        let path = r"C:\Claude\tools\gdkx\2026.10\gxdk\Microsoft GDK\261000\GXDK\bin\Scarlett\xg_xs.dll";
+        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let lib = unsafe { LoadLibraryW(windows::core::PCWSTR(wide.as_ptr())) }.unwrap();
+        type Create = unsafe extern "C" fn(*const u32, *mut *mut c_void) -> i32;
+        let name = if v[0] == 3 { windows::core::s!("XGCreateTexture2DComputer") } else { windows::core::s!("XGCreateTexture3DComputer") };
+        let f: Create = unsafe { std::mem::transmute(GetProcAddress(lib, name).unwrap()) };
+        let (w, h, d, mips, fmt) = (v[1], v[2], v[3], v[4], v[5]);
+        let desc: Vec<u32> = if v[0] == 3 { vec![w, h, mips, d, fmt, 1, 0, 0, 8, 0, 0, 5, 0] } else { vec![w, h, d, mips, fmt, 0, 8, 0, 0, 5, 0] };
+        let mut kit = std::ptr::null_mut();
+        assert!(unsafe { f(desc.as_ptr(), &mut kit) } >= 0);
+        type Size = unsafe extern "C" fn(*mut c_void) -> u64;
+        type Mip = unsafe extern "C" fn(*mut c_void, u32, u32) -> u64;
+        type Offset = unsafe extern "C" fn(*mut c_void, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
+        let (size, mip, off): (Size, Mip, Offset) = unsafe { (slot(kit, 0x18), slot(kit, 0x28), slot(kit, 0x30)) };
+        eprintln!("size {:#x}", unsafe { size(kit) });
+        for m in 0..mips {
+            let (lw, lh, ld) = ((w >> m).max(1), (h >> m).max(1), (d >> m).max(1));
+            let o = |x: u64, y: u32, z: u32| unsafe { off(kit, 0, m, x, y, z, 0, std::ptr::null_mut()) };
+            eprintln!("level {m} {lw}x{lh}x{ld}: mip offset {:#x}; (0,0,0) {:#x} (1,0,0) {:#x} (0,1,0) {:#x} (0,0,1) {:#x}", unsafe { mip(kit, 0, m) }, o(0, 0, 0), o(1, 0, 0), o(0, 1, 0), o(0, 0, 1));
+        }
+    }
+
+    /// The owner's console kit's PC-side XG (`xg_xs.dll`, GXDK bin\Scarlett; VICTORY_KIT_XG
+    /// names another copy) as an oracle: every texel element offset of our computer against the
+    /// kit's (its GetTexelElementOffsetBytes, vtable slot 6 as ours), for the 4KB_S shapes the
+    /// game's streamed textures take that no game texture checked: 1- and 2-byte 2D textures and
+    /// volumes, with the checked 4-, 8- and 16-byte ones alongside. Skipped without the kit.
+    #[test]
+    fn element_offsets_agree_with_the_kits_xg() {
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        let path = std::env::var("VICTORY_KIT_XG").unwrap_or_else(|_| r"C:\Claude\tools\gdkx\2026.10\gxdk\Microsoft GDK\261000\GXDK\bin\Scarlett\xg_xs.dll".into());
+        if !std::path::Path::new(&path).is_file() {
+            eprintln!("SKIPPED: no kit xg_xs.dll at {path}");
+            return;
+        }
+        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let lib = unsafe { LoadLibraryW(windows::core::PCWSTR(wide.as_ptr())) }.unwrap();
+        type Create = unsafe extern "C" fn(*const u32, *mut *mut c_void) -> i32;
+        let f2: Create = unsafe { std::mem::transmute(GetProcAddress(lib, windows::core::s!("XGCreateTexture2DComputer")).unwrap()) };
+        let f3: Create = unsafe { std::mem::transmute(GetProcAddress(lib, windows::core::s!("XGCreateTexture3DComputer")).unwrap()) };
+        type Offset = unsafe extern "C" fn(*mut c_void, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
+        type Rel = unsafe extern "C" fn(*mut c_void) -> u32;
+        // (dimension 3 2D / 4 3D, width, height, depth or slices, levels, DXGI format)
+        let cases: &[(i32, u32, u32, u32, u16, u32)] = &[
+            (3, 256, 128, 1, 1, 61), (3, 100, 37, 1, 1, 61), (3, 64, 64, 1, 7, 61), (3, 1, 1, 1, 1, 61),
+            (3, 256, 128, 1, 1, 49), (3, 77, 130, 1, 1, 56), (3, 128, 128, 1, 8, 49), (3, 512, 512, 3, 10, 49),
+            (3, 256, 256, 1, 9, 28), (3, 200, 120, 1, 8, 10), (3, 128, 64, 1, 8, 2), (3, 256, 256, 1, 9, 71),
+            (4, 32, 32, 32, 1, 61), (4, 20, 9, 17, 1, 61), (4, 32, 32, 32, 1, 49), (4, 64, 16, 8, 1, 49),
+            (4, 20, 9, 17, 1, 28), (4, 16, 16, 16, 1, 10), (4, 8, 8, 8, 1, 2),
+            // Volumes with mip chains (the game's two: 32^3 R8 x 6, 128^3 BC5 x 8), and others.
+            (4, 32, 32, 32, 6, 61), (4, 128, 128, 128, 8, 83), (4, 64, 64, 64, 7, 28), (4, 64, 32, 16, 7, 49),
+            (4, 100, 60, 20, 7, 10), (4, 16, 16, 16, 5, 2), (4, 256, 256, 64, 9, 71), (4, 40, 24, 33, 6, 61),
+        ];
+        let mut bad = vec![];
+        for &(dim, w, h, d, mips, fmt) in cases {
+            let ours_desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION(dim), Width: w as u64, Height: h, DepthOrArraySize: d as u16, MipLevels: mips, Format: DXGI_FORMAT(fmt as i32), SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default() };
+            let mut ours = std::ptr::null_mut();
+            assert_eq!(create_texture_computer((&ours_desc as *const D3D12_RESOURCE_DESC).cast(), &mut ours), S_OK);
+            // XG_TEXTURE2D_DESC / XG_TEXTURE3D_DESC (xg_xs.h): bind flag 8 a shader resource,
+            // swizzle mode 5 (4KB_S).
+            let kit_desc: Vec<u32> = if dim == 3 { vec![w, h, mips as u32, d, fmt, 1, 0, 0, 8, 0, 0, 5, 0] } else { vec![w, h, d, mips as u32, fmt, 0, 8, 0, 0, 5, 0] };
+            let mut kit = std::ptr::null_mut();
+            let hr = unsafe { if dim == 3 { f2(kit_desc.as_ptr(), &mut kit) } else { f3(kit_desc.as_ptr(), &mut kit) } };
+            assert!(hr >= 0, "kit computer for {dim} {w}x{h}x{d} format {fmt}: {hr:#x}");
+            let (ko, oo): (Offset, Offset) = unsafe { (slot(kit, 0x30), slot(ours, 0x30)) };
+            let s = &unsafe { this(ours) }.shape;
+            let (mut checked, mut first) = (0u64, None);
+            for (mip, l) in s.levels.iter().enumerate() {
+                let zs = if dim == 4 { l.d } else { d as usize };
+                for z in 0..zs as u32 {
+                    for y in 0..l.h.max(1) as u32 {
+                        for x in 0..l.w as u64 {
+                            let (a, b) = unsafe { (ko(kit, 0, mip as u32, x, y, z, 0, std::ptr::null_mut()), oo(ours, 0, mip as u32, x, y, z, 0, std::ptr::null_mut())) };
+                            checked += 1;
+                            if a != b && first.is_none() {
+                                first = Some(format!("level {mip} ({x}, {y}, {z}): kit {a:#x}, ours {b:#x}"));
+                            }
+                        }
+                    }
+                }
+            }
+            type Size = unsafe extern "C" fn(*mut c_void) -> u64;
+            let kit_size = unsafe { (slot::<Size>(kit, 0x18))(kit) };
+            let our_size = (s.slice * s.arrays as usize) as u64;
+            if kit_size != our_size && first.is_none() {
+                first = Some(format!("size: kit {kit_size:#x}, ours {our_size:#x}"));
+            }
+            eprintln!("dim {dim} {w}x{h}x{d} levels {mips} format {fmt}: {checked} elements, {}", first.as_deref().unwrap_or("all agree"));
+            if let Some(f) = first {
+                bad.push(format!("dim {dim} {w}x{h}x{d} levels {mips} format {fmt}: {f}"));
+            }
+            unsafe {
+                (slot::<Rel>(kit, 0x08))(kit);
+                (slot::<Rel>(ours, 0x08))(ours);
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     /// As the game uses it: the layout's level offsets and sizes are the chain stream reads

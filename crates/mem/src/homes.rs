@@ -174,6 +174,21 @@ pub fn set_outer_home_filled(va: usize, len: usize, resource: &ID3D12Resource, o
     set_outer(va, Entry { filled: Some(filled), ..Entry::new(len, resource, offset) });
 }
 
+/// Enclosing homes that overlap one another, set together (stream's window parts, lane E: each
+/// part also maps the next part's first bytes, so a buffer across a part boundary still has one
+/// home covering it, `home_covering`). Earlier homes they overlap are dropped; these keep each
+/// other. A lookup at an address in two takes the first listed.
+pub fn set_outer_homes_filled(parts: &[(usize, usize, ID3D12Resource)], filled: fn(u64) -> bool) {
+    let gone: Vec<(usize, Entry)> = {
+        let mut g = OUTER.write().unwrap();
+        let (keep, gone) = std::mem::take(&mut *g).into_iter().partition(|(b, x)| parts.iter().all(|(va, len, _)| b + x.len <= *va || *b >= va + len));
+        *g = keep;
+        g.extend(parts.iter().map(|(va, len, r)| (*va, Entry { filled: Some(filled), ..Entry::new(*len, r, 0) })));
+        gone
+    };
+    drop(gone);
+}
+
 fn set_outer(va: usize, e: Entry) {
     let len = e.len;
     let gone: Vec<(usize, Entry)> = {

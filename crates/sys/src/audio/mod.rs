@@ -202,7 +202,9 @@ fn silent(kind: u32, id: u32) {
     }
     let mut r = RESULTS.lock().unwrap_or_else(|e| e.into_inner());
     match kind {
-        1 | 3 => r.push_back((kind, id, 0)),
+        // 2 deactivate and 4 notify (the old layer's names for the five kinds: activate, deactivate,
+        // process, notify, reset): one result each, as every command gets.
+        1 | 2 | 3 | 4 => r.push_back((kind, id, 0)),
         5 => r.extend([(5, id, 0), (2, id, 0)]),
         _ => {
             host::log!("sys: audio command of type {kind} (voice {id})");
