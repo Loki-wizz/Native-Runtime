@@ -83,7 +83,10 @@ fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, de
                     let s = c.next;
                     if s / CHUNK == c.heaps.len() as u32 {
                         let h: ID3D12DescriptorHeap = match unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: CHUNK, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, NodeMask: 0 }) } {
-                            Ok(h) => h,
+                            Ok(h) => {
+                                mem::ledger::descriptors("gfx: view cache heaps", &h);
+                                h
+                            }
                             Err(e) => {
                                 host::log!("gfx: a view cache heap failed: {e}");
                                 drop(g);

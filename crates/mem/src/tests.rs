@@ -513,3 +513,46 @@ fn a_covering_home_holds_the_whole_range_past_an_inner_one() {
     clear_home(at, 65536);
     clear_outer_home(at);
 }
+
+/// Card memory by owner: a committed card buffer and a card heap count against their owner from
+/// their creation, and leave the figure when the runtime destroys them; upload memory is not
+/// card memory.
+#[test]
+fn card_memory_is_counted_by_owner_until_released() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    let owner = "ledger test";
+    let of = || ledger::owners().into_iter().find(|o| o.0 == owner).map_or((0, 0), |o| (o.1, o.2));
+    let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 1 << 20, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+    let make = |ty| {
+        let mut r: Option<ID3D12Resource> = None;
+        let state = if ty == D3D12_HEAP_TYPE_UPLOAD { D3D12_RESOURCE_STATE_GENERIC_READ } else { D3D12_RESOURCE_STATE_COMMON };
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let (card, upload) = (make(D3D12_HEAP_TYPE_DEFAULT), make(D3D12_HEAP_TYPE_UPLOAD));
+    ledger::resource(owner, &card);
+    ledger::resource(owner, &upload);
+    assert_eq!(of(), (1 << 20, 1), "the card buffer only");
+    let mut h: Option<ID3D12Heap> = None;
+    unsafe { dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: 4 << 20, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, ..Default::default() }, &mut h) }.unwrap();
+    let h = h.unwrap();
+    ledger::heap(owner, &h);
+    let mut p: Option<ID3D12Resource> = None;
+    unsafe { dev.CreatePlacedResource(&h, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut p) }.unwrap();
+    let p = p.unwrap();
+    assert_eq!(of(), (5 << 20, 2));
+    drop((card, upload));
+    assert_eq!(of(), (4 << 20, 1), "the buffer left the figure with its destruction");
+    drop((p, h));
+    assert_eq!(of(), (0, 0));
+}

@@ -1508,6 +1508,7 @@ unsafe extern "system" fn dev_create_heap(this: *mut c_void, desc: *const D3D12_
     let r = unsafe { dev.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&d) };
     d.NumDescriptors = game_n;
     if let Ok(h) = &r {
+        mem::ledger::descriptors("the game's descriptor heaps", h);
         if d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && d.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE {
             let _ = SAMPLERS.compare_exchange(std::ptr::null_mut(), h.as_raw(), AcqRel, Acquire);
         }
@@ -1857,6 +1858,14 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     views::set_facts(game, [3, 4, bytes.div_ceil(4), bytes, 0, 0x1688, 1, 0]);
     let d = raw((home.offset - rem as u64) / 4, (rem + bytes).div_ceil(4).max(1));
     viewcache::srv(&dev, home.resource.as_raw(), Some(&d), h);
+}
+
+/// A committed resource just made (`real`, a raw ID3D12Resource) counted against `owner` while it
+/// is in card memory (mem's ledger).
+fn card_owned(owner: &'static str, real: *mut c_void) {
+    if let Some(r) = unsafe { ID3D12Resource::from_raw_borrowed(&real) } {
+        mem::ledger::resource(owner, r);
+    }
 }
 
 /// Diag, kept on: a resource gfx made as its address's own card home must still be that home
@@ -2296,6 +2305,9 @@ unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const 
         let (v, r) = pc::<ID3D12Device>(this);
         (v.CreateCommittedResource)(r, props, pcrange::heap_flags(flags), desc, D3D12_RESOURCE_STATES(pcrange::state(state.0)), clear, &ID3D12Resource::IID, &mut real)
     };
+    if hr.is_ok() {
+        card_owned("the game's resources", real);
+    }
     if hr.is_err() {
         let d = unsafe { &*desc };
         host::log!("gfx: committed resource failed {hr:?}: dim {} {}x{}x{} levels {} format {} flags {} heap {} heap flags {}",
@@ -2490,6 +2502,9 @@ unsafe extern "system" fn dev_create_committed3(this: *mut c_void, props: *const
     let ours = casts(&d);
     let (ncast, cast) = if ncast == 0 && !ours.is_empty() { (ours.len() as u32, ours.as_ptr()) } else { (ncast, cast) };
     let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, flags, &d, layout, clear, real_of(session), ncast, cast, &ID3D12Resource::IID, &mut real) };
+    if hr.is_ok() {
+        card_owned("the game's resources", real);
+    }
     if hr.is_err() {
         host::log!("gfx: committed resource (3) failed {hr:?}: dim {} {}x{}x{} levels {} format {} flags {:#x} heap {} layout {}",
             d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, p.Type.0, layout.0);
@@ -2549,6 +2564,7 @@ fn make_parts(dev: &ID3D12Device10, va: u64, d: &D3D12_RESOURCE_DESC1, layout: D
                 let mut r = std::ptr::null_mut();
                 unsafe { (Interface::vtable(dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &pd, layout, std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut r) }.ok()?;
                 let r = unsafe { ID3D12Resource::from_raw(r) };
+                mem::ledger::resource("the game's resources", &r);
                 mem::set_home(a as usize, s.len as usize, &r, 0);
                 Ok(Part { offset: s.offset, len: s.len, res: r, res_off: 0, card: true })
             } else {
@@ -3656,6 +3672,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
             let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
             if hr.is_ok() {
+                card_owned("the game's resources", real);
                 mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
             }
             hr
@@ -3691,6 +3708,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
                 let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
                 let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
                 if hr.is_ok() {
+                    card_owned("the game's textures made in place", real);
                     mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
                     own_home = len;
                 }

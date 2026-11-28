@@ -178,11 +178,29 @@ fn gauges(f: &crate::Figures, streamed_on_card: u64, info: &DXGI_QUERY_VIDEO_MEM
         ("mem: 4 processor-only PC MB", mb(f.pc[3] as u64)),
         ("mem: pages shown nowhere MB", mb(f.pages_nowhere as u64)),
         ("mem: card in none of mem's homes MB", mb(info.CurrentUsage.saturating_sub(streamed_on_card + card2 as u64))),
+        // What is in use beyond mem's homes and every owner's figure: the driver's own (the
+        // pipelines it holds, the runtime's), and anything made with no owner named.
+        ("mem: card in no owner's figure MB", mb(info.CurrentUsage.saturating_sub(card2 as u64 + crate::ledger::total()))),
     ];
+    for (owner, bytes, _) in crate::ledger::owners() {
+        g.push((owner_gauge(owner), mb(bytes.max(0) as u64)));
+    }
     if let Some((w, _, total)) = word {
         g.push(("mem: loader word MB", mb(w)));
         g.push(("mem: loader total MB", mb(total)));
     }
+    g
+}
+
+/// The gauge name of an owner's card bytes (made once per owner).
+fn owner_gauge(owner: &'static str) -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<(&'static str, &'static str)>> = std::sync::Mutex::new(Vec::new());
+    let mut n = NAMES.lock().unwrap();
+    if let Some(&(_, g)) = n.iter().find(|x| x.0 == owner) {
+        return g;
+    }
+    let g: &'static str = Box::leak(format!("mem: card held by {owner} MB").into_boxed_str());
+    n.push((owner, g));
     g
 }
 
@@ -197,8 +215,10 @@ pub(crate) fn line(f: &crate::Figures, streamed_on_card: u64, system: u64, info:
         Some((w, game, total)) => format!("loader word {} MB (game's {}, loader's total {})", mb(w), mb(game), mb(total)),
         None => "loader word not kept".into(),
     };
+    let owners: String = crate::ledger::owners().iter().filter(|o| o.1 > 0).map(|(o, b, n)| format!(", {o} {} MB in {n}", mb(*b as u64))).collect();
+    let unowned = mb(info.CurrentUsage.saturating_sub(kind2_card + crate::ledger::total()));
     format!(
-        "mem line: 1 static assets PC {} MB, card copies {} MB (stream's system pages {} MB) | 2 per-frame PC {} MB, card {} MB (pool {} MB{}, pieces {} MB, ring {} MB) | 3 card results PC {} MB | 4 processor-only PC {} MB | pages shown nowhere {} MB | card {} of {} MB budget, {} MB of it in none of mem's homes (gfx's targets and resources, ray tracing, the driver) | {word}",
+        "mem line: 1 static assets PC {} MB, card copies {} MB (stream's system pages {} MB) | 2 per-frame PC {} MB, card {} MB (pool {} MB{}, pieces {} MB, ring {} MB) | 3 card results PC {} MB | 4 processor-only PC {} MB | pages shown nowhere {} MB | card {} of {} MB budget, {} MB of it in none of mem's homes (by owner{owners}; in no owner's figure {unowned} MB: the driver's pipelines and its own) | {word}",
         mb(f.pc[0] as u64), mb(streamed_on_card), mb(system),
         mb(f.pc[1] as u64), mb(kind2_card), mb(f.pool.0 as u64), if f.pool.1 || f.pool.0 == 0 { "" } else { " upload heaps in PC memory" }, mb(f.pieces as u64), mb(f.ring as u64),
         mb(f.pc[2] as u64), mb(f.pc[3] as u64), mb(f.pages_nowhere as u64),
