@@ -798,8 +798,16 @@ fn resources_with(l: &shader::lift::Lifted, p: &shader::store::Program, env: &sh
     };
     let lay = shader::layout::parse(&p.layout);
     // Root constants: dword j of bR in user register base + off + j, and in the cbuffer.
-    for &(reg, off) in &lay.constants {
-        let Some(num) = rs.params.iter().find_map(|x| if let Param::Constants { reg: r, num } = x { (*r == reg).then_some(*num) } else { None }) else { continue };
+    // Root constants: the layout names the parameter by index (lane X, X-541); its first user
+    // register follows the parameters before it (a table one, constants one per dword, a root
+    // descriptor two), as the lift places them.
+    let size = |x: &Param| match x { Param::Table { .. } => 1, Param::Constants { num, .. } => *num, _ => 2 };
+    for &(reg, idx) in &lay.constants {
+        let Some(&Param::Constants { reg: r0, num }) = rs.params.get(idx as usize) else { continue };
+        if r0 != reg {
+            continue;
+        }
+        let off: u32 = rs.params[..idx as usize].iter().map(size).sum();
         if let Some(b) = bufs.iter_mut().find(|b| b.name == format!("rc{reg}")) {
             for j in 0..num as usize {
                 sregs.push(((base + off) as usize + j, u32::from_le_bytes(b.bytes[4 * j..4 * j + 4].try_into().unwrap())));
@@ -823,6 +831,7 @@ fn resources_with(l: &shader::lift::Lifted, p: &shader::store::Program, env: &sh
     // Heap view (k, i) is range i of the k-th table that holds views (lane C's order).
     let view_tables: Vec<usize> = rs.params.iter().filter_map(|x| if let Param::Table { ranges, .. } = x { Some(ranges) } else { None }).enumerate().filter(|(_, r)| !r.iter().all(|x| x.0 == shader::rootsig::Range::Sampler)).map(|(t, _)| t).collect();
     let tables_ranges: Vec<&Vec<(shader::rootsig::Range, u32)>> = rs.params.iter().filter_map(|x| if let Param::Table { ranges, .. } = x { Some(ranges) } else { None }).collect();
+    let mut facts: Vec<(usize, [u32; 8])> = vec![];
     let heap_view_of = |b: &shader::layout::Binding| -> Option<usize> {
         let k = view_tables.iter().position(|&t| t == b.table as usize)? as u32;
         let want = if b.kind == 0x302 { shader::rootsig::Range::Cbv } else { shader::rootsig::Range::Srv };
@@ -847,13 +856,36 @@ fn resources_with(l: &shader::lift::Lifted, p: &shader::store::Program, env: &sh
                 0x300 => format!("tb{}_{space}", b.register),
                 _ => continue,
             };
-            let Some(n) = index(&bufs, name).or(hv) else { continue };
-            // Buffer resource (RDNA 2 guide 8.1.8 table 37): base, stride 0, num_records = size,
-            // dst_sel XYZW, format 32_FLOAT, OOB_SELECT 3 (raw).
-            vec![at(n) as u32, (at(n) >> 32) as u32 & 0xffff, SIZE as u32, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 3 << 28]
+            let root = index(&bufs, name);
+            let Some(n) = root.or(hv) else { continue };
+            if root.is_none() && b.kind == 0x300 && l.hlsl.contains(&format!("amd_fmt({},", bufs[n].name)) {
+                // A heap view the program reads typed: one 32-bit float per element. The
+                // console reads stride 4, SIZE / 4 records, format 32_FLOAT, OOB_SELECT 1 (index
+                // against num_records); lane C's view facts say the same to the lifted program:
+                // [buffer, element bytes, elements, bytes, DXGI_FORMAT_R32_FLOAT, default
+                // mapping, flags 0, 0] at the view's heap slot.
+                let slot = bufs[n].heap.unwrap() as usize;
+                facts.push((slot, [1u32, 4, SIZE as u32 / 4, SIZE as u32, 41, 0x1688, 0, 0]));
+                vec![at(n) as u32, (at(n) >> 32) as u32 & 0xffff | 4 << 16, SIZE as u32 / 4, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 1 << 28]
+            } else {
+                // Buffer resource (RDNA 2 guide 8.1.8 table 37): base, stride 0, num_records =
+                // size, dst_sel XYZW, format 32_FLOAT, OOB_SELECT 3 (raw).
+                vec![at(n) as u32, (at(n) >> 32) as u32 & 0xffff, SIZE as u32, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 3 << 28]
+            }
         };
         for (k, d) in v.iter().enumerate() {
             tables[b.table as usize][o + 4 * k..o + 4 * k + 4].copy_from_slice(&d.to_le_bytes());
+        }
+    }
+    if let Some(f) = bufs.iter_mut().find(|b| b.name == "lane_c_facts") {
+        for (slot, w) in facts {
+            let need = (slot + 1) * 32;
+            if f.bytes.len() < need {
+                f.bytes.resize(need, 0);
+            }
+            for (j, x) in w.iter().enumerate() {
+                f.bytes[slot * 32 + 4 * j..slot * 32 + 4 * j + 4].copy_from_slice(&x.to_le_bytes());
+            }
         }
     }
     if l.hlsl.contains("SamplerDescriptorHeap") {
@@ -1256,9 +1288,9 @@ fn lifted_pairs_agree_with_the_reference_executor() {
         eprintln!("  not checked, {w}: {n}");
     }
     let bad = without_known(bad, None);
-    eprintln!("pairs check: {}", if bad.is_empty() && checked >= 325 { "PASS" } else { "FAIL" });
+    eprintln!("pairs check: {}", if bad.is_empty() && checked >= 460 { "PASS" } else { "FAIL" });
     assert!(bad.is_empty(), "{bad:#?}");
-    assert!(checked >= 325, "checked {checked} pairs, fewer than the 325 checked before");
+    assert!(checked >= 460, "checked {checked} pairs, fewer than the 460 checked before");
 }
 
 /// Plan 7: every lifted program on WARP against the reference executor. A program the check
@@ -1378,11 +1410,11 @@ fn lifted_programs_agree_with_the_reference_executor() {
         }
     }
     let bad = without_known(bad, Some(&checked_keys));
-    eprintln!("program check: {}", if bad.is_empty() && checked >= 552 && checked_vs >= 439 { "PASS" } else { "FAIL" });
+    eprintln!("program check: {}", if bad.is_empty() && checked >= 897 && checked_vs >= 450 { "PASS" } else { "FAIL" });
     assert!(bad.is_empty(), "{bad:#?}");
     // A floor, so "unchecked" can never quietly swallow the programs that were checked before.
-    assert!(checked >= 552, "checked {checked} pixel programs, fewer than the 552 checked before");
-    assert!(checked_vs >= 439, "checked {checked_vs} vertex programs, fewer than the 439 checked before");
+    assert!(checked >= 897, "checked {checked} pixel programs, fewer than the 897 checked before");
+    assert!(checked_vs >= 450, "checked {checked_vs} vertex programs, fewer than the 450 checked before");
 }
 
 /// REF_CARD=1: run on the card instead of WARP (only the orchestrator runs this).
