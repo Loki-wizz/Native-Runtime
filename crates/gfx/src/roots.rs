@@ -1,6 +1,7 @@
 //! Root signatures (agreed with lane D). Every constant buffer is a raw buffer view (views.rs), so
 //! the game's descriptions change before they are serialized:
-//! - a CBV range or root CBV becomes an SRV one at the same register, in its space + CONSTANT_SPACE;
+//! - a CBV range or root CBV becomes an SRV one at the same register, in its space + CONSTANT_SPACE
+//!   (with real constant buffers, `crate::real_constants`, they stay CBVs at the game's register);
 //! - after the game's parameters come, first, one root constant per view table (every table but
 //!   sampler tables), in table order, at b0 in REMAINDER_SPACE: the table's host start, so a
 //!   converted shader reads view `i` of the table's remainder and facts at `starts[k] + i`;
@@ -104,7 +105,7 @@ fn extend(list: Vec<Param>) -> (Vec<D3D12_ROOT_PARAMETER1>, Vec<Vec<D3D12_DESCRI
                 D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
                     for r in &mut rs {
                         ours(r.RegisterSpace);
-                        if r.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV {
+                        if r.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV && !crate::real_constants() {
                             r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
                             r.RegisterSpace += CONSTANT_SPACE;
                         }
@@ -116,7 +117,7 @@ fn extend(list: Vec<Param>) -> (Vec<D3D12_ROOT_PARAMETER1>, Vec<Vec<D3D12_DESCRI
                 D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => ours(p.Anonymous.Constants.RegisterSpace),
                 t => {
                     ours(p.Anonymous.Descriptor.RegisterSpace);
-                    if t == D3D12_ROOT_PARAMETER_TYPE_CBV {
+                    if t == D3D12_ROOT_PARAMETER_TYPE_CBV && !crate::real_constants() {
                         p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
                         p.Anonymous.Descriptor.RegisterSpace += CONSTANT_SPACE;
                     }

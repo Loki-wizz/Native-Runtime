@@ -826,6 +826,7 @@ fn build(k: usize) -> Box<[usize]> {
             (81, present::frame_statistics as *const () as usize),
             (49, dev_config_knob as *const () as usize),
             (119, dev_removed_dump as *const () as usize),
+            (101, dev_create_state_object as *const () as usize),
         ],
         Kind::Queue => &[
             (16, queue_signal as *const () as usize),
@@ -1391,6 +1392,34 @@ fn set_heaps(list: *mut c_void) {
     }
 }
 
+/// Real constant buffers (BACKEND.md, the first patch, with lanes X and D): the game's constant
+/// allocations on Direct3D 12's 256-byte line (lane X's patch), its CBV ranges and root CBVs kept
+/// CBVs (roots.rs), slot 17 a real constant-buffer view and slots 41/42 root constant-buffer
+/// views, converted programs reading `cbuffer`s (lane D). `VICTORY_REAL_CONSTANTS=1` until the
+/// three parts ride one train; then the default, with `=0` the raw-view form.
+pub(crate) fn real_constants() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_REAL_CONSTANTS").as_deref() == Ok("1"))
+}
+
+static REAL_CBVS: host::Counter = host::Counter::new("gfx: real constant-buffer views (slot 17, on the 256-byte line)");
+static CBVS_OFF256: host::Counter = host::Counter::new("gfx: constant buffers off Direct3D 12's 256-byte line with real constant buffers on (gathering runs: a null view; a stop otherwise)");
+static ROOT_CBVS_OFF256: host::Counter = host::Counter::new("gfx: root constant buffers off the 256-byte line with real constant buffers on (gathering runs: left unbound; a stop otherwise)");
+
+/// A constant buffer off the 256-byte line with real constant buffers on: named, counted in a
+/// gathering run (true: go on without it), a stop otherwise.
+fn off_256(what: &str, addr: u64, gpu: u64, counter: &'static host::Counter) -> bool {
+    counter.hit();
+    if counter.get() <= 8 {
+        host::log!("gfx: {what} at game address {addr:#x}, card address {gpu:#x}: off the 256-byte line");
+    }
+    let gathering = std::env::var("VICTORY_LISTEN").as_deref() == Ok("1") || matches!(std::env::var("VICTORY_UNWRITTEN").as_deref(), Ok("continue" | "ok"));
+    if !gathering {
+        host::stop!("gfx: a constant buffer off the 256-byte line with real constant buffers on (lane X's alignment patch missed a site)");
+    }
+    true
+}
+
 // exe: C-01#14
 static CBVS: host::Counter = host::Counter::new("gfx: constant-buffer views (raw buffer views over the home)");
 static CBVS_OFF16: host::Counter = host::Counter::new("gfx: constant-buffer views off the 16-byte line (remainder in the table)");
@@ -1424,6 +1453,21 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
         host::log!("gfx: constant buffer at {addr:#x} ({bytes} bytes) has no home");
         host::stop!("gfx: a constant buffer at an address with no home");
     };
+    if real_constants() {
+        views::set_remainder(game, 0);
+        views::set_facts(game, [3, 4, bytes.div_ceil(4), bytes, 0, 0x1688, 1, 0]);
+        if bytes > 65536 {
+            // A constant buffer view holds 64 KiB at most; the game declared this one a CBV.
+            host::log!("gfx: a constant buffer of {bytes} bytes at {addr:#x}");
+            host::stop!("gfx: a constant buffer over 64 KiB with real constant buffers on");
+        }
+        if home.gpu != 0 && home.gpu % 256 == 0 {
+            REAL_CBVS.hit();
+            return viewcache::cbv(&dev, home.resource.as_raw(), home.gpu, bytes, h);
+        }
+        off_256("a constant-buffer view", addr, home.gpu, &CBVS_OFF256);
+        return viewcache::cbv(&dev, std::ptr::null_mut(), 0, 0, h);
+    }
     let rem = (home.offset % 16) as u32;
     if rem % 4 != 0 {
         host::log!("gfx: constant buffer at {addr:#x}, home offset {:#x}", home.offset);
@@ -1538,8 +1582,34 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
                 return viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(d.Format), ..*d }), h);
             }
         }
+        if let Some(null) = uav_on_dropped(real_of(res), desc.as_ref()) {
+            return viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null), h);
+        }
         viewcache::uav(dev, real_of(res), real_of(counter), desc.as_ref(), h)
     }
+}
+
+static UAV_ON_DROPPED: host::Counter = host::Counter::new("gfx: unordered-access views on a texture whose UAV flag was dropped (made null: its shader writes are lost; run-judged)");
+
+/// A texture view for writing on a resource made without the flag (the format cannot take it
+/// on this card, `caps::dropped`): counted and named by size and format, and answered with a
+/// null view of the same shape, so the device is never handed an invalid view. A run where this
+/// fires needs the PC form for the surface (a typeless sibling that can be written, copied
+/// where the use switches).
+fn uav_on_dropped(real: *mut c_void, desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
+    if real.is_null() {
+        return None;
+    }
+    let r = unsafe { ID3D12Resource::from_raw_borrowed(&real) }?;
+    let d = unsafe { r.GetDesc() };
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 {
+        return None;
+    }
+    UAV_ON_DROPPED.hit();
+    host::log!("gfx: an unordered-access view on {}x{}x{} format {} ({} levels), made without the flag: the view is null, its writes are lost; from {}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.MipLevels, host::callers(4));
+    let mut v = desc.copied().unwrap_or(D3D12_UNORDERED_ACCESS_VIEW_DESC { ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, ..Default::default() });
+    v.Format = if v.Format.0 == 0 { windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT } else { pc_format(v.Format) };
+    Some(v)
 }
 unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_RENDER_TARGET_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours();
@@ -1881,7 +1951,7 @@ mod caps {
         let mut g = DROPPED.lock().unwrap();
         if !g.contains(&(f.0, what)) {
             g.push((f.0, what));
-            host::log!("gfx: format {} cannot be a {what} on this card, directly or by a same-size cast: the flag is dropped", f.0);
+            host::log!("gfx: format {} cannot be a {what} on this card, directly or by a same-size cast: the flag is dropped; made from {}", f.0, host::callers(4));
         }
     }
 }
@@ -2244,7 +2314,10 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             set_view_remainder(game, rem);
             viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&raw_uav(first, n)), h)
         }
-        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, true, addr) => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
+        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, true, addr) => match uav_on_dropped(t.as_raw(), Some(&v)) {
+            Some(null) => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null), h),
+            None => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
+        },
         _ => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format(v.Format), ..v }), h),
     }
 }
@@ -2290,9 +2363,10 @@ static CACHED_COMPUTE: host::Counter = host::Counter::new("gfx: compute pipeline
 /// Slot 67: (device, the game's cached console description, IID, out) -> HRESULT. The console's
 /// own form of a cached pipeline; when it fails the game makes the pipeline through slot 62 from
 /// the standard description with the program's container, which gfx answers like slot 86.
-unsafe extern "system" fn dev_cached_compute(_this: *mut c_void, _desc: *const u8, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "system" fn dev_cached_compute(_this: *mut c_void, desc: *const u8, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let _ours = crate::ours();
     CACHED_COMPUTE.hit();
+    cached_request_log(67, desc);
     if !out.is_null() {
         unsafe { *out = std::ptr::null_mut() };
     }
@@ -2343,13 +2417,31 @@ unsafe extern "system" fn list_descriptor_heaps(this: *mut c_void, n: u32, heaps
     }
 }
 
+/// Diag: the first cached-pipeline requests in full (for building them at load, with lane D): the
+/// 0x70-byte record (lane X's survey) and 64 bytes behind each word of it that is readable memory.
+fn cached_request_log(slot: u32, desc: *const u8) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if !cfg!(debug_assertions) || desc.is_null() || !readable(desc as usize, 0x70) || !first(&N, 6) {
+        return;
+    }
+    let words: Vec<u64> = (0..14).map(|k| unsafe { std::ptr::read_unaligned((desc as *const u64).add(k)) }).collect();
+    host::log!("gfx: cached pipeline request (slot {slot}) from {:#x}: {words:x?}", caller());
+    for (k, &w) in words.iter().enumerate() {
+        if w > 0x10000 && readable(w as usize, 64) {
+            let q: Vec<u64> = (0..8).map(|j| unsafe { std::ptr::read_unaligned((w as *const u64).add(j)) }).collect();
+            host::log!("gfx:   word {k} -> {q:x?}");
+        }
+    }
+}
+
 static CACHED_GRAPHICS: host::Counter = host::Counter::new("gfx: graphics pipelines asked from the game's cached descriptions (slot 57: answered failed, the game falls back to slot 86)");
 
 // exe: X-420, X-421 (a failure skips the pre-warm only; the pipeline is made at first use, slot 86)
 /// Slot 57: slot 67's graphics twin, (device, the game's cached console description, IID, out).
-unsafe extern "system" fn dev_cached_graphics(_this: *mut c_void, _desc: *const u8, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "system" fn dev_cached_graphics(_this: *mut c_void, desc: *const u8, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let _ours = crate::ours();
     CACHED_GRAPHICS.hit();
+    cached_request_log(57, desc);
     if !out.is_null() {
         unsafe { *out = std::ptr::null_mut() };
     }
@@ -4111,16 +4203,30 @@ unsafe extern "system" fn list_graphics_root_uav(this: *mut c_void, root: u32, a
 /// Slots 41/42, SetCompute/GraphicsRootConstantBufferView(root, address): raw root SRVs (roots.rs).
 unsafe extern "system" fn list_compute_root_cbv(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
+    let gpu = root_view_address(addr, mem::Access::Read);
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetComputeRootShaderResourceView)(r, root, root_view_address(addr, mem::Access::Read))
+        if !real_constants() {
+            return (v.SetComputeRootShaderResourceView)(r, root, gpu);
+        }
+        if gpu % 256 != 0 && off_256("a compute root constant buffer", addr, gpu, &ROOT_CBVS_OFF256) {
+            return;
+        }
+        (v.SetComputeRootConstantBufferView)(r, root, gpu)
     }
 }
 unsafe extern "system" fn list_graphics_root_cbv(this: *mut c_void, root: u32, addr: u64) {
     let _ours = crate::ours();
+    let gpu = root_view_address(addr, mem::Access::Read);
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetGraphicsRootShaderResourceView)(r, root, root_view_address(addr, mem::Access::Read))
+        if !real_constants() {
+            return (v.SetGraphicsRootShaderResourceView)(r, root, gpu);
+        }
+        if gpu % 256 != 0 && off_256("a graphics root constant buffer", addr, gpu, &ROOT_CBVS_OFF256) {
+            return;
+        }
+        (v.SetGraphicsRootConstantBufferView)(r, root, gpu)
     }
 }
 
@@ -4217,4 +4323,22 @@ unsafe extern "system" fn create_root_signature_deserializer(data: *const c_void
         Ok(()) => S_OK,
         Err(e) => e.code(),
     }
+}
+
+static STATE_OBJECTS: host::Counter = host::Counter::new("gfx: ray-tracing pipelines asked (device slot 101: answered failed until their libraries are converted; the game goes on without that pipeline)");
+
+/// Device slot 101: CreateStateObject (device, desc, riid, out), the game's ray-tracing
+/// pipelines (desc type 3, with shader config, pipeline config and library subobjects). The
+/// libraries hold console programs that are not converted yet, so the answer is a failure the
+/// game takes cleanly (lane X: any failure outside the device-removed family returns no state
+/// object and skips the properties query); counted and logged once per call.
+unsafe extern "system" fn dev_create_state_object(_this: *mut c_void, desc: *const D3D12_STATE_OBJECT_DESC, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let _ours = crate::ours();
+    STATE_OBJECTS.hit();
+    let (ty, n) = if desc.is_null() { (-1, 0) } else { unsafe { ((*desc).Type.0, (*desc).NumSubobjects) } };
+    host::log!("gfx: a ray-tracing pipeline (state object type {ty}, {n} subobjects) answered failed: its libraries are not converted");
+    if !out.is_null() {
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    E_FAIL
 }
