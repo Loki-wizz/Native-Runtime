@@ -2250,3 +2250,61 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
         }
     }
 }
+
+/// (lane G) Each lowered form of `v_mul_legacy_f32` gives the console's result (+0 where a
+/// factor is ±0, else the IEEE product, -0 where two tiny factors of either sign underflow;
+/// lane E's reference) for every pair of ±0, ±1, small and tiny numbers of both signs, a large
+/// number, ±infinity and NaN, on WARP: the general form, a value by itself, by 0, by -1
+/// (product + 0), by 0.5 (one zero test), a whole number by anything and by a number, and two
+/// numbers (the general form: two tiny ones underflow to -0).
+#[test]
+fn every_legacy_multiply_form_gives_the_consoles_result() {
+    const ZERO: u16 = 128;
+    const HALF: u16 = 240;
+    const MINUS_ONE: u16 = 243;
+    let (a, b) = (vgpr(1), vgpr(2));
+    let sat = |dst: u8, src: u16| vop3_mod(0x110, dst, src, src, 0, 0, 0, 0, true).to_vec(); // v_max_f32 clamp: in [0, 1]
+    let whole = |dst: u8, src: u16| vec![vop1(0x005, dst, src)]; // v_cvt_f32_i32
+    let neg = |dst: u8, src: u16| vop3(0x108, dst, src, MINUS_ONE, 0).to_vec(); // v_mul_f32 by -1
+    let mul = |x: u16, y: u16| vop3(0x107, 0, x, y, 0).to_vec();
+    type Operands = fn(u32, u32) -> (f32, f32);
+    let bodies: [(&str, Vec<u32>, Operands); 8] = [
+        ("general", mul(a, b), |x, y| (f32::from_bits(x), f32::from_bits(y))),
+        ("by itself", mul(a, a), |x, _| (f32::from_bits(x), f32::from_bits(x))),
+        ("by 0", mul(a, ZERO), |x, _| (f32::from_bits(x), 0.0)),
+        ("by -1", mul(a, MINUS_ONE), |x, _| (f32::from_bits(x), -1.0)),
+        ("by 0.5", mul(HALF, b), |_, y| (0.5, f32::from_bits(y))),
+        ("a whole number by anything", [whole(5, a), mul(vgpr(5), b)].concat(), |x, y| (x as i32 as f32, f32::from_bits(y))),
+        ("a whole number by a number", [whole(5, a), sat(6, b), mul(vgpr(5), vgpr(6))].concat(), |x, y| (x as i32 as f32, sat_f(f32::from_bits(y)))),
+        ("two numbers", [sat(5, a), sat(6, b), neg(6, vgpr(6)), mul(vgpr(5), vgpr(6))].concat(), |x, y| (sat_f(f32::from_bits(x)), -sat_f(f32::from_bits(y)))),
+    ];
+    let numbers = [
+        0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 1e-30, -1e-30, 3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+    ];
+    let mut cases = Vec::new();
+    for x in numbers {
+        for y in numbers {
+            cases.push([x.to_bits(), y.to_bits(), 0, 0]);
+        }
+    }
+    let mut underflows = 0;
+    for (name, body, operands) in bodies {
+        let shader = build_valu_cs(&body);
+        let mut checked = 0;
+        run_cases_on(&shader, &cases, &[("warp", true)], |_, i, inputs, got| {
+            checked += 1;
+            let (x, y) = operands(inputs[0], inputs[1]);
+            let want = if x == 0.0 || y == 0.0 { 0.0f32 } else { x * y };
+            underflows += usize::from(want.to_bits() == (-0.0f32).to_bits());
+            let ok = got == want.to_bits() || want.is_nan() && f32::from_bits(got).is_nan();
+            assert!(ok, "{name} case {i} of ({x}, {y}): {} ({got:#x}), the console {want} ({:#x})", f32::from_bits(got), want.to_bits());
+        });
+        assert_eq!(checked, cases.len(), "{name}: every case ran on WARP");
+    }
+    assert!(underflows > 0, "no case underflowed to -0");
+}
+
+/// The console's clamp of a float to [0, 1] (NaN to 0).
+fn sat_f(x: f32) -> f32 {
+    if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) }
+}
