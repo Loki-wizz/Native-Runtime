@@ -511,7 +511,11 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
             if !masky {
                 let srcs = if i.enc == Enc::Sop1 { vec![ssrc0(i)] } else { vec![ssrc0(i), ssrc1(i)] };
                 for c in srcs {
-                    if c < 128 && c != 125 && mask(c) && !a.mixed.contains(&c) {
+                    // A register last set to a constant (`s_mov_b64 s, 0`, nearest writer in
+                    // program order) is the same value whatever the grouping: data, which the
+                    // check then proves (a wrong guess fails it, never lifts wrong).
+                    let constant = c < 104 && const_set(code, *k, c);
+                    if c < 128 && c != 125 && mask(c) && !a.mixed.contains(&c) && !constant {
                         mask_data.insert((*k, c));
                     }
                 }
@@ -830,6 +834,16 @@ fn transfer(a: &mut Abs, i: &Inst, k: usize, w64: bool) -> Result<Option<Option<
         }
         _ => Ok(None),
     }
+}
+
+/// Whether the nearest instruction before k (in program order) that writes s`r` moves a constant
+/// into it (an inline constant or literal; S_MOV or S_MOVK).
+fn const_set(code: &[Inst], k: usize, r: u32) -> bool {
+    (0..k).rev().find(|&j| may_write(&code[j]).contains(&r)).is_some_and(|j| {
+        let i = &code[j];
+        let n = name(i);
+        n == "s_movk_i32" || (n == "s_mov_b32" || n == "s_mov_b64") && matches!(ssrc0(i), 128..=208 | 240..=248 | 255)
+    })
 }
 
 /// A 64-bit move or bitwise op in a wave32 program on a register pair (not exec): two
