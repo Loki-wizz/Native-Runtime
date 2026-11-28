@@ -936,6 +936,17 @@ mod tests {
         Program { stage: COMPUTE, code: words.iter().flat_map(|w| w.to_le_bytes()).collect(), layout: vec![], extra: vec![blob] }
     }
 
+    /// buffer_atomic_smin/smax use the int overloads: DXIL's AtomicBinOp signed min/max (IMin 4,
+    /// IMax 5), not the unsigned 6/7.
+    #[test]
+    fn signed_buffer_atomics_are_signed_in_dxil() {
+        let h = "RWByteAddressBuffer b : register(u0);\n[numthreads(1, 1, 1)] void main(uint gi : SV_GroupIndex) { int io_ = 0; b.InterlockedMin(0, asint(gi), io_); b.InterlockedMax(4, asint(gi), io_); b.Store(8, asuint(io_)); }";
+        let d = crate::dxc::Dxc::new().unwrap();
+        let dis = d.disassemble(&d.compile(h, "cs_6_6", DXC_ARGS).unwrap()).unwrap();
+        let ops: Vec<&str> = dis.lines().filter(|l| l.contains("@dx.op.atomicBinOp")).filter_map(|l| l.split(", i32 ").nth(1)).collect();
+        assert!(ops.iter().any(|o| o.starts_with('4')) && ops.iter().any(|o| o.starts_with('5')), "{ops:?}");
+    }
+
     #[test]
     fn lds_barrier_and_a_wave64_lane_count_lift_and_compile() {
         // v_lshlrev_b32 v1, 2, v0 ; ds_write_b32 v1, v0 ; s_barrier ; ds_read_b32 v2, v1 offset:4 ;
