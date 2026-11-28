@@ -77,8 +77,9 @@ pub struct D3dCard {
     /// Streamed textures by game address, and the pool ranges over their levels.
     textures: HashMap<u64, Tex>,
     tex_ranges: HashMap<u64, TexRange>,
-    /// Ranges of textures since replaced at their address: their sends go nowhere.
-    dead: HashSet<u64>,
+    /// Ranges of textures dropped since the last `take_forgotten`: wire takes them out of the
+    /// pool, so no send names them again.
+    forgotten: Vec<u64>,
     /// Textures the processor maps and writes (X-478, X-480), by game address.
     mapped: HashMap<u64, Mapped>,
 }
@@ -198,6 +199,8 @@ struct Tex {
     /// A texture the game writes itself: the buffer and offset its console bytes are read from.
     /// A texture the game writes itself: the processor address its console bytes are read at.
     source: Option<u64>,
+    /// The pool ranges over its levels.
+    ranges: Vec<u64>,
 }
 
 /// A pool range over a texture: subresources whose console bytes are the range's bytes.
@@ -263,7 +266,7 @@ impl D3dCard {
     pub fn new(device: ID3D12Device, wait: fn(&ID3D12Fence, u64)) -> windows::core::Result<D3dCard> {
         let queue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })? };
         let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
-        Ok(D3dCard { device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), dead: HashSet::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new() })
+        Ok(D3dCard { device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
@@ -624,10 +627,8 @@ impl D3dCard {
                 self.tex_ranges.insert(r, TexRange { tex: va, subs: vec![a * mips + i as u32], len: l.len as u64, held: false });
             }
         }
-        for (_, _, r) in &ranges {
-            self.dead.remove(r);
-        }
-        self.textures.insert(va, Tex { res, desc, game, len, pattern, levels, reserved, tiling, packed, heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: None });
+        let ids = ranges.iter().map(|r| r.2).collect();
+        self.textures.insert(va, Tex { res, desc, game, len, pattern, levels, reserved, tiling, packed, heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: None, ranges: ids });
         ranges
     }
 
@@ -656,18 +657,16 @@ impl D3dCard {
         Ok(r.unwrap())
     }
 
-    /// A texture at `va` replaced by another: its ranges go dead, its memory goes at the next
-    /// fence.
+    /// A texture at `va` replaced by another: its ranges are forgotten (`take_forgotten`), its
+    /// memory goes at the next fence.
     fn drop_texture(&mut self, va: u64) {
         let Some(t) = self.textures.remove(&va) else { return };
-        let gone: Vec<u64> = self.tex_ranges.iter().filter(|(_, r)| r.tex == va).map(|(&id, _)| id).collect();
-        for id in gone {
-            let r = self.tex_ranges.remove(&id).unwrap();
-            if r.held {
+        for &id in &t.ranges {
+            if let Some(r) = self.tex_ranges.remove(&id).filter(|r| r.held) {
                 self.on_card -= r.len;
             }
-            self.dead.insert(id);
             self.tickets.remove(&id);
+            self.forgotten.push(id);
         }
         mem::clear_home(va as usize, t.len as usize);
         self.dropped.push(t.res.into());
@@ -815,7 +814,7 @@ impl D3dCard {
             }
         };
         WRITTEN_MADE.hit();
-        self.textures.insert(va, Tex { res: res.clone(), desc, game: (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1)), len, pattern: shape.pattern, levels: shape.levels, reserved: false, tiling: Vec::new(), packed: D3D12_PACKED_MIP_INFO::default(), heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: Some(va) });
+        self.textures.insert(va, Tex { res: res.clone(), desc, game: (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1)), len, pattern: shape.pattern, levels: shape.levels, reserved: false, tiling: Vec::new(), packed: D3D12_PACKED_MIP_INFO::default(), heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: Some(va), ranges: Vec::new() });
         let all: Vec<u32> = (0..shape.mips * shape.arrays).collect();
         if !self.convert_source(va, &all) {
             return false;
@@ -1002,6 +1001,16 @@ impl D3dCard {
         std + if t.packed_heap.is_some() { t.packed.NumTilesForPackedMips } else { 0 }
     }
 
+    /// Ranges of textures dropped since the last call, for wire to take out of the pool.
+    pub fn take_forgotten(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.forgotten)
+    }
+
+    /// Whether `range` is a texture range of ours now.
+    pub fn has_range(&self, range: u64) -> bool {
+        self.tex_ranges.contains_key(&range)
+    }
+
     /// The card copy of a range, if it has one (tests and the scorecard).
     pub fn copy_of(&self, range: u64) -> Option<&ID3D12Resource> {
         self.copies.get(&range).map(|c| &c.2)
@@ -1017,9 +1026,6 @@ impl Card for D3dCard {
     /// Queued for a stream worker (wire): only the range and its place are kept here; the bytes
     /// are read by the worker, through mem's own view of the pool's pages.
     fn send(&mut self, range: u64, gpu: u64, bytes: &[u8]) {
-        if self.dead.contains(&range) {
-            return;
-        }
         if !self.tex_ranges.contains_key(&range) {
             // The old copy holds the old bytes: the range is read where the game wrote it
             // until the new copy has passed its fence.
@@ -1255,10 +1261,19 @@ mod tests {
         pool.arrived_span(va - base, *len as u64, &view, &mut card);
         let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: *w / 2, Height: *h / 2, DepthOrArraySize: 1, MipLevels: *mips - 1, Format: DXGI_FORMAT(*fmt), SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0), ..Default::default() };
         let (unknown, sent) = (UNKNOWN_AS_4KB_S.get(), LEVELS_SENT.get());
-        for (gpu, len, id) in card.texture(*va, &d, &mut |_, _| {
+        let (described, old_ranges) = (pool.ranges(), all_ranges[0].len());
+        let ranges = card.texture(*va, &d, &mut |_, _| {
             ids += 1;
             ids
-        }) {
+        });
+        // What wire does: the replaced texture's ranges leave the pool before the new ones come.
+        let gone = card.take_forgotten();
+        assert_eq!(gone.len(), old_ranges, "{name}: every range of the replaced texture forgotten");
+        for id in gone {
+            pool.forget(id);
+        }
+        assert_eq!(pool.ranges(), described - old_ranges);
+        for (gpu, len, id) in ranges {
             pool.describe(id, gpu, len, &view, &mut card);
         }
         assert!(!card.queued.is_empty(), "{name}: complete at its description, queued for a worker");
