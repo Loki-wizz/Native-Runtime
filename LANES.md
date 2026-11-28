@@ -68,3 +68,7 @@ The allowed list is `[workspace.dependencies]` in the root `Cargo.toml`: today t
 - A fact taken from the old code (a register's meaning, a layout, a method's answer) is a lead, not a fact: lane X checks it against the exe and gives it a ledger id before code rests on it.
 - No addresses, offsets, byte patterns or tables from the old code into git. Game-derived data goes to `scratch\port\sites\` as before.
 - Nothing is downloaded; this covers only what is on disk.
+
+## Heavy jobs and the card run (the owner, 2026-11-27: "one run at a time")
+- A card run must have the processor. Every corpus run, census, reference check and long test of yours starts at idle priority: prefix it with `powershell -NoProfile -Command "Start-Process -Wait -NoNewWindow -PriorityClass Idle -FilePath cargo -ArgumentList '<args>'"` or lower it right after start (`Get-Process <name> | % { $_.PriorityClass = 'Idle' }`). At most 8 worker threads each, as before.
+- One game instance on the machine at a time. While the file `scratch\port\CARD-RUN` exists the orchestrator is on the card: do not start a software-renderer game run or a new corpus job until it is gone. Lane C holds the software-renderer launch right and creates the same file for its own runs (and removes it).

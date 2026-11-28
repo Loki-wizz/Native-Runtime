@@ -25,8 +25,8 @@ pub struct Layout {
     pub bindings: Vec<Binding>,
     /// 0x41 records of other kinds (vertex inputs 0x401, 0x100, 0x002): kept raw, not read yet.
     pub other: Vec<[u32; 8]>,
-    /// Root constants (0x41 kind 0x002): (HLSL register, first user register offset from the
-    /// table base = w5 byte 2). Dword j of the constants is in user register base + offset + j.
+    /// Root constants (0x41 kind 0x002): (HLSL register, root parameter index = w5 byte 2;
+    /// lane X X-541: the index, not a register offset).
     pub constants: Vec<(u32, u32)>,
     /// 0x42 records, raw.
     pub resources: Vec<[u32; 8]>,
