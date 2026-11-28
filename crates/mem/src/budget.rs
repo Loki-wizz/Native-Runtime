@@ -155,6 +155,10 @@ fn run(sites: Option<(usize, usize)>, luid: LUID) {
             minute = Some(std::time::Instant::now());
             host::meter::gauge("mem: card heaps that read like PC memory MB", crate::honest::check() as f64);
             host::log!("{}", line(&f, streamed, SYSTEM.load(Ordering::Relaxed), &info, w));
+            let slow = crate::homes::slow_line();
+            if !slow.is_empty() {
+                host::log!("mem: card bound PC memory (slow form) so far: {slow}");
+            }
         }
     }
 }
@@ -209,6 +213,7 @@ mod tests {
 
     #[test]
     fn the_word_follows_the_card_and_never_passes_the_games_value() {
+    let _serial = crate::serial();
         let start = 6236 * M;
         // Plenty of card room: the game's own value.
         assert_eq!(word_for(start, 0, 1000 * M, 9300 * M, 4000 * M, 0), start);
