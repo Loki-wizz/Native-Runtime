@@ -657,7 +657,18 @@ fn lift(out: &str) -> Result<(), String> {
     // LIFT_ONLY=key,key: lift just those, print each outcome, write no report or table.
     let only = std::env::var("LIFT_ONLY").ok();
     if let Some(o) = &only {
-        progs.retain(|(k, _)| o.split(',').any(|x| x == k));
+        // LIFT_ONLY=@file: every 16-hex-digit field of the file's lines is a key (so a TSV with
+        // a key column works as it is).
+        let keys: std::collections::HashSet<String> = match o.strip_prefix('@') {
+            Some(f) => std::fs::read_to_string(f)
+                .map_err(|e| format!("{f}: {e}"))?
+                .split(|ch: char| ch.is_whitespace() || ch == ',')
+                .filter(|w| w.len() == 16 && w.chars().all(|ch| ch.is_ascii_hexdigit()))
+                .map(String::from)
+                .collect(),
+            None => o.split(',').map(String::from).collect(),
+        };
+        progs.retain(|(k, _)| keys.contains(k));
     }
     let dir = host::paths::cache_dir().join("shader");
     // Each program's root signature and packed input signature, from its container (joined
@@ -669,10 +680,7 @@ fn lift(out: &str) -> Result<(), String> {
     for l in std::fs::read_to_string(dir.join("index.tsv")).map_err(|e| e.to_string())?.lines().skip(1) {
         let f: Vec<&str> = l.split('\t').collect();
         let Ok(d) = std::fs::read(dir.join("containers").join(format!("{}.dxbc", f[6]))) else { continue };
-        let rootsig = shader::container::chunk(&d, b"PRIV").and_then(|c| shader::rootsig::decode(c, tag).ok());
-        let psv_inputs = shader::container::chunk(&d, b"PSV0").and_then(|c| shader::sig::psv(c).ok()).map(|p| p.inputs);
-        let numthreads = shader::container::chunk(&d, b"PSV0").and_then(shader::sig::psv_numthreads);
-        envs.insert(f[0].to_string(), shader::lift::Env { rootsig, psv_inputs, numthreads });
+        envs.insert(f[0].to_string(), shader::lift::Env::from_container(&d, tag));
         hash_of.insert(f[0].to_string(), f[6].to_string());
     }
     let no_env = shader::lift::Env::default();
@@ -694,6 +702,7 @@ fn lift(out: &str) -> Result<(), String> {
                     let Some((key, p)) = progs.get(k) else { break };
                     let env = envs.get(key.as_str()).unwrap_or(&no_env);
                     let trace = std::env::var_os("LIFT_TRACE").is_some();
+                    let t0 = std::time::Instant::now();
                     if trace {
                         eprintln!("start {key}");
                     }
@@ -706,19 +715,20 @@ fn lift(out: &str) -> Result<(), String> {
                         }
                         std::fs::write(dir.join("hlsl").join(format!("{key}.hlsl")), &l.hlsl).map_err(|e| e.to_string())?;
                         let d = dxc.as_ref().map_err(|e| e.clone())?;
-                        let obj = d.compile(&l.hlsl, l.profile, shader::lift::DXC_ARGS).map_err(|e| format!("DXC: {}", e.lines().next().unwrap_or("")))?;
+                        let obj = d.compile(&l.hlsl, l.profile, shader::lift::DXC_ARGS).map_err(|e| format!("DXC: {}", e.lines().find(|l| l.contains("error")).or(e.lines().next()).unwrap_or("")))?;
                         let signed = obj.get(4..20).is_some_and(|d| d.iter().any(|&b| b != 0));
                         std::fs::write(dir.join("dxil").join(format!("{key}.dxil")), obj).map_err(|e| e.to_string())?;
                         Ok(signed)
                     });
                     if trace {
-                        eprintln!("end {key}");
+                        eprintln!("end {key} {} {}", t0.elapsed().as_millis(), match &r { Ok(_) => "ok".to_string(), Err(e) => e.chars().take(60).collect() });
                     }
                     results.lock().unwrap().push((k, r));
                 }
             });
         }
     });
+    shader::lift::save_structure_cache();
     let mut results = results.into_inner().unwrap();
     results.sort_by_key(|r| r.0);
     if only.is_some() {
@@ -749,17 +759,18 @@ fn lift(out: &str) -> Result<(), String> {
         }
     }
     let refused = results.len() - lifted;
-    // Per program: key, stage, outcome (validated / compiled / the refusal reason), and the
-    // structurer's reason where tree mode was tried and refused ("-" otherwise).
+    // Per program: key, stage, outcome (validated / compiled / the refusal reason).
+    // A refusal after a failed tree walk carries the walk's own reason in a fourth column.
     let mut per = String::from("key\tstage\tresult\ttree\n");
     for (k, r) in &results {
-        let (res, tree) = match r {
-            Ok(true) => ("validated".to_string(), "-".to_string()),
-            Ok(false) => ("compiled".to_string(), "-".to_string()),
-            Err(e) => match e.split_once(shader::lift::TREE_WHY) {
-                Some((a, t)) => (a.replace('\t', " "), t.strip_suffix(']').unwrap_or(t).replace('\t', " ")),
-                None => (e.replace('\t', " "), "-".to_string()),
-            },
+        let res = match r {
+            Ok(true) => "validated".to_string(),
+            Ok(false) => "compiled".to_string(),
+            Err(e) => e.replace('\t', " "),
+        };
+        let (res, tree) = match res.split_once(shader::lift::TREE_WHY) {
+            Some((r, t)) => (r.to_string(), t.strip_suffix(']').unwrap_or(t).to_string()),
+            None => (res, String::new()),
         };
         per.push_str(&format!("{}\t{}\t{res}\t{tree}\n", progs[*k].0, progs[*k].1.stage));
     }

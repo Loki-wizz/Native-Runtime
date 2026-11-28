@@ -1,0 +1,179 @@
+//! The group runner against the guide's meanings, on hand-made programs. Every encoding is
+//! checked against the decoder's name first, so a wrong field fails here, not in a result.
+//! Encodings (guide chapter 13): VOP2 [30:25] op, [24:17] vdst, [16:9] vsrc1, [8:0] src0; SOP1
+//! 0xbe80_0000 | sdst << 16 | op << 8 | ssrc0; SOPP 0xbf80_0000 | op << 16 | simm16; DS word 0
+//! 0b110110 << 26 | op << 18 | offset1 << 8 | offset0, word 1 addr | data0 << 8 | data1 << 16 |
+//! vdst << 24; MUBUF word 0 0b111000 << 26 | op << 18 | glc << 14 | offen << 12 | offset, word 1
+//! vaddr | vdata << 8 | (srsrc / 4) << 16 | soffset << 24; GLOBAL word 0 0b110111 << 26 | op << 18
+//! | glc << 16 | 2 << 14 | offset, word 1 addr | data << 8 | saddr << 16 | vdst << 24.
+
+use super::*;
+use crate::isa::decode;
+
+const END: u32 = 0xbf81_0000;
+const BARRIER: u32 = 0xbf8a_0000;
+
+fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
+    op << 25 | vdst << 17 | vsrc1 << 9 | src0
+}
+fn ds(op: u32, off: u32, addr: u32, data0: u32, data1: u32, vdst: u32) -> [u32; 2] {
+    [0b110110 << 26 | op << 18 | off, addr | data0 << 8 | data1 << 16 | vdst << 24]
+}
+
+/// Decodes `words`, checking each instruction's name in order.
+fn program(words: &[u32], names: &[&str]) -> Vec<Inst> {
+    let mut w = words.to_vec();
+    w.push(0xbf9f_0000);
+    let code = decode(&w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let got: Vec<&str> = code.iter().map(|i| i.name().unwrap()).collect();
+    assert_eq!(got, names, "the encodings name what the test means");
+    code
+}
+
+/// 64 threads in two wave32 waves: each writes its id to LDS at 4 x id, all meet at the
+/// barrier, each reads the dword of thread 63 - id (the other wave's half for every lane).
+#[test]
+fn a_barrier_lets_each_wave_read_the_others_lds() {
+    let w = [
+        vop2(26, 1, 256, 130),        // v_lshlrev_b32 v1, 2, v0
+        vop2(38, 3, 257, 255), 252,   // v_sub_nc_u32 v3, 252, v1 (literal)
+    ];
+    let mut words = w.to_vec();
+    words.extend(ds(13, 0, 1, 0, 0, 0)); // ds_write_b32 v1, v0
+    words.push(BARRIER);
+    words.extend(ds(54, 0, 3, 0, 0, 2)); // ds_read_b32 v2, v3
+    words.push(END);
+    let code = program(&words, &["v_lshlrev_b32", "v_sub_nc_u32", "ds_write_b32", "s_barrier", "ds_read_b32", "s_endpgm"]);
+    let waves = compute_waves(0, 32, [64, 1, 1], [0; 3], &[]).unwrap();
+    let mut waves = waves;
+    for w in &mut waves {
+        w.s[M0 as usize] = u32::MAX;
+    }
+    let g = run_group(&code, waves, 256, Memory::default(), 1000).unwrap();
+    assert_eq!(g.barriers, 1);
+    for (k, d) in g.waves.iter().enumerate() {
+        for lane in 0..32 {
+            assert_eq!(d.wave.v[2][lane], 63 - (k * 32 + lane) as u32, "wave {k} lane {lane}");
+        }
+    }
+    // Without the barrier wave 0 would read zeros where wave 1 had not yet written.
+    let mut no_barrier = words.clone();
+    no_barrier.retain(|&x| x != BARRIER);
+    let code = program(&no_barrier, &["v_lshlrev_b32", "v_sub_nc_u32", "ds_write_b32", "ds_read_b32", "s_endpgm"]);
+    let mut waves = compute_waves(0, 32, [64, 1, 1], [0; 3], &[]).unwrap();
+    for w in &mut waves {
+        w.s[M0 as usize] = u32::MAX;
+    }
+    let g = run_group(&code, waves, 256, Memory::default(), 1000).unwrap();
+    assert_eq!(g.waves[0].wave.v[2][0], 0, "wave 0 ran ahead of wave 1's writes");
+}
+
+/// LDS atomics return the old value in lane order; an address past the allocation reads 0 and
+/// drops its write; M0 limits as the allocation does (3.6.1).
+#[test]
+fn lds_atomics_and_the_range_limit() {
+    let mut words = vec![vop2(26, 1, 256, 130)]; // v_lshlrev_b32 v1, 2, v0
+    words.extend(ds(32, 0, 5, 6, 0, 2)); // ds_add_rtn_u32 v2, v5, v6 (v5 = 0: one address)
+    words.extend(ds(13, 64, 1, 0, 0, 0)); // ds_write_b32 v1, v0 offset:64
+    words.extend(ds(54, 64, 1, 0, 0, 3)); // ds_read_b32 v3, v1 offset:64
+    words.push(END);
+    let code = program(&words, &["v_lshlrev_b32", "ds_add_rtn_u32", "ds_write_b32", "ds_read_b32", "s_endpgm"]);
+    let mut w = compute_waves(0, 32, [32, 1, 1], [0; 3], &[]).unwrap().remove(0);
+    w.s[M0 as usize] = u32::MAX;
+    for lane in 0..32 {
+        w.v[6][lane] = 1;
+    }
+    // 128 bytes of LDS: lanes 0-15 write at 64 + 4 x lane inside it, lanes 16-31 past it.
+    let g = run_group(&code, vec![w], 128, Memory::default(), 100).unwrap();
+    let d = &g.waves[0].wave;
+    for lane in 0..32 {
+        assert_eq!(d.v[2][lane], lane as u32, "the old value, lanes in order");
+        assert_eq!(d.v[3][lane], if lane < 16 { lane as u32 } else { 0 }, "lane {lane}");
+    }
+    assert_eq!(u32::from_le_bytes(g.lds[0..4].try_into().unwrap()), 32);
+}
+
+/// A buffer store through a V# in s0..s3 and a global atomic with GLC land in memory, the
+/// atomic returning the old values in lane order.
+#[test]
+fn buffer_stores_and_global_atomics_write_memory() {
+    let base = 0x10_0000u64;
+    // buffer_store_dword v0, v1, s[0:3], 0 offen ; global_atomic_add v2, v[3:4], v5, off glc
+    let words = [
+        0b111000 << 26 | 28 << 18 | 1 << 12, 1 | 0 << 8 | 0 << 16 | 128 << 24,
+        0b110111 << 26 | 50 << 18 | 1 << 16 | 2 << 14, 3 | 5 << 8 | 0x7f << 16 | 2 << 24,
+        END,
+    ];
+    let code = program(&words, &["buffer_store_dword", "global_atomic_add", "s_endpgm"]);
+    // Raw V#: base, stride 0, num_records 4096, dst_sel XYZW, format 32_FLOAT, OOB_SELECT 3.
+    let vs = [base as u32, (base >> 32) as u32, 4096, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 3 << 28];
+    let mut w = compute_waves(4 << 1, 32, [32, 1, 1], [0; 3], &vs).unwrap().remove(0);
+    let counter = 0x20_0000u64;
+    for lane in 0..32 {
+        w.v[0][lane] = 1000 + lane as u32;
+        w.v[1][lane] = 4 * lane as u32;
+        w.v[3][lane] = counter as u32;
+        w.v[4][lane] = (counter >> 32) as u32;
+        w.v[5][lane] = 1;
+    }
+    let mut mem = Memory::default();
+    mem.map(base, vec![0; 4096]);
+    mem.map(counter, vec![0; 4]);
+    let g = run_group(&code, vec![w], 0, mem, 100).unwrap();
+    for lane in 0..32u64 {
+        assert_eq!(g.mem.dword(base + 4 * lane).unwrap(), 1000 + lane as u32);
+    }
+    assert_eq!(g.mem.dword(counter).unwrap(), 32, "every lane added 1");
+    assert!((0..32).all(|l| g.waves[0].wave.v[2][l] == l as u32), "the old values, lanes in order");
+}
+
+/// The launch state: user registers, then the group ids and the thread-group word that RSRC2
+/// enables; thread ids split over X, Y, Z; the last wave's exec holds only its threads.
+#[test]
+fn the_compute_launch_state() {
+    // USER_SGPR 2, TGID_X, TGID_Z, TG_SIZE, TIDIG_COMP_CNT 2.
+    let rsrc2 = 2 << 1 | 1 << 7 | 1 << 9 | 1 << 10 | 2 << 11;
+    let ws = compute_waves(rsrc2, 32, [8, 4, 3], [5, 6, 7], &[11, 22]).unwrap();
+    assert_eq!(ws.len(), 3, "96 threads in 32-lane waves");
+    let w1 = &ws[1];
+    assert_eq!(&w1.s[..5], &[11, 22, 5, 7, 1 << 20 | 3]);
+    assert_eq!(ws[0].s[4] >> 31, 1, "first wave");
+    // Thread 32 + 9 = 41: x 1, y 1, z 1.
+    assert_eq!((w1.v[0][9], w1.v[1][9], w1.v[2][9]), (1, 1, 1));
+    let ws = compute_waves(0, 64, [100, 1, 1], [0; 3], &[]).unwrap();
+    assert_eq!(ws[1].exec(), (1u64 << 36) - 1, "threads 64..99");
+    assert!(compute_waves(1 << 1, 32, [32, 1, 1], [0; 3], &[1, 2]).is_err(), "more user registers than the program takes");
+}
+
+/// GS alloc (message 9): M0[9:0] vertices and M0[22:12] primitives are captured per wave.
+#[test]
+fn gs_alloc_is_captured() {
+    // s_mov_b32 m0, 0x5003 (literal) ; s_sendmsg 9 ; s_endpgm
+    let words = [0xbe80_0000 | 124 << 16 | 3 << 8 | 255, 5 << 12 | 3, 0xbf80_0000 | 16 << 16 | 9, END];
+    let code = program(&words, &["s_mov_b32", "s_sendmsg", "s_endpgm"]);
+    let g = run_group(&code, vec![Wave::new(32)], 0, Memory::default(), 10).unwrap();
+    assert_eq!(g.gs_alloc, [(0, 3, 5)]);
+}
+
+/// A D16 store-format into a 32-bit float format: two halves per VGPR, LSBs first, each
+/// widened to its float (8.1.4).
+#[test]
+fn a_d16_store_format_widens_its_halves() {
+    let base = 0x10_0000u64;
+    // buffer_store_format_d16_xy v1, v0, s[0:3], 0 offen
+    let words = [0b111000 << 26 | 133 << 18 | 1 << 12, 0 | 1 << 8 | 0 << 16 | 128 << 24, END];
+    let code = program(&words, &["buffer_store_format_d16_xy", "s_endpgm"]);
+    let vs = [base as u32, (base >> 32) as u32, 4096, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 3 << 28];
+    let mut w = compute_waves(4 << 1, 32, [32, 1, 1], [0; 3], &vs).unwrap().remove(0);
+    for lane in 0..32 {
+        w.v[0][lane] = 8 * lane as u32;
+        w.v[1][lane] = 0x3c00 | 0xc000 << 16; // 1.0, -2.0
+    }
+    let mut mem = Memory::default();
+    mem.map(base, vec![0; 4096]);
+    let g = run_group(&code, vec![w], 0, mem, 10).unwrap();
+    for lane in 0..32u64 {
+        assert_eq!(f32::from_bits(g.mem.dword(base + 8 * lane).unwrap()), 1.0);
+        assert_eq!(f32::from_bits(g.mem.dword(base + 8 * lane + 4).unwrap()), -2.0);
+    }
+}

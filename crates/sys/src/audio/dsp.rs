@@ -1,4 +1,5 @@
-//! Sound (lane E): the console's DSP (chad.dll) as a round trip, behind `VICTORY_SOUND=1`.
+//! Sound: the effect calls the game makes (its chad.dll imports) answered as a round trip,
+//! with `VICTORY_SOUND=1`.
 //! exe: X-514..X-519 (lane X, request E-07).
 //!
 //! The game activates DSP streams (a desc of type, flags, 0x400 frames, channels, a buffer),
