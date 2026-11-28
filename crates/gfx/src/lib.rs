@@ -1443,6 +1443,11 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     if real_constants() {
         views::set_remainder(game, 0);
         views::set_facts(game, [3, 4, bytes.div_ceil(4), bytes, 0, 0x1688, 1, 0]);
+        if bytes > 65536 {
+            // A constant buffer view holds 64 KiB at most; the game declared this one a CBV.
+            host::log!("gfx: a constant buffer of {bytes} bytes at {addr:#x}");
+            host::stop!("gfx: a constant buffer over 64 KiB with real constant buffers on");
+        }
         if home.gpu != 0 && home.gpu % 256 == 0 {
             REAL_CBVS.hit();
             return viewcache::cbv(&dev, home.resource.as_raw(), home.gpu, bytes, h);
