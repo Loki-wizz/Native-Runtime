@@ -464,17 +464,6 @@ fn buffer_desc(size: u64, uav: bool) -> D3D12_RESOURCE_DESC {
     }
 }
 
-/// The facts gfx writes for a view (gfx `srv_facts` / `uav_facts`, views.rs FACT_WORDS: word 0
-/// kind, a buffer's element bytes, count, size, DXGI format, mapping, flags; a texture's format,
-/// width, height, depth or array size, mip levels, most detailed mip, mapping).
-/// ponytail: copied from gfx's layout until gfx exposes its builders (asked of lane C).
-fn raw_facts(bytes: u32, uav: bool) -> [u32; 8] {
-    [if uav { 0x101 } else { 1 }, 4, bytes / 4, bytes, DXGI_FORMAT_R32_TYPELESS.0 as u32, 0x1688, 1, 0]
-}
-fn texture_facts(w: u32, h: u32, depth: u32) -> [u32; 8] {
-    [2, DXGI_FORMAT_R32G32B32A32_FLOAT.0 as u32, w, h, depth, 1, 0, 0x1688]
-}
-
 impl Warp {
     fn new() -> Warp {
         unsafe {
@@ -635,18 +624,20 @@ fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store:
                 }
                 let (r, ptr) = w.buffer(&b.bytes, b.bytes.len() as u64, uav);
                 let n = b.bytes.len() as u32 / 4;
-                unsafe {
+                let f = unsafe {
                     if uav {
                         let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_UAV_DIMENSION_BUFFER, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: n, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW } } };
                         w.dev.CreateUnorderedAccessView(&r, None, Some(&d), w.slot(s));
                         uavs.push((b.addr, ptr, b.bytes.len()));
+                        gfx::uav_facts(Some(r.GetDesc()), Some(&d))
                     } else {
                         let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } } };
                         w.dev.CreateShaderResourceView(&r, Some(&d), w.slot(s));
+                        gfx::srv_facts(Some(r.GetDesc()), Some(&d))
                     }
-                }
+                };
                 keep.push(r);
-                raw_facts(b.bytes.len() as u32, uav)
+                f
             }
             "Texture2D" | "Texture3D" | "Texture2DArray" | "RWTexture2D" | "RWTexture3D" | "RWTexture2DArray" if b.texture => {
                 let rw = base_ty.starts_with("RW");
@@ -663,7 +654,7 @@ fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store:
                     Flags: if rw { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
                     ..Default::default()
                 };
-                unsafe {
+                let f = unsafe {
                     let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
                     let mut tx: Option<ID3D12Resource> = None;
                     w.dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tx).map_err(|e| format!("texture: {e}"))?;
@@ -687,6 +678,9 @@ fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store:
                         let mut rb: Option<ID3D12Resource> = None;
                         w.dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &buffer_desc(b.bytes.len() as u64, false), D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).map_err(|e| format!("readback: {e}"))?;
                         images.push((b.addr, tx.clone(), rb.unwrap(), b.bytes.len()));
+                        keep.push(tx);
+                        keep.push(src);
+                        gfx::uav_facts(Some(desc), Some(&vd))
                     } else {
                         let vd = if three {
                             D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() } } }
@@ -696,15 +690,11 @@ fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store:
                             D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } } }
                         };
                         w.dev.CreateShaderResourceView(&tx, Some(&vd), w.slot(s));
+                        keep.push(tx);
+                        keep.push(src);
+                        gfx::srv_facts(Some(desc), Some(&vd))
                     }
-                    keep.push(tx);
-                    keep.push(src);
-                }
-                let mut f = texture_facts(TEX as u32, TEX as u32, 1);
-                if rw {
-                    // uav_facts: kind 0x102, one mip level, slice 0.
-                    (f[0], f[5], f[6]) = (0x102, 1, 0);
-                }
+                };
                 f
             }
             t => return Err(format!("view type {t} over a {} descriptor (not bound yet)", if b.texture { "image" } else { "buffer" })),
@@ -864,6 +854,18 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
             no("writes no UAV buffer".into());
             continue;
         }
+        if one.is_some() {
+            for x in env.rootsig.iter().flat_map(|r| &r.samplers) {
+                eprintln!("{key}: static sampler s{} space{}: filter {:#x} address {:?} compare {} lod {}..{}", x.reg, x.space, x.filter, x.address, x.compare, x.min_lod, x.max_lod);
+            }
+            for (addr, bytes) in &pc {
+                let w: Vec<String> = bytes.chunks(4).take(8).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
+                let c: Vec<String> = (0..8u64).map(|k| format!("{:08x}", g.mem.dword(addr + 4 * k).unwrap_or(0))).collect();
+                eprintln!("{key}: UAV {addr:#x}
+  console {}
+  WARP    {}", c.join(" "), w.join(" "));
+            }
+        }
         let mut first = None;
         'outer: for (addr, bytes) in &pc {
             for (k, c) in bytes.chunks(4).enumerate() {
@@ -882,7 +884,7 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
     }
     let compared = agree.len() + disagree.len();
     eprintln!("compute compare: runs to its end {ran}, compared {compared}, agrees {}, disagrees {}", agree.len(), disagree.len());
-    for (k, d) in disagree.iter().take(30) {
+    for (k, d) in &disagree {
         eprintln!("  disagrees {k}: {d}");
     }
     let mut v: Vec<_> = unchecked.iter().collect();

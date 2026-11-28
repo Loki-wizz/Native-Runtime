@@ -78,3 +78,8 @@ The allowed list is `[workspace.dependencies]` in the root `Cargo.toml`: today t
 - A vendor's C interface (Direct3D 12 beyond the `windows` crate, the upscaler interface, any SDK header) is used through bindings generated from the vendor's own header at build time, checked by a layout test (sizes and field offsets) against the header's version. Do not type a vendor structure by hand from memory or from a decompile.
 - Vendor headers and libraries live outside this repository, under `C:\Claude\tools\`; the build reads them from there and nothing of them is committed. A missing one is a named build error, not a silent fallback.
 - A small C or C++ shim is allowed only where a vendor library needs a real C++ class on our side; one file per library, named for it, with the reason in its first line.
+
+## The standing train (2026-11-27 night)
+- `scratch\port\autotrain.sh` runs all the time: whenever a lane branch is ahead of `orch` it merges, tests and advances `main` (no game run), usually within minutes. A branch that conflicts is skipped and named in `logs\native\autotrain.log`; a test failure is retried once.
+- So: merge `main` into your branch before each commit, commit small, and look at the log line for your branch instead of waiting for the orchestrator. A red test on main is everybody's stop: fix or revert first.
+- `scratch\port\TRAIN-PAUSE` holds the train (hand merges in the orch checkout, timing runs on the card); only the orchestrator creates it.
