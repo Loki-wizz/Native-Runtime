@@ -195,6 +195,13 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
         if d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
             let b = unsafe { &mut d.Anonymous.Buffer };
             let elem = if b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { crate::format_bytes(d.Format.0 as u32).unwrap_or(0) };
+            // A raw view must start on a 16-byte line on the PC (error 31, then the device is
+            // removed: gate5n, 9 views 8 bytes off). Started at the line below, counted: the
+            // shader reads up to 12 bytes early there until the remainder reaches it (lane C).
+            if b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 && b.FirstElement % 4 != 0 {
+                OFF_LINE.hit();
+                b.FirstElement &= !3;
+            }
             fit_buffer(res, b.FirstElement, &mut b.NumElements, elem);
         }
         d
@@ -233,6 +240,7 @@ pub(crate) fn making() -> Option<String> {
 
 /// The console takes a buffer view of no elements; the PC removes the device for one (gate5i:
 /// error 345 on a structured view of 0 elements).
+static OFF_LINE: host::Counter = host::Counter::new("gfx: raw buffer views off the 16-byte line started at the line below (the PC refuses them)");
 static EMPTY: host::Counter = host::Counter::new("gfx: buffer views of 0 elements (null views: the PC refuses them)");
 
 /// The console reads 0 past a buffer view's end; the PC refuses a view that runs past its
