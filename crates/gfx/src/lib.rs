@@ -2194,6 +2194,9 @@ unsafe extern "system" fn dev_create_dsv(this: *mut c_void, res: *mut c_void, de
         let (v, r) = pc::<ID3D12Device>(this);
         let mut d = desc.as_ref().map(|d| D3D12_DEPTH_STENCIL_VIEW_DESC { Format: pcrange::format(d.Format, "a depth-stencil view"), ..*d });
         let mut real = real_of(res);
+        if twin::ANY.load(Relaxed) && twin::of(real as usize).is_some() {
+            twin::DEPTH_VIEWS.hit(); // lane H
+        }
         if !viewcache::target_fits(real, d.map_or(0, |d| d.ViewDimension.0), true) {
             let f = d.map(|d| d.Format).filter(|f| f.0 != 0).unwrap_or(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT);
             d = Some(D3D12_DEPTH_STENCIL_VIEW_DESC { Format: f, ViewDimension: d.map_or(D3D12_DSV_DIMENSION_TEXTURE2D, |d| d.ViewDimension), ..d.unwrap_or_default() });

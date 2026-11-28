@@ -1503,3 +1503,98 @@ fn depth_twin_bytes_go_across_both_ways() {
         assert!(bad.is_empty(), "{bad:#?}");
     }
 }
+
+/// lane H, on the card (run alone, holding scratch\port\CARD-RUN): what one depth-twin sync costs
+/// at 2560x1440 against the plain cost of one depth copy at that size (a depth texture copied
+/// whole to another). Timestamps around each copy, 64 times; the median printed in ms.
+/// `cargo test -p gfx --lib twin_sync_cost_on_the_card -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn twin_sync_cost_on_the_card() {
+    let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| make_device().unwrap()).unwrap().join().unwrap();
+    let dev: ID3D12Device10 = dev.cast().unwrap();
+    let tex = |f: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, layout: D3D12_BARRIER_LAYOUT| -> ID3D12Resource {
+        let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 2560, Height: 1440, DepthOrArraySize: 1, MipLevels: 1, Format: f, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: flags, ..Default::default() };
+        unsafe {
+            let mut r = std::ptr::null_mut();
+            let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut r).unwrap();
+            ID3D12Resource::from_raw(r)
+        }
+    };
+    let ds = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    let ua = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let common = D3D12_BARRIER_LAYOUT_COMMON;
+    let d32 = tex(DXGI_FORMAT_R32G8X24_TYPELESS, ds, common);
+    let d32b = tex(DXGI_FORMAT_R32G8X24_TYPELESS, ds, common);
+    let d24 = tex(DXGI_FORMAT_D24_UNORM_S8_UINT, ds, common);
+    let d24b = tex(DXGI_FORMAT_D24_UNORM_S8_UINT, ds, common);
+    let r32 = tex(DXGI_FORMAT_R32_TYPELESS, ua, common);
+    let r8 = tex(DXGI_FORMAT_R8_TYPELESS, ua, common);
+    let loc = |r: &ID3D12Resource, i: u32| D3D12_TEXTURE_COPY_LOCATION { pResource: unsafe { std::mem::transmute_copy(r) }, Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i } };
+    // (name, dest, dest sub, source, source sub; None: a whole-resource copy)
+    let cases: Vec<(&str, &ID3D12Resource, u32, &ID3D12Resource, Option<u32>)> = vec![
+        ("reference: D32S8 depth texture copied whole", &d32b, 0, &d32, None),
+        ("reference: D24S8 depth texture copied whole", &d24b, 0, &d24, None),
+        ("D32S8 depth plane -> R32 twin", &r32, 0, &d32, Some(0)),
+        ("R32 twin -> D32S8 depth plane", &d32, 0, &r32, Some(0)),
+        ("D32S8 stencil plane -> R8 twin", &r8, 0, &d32, Some(1)),
+        ("R8 twin -> D32S8 stencil plane", &d32, 1, &r8, Some(0)),
+        ("D24S8 stencil plane -> R8 twin", &r8, 0, &d24, Some(1)),
+        ("R8 twin -> D24S8 stencil plane", &d24, 1, &r8, Some(0)),
+    ];
+    const N: u32 = 64;
+    unsafe {
+        let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let freq = q.GetTimestampFrequency().unwrap() as f64;
+        let stamps = 2 * N * cases.len() as u32;
+        let qh: ID3D12QueryHeap = { let mut h: Option<ID3D12QueryHeap> = None; dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: stamps, NodeMask: 0 }, &mut h).unwrap(); h.unwrap() };
+        let rb: ID3D12Resource = {
+            let bd = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: stamps as u64 * 8, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+            let mut r: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut r).unwrap();
+            r.unwrap()
+        };
+        let a: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let l: ID3D12GraphicsCommandList7 = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+        // Every copy between textures resting in the common layout (the twin's own rule).
+        let all = |sync: D3D12_BARRIER_SYNC| {
+            let mut bs = Vec::new();
+            for r in [&d32, &d32b, &d24, &d24b, &r32, &r8] {
+                bs.push(D3D12_TEXTURE_BARRIER { SyncBefore: sync, SyncAfter: sync, AccessBefore: D3D12_BARRIER_ACCESS_COMMON, AccessAfter: D3D12_BARRIER_ACCESS_COMMON, LayoutBefore: common, LayoutAfter: common, pResource: std::mem::transmute_copy(r), Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() }, Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE });
+            }
+            l.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: bs.len() as u32, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: bs.as_ptr() } }]);
+        };
+        let mut k = 0;
+        for _ in 0..N {
+            for (_, dst, ds_, src, ss) in &cases {
+                all(D3D12_BARRIER_SYNC_COPY);
+                l.EndQuery(&qh, D3D12_QUERY_TYPE_TIMESTAMP, k);
+                match ss {
+                    None => l.CopyResource(*dst, *src),
+                    Some(s) => l.CopyTextureRegion(&loc(dst, *ds_), 0, 0, 0, &loc(src, *s), None),
+                }
+                all(D3D12_BARRIER_SYNC_COPY);
+                l.EndQuery(&qh, D3D12_QUERY_TYPE_TIMESTAMP, k + 1);
+                k += 2;
+            }
+        }
+        l.ResolveQueryData(&qh, D3D12_QUERY_TYPE_TIMESTAMP, 0, stamps, &rb, 0);
+        l.Close().unwrap();
+        q.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+        let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        q.Signal(&fence, 1).unwrap();
+        while fence.GetCompletedValue() < 1 {
+            std::thread::yield_now();
+        }
+        let mut p: *mut c_void = std::ptr::null_mut();
+        rb.Map(0, None, Some(&mut p)).unwrap();
+        let t = std::slice::from_raw_parts(p as *const u64, stamps as usize);
+        for (c, (name, ..)) in cases.iter().enumerate() {
+            let mut ms: Vec<f64> = (0..N as usize).map(|i| { let at = 2 * (i * cases.len() + c); (t[at + 1] - t[at]) as f64 / freq * 1000.0 }).collect();
+            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("{name}: median {:.4} ms, min {:.4}, max {:.4}", ms[ms.len() / 2], ms[0], ms[ms.len() - 1]);
+        }
+        rb.Unmap(0, None);
+    }
+}

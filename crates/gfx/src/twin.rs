@@ -114,7 +114,15 @@ pub(crate) fn make(dev: &ID3D12Device10, d: &D3D12_RESOURCE_DESC1) -> Option<Twi
     Some(Twin { planes, planar: crate::planar(d.Format), mips: d.MipLevels.max(1) as u32, slices: d.DepthOrArraySize.max(1) as u32 })
 }
 
+/// lane H: any twin made (the view paths look twins up only then).
+pub(crate) static ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static READS: host::Counter = host::Counter::new("gfx: shader-resource views on a depth texture with a twin (made on the depth texture: they read the twin's writes only after a barrier out of the unordered layout)");
+pub(crate) static DEPTH_VIEWS: host::Counter = host::Counter::new("gfx: depth-stencil views on a depth texture with a twin");
+const SYNCS: &str = "gfx: depth-twin syncs (card copies between a depth texture and its twin)";
+const SYNC_KB: &str = "gfx: depth-twin sync KB copied";
+
 pub(crate) fn add(depth: usize, twin: Twin) {
+    ANY.store(true, std::sync::atomic::Ordering::Relaxed);
     TWINS.lock().unwrap().get_or_insert_with(HashMap::new).insert(depth, Arc::new(twin));
 }
 
@@ -230,6 +238,12 @@ fn named(t: &Twin, plane: u32, sub: [u64; 3]) -> Vec<u32> {
 /// Subresources `idx` of one plane between the depth texture and its twin (`to_twin`: depth ->
 /// twin), whole as CopyResource for a one-plane texture's every subresource.
 fn copy(l: &ID3D12GraphicsCommandList7, t: &Twin, depth: &ID3D12Resource, plane: u32, twin: &ID3D12Resource, idx: &[u32], to_twin: bool) {
+    // lane H: syncs and their bytes, per second in the meter's lines (one card copy per subresource).
+    let td = unsafe { twin.GetDesc() };
+    let bpp = match td.Format { DXGI_FORMAT_R8_TYPELESS => 1, DXGI_FORMAT_R16_TYPELESS => 2, _ => 4 };
+    let bytes: u64 = idx.iter().map(|&i| (td.Width >> (i % t.mips)).max(1) * ((td.Height >> (i % t.mips)).max(1) as u64) * bpp).sum();
+    host::meter::count(SYNCS, idx.len() as u64, false);
+    host::meter::count(SYNC_KB, bytes.div_ceil(1024), false);
     if !t.planar && idx.len() as u32 == t.mips * t.slices {
         return unsafe { if to_twin { l.CopyResource(twin, depth) } else { l.CopyResource(depth, twin) } };
     }

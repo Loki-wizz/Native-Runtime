@@ -174,6 +174,11 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
     if denied {
         DENIED.hit();
     }
+    // lane H: shader reads of a depth texture with a twin (they read the depth side).
+    if crate::twin::ANY.load(std::sync::atomic::Ordering::Relaxed) && crate::twin::of(res as usize).is_some() && crate::twin::READS.hit() <= 8 {
+        let r = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() });
+        host::log!("gfx: a shader-resource view in format {} on a depth texture with a twin ({:?})", d.map_or(0, |d| d.Format.0), r.map(|r| (r.Width, r.Height, r.DepthOrArraySize, r.Format.0)));
+    }
     let d = d.map(|d| {
         let f = crate::packed_view(res, crate::pcrange::format(d.Format, "a shader-resource view"));
         let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: if d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER { f } else { texture_view_format(res, f, true) }, ..*d };
