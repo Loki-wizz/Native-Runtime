@@ -11,4 +11,5 @@
 
 pub mod census;
 pub mod emit;
+pub mod group;
 mod corpus;

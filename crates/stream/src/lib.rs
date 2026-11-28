@@ -1,5 +1,6 @@
 //! stream: DirectStorage's objects, the streaming pool's two windows, arrival to the card, texture layout.
 
+mod bink;
 pub mod bcpack;
 pub mod card;
 pub mod dstorage;
@@ -21,6 +22,7 @@ static EXPORTS: [host::Export; 3] = [
 pub fn exports() -> host::Exports {
     // The pool listens to mem's map events from the start (it exists once mem has both windows).
     wire::start();
+    bink::wrap();
     &EXPORTS
 }
 
