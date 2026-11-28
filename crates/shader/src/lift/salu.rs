@@ -28,6 +28,17 @@ pub(super) fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             set_sym(c, d + 1, Sym::Vb(1))?;
             return Ok(());
         }
+        // Lane H: a table pointer plus a constant byte offset stays a table pointer (the program
+        // reaches a descriptor further into its table; the high half it pairs with is 0, X-614).
+        (Enc::Sop2, "s_add_u32" | "s_add_i32") if d <= 105 && matches!(c.sym.get(&s0), Some(Sym::Table(_) | Sym::TableAt(..))) && konst_of(c, s1, i.lit).is_some() => {
+            let (t, o) = match c.sym[&s0] { Sym::Table(t) => (t, 0), Sym::TableAt(t, o) => (t, o), _ => unreachable!() };
+            let k = konst_of(c, s1, i.lit).unwrap();
+            set_sym(c, d, Sym::TableAt(t, o.wrapping_add(k)))?;
+            // SCC (the carry) is not known here.
+            c.scc = true;
+            c.scc_junk = true;
+            return Ok(());
+        }
         // Lane H: a copy of a descriptor's (or table pointer's) two dwords stays symbolic, as
         // s_mov_b32 copies one (386 compute programs copy a V# this way).
         (Enc::Sop1, "s_mov_b64") if d < 104 && s0 < 104 && c.sym.contains_key(&s0) && c.sym.contains_key(&(s0 + 1)) => {
