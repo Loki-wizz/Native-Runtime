@@ -27,6 +27,7 @@
 use crate::isa::{Enc, Ext, Inst};
 use crate::walks::{Hit as HitForm, Mask, Region};
 
+pub mod group;
 pub mod scene;
 pub use scene::Scene;
 
