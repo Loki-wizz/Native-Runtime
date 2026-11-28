@@ -226,6 +226,9 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
             (67, s::unregister as *const () as usize),
             (68, s::register as *const () as usize),
             (69, s::unregister as *const () as usize),
+            // The old layer's run called these on this interface too (old-run-calls.tsv 217-218).
+            (71, s::license_for_durables_async as *const () as usize),
+            (72, s::license_for_durables_result as *const () as usize),
             (75, s::product_page_ui_async as *const () as usize),
         ]),
         // XStore, later additions (exe: read by lane B, to be validated (B-11)).
