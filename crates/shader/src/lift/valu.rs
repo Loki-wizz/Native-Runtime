@@ -538,7 +538,17 @@ pub(super) fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         let placed = format!("((({expr}) & 0x{mask:x}u) << {sh}u)");
         match unused {
             0 => placed,
+            // WORD_0 kept into a register nothing wrote: only its low half is defined (like
+            // the f16 half writes); a full read of it is still refused.
+            2 if dsel == 4 && !c.written_v.contains(&dst) && !c.half.contains(&dst) && c.fixed != Some(dst) => {
+                c.half.insert(dst);
+                placed
+            }
             2 => {
+                // WORD_1 over a low-half-only register: now whole.
+                if dsel == 5 {
+                    c.half.remove(&dst);
+                }
                 let old = c.src(256 + dst, None)?;
                 format!("(({old} & 0x{:08x}u) | {placed})", !(mask << sh))
             }
