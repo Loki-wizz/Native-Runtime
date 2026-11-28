@@ -216,6 +216,9 @@ fn removal_report() {
             host::log!("gfx: removal page fault at card address {:#x}", pf.PageFaultVA);
         }
     }
+    // What each queue had signalled, finished and was to wait on: a hang before a submission's
+    // first operation is a wait the card could not pass, or work outside these lists.
+    queues_report("gfx: at the removal");
 }
 
 /// Tests: a test that fails on a removed device (the shared WARP one: all tests in the process
@@ -243,12 +246,7 @@ fn removal_on_panic() {
 /// At a stall (host's reporter): each queue's own fence, signalled against done, what it would
 /// wait on next, and the present fence.
 fn stall_report() {
-    for &q in QUEUES.lock().unwrap().iter() {
-        let p = pre(q as *mut c_void);
-        let done = p.fence.get().map(|f| unsafe { f.GetCompletedValue() });
-        let waits: Vec<String> = p.waits.lock().unwrap().iter().map(|(f, v)| format!("{:p} for {v} (done {})", f.as_raw(), unsafe { f.GetCompletedValue() })).collect();
-        host::log!("STALL gfx: {}: signalled {}, done {done:?}, held work {}, waits next {waits:?}", object_name(real_of(q as *mut c_void)), p.signalled.load(Relaxed), queued_work(q as *mut c_void));
-    }
+    queues_report("STALL gfx");
     if let Ok(g) = present::PRESENTER.try_lock() {
         if let Some(pr) = g.as_ref() {
             host::log!("STALL gfx: presents signalled {}, done {}", pr.next, unsafe { pr.fence.GetCompletedValue() });
@@ -257,6 +255,24 @@ fn stall_report() {
         host::log!("STALL gfx: the presenter's lock is held (a present is waiting)");
     }
 }
+
+/// Each queue's own fence, signalled against done, what it would wait on next. try_lock only: it
+/// runs from the stall reporter and from a device removal, where a lock may be held for good.
+fn queues_report(prefix: &str) {
+    let Ok(qs) = QUEUES.try_lock() else {
+        return host::log!("{prefix}: the queue list's lock is held");
+    };
+    for &q in qs.iter() {
+        let p = pre(q as *mut c_void);
+        let done = p.fence.get().map(|f| unsafe { f.GetCompletedValue() });
+        let waits: Vec<String> = match p.waits.try_lock() {
+            Ok(w) => w.iter().map(|(f, v)| format!("{:p} for {v} (done {})", f.as_raw(), unsafe { f.GetCompletedValue() })).collect(),
+            Err(_) => vec!["(lock held)".into()],
+        };
+        host::log!("{prefix}: {}: signalled {}, done {done:?}, held work {}, waits next {waits:?}", object_name(real_of(q as *mut c_void)), p.signalled.load(Relaxed), queued_work(q as *mut c_void));
+    }
+}
+
 
 /// Diag builds and tests: the debug layer, its messages into our log (PLAN 16 A), and the card's
 /// record for a removal (DRED), once, before any device: turning them on while a device exists
