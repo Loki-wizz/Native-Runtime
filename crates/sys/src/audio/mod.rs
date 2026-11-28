@@ -111,11 +111,12 @@ pub(crate) unsafe extern "system" fn hal_create(out: *mut usize) -> i32 {
         return 0x8007_0057u32 as i32;
     }
     *out = *OBJ.get_or_init(|| {
-        let table: Vec<usize> = (0..32).map(|i| match i {
+        let mut table: Vec<usize> = (0..32).map(|i| match i {
             0 => hal_first as *const () as usize,
             2 => hal_third as *const () as usize,
             _ => host::unwritten("sys: audio unit (AcpHal object)", &format!("slot {i}")) as usize,
         }).collect();
+        host::listen_table("acphal object", &mut table);
         Box::leak(Box::new([crate::runtime::guarded_table(&table), 0])) as *const _ as usize
     });
     0

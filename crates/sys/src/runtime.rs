@@ -283,10 +283,12 @@ pub(crate) unsafe extern "system" fn query_api(provider: *const u8, iface: *cons
         host::log!("sys: xgameruntime QueryApiImpl {} {}: {} of its methods written, the rest stop", key.0, key.1, n);
         let what = format!("xgameruntime {}", key.1);
         let known = written(&key.0, &key.1);
-        let table: Vec<usize> = (0..SLOTS).map(|i| match known.iter().find(|(s, _)| *s == i) {
+        let mut table: Vec<usize> = (0..SLOTS).map(|i| match known.iter().find(|(s, _)| *s == i) {
             Some(&(_, f)) => f,
             None => host::unwritten(&what, &format!("slot {i} (+{:#x})", 8 * i)) as usize,
         }).collect();
+        // The listener's table name is the interface the object answers (lane X's key).
+        host::listen_table(&key.1, &mut table);
         let own: &'static [u8; 16] = Box::leak(Box::new(*(iface as *const [u8; 16])));
         Box::leak(Box::new([guarded_table(&table), own as *const _ as usize])) as *const _ as usize
     });

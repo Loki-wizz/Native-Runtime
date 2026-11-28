@@ -154,6 +154,9 @@ unsafe extern "system" fn unhandled(p: *const Pointers) -> i32 {
 unsafe extern "system" fn first_chance(p: *const Pointers) -> i32 {
     let code: u32 = rd((*p).record as usize);
     let at: usize = rd((*p).record as usize + 0x10);
+    if let Some(r) = crate::listen::on_exception(code, at, (*p).context as usize) {
+        return r;
+    }
     let ours = at.wrapping_sub(OUR_IMAGE.load(Ordering::Relaxed)) < OUR_SIZE.load(Ordering::Relaxed);
     let fault = matches!(code, 0xc000_0005 | 0xc000_001d | 0xc000_0094 | 0xc000_0096 | 0xc000_0006);
     if code == 0xc000_00fd || (ours && fault) {
@@ -259,6 +262,9 @@ unsafe extern "system" fn reporter(_: *mut c_void) -> u32 {
     let mut ctx = CONTEXT;
     let how = if WHY.load(Ordering::Relaxed) == 1 { "first chance" } else { "nobody handled it" };
     log!("CRASH {} ({code:#010x}) at {} on thread {} ({how})", code_name(code), place(at), WHO.load(Ordering::Relaxed));
+    if let Some(l) = crate::listen::label_at(at) {
+        log!("  the game rejected our answer: {l}");
+    }
     if code == 0xc000_0005 && n >= 2 {
         let kind = match rd::<usize>(rec + 0x20) { 0 => "read", 1 => "write", 8 => "execute", _ => "touch" };
         log!("  {kind} of {:#x}", rd::<usize>(rec + 0x28));
@@ -273,6 +279,12 @@ unsafe extern "system" fn reporter(_: *mut c_void) -> u32 {
     }
     crate::stop_counts();
     crate::exit(code)
+}
+
+/// A short stack from a CONTEXT at `ctx` (left unchanged), as places.
+pub(crate) fn stack_at(ctx: usize, n: usize) -> String {
+    let mut c = unsafe { *(ctx as *const Context) };
+    walk(&mut c, n).into_iter().map(place).collect::<Vec<_>>().join(" <- ")
 }
 
 /// Up to `n` frames, unwound through every registered table from `ctx`.
