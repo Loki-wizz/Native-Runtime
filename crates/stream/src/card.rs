@@ -536,6 +536,13 @@ fn only_ours(r: &ID3D12Resource) -> bool {
 
 /// Every byte of `[va, va+len)` is committed and readable by the processor.
 fn readable(va: u64, len: u64) -> bool {
+    let t = std::time::Instant::now();
+    let r = readable_now(va, len);
+    host::meter::count("stream: microseconds checking the game's bytes are readable", t.elapsed().as_micros() as u64, false);
+    r
+}
+
+fn readable_now(va: u64, len: u64) -> bool {
     use windows::Win32::System::Memory::*;
     let (mut at, end) = (va as usize, (va + len) as usize);
     while at < end {
@@ -2548,6 +2555,26 @@ mod tests {
         }
         let ms = |x: f64| x * 1000.0 / n as f64;
         eprintln!("an unmap conversion of 4 MiB: begin {:.2} ms, fill {:.2} ms, finish {:.2} ms (WARP, no contention)", ms(begin), ms(fill), ms(finish));
+    }
+
+    /// What `readable` costs over 4 MiB that the system holds as 1,024 regions of a page each
+    /// (the pool in PC memory is mapped page by page).
+    #[test]
+    fn readable_over_page_regions_costs() {
+        use windows::Win32::System::Memory::*;
+        let len = 4usize << 20;
+        let at = unsafe { VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert!(at != 0);
+        let mut old = PAGE_PROTECTION_FLAGS(0);
+        for k in (0..len / 4096).step_by(2) {
+            unsafe { VirtualProtect((at + k * 4096) as *const _, 4096, PAGE_READONLY, &mut old) }.unwrap();
+        }
+        let t = std::time::Instant::now();
+        for _ in 0..10 {
+            assert!(readable(at as u64, len as u64));
+        }
+        eprintln!("readable over 4 MiB in 1,024 regions: {:.2} ms a call", t.elapsed().as_secs_f64() * 100.0);
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }.unwrap();
     }
 
     #[test]
