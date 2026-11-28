@@ -100,25 +100,32 @@ fn plan_fixed_rule_sites() {
         let hash = xlate::name_hash(&bytes)[..16].to_string();
         let ours = shader::isa::decode(&native.code).map(|c| shader::walks::sites(&c)).unwrap_or_default();
         let mut mine = Vec::new();
-        for s in &sites {
+        let derived = xlate::rtverify::derive_plans(&native.code, native.wave64, native.vgprs, &sites, &hash);
+        for (s, d) in sites.iter().zip(derived) {
             sites_all += 1;
-            let r = match xlate::rtcommit::refused(&native.code, s) {
-                Some(w) if w.contains("table buffer") => Err(w),
-                _ => xlate::rtverify::derive_plan(&native.code, native.wave64, native.vgprs, s, &hash),
+            let r: Result<xlate::rtverify::QueryPlan, String> = match xlate::rtcommit::refused(&native.code, s) {
+                Some(w) if w.contains("table buffer") => Err(w.to_string()),
+                _ => d,
             };
             let r = r.and_then(|mut p| {
                 p.mask = match s.mask {
                     xlate::rtsites::Mask::Literal(m) => m,
                     _ => match ours.iter().find(|o| o.inner.0 as usize == s.lane_loop.0 || o.ray.is_some_and(|r| r.entry as usize == p.first)).and_then(|o| o.mask) {
                         Some(shader::walks::Mask::Known(m)) => m as u8,
-                        _ => return Err("no literal instance mask"),
+                        _ => return Err("no literal instance mask".to_string()),
                     },
                 };
                 Ok(p)
             });
             match r {
                 Ok(p) => mine.push(p),
-                Err(w) => *why.entry(w.to_string()).or_default() += 1,
+                Err(w) => {
+                    if std::env::var_os("XLATE_PLAN_WHY").is_some() {
+                        println!("  {hash} {:#x}: {w}  # {}", s.lane_loop.0, path.file_stem().unwrap().to_string_lossy());
+                    }
+                    let kind = if w.contains(" read by ") { "a register read after the walk with no role".to_string() } else { w.split(" (").next().unwrap().to_string() };
+                    *why.entry(kind).or_default() += 1
+                }
             }
         }
         planned += mine.len();
@@ -133,6 +140,7 @@ fn plan_fixed_rule_sites() {
             if let Some(h) = p.hit { l += &format!(" hit=v{h}"); }
             if let Some(f) = p.far { l += &format!(" far=v{f}"); }
             if !p.zero.is_empty() { l += &format!(" zero={}", reg('s', &p.zero)); }
+            if let Some(d) = p.kind { l += &format!(" kind=v{d}"); }
             if !p.vzero.is_empty() { l += &format!(" vzero={}", reg('v', &p.vzero)); }
             lines += &format!("{l}  # {name}\n");
         }
@@ -163,4 +171,16 @@ fn plan_fixed_rule_sites() {
     for b in &bad {
         println!("  {b}");
     }
+}
+
+/// Lane F: XLATE_DUMP=<container path>: its compute program's listing, written to `<path>.txt`.
+#[test]
+fn dump_listing() {
+    let Ok(path) = std::env::var("XLATE_DUMP") else { return };
+    let bytes = std::fs::read(&path).unwrap();
+    let c = xlate::Container::parse(&bytes).unwrap();
+    let dxil = c.part(xlate::FourCC::DXIL).or(c.part(xlate::FourCC::ACCC)).unwrap();
+    let native = xlate::native_programs(dxil.data).unwrap().into_iter().find(|p| matches!(p.stage, xlate::HwStage::Cs)).unwrap();
+    let text: String = xlate::gfx10::decode(&native.code).unwrap().iter().map(|i| format!("{:8x}  {}\n", i.offset, i.text(native.wave64))).collect();
+    std::fs::write(format!("{path}.txt"), text).unwrap();
 }

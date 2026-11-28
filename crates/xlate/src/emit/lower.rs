@@ -431,6 +431,8 @@ struct Lower<'a> {
     def_block: HashMap<Value, usize>,
     /// IR block being lowered.
     cur_ir: usize,
+    /// Lane H: per IR block, whether every thread of the group runs it (the group form).
+    group_blocks: Option<Vec<bool>>,
     /// Whole-wave sections by block and start index.
     sections: HashMap<usize, HashMap<usize, super::wave::Section>>,
     /// Values written in a section that code outside it reads.
@@ -1710,6 +1712,28 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// a wave-wide result as data for the whole console wave (a tile's maximum,
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
+thread_local! {
+    /// See [`with_group_lanes`].
+    static GROUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lane H: runs `f` (a translation, as for a host of 64-lane waves) with a console wave64
+/// compute program whose thread group is one console wave lowered in the group form
+/// ([`super::group_lanes`]): the host's wave operations over the group in LDS, no wave size.
+/// Whether translations on this thread are in the group form.
+pub(super) fn group_lanes_on() -> bool {
+    GROUP.get()
+}
+
+pub(super) fn with_group_lanes<R>(f: impl FnOnce() -> R) -> R {
+    let was = GROUP.replace(true);
+    let wave = THREAD_MAX_WAVE.replace(Some(64));
+    let r = f();
+    THREAD_MAX_WAVE.set(wave);
+    GROUP.set(was);
+    r
+}
+
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     let was = LOCAL_WAVES.replace(true);
     let r = f();
@@ -2241,6 +2265,12 @@ impl<'a> Lower<'a> {
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
+            // Lane H: the group form: the wave operations over the group, no wave size.
+            if GROUP.get() && x.native.wave64 && wave == 64 && group == 64 {
+                s.group_lanes = Some(s.lds_dwords);
+                s.lds_dwords += super::group_lanes::DWORDS;
+                s.wave_size = None;
+            }
         }
         // The title's barriers a thread of the group may never reach, which
         // leaves the others waiting on the host: those in blocks some lanes
@@ -2281,6 +2311,7 @@ impl<'a> Lower<'a> {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
+            s.mesh_twin = super::mesh_twin();
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,
@@ -2422,8 +2453,9 @@ impl<'a> Lower<'a> {
             wave_base: None,
             flat: None,
             no_barrier,
+            group_blocks: None,
             fence_only,
-            half_outputs: half_outputs(&x.native.io, &x.outputs),
+            half_outputs: half_outputs(&x.native.io, x.packing.as_deref().unwrap_or(&x.outputs)),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
                 HwStage::Ps | HwStage::Vs => MaskData::Host,
@@ -2857,6 +2889,10 @@ impl<'a> Lower<'a> {
         let r = match (op, prefix) {
             (Op::AddU | Op::AddF, Some(inclusive)) => {
                 let (k0, k1) = (self.s.m.i8(0), self.s.m.i8(1));
+                // Lane H: the group form scans inclusive itself, in the console's order (exclusive
+                // plus the lane's own value would round a float sum differently).
+                let group = self.s.group_lanes.is_some();
+                self.s.group_inclusive = group && inclusive;
                 let r = self.s.op(
                     c,
                     &format!("wavePrefixOp.{sfx}"),
@@ -2865,7 +2901,8 @@ impl<'a> Lower<'a> {
                     121,
                     &[arg, k0, k1],
                 );
-                if inclusive {
+                self.s.group_inclusive = false;
+                if inclusive && !group {
                     self.s.m.bin(c, Bin::Add, r, arg)
                 } else {
                     r
@@ -3333,6 +3370,13 @@ impl<'a> Lower<'a> {
             }
         }
         self.cur = self.s.entry;
+        // Lane H: the group form's blocks every thread of the group runs.
+        if self.s.group_lanes.is_some() {
+            self.group_blocks = all_lane_blocks(self.x.st);
+            if self.group_blocks.is_none() {
+                self.s.group_bad = Some("the group form with an indirect exit");
+            }
+        }
         self.find_sections();
         self.inputs()?;
         if self.tpl.is_some() {
@@ -3348,6 +3392,11 @@ impl<'a> Lower<'a> {
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
+            // Lane H: the group form's emulated wave operations need every thread here.
+            if self.s.group_lanes.is_some() {
+                self.s.group_all = self.group_blocks.as_ref().is_some_and(|a| a.get(b).copied().unwrap_or(false));
+                self.s.group_ir = b;
+            }
             // (what an earlier block looked up does not dominate this one)
             self.page_groups.clear();
             let preds: Vec<usize> = p.blocks[b]
@@ -3427,6 +3476,13 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        // Lane H: the group form, refused where an emulated wave operation lacked threads.
+        if let Some(why) = self.s.group_bad {
+            for &b in &self.s.group_need {
+                need(b);
+            }
+            return Err(unsupported(0, why));
+        }
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -5735,6 +5791,10 @@ impl<'a> Lower<'a> {
             let k32 = self.s.m.i32(32);
             return self.s.m.bin(e, Bin::Add, f, k32);
         }
+        // Lane H: the group form's console thread is the flat id.
+        if self.s.group_lanes.is_some() {
+            return self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        }
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         if let Some(base) = self.wave_base() {
             return self.s.m.bin(e, Bin::Add, base, lane);
@@ -6230,7 +6290,8 @@ impl<'a> Lower<'a> {
     /// plus the lane index. (A bijection while each host wave holds a
     /// wave-aligned run of flat ids, as the console's waves do.)
     fn thread_id(&mut self, c: u8) -> Val {
-        if !self.console_lanes {
+        // Lane H: the group form numbers lanes by flat id (its emulated wave operations do).
+        if !self.console_lanes || self.s.group_lanes.is_some() {
             return self.compute_id("threadIdInGroup.i32", 95, c);
         }
         let [x, y, _] = self.s.threads.expect("compute");
@@ -14267,7 +14328,7 @@ impl<'a> Lower<'a> {
                 for high in [false, true] {
                     let h = 2 * ch + u8::from(high);
                     let src = if pack2 {
-                        packed_half(outputs, &packs, row, h)
+                        packed_half(self.x.packing.as_deref().unwrap_or(outputs), &packs, row, h)
                     } else {
                         (!high).then_some((row, ch))
                     };

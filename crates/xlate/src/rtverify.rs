@@ -283,13 +283,14 @@ pub fn trace_stubs(orig: &[u8], code: &[u8], wave64: bool, vgprs: u16) -> Result
 /// `s<n>` / `v<n>`):
 ///
 /// `<program hash prefix> <loop first>-<exit> va=s<n> origin=v,v,v dir=v,v,v extent=v<n>
-///  [tmin=v<n>] mask=<hex> closest|first [hit=v<n>] [far=v<n>] [zero=s<n>,..] [vzero=v<n>,..]`
+///  [tmin=v<n>] mask=<hex> closest|first [hit=v<n>] [far=v<n>] [kind=v<n>] [zero=s<n>,..] [vzero=v<n>,..]`
 ///
 /// `va`: an SGPR pair holding the structure's title address at the loop's entry; `exit`: the
 /// one place the walk leaves to (the instruction after its last back edge); `zero`: lane masks
 /// the walk hands on that are 0 for every thread after it (its active mask; the iteration
 /// limit, assumed never reached); `vzero`: vector registers the code after it tests for the
-/// walk's cut-off marker (-1), 0 here since a query always finishes.
+/// walk's cut-off marker (-1), 0 here since a query always finishes; `kind`: the committed
+/// triangle's hit kind (0xFE facing the ray, 0xFF facing away), left as it was on a miss.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueryPlan {
     pub program: String,
@@ -304,6 +305,7 @@ pub struct QueryPlan {
     pub closest: bool,
     pub hit: Option<u32>,
     pub far: Option<u32>,
+    pub kind: Option<u32>,
     pub zero: Vec<u32>,
     pub vzero: Vec<u32>,
 }
@@ -323,7 +325,7 @@ impl QueryPlan {
                 let mut w = l.split_whitespace();
                 let program = w.next().unwrap().to_string();
                 let (a, b) = w.next().and_then(|r| r.split_once('-')).ok_or(format!("range: {l}"))?;
-                let mut p = QueryPlan { program, first: hex(a)?, exit: hex(b)?, va: 0, origin: [0; 3], dir: [0; 3], extent: 0, tmin: None, mask: 0xFF, closest: true, hit: None, far: None, zero: Vec::new(), vzero: Vec::new() };
+                let mut p = QueryPlan { program, first: hex(a)?, exit: hex(b)?, va: 0, origin: [0; 3], dir: [0; 3], extent: 0, tmin: None, mask: 0xFF, closest: true, hit: None, far: None, kind: None, zero: Vec::new(), vzero: Vec::new() };
                 let mut va = None;
                 for f in w {
                     match f.split_once('=') {
@@ -335,6 +337,7 @@ impl QueryPlan {
                         Some(("mask", m)) => p.mask = u8::from_str_radix(m.trim_start_matches("0x"), 16).map_err(|e| format!("mask {m}: {e}"))?,
                         Some(("hit", r)) => p.hit = Some(reg(r, 'v')?),
                         Some(("far", r)) => p.far = Some(reg(r, 'v')?),
+                        Some(("kind", r)) => p.kind = Some(reg(r, 'v')?),
                         Some(("zero", r)) => p.zero = r.split(',').map(|x| reg(x, 's')).collect::<Result<_, _>>()?,
                         Some(("vzero", r)) => p.vzero = r.split(',').map(|x| reg(x, 'v')).collect::<Result<_, _>>()?,
                         None if f == "closest" => p.closest = true,
@@ -354,11 +357,11 @@ impl QueryPlan {
 /// `victory_rt_query` on the structure's address, the ray, tmin, extent, mask and flags and the
 /// far distance, moves the committed distance, hit and far to the walk's own registers, zeroes
 /// the lane masks the plan names, and branches to the walk's exit: the loop is never entered.
-/// Eight VGPRs past the program's own. Refused, and why, unless every plan fits.
+/// Nine VGPRs past the program's own. Refused, and why, unless every plan fits.
 pub fn query_stubs(code: &[u8], wave64: bool, vgprs: u16, plans: &[QueryPlan]) -> Result<Rewritten, ShaderError> {
     let refuse = |what: &'static str| Err(ShaderError::Unsupported { offset: 0, what });
-    if wave64 || u32::from(vgprs) + 8 > 256 {
-        return refuse("a walk query in wave64 code or without 8 VGPRs to spare");
+    if wave64 || u32::from(vgprs) + 9 > 256 {
+        return refuse("a walk query in wave64 code or without 9 VGPRs to spare");
     }
     let list = gfx10::decode(code)?;
     let at = |off: usize| list.partition_point(|i| i.offset < off);
@@ -379,12 +382,7 @@ pub fn query_stubs(code: &[u8], wave64: bool, vgprs: u16, plans: &[QueryPlan]) -
         // The way in: the instruction before the loop, or the branch there into a rotated loop.
         let before = &list[k - 1];
         let into_loop = before.name() == Some("s_branch") && jumps.iter().any(|j| j.0 == before.offset && j.1 >= p.first && j.1 < p.exit);
-        if jumps.iter().any(|&(from, t)| t >= p.first && t < p.exit && (from < p.first || from >= p.exit) && from != before.offset) {
-            return refuse("a walk query's loop entered from elsewhere");
-        }
-        if jumps.iter().any(|&(from, t)| from >= p.first && from < p.exit && (t < p.first || t > p.exit)) {
-            return refuse("a walk query's loop left other than to its exit");
-        }
+        walk_body(&list, code.len(), p.first, p.exit).map_err(|what| ShaderError::Unsupported { offset: p.first, what })?;
         let n = before.name().unwrap_or("");
         if !into_loop && (is_sopp_branch(before) || n.starts_with("s_getpc") || n.starts_with("s_setpc") || n == "s_endpgm" || n.starts_with("victory_") || before.words.len() > 2) {
             return refuse("the instruction before a walk query's loop cannot move");
@@ -403,14 +401,18 @@ pub fn query_stubs(code: &[u8], wave64: bool, vgprs: u16, plans: &[QueryPlan]) -
         asm.words.push(v_mov(tmp + 4, p.far.map_or(128, |r| 256 + r)));
         let mut a = vec![tmp, tmp + 1];
         a.extend(p.origin.iter().chain(&p.dir).copied());
-        a.extend([tmp + 2, p.extent, tmp + 3, tmp + 4]);
-        asm.words.extend(pseudo(QUERY, tmp + 5, 0x7, &a, 0));
+        // The kind in: the walk's register, else any (unused).
+        a.extend([tmp + 2, p.extent, tmp + 3, tmp + 4, p.kind.unwrap_or(tmp + 2)]);
+        asm.words.extend(pseudo(QUERY, tmp + 5, 0xF, &a, 0));
         asm.words.push(v_mov(p.extent, 256 + tmp + 5));
         if let Some(h) = p.hit {
             asm.words.push(v_mov(h, 256 + tmp + 6));
         }
         if let Some(f) = p.far {
             asm.words.push(v_mov(f, 256 + tmp + 7));
+        }
+        if let Some(d) = p.kind {
+            asm.words.push(v_mov(d, 256 + tmp + 8));
         }
         for &z in &p.zero {
             asm.words.push(S_MOV_B32 | z << 16 | 128);
@@ -430,114 +432,427 @@ pub fn query_stubs(code: &[u8], wave64: bool, vgprs: u16, plans: &[QueryPlan]) -
         }
     }
     words.extend(asm.finish());
-    Ok(Rewritten { code: words.iter().flat_map(|w| w.to_le_bytes()).collect(), vgprs: vgprs + 8, sites: plans.len(), skipped: Vec::new() })
+    Ok(Rewritten { code: words.iter().flat_map(|w| w.to_le_bytes()).collect(), vgprs: vgprs + 9, sites: plans.len(), skipped: Vec::new() })
 }
 
 
-/// (lane F) A [`QueryPlan`] for one site, from the site finder's record and the code around it:
-/// the registers the code after the walk reads (written in the loop, read after its exit
-/// before an SGPR write replaces them; a VGPR write may be partial, so it does not end the
-/// search) each given a role, or the site refused with why. Roles: the extent (the committed
-/// distance); far (selected from a `v_min_f32` in the loop); hit (the one other committed
-/// register); a cut-off marker (first read as `== -1`: 0, a query always finishes); the
-/// loop's active mask (`s_andn2 s, s, exec` in the loop: 0 at the exit). The instance mask comes
-/// from `shader::walks` (a literal or nothing). Every walk is planned closest-hit: a first-hit
-/// walk gets the nearest hit, which is one of its own.
-pub fn derive_plan(code: &[u8], wave64: bool, vgprs: u16, site: &rtsites::Site, program: &str) -> Result<QueryPlan, &'static str> {
+/// (lane F) The program's walks' plans ([`QueryPlan`]), one per site in order, or why not:
+/// from the site finder's record and the code after each walk. A register the walk writes is
+/// one the code after it reads when some lane can read the walk's value: the read's SSA value
+/// is followed back through partial writes (a lane outside a write's guard keeps the old value)
+/// and phis to a value made in the loop, and the engine's lane analysis must leave a lane that
+/// meets the read's conditions and none of those writes' guards
+/// ([`crate::structure::Bools::meet`]; when that search grows too large the lane is assumed to
+/// exist). Each such register gets a role or the site is refused, naming the register and the
+/// read: the extent (the committed distance); far (selected from a `v_min_f32` in the loop);
+/// hit (the one other committed register, or one the loop selects into that the code after
+/// only tests against 0); a cut-off marker (read as `== -1`: 0, a query always
+/// finishes); the loop's active mask (`s_andn2 s, s, exec` in the loop: 0 at the exit). Every
+/// walk is planned closest-hit: a first-hit walk gets the nearest hit, which is one of its own.
+///
+/// The program's other walks that are planned too are gone after the rewrite: reads inside
+/// their loops do not count, and a value one of them made reaches a read only if its query
+/// writes that register (else what entered it might be this walk's, so it counts as this
+/// walk's). Planned from every walk replaced, then again from the ones that passed, until the
+/// set and their outputs settle.
+pub fn derive_plans(code: &[u8], wave64: bool, vgprs: u16, sites: &[rtsites::Site], program: &str) -> Vec<Result<QueryPlan, String>> {
+    let outputs = |q: &QueryPlan| -> Vec<Reg> {
+        let mut o: Vec<Reg> = [Some(q.extent), q.hit, q.far, q.kind].into_iter().flatten().chain(q.vzero.iter().copied()).map(|v| Reg::V(v as u8)).collect();
+        o.extend(q.zero.iter().map(|&z| Reg::S(z as u8)));
+        o
+    };
+    let mut replaced: Vec<Option<Vec<Reg>>> = sites.iter().map(|_| None).collect();
+    let mut out = derive_pass(code, wave64, vgprs, sites, program, &replaced, true);
+    for _ in 0..8 {
+        let next: Vec<Option<Vec<Reg>>> = out.iter().map(|r| r.as_ref().ok().map(outputs)).collect();
+        if next == replaced {
+            return out;
+        }
+        replaced = next;
+        out = derive_pass(code, wave64, vgprs, sites, program, &replaced, false);
+    }
+    sites.iter().map(|_| Err("the program's walk plans do not settle".to_string())).collect()
+}
+
+/// One pass of [`derive_plans`]: `replaced[j]` the outputs of site j's query when it is taken as
+/// replaced; with `all`, every site is, writing every register.
+fn derive_pass(code: &[u8], wave64: bool, vgprs: u16, sites: &[rtsites::Site], program: &str, replaced: &[Option<Vec<Reg>>], all: bool) -> Vec<Result<QueryPlan, String>> {
     use crate::ir::effects_of;
     if wave64 {
-        return Err("wave64");
+        return sites.iter().map(|_| Err("wave64".to_string())).collect();
     }
-    let list = gfx10::decode(code).map_err(|_| "decode")?;
-    let start = site.top_loop.unwrap_or(site.lane_loop).0;
-    let exit = site.exit;
+    let (Ok(list), Ok(p)) = (gfx10::decode(code), crate::ir::build(code, wave64, vgprs)) else {
+        return sites.iter().map(|_| Err("the program does not decode or build".to_string())).collect();
+    };
+    let Ok(st) = crate::structure::structure(&p) else {
+        return sites.iter().map(|_| Err("the lane analysis refuses the program".to_string())).collect();
+    };
+    // Where each value is made: (block, Some(instruction)), or (block, None) for a phi.
+    let mut defs: Defs = Default::default();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for ph in &blk.phis {
+            defs.insert(ph.value, (b, None));
+        }
+        for (i, inst) in blk.insts.iter().enumerate() {
+            for &(_, v) in &inst.writes {
+                defs.insert(v, (b, Some(i)));
+            }
+        }
+    }
     let name = |i: &Instruction| i.name().unwrap_or("");
     let fx = |i: &Instruction| effects_of(i, wave64, vgprs);
-    let inside: Vec<&Instruction> = list.iter().filter(|i| i.offset >= start && i.offset < exit).collect();
-    let after: Vec<&Instruction> = list.iter().filter(|i| i.offset >= exit).take(600).collect();
-    let mut written: Vec<Reg> = Vec::new();
-    for i in &inside {
-        // (None: an instruction the IR drops, a wait or a nop: no effects.)
-        for r in fx(i).map_or(Vec::new(), |e| e.1) {
-            if !written.contains(&r) {
-                written.push(r);
+    let full = waterfall_writes(&list, wave64, vgprs);
+    // A value through phis that only pass it on (every argument it, or a phi of the same kind).
+    let settle = |v: crate::ir::Value| -> crate::ir::Value {
+        let (mut seen, mut work, mut src) = (std::collections::HashSet::new(), vec![v], None);
+        while let Some(x) = work.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            match defs.get(&x) {
+                Some(&(b, None)) => work.extend(p.blocks[b].phis.iter().find(|ph| ph.value == x).map(|ph| ph.args.clone()).unwrap_or_default()),
+                _ if src.is_some_and(|y| y != x) => return v,
+                _ => src = Some(x),
             }
         }
-    }
-    // The first instruction after the exit that reads r, unless a write replaces it first: any
-    // scalar write, and a vector write until the code first narrows exec (a saveexec, a
-    // `v_cmpx`, an AND into exec). After that a vector write may leave lanes holding the walk's
-    // value; it hides it only from reads before exec next changes (the same lanes).
-    let first_read = |r: Reg| -> Option<&Instruction> {
-        let (mut narrowed, mut epoch, mut hidden) = (false, 0usize, None);
-        for i in &after {
-            let Some((rd, wr)) = fx(i) else { continue };
-            if rd.contains(&r) && hidden != Some(epoch) {
-                return Some(i);
-            }
-            if wr.contains(&r) {
-                if !matches!(r, Reg::V(_)) || !narrowed {
-                    return None;
+        src.unwrap_or(v)
+    };
+    let bodies: Vec<Result<std::collections::HashSet<usize>, &'static str>> = sites.iter().map(|o| walk_body(&list, code.len(), o.top_loop.unwrap_or(o.lane_loop).0, o.exit)).collect();
+    sites
+        .iter()
+        .enumerate()
+        .map(|(me, site)| {
+            let start = site.top_loop.unwrap_or(site.lane_loop).0;
+            let exit = site.exit;
+            let body = bodies[me].as_ref().map_err(|w| w.to_string())?;
+            let inside = |b: usize| body.contains(&p.blocks[b].offset);
+            let span = |j: usize, b: usize| bodies[j].as_ref().is_ok_and(|o| o.contains(&p.blocks[b].offset));
+            // Another walk taken as replaced whose loop holds block b: whether its query writes r.
+            let other = |b: usize, r: Reg| -> Option<bool> {
+                (0..sites.len()).filter(|&j| j != me && (all || replaced[j].is_some()) && span(j, b)).map(|j| all || replaced[j].as_ref().unwrap().contains(&r)).next()
+            };
+            let mut written: Vec<Reg> = Vec::new();
+            for blk in p.blocks.iter().enumerate().filter(|(b, _)| inside(*b)).map(|x| x.1) {
+                for inst in &blk.insts {
+                    for &(r, _) in &inst.writes {
+                        if !written.contains(&r) && !matches!(r, Reg::S(126) | Reg::S(127) | Reg::Scc) {
+                            written.push(r);
+                        }
+                    }
                 }
-                hidden = Some(epoch);
             }
+            // The reads after the walk that can see the walk's value of r, by offset.
+            let live_reads = |r: Reg| -> Vec<&crate::ir::Inst> {
+                let mut found: Vec<&crate::ir::Inst> = Vec::new();
+                for (b, blk) in p.blocks.iter().enumerate().filter(|(b, _)| !inside(*b) && other(*b, r).is_none()) {
+                    for (i, inst) in blk.insts.iter().enumerate() {
+                        let Some(&(_, v)) = inst.reads.iter().find(|x| x.0 == r) else { continue };
+                        // A read of the instruction's own operands, not a partial write's old value.
+                        if !fx(&inst.machine).is_some_and(|e| e.0.contains(&r)) {
+                            continue;
+                        }
+                        let mut cond = vec![(st.reach[b], true)];
+                        if let Some(g) = st.guards[b][i] {
+                            cond.push((g, true));
+                        }
+                        if walk_value(&p, &st, &defs, &inside, &other, &full, r, v, &mut cond, &mut Default::default()) {
+                            found.push(inst);
+                        }
+                    }
+                }
+                found.sort_by_key(|i| i.machine.offset);
+                found
+            };
+            let in_loop: Vec<&Instruction> = list.iter().filter(|i| body.contains(&i.offset)).collect();
+            let mins: Vec<u8> = in_loop.iter().filter(|i| name(i) == "v_min_f32").filter_map(|i| fx(i)).flat_map(|e| e.1).filter_map(|r| if let Reg::V(v) = r { Some(v) } else { None }).collect();
+            let selects_min = |v: u8| in_loop.iter().any(|i| name(i) == "v_cndmask_b32" && fx(i).is_some_and(|e| e.1.contains(&Reg::V(v)) && e.0.iter().any(|r| matches!(r, Reg::V(m) if mins.contains(m)))));
+            // Written in the loop by a select, or moved there from one.
+            let selects: Vec<Reg> = in_loop.iter().filter(|i| name(i) == "v_cndmask_b32").filter_map(|i| fx(i)).flat_map(|e| e.1).collect();
+            let selected = |v: u8| selects.contains(&Reg::V(v)) || in_loop.iter().any(|i| name(i) == "v_mov_b32" && fx(i).is_some_and(|e| e.1.contains(&Reg::V(v)) && e.0.iter().any(|r| selects.contains(r))));
+            // `v_xor_b32 v, a, b` in the loop with a or b written there by `v_cndmask_b32 x, 0xff, ..`.
+            let kind_made = |v: u8| {
+                let kinds: Vec<String> = in_loop.iter().filter_map(|i| i.text(wave64).strip_prefix("v_cndmask_b32 ").and_then(|r| r.split_once(", lit(0x000000ff), ")).map(|(d, _)| d.to_string())).collect();
+                in_loop.iter().any(|i| i.text(wave64).strip_prefix(&format!("v_xor_b32 v{v}, ")).is_some_and(|r| r.split(", ").any(|x| kinds.iter().any(|k| k == x))))
+            };
+            let active_mask = |s: u8| in_loop.iter().any(|i| name(i) == "s_andn2_b32" && fx(i).is_some_and(|e| e.1.contains(&Reg::S(s)) && e.0.contains(&Reg::S(126))));
+            // An iteration counter: stepped by 1 in the loop and compared there with a bound,
+            // every read after only a compare that gives the same for any count under that bound
+            // (the budget assumed never reached: [`budget_split`]), so 0 stands in for it.
+            let loop_insts: Vec<&crate::ir::Inst> = p.blocks.iter().enumerate().filter(|(b, _)| inside(*b)).flat_map(|(_, blk)| &blk.insts).collect();
+            let counter = |v: u8, reads: &[&crate::ir::Inst]| -> bool {
+                if !in_loop.iter().any(|i| i.text(wave64) == format!("v_add_nc_u32 v{v}, 1, v{v}")) {
+                    return false;
+                }
+                let bounds: Vec<Split> = loop_insts.iter().filter_map(|i| budget_split(i, v, wave64, &settle)).collect();
+                let Some(b) = bounds.first() else { return false };
+                bounds.iter().all(|x| x.at == b.at) && !reads.is_empty() && reads.iter().all(|r| budget_split(r, v, wave64, &settle).is_some_and(|x| x.covers(b)))
+            };
+            let mut q = QueryPlan {
+                program: program.to_string(),
+                first: start,
+                exit,
+                va: 0,
+                origin: site.ray.origin.map(u32::from),
+                dir: site.ray.direction.map(u32::from),
+                extent: u32::from(site.ray.extent),
+                tmin: site.tmin.map(u32::from),
+                mask: 0xFF,
+                closest: true,
+                hit: None,
+                far: None,
+                kind: None,
+                zero: Vec::new(),
+                vzero: Vec::new(),
+            };
+            for r in written {
+                let reads = live_reads(r);
+                let Some(&reader) = reads.first() else { continue };
+                let rn = reader.name();
+                match r {
+                    Reg::V(v) if u32::from(v) == q.extent => {}
+                    Reg::V(v) if counter(v, &reads) => q.vzero.push(u32::from(v)),
+                    Reg::V(v) if selects_min(v) && q.far.is_none() => q.far = Some(u32::from(v)),
+                    Reg::V(v) if reads.iter().all(|r| marker_test(r, v, wave64)) => q.vzero.push(u32::from(v)),
+                    // The committed triangle's hit kind: made in the loop as `0xFE` / `0xFF` by a
+                    // select, xor'd with the instance's winding bit, and read only against 0xFE/0xFF.
+                    Reg::V(v) if q.kind.is_none() && kind_made(v) && reads.iter().all(|r| kind_test(r, v, wave64)) => q.kind = Some(u32::from(v)),
+                    // The committed node: one the site finder names, or one the loop selects into (or
+                    // moves a select's result to); the query's 0 or 1 stands in for it where every
+                    // read gives the same for both ([`hit_test`]).
+                    Reg::V(v) if q.hit.is_none() && (site.committed.contains(&v) || selected(v)) && reads.iter().all(|r| hit_test(r, v, wave64)) => q.hit = Some(u32::from(v)),
+                    Reg::S(s) if active_mask(s) => q.zero.push(u32::from(s)),
+                    _ => return Err(format!("{r:?} read by {rn} at {:#x} has no role", reader.machine.offset)),
+                }
+            }
+            // The structure's title address: the descriptor the walk's set-up loaded.
+            let k = list.partition_point(|i| i.offset < start);
+            let load = descriptor_load(&list, start).or_else(|| descriptor_load_x2(&list, k)).ok_or("no descriptor load before the walk")?;
+            let Fields::Smem { data: Some(Operand::Scalar { code, .. }), .. } = list[load].fields(wave64) else {
+                return Err("the descriptor load's form".to_string());
+            };
+            if let Some(i) = list[load + 1..k].iter().find(|i| fx(i).is_some_and(|e| e.1.contains(&Reg::S(code)) || e.1.contains(&Reg::S(code + 1)))) {
+                return Err(format!("the descriptor's dwords rewritten before the loop (load at {:#x}, {} at {:#x})", list[load].offset, i.text(wave64), i.offset));
+            }
+            q.va = u32::from(code);
+            Ok(q)
+        })
+        .collect()
+}
+
+type Defs = std::collections::HashMap<crate::ir::Value, (usize, Option<usize>)>;
+
+/// (lane F) The instructions of the walk at `first..exit`: what its way in (the fall into
+/// `first`, or the `s_branch` before it into a rotated loop) reaches without leaving the range.
+/// Code in the range the walk never runs (the tail a skip path lands on) is not the walk's.
+/// Refused if the walk goes anywhere but `exit` (or where an `s_branch` at `exit` goes), or if
+/// anything else jumps or falls into it.
+pub(crate) fn walk_body(list: &[Instruction], code_len: usize, first: usize, exit: usize) -> Result<std::collections::HashSet<usize>, &'static str> {
+    let at = |off: usize| list.partition_point(|i| i.offset < off);
+    let flow = |i: &Instruction| gfx10::control(i, code_len, |a| list[..at(a)].last()).map_err(|_| "a walk's control flow does not decode");
+    let k = at(first);
+    if k == 0 || list.get(k).is_none_or(|i| i.offset != first) {
+        return Err("a walk's loop not on an instruction");
+    }
+    let before = &list[k - 1];
+    let entry = match flow(before)? {
+        Flow::Jump(t) if t > first && t < exit => t,
+        _ => first,
+    };
+    let exit_to = list.get(at(exit)).filter(|i| i.offset == exit && i.name() == Some("s_branch")).and_then(|i| match flow(i) {
+        Ok(Flow::Jump(t)) => Some(t),
+        _ => None,
+    });
+    let mut body = std::collections::HashSet::new();
+    let mut work = vec![entry];
+    while let Some(o) = work.pop() {
+        if o == exit || Some(o) == exit_to {
+            continue;
+        }
+        if o < first || o >= exit {
+            return Err("a walk's loop left other than to its exit");
+        }
+        if !body.insert(o) {
+            continue;
+        }
+        let i = &list[at(o)];
+        let next = o + 4 * i.words.len();
+        match flow(i)? {
+            Flow::Next => work.push(next),
+            Flow::Jump(t) => work.push(t),
+            Flow::Branch(t) => work.extend([t, next]),
+            Flow::Stop => return Err("a walk's loop ends the program or jumps by register"),
+        }
+    }
+    for i in list.iter().filter(|i| !body.contains(&i.offset) && i.offset != before.offset) {
+        let next = i.offset + 4 * i.words.len();
+        let into = match flow(i)? {
+            Flow::Next => body.contains(&next),
+            Flow::Jump(t) => body.contains(&t),
+            Flow::Branch(t) => body.contains(&t) || body.contains(&next),
+            Flow::Stop => false,
+        };
+        if into {
+            return Err("a walk's loop entered from elsewhere");
+        }
+    }
+    Ok(body)
+}
+
+/// The VGPR writes inside a waterfall loop's body (`v_readfirstlane_b32 sX, vY`;
+/// `v_cmpx_eq_u32 exec_lo, sX, vY`; ...; `s_andn2_wrexec_b32 sZ, sZ`; `s_cbranch_execnz` back to
+/// the readfirstlane) with no other exec write between the compare and them: by the loop's
+/// exit every lane that entered it took exactly one iteration's write, so each is a full write
+/// for a read after the loop (and for one inside, under the same exec, too).
+fn waterfall_writes(list: &[Instruction], wave64: bool, vgprs: u16) -> std::collections::HashSet<usize> {
+    let mut full = std::collections::HashSet::new();
+    let at = |off: usize| list.partition_point(|i| i.offset < off);
+    for (j, w) in list.iter().enumerate() {
+        if w.name() != Some("s_andn2_wrexec_b32") {
+            continue;
+        }
+        let Some(br) = list.get(j + 1).filter(|i| i.name() == Some("s_cbranch_execnz")) else { continue };
+        let Ok(Flow::Branch(t)) = gfx10::control(br, list.last().map_or(0, |l| l.offset + 4 * l.words.len()), |a| list[..at(a)].last()) else { continue };
+        let top = at(t);
+        let Some(ops) = list.get(top).and_then(|i| i.text(wave64).strip_prefix("v_readfirstlane_b32 ").map(str::to_string)) else { continue };
+        let Some(c) = (top + 1..j).find(|&k| list[k].text(wave64) == format!("v_cmpx_eq_u32 exec_lo, {ops}")) else { continue };
+        for i in &list[c + 1..j] {
+            let Some((_, wr)) = crate::ir::effects_of(i, wave64, vgprs) else {
+                // A scalar load (an SGPR offset form the effects table may not know) writes no exec.
+                if i.name().is_some_and(|n| n.starts_with("s_load_") || n.starts_with("s_buffer_load_")) {
+                    continue;
+                }
+                break;
+            };
             if wr.contains(&Reg::S(126)) {
-                epoch += 1;
-                let n = name(i);
-                narrowed |= n.contains("saveexec") || n.starts_with("v_cmpx") || !n.starts_with("s_mov");
+                break;
             }
-        }
-        None
-    };
-    let mins: Vec<u8> = inside.iter().filter(|i| name(i) == "v_min_f32").filter_map(|i| fx(i)).flat_map(|e| e.1).filter_map(|r| if let Reg::V(v) = r { Some(v) } else { None }).collect();
-    let selects_min = |v: u8| inside.iter().any(|i| name(i) == "v_cndmask_b32" && fx(i).is_some_and(|e| e.1.contains(&Reg::V(v)) && e.0.iter().any(|r| matches!(r, Reg::V(m) if mins.contains(m)))));
-    let active_mask = |s: u8| inside.iter().any(|i| name(i) == "s_andn2_b32" && fx(i).is_some_and(|e| e.1.contains(&Reg::S(s)) && e.0.contains(&Reg::S(126))));
-    let mut p = QueryPlan {
-        program: program.to_string(),
-        first: start,
-        exit,
-        va: 0,
-        origin: site.ray.origin.map(u32::from),
-        dir: site.ray.direction.map(u32::from),
-        extent: u32::from(site.ray.extent),
-        tmin: site.tmin.map(u32::from),
-        mask: 0xFF,
-        closest: true,
-        hit: None,
-        far: None,
-        zero: Vec::new(),
-        vzero: Vec::new(),
-    };
-    for r in written {
-        let Some(reader) = first_read(r) else { continue };
-        match r {
-            Reg::V(v) if u32::from(v) == p.extent => {}
-            Reg::V(v) if selects_min(v) && p.far.is_none() => p.far = Some(u32::from(v)),
-            // (-1 is inline constant 193, in a source field's low nine bits.)
-            Reg::V(v) if name(reader).starts_with("v_cmp_eq") && reader.words.iter().any(|&w| w & 0x1FF == 0xC1) => p.vzero.push(u32::from(v)),
-            Reg::V(v) if site.committed.contains(&v) && p.hit.is_none() => p.hit = Some(u32::from(v)),
-            Reg::S(s) if active_mask(s) => p.zero.push(u32::from(s)),
-            Reg::S(126) | Reg::S(127) => {}
-            Reg::Scc => {}
-            _ => {
-                if std::env::var_os("XLATE_PLAN_WHY").is_some() {
-                    eprintln!("{program} {start:#x}: {r:?} first read by {} at {:#x} has no role (committed {:?}, extent v{})", name(reader), reader.offset, site.committed, p.extent);
-                }
-                return Err("a register the code after the walk reads that has no role");
+            if wr.iter().any(|r| matches!(r, Reg::V(_))) {
+                full.insert(i.offset);
             }
         }
     }
-    // The structure's title address: the descriptor the walk's set-up loaded, as the trace does.
-    let k = list.partition_point(|i| i.offset < start);
-    let load = descriptor_load(&list, start).or_else(|| descriptor_load_x2(&list, k)).ok_or("no descriptor load before the walk")?;
-    let Fields::Smem { data: Some(Operand::Scalar { code, .. }), .. } = list[load].fields(wave64) else { return Err("the descriptor load's form") };
-    let d = u32::from(code);
-    // Still holding the descriptor at the loop's entry: no write to its two dwords between.
-    if list[load + 1..k].iter().any(|i| fx(i).is_some_and(|e| e.1.contains(&Reg::S(d as u8)) || e.1.contains(&Reg::S(d as u8 + 1)))) {
-        return Err("the descriptor's dwords rewritten before the loop");
+    full
+}
+
+/// A read of a hit kind: `==` or `!=` 0xFE or 0xFF.
+fn kind_test(inst: &crate::ir::Inst, v: u8, wave64: bool) -> bool {
+    let t = inst.machine.text(wave64);
+    let cmp = t.strip_prefix("v_cmpx_").or_else(|| t.strip_prefix("v_cmp_")).unwrap_or("");
+    (cmp.starts_with("eq_") || cmp.starts_with("ne_")) && (t.ends_with(&format!(", lit(0x000000fe), v{v}")) || t.ends_with(&format!(", lit(0x000000ff), v{v}")))
+}
+
+/// A read of a cut-off marker: `== -1` or `!= -1` (0 after a query, which always finishes).
+fn marker_test(inst: &crate::ir::Inst, v: u8, wave64: bool) -> bool {
+    let t = inst.machine.text(wave64);
+    (t.starts_with("v_cmp_eq_") || t.starts_with("v_cmp_ne_")) && t.ends_with(&format!(", -1, v{v}"))
+}
+
+/// A read of the committed node that gives the same for the console's node pointer of a
+/// committed triangle (nonzero; bit 2 clear, types 0-3) and the query's 1, and for a miss
+/// (0 both): an unsigned compare with 0, `== 0` / `!= 0`, or `v_and_b32 x, 4, v` (the
+/// triangle-or-procedural bit: D3D's committed status 1 or 2 is built from it).
+fn hit_test(inst: &crate::ir::Inst, v: u8, wave64: bool) -> bool {
+    let t = inst.machine.text(wave64);
+    let cmp = t.strip_prefix("v_cmpx_").or_else(|| t.strip_prefix("v_cmp_")).unwrap_or("");
+    let zero = t.ends_with(&format!(", 0, v{v}")) && (cmp.contains("_u32 ") || cmp.starts_with("eq_") || cmp.starts_with("ne_"));
+    zero || t.starts_with("v_and_b32 ") && t.ends_with(&format!(", 4, v{v}"))
+}
+
+/// An unsigned compare of a count `c` with a bound, as where it splits: `c < at` on one side.
+#[derive(Clone, Debug, PartialEq)]
+struct Split {
+    /// The bound: a literal, or an SGPR's SSA value, plus 0 or 1.
+    at: (Bound, u64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Bound {
+    Lit(u64),
+    Sgpr(crate::ir::Value),
+}
+
+impl Split {
+    /// Whether this compare gives the same for every count below `b`'s split.
+    fn covers(&self, b: &Split) -> bool {
+        match (&self.at.0, &b.at.0) {
+            (Bound::Lit(x), Bound::Lit(y)) => x + self.at.1 >= y + b.at.1,
+            (Bound::Sgpr(x), Bound::Sgpr(y)) => x == y && self.at.1 >= b.at.1,
+            _ => false,
+        }
     }
-    p.va = d;
-    Ok(p)
+}
+
+/// `inst` as an unsigned compare (lt, le, gt, ge) of `v{v}` with a literal, an inline integer or
+/// an SGPR: where it splits the count.
+fn budget_split(inst: &crate::ir::Inst, v: u8, wave64: bool, settle: &dyn Fn(crate::ir::Value) -> crate::ir::Value) -> Option<Split> {
+    let t = inst.machine.text(wave64);
+    let (op, rest) = t.strip_prefix("v_cmp_")?.split_once("_u32 ")?;
+    let ops: Vec<&str> = rest.split(", ").collect();
+    let [_, a, b] = ops[..] else { return None };
+    let me = format!("v{v}");
+    let (k, left) = if a == me { (b, true) } else if b == me { (a, false) } else { return None };
+    let bound = if let Some(h) = k.strip_prefix("lit(0x").and_then(|x| x.strip_suffix(')')) {
+        Bound::Lit(u64::from_str_radix(h, 16).ok()?)
+    } else if let Ok(n) = k.parse::<u64>() {
+        Bound::Lit(n)
+    } else if let Some(n) = k.strip_prefix('s').and_then(|n| n.parse::<u8>().ok()) {
+        Bound::Sgpr(settle(inst.reads.iter().find(|r| r.0 == Reg::S(n))?.1))
+    } else {
+        return None;
+    };
+    // With c on the left: c < K and c >= K split at K; c <= K and c > K at K + 1.
+    let op = if left { op } else { match op { "lt" => "gt", "gt" => "lt", "le" => "ge", "ge" => "le", _ => return None } };
+    let plus = match op { "lt" | "ge" => 0, "le" | "gt" => 1, _ => return None };
+    Some(Split { at: (bound, plus) })
+}
+
+/// Whether some lane meeting `cond` holds in `v` a value made in the loop (`inside`): through
+/// phis, and through partial writes to the lanes outside their guards. A value made in another
+/// replaced walk (`other`) counts as this walk's unless that walk's query writes the register.
+#[allow(clippy::too_many_arguments)]
+fn walk_value(p: &crate::ir::Program, st: &crate::structure::Structured, defs: &Defs, inside: &dyn Fn(usize) -> bool, other: &dyn Fn(usize, Reg) -> Option<bool>, full: &std::collections::HashSet<usize>, reg: Reg, v: crate::ir::Value, cond: &mut Vec<(crate::structure::Bool, bool)>, seen: &mut std::collections::HashSet<crate::ir::Value>) -> bool {
+    // A value met again on this path (a loop's phi through its own body) adds no new way in.
+    if !seen.insert(v) {
+        return false;
+    }
+    if seen.len() > 4096 {
+        return true;
+    }
+    let Some(&(b, i)) = defs.get(&v) else { return false };
+    if inside(b) {
+        return st.bools.meet(cond);
+    }
+    if let Some(writes) = other(b, reg) {
+        return !writes && st.bools.meet(cond);
+    }
+    match i {
+        None => {
+            // Each argument as the lanes that come along its edge hold it: they met what holds
+            // entering its predecessor.
+            let args = p.blocks[b].phis.iter().find(|ph| ph.value == v).map(|ph| ph.args.clone()).unwrap_or_default();
+            args.into_iter().zip(p.blocks[b].preds.clone()).any(|(a, pred)| {
+                cond.push((st.reach[pred], true));
+                let live = walk_value(p, st, defs, inside, other, full, reg, a, cond, seen);
+                cond.pop();
+                live
+            })
+        }
+        Some(i) => {
+            let inst = &p.blocks[b].insts[i];
+            let Some(g) = st.guards[b][i] else { return false };
+            if full.contains(&inst.machine.offset) {
+                return false;
+            }
+            if !matches!(reg, Reg::V(_)) {
+                return false;
+            }
+            let Some(&(_, old)) = inst.reads.iter().find(|r| r.0 == reg) else { return false };
+            cond.push((g, false));
+            let live = walk_value(p, st, defs, inside, other, full, reg, old, cond, seen);
+            cond.pop();
+            live
+        }
+    }
 }
 
 /// The two-dword scalar load of a structure view's descriptor nearest before instruction `k`
