@@ -235,6 +235,9 @@ fn symbol(addr: usize) -> Option<String> {
     type Init = unsafe extern "system" fn(isize, *const u16, i32) -> i32;
     type FromAddr = unsafe extern "system" fn(isize, u64, *mut u64, *mut u8) -> i32;
     static READY: AtomicUsize = AtomicUsize::new(0);
+    // The symbol library is single-threaded: one lookup (and its one-time set-up) at a time.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let mut h = READY.load(Ordering::Relaxed);
         if h == 0 {
