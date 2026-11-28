@@ -731,8 +731,12 @@ fn join_arms(a: Segments, b: Segments, lane: bool) -> Result<Vec<(Vec<Node>, Vec
             // its own copy, which then pairs.
             let later_loop = |x: &Queue| x.iter().skip(1).any(|e| matches!(e.1, Some(Point::LoopStart { .. })));
             if more_a && more_b && starts(&xa) != starts(&xb) {
-                let (wait_a, x) = if starts(&xa) { (true, &xb) } else { (false, &xa) };
-                if later_loop(x) {
+                let (wait_a, x, y) = if starts(&xa) { (true, &xb, &xa) } else { (false, &xa, &xb) };
+                // Unless what the other arm publishes next comes after the loop arm's loop:
+                // then that loop runs alone first (below), and the copies meet after it.
+                let next = x.front().map(|e| reads(&e.1)).unwrap_or_default();
+                let behind = !next.is_empty() && y.iter().skip(1).any(|e| !reads(&e.1).is_disjoint(&next));
+                if later_loop(x) && !behind {
                     let (s, p) = if wait_a { xb.pop_front().unwrap() } else { xa.pop_front().unwrap() };
                     out.push(if wait_a { (Vec::new(), s, p) } else { (s, Vec::new(), p) });
                     continue;

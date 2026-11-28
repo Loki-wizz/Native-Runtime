@@ -1513,13 +1513,18 @@ fn static_samplers() -> Vec<D3D12_SAMPLER_DESC> {
     let t = std::fs::read_to_string(host::paths::cache_dir().join("shader").join("statics.tsv")).unwrap_or_default();
     t.lines().filter_map(|l| {
         let k: Vec<u32> = l.split('\t').filter_map(|x| x.parse().ok()).collect();
+        // The integer border colours (3, 4) need CreateSampler2's UINT border flag: named, not met.
+        if k.len() == 10 && k[6] >= 3 {
+            host::log!("gfx: a static sampler with an integer border colour ({}), given as a float one", k[6]);
+        }
         (k.len() == 10).then(|| D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER(k[0] as i32),
             AddressU: D3D12_TEXTURE_ADDRESS_MODE(k[1] as i32),
             AddressV: D3D12_TEXTURE_ADDRESS_MODE(k[2] as i32),
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(k[3] as i32),
             MipLODBias: f32::from_bits(k[7]),
-            MaxAnisotropy: k[5],
+            // Validated as root static samplers are: 1..16.
+            MaxAnisotropy: k[5].clamp(1, 16),
             ComparisonFunc: D3D12_COMPARISON_FUNC(k[4].max(1) as i32),
             // D3D12_STATIC_BORDER_COLOR: transparent black, opaque black, opaque white (and
             // their integer forms).

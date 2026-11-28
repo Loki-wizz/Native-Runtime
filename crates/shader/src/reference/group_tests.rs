@@ -270,3 +270,26 @@ fn an_image_store_writes_zero_to_the_components_dmask_leaves_out() {
     let g = run_group(&code, vec![w], 0, mem, 10).unwrap();
     assert_eq!((0..4).map(|k| g.mem.dword(base + 4 * k).unwrap()).collect::<Vec<_>>(), [0x3f80_0000, 0, 0, 0]);
 }
+
+/// mesh_outputs: counts from the GS alloc, vertices and primitives by group thread (wave 1's
+/// lane 0 is thread 64), EN-masked parameters, the index fields and cull bit of the word.
+#[test]
+fn mesh_outputs_take_counts_from_the_gs_alloc_and_outputs_by_group_thread() {
+    let export = |target, en, exec: u64, f: &dyn Fn(usize) -> [u32; 4]| Export { target, en, compr: false, exec, data: (0..64).map(f).collect(), approx: vec![[false; 4]; 64], filtered: vec![[false; 4]; 64] };
+    let wave = |exports| Done { wave: Wave::new(64), exports, steps: 0 };
+    let w0 = wave(vec![
+        export(12, 0xf, u64::MAX, &|l| [l as u32, 1, 2, 3]),
+        export(32, 0x3, u64::MAX, &|l| [10 + l as u32, 20, 30, 40]),
+        export(20, 0x1, 1, &|_| [1 | 2 << 10 | 3 << 20 | 1 << 31, 0, 0, 0]),
+    ]);
+    let w1 = wave(vec![export(12, 0xf, 1, &|l| [100 + l as u32, 0, 0, 0]), export(32, 0x3, 1, &|_| [7, 8, 9, 9])]);
+    let g = GroupDone { waves: vec![w0, w1], mem: Memory::default(), lds: vec![], gs_alloc: vec![(0, 65, 1)], barriers: 0 };
+    let o = mesh_outputs(&g).unwrap();
+    assert_eq!((o.verts, o.prims), (65, 1));
+    assert_eq!((o.pos[3], o.pos[64]), ([3, 1, 2, 3], [100, 0, 0, 0]));
+    assert_eq!((o.params[&0][5], o.params[&0][64]), ([15, 20, 0, 0], [7, 8, 0, 0]));
+    assert_eq!(o.tris[0], ([1, 2, 3], true));
+    // Vertex 64 without a position: refused.
+    let g = GroupDone { waves: vec![wave(vec![export(12, 0xf, u64::MAX, &|_| [0; 4]), export(20, 1, 1, &|_| [0; 4])])], mem: Memory::default(), lds: vec![], gs_alloc: vec![(0, 65, 1)], barriers: 0 };
+    assert!(mesh_outputs(&g).unwrap_err().contains("vertex 64"));
+}
