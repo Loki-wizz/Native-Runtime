@@ -1040,3 +1040,14 @@ fn d3d_errors_are_a_ledger_and_the_run_goes_on() {
     // Addresses, numbers and quoted names vary between instances of one message.
     assert_eq!(d3d_ledger::normalise("Resource 0x1F84DCD000 slice 12 named 'game list 4'"), d3d_ledger::normalise("Resource 0x2a slice 7 named 'x'"));
 }
+
+#[test]
+fn engine_buffer_views_keep_the_titles_form_on_their_line() {
+    // structured, stride 24: on its line, and past what the buffer holds
+    assert_eq!(title_first(48, 1000, 24, 10, false), Some(2));
+    assert_eq!(title_first(40, 1000, 24, 10, false), None);
+    assert_eq!(title_first(48, 200, 24, 10, false), None);
+    // raw: 16-byte line, first element in 4-byte units
+    assert_eq!(title_first(32, u64::MAX, 4, 8, true), Some(8));
+    assert_eq!(title_first(36, u64::MAX, 4, 8, true), None);
+}

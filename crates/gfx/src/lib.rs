@@ -1844,6 +1844,15 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
             let b = (*desc).Anonymous.Buffer;
             let elem = srv_elem(&*desc);
             let (real, off, left) = part_at(res, b.FirstElement * elem);
+            // Engine runs: the title's own view (typed, structured or raw) where its start lies on
+            // its element's line in the real buffer.
+            if engine::on() {
+                if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0) {
+                    let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: pc_format((*desc).Format), Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, ..b } }, ..*desc };
+                    return viewcache::srv(dev, real, Some(&d), h);
+                }
+                ENGINE_RAW_VIEWS.hit();
+            }
             let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
             set_view_remainder(game, rem);
             return viewcache::srv(dev, real, Some(&raw_srv(first, n)), h);
@@ -1881,6 +1890,13 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
             let b = (*desc).Anonymous.Buffer;
             let elem = uav_elem(&*desc);
             let (real, off, left) = part_at(res, b.FirstElement * elem);
+            if engine::on() {
+                if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0) {
+                    let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: pc_format((*desc).Format), Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, ..b } }, ..*desc };
+                    return viewcache::uav(dev, real, std::ptr::null_mut(), Some(&d), h);
+                }
+                ENGINE_RAW_VIEWS.hit();
+            }
             let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
             set_view_remainder(game, rem);
             return viewcache::uav(dev, real, std::ptr::null_mut(), Some(&raw_uav(first, n)), h);
@@ -3151,6 +3167,16 @@ fn pc_format(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> windows:
 }
 
 /// A buffer view's element bytes (raw 4, structured its stride, typed its format's).
+static ENGINE_RAW_VIEWS: host::Counter = host::Counter::new("gfx: engine-run buffer views made raw (their start off their element's line in the real buffer: the program reads them wrong)");
+
+/// The first element of the title's buffer view at byte `off` of a real buffer with `left` bytes
+/// from there, when its start lies on its element's line (a raw view's on 16 bytes) and its
+/// elements fit.
+fn title_first(off: u64, left: u64, elem: u64, n: u32, raw: bool) -> Option<u64> {
+    let line = if raw { 16 } else { elem.max(1) };
+    (off % line == 0 && n as u64 * elem <= left).then(|| off / elem.max(1))
+}
+
 fn srv_elem(v: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
     let b = unsafe { v.Anonymous.Buffer };
     if b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { buffer_elem(v.Format.0 as u32) }
