@@ -4632,12 +4632,24 @@ unsafe extern "system" fn list_graphics_constant(this: *mut c_void, i: u32, valu
 /// Both must be buffers whose homes hold the whole copy: anything else is a named stop.
 static TEXTURE_SOURCE_COPIES: host::Counter = host::Counter::new("gfx: memory copies out of a texture's home into a buffer, NOT copied (list slot 62: the readback gets stale bytes)");
 static MEMORY_COPIES: host::Counter = host::Counter::new("gfx: memory-to-memory copies between game addresses (list slot 62)");
+static TEXTURE_BYTES_COPIES: host::Counter = host::Counter::new("gfx: memory copies out of a texture's home (from the game's bytes under it)");
 unsafe extern "system" fn list_copy_memory(this: *mut c_void, dst: u64, src: u64, bytes: u64, flags: u32) {
     let _ours = crate::ours();
     if bytes == 0 {
         return;
     }
-    let (Some(d), Some(s)) = (mem::home_for(dst, mem::Access::Write), mem::home_for(src, mem::Access::Read)) else {
+    // A source in a texture's home (a streamed texture, PC layout on the card) is read as the
+    // game's own bytes: the memory under the texture (the streaming pool's pages, opened for the
+    // card), copied at the list's place as the console does (gate4r: the game reads 16 KiB of a
+    // texture back into a processor buffer).
+    let s = mem::home_for(src, mem::Access::Read).and_then(|h| {
+        if h.is_buffer() {
+            return Some(h);
+        }
+        TEXTURE_BYTES_COPIES.hit();
+        mem::home_covering(src, bytes, mem::Access::Read)
+    });
+    let (Some(d), Some(s)) = (mem::home_for(dst, mem::Access::Write), s) else {
         host::log!("gfx: list slot 62: copy of {bytes} bytes {src:#x} -> {dst:#x} (flags {flags:#x}): an address with no home");
         host::stop!("gfx: a memory copy between game addresses with no home");
     };
