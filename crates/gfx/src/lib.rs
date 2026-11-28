@@ -106,16 +106,14 @@ unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D1
         DEBUG_ERRORS.hit();
         *LAST_DEBUG_ERROR.lock().unwrap() = format!("{}: {text}", id.0);
     }
-    if bad || sev == D3D12_MESSAGE_SEVERITY_WARNING {
-        host::log!("d3d12 {} {}: {}", if bad { "ERROR" } else { "warning" }, id.0, text);
-    }
     if sev == D3D12_MESSAGE_SEVERITY_WARNING {
         DEBUG_WARNINGS.hit();
     }
-    // The debug layer runs in diag builds only: an error there stops the run at the call that
-    // made it, before it can turn into a device removal.
+    if bad || sev == D3D12_MESSAGE_SEVERITY_WARNING {
+        d3d_ledger::record(if bad { if sev == D3D12_MESSAGE_SEVERITY_CORRUPTION { "CORRUPTION" } else { "ERROR" } } else { "warning" }, id.0, &text);
+    }
     // Out of memory is returned to the caller as E_OUTOFMEMORY, and callers handle it (mem's
-    // probes and ring blocks): counted and logged, not stopped.
+    // probes and ring blocks): counted, never stopped.
     if bad && text.contains("Returning E_OUTOFMEMORY") {
         DEBUG_OOM.hit();
         return;
@@ -123,11 +121,123 @@ unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D1
     if bad && text.contains("Device removal") {
         removal_report();
     }
-    if bad && !EXPECTED.get() {
+    // The owner's rule: an error is recorded and the run goes on (one run gathers them all);
+    // `VICTORY_D3D_ERRORS=stop` stops at the first, for bisecting.
+    if bad && !EXPECTED.get() && d3d_ledger::stop_on_error() {
         if let Some(v) = viewcache::making() {
             host::log!("gfx: the error was at {v}; from {}", host::callers(6));
         }
-        host::stop!("gfx: a debug-layer error (the d3d12 ERROR line before)");
+        host::stop!("gfx: a debug-layer error (the d3d12 ERROR line before; VICTORY_D3D_ERRORS=stop)");
+    }
+}
+
+/// The debug layer's messages as a ledger instead of a flood (the owner's order): one row per
+/// distinct message (severity, id, and its text with numbers, addresses and quoted names
+/// normalised), with its count, the first and last present it came in, and its first full text
+/// with what gfx had in hand. Each distinct message is logged in full its first three times;
+/// at exit `<run>.d3d-messages.tsv` lists them all, most frequent first, and the log gets one
+/// summary line.
+pub(crate) mod d3d_ledger {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    pub(crate) struct Row {
+        pub(crate) count: u64,
+        first: u64,
+        last: u64,
+        text: String,
+        context: String,
+    }
+    type Key = (&'static str, i32, String);
+    static ROWS: Mutex<Option<HashMap<Key, Row>>> = Mutex::new(None);
+    static DISTINCT_ERRORS: host::Counter = host::Counter::new("gfx: distinct Direct3D errors (<run>.d3d-messages.tsv)");
+    static DISTINCT_WARNINGS: host::Counter = host::Counter::new("gfx: distinct Direct3D warnings (<run>.d3d-messages.tsv)");
+
+    pub(crate) fn stop_on_error() -> bool {
+        static STOP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *STOP.get_or_init(|| std::env::var("VICTORY_D3D_ERRORS").as_deref() == Ok("stop"))
+    }
+
+    /// The text with what varies between instances of one message made constant: numbers (hex
+    /// or decimal) become `#`, quoted names `'…'`.
+    pub(crate) fn normalise(t: &str) -> String {
+        let mut out = String::with_capacity(t.len());
+        let mut c = t.chars().peekable();
+        while let Some(ch) = c.next() {
+            match ch {
+                '0'..='9' => {
+                    while c.peek().is_some_and(|x| x.is_ascii_hexdigit() || matches!(x, 'x' | 'X' | '.')) {
+                        c.next();
+                    }
+                    out.push('#');
+                }
+                '\'' | '"' => {
+                    for x in c.by_ref() {
+                        if x == ch {
+                            break;
+                        }
+                    }
+                    out.push_str("'…'");
+                }
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
+    pub(crate) fn record(sev: &'static str, id: i32, text: &str) {
+        let present = crate::present::PRESENTS.get();
+        let key = (sev, id, normalise(text));
+        let n = {
+            let mut g = ROWS.lock().unwrap();
+            let m = g.get_or_insert_with(HashMap::new);
+            let fresh = !m.contains_key(&key);
+            let row = m.entry(key).or_insert_with(|| Row { count: 0, first: present, last: present, text: text.to_string(), context: String::new() });
+            row.count += 1;
+            row.last = present;
+            if fresh {
+                if sev == "warning" { DISTINCT_WARNINGS.hit() } else { DISTINCT_ERRORS.hit() };
+                // What gfx had in hand, for the first one only (the stack walk is not cheap).
+                row.context = format!("{}pipeline last made on this thread {}; from {}", crate::viewcache::making().map_or(String::new(), |v| format!("{v}; ")), crate::programs::last_number(), host::callers(6));
+            }
+            row.count
+        };
+        if n <= 3 {
+            host::log!("d3d12 {sev} {id}: {text}{}", if n == 3 { " (the third time: no more in the log, every one in <run>.d3d-messages.tsv)" } else { "" });
+        }
+        static HOOKED: std::sync::Once = std::sync::Once::new();
+        HOOKED.call_once(|| host::on_write(write));
+    }
+
+    /// (severity, id, count) of every row whose normalised text contains `part`, for tests.
+    #[cfg(test)]
+    pub(crate) fn rows_with(part: &str) -> Vec<(&'static str, i32, u64)> {
+        ROWS.lock().unwrap().as_ref().map_or(vec![], |m| m.iter().filter(|(k, _)| k.2.contains(part)).map(|(k, r)| (k.0, k.1, r.count)).collect())
+    }
+
+    /// At exit (and at a stop, crash or stall): the table and the summary line.
+    fn write() {
+        let Ok(g) = ROWS.try_lock() else { return };
+        let Some(m) = g.as_ref() else { return };
+        let mut rows: Vec<(&Key, &Row)> = m.iter().collect();
+        rows.sort_by(|a, b| b.1.count.cmp(&a.1.count));
+        let clean = |t: &str| t.replace(['\t', '\n', '\r'], " ");
+        let mut text = String::from("severity\tid\tcount\tfirst_present\tlast_present\ttext\tcontext\n");
+        for (k, r) in &rows {
+            text += &format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\n", k.0, k.1, r.count, r.first, r.last, clean(&r.text), clean(&r.context));
+        }
+        let (mut de, mut te, mut dw, mut tw) = (0, 0, 0, 0);
+        for (k, r) in &rows {
+            if k.0 == "warning" { dw += 1; tw += r.count } else { de += 1; te += r.count }
+        }
+        static SUMMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SUMMED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            host::log!("gfx: Direct3D messages: {de} distinct errors, {te} errors; {dw} distinct warnings, {tw} warnings (<run>.d3d-messages.tsv)");
+        }
+        let Some(run) = std::env::var_os("VICTORY_RUN") else { return };
+        let mut p = host::paths::logs_dir().join(run);
+        p.as_mut_os_string().push(".d3d-messages.tsv");
+        let _ = std::fs::write(p, text);
     }
 }
 
@@ -355,7 +465,10 @@ fn make_device() -> windows::core::Result<ID3D12Device> {
         }
         host::log!("gfx: enhanced barriers supported");
         host::log!("gfx: view descriptor size on this device: {} (the game is answered 32)", dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV));
-        if DEBUG_LAYER.load(Relaxed) {
+        // Once per device object: the device is one per adapter in a process, and a second
+        // callback on it would count every message twice (tests make the device again).
+        static ROUTED_ON: AtomicUsize = AtomicUsize::new(0);
+        if DEBUG_LAYER.load(Relaxed) && ROUTED_ON.swap(dev.as_raw() as usize, Relaxed) != dev.as_raw() as usize {
             let routed = step("debug messages into the log", || {
                 let q = dev.cast::<ID3D12InfoQueue1>()?;
                 let mut cookie = 0;
