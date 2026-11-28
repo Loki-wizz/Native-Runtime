@@ -1965,8 +1965,8 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
         off_256("a constant-buffer view", addr, home.gpu, &CBVS_OFF256);
         return viewcache::cbv(&dev, std::ptr::null_mut(), 0, 0, h);
     }
-    let rem = (home.offset % raw_line()) as u32;
-    if home.offset % 4 != 0 {
+    let rem = (home.offset % 16) as u32;
+    if rem % 4 != 0 {
         host::log!("gfx: constant buffer at {addr:#x}, home offset {:#x}", home.offset);
         host::stop!("gfx: a constant buffer off the 4-byte line (a null view)", return viewcache::srv(&dev, std::ptr::null_mut(), Some(&raw(0, 0)), h));
     }
@@ -4105,7 +4105,7 @@ fn title_first(off: u64, left: u64, elem: u64, n: u32, raw: bool) -> Option<u64>
         // such game slot): counted until a run shows how many.
         TWIN_TYPED.hit();
     }
-    let line = if raw { 4 } else { elem.max(1) };
+    let line = if raw { 16 } else { elem.max(1) };
     (off % line == 0 && n as u64 * elem <= left).then(|| off / elem.max(1))
 }
 
@@ -4121,23 +4121,12 @@ fn uav_elem(v: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> u64 {
 /// The raw view over `bytes` from byte `off` of a real buffer with `left` bytes from there: its
 /// first 4-byte element, element count and remainder. A view past `left` is a named stop.
 fn raw_span(off: u64, left: u64, bytes: u64) -> (u64, u32, u32) {
-    raw_span_on(off, left, bytes, raw_line())
-}
-
-/// The line raw views start on: 16 bytes, with the remainder table the converted programs add to
-/// every read; 4 (the exact start) in engine runs, whose programs add none (lane G).
-fn raw_line() -> u64 {
-    if engine::on() { 4 } else { 16 }
-}
-
-fn raw_span_on(off: u64, left: u64, bytes: u64, line: u64) -> (u64, u32, u32) {
     // X-506..508 watch: views over the whole graphics heap (X-416), counted; the first logged.
     if bytes >= 1 << 28 && HEAP_WIDE_VIEWS.hit() <= 2 {
         host::log!("gfx: a heap-wide buffer view: {} MiB at byte {off:#x} of its home", bytes >> 20);
     }
-    // Off the 4-byte line: made from the line below (the 4-byte part of the offset dropped).
-    let rem = off % line - off % 4;
-    if off % 4 != 0 {
+    let rem = off % 16;
+    if rem % 4 != 0 {
         host::log!("gfx: a buffer view at byte {off:#x} of its buffer");
         host::stop!("gfx: a buffer view off the 4-byte line (no raw view reaches it; made from the line below)", ());
     }
