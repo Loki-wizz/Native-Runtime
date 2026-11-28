@@ -607,10 +607,19 @@ fn image_store(w: &mut Wave, i: &Inst, name: &str, mem: &mut Memory) -> Result<(
     let (dmask, dim, r128, a16, d16) = (i.f(11, 8), i.f(5, 3), i.f(15, 15) == 1, i.f(62, 62) == 1, i.f(63, 63) == 1);
     // DIM 5, a 2D array: x, y, slice, the slices stored as 3D's (inferred, as `super::mimg`).
     let layered = dim == 2 || dim == 5;
-    if !(dim <= 2 || dim == 5) || layered && r128 || i.f(2, 1) > 0 {
-        return refuse(format!("an image store of dimension {dim} (1D, 2D, or 3D or a 2D array with a 256-bit T#), or an NSA address"));
+    if !(dim <= 2 || dim == 5) || layered && r128 {
+        return refuse(format!("an image store of dimension {dim} (1D, 2D, or 3D or a 2D array with a 256-bit T#)"));
     }
     let (vaddr, vdata, srsrc) = (i.f(39, 32) as usize, i.f(47, 40) as usize, i.f(52, 48) * 4);
+    // Address VGPRs: VADDR, then the NSA bytes (8.2.2), else consecutive.
+    let mut regs = vec![vaddr];
+    if i.f(2, 1) > 0 {
+        for &x in &i.w[2..] {
+            regs.extend((0..4).map(|k| (x >> (8 * k) & 0xff) as usize));
+        }
+    } else {
+        regs.extend((1..4).map(|k| vaddr + k));
+    }
     let t = |k: u32| w.s[(srsrc + k) as usize] as u64;
     let (q0, q1) = (t(0) | t(1) << 32, t(2) | t(3) << 32);
     let base = (q0 & 0xff_ffff_ffff) << 8;
@@ -632,7 +641,7 @@ fn image_store(w: &mut Wave, i: &Inst, name: &str, mem: &mut Memory) -> Result<(
     }
     let exec = w.exec();
     for lane in (0..w.lanes as usize).filter(|l| exec >> l & 1 == 1) {
-        let addr = |k: usize| if a16 { w.v[vaddr + k / 2][lane] >> (k % 2 * 16) & 0xffff } else { w.v[vaddr + k][lane] } as u64;
+        let addr = |k: usize| if a16 { w.v[regs[k / 2]][lane] >> (k % 2 * 16) & 0xffff } else { w.v[regs[k]][lane] } as u64;
         let (x, y, z) = (addr(0), if dim >= 1 { addr(1) } else { 0 }, if layered { addr(2) } else { 0 });
         if x >= width || y >= height || z >= depth {
             continue;
