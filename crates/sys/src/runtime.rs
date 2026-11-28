@@ -103,6 +103,7 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
     use crate::asyncs as a;
     use crate::tasks as t;
     use crate::saves as g;
+    use crate::speech as sp;
     use crate::store as s;
     use crate::user as u;
     match iface {
@@ -223,12 +224,20 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
         // XDisplay (exe: forwarders read; slot 4 (preference, 12-byte info) -> result, and on
         // result 1 the game copies the info and turns HDR on: TryEnableHdrMode).
         "35f07670-706e-4bfb-9476-090798c5ebf3" => v.extend([(4, hdr_mode as *const () as usize)]),
-        // Orchestrator (run fix; lane A owns the rest of this table). The text-to-speech API,
-        // narration for accessibility. exe: X-485 to X-487: the game calls slots 8 to 16 and 21,
-        // tests every result and treats a failure as "no narration", never as an error. So every
-        // method answers "not implemented": no voices, no speech. The faithful form is
-        // Windows' own speech synthesizer behind the same ten methods.
-        "d722b373-8c4d-4692-9e51-d6ad9b37aa7d" => v.extend([8usize, 9, 10, 11, 12, 13, 14, 15, 16, 21].map(|s| (s, no_speech as *const () as usize))),
+        // XSpeechSynthesizer, the narration for accessibility (exe: X-485 to X-487): Windows' own
+        // speech synthesizer behind the ten methods the game calls.
+        "d722b373-8c4d-4692-9e51-d6ad9b37aa7d" | "3e241977-6237-41e9-8559-102c2d9983f1" => v.extend([
+            (8, sp::enumerate_voices as *const () as usize),
+            (9, sp::create as *const () as usize),
+            (10, sp::close as *const () as usize),
+            (11, sp::set_default_voice as *const () as usize),
+            (12, sp::set_custom_voice as *const () as usize),
+            (13, sp::stream_from_text as *const () as usize),
+            (14, sp::close_stream as *const () as usize),
+            (15, sp::stream_size as *const () as usize),
+            (16, sp::stream_data as *const () as usize),
+            (21, sp::stream_from_ssml as *const () as usize),
+        ]),
         // The game's process (exe: forwarders read, SYSTEM-SLOTS; slot 3 writes one u32 the game
         // keeps once: XGameGetXboxTitleId; slot 4 (exe path, arguments, user), "create new game
         // process": XLaunchNewGame).
@@ -236,16 +245,6 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
         _ => {}
     }
     v
-}
-
-// Every caller goes on when this fails (ANSWERS.tsv, XSpeechSynthesizer slots 9, 15 and 16:
-// the HRESULT is checked and the failure path continues; X-486).
-static NO_SPEECH: host::Counter = host::Counter::new("sys: text-to-speech asked (answered: not implemented; the game goes on without narration)");
-unsafe extern "system" fn no_speech(_this: usize) -> i32 {
-    if NO_SPEECH.hit() == 1 {
-        host::log!("sys: text-to-speech asked: not implemented (no narration; the game tolerates it, X-486)");
-    }
-    0x8000_4001u32 as i32 // E_NOTIMPL
 }
 
 /// Not a packaged process: the game's content is its folder (G:), with no package store to
