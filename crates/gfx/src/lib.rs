@@ -5412,6 +5412,14 @@ unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, 
     if engine::on() {
         engine_apply(this, false);
     }
+    // gate5q: the card hung in the first DispatchMesh of a depth pass; which pipeline and counts.
+    {
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, Relaxed) < 3000 {
+            let p = pre(this).pipeline.load(Relaxed);
+            host::log!("gfx: mesh dispatch {x}x{y}x{z} on list {this:p}: game pipeline {}", if p.is_null() { 0 } else { pre(p).number.load(Relaxed) });
+        }
+    }
     unsafe {
         let (v, r) = pc::<ID3D12GraphicsCommandList6>(this);
         (v.DispatchMesh)(r, x, y, z)
