@@ -323,6 +323,7 @@ pub(crate) fn create(dev: &ID3D12Device, p: Prepared) -> Result<ID3D12PipelineSt
             name(&p, n);
             LAST_ENGINE.set(engine);
             LAST_FADE.set(fade.map(|f| std::sync::Arc::new(crate::engine::Fade::new(&s, &keep, f))));
+            LAST_PROGRAMS.set(Some(all.iter().map(|(st, d, len, _)| format!("{st} {} ({len} bytes)", hex(d))).collect::<Vec<_>>().join(", ")));
             Ok(p)
         }
         Err(e) => {
@@ -350,8 +351,14 @@ thread_local! {
     /// The engine root signature and layout of the pipeline this thread made last (None: lifter).
     static LAST_ENGINE: std::cell::Cell<Option<(ID3D12RootSignature, std::sync::Arc<crate::engine::Layout>)>> = const { std::cell::Cell::new(None) };
     static LAST_FADE: std::cell::Cell<Option<std::sync::Arc<crate::engine::Fade>>> = const { std::cell::Cell::new(None) };
+    static LAST_PROGRAMS: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
 }
 /// The engine root signature and layout of the pipeline this thread made last, once.
+/// The made pipeline's programs, for the census (stage, container digest, bytes).
+pub(crate) fn take_programs() -> Option<String> {
+    LAST_PROGRAMS.take()
+}
+
 pub(crate) fn take_fade() -> Option<std::sync::Arc<crate::engine::Fade>> {
     LAST_FADE.take()
 }

@@ -692,6 +692,10 @@ struct Pre {
     fade_form: OnceLock<Arc<engine::Fade>>,
     /// Lists: the fade form of the current pipeline is on the PC list.
     fade_on: AtomicBool,
+    /// Pipelines: their programs (census).
+    programs: OnceLock<String>,
+    /// Lists: the render targets and depth target bound (census: real resource, format, size).
+    targets: Mutex<Vec<Target>>,
     /// Pipelines: being made on a worker (later.rs).
     pending: AtomicBool,
     /// Lists: the plain real pipeline on the PC list (a pipeline made late is set at its draw).
@@ -1988,6 +1992,7 @@ fn uav_on_dropped(real: *mut c_void, desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_D
 }
 unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_RENDER_TARGET_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours();
+    census_target(h.ptr, res, unsafe { desc.as_ref() }.map(|d| d.Format.0 as u32));
     still_home(res, "a render-target view");
     let _shown = Shown(h.ptr);
     let h = dest(h);
@@ -2801,6 +2806,9 @@ fn pipeline_made(o: *mut c_void, r: Result<ID3D12PipelineState, programs::Lacks>
     if let Some(f) = programs::take_fade() {
         let _ = pre(o).fade_form.set(f);
     }
+    if let Some(t) = programs::take_programs() {
+        let _ = pre(o).programs.set(t);
+    }
     match r {
         Ok(p) => unsafe { AtomicPtr::from_ptr(&raw mut (*(o as *mut Obj)).real).store(p.into_raw(), Release) },
         Err(lacks) => {
@@ -2942,6 +2950,80 @@ unsafe extern "system" fn dev_create_compute(this: *mut c_void, desc: *const D3D
     pipeline_made(o, programs::make_compute(&dev, cs, real_root, key));
     unsafe { *out = o };
     S_OK
+}
+
+// --- The draw census (VICTORY_CENSUS=1) ------------------------------------------------------
+// For presents 0, 1, 2 and every 300th: each draw's pipeline, its programs, and the targets it
+// draws into, named as the surface the game presents or not: a black frame names what was drawn
+// into what.
+
+#[derive(Clone, Copy, Default)]
+struct Target {
+    real: usize,
+    format: u32,
+    width: u64,
+    height: u32,
+}
+
+fn census_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_CENSUS").as_deref() == Ok("1"))
+}
+
+/// Target views by their game handle (census only).
+static TARGETS: Mutex<Option<std::collections::HashMap<usize, Target>>> = Mutex::new(None);
+/// The real resources of every surface the game presented (census).
+static PRESENTED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+fn census_target(h: usize, res: *mut c_void, format: Option<u32>) {
+    if !census_on() {
+        return;
+    }
+    let real = real_of(res) as usize;
+    let d = (real != 0).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
+    let t = Target { real, format: format.filter(|&f| f != 0).or(d.map(|d| d.Format.0 as u32)).unwrap_or(0), width: d.map_or(0, |d| d.Width), height: d.map_or(0, |d| d.Height) };
+    TARGETS.lock().unwrap().get_or_insert_with(std::collections::HashMap::new).insert(h, t);
+}
+
+fn census_lookup(h: usize) -> Target {
+    TARGETS.lock().unwrap().as_ref().and_then(|m| m.get(&h).copied()).unwrap_or_default()
+}
+
+/// A presented surface (present.rs): remembered for the census.
+pub(crate) fn census_presented(surface: *mut c_void) {
+    if census_on() {
+        let r = real_of(surface) as usize;
+        let mut p = PRESENTED.lock().unwrap();
+        if !p.contains(&r) {
+            p.push(r);
+        }
+    }
+}
+
+/// One census line for a draw or dispatch, on a census present (at most 400 a present).
+fn census(list: *mut c_void, what: std::fmt::Arguments) {
+    if !census_on() {
+        return;
+    }
+    let n = host::meter::presents();
+    if n >= 3 && n % 300 != 0 {
+        return;
+    }
+    static AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    if AT.swap(n, Relaxed) != n {
+        LINES.store(0, Relaxed);
+    }
+    if LINES.fetch_add(1, Relaxed) >= 400 {
+        return;
+    }
+    let p = pre(list).pipeline.load(Relaxed);
+    let (num, progs) = if p.is_null() { (0, String::new()) } else { (pre(p).number.load(Relaxed), pre(p).programs.get().cloned().unwrap_or_default()) };
+    let presented = PRESENTED.lock().unwrap().clone();
+    let targets: Vec<String> = pre(list).targets.lock().unwrap().iter().map(|t| {
+        format!("{} {}x{}{}", t.format, t.width, t.height, if t.real != 0 && presented.contains(&t.real) { " (the presented surface)" } else if t.real == 0 { " (none)" } else { "" })
+    }).collect();
+    host::log!("gfx: census present {n}: {what} on {}: pipeline {num} [{progs}] into [{}]", object_name(real_of(list)), targets.join(", "));
 }
 
 static WAITING: host::Counter = host::Counter::new("gfx: draws and dispatches skipped waiting for a pipeline being made (load time: 0 once warm)");
@@ -4288,6 +4370,7 @@ unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, f
     if first_draws(this, format_args!("draw of {verts} vertices x {insts}")) {
         return;
     }
+    census(this, format_args!("draw of {verts} vertices x {insts}"));
     draw_constants(this, first, first);
     rect_draw(this, first, false);
     bound_views(this);
@@ -4309,6 +4392,7 @@ unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: 
     if first_draws(this, format_args!("indexed draw of {idx} x {insts}")) {
         return;
     }
+    census(this, format_args!("indexed draw of {idx} x {insts}"));
     draw_constants(this, base as u32, 0);
     rect_draw(this, 0, true);
     bound_views(this);
@@ -4330,6 +4414,7 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
     if first_draws(this, format_args!("dispatch {x}x{y}x{z}")) {
         return;
     }
+    census(this, format_args!("dispatch {x}x{y}x{z}"));
     label(this, true);
     // Engine runs: the console dispatches any number of groups in x, the PC at most 65,535: a
     // larger dispatch runs in parts, each told its first group (UserKind::GroupBase).
@@ -4381,6 +4466,7 @@ unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, 
     if first_draws(this, format_args!("mesh dispatch {x}x{y}x{z}")) {
         return;
     }
+    census(this, format_args!("mesh dispatch {x}x{y}x{z}"));
     bound_views(this);
     label(this, false);
     if engine::on() {
@@ -5258,6 +5344,13 @@ unsafe extern "system" fn list_clear_target(this: *mut c_void, h: D3D12_CPU_DESC
 unsafe extern "system" fn list_render_targets(this: *mut c_void, n: u32, rts: *const D3D12_CPU_DESCRIPTOR_HANDLE, single: BOOL, ds: *const D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours();
     let count = if single.as_bool() { n.min(1) } else { n };
+    if census_on() {
+        // One range: the handles follow the first by the RTV increment.
+        let incr = device().map_or(0, |d| unsafe { d.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) } as usize);
+        let first = unsafe { params(rts, count) };
+        let hs: Vec<usize> = if single.as_bool() && !first.is_empty() { (0..n as usize).map(|i| first[0].ptr + i * incr).collect() } else { first.iter().map(|h| h.ptr).collect() };
+        *pre(this).targets.lock().unwrap() = hs.into_iter().map(census_lookup).collect();
+    }
     let real: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = unsafe { params(rts, count) }.into_iter().map(dest).collect();
     let d = (!ds.is_null()).then(|| dest(unsafe { *ds }));
     unsafe {
