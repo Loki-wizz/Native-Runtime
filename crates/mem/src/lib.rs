@@ -353,6 +353,10 @@ fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
     if pages.is_some() && region_at(va).is_some_and(|r| r.home == Part) && !resources::on_card(va, count * PAGE) {
         resources::graphics_heap_mapped(Some(va));
     }
+    // Asked before the state lock (it takes the move's own locks).
+    let lay_out = pages.is_some()
+        && region_at(va).is_some_and(|r| r.home == Part)
+        && regions().iter().find(|r| r.home == Placeholder && va >= r.base && va < r.base + r.size).is_some_and(|gh| !resources::graphics_heap_moved(gh.base, gh.size));
     let mut ev = Vec::new();
     let ok = {
         let mut s = state();
@@ -368,8 +372,12 @@ fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
             }
             Some(p) => {
                 shown_twice(&s, va, p);
-                // The graphics heap's parts: their pages laid out in one section by address.
-                if s.region(va, PAGE).is_some_and(|r| r.home == Part) {
+                // The graphics heap's parts: their pages laid out in one section by address, so
+                // one buffer over the section reads three parts as one (exe: X-416). Only while
+                // the heap is in PC memory (the =0 fallback, or a move the driver refused): a
+                // moved heap's card-read parts are a card buffer already, and the parts still
+                // mapped here are read by the processor alone (X-566..X-585).
+                if lay_out {
                     if let Some(gh) = s.regions.iter().find(|r| r.home == Placeholder && va >= r.base && va < r.base + r.size).cloned() {
                         s.pages.lay_out(va, p, gh.base, gh.size);
                     }
