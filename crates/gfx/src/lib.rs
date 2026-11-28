@@ -3745,11 +3745,13 @@ fn ready(list: *mut c_void) -> bool {
         // ponytail: a 50 us sleep poll while a worker finishes (a driver compile is ms); an event
         // per pipeline if this shows in the part lines.
         while pre(p).pending.load(Acquire) {
-            if start.elapsed() > std::time::Duration::from_secs(3) {
+            // A quarter second (gate6e: nine cold pipelines at the world's first frame, each taking
+            // seconds on its worker; the frame must not wait for them: their draws come when made).
+            if start.elapsed() > std::time::Duration::from_millis(250) {
                 WAITING.hit();
                 STUCK.lock().unwrap().push(p as usize);
-                host::log!("gfx: pipeline {p:p} (game key {:?}) not made in 3 s: its work is {} (its draws are skipped until it is made)", pre(p).game_key.get(), if later::queued(p as usize) { "still queued" } else { "taken by a worker or this thread and not finished" });
-                return host::stop!("gfx: a pipeline not made in 3 s (the draw skipped)", false);
+                host::log!("gfx: pipeline {p:p} (game key {:?}) not made in 250 ms: its work is {} (its draws are skipped until it is made)", pre(p).game_key.get(), if later::queued(p as usize) { "still queued" } else { "taken by a worker or this thread and not finished" });
+                return host::stop!("gfx: a pipeline not made in 250 ms (its draws skipped until it is made)", false);
             }
             std::thread::sleep(std::time::Duration::from_micros(50));
         }
