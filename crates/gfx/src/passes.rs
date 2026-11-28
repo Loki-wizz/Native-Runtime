@@ -109,6 +109,59 @@ pub(crate) fn device_of(r: *mut c_void) -> Option<ID3D12Device> {
     d
 }
 
+/// The progress words of every record: one read-back buffer for the run, mapped for its life, a
+/// word per record (lanes2 and lanes3: a read-back buffer made per recording, a hundred a frame,
+/// slowed every card memory call of the process until the load stood still).
+struct Slots {
+    buf: ID3D12Resource,
+    ptr: usize,
+    free: Vec<u32>,
+    next: u32,
+}
+unsafe impl Send for Slots {}
+static SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
+static NO_SLOT: host::Counter = host::Counter::new("gfx: pass records with no progress word (the progress buffer is full or could not be made)");
+
+impl Slots {
+    const COUNT: u32 = 1 << 16;
+    /// A word for a record on PC list `r`, zeroed (no card copy into it is in flight: its last
+    /// record is gone, so its last submission was read).
+    fn take(r: *mut c_void) -> Option<u32> {
+        let mut g = SLOTS.lock().unwrap();
+        if g.is_none() {
+            let buf = device_of(r).and_then(|d| readback(&d, Self::COUNT as u64 * 4))?;
+            let mut p = std::ptr::null_mut();
+            unsafe { buf.Map(0, None, Some(&mut p)) }.ok()?;
+            *g = Some(Slots { buf, ptr: p as usize, free: Vec::new(), next: 0 });
+        }
+        let s = g.as_mut().unwrap();
+        let slot = s.free.pop().or_else(|| (s.next < Self::COUNT).then(|| {
+            s.next += 1;
+            s.next - 1
+        }));
+        match slot {
+            Some(i) => unsafe { std::ptr::write_volatile((s.ptr as *mut u32).add(i as usize), 0) },
+            None => {
+                NO_SLOT.hit();
+            }
+        }
+        slot
+    }
+    fn give_back(slot: u32) {
+        if let Some(s) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            s.free.push(slot);
+        }
+    }
+    fn buffer() -> Option<*mut c_void> {
+        SLOTS.lock().unwrap().as_ref().map(|s| s.buf.as_raw())
+    }
+    /// The word now (try-lock: the stall report reads it).
+    fn read(slot: u32) -> Option<u32> {
+        let g = SLOTS.try_lock().ok()?;
+        g.as_ref().map(|s| unsafe { std::ptr::read_volatile((s.ptr as *const u32).add(slot as usize)) })
+    }
+}
+
 /// The numbers the progress marks copy from: an upload buffer of 0, 1, 2, ... (one for the run).
 const NUMBERS: u32 = 1 << 16;
 fn numbers(r: *mut c_void) -> Option<&'static ID3D12Resource> {
@@ -151,14 +204,17 @@ pub(crate) struct Rec {
     /// Timestamps written: one per mark, then the end.
     stamps: u32,
     /// Where the card is: after each timestamp the card copies that timestamp's number (from 1)
-    /// into this read-back buffer's first word, so a submission that never ends still says which
-    /// mark the card last passed (the stall report). Made fresh, never pooled: 0 is "not begun".
-    progress: Option<ID3D12Resource>,
+    /// into this record's word of the progress buffer (`Slots`), so a submission that never ends
+    /// still says which mark the card last passed (the stall report). 0 is "not begun".
+    progress: Option<u32>,
     pub(crate) census: crate::argcensus::Copies,
 }
 
 impl Drop for Rec {
     fn drop(&mut self) {
+        if let Some(slot) = self.progress.take() {
+            Slots::give_back(slot);
+        }
         POOL.lock().unwrap_or_else(|e| e.into_inner()).append(&mut self.pages);
     }
 }
@@ -182,10 +238,10 @@ impl Rec {
         self.stamps += 1;
         // The progress mark: this timestamp's number, copied by the card at this point of the list.
         if self.progress.is_none() {
-            self.progress = device_of(r).and_then(|d| readback(&d, 64));
+            self.progress = Slots::take(r);
         }
-        if let (Some(to), Some(from)) = (&self.progress, numbers(r)) {
-            unsafe { (v.CopyBufferRegion)(r, to.as_raw(), 0, from.as_raw(), (self.stamps % NUMBERS) as u64 * 4, 4) };
+        if let (Some(slot), Some(from), Some(to)) = (self.progress, numbers(r), Slots::buffer()) {
+            unsafe { (v.CopyBufferRegion)(r, to, slot as u64 * 4, from.as_raw(), (self.stamps % NUMBERS) as u64 * 4, 4) };
         }
         true
     }
@@ -193,11 +249,7 @@ impl Rec {
     /// What the card has passed of this recording: `None` not begun, else the mark it last passed
     /// (its index and the mark; `None` there: the end, the list is done). Read while in flight.
     fn reached(&self) -> Option<Option<(usize, Mark)>> {
-        let b = self.progress.as_ref()?;
-        let mut p = std::ptr::null_mut();
-        unsafe { b.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 4 }), Some(&mut p)) }.ok()?;
-        let k = unsafe { std::ptr::read_volatile(p as *const u32) };
-        unsafe { b.Unmap(0, Some(&D3D12_RANGE::default())) };
+        let k = Slots::read(self.progress?)?;
         // (Numbers wrap at NUMBERS: the stamps are fewer in every list seen.)
         (k != 0).then(|| self.marks.get(k as usize - 1).filter(|_| k < self.stamps || self.marks.len() as u32 == self.stamps).map(|m| (k as usize - 1, *m)))
     }
