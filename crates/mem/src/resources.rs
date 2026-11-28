@@ -135,6 +135,18 @@ fn piece_home(p: &Piece, base: usize, va: usize) -> ResourceHome {
 
 /// The game made a resource of `len` bytes at `va` with `flags`.
 pub fn resource_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> ResourceHome {
+    made(va, len, flags, false)
+}
+
+/// `resource_made` for a buffer. In the write-only pool kept in PC memory a buffer the card
+/// writes stays a window of the pool's opened buffer (which carries unordered access): the game
+/// views such a buffer past its own length (gate5g: element 32 of a 128-byte one), so a card
+/// heap of its own size cannot hold its views.
+pub fn buffer_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> ResourceHome {
+    made(va, len, flags, true)
+}
+
+fn made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> ResourceHome {
     let (va, len) = (va as usize, (len as usize).div_ceil(PAGE) * PAGE);
     let r = match crate::region_at(va) {
         Some(r) if r.what == "write-only placeholder area" && va + len <= r.base + r.size => r,
@@ -145,7 +157,7 @@ pub fn resource_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> Resource
         // The write-only pool in PC memory (VICTORY_MEM_POOL_IN_PC=1): an upload heap's buffer
         // takes no unordered access, so what the card writes there (and renders into) is made in
         // a card heap of its own, as in the placeholder area (gate5a: error 340 on a view into it).
-        Some(r) if r.home == crate::Home::WriteOnlyPool && !crate::card::pool_bytes().1 && flags.0 & POOL_TARGETS.0 != 0 => {
+        Some(r) if !buffer && r.home == crate::Home::WriteOnlyPool && !crate::card::pool_bytes().1 && flags.0 & POOL_TARGETS.0 != 0 => {
             POOL_TO_CARD.hit();
             LIVE.lock().unwrap().insert(va, (len, true));
             return ResourceHome::Card;
