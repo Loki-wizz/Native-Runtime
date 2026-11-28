@@ -124,6 +124,9 @@ unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D1
         removal_report();
     }
     if bad && !EXPECTED.get() {
+        if let Some(v) = viewcache::making() {
+            host::log!("gfx: the error was at {v}; from {}", host::callers(6));
+        }
         host::stop!("gfx: a debug-layer error (the d3d12 ERROR line before)");
     }
 }
@@ -543,6 +546,10 @@ struct Pre {
     streamed: AtomicBool,
     /// Lists: the screen-door fade mask set by slot 142, inverted (0: all ones, no fade).
     fade: AtomicU64,
+    /// Lists (diag): the game handle of each graphics root table bound (roots 0..8).
+    tables: [AtomicU64; 8],
+    /// Pipelines (diag): draws whose bound views were logged (the first three).
+    views_logged: AtomicU32,
     /// Textures: the layout gfx last moved the whole resource to (slot 146), plus one; 0 unknown.
     /// Read by the present; checked against barriers out of layout 31.
     layout: AtomicU32,
@@ -1694,6 +1701,7 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
     views::set_remainder(h.ptr, 0);
     let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
     views::set_facts(h.ptr, srv_facts(rd, unsafe { desc.as_ref() }));
+    views::set_owner(h.ptr, res as usize);
     let _shown = Shown(h.ptr);
     let h = dest(h);
     unsafe {
@@ -1724,6 +1732,7 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
     views::set_remainder(h.ptr, 0);
     let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
     views::set_facts(h.ptr, uav_facts(rd, unsafe { desc.as_ref() }));
+    views::set_owner(h.ptr, res as usize);
     let _shown = Shown(h.ptr);
     let h = dest(h);
     unsafe {
@@ -2435,6 +2444,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
     let (r, v) = unsafe { (*res, *view) };
     views::set_facts(game, srv_facts(Some(r), Some(&v)));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
+    views::set_owner(game, OWNER_AT | addr as usize);
     match home_at(&r, addr, mem::Access::Read) {
         AtHome::Buffer(home) => {
             let b = unsafe { v.Anonymous.Buffer };
@@ -2464,6 +2474,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
     let (mut r, v) = unsafe { (*res, *view) };
     r.Flags.0 &= 0x5ff; // the console's 0x20000 (X-213) has no PC meaning
     views::set_facts(game, uav_facts(Some(r), Some(&v)));
+    views::set_owner(game, OWNER_AT | unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) } as usize);
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
     match home_at(&r, addr, mem::Access::Write) {
         AtHome::Buffer(home) => {
@@ -3609,6 +3620,9 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     }
     p.memory_waits.lock().unwrap().clear();
     p.fade.store(0, Relaxed);
+    for t in &p.tables {
+        t.store(0, Relaxed);
+    }
     // Pages of a recording that was not submitted: not on the card, back to the pool.
     for (_, s) in std::mem::take(&mut *p.stamp_pages.lock().unwrap()) {
         s.put();
@@ -3645,6 +3659,50 @@ pub(crate) fn first_draws(list: *mut c_void, what: std::fmt::Arguments) -> bool 
         host::log!("gfx: {what} with game pipeline {n} on {}{}", object_name(real_of(list)), if n >= from { " (left out: VICTORY_DRAWS_FROM)" } else { "" });
     }
     n >= from
+}
+
+/// `views::set_owner` for a view made at a game address: the address with this bit.
+const OWNER_AT: usize = 1 << 63;
+
+/// Diag: the first three draws of each pipeline log, per graphics root table bound, its first
+/// eight views: their facts, and what each was made over (the game resource and its game desc,
+/// whether stream made it, the layout gfx last moved it to; or the game address and its home).
+/// The picture question: a draw that leaves black reads a black, unbound or unfilled source.
+fn bound_views(list: *mut c_void) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let p = pre(list).pipeline.load(Relaxed);
+    if p.is_null() || pre(p).views_logged.fetch_add(1, Relaxed) >= 3 {
+        return;
+    }
+    let n = pre(p).number.load(Relaxed);
+    for (root, t) in pre(list).tables.iter().enumerate() {
+        let h = t.load(Relaxed) as usize;
+        if h == 0 {
+            continue;
+        }
+        for k in 0..8 {
+            let game = h + k * views::RECORD;
+            let f = views::facts(game);
+            if f == [0; FACT_WORDS] {
+                continue;
+            }
+            let o = views::owner(game);
+            let what = if o == 0 {
+                "made over: unknown".to_string()
+            } else if o & OWNER_AT != 0 {
+                let at = (o & !OWNER_AT) as u64;
+                format!("made at game address {at:#x}, home {}", mem::home(at).map_or("none".into(), |h| format!("{:p} +{:#x}", h.resource.as_raw(), h.offset)))
+            } else if kind_of(o as *mut c_void) == Some(Kind::Resource) {
+                let r = pre(o as *mut c_void);
+                format!("made over game resource {o:#x} (real {:p}, at {:#x}, made by stream {}, layout {})", real_of(o as *mut c_void), r.at.load(Relaxed), r.streamed.load(Relaxed), r.layout.load(Relaxed) as i64 - 1)
+            } else {
+                format!("made over {o:#x} (not a resource)")
+            };
+            host::log!("gfx: views of pipeline {n}: root table {root} entry {k}: facts {f:?}; {what}");
+        }
+    }
 }
 
 /// A draw on a list whose topology is the rect list: draw.rs logs and counts it.
@@ -3759,6 +3817,7 @@ unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, f
     }
     draw_constants(this, first, first);
     rect_draw(this, first, false);
+    bound_views(this);
     label(this, false);
     unsafe {
         let (v, r) = pc::<List>(this);
@@ -3776,6 +3835,7 @@ unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: 
     }
     draw_constants(this, base as u32, 0);
     rect_draw(this, 0, true);
+    bound_views(this);
     label(this, false);
     unsafe {
         let (v, r) = pc::<List>(this);
@@ -4368,6 +4428,9 @@ unsafe extern "system" fn list_graphics_table(this: *mut c_void, root: u32, h: u
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.SetGraphicsRootDescriptorTable)(r, root, table_handle(h));
+        if let Some(t) = pre(this).tables.get(root as usize) {
+            t.store(h, Relaxed);
+        }
         if let Some((p, k, start)) = table_start(pre(this).graphics_root.load(Relaxed), root, h) {
             (v.SetGraphicsRoot32BitConstant)(r, p, start, k);
         }

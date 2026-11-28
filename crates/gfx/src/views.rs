@@ -246,6 +246,7 @@ pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
     v.publish(&dev, dst);
     set_remainder(dst, remainder(src));
     set_facts(dst, facts(src));
+    carry_owner(dst, src);
 }
 
 // --- Constant-buffer remainders (agreed with lane D) -------------------------------------------
@@ -372,7 +373,34 @@ pub(crate) fn copy_remainder(dst: usize, src: usize) {
     if get().is_some_and(|v| v.slot_at(dst).is_some()) {
         set_remainder(dst, remainder(src));
         set_facts(dst, facts(src));
+        carry_owner(dst, src);
     }
+}
+
+// --- Owners (diag builds) ----------------------------------------------------------------------
+// The object a view at a game handle was made over (a game resource, or a real resource | 1 for a
+// view at an address), carried by copies: what the first draws of each pipeline log.
+static OWNERS: std::sync::Mutex<Option<std::collections::HashMap<usize, usize>>> = std::sync::Mutex::new(None);
+
+/// Diag: the view at game handle `game` was made over `owner`.
+pub(crate) fn set_owner(game: usize, owner: usize) {
+    if cfg!(debug_assertions) {
+        OWNERS.lock().unwrap().get_or_insert_with(Default::default).insert(game, owner);
+    }
+}
+fn carry_owner(dst: usize, src: usize) {
+    if cfg!(debug_assertions) {
+        let mut g = OWNERS.lock().unwrap();
+        let m = g.get_or_insert_with(Default::default);
+        match m.get(&src).copied() {
+            Some(o) => m.insert(dst, o),
+            None => m.remove(&dst),
+        };
+    }
+}
+/// Diag: what the view at game handle `game` was made over (0: unknown).
+pub(crate) fn owner(game: usize) -> usize {
+    OWNERS.lock().unwrap().as_ref().and_then(|m| m.get(&game).copied()).unwrap_or(0)
 }
 
 #[cfg(test)]
