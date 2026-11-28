@@ -11,6 +11,7 @@
 //! exe: X-260..X-266 (request A-06).
 
 mod dsp;
+mod meter;
 mod opus;
 
 use std::collections::VecDeque;
@@ -146,6 +147,9 @@ pub(crate) unsafe extern "system" fn apu_connect(a: *mut usize, base: *mut usize
     }
     if !base.is_null() {
         *base = zeroed(4 << 20);
+    }
+    if opus::on() {
+        meter::start();
     }
     host::log!("sys: audio processor connected (4 MiB of PC memory for the game's voice buffers; X-261 needs 2)");
     0
