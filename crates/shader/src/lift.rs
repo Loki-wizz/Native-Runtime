@@ -358,7 +358,8 @@ impl Ctx {
                     return refuse(format!("s{code} holds {x:?}, used as a number"));
                 }
                 if self.masks.contains(&code) || code > 0 && self.masks.contains(&(code - 1)) {
-                    return refuse(format!("lane mask s{code} used as data"));
+                    // Lane H: the console wave's mask, asked of the group.
+                    return compute::mask_value(self, code);
                 }
                 if !self.written_s.contains(&code) {
                     return refuse(format!("reads input register s{code}"));
@@ -553,6 +554,9 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
             // Lane H: in the straight walk too (exec is the whole group there, so a mask register is
             // this thread's bit as in tree mode).
             format!("m{mask}")
+        } else if mask < 106 {
+            // Lane H: a number as the mask, this thread's bit of it.
+            compute::data_mask(c, mask)?
         } else {
             return refuse(format!("v_cndmask_b32 with mask s{mask} (only VCC from a compare is lifted)"));
         };
@@ -1812,9 +1816,9 @@ fn mimg_store(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let (nsa, dim, dmask) = (i.f(2, 1), i.f(5, 3), i.f(11, 8));
     let (r128, tfe, lwe) = (i.f(15, 15), i.f(16, 16), i.f(17, 17));
     let (vaddr, vdata, srsrc, a16, d16) = (i.f(39, 32), i.f(47, 40), i.f(52, 48) * 4, i.f(62, 62), i.f(63, 63));
-    // Lane H: d16 data is taken in compute::image_store.
-    if r128 | tfe | lwe | a16 != 0 {
-        let bits: Vec<&str> = [(r128, "r128"), (tfe, "tfe"), (lwe, "lwe"), (a16, "a16")].iter().filter(|b| b.0 != 0).map(|b| b.1).collect();
+    // Lane H: d16 data is taken in compute::image_store; a16 addresses in mimg_addr.
+    if r128 | tfe | lwe != 0 {
+        let bits: Vec<&str> = [(r128, "r128"), (tfe, "tfe"), (lwe, "lwe")].iter().filter(|b| b.0 != 0).map(|b| b.1).collect();
         return refuse(format!("{name} with {} (dim {dim}, dmask {dmask:#x})", bits.join("+")));
     }
     let _ = (nsa, vaddr, a16);
@@ -1826,10 +1830,10 @@ fn mimg_store(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         5 => ("RWTexture2DArray", 3),
         _ => return refuse(format!("{name} of dimension {dim}")),
     };
-    let regs: Vec<u32> = if nsa == 0 { (0..n).map(|k| vaddr + k).collect() } else { std::iter::once(vaddr).chain((0..n - 1).map(|k| i.w[2 + k as usize / 4] >> (8 * (k % 4)) & 0xff)).collect() };
+    let a = mimg_addr(c, i, n, false)?;
     // Lane H: typed by the view's format at run time (integer formats move integers).
     let _ = (vdata, srsrc);
-    compute::image_store(c, i, tex.trim_start_matches("RW"), &regs, dmask, d16 == 1)
+    compute::image_store(c, i, tex.trim_start_matches("RW"), &a, dmask, d16 == 1)
 }
 
 /// Lane exchange: every thread of the group writes `val` at its flat index and reads lane
@@ -2534,7 +2538,9 @@ fn compute_prologue(c: &mut Ctx, p: &Program, env: &Env) -> Result<[u32; 3], Str
     let b = p.extra.first().filter(|b| b.len() >= 28).ok_or("compute program without its dispatch blob")?;
     let w = |k: usize| u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
     let (r1, r2) = (w(5), w(6));
-    compute::setup(c, r2);
+    if p.stage == COMPUTE {
+        compute::setup(c, r2);
+    }
     if r1 >> 16 & 3 != 0 || r1 >> 23 & 1 != 0 || r1 >> 21 & 1 != 1 {
         return refuse(format!("compute float mode {:#x} (fp32 denormals kept, IEEE mode or no DX10 clamp)", r1 >> 12 & 0xff));
     }
@@ -3535,6 +3541,8 @@ fn mask_src(c: &mut Ctx, code: u32, lit: Option<u32>) -> Result<String, String> 
         r if c.ngg.is_some() && c.w64 && r < 105 => mesh::mask_data(c, r),
         // Lane H: other inline integers, bit by bit.
         129..=192 | 194..=208 => Ok(compute::const_mask(c, code).unwrap()),
+        // Lane H: a scalar value as a lane mask: each thread takes its own bit.
+        r if r < 106 => compute::data_mask(c, r),
         _ => refuse(format!("a lane-mask operation on operand {code}")),
     }
 }

@@ -187,3 +187,30 @@ fn carry_chain_runs_on_warp() {
         }
     }
 }
+
+#[test]
+fn masks_and_data_cross_on_warp() {
+    let mut w = Warp::new();
+    // s_mov_b32 s0, 0x8000ff00 ; s_mov_b32 s1, 3 ; v_cndmask_b32 v1, 0, 1, s[0:1] (a number as a
+    // lane mask) ; v_cmp_gt_u32 s[2:3], 5, v0 ; v_mov_b32 v2, s2 ; v_mov_b32 v3, s3 (wave64:
+    // the mask as a number) ; s_endpgm
+    for wave32 in [true, false] {
+        let mut words = vec![0xbe80_03ff, 0x8000_ff00, 0xbe81_03ff, 3, vop3(257, 1), 128 | 129 << 9, vop3(196, 2), 133 | 256 << 9, 0x7e04_0202];
+        if !wave32 {
+            words.push(0x7e06_0203);
+        }
+        words.push(0xbf81_0000);
+        let e = Env { numthreads: Some([64, 1, 1]), ..Default::default() };
+        let l = lift_with("t", &cs(&words, wave32, 0), &e).unwrap();
+        let out = w.run(&with_store(&l.hlsl, if wave32 { "v1, v2, 0u, 0u" } else { "v1, v2, v3, 0u" }), 1, 1024 * 4);
+        let wv = if wave32 { 32 } else { 64 };
+        for t in 0..64usize {
+            let r = &out[t * 4..][..4];
+            let lane = t % wv;
+            let bit = if lane < 32 { 0x8000_ff00u32 >> lane & 1 } else { 3u32 >> (lane - 32) & 1 };
+            assert_eq!(r[0], bit, "wave{wv} thread {t}: its bit of the number in s[0:1]");
+            assert_eq!(r[1], if t / wv == 0 { 0x1f } else { 0 }, "wave{wv} thread {t}: the console wave's compare mask, low word");
+            assert_eq!(r[2], 0, "wave{wv} thread {t}: high word");
+        }
+    }
+}
