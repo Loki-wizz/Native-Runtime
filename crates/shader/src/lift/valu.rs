@@ -576,7 +576,11 @@ pub(super) fn fma_mix(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     let mut a = Vec::new();
     for k in 0..3 {
         let code = i.f(40 + 9 * k, 32 + 9 * k);
-        let x = c.src(code, i.lit)?;
+        // An f16 source from the low half reads only that half.
+        c.low_ok = hi >> k & 1 == 1 && opsel >> k & 1 == 0;
+        let x = c.src(code, i.lit);
+        c.low_ok = false;
+        let x = x?;
         // Guide 6.2 (operands 240-248): inline floats are half-precision values for an f16
         // source (OPSEL then has nothing to select; inferred).
         const HALF: [u32; 9] = [0x3800, 0xb800, 0x3c00, 0xbc00, 0x4000, 0xc000, 0x4400, 0xc400, 0x3118];

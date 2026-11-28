@@ -391,7 +391,7 @@ impl Ctx {
             256..=511 => {
                 let v = code - 256;
                 if self.half.contains(&v) && !self.low_ok {
-                    return refuse(format!("reads v{v} with only its low half written"));
+                    return refuse(format!("reads v{v} with only its low half written (at {:#x})", self.off));
                 }
                 if self.fixed == Some(v) && !self.written_v.contains(&v) {
                     if !self.word_ok {
@@ -569,7 +569,9 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     // persp_center in v0/v1 is the first block when the container's pixel inputs are only
     // linear or constant: no sample or centroid block comes before it. SV_Position (PSV kind
     // 3) is allowed: the position blocks come after every interpolation block.
-    let weights_ok = env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().all(|x| (x.kind == 0 && matches!(x.interpolation, 1 | 2)) || x.kind == 3));
+    // SV_ClipDistance read by a pixel program (PSV kind 6) is an interpolated attribute like any
+    // other; SV_IsFrontFace (13) is a block after the position ones (stage.rs).
+    let weights_ok = env.psv_inputs.as_ref().is_some_and(|ins| ins.iter().all(|x| (matches!(x.kind, 0 | 6) && matches!(x.interpolation, 1 | 2)) || matches!(x.kind, 3 | 13)));
     // The stage's launch state: what its entry registers hold (one function per stage).
     let numthreads = match p.stage {
         PIXEL => { pixel_prologue(&mut c, env, &code, weights_ok)?; None }
