@@ -764,6 +764,9 @@ struct Pre {
     own_home: AtomicU64,
     /// Resources: the game's own description (console layout and flags), for GetDesc.
     game_desc: OnceLock<GameDesc>,
+    /// Lists: copies out of a texture's home recorded (slot 62); queues: those submitted, with
+    /// the queue fence value of their submission, made before the game's next signal.
+    copy_outs: Mutex<Vec<(u64, CopyOut)>>,
     /// Committed card resources: the bytes taken from the title's allocation hook at `at` (0: none).
     hooked: AtomicU64,
     /// Pipelines made without a real one (a program missing, skip mode): what they lack.
@@ -1336,6 +1339,13 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         // was read after its release: lane X's census found Release untested).
         if unsafe { (*o).kind } == Kind::Queue {
             QUEUES.lock().unwrap().retain(|&q| q != this as usize);
+        }
+        if unsafe { (*o).kind } == Kind::Resource {
+            let at = pre(this).at.load(Relaxed);
+            let mut t = TEXTURES_AT.write().unwrap();
+            if t.get(&at).is_some_and(|e| e.0 == this as usize) {
+                t.remove(&at);
+            }
         }
         unsafe {
             // The real object (and a split resource's parts) outlive every list recorded so far:
@@ -4376,8 +4386,70 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     if let Some(ps) = parts {
         let _ = pre(o as *mut c_void).parts.set(ps);
     }
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        TEXTURES_AT.write().unwrap().insert(va, (o as usize, len));
+    }
     unsafe { *out = o as *mut c_void };
     S_OK
+}
+
+/// The game's textures at addresses (slot 133): address -> (game object, bytes), for copies out
+/// of a texture's home (slot 62).
+static TEXTURES_AT: std::sync::RwLock<std::collections::BTreeMap<u64, (usize, u64)>> = std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// The game texture whose range holds `va`, if its real resource is `real` (the home there).
+fn texture_at(va: u64, real: *mut c_void) -> Option<*mut c_void> {
+    let t = TEXTURES_AT.read().unwrap();
+    let (&at, &(o, len)) = t.range(..=va).next_back()?;
+    (va - at < len && real_of(o as *mut c_void) == real).then_some(o as *mut c_void)
+}
+
+/// A copy out of a texture's home (slot 62): made after the card's writes before it, by
+/// stream's read-back of the texture into the game's memory, then those bytes to the copy's
+/// destination; before the game's next signal on the queue passes (`copy_outs_then`).
+struct CopyOut {
+    /// The game's texture object (a reference of ours, given back at drop).
+    tex: usize,
+    src: u64,
+    dst: u64,
+    bytes: u64,
+}
+unsafe impl Send for CopyOut {}
+
+impl CopyOut {
+    fn new(tex: *mut c_void, src: u64, dst: u64, bytes: u64) -> Self {
+        unsafe { (*(tex as *mut Obj)).refs.fetch_add(1, AcqRel) };
+        CopyOut { tex: tex as usize, src, dst, bytes }
+    }
+}
+impl Drop for CopyOut {
+    fn drop(&mut self) {
+        unsafe { release(self.tex as *mut c_void) };
+    }
+}
+
+static COPIES_OUT: host::Counter = host::Counter::new("gfx: memory copies out of a texture's home read back in list order (list slot 62: stream's read-back, before the game's next signal)");
+static COPIES_OUT_FAILED: host::Counter = host::Counter::new("gfx: copies out of a texture's home whose read-back failed (the destination gets the game memory's old bytes)");
+
+/// On the queue's worker: the card past `value` on the queue's own fence (10 s at most), then
+/// each copy out made.
+fn copy_outs_then(q: *mut c_void, value: u64, outs: Vec<CopyOut>) {
+    let fence = pre(q).fence.get().unwrap();
+    unsafe {
+        if fence.GetCompletedValue() < value {
+            let ev = windows::Win32::System::Threading::CreateEventW(None, false, false, None).unwrap_or_default();
+            if fence.SetEventOnCompletion(value, ev).is_err() || windows::Win32::System::Threading::WaitForSingleObject(ev, 10_000) != WAIT_OBJECT_0 {
+                host::go_on("gfx: copies out of a texture's home: the card not past their submission in 10 s (made anyway)");
+            }
+            let _ = CloseHandle(ev);
+        }
+    }
+    for c in outs {
+        if !textures::read_back(c.tex as *mut c_void) {
+            COPIES_OUT_FAILED.hit();
+        }
+        unsafe { std::ptr::copy(c.src as *const u8, c.dst as *mut u8, c.bytes as usize) };
+    }
 }
 
 /// Slot 39, CreateQueryHeap: the device setup makes its timestamp heaps here.
@@ -4534,6 +4606,10 @@ fn submit(this: usize, game: &[usize]) {
         frames::submitted(fence, value);
         for &l in game {
             *pre(l).last_run.lock().unwrap() = Some((fence.clone(), value));
+            let outs = std::mem::take(&mut *pre(l).copy_outs.lock().unwrap());
+            if !outs.is_empty() {
+                q.copy_outs.lock().unwrap().extend(outs.into_iter().map(|(_, c)| (value, c)));
+            }
         }
         let mut open = OPEN_LISTS.lock().unwrap();
         let mut waiting = q.waiting.lock().unwrap();
@@ -4639,7 +4715,16 @@ fn opened(list: *mut c_void) {
 unsafe extern "system" fn queue_signal(this: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
     let _ours = crate::ours_at(44, "queue_signal");
     let (q, f) = (this as usize, fence as usize);
-    in_order(this, false, move || unsafe {
+    // Copies out of a texture's home submitted before this signal: made on the queue's worker
+    // once the card is past them, then the signal (later work on the queue follows in order).
+    // (Taken in order: behind a held submit they are queued when it runs.)
+    let hold = !pre(this).copy_outs.lock().unwrap().is_empty();
+    in_order(this, hold, move || unsafe {
+        let outs = std::mem::take(&mut *pre(q as *mut c_void).copy_outs.lock().unwrap());
+        let at = outs.iter().map(|o| o.0).max().unwrap_or(0);
+        if !outs.is_empty() {
+            copy_outs_then(q as *mut c_void, at, outs.into_iter().map(|o| o.1).collect());
+        }
         let (v, r) = pc::<ID3D12CommandQueue>(q as *mut c_void);
         if value == u64::MAX {
             host::log!("gfx: the game signals a fence with all ones on a queue (callers {})", host::callers(6));
@@ -4867,8 +4952,10 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     }
     opened(this);
     let p = pre(this);
-    // A reset ends the last recording: submitted (its holds went to the queue) or discarded.
+    // A reset ends the last recording: submitted (its holds and copies out went to the queue)
+    // or discarded.
     p.held.lock().unwrap().clear();
+    p.copy_outs.lock().unwrap().clear();
     p.compute_root.store(std::ptr::null_mut(), Relaxed);
     first_bind(pipeline);
     p.pipeline.store(pipeline, Relaxed);
@@ -5473,6 +5560,19 @@ unsafe extern "system" fn list_copy_memory(this: *mut c_void, dst: u64, src: u64
     if bytes == 0 {
         return;
     }
+    // Out of a texture gfx made at that address (one the card writes, PC layout): its card bytes
+    // read back in list order (`copy_outs_then`) into the game's memory, then to the destination,
+    // a processor address (mem's homes there are that memory).
+    let tex = mem::home_for(src, mem::Access::Read).filter(|h| !h.is_buffer()).and_then(|h| texture_at(src, h.resource.as_raw()));
+    if let Some(o) = tex.filter(|&o| !pre(o).streamed.load(Relaxed)) {
+        COPIES_OUT.hit();
+        if COPIES_OUT.get() <= 4 {
+            host::log!("gfx: list slot 62: {bytes} bytes out of the texture at {:#x} (+{:#x}) -> {dst:#x}: read back in list order", pre(o).at.load(Relaxed), src - pre(o).at.load(Relaxed));
+        }
+        let c = CopyOut::new(o, src, dst, bytes);
+        pre(this).copy_outs.lock().unwrap().push((0, c));
+        return;
+    }
     // A source in a texture's home (a streamed texture, PC layout on the card) is read as the
     // game's own bytes: the memory under the texture (the streaming pool's pages, opened for the
     // card), copied at the list's place as the console does (gate4r: the game reads 16 KiB of a
@@ -5493,8 +5593,9 @@ unsafe extern "system" fn list_copy_memory(this: *mut c_void, dst: u64, src: u64
     // A source that is a texture's home (the game reads a streamed texture's bytes back into a
     // processor buffer, gate4r): the texture on the card is in the PC layout, so the bytes must
     // come from the game's own pages.
-    // ponytail: not copied yet (the destination keeps what it held), counted; lane B gives mem
-    // the game's bytes at a streaming-window address, then this is an upload and a copy.
+    // A texture gfx knows at that address: read back in list order (`copy_outs_then`), as the
+    // console's copy reads the card's bytes there.
+    // ponytail: otherwise not copied (the destination keeps what it held), counted.
     if d.gpu != 0 && d.contiguous >= bytes && s.gpu == 0 {
         if TEXTURE_SOURCE_COPIES.hit() <= 4 {
             host::log!("gfx: list slot 62: copy of {bytes} bytes {src:#x} -> {dst:#x} from a texture's home: not copied (counted)");

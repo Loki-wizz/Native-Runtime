@@ -2069,6 +2069,33 @@ fn world(timing: bool) {
     wait(6);
     assert_eq!((DEPTH_PLANE_UNLIKE.get(), textures::SELF_COPIES.get()), (unlike + 1, selfs + 1));
 
+    // Slot 62 out of a texture the card writes (c4): stream's read-back (here one writing a
+    // pattern into the game's memory at the texture's address) made once the card is past the
+    // copy's submission, then the bytes to the destination, before the game's signal passes.
+    fn pattern_read_back(at: u64, _: &ID3D12Resource, _: &D3D12_RESOURCE_DESC, _: u32) -> bool {
+        for (i, b) in unsafe { std::slice::from_raw_parts_mut(at as *mut u8, 4096) }.iter_mut().enumerate() {
+            *b = i as u8 ^ 0x5a;
+        }
+        true
+    }
+    on_texture_read_back(pattern_read_back);
+    let mut game_mem = vec![0u8; 4096];
+    let mut dst_mem = vec![0u8; 256];
+    let (tva, at0) = (game_mem.as_mut_ptr() as u64, pre(rt).at.load(Relaxed));
+    pre(rt).at.store(tva, Relaxed);
+    TEXTURES_AT.write().unwrap().insert(tva, (rt as usize, 4096));
+    mem::set_home(tva as usize, 4096, &real_resource(rt).unwrap(), 0);
+    let outs = COPIES_OUT.get();
+    open();
+    call!(list, 62, fn(u64, u64, u64, u32), dst_mem.as_mut_ptr() as u64, tva + 256, 256, 0);
+    submit(7);
+    wait(7);
+    assert_eq!(COPIES_OUT.get(), outs + 1);
+    assert!(dst_mem.iter().enumerate().all(|(i, &b)| b == (i + 256) as u8 ^ 0x5a), "the texture's bytes read back before the signal passed");
+    mem::clear_home(tva as usize, 4096);
+    TEXTURES_AT.write().unwrap().remove(&tva);
+    pre(rt).at.store(at0, Relaxed);
+
     if timing {
         // Each family N times through gfx's table, then the same call on the PC objects.
         const N: usize = 4000;
@@ -2140,8 +2167,8 @@ fn world(timing: bool) {
         }
         let ours = t.elapsed().as_secs_f64() * 1e6 / 256.0;
         let (qv, ql) = unsafe { pc::<ID3D12CommandQueue>(queue) };
-        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 7).is_ok());
-        wait(7);
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 8).is_ok());
+        wait(8);
         let t = std::time::Instant::now();
         // The same work straight: the list between two timing lists, then a fence signal.
         let f2: ID3D12Fence = unsafe { dev12.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
@@ -2152,8 +2179,8 @@ fn world(timing: bool) {
         }
         let raw = t.elapsed().as_secs_f64() * 1e6 / 256.0;
         rows.push(("execute (queue 35)", ours, raw));
-        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 8).is_ok());
-        wait(8);
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 9).is_ok());
+        wait(9);
         println!("call costs on WARP, debug layer {}: microseconds a call (ours through the table, the same call straight, ours less straight)", if debug_layer_on() { "on" } else { "off" });
         for (name, ours, raw) in rows {
             println!("  {ours:>9.2} {raw:>9.2} {:>9.2}  {name}", ours - raw);
