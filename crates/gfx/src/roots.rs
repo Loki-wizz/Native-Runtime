@@ -169,8 +169,9 @@ fn extend(list: Vec<Param>) -> (Vec<D3D12_ROOT_PARAMETER1>, Vec<Vec<D3D12_DESCRI
 }
 
 /// Every game root signature lets programs index the view heap (lane D's vertex fetch and slot
-/// table need it; X-327: most set it themselves).
-const HEAP_INDEXED: D3D12_ROOT_SIGNATURE_FLAGS = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+/// table need it; X-327: most set it themselves) and the sampler heap (lane D: the static
+/// samplers' table at its top, `shader::lift::STATIC_SAMPLER_TOP`).
+const HEAP_INDEXED: D3D12_ROOT_SIGNATURE_FLAGS = D3D12_ROOT_SIGNATURE_FLAGS(D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED.0 | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED.0);
 
 /// Serialize a game description the module's way (1.0 descriptions go out as 1.1).
 pub(crate) unsafe fn serialize(d: &D3D12_VERSIONED_ROOT_SIGNATURE_DESC, blob: *mut Option<ID3DBlob>, err: *mut Option<ID3DBlob>) -> windows::core::Result<()> {
