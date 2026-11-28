@@ -52,14 +52,15 @@ impl Stamps {
         let mut times = std::ptr::null_mut();
         unsafe { rb.Map(0, None, Some(&mut times)) }?;
         let mut slots = Vec::with_capacity(SLOTS);
-        for _ in 0..SLOTS {
+        for k in 0..SLOTS {
             let alloc: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(ty) }?;
-            let list = || -> Result<ID3D12GraphicsCommandList> {
+            let list = |end: &str| -> Result<ID3D12GraphicsCommandList> {
                 let l: ID3D12GraphicsCommandList = unsafe { dev.CreateCommandList(0, ty, &alloc, None) }?;
+                crate::name_object(&l.cast()?, &format!("timing {end} {k}"));
                 unsafe { l.Close() }?;
                 Ok(l)
             };
-            slots.push(Slot { begin: list()?, end: list()?, alloc, value: 0 });
+            slots.push(Slot { begin: list("begin")?, end: list("end")?, alloc, value: 0 });
         }
         let ms = 1e3 / unsafe { q.GetTimestampFrequency() }? as f64;
         Ok(Some(Stamps { heap: heap.unwrap(), _readback: rb, times: times as *const u64, ms, slots, open: None }))
