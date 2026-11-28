@@ -3861,14 +3861,14 @@ fn wait_gate(at: usize, value: u64) {
     let start = std::time::Instant::now();
     let mut tries = 0u32;
     while unsafe { &*p }.load(Acquire) < value {
-        // ponytail: 200 ms, then submitted without its gate (gate6h: four gates of one frame
+        // ponytail: 1 s, then submitted without its gate (gate6h: four gates of one frame
         // never opened, 10 s each, past the game's 30 s watchdog). The hold is too wide: the
         // console waits in the middle of a list, we hold the whole submission, so a write
         // another queue's gate needs can sit behind our own hold. Narrow the hold to the list
         // with the wait (HANDOFF-2026-11-28.md) and put the long limit back.
-        if start.elapsed() > std::time::Duration::from_millis(200) {
-            host::log!("gfx: a gate at {at:#x} for {value} still reads {} after 200 ms", unsafe { &*p }.load(Acquire));
-            host::stop!("gfx: a submit's gate not open in 200 ms (submitted without it)", break);
+        if start.elapsed() > std::time::Duration::from_secs(1) {
+            host::log!("gfx: a gate at {at:#x} for {value} still reads {} after 1 s", unsafe { &*p }.load(Acquire));
+            host::stop!("gfx: a submit's gate not open in 1 s (submitted without it)", break);
         }
         // A few tries, then the thread sleeps (the gate is plain memory: nothing signals it).
         tries += 1;
