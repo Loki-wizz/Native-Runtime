@@ -171,6 +171,8 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
             (33, register_change as *const () as usize),
             (34, unregister_change as *const () as usize),
         ]),
+        // XUserGetGamertag, asked under the user provider (exe: SYSTEM-SLOTS).
+        "cef4fac0-7676-4a94-a119-4c43f9eb5b74" => v.push((3, u::gamertag as *const () as usize)),
         // XPackage (exe: forwarders read; slot 4 no arguments -> bool, then a 33-character
         // identifier: IsPackagedProcess, GetCurrentProcessPackageIdentifier).
         // XSystem (exe: X-590..X-593).
