@@ -615,9 +615,9 @@ pub fn exports() -> host::Exports {
     &EXPORTS
 }
 
-/// What mem knows of `va`, for host's diag probes: its region, the page shown there, and in the
+/// What mem knows of `va` (host's diag probes, other crates' logs): its region, the page shown there, and in the
 /// shared streaming window the tile's book (views mapping it, the page they map).
-fn describe(va: usize) -> String {
+pub fn describe(va: usize) -> String {
     let region = region_at(va).map_or("in no region of ours".to_string(), |r| format!("{} at {:#x} ({} KiB, {:?})", r.what, r.base, r.size >> 10, r.home));
     let page = page_at(va).map_or("no page mapped".to_string(), |(sec, off)| {
         let pool = streaming::pool_windows().filter(|w| w.section == sec).map_or(String::new(), |_| format!(", pool page {}", off / PAGE as u64));
