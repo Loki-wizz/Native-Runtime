@@ -111,6 +111,24 @@ fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, de
     unsafe { dev.CopyDescriptorsSimple(1, dest, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
 }
 
+static OTHER_FAMILY: host::Counter = host::Counter::new("gfx: views in a format of another family than their texture (made null: the texture at the address is not the one the view describes)");
+
+/// Whether a view in format `f` can be made on texture `res`: its own format, none, or one of the
+/// formats the texture was made castable to. A BC1 view of a BC7 texture is the game's new
+/// texture at an address that still holds the old one (gate4y: error 28, then device removal).
+fn format_fits(res: *mut c_void, f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool {
+    let Some(d) = (unsafe { ID3D12Resource::from_raw_borrowed(&res) }).map(|r| unsafe { r.GetDesc() }) else { return true };
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || f.0 == 0 || f == d.Format {
+        return true;
+    }
+    let depth = d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0;
+    let ok = crate::castable_formats(d.Format, depth).contains(&f);
+    if !ok && OTHER_FAMILY.hit() <= 4 {
+        host::log!("gfx: a view in format {} on a texture of format {} ({}x{}, {} levels): made null", f.0, d.Format.0, d.Width, d.Height, d.MipLevels);
+    }
+    ok
+}
+
 /// Whether real resource `res` is a texture with a single plane, or no resource at all (a null
 /// view has one plane: the game's stencil-plane view of a texture gfx answers null).
 fn one_plane(res: *mut c_void) -> bool {
@@ -177,7 +195,7 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
     let key = (0, res as usize, 0, words(d));
     view(dev, key, res, std::ptr::null_mut(), dest, |at| unsafe {
         MAKING.set(Some((res as usize, "a shader-resource view", words(d))));
-        let null = d.filter(|d| !fits(res, d.ViewDimension.0)).map(null_srv);
+        let null = d.filter(|d| !fits(res, d.ViewDimension.0) || !format_fits(res, d.Format)).map(null_srv);
         let (r, d) = match &null { Some(n) => (std::ptr::null_mut(), Some(n)), None => (res, d) };
         (Interface::vtable(dev).CreateShaderResourceView)(dev.as_raw(), r, d.map_or(std::ptr::null(), |d| d as *const _), at);
         MAKING.set(None);
