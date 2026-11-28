@@ -614,10 +614,15 @@ pub fn on_gpu_use(lo: u64, hi: u64, f: fn(GpuUse)) {
 }
 
 /// Every queue waits for `fence` to reach `value` at its next execute, before the game's lists
-/// (stream's uploads on its own queue). Nothing on the processor waits.
+/// (stream's texture uploads on its own queue). Nothing on the processor waits. A fence's
+/// values only grow, so each queue keeps one wait per fence, at the largest value asked.
 pub fn wait_before_next_submits(fence: &ID3D12Fence, value: u64) {
     for &q in QUEUES.lock().unwrap().iter() {
-        pre(q as *mut c_void).waits.lock().unwrap().push((fence.clone(), value));
+        let mut w = pre(q as *mut c_void).waits.lock().unwrap();
+        match w.iter_mut().find(|(f, _)| f == fence) {
+            Some((_, v)) => *v = (*v).max(value),
+            None => w.push((fence.clone(), value)),
+        }
     }
 }
 

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, Once};
 
 use crate::card::D3dCard;
+use crate::card::Job;
 use crate::pool::{Card, Pool, View, TILE};
 
 struct Live {
@@ -29,6 +30,11 @@ static ARRIVED_OUTSIDE: host::Counter = host::Counter::new("stream: bytes arrive
 /// Tells mem the pool's figures for the loader's budget word: system pages held, and bytes
 /// stream has copied to the card.
 fn report(l: &mut Live) {
+    if let Some(c) = l.card.as_mut() {
+        for (range, gpu, len, ticket) in c.take_queued() {
+            crate::dstorage::on_worker(Box::new(move || convert(range, gpu, len, ticket)));
+        }
+    }
     mem::set_streamed(l.pool.system_pages * TILE, l.card.as_ref().map_or(0, |c| c.on_card));
     // From here the card reads only its copies: a processor write to these pages is residue
     // (mem's census, VICTORY_MEM_RESIDUE=1).
@@ -65,6 +71,9 @@ fn live(g: &mut Option<Live>) -> Option<&mut Live> {
         *g = Some(Live { pool: Pool::new(w.gpu as u64, w.window as u64, w.pages), cpu: w.cpu as u64, gpu: w.gpu as u64, window: w.window as u64, card: None, ids: HashMap::new() });
     }
     let l = g.as_mut()?;
+    if let Some(c) = l.card.as_mut() {
+        c.settle();
+    }
     if l.card.is_none() {
         if let Some(dev) = gfx::device() {
             match D3dCard::new(dev, gfx::wait_before_next_submits) {
@@ -130,16 +139,10 @@ fn on_gpu_use(u: gfx::GpuUse) {
                 let n = ids.len() as u64;
                 *ids.entry((gpu, len, true)).or_insert(n)
             });
-            c.describing = true;
             for (gpu, len, id) in ranges {
                 l.pool.describe(id, gpu, len, &at, c);
             }
-            c.describing = false;
-            let late = c.take_deferred();
             report(l);
-            if !late.is_empty() {
-                crate::dstorage::on_worker(Box::new(move || send_late(late)));
-            }
         }
     }
 }
@@ -161,20 +164,58 @@ pub fn console_size(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DES
     Some(s)
 }
 
-/// Texture ranges whose bytes came before their description, sent from a stream worker if
-/// their bytes are still all there.
-fn send_late(late: Vec<(u64, u64, u64)>) {
-    let mut g = LIVE.lock().unwrap();
-    let Some(l) = live(&mut g) else { return };
-    let Some(c) = l.card.as_mut() else { return };
-    for (range, gpu, len) in late {
-        if l.pool.complete(gpu, len) {
-            // SAFETY: every block of the range is mapped, so the window holds its bytes.
-            c.send(range, gpu, unsafe { std::slice::from_raw_parts(at(gpu), len as usize) });
+/// A queued send, on a stream worker: its objects made under the pool's lock, its bytes
+/// converted without it, read through mem's own view of the pool's pages (which stays mapped
+/// whatever the game unmaps meanwhile; a range unmapped or sent again is dropped at the finish),
+/// then put on the copy queue under the lock.
+fn convert(range: u64, gpu: u64, len: u64, ticket: u64) {
+    let (mut job, pages): (Job, Vec<u32>) = {
+        let mut g = LIVE.lock().unwrap();
+        let Some(l) = live(&mut g) else { return };
+        if !l.pool.complete(gpu, len) {
+            return;
         }
+        let (Some(pages), Some(c)) = (l.pool.pages_of(gpu, len), l.card.as_mut()) else { return };
+        let Some(j) = c.begin(range, gpu, len, ticket) else { return };
+        (j, pages)
+    };
+    let Some(src) = source(&pages, gpu, len) else {
+        host::stub!("stream: a pool page with no view of mem's (send dropped)");
+        return;
+    };
+    job.fill(&src);
+    let mut g = LIVE.lock().unwrap();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        c.finish(job);
     }
-    report(l);
 }
+
+/// The `len` bytes of a range at GPU address `gpu` over pool pages `pages`, through mem's own
+/// view of the section. The pages are in a row in the section most of the time (the game's
+/// allocator hands out runs): read in place; else gathered.
+fn source(pages: &[u32], gpu: u64, len: u64) -> Option<std::borrow::Cow<'static, [u8]>> {
+    let at = pages.iter().map(|&p| mem::pool_page_number(p).and_then(mem::page_bytes)).collect::<Option<Vec<_>>>()?;
+    let (off, len) = ((gpu % TILE) as usize, len as usize);
+    if at.windows(2).all(|w| w[1] as usize == w[0] as usize + TILE as usize) {
+        // SAFETY: mem's view covers the whole section and stays mapped; the pages are in a row.
+        return Some(unsafe { std::slice::from_raw_parts(at[0].add(off), len) }.into());
+    }
+    Some(gather(&at, off, len).into())
+}
+
+fn gather(at: &[*mut u8], off: usize, len: usize) -> Vec<u8> {
+    GATHERED.hit();
+    let mut v = Vec::with_capacity(len);
+    for (k, p) in at.iter().enumerate() {
+        let lo = if k == 0 { off } else { 0 };
+        let n = (TILE as usize - lo).min(len - v.len());
+        // SAFETY: each pointer is a whole page of mem's view.
+        v.extend_from_slice(unsafe { std::slice::from_raw_parts(p.add(lo), n) });
+    }
+    v
+}
+
+static GATHERED: host::Counter = host::Counter::new("stream: sends whose pages are not in a row in the section (gathered before converting)");
 
 static XG_UNMATCHED: host::Counter = host::Counter::new("xg: copies into an address with no processor-written card texture (written before its view, or another address than the view's)");
 
@@ -316,6 +357,13 @@ mod tests {
         on_gpu_use(gfx::GpuUse::Buffer { va: (gpu + 3 * mem::PAGE + 0x100) as u64, len: data.len() as u64 });
         on_gpu_use(gfx::GpuUse::Buffer { va: (gpu + 3 * mem::PAGE + 0x100) as u64, len: data.len() as u64 });
         assert_eq!(NO_CARD.get(), before + 1);
+        // A worker reads the range through mem's own view of the pages, in a row or gathered.
+        let va = (gpu + 3 * mem::PAGE + 0x100) as u64;
+        let pages = LIVE.lock().unwrap().as_ref().unwrap().pool.pages_of(va, data.len() as u64).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert!(source(&pages, va, data.len() as u64).unwrap()[..] == data[..], "the range through mem's view");
+        let at: Vec<*mut u8> = pages.iter().map(|&p| mem::page_bytes(mem::pool_page_number(p).unwrap()).unwrap()).collect();
+        assert!(gather(&at, 0x100, data.len()) == data, "and gathered page by page");
         // Leaving the GPU window turns the two graphics pages back into system pages.
         mem::unmap_pages(gpu + 3 * mem::PAGE, 2);
         let g = LIVE.lock().unwrap();
