@@ -733,10 +733,17 @@ unsafe impl Sync for Bounded {}
 impl Bounded {
     /// The bounded form of `cs`'s engine program, if lane D made one.
     pub(crate) fn of(cs: &[u8]) -> Option<Arc<Bounded>> {
-        let key = shader::overrides::digest(cs)?;
+        Self::from_key(&shader::overrides::digest(cs)?)
+    }
+    /// The bounded form named `key` in the engine cache.
+    pub(crate) fn from_key(key: &str) -> Option<Arc<Bounded>> {
+        Self::files(key, ".tc")
+    }
+    /// `key`'s program with `form` (".tc": bounded; "": the plain one, for comparison).
+    pub(crate) fn files(key: &str, form: &str) -> Option<Arc<Bounded>> {
         let d = dir().join("dxil");
-        let dxil = std::fs::read(d.join(format!("{key}.tc.dxil"))).ok()?;
-        let bind = parse(&std::fs::read_to_string(d.join(format!("{key}.tc.bind"))).ok()?).ok()?;
+        let dxil = std::fs::read(d.join(format!("{key}{form}.dxil"))).ok()?;
+        let bind = parse(&std::fs::read_to_string(d.join(format!("{key}{form}.bind"))).ok()?).ok()?;
         Some(Arc::new(Bounded { dxil: dxil.into(), bind, made: OnceLock::new(), queued: Default::default() }))
     }
     /// Its pipeline, root and layout (None: refused, or not made yet: queued at the first ask).
@@ -755,6 +762,10 @@ impl Bounded {
             return None;
         }
         self.make()
+    }
+    #[cfg(test)]
+    pub(crate) fn made_now(&self) -> bool {
+        self.make().is_some()
     }
     fn make(&self) -> Option<&(ID3D12PipelineState, ID3D12RootSignature, Arc<Layout>)> {
         self.made.get_or_init(|| {

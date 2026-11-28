@@ -1943,3 +1943,33 @@ fn the_worlds_calls_run_through_our_tables_on_warp() {
         assert_eq!(debug_errors(), errors_before, "no debug-layer errors");
     }
 }
+
+/// Lane D's bounded (.tc) compute forms from an engine cache, made on WARP with the root
+/// signature gfx builds from their binding (Other(271) user data). Run alone, at a cache:
+///   $env:VICTORY_ENGINE_CACHE = "<run>\native-cache-x14"; cargo test -p gfx --offline bounded_forms -- --ignored
+#[test]
+#[ignore]
+fn bounded_forms_from_the_engine_cache_make_pipelines_on_warp() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let keys: Vec<String> = std::fs::read_dir(engine::dir().join("dxil")).expect("an engine cache (VICTORY_ENGINE_CACHE)")
+        .filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".tc.bind").map(str::to_string))
+        .take(64)
+        .collect();
+    assert!(!keys.is_empty(), "the cache has bounded forms");
+    // WARP's waves are 4 lanes: a program that asks for 32 (as on the card) is refused in either
+    // form; each bounded form is made exactly where its plain form is.
+    let (mut made, mut both_refused) = (0, 0);
+    for k in &keys {
+        let plain = engine::Bounded::files(k, "").expect("its plain form").made_now();
+        let bounded = engine::Bounded::from_key(k).expect("its bounded form").made_now();
+        assert_eq!(bounded, plain, "{k}: the bounded form made where the plain one is");
+        if bounded { made += 1 } else { both_refused += 1 }
+    }
+    println!("bounded forms made on WARP: {made} of {}; {both_refused} refused in both forms (wave size)", keys.len());
+    assert!(made > 0);
+}
