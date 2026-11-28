@@ -176,8 +176,25 @@ fn format_bytes(f: u32) -> Option<u32> {
 /// The game pipeline's own state: the work list rows of its missing programs.
 pub(crate) struct Lacks(pub Vec<usize>);
 
+/// A graphics pipeline ready to make: the final stream (the engine's or the lifter's programs, the
+/// PC's values, the rect geometry program), what it points at, and the engine's layouts.
+pub(crate) struct Prepared<'a> {
+    pub n: u64,
+    pub stream: Vec<u8>,
+    pub keep: Vec<std::sync::Arc<[u8]>>,
+    all: Vec<(&'static str, [u8; 16], usize, &'a [u8])>,
+    pub engine: Option<(ID3D12RootSignature, std::sync::Arc<crate::engine::Layout>)>,
+    fade: Option<crate::engine::FadePlan>,
+}
+
 /// Slot 86's work: the real pipeline, or (skip mode) the rows of the programs it lacks.
 pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::c_void, root_key: u64) -> Result<ID3D12PipelineState, Lacks> {
+    let p = prepare(dev, stream, real_root, root_key)?;
+    create(dev, p)
+}
+
+/// The game's stream made ready for the PC (lane B's prebuild makes it with pipelib the same way).
+pub(crate) fn prepare<'a>(dev: &ID3D12Device, stream: &'a [u8], real_root: *mut std::ffi::c_void, root_key: u64) -> Result<Prepared<'a>, Lacks> {
     let n = PIPELINES.hit();
     LAST.set(n);
     describe(n, stream, root_key);
@@ -293,6 +310,12 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
             return Err(record(n, &all, Some(why)));
         }
     }
+    Ok(Prepared { n, stream: s, keep, all, engine, fade })
+}
+
+/// A prepared pipeline made: from the warm-up, the library, or the driver (then stored).
+pub(crate) fn create(dev: &ID3D12Device, p: Prepared) -> Result<ID3D12PipelineState, Lacks> {
+    let Prepared { n, stream: mut s, keep, all, engine, fade } = p;
     let dev2: ID3D12Device2 = dev.cast().unwrap_or_else(|_| host::stop!("gfx: the device has no pipeline streams (ID3D12Device2)"));
     // From the warm-up, the pipeline library, or made (and stored).
     match crate::errors_expected(|| crate::pipelib::graphics(&mut s, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })) {
