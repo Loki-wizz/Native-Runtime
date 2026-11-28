@@ -655,7 +655,10 @@ impl D3dCard {
         // view across homes" stop, X-416).
         // ponytail: an eighth of 8 GiB (1 GiB); a game buffer larger than that across a boundary
         // still stops; widen the overlap if one shows.
-        let mut part = (size.min(1u64 << (bits - 1)).min(8 << 30) / tile).max(1) * tile;
+        // 4 GiB, not 8: the card's limit is the view's first BYTE in 32 bits, whatever the element
+        // (gate4x: a structured view, stride 16, first element 293,625,856 = byte 4.7 GiB of an
+        // 8 GiB part: error 31, 279 times, then the device was removed).
+        let mut part = (size.min(1u64 << (bits - 1)).min(4 << 30) / tile).max(1) * tile;
         let spans = |part: u64| -> Vec<(u64, u64)> {
             if size <= part {
                 return vec![(0, size)];
