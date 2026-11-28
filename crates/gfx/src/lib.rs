@@ -3789,8 +3789,15 @@ unsafe extern "system" fn list_graphics_constants(this: *mut c_void, i: u32, n: 
 }
 // exe: X-462
 /// List slot 70: OMSetDepthBounds(min, max) (ID3D12GraphicsCommandList1).
+static INVERTED_BOUNDS: host::Counter = host::Counter::new("gfx: depth bounds with min above max (the console passes no pixel; sent as the zero-width range at max)");
+// exe: X-649 (the console writes the pair raw; the PC needs 0 <= min <= max <= 1)
 unsafe extern "system" fn list_depth_bounds(this: *mut c_void, min: f32, max: f32) {
     let _ours = crate::ours();
+    let (mut min, max) = (min.clamp(0.0, 1.0), max.clamp(0.0, 1.0));
+    if min > max {
+        INVERTED_BOUNDS.hit();
+        min = max;
+    }
     match unsafe { typed::<List>(this) }.cast::<ID3D12GraphicsCommandList1>() {
         Ok(l) => unsafe { l.OMSetDepthBounds(min, max) },
         Err(_) => host::stop!("gfx: depth bounds on a list without ID3D12GraphicsCommandList1"),
