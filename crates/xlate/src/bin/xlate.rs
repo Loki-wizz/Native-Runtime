@@ -37,6 +37,15 @@ fn hex(b: &[u8]) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // `xlate list <container.dxbc>`: the container's console code in the engine's own decoder (SP3
+    // text, per hardware stage), for comparing with the store program's (`shader-tool dis`).
+    if args.get(1).map(String::as_str) == Some("list") && args.len() == 3 {
+        if let Err(e) = list(&args[2]) {
+            eprintln!("xlate: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let r = match args.get(1).map(String::as_str) {
         Some("build") if args.len() >= 5 && args[3] == "--out" => {
             let num = |flag: &str, default: u32| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|t| t.parse().ok()).unwrap_or(default);
@@ -67,6 +76,28 @@ fn main() {
         }
         Ok(_) => {}
     }
+}
+
+fn list(path: &str) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    // A store program (native cache programs\<key>.prog): its code in the same decoder, wave32.
+    if path.ends_with(".prog") {
+        let p = shader::store::Program::from_bytes(&bytes)?;
+        println!("store program, stage slot {} ({} bytes), listed as wave32", p.stage, p.code.len());
+        for i in xlate::gfx10::decode(&p.code).map_err(|e| e.to_string())? {
+            println!("  {:6x}  {}", i.offset, i.text(false));
+        }
+        return Ok(());
+    }
+    let c = xlate::Container::parse(&bytes).map_err(|e| e.to_string())?;
+    let part = c.part(xlate::FourCC::DXIL).or(c.part(xlate::FourCC::ACCC)).ok_or("no DXIL part")?;
+    for p in xlate::native_programs(part.data).map_err(|e| e.to_string())? {
+        println!("stage {:?} wave64 {} vgprs {} ({} bytes)", p.stage, p.wave64, p.vgprs, p.code.len());
+        for i in xlate::gfx10::decode(&p.code).map_err(|e| e.to_string())? {
+            println!("  {:6x}  {}", i.offset, i.text(p.wave64));
+        }
+    }
+    Ok(())
 }
 
 /// Every distinct container: (where it came from, its name where the archive gives one, its bytes).
