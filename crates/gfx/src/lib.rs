@@ -172,31 +172,70 @@ fn step<T>(what: &str, f: impl FnOnce() -> windows::core::Result<T>) -> windows:
 }
 
 /// A device removal in a diag build: every list the card had not finished, by name, with how
-/// far it got and the operations around that point (D3D12_AUTO_BREADCRUMB_OP numbers).
+/// far it got and every operation it holds (D3D12_AUTO_BREADCRUMB_OP numbers), the first not
+/// finished marked `>`, each with the marker string recorded at it (a draw's pipeline name).
 fn removal_report() {
-    let Some(d) = device().and_then(|d| d.cast::<ID3D12DeviceRemovedExtendedData>().ok()) else { return };
+    let Some(dev) = device() else { return };
+    let name = |p: windows::core::PCWSTR| if p.is_null() { String::new() } else { unsafe { p.to_string() }.unwrap_or_default() };
     unsafe {
-        if let Ok(out) = d.GetAutoBreadcrumbsOutput() {
-            let mut n = out.pHeadAutoBreadcrumbNode;
+        if let Ok(out) = dev.cast::<ID3D12DeviceRemovedExtendedData1>().and_then(|d| d.GetAutoBreadcrumbsOutput1()) {
+            let (mut n, mut done) = (out.pHeadAutoBreadcrumbNode, Vec::new());
             while !n.is_null() {
                 let node = &*n;
                 let (count, last) = (node.BreadcrumbCount as usize, if node.pLastBreadcrumbValue.is_null() { 0 } else { *node.pLastBreadcrumbValue as usize });
-                if last < count && !node.pCommandHistory.is_null() {
-                    let ops = std::slice::from_raw_parts(node.pCommandHistory, count);
-                    let name = |p: windows::core::PCWSTR| if p.is_null() { String::new() } else { p.to_string().unwrap_or_default() };
-                    let near: Vec<i32> = ops[last.saturating_sub(4)..(last + 3).min(count)].iter().map(|o| o.0).collect();
-                    host::log!("gfx: removed while list '{}' on queue '{}' had finished {last} of {count} operations; operations {}.. are {near:?}", name(node.pCommandListDebugNameW), name(node.pCommandQueueDebugNameW), last.saturating_sub(4));
+                if last >= count || node.pCommandHistory.is_null() {
+                    done.push(format!("{} on {} ({count})", name(node.pCommandListDebugNameW), name(node.pCommandQueueDebugNameW)));
+                    n = node.pNext;
+                    continue;
+                }
+                let ops = std::slice::from_raw_parts(node.pCommandHistory, count);
+                let ctx: Vec<(usize, String)> = if node.pBreadcrumbContexts.is_null() { Vec::new() } else {
+                    std::slice::from_raw_parts(node.pBreadcrumbContexts, node.BreadcrumbContextsCount as usize).iter().map(|c| (c.BreadcrumbIndex as usize, name(c.pContextString))).collect()
+                };
+                host::log!("gfx: removed while list '{}' on queue '{}' had finished {last} of {count} operations:", name(node.pCommandListDebugNameW), name(node.pCommandQueueDebugNameW));
+                let mut line = String::new();
+                for (i, o) in ops.iter().enumerate() {
+                    line += &format!("{}{}", if i == last { ">" } else { "" }, o.0);
+                    for (_, c) in ctx.iter().filter(|c| c.0 == i) {
+                        line += &format!("[{c}]");
+                    }
+                    line += " ";
+                    if line.len() > 160 || i + 1 == count {
+                        host::log!("gfx:   {line}");
+                        line.clear();
+                    }
                 }
                 n = node.pNext;
             }
+            host::log!("gfx: finished in the card's record, in its order: {done:?}");
         }
-        if let Ok(pf) = d.GetPageFaultAllocationOutput() {
+        let d = dev.cast::<ID3D12DeviceRemovedExtendedData>();
+        if let Ok(pf) = d.and_then(|d| d.GetPageFaultAllocationOutput()) {
             host::log!("gfx: removal page fault at card address {:#x}", pf.PageFaultVA);
         }
     }
 }
 
+/// At a stall (host's reporter): each queue's own fence, signalled against done, what it would
+/// wait on next, and the present fence.
+fn stall_report() {
+    for &q in QUEUES.lock().unwrap().iter() {
+        let p = pre(q as *mut c_void);
+        let done = p.fence.get().map(|f| unsafe { f.GetCompletedValue() });
+        let waits: Vec<String> = p.waits.lock().unwrap().iter().map(|(f, v)| format!("{:p} for {v} (done {})", f.as_raw(), unsafe { f.GetCompletedValue() })).collect();
+        host::log!("STALL gfx: {}: signalled {}, done {done:?}, held work {}, waits next {waits:?}", object_name(real_of(q as *mut c_void)), p.signalled.load(Relaxed), queued_work(q as *mut c_void));
+    }
+    if let Ok(g) = present::PRESENTER.try_lock() {
+        if let Some(pr) = g.as_ref() {
+            host::log!("STALL gfx: presents signalled {}, done {}", pr.next, unsafe { pr.fence.GetCompletedValue() });
+        }
+    } else {
+        host::log!("STALL gfx: the presenter's lock is held (a present is waiting)");
+    }
+}
+
 fn make_device() -> windows::core::Result<ID3D12Device> {
+    let _ = host::STALL_HOOK.set(stall_report);
     unsafe {
         // Diag builds and tests: the debug layer, its messages into our log (PLAN 16 A).
         // `VICTORY_DEBUG_LAYER=0` leaves it off (for isolating a failure).
@@ -207,6 +246,9 @@ fn make_device() -> windows::core::Result<ID3D12Device> {
                 if let Some(s) = dred {
                     s.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                     s.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                    if let Ok(s1) = s.cast::<ID3D12DeviceRemovedExtendedDataSettings1>() {
+                        s1.SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                    }
                 }
             }
             let mut debug: Option<ID3D12Debug> = None;
@@ -910,6 +952,29 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 pub(crate) fn name_object(o: &ID3D12Object, name: &str) {
     let w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     let _ = unsafe { o.SetName(PCWSTR(w.as_ptr())) };
+    OBJECT_NAMES.lock().unwrap().get_or_insert_with(Default::default).insert(o.as_raw() as usize, name.to_string());
+}
+
+/// Names we gave card objects, by real pointer (`name_object`).
+static OBJECT_NAMES: Mutex<Option<std::collections::HashMap<usize, String>>> = Mutex::new(None);
+
+/// The name we gave a real card object, or its pointer.
+fn object_name(real: *mut c_void) -> String {
+    OBJECT_NAMES.lock().unwrap().as_ref().and_then(|m| m.get(&(real as usize)).cloned()).unwrap_or_else(|| format!("{real:p}"))
+}
+
+static EXECUTED_NOT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static EXECUTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Diag `VICTORY_SUBMITS_UPTO` (u32::MAX when unset).
+fn submits_upto() -> u32 {
+    static UPTO: OnceLock<u32> = OnceLock::new();
+    *UPTO.get_or_init(|| if cfg!(debug_assertions) { std::env::var("VICTORY_SUBMITS_UPTO").ok().and_then(|v| v.parse().ok()).unwrap_or(u32::MAX) } else { u32::MAX })
+}
+
+/// Whether submissions are being left out now (the present's copy is left out with them).
+pub(crate) fn lists_left_out() -> bool {
+    EXECUTED.load(Relaxed) > submits_upto()
 }
 
 /// The first `n` calls of a kind, logged (diagnosis of the card's first frames).
@@ -2819,13 +2884,27 @@ fn submit(this: usize, game: &[usize]) {
         // later lists meanwhile go with this value; a block is reused after it, not theirs (a ring
         // wrap inside that window would be early; mem owning chunks per submit is the fix).
         mem::ring_flush(fence, q.signalled.load(Relaxed) + 1);
+        // The first submissions in full (the card's stop after frame one): lists, waits, signal.
+        static SUBMITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if first(&SUBMITS, 48) {
+            let waits: Vec<String> = q.waits.lock().unwrap().iter().map(|(f, v)| format!("{:p} for {v} (done {})", f.as_raw(), f.GetCompletedValue())).collect();
+            let names: Vec<String> = real.iter().map(|&l| object_name(l)).collect();
+            host::log!("gfx: submit on {} (signal {}, done {}): lists {names:?}, waits {waits:?}", object_name(real_of(this)), q.signalled.load(Relaxed) + 1, fence.GetCompletedValue());
+        }
         for (f, value) in std::mem::take(&mut *q.waits.lock().unwrap()) {
             let hr = (v.Wait)(r, f.as_raw(), value);
             if hr.is_err() {
                 host::log!("gfx: a queue wait before submit failed {hr:?}");
             }
         }
-        (v.ExecuteCommandLists)(r, real.len() as u32, real.as_ptr());
+        // Diag: `VICTORY_SUBMITS_UPTO=<n>` executes the lists of the first n submissions only (the
+        // signals still follow): a card hang bisected by submission.
+        let upto = submits_upto();
+        if EXECUTED.fetch_add(1, Relaxed) < upto {
+            (v.ExecuteCommandLists)(r, real.len() as u32, real.as_ptr());
+        } else if first(&EXECUTED_NOT, 8) {
+            host::log!("gfx: a submission's lists left out (VICTORY_SUBMITS_UPTO={upto})");
+        }
         let value = q.signalled.load(Relaxed) + 1;
         if let Some(st) = stamps.as_mut() {
             st.submitted(value);
@@ -3172,6 +3251,24 @@ fn cursor_moved(list: *const u8) -> Option<(u64, u64)> {
 }
 /// Diag builds: a marker before each draw and dispatch naming its pipeline and root signature
 /// (the game sets no markers; capture tools and the debug layer then name them).
+/// Diag: the first draws and dispatches the card runs, logged; `VICTORY_DRAWS_FROM=<n>` leaves
+/// out every draw and dispatch of pipeline numbers n and above (a card hang bisected by pipeline).
+/// True: leave this one out.
+pub(crate) fn first_draws(list: *mut c_void, what: std::fmt::Arguments) -> bool {
+    if !cfg!(debug_assertions) {
+        return false;
+    }
+    let pipeline = pre(list).pipeline.load(Relaxed);
+    let n = if pipeline.is_null() { 0 } else { pre(pipeline).number.load(Relaxed) };
+    static FROM: OnceLock<u64> = OnceLock::new();
+    let from = *FROM.get_or_init(|| std::env::var("VICTORY_DRAWS_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(u64::MAX));
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if first(&N, 24) {
+        host::log!("gfx: {what} with game pipeline {n} on {}{}", object_name(real_of(list)), if n >= from { " (left out: VICTORY_DRAWS_FROM)" } else { "" });
+    }
+    n >= from
+}
+
 fn label(list: *mut c_void, compute: bool) {
     if !cfg!(debug_assertions) {
         return;
@@ -3269,6 +3366,9 @@ unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, f
     if let Some(l) = lacking(this) {
         return programs::skipped(l, false);
     }
+    if first_draws(this, format_args!("draw of {verts} vertices x {insts}")) {
+        return;
+    }
     draw_constants(this, first, first);
     label(this, false);
     unsafe {
@@ -3282,6 +3382,9 @@ unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: 
     if let Some(l) = lacking(this) {
         return programs::skipped(l, false);
     }
+    if first_draws(this, format_args!("indexed draw of {idx} x {insts}")) {
+        return;
+    }
     draw_constants(this, base as u32, 0);
     label(this, false);
     unsafe {
@@ -3294,6 +3397,9 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
     cursor_unmoved(this);
     if let Some(l) = lacking(this) {
         return programs::skipped(l, true);
+    }
+    if first_draws(this, format_args!("dispatch {x}x{y}x{z}")) {
+        return;
     }
     label(this, true);
     unsafe {

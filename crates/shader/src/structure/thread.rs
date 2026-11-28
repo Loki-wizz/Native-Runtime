@@ -196,6 +196,12 @@ pub struct Graph {
     /// `s_add_u32 s, s[mask], -1`, a compare other than with 0): the input is the wave's whole
     /// mask (WaveActiveBallot of the thread's bit), not the thread's bit.
     pub mask_data: std::collections::BTreeSet<(usize, u32)>,
+    /// `inactive_until` searches cut at their step cap while building this graph.
+    pub skip_searches_cut: u32,
+}
+
+thread_local! {
+    static CUT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 pub type Refuse = (&'static str, u32);
@@ -510,8 +516,13 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
     }
     // Each wave test's register comes from the nearest writers back from the test.
     let mut wave_votes = std::collections::BTreeSet::new();
-    for node in &nodes {
-        let Exit::Wave { cond, .. } = &node.exit else { continue };
+    // One search per (test, register), however many copies of the test the graph holds.
+    let tests: std::collections::BTreeSet<(usize, u32)> = nodes.iter().filter_map(|node| match &node.exit {
+        Exit::Wave { cond, .. } => Some((cond.at, cond.reg)),
+        _ => None,
+    }).collect();
+    for &(at, reg) in &tests {
+        let cond = Cond { reg, at };
         let mut seen = std::collections::HashSet::new();
         let mut work = vec![cond.at];
         while let Some(k) = work.pop() {
@@ -525,7 +536,7 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
             }
         }
     }
-    Ok(Graph { nodes, lane_scc, wave_scc, wave_any_at, wave_votes, mask_data })
+    Ok(Graph { nodes, lane_scc, wave_scc, wave_any_at, wave_votes, mask_data, skip_searches_cut: CUT.with(|c| c.replace(0)) })
 }
 
 enum IExit {
@@ -911,7 +922,11 @@ fn inactive_until(code: &[Inst], index: &HashMap<u32, usize>, start: usize, goal
             continue;
         }
         steps += 1;
-        if steps > 4000 || st.act != Act::Off {
+        if steps > 4000 {
+            CUT.with(|c| c.set(c.get() + 1));
+            return false;
+        }
+        if st.act != Act::Off {
             return false;
         }
         if !seen.insert(k) {

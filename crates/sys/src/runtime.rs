@@ -103,6 +103,7 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
     use crate::asyncs as a;
     use crate::tasks as t;
     use crate::saves as g;
+    use crate::store as s;
     use crate::user as u;
     match iface {
         // The task queue (exe: forwarders read, A-05).
@@ -167,6 +168,30 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
             (4, sandbox_id as *const () as usize),
             (5, app_device_id as *const () as usize),
         ]),
+        // XStore (exe: SYSTEM-SLOTS.md; the GDK's XStore.h order): an offline store. The slots
+        // whose shapes the samples do not settle wait for request B-11.
+        "b09d803c-2414-4a05-82c6-66dfdc9e9a44" | "0dd112ac-7c24-448c-b92b-3960fb5bd30c" => v.extend([
+            (3, s::create_context as *const () as usize),
+            (4, s::close_context as *const () as usize),
+            (5, s::query_products_async as *const () as usize),
+            (6, s::query_products_result as *const () as usize),
+            (9, s::query_products_async as *const () as usize),
+            (10, s::query_products_result as *const () as usize),
+            (15, s::enumerate_products as *const () as usize),
+            (16, s::has_more_pages as *const () as usize),
+            (17, s::next_page_async as *const () as usize),
+            (18, s::query_products_result as *const () as usize),
+            (19, s::close_handle as *const () as usize),
+            (20, s::license_for_package_async as *const () as usize),
+            (21, s::license_for_package_result as *const () as usize),
+            (22, s::license_valid as *const () as usize),
+            (23, s::close_handle as *const () as usize),
+            (28, s::game_license_async as *const () as usize),
+            (29, s::game_license_result as *const () as usize),
+            (55, s::updates_async as *const () as usize),
+            (56, s::updates_count as *const () as usize),
+            (57, s::updates_result as *const () as usize),
+        ]),
         // XGameSave (exe: X-590..X-593, the public header's order).
         "1bfff3af-f14a-40a3-8e35-9ada906593f9" | "704c3f58-e629-4cc2-b197-30511b996fe2" => v.extend([
             (4, g::initialize_async as *const () as usize),
@@ -213,6 +238,8 @@ fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
     v
 }
 
+// Every caller goes on when this fails (ANSWERS.tsv, XSpeechSynthesizer slots 9, 15 and 16:
+// the HRESULT is checked and the failure path continues; X-486).
 static NO_SPEECH: host::Counter = host::Counter::new("sys: text-to-speech asked (answered: not implemented; the game goes on without narration)");
 unsafe extern "system" fn no_speech(_this: usize) -> i32 {
     if NO_SPEECH.hit() == 1 {
@@ -222,7 +249,10 @@ unsafe extern "system" fn no_speech(_this: usize) -> i32 {
 }
 
 /// Not a packaged process: the game's content is its folder (G:), with no package store to
-/// ask for chunks or languages.
+/// ask for chunks or languages. The game takes false at two places and goes on (ANSWERS.tsv,
+/// XPackage slot 4). At one, it skips the package id and an install-progress monitor: nothing
+/// installs here. At the other, it skips the chunk-selector walk that picks its region and
+/// language flags, and keeps the build's defaults.
 static PACKAGED: host::Counter = host::Counter::new("sys: XPackage asked whether packaged (answered: no)");
 unsafe extern "system" fn is_packaged(_this: usize) -> bool {
     if PACKAGED.hit() == 1 {
@@ -283,10 +313,12 @@ pub(crate) unsafe extern "system" fn query_api(provider: *const u8, iface: *cons
         host::log!("sys: xgameruntime QueryApiImpl {} {}: {} of its methods written, the rest stop", key.0, key.1, n);
         let what = format!("xgameruntime {}", key.1);
         let known = written(&key.0, &key.1);
-        let table: Vec<usize> = (0..SLOTS).map(|i| match known.iter().find(|(s, _)| *s == i) {
+        let mut table: Vec<usize> = (0..SLOTS).map(|i| match known.iter().find(|(s, _)| *s == i) {
             Some(&(_, f)) => f,
             None => host::unwritten(&what, &format!("slot {i} (+{:#x})", 8 * i)) as usize,
         }).collect();
+        // The listener's table name is the interface the object answers (lane X's key).
+        host::listen_table(&key.1, &mut table);
         let own: &'static [u8; 16] = Box::leak(Box::new(*(iface as *const [u8; 16])));
         Box::leak(Box::new([guarded_table(&table), own as *const _ as usize])) as *const _ as usize
     });
@@ -409,14 +441,18 @@ pub(crate) unsafe extern "system" fn hdr_mode(_this: usize, preference: u32, inf
 /// XGameGetXboxTitleId(out): the title id from the game's own MicrosoftGame.config in its
 /// folder, where a PC GDK title's runtime reads it.
 static TITLE: host::Counter = host::Counter::new("sys: title id asked (answered from MicrosoftGame.config)");
-pub(crate) unsafe extern "system" fn title_id(_this: usize, out: *mut u32) -> i32 {
+/// The title id from the game folder's MicrosoftGame.config (read once).
+pub(crate) fn title() -> Option<u32> {
     static ID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    let id = *ID.get_or_init(|| {
+    *ID.get_or_init(|| {
         let dir = host::paths::game_dir();
         let text = std::fs::read_dir(&dir).ok()?.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case("MicrosoftGame.config")).and_then(|e| std::fs::read_to_string(e.path()).ok())?;
         title_in(&text)
-    });
-    let Some(id) = id else {
+    })
+}
+
+pub(crate) unsafe extern "system" fn title_id(_this: usize, out: *mut u32) -> i32 {
+    let Some(id) = title() else {
         host::log!("sys: XGameGetXboxTitleId: no <TitleId> in the game folder's MicrosoftGame.config");
         host::stop!("sys: the title id is not in MicrosoftGame.config");
     };

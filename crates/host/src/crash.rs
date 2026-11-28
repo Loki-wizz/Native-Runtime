@@ -89,12 +89,19 @@ unsafe extern "system" fn stall_watch(_: *mut c_void) -> u32 {
         let mut more = Thread32First(snap, &mut e);
         while more != 0 {
             if e.pid == current_pid() && e.tid != me {
-                // Suspend only for the register read: nothing of ours is called while it is held.
+                // Held suspended for the register read and the walk (its stack must not move under
+                // the unwinder: walking a running thread faulted in ntdll); the walk allocates
+                // nothing, so a lock the thread holds is never needed while it is held.
                 let h = OpenThread(0x1a, 0, e.tid); // suspend/resume, get context, query
                 let mut ctx = Context([0; 1232]);
                 wr(ctx.0.as_mut_ptr() as usize + 0x30, 0x10_000bu32); // CONTEXT_FULL
+                let mut frames = [0usize; 16];
+                let mut k = 0;
                 let ok = h != 0 && SuspendThread(h) != u32::MAX && {
                     let ok = GetThreadContext(h, &mut ctx) != 0;
+                    if ok {
+                        k = walk_into(&mut ctx, &mut frames);
+                    }
                     ResumeThread(h);
                     ok
                 };
@@ -102,15 +109,21 @@ unsafe extern "system" fn stall_watch(_: *mut c_void) -> u32 {
                     close(h);
                 }
                 if ok {
-                    log!("  thread {}: {}", e.tid, walk(&mut ctx, 12).into_iter().map(place).collect::<Vec<_>>().join(" <- "));
+                    log!("  thread {}: {}", e.tid, frames[..k].iter().map(|&a| place(a)).collect::<Vec<_>>().join(" <- "));
                 }
             }
             more = Thread32Next(snap, &mut e);
         }
         close(snap);
+        if let Some(f) = STALL_HOOK.get() {
+            f();
+        }
         crate::stop_counts();
     }
 }
+
+/// Called by the stall reporter after the stacks (a crate's own state at the stall: gfx's queues).
+pub static STALL_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
 static REQUEST: AtomicUsize = AtomicUsize::new(0);
 static CLAIMED: AtomicBool = AtomicBool::new(false);
@@ -156,6 +169,9 @@ unsafe extern "system" fn unhandled(p: *const Pointers) -> i32 {
 unsafe extern "system" fn first_chance(p: *const Pointers) -> i32 {
     let code: u32 = rd((*p).record as usize);
     let at: usize = rd((*p).record as usize + 0x10);
+    if let Some(r) = crate::listen::on_exception(code, at, (*p).context as usize) {
+        return r;
+    }
     let ours = at.wrapping_sub(OUR_IMAGE.load(Ordering::Relaxed)) < OUR_SIZE.load(Ordering::Relaxed);
     let fault = matches!(code, 0xc000_0005 | 0xc000_001d | 0xc000_0094 | 0xc000_0096 | 0xc000_0006);
     if code == 0xc000_00fd || (ours && fault) {
@@ -227,11 +243,22 @@ fn symbol(addr: usize) -> Option<String> {
             if h == 0 {
                 return None;
             }
-            let init = GetProcAddress(h, b"SymInitializeW\0".as_ptr());
-            if init == 0 {
+            let (init, opts, load) = (GetProcAddress(h, b"SymInitializeW\0".as_ptr()), GetProcAddress(h, b"SymSetOptions\0".as_ptr()), GetProcAddress(h, b"SymLoadModuleExW\0".as_ptr()));
+            if init == 0 || opts == 0 || load == 0 {
                 return None;
             }
-            std::mem::transmute::<usize, Init>(init)(GetCurrentProcess(), std::ptr::null(), 1);
+            // Our image by its own path (the program's .pdb sits beside it): the module walk at
+            // initialisation did not hand it to dbghelp, so every lookup in it failed (error 487).
+            let me = OUR_IMAGE.load(Ordering::Relaxed);
+            let mut path = [0u16; 261];
+            let n = GetModuleFileNameW(me, path.as_mut_ptr(), 260) as usize;
+            let dir = path[..n].iter().rposition(|&c| c == b'\\' as u16).unwrap_or(0);
+            let mut search: Vec<u16> = path[..dir].to_vec();
+            search.push(0);
+            std::mem::transmute::<usize, unsafe extern "system" fn(u32) -> u32>(opts)(0x2 | 0x4 | 0x200); // undecorated, deferred, no dialogs
+            std::mem::transmute::<usize, Init>(init)(GetCurrentProcess(), search.as_ptr(), 0);
+            type Load = unsafe extern "system" fn(isize, isize, *const u16, *const u16, u64, u32, usize, u32) -> u64;
+            std::mem::transmute::<usize, Load>(load)(GetCurrentProcess(), 0, path.as_ptr(), std::ptr::null(), me as u64, OUR_SIZE.load(Ordering::Relaxed) as u32, 0, 0);
             READY.store(h, Ordering::Relaxed);
         }
         let f = GetProcAddress(h, b"SymFromAddrW\0".as_ptr());
@@ -261,6 +288,9 @@ unsafe extern "system" fn reporter(_: *mut c_void) -> u32 {
     let mut ctx = CONTEXT;
     let how = if WHY.load(Ordering::Relaxed) == 1 { "first chance" } else { "nobody handled it" };
     log!("CRASH {} ({code:#010x}) at {} on thread {} ({how})", code_name(code), place(at), WHO.load(Ordering::Relaxed));
+    if let Some(l) = crate::listen::label_at(at) {
+        log!("  the game rejected our answer: {l}");
+    }
     if code == 0xc000_0005 && n >= 2 {
         let kind = match rd::<usize>(rec + 0x20) { 0 => "read", 1 => "write", 8 => "execute", _ => "touch" };
         log!("  {kind} of {:#x}", rd::<usize>(rec + 0x28));
@@ -277,16 +307,45 @@ unsafe extern "system" fn reporter(_: *mut c_void) -> u32 {
     crate::exit(code)
 }
 
+/// A short stack from a CONTEXT at `ctx` (left unchanged), as places.
+pub(crate) fn stack_at(ctx: usize, n: usize) -> String {
+    let mut c = unsafe { *(ctx as *const Context) };
+    walk(&mut c, n).into_iter().map(place).collect::<Vec<_>>().join(" <- ")
+}
+
 /// Up to `n` frames, unwound through every registered table from `ctx`.
 fn walk(ctx: &mut Context, n: usize) -> Vec<usize> {
+    let mut out = [0usize; 32];
+    let k = walk_into(ctx, &mut out[..n.min(32)]);
+    out[..k].to_vec()
+}
+
+/// The stack region `rsp` is in: (its allocation, readable and committed).
+fn stack_of(rsp: u64) -> Option<usize> {
+    let mut m: MemInfo = unsafe { std::mem::zeroed() };
+    if unsafe { VirtualQuery(rsp as usize, &mut m, std::mem::size_of::<MemInfo>()) } == 0 {
+        return None;
+    }
+    (m.state == 0x1000 && m.protect & 0x66 != 0 && m.protect & 0x100 == 0).then_some(m.alloc_base)
+}
+
+/// [`walk`] into `out` with no allocation (a thread held suspended may own the heap's lock),
+/// stopping where the stack pointer leaves the first frame's stack.
+fn walk_into(ctx: &mut Context, out: &mut [usize]) -> usize {
     let c = ctx.0.as_mut_ptr() as usize;
-    let mut out = Vec::new();
-    for _ in 0..n {
+    let home = stack_of(rd::<u64>(c + RSP));
+    let mut k = 0;
+    while k < out.len() {
         let rip = rd::<u64>(c + RIP);
         if rip == 0 {
             break;
         }
-        out.push(rip as usize);
+        out[k] = rip as usize;
+        k += 1;
+        let rsp = rd::<u64>(c + RSP);
+        if home.is_none() || rsp % 8 != 0 || stack_of(rsp) != home || stack_of(rsp + 64) != home {
+            break;
+        }
         let mut base = 0u64;
         let f = unsafe { RtlLookupFunctionEntry(rip, &mut base, 0) };
         if f == 0 {
@@ -298,7 +357,7 @@ fn walk(ctx: &mut Context, n: usize) -> Vec<usize> {
             unsafe { RtlVirtualUnwind(0, base, rip, f, ctx, &mut data, &mut frame, 0) };
         }
     }
-    out
+    k
 }
 
 /// This thread's callers outside our own program, unwound through every registered table:
@@ -314,7 +373,43 @@ pub(crate) fn callers(n: usize) -> String {
 mod tests {
     #[test]
     fn places_name_our_own_code_by_module() {
+        let me = unsafe { super::GetModuleHandleW(std::ptr::null()) };
+        super::OUR_IMAGE.store(me, std::sync::atomic::Ordering::Relaxed);
+        super::OUR_SIZE.store(super::rd::<u32>(me + super::rd::<u32>(me + 0x3c) as usize + 24 + 56) as usize, std::sync::atomic::Ordering::Relaxed);
         let p = super::place(super::place as *const () as usize);
         assert!(p.contains(".exe+0x"), "{p}");
+        assert!(p.contains("place"), "our own code is named by symbol: {p}");
+    }
+
+    #[test]
+    fn a_suspended_threads_stack_is_walked_to_its_start() {
+        use super::*;
+        let t = std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_secs(2)));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let tid = unsafe { windows_tid(&t) };
+        let h = unsafe { OpenThread(0x1a, 0, tid) };
+        let mut ctx = Context([0; 1232]);
+        wr(ctx.0.as_mut_ptr() as usize + 0x30, 0x10_000bu32);
+        let mut frames = [0usize; 16];
+        let k = unsafe {
+            SuspendThread(h);
+            GetThreadContext(h, &mut ctx);
+            let k = walk_into(&mut ctx, &mut frames);
+            ResumeThread(h);
+            close(h);
+            k
+        };
+        let names: Vec<String> = frames[..k].iter().map(|&a| place(a)).collect();
+        assert!(k >= 4 && names.iter().any(|n| n.contains("KERNEL32")), "{names:?}");
+        t.join().unwrap();
+    }
+
+    unsafe fn windows_tid(t: &std::thread::JoinHandle<()>) -> u32 {
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32", kind = "raw-dylib")]
+        extern "system" {
+            fn GetThreadId(h: isize) -> u32;
+        }
+        unsafe { GetThreadId(t.as_raw_handle() as isize) }
     }
 }

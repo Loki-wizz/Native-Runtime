@@ -39,9 +39,9 @@ pub(crate) struct Presenter {
     pub(crate) swap: IDXGISwapChain3,
     queue: *mut c_void,
     ring: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)>,
-    fence: ID3D12Fence,
+    pub(crate) fence: ID3D12Fence,
     event: HANDLE,
-    next: u64,
+    pub(crate) next: u64,
     shown: (u32, u32),
 }
 unsafe impl Send for Presenter {}
@@ -96,6 +96,7 @@ fn make_presenter(queue: *mut c_void, surface: &D3D12_RESOURCE_DESC) -> windows:
             let a: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
             let l: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None)?;
             l.Close()?;
+            crate::name_object(&l.cast()?, &format!("present copy {}", ring.len()));
             ring.push((a, l, 0));
         }
         let fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -214,7 +215,9 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT) -> windows:
         list.ResourceBarrier(&[transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON), transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
         list.Close()?;
         let q = typed::<ID3D12CommandQueue>(pr.queue);
-        q.ExecuteCommandLists(&[Some(list.cast()?)]);
+        if !crate::lists_left_out() {
+            q.ExecuteCommandLists(&[Some(list.cast()?)]);
+        }
         // The system scales the shown part of the buffer to the window.
         let shown = ((rect.right - rect.left) as u32, (rect.bottom - rect.top) as u32);
         if shown != pr.shown {

@@ -91,13 +91,27 @@ pub(crate) unsafe extern "system" fn allocate_shape_contexts(c: *mut u8) -> i32 
         return 0x8007_0057u32 as i32;
     }
     let count = *(c.add(0x10) as *const u32) as usize;
+    let mut kept = SHAPES.lock().unwrap_or_else(|e| e.into_inner());
     for off in (0x18..=0x38).step_by(8) {
-        *(c.add(off) as *mut usize) = zeroed(count * 64);
+        let p = zeroed(count * 64);
+        kept.push(p);
+        *(c.add(off) as *mut usize) = p;
     }
     host::log!("sys: audio shape contexts: {count} (silent)");
     0
 }
+/// The shape-context blocks handed out, freed at release.
+static SHAPES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+// AcpHalReleaseShapeContexts(): frees what allocate handed out. The game calls it with no
+// arguments at audio shutdown and does not look at the result (exe: ANSWERS.tsv row
+// AcpHalReleaseShapeContexts; read at its caller).
 pub(crate) unsafe extern "system" fn release_shape_contexts(_c: *mut u8) -> i32 {
+    for p in SHAPES.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        if p != 0 {
+            VirtualFree(p, 0, 0x8000);
+        }
+    }
     0
 }
 
@@ -117,11 +131,12 @@ pub(crate) unsafe extern "system" fn hal_create(out: *mut usize) -> i32 {
         return 0x8007_0057u32 as i32;
     }
     *out = *OBJ.get_or_init(|| {
-        let table: Vec<usize> = (0..32).map(|i| match i {
+        let mut table: Vec<usize> = (0..32).map(|i| match i {
             0 => hal_first as *const () as usize,
             2 => hal_third as *const () as usize,
             _ => host::unwritten("sys: audio unit (AcpHal object)", &format!("slot {i}")) as usize,
         }).collect();
+        host::listen_table("acphal object", &mut table);
         Box::leak(Box::new([crate::runtime::guarded_table(&table), 0])) as *const _ as usize
     });
     0
