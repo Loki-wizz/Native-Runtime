@@ -135,10 +135,16 @@ pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void
             }
         }
         (v.ExecuteIndirect)(r, crate::real_of(sig), max, a, a_off, c, c_off);
+        static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if crate::first(&SEEN, 12) {
+            host::log!("gfx: ExecuteIndirect: args object {args:p} real {a:p} (tracked state {:?}, promotes {}), count object {count:p} real {c:p} (tracked state {:?}), max {max}", crate::legacy_state(args), promotes(a), crate::legacy_state(count));
+        }
         for (game, res, m) in [(args, a, moved), (count, c, count_moved)] {
             if let Some(s) = m {
                 crate::legacy_transition(v, r, res, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0, s);
-            } else if !game.is_null() && (game == args || c != a) && crate::legacy_state(game).is_none_or(|s| s == 0) && promotes(res) {
+            } else if !res.is_null() && (game == args || c != a) && crate::legacy_state(game).is_none_or(|s| s == 0) && promotes(res) {
+                // (Also a buffer with no game object behind it: gate6v2 still had ERROR 538 on a
+                // buffer the call had promoted, and nothing returned it.)
                 // In the common state (untracked, or tracked as common), the call promoted it to
                 // the indirect-argument state, where it stays to the end of the ExecuteCommandLists:
                 // a later copy into it in the same submission is refused (ERROR 538, gate6a) and
