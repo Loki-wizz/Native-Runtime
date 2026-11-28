@@ -2337,7 +2337,8 @@ fn pc_clear(c: *const D3D12_CLEAR_VALUE) -> Option<D3D12_CLEAR_VALUE> {
     // no clear value: it is only a hint for the fastest clear.
     unsafe { c.as_ref() }
         .map(|c| D3D12_CLEAR_VALUE { Format: pcrange::format(c.Format, "a clear value"), ..*c })
-        .filter(|c| caps::own(c.Format, D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0 | D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL.0))
+        // (and none in a packed 16-bit format: its texture may be made R8G8B8A8, `packed_form`)
+        .filter(|c| !matches!(c.Format.0, 85 | 86 | 115) && caps::own(c.Format, D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0 | D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL.0))
 }
 
 // exe: C-01#14, X-654
