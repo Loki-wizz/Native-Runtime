@@ -59,7 +59,7 @@ pub(super) struct Snap {
 pub(super) fn merge(c: &mut Ctx, states: &[Snap]) {
     let mut m = states[0].clone();
     let mut poison = BTreeSet::new();
-    // A lane mask is a register pair (wave64): its high half goes with it; a descriptor dword
+    // A lane mask is a register pair in wave64: its high half goes with it; a descriptor dword
     // is one register (lane G, 154dc06).
     let pairs: BTreeSet<u32> = states.iter().flat_map(|x| x.masks.iter().copied()).collect();
     for x in &states[1..] {
@@ -91,7 +91,8 @@ pub(super) fn merge(c: &mut Ctx, states: &[Snap]) {
     restore(c, &m);
     for r in poison {
         c.written_s.remove(&r);
-        if pairs.contains(&r) {
+        // A wave64 mask's high half goes with it; a wave32 mask is one register.
+        if pairs.contains(&r) && !(c.tree && !c.w64) {
             c.written_s.remove(&(r + 1));
         }
     }
