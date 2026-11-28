@@ -68,24 +68,18 @@ impl WireGuard {
             std::thread::spawn(watch);
         });
         let start = std::time::Instant::now();
-        let mut g = None;
-        for _ in 0..64 {
-            match LIVE.try_lock() {
-                Ok(x) => g = Some(x),
-                Err(std::sync::TryLockError::Poisoned(e)) => g = Some(e.into_inner()),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    std::hint::spin_loop();
-                    continue;
-                }
+        // Taken at once if free, else blocked on (no spinning: the holds are short, and a
+        // spinner takes a core from the holder).
+        let g = match LIVE.try_lock() {
+            Ok(x) => x,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let g = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+                WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                g
             }
-            break;
-        }
-        let g = g.unwrap_or_else(|| {
-            WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let g = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-            WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            g
-        });
+        };
         let now = std::time::Instant::now();
         let waited = (now - start).as_nanos() as u64;
         host::meter::count("stream: wire lock waited, microseconds", waited / 1000, false);
