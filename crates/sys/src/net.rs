@@ -122,11 +122,16 @@ pub(crate) unsafe extern "system" fn handle_open(_this: usize, out: *mut usize) 
 }
 pub(crate) unsafe extern "system" fn handle_close(_this: usize, _h: usize) {}
 
-// 1b339674 slot 3 (user, URI): a launch of a URI. Nothing launches URIs for the game here (no
-// store, browser or console app); not supported, and the game goes on (the old layer's answer,
-// called once on its way into the world). The second argument is the game's text, never written.
-pub(crate) unsafe extern "system" fn launch_uri(_this: usize, _user: usize, _uri: *const i8) -> i32 {
-    E_NOT_SUPPORTED
+// 1b339674 slot 3 (user, URI): XLaunchUri. Nothing is launched (no store, browser or console app
+// here), but the game's failure path for this call does not return (X-669), so it is answered
+// done; counted, the URI logged. The URI is the game's text, never written.
+static URIS: host::Counter = host::Counter::new("sys: URI launches asked (answered done, nothing launched)");
+pub(crate) unsafe extern "system" fn launch_uri(_this: usize, _user: usize, uri: *const i8) -> i32 {
+    if URIS.hit() <= 16 {
+        let text = if uri.is_null() { String::new() } else { std::ffi::CStr::from_ptr(uri).to_string_lossy().chars().take(200).collect() };
+        host::log!("sys: XLaunchUri {text:?}: nothing launched, answered done");
+    }
+    S_OK
 }
 
 /// XSystemAnalyticsInfo: OS version, hosting OS version (each four u16: major, minor, build,
@@ -206,7 +211,7 @@ mod tests {
             assert_eq!(text_entry_size(0, t, &mut n), E_ABORT, "text entry ends cancelled");
             assert_eq!(text_entry_result(0, t, 0, std::ptr::null_mut(), std::ptr::null_mut()), E_ABORT);
             // The URI is the game's text: read-only memory stays unwritten.
-            assert_eq!(launch_uri(0, 0, c"https://example".as_ptr()), E_NOT_SUPPORTED);
+            assert_eq!(launch_uri(0, 0, c"https://example".as_ptr()), S_OK, "XLaunchUri is answered done (its failure path does not return)");
             assert_eq!(take_screenshot(0, 0, std::ptr::null_mut()), E_NOT_SUPPORTED);
         }
     }
