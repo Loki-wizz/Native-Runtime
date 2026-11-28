@@ -427,6 +427,12 @@ fn summary() {
     let unwritten = HOLES.try_lock().map(|h| h.len()).unwrap_or(0);
     let (_, rejected, unjudged) = totals_now();
     crate::log!("SUMMARY methods called {called}, unwritten {unwritten}, rejected {rejected}, unjudged {unjudged}");
+    // Each rejecting site once, with its count (its first hit's line carries the stack).
+    if let Ok(w) = WATCHES.try_read() {
+        for x in w.iter().filter(|x| x.fail && x.hits.load(Ordering::Relaxed) > 0) {
+            crate::log!("SUMMARY REJECTED {} x {}", x.hits.load(Ordering::Relaxed), x.label);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -446,11 +452,13 @@ struct Watch {
     label: String,
     /// The judged call's return address (0: not known).
     ret: usize,
+    /// Fail hits so far: the first is logged with its stack, the rest are counted in the summary.
+    hits: AtomicU64,
 }
 
 static WATCHES: std::sync::RwLock<Vec<Watch>> = std::sync::RwLock::new(Vec::new());
 static ARMED: AtomicBool = AtomicBool::new(false);
-static REJECTS: crate::Counter = crate::Counter::new("host: listener: our answer rejected by the game's check (REJECTED lines)");
+static REJECTS: crate::Counter = crate::Counter::new("host: listener: our answer rejected by the game's check (hits; one REJECTED line per site, counts in the SUMMARY)");
 static ACCEPTS: crate::Counter = crate::Counter::new("host: listener: our answer accepted by the game's check");
 
 thread_local! {
@@ -466,7 +474,7 @@ pub(crate) fn arm(addr: usize, fail: bool, label: &str, ret: usize) {
         crate::pe::wr(addr, 0xccu8);
     }
     let mut w = WATCHES.write().unwrap_or_else(|e| e.into_inner());
-    w.push(Watch { addr, orig, fail, label: label.to_string(), ret });
+    w.push(Watch { addr, orig, fail, label: label.to_string(), ret, hits: AtomicU64::new(0) });
     ARMED.store(true, Ordering::Release);
 }
 
@@ -538,13 +546,15 @@ pub(crate) unsafe fn on_exception(code: u32, at: usize, ctx: usize) -> Option<i3
             Some(CONTINUE)
         }
         0x8000_0003 => {
-            let (orig, fail, label, ret) = {
+            let (orig, fail, label, ret, hits) = {
                 let w = WATCHES.read().unwrap_or_else(|e| e.into_inner());
                 let x = w.iter().find(|x| x.addr == at)?;
-                (x.orig, x.fail, x.label.clone(), x.ret)
+                (x.orig, x.fail, x.label.clone(), x.ret, if x.fail { x.hits.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 })
             };
             judged(ret, !fail);
-            if fail {
+            if fail && hits > 1 {
+                REJECTS.hit(); // counted; the first hit's line and the summary name it
+            } else if fail {
                 REJECTS.hit();
                 let last = last_from(ret).map_or("no listened call from that caller yet".into(), |(t, s, a, r)| {
                     let a = a.iter().map(|x| format!("{x:#x}")).collect::<Vec<_>>().join(",");
@@ -588,10 +598,18 @@ mod tests {
         a + b * 10 + c * 100 + d * 1000 + e * 10_000 + f * 100_000
     }
 
+    /// The listener tests run one at a time: they set the process's switches and run name
+    /// (`VICTORY_LISTEN`, `VICTORY_UNWRITTEN`, `VICTORY_RUN`), which name the files the others read.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static S: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        S.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Through a listened entry: the target gets every argument (stack ones too), its result
     /// comes back, and the file names the call.
     #[test]
     fn a_listened_call_comes_back_and_is_written() {
+        let _l = serial();
         std::env::set_var("VICTORY_LISTEN", "1");
         std::env::set_var("VICTORY_RUN", format!("listen-test-{}", std::process::id()));
         std::env::set_var("VICTORY_LOGS", std::env::temp_dir());
@@ -621,6 +639,7 @@ mod tests {
     /// caller goes on, and the file lists both with their callers and counts.
     #[test]
     fn a_gathering_run_goes_past_unwritten_calls_and_lists_them() {
+        let _l = serial();
         std::env::set_var("VICTORY_UNWRITTEN", "continue");
         std::env::set_var("VICTORY_LOGS", std::env::temp_dir());
         std::env::set_var("VICTORY_RUN", format!("gather-test-{}", std::process::id()));
@@ -654,6 +673,7 @@ mod tests {
     /// runs on and each outcome is counted against the call.
     #[test]
     fn a_checked_answer_is_judged_both_ways() {
+        let _l = serial();
         std::env::set_var("VICTORY_LISTEN", "1");
         #[link(name = "kernel32", kind = "raw-dylib")]
         #[allow(clashing_extern_declarations)]
@@ -693,6 +713,9 @@ mod tests {
             assert_eq!((c[0].calls, c[0].accepted, c[0].rejected), (4, 1, 2));
             assert_eq!(c[0].ret, ret);
             assert_eq!(label_at(code + 25).as_deref(), Some("check table:3_answer@ret=test"));
+            // Two fail hits: one REJECTED line (the first), the count kept for the summary.
+            let w = WATCHES.read().unwrap();
+            assert_eq!(w.iter().find(|x| x.addr == code + 25).map(|x| x.hits.load(Ordering::Relaxed)), Some(2));
         }
     }
 }

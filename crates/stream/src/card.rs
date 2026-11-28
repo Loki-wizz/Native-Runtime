@@ -495,7 +495,10 @@ impl D3dCard {
             Err(_) => 32,
         };
         let tile = crate::pool::TILE;
-        let mut part = (size.min(1u64 << bits) / tile).max(1) * tile;
+        // Half the per-resource range: the software renderer reports 32 bits yet refuses a
+        // reserved buffer of the whole 2^32 bytes (E_OUTOFMEMORY), so the probe below never has
+        // to fail; on the card (40 bits) the window is far below either.
+        let mut part = (size.min(1u64 << (bits - 1)) / tile).max(1) * tile;
         let parts = loop {
             let made: windows::core::Result<Vec<ID3D12Resource>> = (0..size.div_ceil(part))
                 .map(|k| {

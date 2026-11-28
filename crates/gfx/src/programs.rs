@@ -49,6 +49,13 @@ fn cache_matches_constants() {
         let index = host::paths::cache_dir().join("shader").join("index.tsv");
         let first = std::fs::read_to_string(&index).ok().and_then(|t| t.lines().next().map(str::to_string)).unwrap_or_default();
         let cache_real = first.split(['\t', ' ']).any(|w| w == "constants=real");
+        // Root constants by parameter index (roots.rs ROOT_CONST_SPACE): programs converted before
+        // read them at their container's own register and would be refused or read wrong. (Not in
+        // gfx's tests, which use the machine's cache only for programs they skip.)
+        if !cfg!(test) && !first.split(['\t', ' ']).any(|w| w == "rootconst=index") {
+            host::log!("gfx: the shader cache's index ({}) does not say rootconst=index in its first line", index.display());
+            host::stop!("gfx: the shader cache reads root constants by register, gfx binds them by parameter index (convert again)");
+        }
         if cache_real != crate::real_constants() {
             host::log!("gfx: the shader cache's programs read constants as {} ({}), gfx binds them as {} (VICTORY_REAL_CONSTANTS)", if cache_real { "real constant buffers" } else { "raw views" }, index.display(), if crate::real_constants() { "real constant buffers" } else { "raw views" });
             host::stop!("gfx: the shader cache and gfx's constant-buffer form disagree (convert again, or set VICTORY_REAL_CONSTANTS to match)");
