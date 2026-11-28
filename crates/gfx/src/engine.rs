@@ -264,6 +264,7 @@ pub(crate) struct Fade {
     pub root: ID3D12RootSignature,
     pub layout: Arc<Layout>,
     made: OnceLock<Option<ID3D12PipelineState>>,
+    queued: std::sync::atomic::AtomicBool,
 }
 unsafe impl Send for Fade {}
 unsafe impl Sync for Fade {}
@@ -298,10 +299,27 @@ impl Fade {
         }
         let mut keep = keep.to_vec();
         keep.push(dxil);
-        Fade { stream, _keep: keep, _names: names, _elements: elements, root, layout, made: OnceLock::new() }
+        Fade { stream, _keep: keep, _names: names, _elements: elements, root, layout, made: OnceLock::new(), queued: Default::default() }
     }
-    /// The fade pipeline, made at the first ask (None: refused, counted).
-    pub(crate) fn pipeline(&self) -> Option<&ID3D12PipelineState> {
+    /// The fade pipeline, made at the first ask (None: refused, counted; or, with pipelines made
+    /// on workers, not made yet: it is queued at the first ask).
+    pub(crate) fn pipeline(self: &Arc<Self>) -> Option<&ID3D12PipelineState> {
+        if let Some(p) = self.made.get() {
+            return p.as_ref();
+        }
+        if crate::later::on() {
+            if !self.queued.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let f = self.clone();
+                crate::later::push(Arc::as_ptr(self) as usize, Box::new(move || {
+                    f.make();
+                }));
+            }
+            crate::later::urge(Arc::as_ptr(self) as usize);
+            return None;
+        }
+        self.make()
+    }
+    fn make(&self) -> Option<&ID3D12PipelineState> {
         self.made.get_or_init(|| {
             let dev2: ID3D12Device2 = crate::device()?.cast().ok()?;
             let mut s = self.stream.clone();

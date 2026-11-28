@@ -23,6 +23,49 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// The stream's stage fields (X-160): offset of each subobject, its name.
 const STAGES: [(usize, &str); 5] = [(0x10, "VS"), (0x28, "PS"), (0x40, "DS"), (0x58, "HS"), (0x70, "GS")];
 
+/// A pipeline stream copied out of the game's call with what it points at (each stage's
+/// container, the input layout and its names), for making it after the call returns.
+pub(crate) struct Owned {
+    s: Vec<u8>,
+    _blobs: Vec<Vec<u8>>,
+    _names: Vec<std::ffi::CString>,
+    _elements: Vec<u8>,
+}
+unsafe impl Send for Owned {}
+
+impl Owned {
+    pub(crate) fn new(stream: &[u8]) -> Owned {
+        let mut s = stream.to_vec();
+        let word = |s: &[u8], o: usize| u64::from_le_bytes(s[o..o + 8].try_into().unwrap()) as usize;
+        let mut blobs = Vec::new();
+        for (off, _) in STAGES {
+            let (p, len) = (word(&s, off + 8), word(&s, off + 16));
+            if p != 0 && len != 0 {
+                let b = unsafe { std::slice::from_raw_parts(p as *const u8, len) }.to_vec();
+                s[off + 8..off + 16].copy_from_slice(&(b.as_ptr() as u64).to_le_bytes());
+                blobs.push(b);
+            }
+        }
+        let (mut elements, mut names) = (Vec::new(), Vec::new());
+        if s.len() >= 0x274 && word(&s, 0x268) != 0 {
+            let n = u32::from_le_bytes(s[0x270..0x274].try_into().unwrap()) as usize;
+            elements = unsafe { std::slice::from_raw_parts(word(&s, 0x268) as *const u8, n * 32) }.to_vec();
+            names = (0..n).map(|i| {
+                let at = u64::from_le_bytes(elements[i * 32..i * 32 + 8].try_into().unwrap()) as *const std::ffi::c_char;
+                if at.is_null() { std::ffi::CString::default() } else { unsafe { std::ffi::CStr::from_ptr(at) }.to_owned() }
+            }).collect();
+            for (i, nm) in names.iter().enumerate() {
+                elements[i * 32..i * 32 + 8].copy_from_slice(&(nm.as_ptr() as u64).to_le_bytes());
+            }
+            s[0x268..0x270].copy_from_slice(&(elements.as_ptr() as u64).to_le_bytes());
+        }
+        Owned { s, _blobs: blobs, _names: names, _elements: elements }
+    }
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.s
+    }
+}
+
 pub(crate) static PIPELINES: host::Counter = host::Counter::new("gfx: pipelines made (slot 86)");
 pub(crate) static MISSING_PIPELINES: host::Counter = host::Counter::new("gfx: pipelines with a program missing (made with no real pipeline: skip mode)");
 pub(crate) static REFUSED_PIPELINES: host::Counter = host::Counter::new("gfx: pipelines Direct3D 12 refused with converted programs (made with no real pipeline: skip mode)");
