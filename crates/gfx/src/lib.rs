@@ -3858,6 +3858,10 @@ fn wait_gate(at: usize, value: u64) {
         return;
     }
     MEMORY_WAITS_BLOCKED.hit();
+    static NG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if first(&NG, 600) {
+        host::log!("gfx: a gate at {at:#x} waits for {value} (reads {})", unsafe { &*p }.load(Acquire));
+    }
     let start = std::time::Instant::now();
     let mut tries = 0u32;
     while unsafe { &*p }.load(Acquire) < value {
@@ -4041,6 +4045,10 @@ unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, value:
             }
         }
         pages.last_mut().unwrap().1.values.push((at, value));
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if first(&N, 600) {
+            host::log!("gfx: value {value} to {at:#x} recorded on list {this:p} (slot 72, flags 0)");
+        }
         return;
     }
     if mode != 1 {
@@ -4190,7 +4198,11 @@ fn deliver_stamps(q: &Pre) {
             unsafe { s.back.Unmap(0, Some(&D3D12_RANGE::default())) };
             STAMPS_DELIVERED.add(n as u64);
         }
+        static ND: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         for &(at, value) in &s.values {
+            if first(&ND, 600) {
+                host::log!("gfx: value {value} written to {at:#x} (its submission is done: the queue's fence is at {done})");
+            }
             unsafe { std::ptr::write_unaligned(at as *mut u64, value) };
         }
         s.put();
@@ -4788,7 +4800,12 @@ fn submit(this: usize, game: &[usize]) {
         for &l in game {
             open.retain(|&o| o != l as usize);
             waiting.extend(std::mem::take(&mut *pre(l).held.lock().unwrap()).into_iter().map(|h| (value, h)));
-            q.stamp_pages.lock().unwrap().extend(std::mem::take(&mut *pre(l).stamp_pages.lock().unwrap()).into_iter().map(|(_, s)| (value, s)));
+            let moved: Vec<(u64, StampPage)> = std::mem::take(&mut *pre(l).stamp_pages.lock().unwrap()).into_iter().map(|(_, s)| (value, s)).collect();
+            static NV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if moved.iter().any(|(_, s)| !s.values.is_empty()) && first(&NV, 600) {
+                host::log!("gfx: the values of list {l:p} go with queue {this:p} signal {value}: {:x?}", moved.iter().flat_map(|(_, s)| s.values.iter().copied()).collect::<Vec<_>>());
+            }
+            q.stamp_pages.lock().unwrap().extend(moved);
         }
     }
     drain();
