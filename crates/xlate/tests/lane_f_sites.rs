@@ -121,7 +121,7 @@ fn plan_fixed_rule_sites() {
                 Ok(p) => mine.push(p),
                 Err(w) => {
                     if std::env::var_os("XLATE_PLAN_WHY").is_some() {
-                        println!("  {hash} {:#x}: {w}", s.lane_loop.0);
+                        println!("  {hash} {:#x}: {w}  # {}", s.lane_loop.0, path.file_stem().unwrap().to_string_lossy());
                     }
                     let kind = if w.contains(" read by ") { "a register read after the walk with no role".to_string() } else { w };
                     *why.entry(kind).or_default() += 1
