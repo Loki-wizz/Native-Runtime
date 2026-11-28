@@ -126,6 +126,18 @@ pub fn fill_report(va: u64) -> String {
 static LEVELS_SENT: host::Counter = host::Counter::new("stream: texture levels converted from the console layout and copied to the card");
 static TILES_MAPPED: host::Counter = host::Counter::new("stream: 64 KiB card tiles given to arrived texture levels");
 static QUEUED: host::Counter = host::Counter::new("stream: sends converted and copied on a stream worker, outside the pool's lock");
+/// Copies a batch holds before it is submitted.
+const BATCH: u32 = 64;
+/// A batch is open (wire's flusher submits it).
+pub static BATCH_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BATCHES: host::Counter = host::Counter::new("stream: copy-queue submissions (batches)");
+static BATCHED: host::Counter = host::Counter::new("stream: copy jobs submitted in batches");
+
+fn batching() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_COPY_BATCH").map_or(true, |v| v != "0"))
+}
+
 static STALE_JOBS: host::Counter = host::Counter::new("stream: sends dropped at their finish (the range was freed or sent again meanwhile)");
 static UNKNOWN_AS_4KB_S: host::Counter = host::Counter::new("stream: streamed textures with Layout UNKNOWN read as 4KB_S (inferred from the game's texture sizes)");
 static WRITTEN_MADE: host::Counter = host::Counter::new("stream: processor-written textures made on the card (outside the streaming window)");
@@ -165,6 +177,9 @@ struct Slot {
 }
 
 pub struct D3dCard {
+    /// The batch being recorded (its value already taken: `value`), submitted by `flush`.
+    open: Option<Slot>,
+    batched: u32,
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
@@ -537,11 +552,21 @@ impl D3dCard {
             let _ = fence.SetName(windows::core::w!("stream copy fence"));
         }
         let _ = COPY_FENCE.set(fence.clone());
-        Ok(D3dCard { device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new() })
+        Ok(D3dCard { open: None, batched: 0, device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
     fn slot(&mut self) -> windows::core::Result<Slot> {
+        if let Some(s) = self.open.take() {
+            return Ok(s);
+        }
+        let mut s = self.new_slot()?;
+        self.value += 1;
+        s.value = self.value;
+        Ok(s)
+    }
+
+    fn new_slot(&mut self) -> windows::core::Result<Slot> {
         self.reclaim();
         let done = unsafe { self.fence.GetCompletedValue() };
         if self.slots.front().is_some_and(|s| s.value <= done) {
@@ -565,20 +590,45 @@ impl D3dCard {
     /// Runs a slot's list, signals, and keeps `upload` and the copies dropped meanwhile until
     /// the queue passes the value. With `wait`, every queue of the game's waits for the value
     /// before its next lists (texture levels: their home is the texture from its description).
-    fn submit(&mut self, mut s: Slot, upload: ID3D12Resource, wait: bool) -> windows::core::Result<()> {
+    fn submit(&mut self, s: Slot, upload: ID3D12Resource, wait: bool) -> windows::core::Result<()> {
+        let t = std::time::Instant::now();
+        let r = self.submit_now(s, upload, wait);
+        host::meter::count("stream: microseconds submitting copies (under the wire lock)", t.elapsed().as_micros() as u64, false);
+        r
+    }
+
+    /// The copies recorded in `s` join the open batch (one submission for many copies, as a PC
+    /// streamer submits its uploads): submitted at BATCH copies, before a tile is mapped away,
+    /// before a gate ticket passes, and by wire's flusher within about a millisecond. The game's
+    /// queues wait for the batch's value from now on (a wait for a value not signalled yet holds
+    /// their next lists on the card until the flush). `VICTORY_COPY_BATCH=0`: one each.
+    fn submit_now(&mut self, mut s: Slot, upload: ID3D12Resource, wait: bool) -> windows::core::Result<()> {
+        if wait {
+            (self.wait)(&self.fence, s.value);
+        }
+        s.held.push(upload.into());
+        s.held.append(&mut self.dropped);
+        self.batched += 1;
+        self.open = Some(s);
+        BATCH_OPEN.store(true, std::sync::atomic::Ordering::Release);
+        if self.batched >= BATCH || !batching() {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// The open batch submitted and signalled (nothing to do without one).
+    pub fn flush(&mut self) -> windows::core::Result<()> {
+        let Some(s) = self.open.take() else { return Ok(()) };
+        BATCHES.hit();
+        BATCHED.add(self.batched as u64);
+        self.batched = 0;
         unsafe {
             s.list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(s.list.cast::<ID3D12CommandList>()?)]);
-            self.value += 1;
-            self.queue.Signal(&self.fence, self.value)?;
-            COPY_SIGNALLED.store(self.value, std::sync::atomic::Ordering::Release);
+            self.queue.Signal(&self.fence, s.value)?;
+            COPY_SIGNALLED.store(s.value, std::sync::atomic::Ordering::Release);
         }
-        if wait {
-            (self.wait)(&self.fence, self.value);
-        }
-        s.value = self.value;
-        s.held.push(upload.into());
-        s.held.append(&mut self.dropped);
         self.slots.push_back(s);
         Ok(())
     }
@@ -590,6 +640,12 @@ impl D3dCard {
         if self.pending.is_empty() {
             return;
         }
+        let t = std::time::Instant::now();
+        self.settle_now();
+        host::meter::count("stream: microseconds settling finished copies (under the wire lock)", t.elapsed().as_micros() as u64, false);
+    }
+
+    fn settle_now(&mut self) {
         let done = unsafe { self.fence.GetCompletedValue() };
         let copies = &mut self.copies;
         self.pending.retain(|&(range, at)| {
@@ -627,7 +683,14 @@ impl D3dCard {
 
     /// `len` bytes of staging, from an upload chunk (made if none has room), placed at the
     /// alignment texture footprints need.
-    fn upload_buffer(&mut self, len: u64, mut fps: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, rows: Vec<u32>) -> windows::core::Result<Upload> {
+    fn upload_buffer(&mut self, len: u64, fps: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, rows: Vec<u32>) -> windows::core::Result<Upload> {
+        let t = std::time::Instant::now();
+        let r = self.upload_buffer_now(len, fps, rows);
+        host::meter::count("stream: microseconds making uploads (under the wire lock)", t.elapsed().as_micros() as u64, false);
+        r
+    }
+
+    fn upload_buffer_now(&mut self, len: u64, mut fps: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, rows: Vec<u32>) -> windows::core::Result<Upload> {
         let n = len.max(1);
         let align = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
         let (c, start) = match self.uploads.take(n, align) {
@@ -1223,7 +1286,9 @@ impl D3dCard {
         }
         mem::clear_home(va as usize, t.len as usize);
         if t.reserved {
-            // Every tile mapped away first: its heap may be given up before the resource goes.
+            // Every tile mapped away first: its heap may be given up before the resource goes
+            // (after the copies recorded before it).
+            let _ = self.flush();
             unsafe { self.queue.UpdateTileMappings(&t.res, 1, None, None, None, 1, Some(&D3D12_TILE_RANGE_FLAG_NULL), None, None, D3D12_TILE_MAPPING_FLAG_NONE) };
         }
         self.let_go(t.res);
@@ -1234,8 +1299,10 @@ impl D3dCard {
 
     /// Card memory for tiles `start..start+n` of `res`: the pieces `runs`, in order (None: take
     /// it back).
-    fn map_tiles(&self, res: &ID3D12Resource, start: u32, n: u32, runs: Option<&[Run]>) {
+    fn map_tiles(&mut self, res: &ID3D12Resource, start: u32, n: u32, runs: Option<&[Run]>) {
         let Some(runs) = runs else {
+            // After the copies recorded before it.
+            let _ = self.flush();
             let (at, size) = (D3D12_TILED_RESOURCE_COORDINATE { X: start, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: n, ..Default::default() });
             unsafe { self.queue.UpdateTileMappings(res, 1, Some(&at), Some(&size), None, 1, Some(&D3D12_TILE_RANGE_FLAG_NULL), Some(&0), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE) };
             return;
@@ -1285,6 +1352,13 @@ impl D3dCard {
     /// Gives a reserved texture's subresource card memory if it has none (the packed levels
     /// share one piece).
     fn give_memory(&mut self, va: u64, sub: u32) -> windows::core::Result<()> {
+        let t = std::time::Instant::now();
+        let r = self.give_memory_now(va, sub);
+        host::meter::count("stream: microseconds giving tiles (heaps made, tiles mapped; under the wire lock)", t.elapsed().as_micros() as u64, false);
+        r
+    }
+
+    fn give_memory_now(&mut self, va: u64, sub: u32) -> windows::core::Result<()> {
         let t = &self.textures[&va];
         let packed = sub % t.desc.MipLevels as u32 >= t.packed.NumStandardMips as u32;
         let (start, n) = if packed {
@@ -1668,8 +1742,13 @@ impl D3dCard {
     }
 
     /// The queue has passed everything submitted so far.
+    /// The copy queue, for the converter's gate (signalled after the copies it submitted).
+    pub fn copy_queue(&self) -> ID3D12CommandQueue {
+        self.queue.clone()
+    }
+
     pub fn idle(&self) -> bool {
-        unsafe { self.fence.GetCompletedValue() >= self.value }
+        self.open.is_none() && unsafe { self.fence.GetCompletedValue() >= self.value }
     }
 }
 
@@ -1731,6 +1810,12 @@ impl Card for D3dCard {
         let Some(w) = self.window.as_mut() else { return };
         *w.gens.entry(tile).or_insert(0) += 1;
         let Some(run) = w.runs.remove(&tile) else { return };
+        // After the copies recorded before it (a copy of the old page must not land on the
+        // tile's next memory).
+        if self.open.is_some() {
+            let _ = self.flush();
+        }
+        let Some(w) = self.window.as_mut() else { return };
         for (part, at) in w.holding(tile) {
             let (coord, size, flags, n) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() }, D3D12_TILE_RANGE_FLAG_NULL, 1u32);
             unsafe { self.queue.UpdateTileMappings(part, 1, Some(&coord), Some(&size), None, 1, Some(&flags), Some(&0u32), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE) };
@@ -1805,7 +1890,8 @@ mod tests {
         (m, va)
     }
 
-    fn wait_idle(card: &D3dCard) {
+    fn wait_idle(card: &mut D3dCard) {
+        card.flush().unwrap();
         let t = std::time::Instant::now();
         while !card.idle() {
             assert!(t.elapsed().as_secs() < 60);
@@ -1952,7 +2038,7 @@ mod tests {
                 }
             }
         }
-        wait_idle(&card);
+        wait_idle(&mut card);
         for (name, va, len, _, _, _, mips, expected) in &texs {
             let (res, desc) = (card.textures[va].res.clone(), card.textures[va].desc);
             let levels = read_back(&mut card, &res, &desc, *mips as u32);
@@ -1979,7 +2065,7 @@ mod tests {
             card.value += 1;
             card.queue.Signal(&card.fence, card.value).unwrap();
         }
-        wait_idle(&card);
+        wait_idle(&mut card);
         card.reclaim();
         assert_eq!(card.tiles.free_units(), card.tiles.total(), "every tile run back");
         assert_eq!(card.uploads.free_units(), card.uploads.total(), "every staging run back");
@@ -2063,7 +2149,7 @@ mod tests {
         let jobs = card.mapped_frame(Some(va), &|_, _| false);
         assert_eq!(jobs.len(), 1, "an unmap begins one conversion");
         finish(&mut card, jobs);
-        wait_idle(&card);
+        wait_idle(&mut card);
         assert!(read_back(&mut card, &res, &pdesc, 3) == lin, "converted at its unmap, every level");
         let (writes, not_bink) = (MAPPED_WRITES.get(), NOT_BINK.get());
         fill(mapped, 50);
@@ -2079,7 +2165,7 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         finish(&mut card, jobs);
         assert_eq!(MAPPED_FRAMES.get(), frames + 1);
-        wait_idle(&card);
+        wait_idle(&mut card);
         assert!(read_back(&mut card, &res, &pdesc, 3) == lin, "converted at the decode");
         drop(at_map);
         drop(res);
@@ -2121,7 +2207,7 @@ mod tests {
         };
         let j = card.begin_wrote(va, va, &res, &desc.clone());
         finish(&mut card, j);
-        wait_idle(&card);
+        wait_idle(&mut card);
         assert!(read_back(&mut card, &res, &desc, 3) == lin, "every level converted, none ever held");
         // Level 0's range held, then evicted: a write leaves it out, the others convert.
         let id = *card.textures[&va].ranges.iter().find(|id| card.tex_ranges[*id].subs.contains(&0)).unwrap();
@@ -2134,6 +2220,41 @@ mod tests {
             None => assert!(evicted_subs.len() == 3, "all evicted"),
         }
         mem::clear_home(0, 0);
+    }
+
+    /// e1: copies recorded into one open batch, against one submission each (what every finish
+    /// did before), on WARP: the time a copy holds the caller (the wire lock in a run), and the
+    /// texture's bytes the same either way.
+    #[test]
+    fn batched_copies_cost_less_than_one_submission_each() {
+        let device = warp();
+        let mut card = D3dCard::new(device.clone(), |_, _| {}).unwrap();
+        let d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+        let res = card.committed(&d).unwrap();
+        let shape = layout::Shape::of(3, 64, 64, 1, 1, 61, 0x100, 1).unwrap();
+        let bytes: Vec<u8> = (0..shape.slice).map(|i| (i * 7) as u8).collect();
+        let n = 512u32;
+        let mut run = |card: &mut D3dCard, each: bool| -> f64 {
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                card.convert_into(&res, &d, &shape.pattern, &shape.levels, &[0], &|_| &bytes[..]).unwrap();
+                if each {
+                    card.flush().unwrap();
+                }
+            }
+            let per = t.elapsed().as_nanos() as f64 / n as f64 / 1000.0;
+            wait_idle(card);
+            per
+        };
+        let (each, batched) = (run(&mut card, true), run(&mut card, false));
+        eprintln!("a 4 KiB texture copy: {each:.1} us submitted alone, {batched:.1} us in a batch of {BATCH} (WARP)");
+        let lin: Vec<u8> = {
+            let mut v = vec![0u8; 64 * 64];
+            layout::detile_level(shape.pattern, &shape.levels[0], &bytes, &mut v, 64, 0);
+            v
+        };
+        assert!(read_back(&mut card, &res, &d, 1)[0] == lin, "the batched copies' bytes");
+        assert!(batched < each, "{batched} us batched against {each} us alone");
     }
 
     #[test]
@@ -2166,7 +2287,7 @@ mod tests {
         assert!(!card.texture_written(va, &d), "made once");
         let home = mem::home(va).unwrap();
         assert_eq!((home.resource.as_raw(), home.offset), (card.textures[&va].res.as_raw(), 0));
-        wait_idle(&card);
+        wait_idle(&mut card);
         let (res, desc) = (card.textures[&va].res.clone(), card.textures[&va].desc);
         assert!(read_back(&mut card, &res, &desc, 9) == lin, "every level as written");
         // Level 1 and a tail level written again.
@@ -2177,7 +2298,7 @@ mod tests {
         }
         assert!(card.rewrite(va, &[1, 4]));
         assert!(!card.rewrite(va + 4096, &[0]), "no texture there");
-        wait_idle(&card);
+        wait_idle(&mut card);
         assert!(read_back(&mut card, &res, &desc, 9) == lin, "rewritten levels converted again");
         // An XG copy's linear rows go in as they are (a standard level and a tail level).
         for i in [2usize, 5] {
@@ -2188,7 +2309,7 @@ mod tests {
             card.finish_rows(j);
         }
         assert!(card.begin_rows(va + 4096, 0).is_none(), "no texture of ours there");
-        wait_idle(&card);
+        wait_idle(&mut card);
         assert!(read_back(&mut card, &res, &desc, 9) == lin, "rows copied in as they are");
         mem::clear_home(pool_va as usize, 1 << 20);
         // Unreadable bytes: not made, no crash.
@@ -2208,7 +2329,7 @@ mod tests {
         layout::tile_level(shape.pattern, l, &lin, 80, 80 * 9, &mut mapped[..l.len]);
         let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, Width: 20, Height: 9, DepthOrArraySize: 17, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default() };
         assert!(card.texture_written(va, &d));
-        wait_idle(&card);
+        wait_idle(&mut card);
         let (res, desc) = (card.textures[&va].res.clone(), card.textures[&va].desc);
         assert!(read_back(&mut card, &res, &desc, 1)[0] == lin, "every plane as written");
         mem::clear_home(va as usize, 1 << 20);
@@ -2228,7 +2349,7 @@ mod tests {
         let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE1D, Width: 256, Height: 1, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default() };
         assert_eq!(crate::wire::console_size(&d), Some((l.len as u64, 4096)));
         assert!(card.texture_written(va, &d));
-        wait_idle(&card);
+        wait_idle(&mut card);
         let (res, desc) = (card.textures[&va].res.clone(), card.textures[&va].desc);
         assert!(read_back(&mut card, &res, &desc, 1)[0] == lin);
         mem::clear_home(va as usize, 1 << 20);
@@ -2274,7 +2395,7 @@ mod tests {
         let mem_bytes: Vec<u8> = (0..TILE as usize).map(|i| (i % 253) as u8 | 1).collect();
         card.window_bytes(tile, 0, 0, TILE);
         drain_pages(&mut card, &mem_bytes);
-        wait_idle(&card);
+        wait_idle(&mut card);
         let w = card.window.as_ref().unwrap();
         let both: Vec<Vec<u8>> = w.holding(tile).iter().map(|&(p, k)| (p.clone(), k)).collect::<Vec<_>>().into_iter().map(|(p, k)| read_part(&mut card, &p, k as u64 * TILE, 4096)).collect();
         assert_eq!(both[0], mem_bytes[..4096]);
@@ -2395,7 +2516,7 @@ mod tests {
         let copy = card.copy_of(7).unwrap().clone();
         assert_eq!(WAITS.load(std::sync::atomic::Ordering::Relaxed), 0, "no queue of the game's waits for a buffer copy");
         assert!(mem::home(va + 100).is_none(), "not its home before its fence has passed");
-        wait_idle(&card);
+        wait_idle(&mut card);
         card.settle();
         let home = mem::home(va + 100).unwrap();
         assert_eq!((home.resource.as_raw(), home.offset), (copy.as_raw(), 100), "its home once the fence has passed");

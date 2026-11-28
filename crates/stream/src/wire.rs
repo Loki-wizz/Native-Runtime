@@ -44,7 +44,22 @@ static LONG_WAITS: host::Counter = host::Counter::new("stream: holds of the wire
 /// Held time by site: (takes, nanoseconds held, nanoseconds others waited to take it there).
 static HOLDS: Mutex<Vec<(&'static str, u64, u64, u64)>> = Mutex::new(Vec::new());
 
-struct WireGuard(std::sync::MutexGuard<'static, Option<Live>>, &'static str, std::time::Instant);
+/// The guard, its site, since when, and the holder's own priority when it was raised to normal
+/// for the hold (a stream worker runs below normal: preempted while it holds the lock, it would
+/// keep the game's threads waiting behind threads of lower priority than theirs).
+struct WireGuard(std::sync::MutexGuard<'static, Option<Live>>, &'static str, std::time::Instant, Option<i32>);
+
+static RAISED: host::Counter = host::Counter::new("stream: wire lock holds by a thread below normal priority, raised to normal for the hold");
+
+/// Raises this thread to normal priority if it is below: its old priority.
+fn raise() -> Option<i32> {
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+    let old = unsafe { GetThreadPriority(GetCurrentThread()) };
+    (old < THREAD_PRIORITY_NORMAL.0 && unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) }.is_ok()).then(|| {
+        RAISED.hit();
+        old
+    })
+}
 
 impl WireGuard {
     fn take(site: &'static str) -> WireGuard {
@@ -53,24 +68,18 @@ impl WireGuard {
             std::thread::spawn(watch);
         });
         let start = std::time::Instant::now();
-        let mut g = None;
-        for _ in 0..64 {
-            match LIVE.try_lock() {
-                Ok(x) => g = Some(x),
-                Err(std::sync::TryLockError::Poisoned(e)) => g = Some(e.into_inner()),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    std::hint::spin_loop();
-                    continue;
-                }
+        // Taken at once if free, else blocked on (no spinning: the holds are short, and a
+        // spinner takes a core from the holder).
+        let g = match LIVE.try_lock() {
+            Ok(x) => x,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let g = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+                WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                g
             }
-            break;
-        }
-        let g = g.unwrap_or_else(|| {
-            WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let g = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-            WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            g
-        });
+        };
         let now = std::time::Instant::now();
         let waited = (now - start).as_nanos() as u64;
         host::meter::count("stream: wire lock waited, microseconds", waited / 1000, false);
@@ -86,7 +95,7 @@ impl WireGuard {
                 None => hs.push((site, 0, 0, waited)),
             }
         }
-        WireGuard(g, site, now)
+        WireGuard(g, site, now, raise())
     }
 }
 
@@ -94,6 +103,11 @@ impl Drop for WireGuard {
     fn drop(&mut self) {
         let held = self.2.elapsed().as_nanos() as u64;
         HOLDER.lock().unwrap_or_else(|e| e.into_inner()).2 = None;
+        if let Some(old) = self.3 {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
+            // The lock is let go just after this (the guard's field drops after this body).
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(old)) };
+        }
         host::meter::count("stream: wire lock held, microseconds", held / 1000, false);
         let mut hs = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
         match hs.iter_mut().find(|x| x.0 == self.1) {
@@ -192,8 +206,24 @@ impl Card for NoCard {
     fn free(&mut self, _: u64) {}
 }
 
+/// Submits an open copy batch about once a millisecond (the game's queues wait for its value).
+fn flusher() {
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        if crate::card::BATCH_OPEN.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let mut g = wire_lock!();
+            if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+                if let Err(e) = c.flush() {
+                    host::log!("stream: a copy batch refused: {e}");
+                }
+            }
+        }
+    }
+}
+
 pub fn start() {
     START.call_once(|| {
+        std::thread::Builder::new().name("stream flusher".into()).spawn(flusher).expect("the flusher thread");
         mem::on_pool(on_pool);
         gfx::on_console_size(console_size);
         gfx::on_processor_textures(texture_mapped, mapped_frame);
@@ -481,6 +511,12 @@ pub unsafe fn xg_rows(base: u64, sub: u32, src: *const u8, pitch: usize, plane: 
 /// game writes them (the pool's processor window for an address in the GPU window, the game's
 /// own move; else the address itself), converted once a frame from now on.
 fn texture_mapped(va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) {
+    if let Err(Conv::Mapped(va, res, d)) = hand(Conv::Mapped(va, res.clone(), *d), true) {
+        texture_mapped_now(va, &res, &d);
+    }
+}
+
+fn texture_mapped_now(va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) {
     let mut g = wire_lock!();
     let Some(l) = live(&mut g) else {
         host::stub!("stream: a texture mapped before the pool exists (not converted)");
@@ -501,6 +537,14 @@ fn texture_mapped(va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D12Res
 /// Once a frame (gfx, after a present; None: released ones dropped, nothing converted) and at a
 /// texture's unmap (its address: converted).
 fn mapped_frame(only: Option<u64>) {
+    // An unmap's conversion is gated (the game's next lists read it); once a frame only drops
+    // released textures and counts.
+    if let Err(Conv::Frame(only)) = hand(Conv::Frame(only), only.is_some()) {
+        mapped_frame_now(only);
+    }
+}
+
+fn mapped_frame_now(only: Option<u64>) {
     let jobs = {
         let mut g = wire_lock!();
         match live(&mut g).and_then(|l| l.card.as_mut()) {
@@ -537,6 +581,12 @@ fn fill_and_finish(jobs: Vec<(Job, u64, usize)>) {
 /// Bink decoded a frame into the planes at processor addresses `planes`: their textures are
 /// converted, the lock held only to make the uploads and record the copies.
 pub fn bink_decoded(planes: &[u64]) {
+    if let Err(Conv::Planes(planes)) = hand(Conv::Planes(planes.to_vec()), true) {
+        bink_decoded_now(&planes);
+    }
+}
+
+fn bink_decoded_now(planes: &[u64]) {
     let jobs = {
         let mut g = wire_lock!();
         match live(&mut g).and_then(|l| l.card.as_mut()) {
@@ -579,8 +629,185 @@ pub fn arrived_pages(pages: &[u64], off: u64, len: u64) {
     report(l);
 }
 
+// --- The converter: what the game's threads ask (a map, an unmap, a Bink decode, present's
+// once-a-frame pass) is handed to one thread of stream's, so no game thread takes the wire lock
+// for it. A conversion the game's next lists read takes a ticket: every queue running the game's
+// lists waits for the gate fence to reach it (gfx's waits before submits), and the converter
+// signals the gate on the copy queue after the conversion's copies, in ticket order, whether the
+// conversion copied anything or not. A PC game's texture upload: the call returns at once and
+// the card waits on the upload's fence. `VICTORY_STREAM_CONVERTER=0` converts on the calling
+// thread, as before.
+
+enum Conv {
+    Mapped(u64, windows::Win32::Graphics::Direct3D12::ID3D12Resource, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC),
+    Frame(Option<u64>),
+    Planes(Vec<u64>),
+}
+// SAFETY: Direct3D 12 resources may be used from any thread.
+unsafe impl Send for Conv {}
+
+/// The gate fence and the copy queue that signals it.
+struct Gate(windows::Win32::Graphics::Direct3D12::ID3D12Fence, std::sync::OnceLock<windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue>);
+// SAFETY: Direct3D 12 fences and queues may be used from any thread.
+unsafe impl Send for Gate {}
+unsafe impl Sync for Gate {}
+
+/// The queue and the last ticket given.
+static CONV: Mutex<(std::collections::VecDeque<(Conv, u64)>, u64)> = Mutex::new((std::collections::VecDeque::new(), 0));
+static CONV_READY: std::sync::Condvar = std::sync::Condvar::new();
+static GATE: std::sync::OnceLock<Gate> = std::sync::OnceLock::new();
+static CONVERTER: Once = Once::new();
+static HANDED: host::Counter = host::Counter::new("stream: conversions the game's threads handed to the converter (no wire lock on their thread)");
+static GATED: host::Counter = host::Counter::new("stream: handed conversions the game's next lists wait for (gate fence tickets)");
+static ON_CALLER: host::Counter = host::Counter::new("stream: conversions run on the game's thread (no device yet, or VICTORY_STREAM_CONVERTER=0)");
+static CONV_PANICKED: host::Counter = host::Counter::new("stream: handed conversions that panicked (their ticket still passed)");
+static GATE_ON_PROCESSOR: host::Counter = host::Counter::new("stream: gate tickets passed on the processor (no copy queue yet)");
+
+fn gate() -> Option<&'static Gate> {
+    if let Some(g) = GATE.get() {
+        return Some(g);
+    }
+    let f = unsafe { gfx::device()?.CreateFence(0, windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE) }.ok()?;
+    let _ = GATE.set(Gate(f, std::sync::OnceLock::new()));
+    GATE.get()
+}
+
+fn converter_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_STREAM_CONVERTER").map_or(true, |v| v != "0"))
+}
+
+/// Hands `c` to the converter (`gated`: with a ticket the game's next lists wait for). Err
+/// gives it back to be done on the calling thread.
+fn hand(c: Conv, gated: bool) -> Result<(), Conv> {
+    if !converter_on() {
+        ON_CALLER.hit();
+        return Err(c);
+    }
+    let Some(g) = gate() else {
+        ON_CALLER.hit();
+        return Err(c);
+    };
+    let t = {
+        let mut q = CONV.lock().unwrap_or_else(|e| e.into_inner());
+        let t = if gated {
+            q.1 += 1;
+            q.1
+        } else {
+            0
+        };
+        q.0.push_back((c, t));
+        t
+    };
+    CONVERTER.call_once(|| {
+        std::thread::Builder::new().name("stream converter".into()).spawn(converter).expect("the converter thread");
+    });
+    CONV_READY.notify_one();
+    HANDED.hit();
+    if t != 0 {
+        GATED.hit();
+        gfx::wait_before_next_submits(&g.0, t);
+    }
+    Ok(())
+}
+
+fn converter() {
+    loop {
+        let (c, t) = {
+            let mut q = CONV.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(x) = q.0.pop_front() {
+                    break x;
+                }
+                q = CONV_READY.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match c {
+            Conv::Mapped(va, res, d) => texture_mapped_now(va, &res, &d),
+            Conv::Frame(only) => mapped_frame_now(only),
+            Conv::Planes(p) => bink_decoded_now(&p),
+        }));
+        if done.is_err() {
+            CONV_PANICKED.hit();
+        }
+        if t != 0 {
+            pass(t);
+        }
+    }
+}
+
+/// Ticket `t` passed: signalled on the copy queue after what the conversion submitted there
+/// (its batch submitted first).
+fn pass(t: u64) {
+    let g = GATE.get().expect("a ticket without its gate");
+    let q = {
+        let mut w = wire_lock!();
+        match live(&mut w).and_then(|l| l.card.as_mut()) {
+            Some(c) => {
+                let _ = c.flush();
+                Some(g.1.get_or_init(|| c.copy_queue()))
+            }
+            None => g.1.get(),
+        }
+    };
+    let signalled = q.is_some_and(|q| unsafe { q.Signal(&g.0, t) }.is_ok());
+    if !signalled {
+        // Nothing was copied for any ticket yet (no card), or the queue refused: the gate passes
+        // here, never left behind.
+        GATE_ON_PROCESSOR.hit();
+        let _ = unsafe { g.0.Signal(t) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// Handed conversions pass their tickets in order, whatever they did (here: no pool, so
+    /// each does nothing), and the gate reaches the last ticket on the copy queue; the caller
+    /// takes no wire lock.
+    #[test]
+    fn handed_conversions_pass_the_gate_in_order() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        let dev: ID3D12Device = unsafe {
+            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+            let mut d: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+            d.unwrap()
+        };
+        let q: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() }) }.unwrap();
+        let fence: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let gate = Gate(fence.clone(), std::sync::OnceLock::new());
+        let _ = gate.1.set(q);
+        assert!(GATE.set(gate).is_ok(), "the gate is this test's");
+        // The lock held here the whole time: a hand must not need it.
+        let held = wire_lock!();
+        let (handed, gated) = (HANDED.get(), GATED.get());
+        for k in 0..5u64 {
+            assert!(hand(Conv::Frame(Some(0x1000 * k)), true).is_ok());
+        }
+        assert!(hand(Conv::Frame(None), false).is_ok());
+        assert_eq!((HANDED.get() - handed, GATED.get() - gated), (6, 5));
+        drop(held);
+        let t = std::time::Instant::now();
+        while unsafe { fence.GetCompletedValue() } < 5 {
+            assert!(t.elapsed().as_secs() < 20, "the gate reached {}", unsafe { fence.GetCompletedValue() });
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(unsafe { fence.GetCompletedValue() }, 5, "the last ticket, in order");
+        assert_eq!(CONV.lock().unwrap().1, 5);
+        // The game thread's cost of a gated hand (queue, ticket, gfx's wait list: none here).
+        let n = 2000u64;
+        let t = std::time::Instant::now();
+        for k in 0..n {
+            assert!(hand(Conv::Frame(Some(k)), true).is_ok());
+        }
+        let per = t.elapsed().as_nanos() as f64 / n as f64 / 1000.0;
+        eprintln!("a gated hand: {per:.2} us on the calling thread");
+        assert!(per < 50.0, "{per} us a hand");
+    }
+
     /// A wait of over 2 s for the wire lock is logged with the holder's site; the waiter then
     /// gets the lock when the holder lets go.
     #[test]
