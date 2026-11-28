@@ -34,6 +34,8 @@ use tree::*;
 mod stage;
 use stage::*;
 mod prelude;
+/// Lane G: descriptor forms built in scalar registers (G13).
+mod views;
 use prelude::*;
 
 pub const PIXEL: u32 = 0;
@@ -154,6 +156,9 @@ enum Sym {
     HeapDesc(u32, u32, bool),
 }
 
+/// The register space root constants are declared in, at b{root parameter index} (gfx roots.rs
+/// moves the game's constants parameters there).
+pub const ROOT_CONSTANT_SPACE: u32 = 901;
 pub const DXC_ARGS: &[&str] = &["-Gis", "-denorm", "ftz", "-HV", "2021", "-O3"];
 /// The reference check's arguments on WARP: the same program, with the exact fused multiply-add
 /// (WARP does not fuse FMad; the card does, see the prelude's fmaf).
@@ -558,8 +563,19 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
             }
         }
         // Root constants arrive in user registers: dword j of root constant bR in base + off + j.
+        // Every root constants parameter arrives, layout record or not: the program's own blob
+        // (fssm.rs, root row kind 0) puts b500's four dwords at the same first register in
+        // programs whose layout has no 0x41 record for it.
+        let mut consts = lay.constants.clone();
+        for (k, x) in rs.params.iter().enumerate() {
+            if let Param::Constants { reg, .. } = x {
+                if !consts.iter().any(|&(_, i)| i as usize == k) {
+                    consts.push((*reg, k as u32));
+                }
+            }
+        }
         if let Some(base) = layout::table_base(p.stage) {
-            for &(reg, idx) in &lay.constants {
+            for &(reg, idx) in &consts {
                 let Some(&Param::Constants { reg: r0, num }) = rs.params.get(idx as usize) else {
                     return refuse(format!("root constants b{reg}: parameter {idx} is not root constants"));
                 };
@@ -567,15 +583,19 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
                     return refuse(format!("root constants b{reg}: parameter {idx} is b{r0}"));
                 }
                 let off = first(idx as usize);
-                let names: Vec<String> = (0..num).map(|j| format!("rc{reg}_{j}")).collect();
-                c.decls.push(format!("cbuffer rc{reg} : register(b{reg}, space0) {{ uint {}; }};", names.join(", ")));
+                // By parameter index, the game's own key for root constants (it sets them with
+                // SetGraphicsRoot32BitConstants(index)): gfx rewrites each game constants
+                // parameter k to b{k} in ROOT_CONSTANT_SPACE (lanes H and C), so the register the
+                // program's own root signature names (which differs from the pipeline's) is unused.
+                let names: Vec<String> = (0..num).map(|j| format!("rc{idx}_{j}")).collect();
+                c.decls.push(format!("cbuffer rc{idx} : register(b{idx}, space{ROOT_CONSTANT_SPACE}) {{ uint {}; }};", names.join(", ")));
                 c.used_rc.push((reg, num, idx));
                 for j in 0..num {
                     let r = base + off + j;
                     c.sym.remove(&r);
                     c.written_s.insert(r);
                     c.max_s = c.max_s.max(r);
-                    writeln!(c.body, "    s{r} = rc{reg}_{j};").unwrap();
+                    writeln!(c.body, "    s{r} = rc{idx}_{j};").unwrap();
                 }
             }
         }
@@ -590,6 +610,8 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     let numthreads = match p.stage {
         PIXEL => { pixel_prologue(&mut c, env, &code, weights_ok)?; None }
         VERTEX => { vertex_prologue(&mut c, env, &code)?; None }
+        // Lane G: the mesh stage's launch registers are set where its tree is cut (ngg::mesh).
+        NGG => None,
         _ => Some(compute_prologue(&mut c, p, env)?),
     };
     if p.stage == NGG {
@@ -1293,6 +1315,19 @@ mod tests {
         let l = lift("t", &p).unwrap();
         assert!(l.hlsl.contains("v1 = f16rne(v0);") && l.hlsl.contains("v2 = asuint(f16tof32(v1 >> 0u));"), "{}", l.hlsl);
         crate::dxc::Dxc::new().unwrap().compile(&l.hlsl, l.profile, DXC_ARGS).unwrap();
+    }
+
+    // v_mov_b32 v1, 1.0 ; v_mov_b32_sdwa v8, v1 (dst_sel WORD_0, dst_unused PRESERVE: v8 was
+    // never written, so only its low half is defined) ; v_cvt_f32_f16 v2, v8 (low half: fine) ;
+    // exp mrt0 v2 ; s_endpgm. A full read of v8 instead is refused.
+    #[test]
+    fn sdwa_word0_kept_into_an_unwritten_register() {
+        let p = prog(PIXEL, &[0x7e02_02f2, 0x7e10_02f9, 0x0006_1401, 0x7e04_1708, 0xf800_0801, 0x8080_8002, 0xbf81_0000, isa::S_CODE_END]);
+        let l = lift("t", &p).unwrap();
+        assert!(l.hlsl.contains("v8 = ((("), "{}", l.hlsl);
+        crate::dxc::Dxc::new().unwrap().compile(&l.hlsl, l.profile, DXC_ARGS).unwrap();
+        let q = prog(PIXEL, &[0x7e02_02f2, 0x7e10_02f9, 0x0006_1401, 0xf800_0801, 0x8080_8008, 0xbf81_0000, isa::S_CODE_END]);
+        assert!(lift("t", &q).err().unwrap().contains("reads v8 with only its low half written"));
     }
 
     // Pixel quad_perm: v_mov_b32 v1, 1.0 ; v_subrev_f32 v2, v1 (DPP quad_perm 0x55: every lane

@@ -22,9 +22,18 @@ pub(super) fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         (Enc::Sop1, "s_wqm_b64") if s0 == EXEC && d == EXEC => return Ok(()),
         (Enc::Sop1, "s_mov_b64") if d == EXEC && c.exec_saves.contains(&s0) => return Ok(()),
         (Enc::Sop2, "s_and_b64") if d == EXEC && ((s0 == EXEC && c.exec_saves.contains(&s1)) || (s1 == EXEC && c.exec_saves.contains(&s0))) => return Ok(()),
+        (Enc::Sop1, "s_mov_b64") if views::mov64(c, d, s0)? => return Ok(()),
         (Enc::Sop1, "s_mov_b64") if d < 104 && s0 < 104 && matches!((c.sym.get(&s0), c.sym.get(&(s0 + 1))), (Some(Sym::Vb(0)), Some(Sym::Vb(1)))) => {
             set_sym(c, d, Sym::Vb(0))?;
             set_sym(c, d + 1, Sym::Vb(1))?;
+            return Ok(());
+        }
+        // Lane H: a copy of a descriptor's (or table pointer's) two dwords stays symbolic, as
+        // s_mov_b32 copies one (386 compute programs copy a V# this way).
+        (Enc::Sop1, "s_mov_b64") if d < 104 && s0 < 104 && c.sym.contains_key(&s0) && c.sym.contains_key(&(s0 + 1)) => {
+            let (lo, hi) = (c.sym[&s0], c.sym[&(s0 + 1)]);
+            set_sym(c, d, lo)?;
+            set_sym(c, d + 1, hi)?;
             return Ok(());
         }
         // The compiler's raw-view rewrite of a loaded buffer descriptor (guide 8.1.8 Table 35/37:

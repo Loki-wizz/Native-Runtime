@@ -60,6 +60,11 @@ mod tests {
         });
         let mut v: Vec<_> = why.into_inner().unwrap().into_iter().collect();
         v.sort_by_key(|x| std::cmp::Reverse(x.1.len()));
+        // NGG_OUT: every key with its reason, one per line.
+        if let Ok(f) = std::env::var("NGG_OUT") {
+            std::fs::write(f, v.iter().flat_map(|(w, ks)| ks.iter().map(move |k| format!("{k}	{w}
+"))).collect::<String>()).unwrap();
+        }
         for (w, ks) in v {
             println!("{:5}  {}  (e.g. {})", ks.len(), w.chars().take(200).collect::<String>(), ks[0]);
         }

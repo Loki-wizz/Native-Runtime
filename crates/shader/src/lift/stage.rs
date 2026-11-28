@@ -291,7 +291,7 @@ pub(super) fn compute_prologue(c: &mut Ctx, p: &Program, env: &Env) -> Result<[u
     let w = |k: usize| u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
     let (r1, r2) = (w(5), w(6));
     if p.stage == COMPUTE {
-        compute::setup(c, r2);
+        compute::setup(c, r2, &p.code);
     }
     if r1 >> 16 & 3 != 0 || r1 >> 23 & 1 != 0 || r1 >> 21 & 1 != 1 {
         return refuse(format!("compute float mode {:#x} (fp32 denormals kept, IEEE mode or no DX10 clamp)", r1 >> 12 & 0xff));
