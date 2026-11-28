@@ -46,10 +46,20 @@ pub(crate) const XG_NO_TEXTURE: usize = 5;
 
 pub(crate) fn note_fill(va: u64, route: usize, bytes: u64) {
     let mut f = FILLS.lock().unwrap();
-    let e = &mut f.entry(va).or_default()[route];
+    let r = f.entry(va).or_default();
+    if route == XG_NO_TEXTURE && r[XG_NO_TEXTURE].0 == 0 {
+        XG_FIRST.hit();
+    }
+    if route == MADE_WRITTEN && r[XG_NO_TEXTURE].0 > 0 && r[MADE_WRITTEN].0 == 0 {
+        XG_THEN_MADE.hit();
+    }
+    let e = &mut r[route];
     e.0 += 1;
     e.1 += bytes;
 }
+
+static XG_FIRST: host::Counter = host::Counter::new("xg: addresses XG copied into before any card texture of ours was there");
+static XG_THEN_MADE: host::Counter = host::Counter::new("xg: of those, made at their view afterwards from the console bytes the copy wrote (the rest never reach the card)");
 
 /// One line on the texture at game address `va` (a bound view's resource): what stream made
 /// there and what it filled, by route; for an address stream never saw, the nearest one below.
@@ -158,12 +168,21 @@ type Run = (usize, u64, u64);
 /// texture's land in it (copied once, on the copy queue), and gives it back when its page leaves
 /// the GPU view. A tile with no card memory reads zeros (counted where binds resolve).
 struct Window {
-    part_tiles: u64,
+    /// Each part's first window tile and tiles (parts overlap: `make_window`).
+    spans: Vec<(u64, u64)>,
     parts: Vec<ID3D12Resource>,
     /// Card memory of each window tile that has some.
     runs: HashMap<u32, Run>,
     /// Each tile's generation: a copy begun for an older one is dropped.
     gens: HashMap<u32, u64>,
+}
+
+impl Window {
+    /// Every part holding window tile `tile`, with the tile's index in it (two in an overlap).
+    fn holding(&self, tile: u32) -> Vec<(&ID3D12Resource, u32)> {
+        let t = tile as u64;
+        self.spans.iter().zip(&self.parts).filter(|((at, n), _)| (*at..at + n).contains(&t)).map(|((at, _), p)| (p, (t - at) as u32)).collect()
+    }
 }
 
 static WINDOW_PARTS: host::Counter = host::Counter::new("stream: card buffers over the streaming window (its outer home; parts the card's per-resource size)");
@@ -177,11 +196,12 @@ static FILLED: std::sync::OnceLock<(u64, u64, Box<[std::sync::atomic::AtomicU64]
 
 fn set_filled(t: u32, on: bool) {
     if let Some((_, _, bits)) = FILLED.get() {
-        let (w, b) = (t as usize / 64, 1u64 << (t % 64));
+        // (A tile past the bits: a later window of a test process; the first one's bits stay.)
+        let (Some(word), b) = (bits.get(t as usize / 64), 1u64 << (t % 64)) else { return };
         if on {
-            bits[w].fetch_or(b, std::sync::atomic::Ordering::Release);
+            word.fetch_or(b, std::sync::atomic::Ordering::Release);
         } else {
-            bits[w].fetch_and(!b, std::sync::atomic::Ordering::Release);
+            word.fetch_and(!b, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -283,7 +303,13 @@ impl Job {
     /// The range's console bytes (`src`, its whole length) into the upload buffer.
     pub fn fill(&mut self, src: &[u8]) {
         match &self.what {
-            What::Levels { desc, pattern, levels, subs, .. } => fill_levels(&self.up, desc, pattern, levels, subs, &|_| src),
+            // A range starts at its level (or its slice's tail block, whose levels start at 0);
+            // a mipped volume's one range at the volume, each level at its start.
+            What::Levels { desc, pattern, levels, subs, .. } => {
+                let whole = levels.first().is_some_and(|l| l.zplane > 0);
+                let mips = desc.MipLevels as u32;
+                fill_levels(&self.up, desc, pattern, levels, subs, &|sub| if whole { &src[levels[(sub % mips) as usize].start..] } else { src })
+            }
             // SAFETY: the mapping is `len` bytes, the job's own.
             What::Buffer { .. } => unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), self.up.at, self.up.len.min(src.len())) },
             What::Whole { desc, pattern, levels, subs, slice, .. } => {
@@ -569,11 +595,33 @@ impl D3dCard {
         // error 31 on a raw view 18 GiB into one 24 GiB buffer, then the device is removed), which
         // 8 GiB keeps for every element of 2 bytes or more.
         // ponytail: a 1-byte typed view past 4 GiB of a part still fails; halve again if one shows.
+        // Parts overlap by an eighth of a part when there is more than one (each maps the next
+        // part's first tiles too, the same card memory): a buffer up to that size across a part
+        // boundary lies whole in one part, so a view of it is one real resource (gfx's "buffer
+        // view across homes" stop, X-416).
+        // ponytail: an eighth of 8 GiB (1 GiB); a game buffer larger than that across a boundary
+        // still stops; widen the overlap if one shows.
         let mut part = (size.min(1u64 << (bits - 1)).min(8 << 30) / tile).max(1) * tile;
+        let spans = |part: u64| -> Vec<(u64, u64)> {
+            if size <= part {
+                return vec![(0, size)];
+            }
+            let stride = (part - (part / 8 / tile).max(1) * tile).max(tile);
+            let mut v = vec![];
+            let mut at = 0;
+            loop {
+                let len = part.min(size - at);
+                v.push((at, len));
+                if at + len >= size {
+                    break v;
+                }
+                at += stride;
+            }
+        };
         let parts = loop {
-            let made: windows::core::Result<Vec<ID3D12Resource>> = (0..size.div_ceil(part))
-                .map(|k| {
-                    let len = part.min(size - k * part);
+            let made: windows::core::Result<Vec<ID3D12Resource>> = spans(part)
+                .into_iter()
+                .map(|(_, len)| {
                     let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: len, Height: 1, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_UNKNOWN, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
                     let mut r: Option<ID3D12Resource> = None;
                     unsafe { self.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)? };
@@ -589,15 +637,16 @@ impl D3dCard {
                 Err(e) => return Err(e),
             }
         };
-        host::log!("stream: the streaming window is {} card buffer(s) of {} MiB (the card's resources hold {bits} address bits)", parts.len(), part >> 20);
-        for (k, r) in parts.iter().enumerate() {
+        let spans = spans(part);
+        host::log!("stream: the streaming window is {} card buffer(s) of {} MiB, {} MiB apart (the card's resources hold {bits} address bits)", parts.len(), part >> 20, spans.get(1).map_or(part, |s| s.0) >> 20);
+        let homes: Vec<(usize, usize, ID3D12Resource)> = spans.iter().zip(&parts).map(|(&(at, len), r)| {
             WINDOW_PARTS.hit();
-            let at = base + k as u64 * part;
-            mem::set_outer_home_filled(at as usize, part.min(size - k as u64 * part) as usize, r, 0, window_filled);
-        }
+            ((base + at) as usize, len as usize, r.clone())
+        }).collect();
+        mem::set_outer_homes_filled(&homes, window_filled);
         let words = (size / tile).div_ceil(64) as usize;
         let _ = FILLED.set((base, size, (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect()));
-        self.window = Some(Window { part_tiles: part / tile, parts, runs: HashMap::new(), gens: HashMap::new() });
+        self.window = Some(Window { spans: spans.iter().map(|&(at, len)| (at / tile, len / tile)).collect(), parts, runs: HashMap::new(), gens: HashMap::new() });
         Ok(())
     }
 
@@ -647,7 +696,7 @@ impl D3dCard {
             STALE_JOBS.hit();
             return;
         }
-        let (part, at) = (w.parts[(tile as u64 / w.part_tiles) as usize].clone(), (tile as u64 % w.part_tiles) * crate::pool::TILE + lo);
+        let (part, at) = w.holding(tile).first().map(|&(p, k)| (p.clone(), k as u64 * crate::pool::TILE + lo)).expect("every window tile is in a part");
         let r = (|| -> windows::core::Result<()> {
             let s = self.slot()?;
             unsafe { s.list.CopyBufferRegion(&part, at, &j.up.buf, j.up.run.1, j.len) };
@@ -964,7 +1013,15 @@ impl D3dCard {
         mem::set_home(va as usize, len as usize, &res, 0);
         let block = pattern.block_bytes() as u64;
         let mut ranges = Vec::new();
-        for a in 0..slices {
+        // A volume's mip chain lies in block planes, every level's planes among the others'
+        // (layout::volume_chain): one range of the whole volume carries all its levels.
+        let volume = levels.first().is_some_and(|l| l.zplane > 0);
+        if volume {
+            let r = id(va, len);
+            ranges.push((va, len, r));
+            self.tex_ranges.insert(r, TexRange { tex: va, subs: (0..mips).collect(), len, held: false });
+        }
+        for a in (0..slices).filter(|_| !volume) {
             let base = va + a as u64 * slice as u64;
             let tail: Vec<u32> = (0..mips).filter(|&i| levels[i as usize].tail.is_some()).map(|i| a * mips + i).collect();
             if !tail.is_empty() {
@@ -1169,7 +1226,11 @@ impl D3dCard {
         self.drop_texture(va);
         if let Some(h) = mem::home(va).filter(|h| unsafe { h.resource.GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
             FOREIGN.hit();
-            host::log!("stream: written texture at {va:#x} over another card texture's home (offset {:#x}): that home gives way", h.offset);
+            // Not one of stream's (those over the span were dropped above, their homes cleared):
+            // gfx's own (a target or shader-written texture the game placed there), which keeps
+            // its resource and its base's home; only lookups in this span now find the new one.
+            let o = unsafe { h.resource.GetDesc() };
+            host::log!("stream: written texture at {va:#x} ({}x{}x{} format {} levels {}) over another card texture's home (offset {:#x}: dim {} {}x{}x{} format {} levels {} flags {:#x}, gfx's): that home gives way in the span", d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.MipLevels, h.offset, o.Dimension.0, o.Width, o.Height, o.DepthOrArraySize, o.Format.0, o.MipLevels, o.Flags.0);
         }
         let desc = D3D12_RESOURCE_DESC {
             Dimension: d.Dimension,
@@ -1436,10 +1497,12 @@ impl Card for D3dCard {
                 }
             };
             let w = self.window.as_mut().unwrap();
-            let (part, at) = (&w.parts[(tile as u64 / w.part_tiles) as usize], (tile as u64 % w.part_tiles) as u32);
             let (heap, offset) = (&self.page_heaps[run.0], run.1 as u32);
-            let (coord, size, flags, n) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() }, D3D12_TILE_RANGE_FLAG_NONE, 1u32);
-            unsafe { self.queue.UpdateTileMappings(part, 1, Some(&coord), Some(&size), heap, 1, Some(&flags), Some(&offset), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE) };
+            // The same card memory in every part holding the tile.
+            for (part, at) in w.holding(tile) {
+                let (coord, size, flags, n) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() }, D3D12_TILE_RANGE_FLAG_NONE, 1u32);
+                unsafe { self.queue.UpdateTileMappings(part, 1, Some(&coord), Some(&size), heap, 1, Some(&flags), Some(&offset), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE) };
+            }
             w.runs.insert(tile, run);
             set_filled(tile, true);
             WINDOW_TILES.hit();
@@ -1455,9 +1518,10 @@ impl Card for D3dCard {
         let Some(w) = self.window.as_mut() else { return };
         *w.gens.entry(tile).or_insert(0) += 1;
         let Some(run) = w.runs.remove(&tile) else { return };
-        let (part, at) = (&w.parts[(tile as u64 / w.part_tiles) as usize], (tile as u64 % w.part_tiles) as u32);
-        let (coord, size, flags, n) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() }, D3D12_TILE_RANGE_FLAG_NULL, 1u32);
-        unsafe { self.queue.UpdateTileMappings(part, 1, Some(&coord), Some(&size), None, 1, Some(&flags), Some(&0u32), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE) };
+        for (part, at) in w.holding(tile) {
+            let (coord, size, flags, n) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() }, D3D12_TILE_RANGE_FLAG_NULL, 1u32);
+            unsafe { self.queue.UpdateTileMappings(part, 1, Some(&coord), Some(&size), None, 1, Some(&flags), Some(&0u32), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE) };
+        }
         set_filled(tile, false);
         WINDOW_TILES_BACK.hit();
         self.on_card -= crate::pool::TILE;
@@ -1897,14 +1961,62 @@ mod tests {
         }
     }
 
+    /// A window larger than a part (the software renderer's parts are 2 GiB: its resources hold
+    /// 32 address bits) is parts that overlap by an eighth: a buffer across the first part's end
+    /// has one home covering it (gfx's views stay one resource), and bytes of a tile in the
+    /// overlap are the same card memory in both parts.
+    #[test]
+    fn window_parts_overlap_across_their_boundaries() {
+        let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
+        let (base, window) = (0x10_0000_0000u64, 5u64 << 30);
+        card.make_window(base, window).unwrap();
+        let w = card.window.as_ref().unwrap();
+        assert!(w.parts.len() > 1, "{:?}", w.spans);
+        let (stride, part) = (w.spans[1].0 * TILE, w.spans[0].1 * TILE);
+        assert!(part > stride && w.spans.last().map(|(a, n)| (a + n) * TILE) == Some(window));
+        // A 128 KiB buffer across part 0's stride: covered by part 0, which holds it whole.
+        let at = base + stride - 64 * 1024;
+        let h = mem::home_covering(at, 128 * 1024, mem::Access::Unknown).unwrap();
+        assert_eq!((h.resource.as_raw(), h.offset), (w.parts[0].as_raw(), stride - 64 * 1024));
+        assert!(h.contiguous >= 128 * 1024);
+        // A tile in the overlap gets card memory once, mapped in both parts.
+        let tile = (stride / TILE) as u32 + 1;
+        assert_eq!(w.holding(tile).len(), 2);
+        let mem_bytes: Vec<u8> = (0..TILE as usize).map(|i| (i % 253) as u8 | 1).collect();
+        card.window_bytes(tile, 0, 0, TILE);
+        drain_pages(&mut card, &mem_bytes);
+        wait_idle(&card);
+        let w = card.window.as_ref().unwrap();
+        let both: Vec<Vec<u8>> = w.holding(tile).iter().map(|&(p, k)| (p.clone(), k)).collect::<Vec<_>>().into_iter().map(|(p, k)| read_part(&mut card, &p, k as u64 * TILE, 4096)).collect();
+        assert_eq!(both[0], mem_bytes[..4096]);
+        assert_eq!(both[1], mem_bytes[..4096]);
+        mem::clear_outer_home(base as usize);
+    }
+
+    /// `len` bytes of window part `part` from byte `off`, read back.
+    fn read_part(card: &mut D3dCard, part: &ID3D12Resource, off: u64, len: u64) -> Vec<u8> {
+        let back = buffer(&card.device, D3D12_HEAP_TYPE_READBACK, len, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+        let s = card.slot().unwrap();
+        unsafe { s.list.CopyBufferRegion(&back, 0, part, off, len) };
+        card.submit(s, back.clone(), true).unwrap();
+        wait_idle(card);
+        let mut p = std::ptr::null_mut();
+        unsafe {
+            back.Map(0, None, Some(&mut p)).unwrap();
+            let v = std::slice::from_raw_parts(p.cast::<u8>(), len as usize).to_vec();
+            back.Unmap(0, None);
+            v
+        }
+    }
+
     /// `len` bytes of the window buffer from window offset `off`, read back.
     fn read_window(card: &mut D3dCard, off: u64, len: u64) -> Vec<u8> {
         let w = card.window.as_ref().unwrap();
-        let part_bytes = w.part_tiles * TILE;
-        let part = w.parts[(off / part_bytes) as usize].clone();
+        let (part, at) = w.holding((off / TILE) as u32)[0];
+        let (part, part_off) = (part.clone(), at as u64 * TILE + off % TILE);
         let back = buffer(&card.device, D3D12_HEAP_TYPE_READBACK, len, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
         let s = card.slot().unwrap();
-        unsafe { s.list.CopyBufferRegion(&back, 0, &part, off % part_bytes, len) };
+        unsafe { s.list.CopyBufferRegion(&back, 0, &part, part_off, len) };
         card.submit(s, back.clone(), true).unwrap();
         wait_idle(card);
         let mut p = std::ptr::null_mut();
