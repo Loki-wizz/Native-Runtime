@@ -110,6 +110,9 @@ fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, de
 /// A shader-resource view (None: the resource's default view).
 pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let d = d.map(|d| D3D12_SHADER_RESOURCE_VIEW_DESC { Format: crate::pcrange::format(d.Format, "a shader-resource view"), ..*d });
+    if let Some(v) = d.filter(|v| v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        crate::pcrange::buffer_view_flags(unsafe { v.Anonymous.Buffer }.Flags.0, "a shader-resource view");
+    }
     let d = d.as_ref();
     let key = (0, res as usize, 0, words(d));
     view(dev, key, res, std::ptr::null_mut(), dest, |at| unsafe {
@@ -120,6 +123,9 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
 /// An unordered-access view (None: the resource's default view).
 pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let d = d.map(|d| D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: crate::pcrange::format(d.Format, "an unordered-access view"), ..*d });
+    if let Some(v) = d.filter(|v| v.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+        crate::pcrange::buffer_view_flags(unsafe { v.Anonymous.Buffer }.Flags.0, "an unordered-access view");
+    }
     let d = d.as_ref();
     let key = (1, res as usize, counter as usize, words(d));
     view(dev, key, res, counter, dest, |at| unsafe {

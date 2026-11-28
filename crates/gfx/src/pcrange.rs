@@ -2,11 +2,14 @@
 //! Each is checked here before it reaches the PC driver. A value the PC lacks is a named
 //! translation or a named stop, never passed raw: a raw rect-list topology hung the card.
 //!
-//! The console-only values are the kit header's enums set against the Windows SDK's. The only
-//! one seen in the game so far is the rect list: list slot 20's topology 17, and the
-//! pipeline topology type 0x13 in four of 53,152 pipelines. Flag words are masked where they
-//! are made (resource flags in `pc_desc1`); console sampler address modes are checked in
-//! `console_sampler`.
+//! The console's values are the kit header's enums set against the Windows SDK's, by value and
+//! by meaning (lane X's table, X-654). Some numbers the PC has mean something else on the console
+//! (formats 189..191, resource flag 0x80 and 0x100, query heap type 7, descriptor heap type 4,
+//! resource state 0x100000), so being in the PC's range is not enough.
+//!
+//! The only console-only value seen in the game so far is the rect list: list slot 20's
+//! topology 17, and the pipeline topology type 0x13 in four of 53,152 pipelines. Console
+//! sampler address modes are checked in `console_sampler`.
 
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -38,11 +41,12 @@ pub(crate) fn topology(t: D3D_PRIMITIVE_TOPOLOGY) -> D3D_PRIMITIVE_TOPOLOGY {
 }
 
 /// A DXGI format number as the PC's: its own, or the console's sampler-feedback numbers (187,
-/// 188) moved to the PC's (189, 190). None for the console's own formats (116..120) and
-/// unknown numbers.
+/// 188) moved to the PC's (189, 190). None for the console's own formats (116..120, and 189..191:
+/// R10G10B10_SNORM_A2_UNORM, R4G4_UNORM, R24G8_UNORM, numbers the PC uses for other formats)
+/// and unknown numbers.
 fn format_number(v: u32) -> Option<u32> {
     match v {
-        0..=115 | 130..=132 | 189..=191 => Some(v),
+        0..=115 | 130..=132 => Some(v),
         187 | 188 => {
             FEEDBACK_FORMATS.hit();
             Some(v + 2)
@@ -56,7 +60,7 @@ pub(crate) fn format(f: DXGI_FORMAT, at: &str) -> DXGI_FORMAT {
     match format_number(f.0 as u32) {
         Some(v) => DXGI_FORMAT(v as i32),
         None => {
-            host::log!("gfx: format {} in {at} (116..120 are the console's own)", f.0);
+            host::log!("gfx: format {} in {at} (116..120 and 189..191 are the console's own)", f.0);
             host::stop!("gfx: a format the PC lacks (console-only or unknown)");
         }
     }
@@ -65,7 +69,9 @@ pub(crate) fn format(f: DXGI_FORMAT, at: &str) -> DXGI_FORMAT {
 /// A query heap type: the console's no-sync kinds (9, 10, 11) are made as their plain kinds.
 pub(crate) fn query_heap_type(t: D3D12_QUERY_HEAP_TYPE) -> D3D12_QUERY_HEAP_TYPE {
     match t.0 {
-        0..=7 => t,
+        0..=6 => t,
+        // The console's copy-engine timestamps (7) and its no-sync kinds (9, 10, 11).
+        7 => D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP,
         9 | 10 | 11 => {
             NO_SYNC_QUERIES.hit();
             [D3D12_QUERY_HEAP_TYPE_OCCLUSION, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP][t.0 as usize - 9]
@@ -74,6 +80,113 @@ pub(crate) fn query_heap_type(t: D3D12_QUERY_HEAP_TYPE) -> D3D12_QUERY_HEAP_TYPE
             host::log!("gfx: query heap type {v}");
             host::stop!("gfx: a query heap type the PC lacks (console-only or unknown)");
         }
+    }
+}
+
+/// A query type in EndQuery and ResolveQueryData: the PC's (0..8, 10); the console's
+/// predication status (12) and unknown types a named stop.
+pub(crate) fn query_type(t: D3D12_QUERY_TYPE) -> D3D12_QUERY_TYPE {
+    if !matches!(t.0, 0..=8 | 10) {
+        host::log!("gfx: query type {}", t.0);
+        host::stop!("gfx: a query type the PC lacks (console-only or unknown)");
+    }
+    t
+}
+
+/// Console bits a flag word loses on its way to the PC, logged once per word and pattern.
+fn dropped(what: &str, bits: i32) {
+    static SEEN: std::sync::Mutex<Vec<(String, i32)>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap();
+    if bits != 0 && !seen.iter().any(|(w, b)| w == what && *b == bits) {
+        seen.push((what.to_string(), bits));
+        host::log!("gfx: console {what} bits {bits:#x} dropped (no PC meaning)");
+    }
+}
+
+/// Resource flags: the PC's 0x1..0x40 are the console's; the console's acceleration-structure
+/// flag (0x80) is the PC's 0x100; its compression and placement hints (0x100, 0x200 and 0x10000
+/// up) are dropped. (The PC's 0x80 is video-encode-only, which no game resource is.)
+pub(crate) fn resource_flags(f: i32) -> i32 {
+    dropped("resource flag", f & !0xff);
+    f & 0x7f | if f & 0x80 != 0 { 0x100 } else { 0 }
+}
+
+/// A legacy resource state: the console's present state (0x100000) is the PC's common (0); its
+/// preserve-compression bits (0x2000000..0x40000000) are dropped.
+pub(crate) fn state(s: i32) -> i32 {
+    dropped("resource state", s & 0x7e00_0000);
+    s & !(0x0010_0000 | 0x7e00_0000)
+}
+
+/// A legacy barrier's flags: the PC has begin-only and end-only (the console's 0x10000, keep the
+/// pipeline unflushed, is dropped).
+pub(crate) fn barrier_flags(f: i32) -> i32 {
+    dropped("barrier flag", f & !3);
+    f & 3
+}
+
+/// A command list or queue type: the console's copy engine (0x10, DMA) is the PC's copy type.
+pub(crate) fn list_type(t: D3D12_COMMAND_LIST_TYPE) -> D3D12_COMMAND_LIST_TYPE {
+    match t.0 {
+        0..=6 => t,
+        0x10 => D3D12_COMMAND_LIST_TYPE_COPY,
+        v => {
+            host::log!("gfx: command list type {v}");
+            host::stop!("gfx: a command list type the PC lacks");
+        }
+    }
+}
+
+/// A queue description: its type as above, the PC's one flag (no GPU timeout), and a priority the
+/// PC knows (normal, high, real time); the console's priority words are normal.
+pub(crate) fn queue(d: &mut D3D12_COMMAND_QUEUE_DESC) {
+    d.Type = list_type(d.Type);
+    dropped("queue flag", d.Flags.0 & !1);
+    d.Flags = D3D12_COMMAND_QUEUE_FLAGS(d.Flags.0 & 1);
+    if !matches!(d.Priority, 0 | 100 | 10000) {
+        dropped("queue priority", d.Priority);
+        d.Priority = 0;
+    }
+}
+
+/// A fence's flags: the PC's shared, cross-adapter and non-monitored (the console's 0x80, a
+/// storage debug aid, is dropped).
+pub(crate) fn fence_flags(f: D3D12_FENCE_FLAGS) -> D3D12_FENCE_FLAGS {
+    dropped("fence flag", f.0 & !7);
+    D3D12_FENCE_FLAGS(f.0 & 7)
+}
+
+/// A heap's flags: the console's indirect-buffer permission (0x2) has no PC meaning.
+pub(crate) fn heap_flags(f: D3D12_HEAP_FLAGS) -> D3D12_HEAP_FLAGS {
+    dropped("heap flag", f.0 & 2);
+    D3D12_HEAP_FLAGS(f.0 & !2)
+}
+
+/// A descriptor heap type: the console's unbounded sampler heap (4) is a sampler heap.
+pub(crate) fn descriptor_heap_type(t: D3D12_DESCRIPTOR_HEAP_TYPE) -> D3D12_DESCRIPTOR_HEAP_TYPE {
+    match t.0 {
+        0..=3 => t,
+        4 => D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+        v => {
+            host::log!("gfx: descriptor heap type {v}");
+            host::stop!("gfx: a descriptor heap type the PC lacks");
+        }
+    }
+}
+
+/// Root signature flags: the PC's 0x1..0x800; the console's memory-based ABI and spill-area bits
+/// are dropped.
+pub(crate) fn root_flags(f: D3D12_ROOT_SIGNATURE_FLAGS) -> D3D12_ROOT_SIGNATURE_FLAGS {
+    dropped("root signature flag", f.0 & !0xfff);
+    D3D12_ROOT_SIGNATURE_FLAGS(f.0 & 0xfff)
+}
+
+/// A buffer view's flags: the PC has raw (1) only; the console's strided typed view (2) is a
+/// named stop.
+pub(crate) fn buffer_view_flags(f: i32, at: &str) {
+    if f & !1 != 0 {
+        host::log!("gfx: buffer view flags {f:#x} in {at} (2 is the console's strided typed view)");
+        host::stop!("gfx: a buffer view flag the PC lacks");
     }
 }
 
@@ -203,5 +316,18 @@ mod tests {
         let mut s = plain();
         s[0x27c..0x280].copy_from_slice(&0x20u32.to_le_bytes());
         assert!(super::stream(&mut s, &[]).is_err());
+        // The console's 189..191 are its own formats, not the PC's.
+        let mut s = plain();
+        s[0x284..0x288].copy_from_slice(&191u32.to_le_bytes());
+        assert!(super::stream(&mut s, &[]).is_err());
+    }
+
+    #[test]
+    fn flag_words() {
+        assert_eq!(super::resource_flags(0x85), 0x105);
+        assert_eq!(super::resource_flags(0x300104), 0x4);
+        assert_eq!(super::state(0x100000), 0);
+        assert_eq!(super::state(0x4000_0000 | 0x80), 0x80);
+        assert_eq!(super::barrier_flags(0x10001), 1);
     }
 }

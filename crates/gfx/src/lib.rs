@@ -1185,6 +1185,7 @@ unsafe extern "system" fn dev_node_count(this: *mut c_void) -> u32 {
 
 unsafe fn make_queue(this: *mut c_void, mut d: D3D12_COMMAND_QUEUE_DESC, out: *mut *mut c_void) -> HRESULT {
     d.NodeMask = 0;
+    pcrange::queue(&mut d);
     let r: windows::core::Result<ID3D12CommandQueue> = unsafe { typed::<ID3D12Device>(this).CreateCommandQueue(&d) };
     let hr = unsafe { give(Kind::Queue, r, out, "a queue") };
     if hr.is_ok() {
@@ -1239,7 +1240,7 @@ unsafe extern "system" fn dev_create_queue_console(this: *mut c_void, desc: *con
 unsafe extern "system" fn dev_create_allocator(this: *mut c_void, ty: D3D12_COMMAND_LIST_TYPE, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let _ours = crate::ours();
     note(Kind::Allocator, riid);
-    unsafe { give(Kind::Allocator, typed::<ID3D12Device>(this).CreateCommandAllocator::<ID3D12CommandAllocator>(ty), out, "an allocator") }
+    unsafe { give(Kind::Allocator, typed::<ID3D12Device>(this).CreateCommandAllocator::<ID3D12CommandAllocator>(pcrange::list_type(ty)), out, "an allocator") }
 }
 
 // exe: X-116
@@ -1261,7 +1262,7 @@ unsafe extern "system" fn dev_create_list_console(this: *mut c_void, desc: *cons
         let dev = typed::<ID3D12Device>(this);
         let a = typed::<ID3D12CommandAllocator>(alloc);
         let p = (!pipeline.is_null()).then(|| typed::<ID3D12PipelineState>(pipeline));
-        let r: windows::core::Result<ID3D12GraphicsCommandList> = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE(w[0] as i32), a, p);
+        let r: windows::core::Result<ID3D12GraphicsCommandList> = dev.CreateCommandList(0, pcrange::list_type(D3D12_COMMAND_LIST_TYPE(w[0] as i32)), a, p);
         let hr = give(Kind::List, r, out, "a command list");
         if hr.is_ok() {
             static LISTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1281,6 +1282,7 @@ unsafe extern "system" fn dev_create_heap(this: *mut c_void, desc: *const D3D12_
     note(Kind::Heap, riid);
     let mut d = unsafe { *desc };
     d.NodeMask = 0;
+    d.Type = pcrange::descriptor_heap_type(d.Type);
     host::log!("gfx: descriptor heap of type {} with {} slots, flags {}", d.Type.0, d.NumDescriptors, d.Flags.0);
     if d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && d.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE && d.NumDescriptors > 1_000_000 {
         // exe: X-231, X-252
@@ -1384,6 +1386,7 @@ fn game_step(ty: D3D12_DESCRIPTOR_HEAP_TYPE, real: usize) -> usize {
 
 unsafe extern "system" fn dev_increment_size(this: *mut c_void, ty: D3D12_DESCRIPTOR_HEAP_TYPE) -> u32 {
     let _ours = crate::ours();
+    let ty = pcrange::descriptor_heap_type(ty);
     if ty.0 < 4 {
         game_step(ty, unsafe { typed::<ID3D12Device>(this).GetDescriptorHandleIncrementSize(ty) } as usize) as u32
     } else {
@@ -2019,7 +2022,7 @@ unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const 
     let desc = &pd as *const D3D12_RESOURCE_DESC;
     let hr = unsafe {
         let (v, r) = pc::<ID3D12Device>(this);
-        (v.CreateCommittedResource)(r, props, flags, desc, state, clear, &ID3D12Resource::IID, &mut real)
+        (v.CreateCommittedResource)(r, props, pcrange::heap_flags(flags), desc, D3D12_RESOURCE_STATES(pcrange::state(state.0)), clear, &ID3D12Resource::IID, &mut real)
     };
     if hr.is_err() {
         let d = unsafe { &*desc };
@@ -2040,25 +2043,14 @@ unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const 
 unsafe extern "system" fn dev_create_fence(this: *mut c_void, value: u64, flags: D3D12_FENCE_FLAGS, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let _ours = crate::ours();
     note(Kind::Fence, riid);
-    unsafe { give(Kind::Fence, typed::<ID3D12Device>(this).CreateFence::<ID3D12Fence>(value, flags), out, "a fence") }
+    unsafe { give(Kind::Fence, typed::<ID3D12Device>(this).CreateFence::<ID3D12Fence>(value, pcrange::fence_flags(flags)), out, "a fence") }
 }
 
-// exe: C-01#14
-/// Direct3D 12's resource flag bits. The console adds its own (0x20000 is seen, meaning open:
-/// X-213); those are dropped from the PC description and logged once per pattern.
-const PC_RESOURCE_FLAGS: i32 = 0x5ff;
-
+// exe: C-01#14, X-654
+/// The PC description of a game resource: its flags as the PC's (pcrange: the console's own bits,
+/// 0x20000 seen, X-213, are dropped and logged once per pattern), its format and layout.
 fn pc_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
-    let extra = d.Flags.0 & !PC_RESOURCE_FLAGS;
-    if extra != 0 {
-        static SEEN: Mutex<Vec<i32>> = Mutex::new(Vec::new());
-        let mut seen = SEEN.lock().unwrap();
-        if !seen.contains(&extra) {
-            seen.push(extra);
-            host::log!("gfx: console resource flags {extra:#x} dropped (no PC meaning)");
-        }
-    }
-    let mut flags = d.Flags.0 & PC_RESOURCE_FLAGS;
+    let mut flags = pcrange::resource_flags(d.Flags.0);
     // What this card allows the format (caps): the console lets more formats be targets or be
     // written by shaders. A flag the format can take directly or through a same-size cast (the
     // castable list every texture is made with) stays; one it cannot take at all goes, named and
@@ -2152,6 +2144,7 @@ unsafe extern "system" fn dev_create_committed3(this: *mut c_void, props: *const
     note(Kind::Resource, riid);
     let game = GameDesc::of1(unsafe { &*desc });
     let d = pc_desc1(unsafe { &*desc });
+    let (flags, layout) = (pcrange::heap_flags(flags), D3D12_BARRIER_LAYOUT(console_layout(layout.0 as u32) as i32));
     let mut p = unsafe { *props };
     p.CreationNodeMask = 0;
     p.VisibleNodeMask = 0;
@@ -3041,6 +3034,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     note(Kind::Resource, riid);
     MADE_AT.hit();
     let d = pc_desc1(unsafe { &*desc });
+    let layout = D3D12_BARRIER_LAYOUT(console_layout(layout.0 as u32) as i32);
     let dev: ID3D12Device10 = match unsafe { typed::<ID3D12Device>(this) }.cast() {
         Ok(d) => d,
         Err(e) => return e.code(),
@@ -3794,7 +3788,7 @@ unsafe extern "system" fn list_end_query(this: *mut c_void, heap: *mut c_void, t
     }
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.EndQuery)(r, real_of(heap), ty, i)
+        (v.EndQuery)(r, real_of(heap), pcrange::query_type(ty), i)
     }
 }
 // exe: X-462
@@ -3817,7 +3811,7 @@ unsafe extern "system" fn list_resolve_query(this: *mut c_void, heap: *mut c_voi
     }
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.ResolveQueryData)(r, real_of(heap), ty, start, n, d, doff)
+        (v.ResolveQueryData)(r, real_of(heap), pcrange::query_type(ty), start, n, d, doff)
     }
 }
 // exe: X-462
@@ -4045,6 +4039,12 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
     let mut raw: Vec<[usize; 4]> = Vec::with_capacity(n as usize);
     for &w in unsafe { std::slice::from_raw_parts(b as *const [usize; 4], n as usize) } {
         let mut w = w;
+        // Flags (+4) and, for a transition, its states (+20, +24) as the PC's (pcrange).
+        w[0] = w[0] & 0xffff_ffff | (pcrange::barrier_flags((w[0] >> 32) as i32) as u32 as usize) << 32;
+        if w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION.0 as u32 {
+            w[2] = w[2] & 0xffff_ffff | (pcrange::state((w[2] >> 32) as i32) as u32 as usize) << 32;
+            w[3] = w[3] & !0xffff_ffff | pcrange::state(w[3] as u32 as i32) as u32 as usize;
+        }
         let aliasing = w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_ALIASING.0 as u32;
         if aliasing && (is_split(w[1] as *mut c_void) || is_split(w[2] as *mut c_void)) {
             host::stop!("gfx: an aliasing barrier on a split resource");
