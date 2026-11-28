@@ -52,13 +52,43 @@ fn guid(p: *const u8) -> String {
     format!("{d1:08x}-{d2:04x}-{d3:04x}-{tail}")
 }
 
-/// Every interface object is COM-shaped: the game releases it (slot 2) after each use.
-unsafe extern "system" fn query_interface(_this: usize, _iid: *const u8, out: *mut usize) -> i32 {
-    host::stub!("sys: xgameruntime QueryInterface on a runtime object (answered: no interface)");
-    if !out.is_null() {
-        *out = 0;
+/// Every interface object is COM-shaped ({table, its interface id}): the game releases it
+/// (slot 2) after each use. QueryInterface answers the object itself for IUnknown and its own
+/// interface; any other is an interface not written yet, so it stops by name.
+unsafe extern "system" fn query_interface(this: usize, iid: *const u8, out: *mut usize) -> i32 {
+    const IUNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+    if out.is_null() || iid.is_null() {
+        return 0x8000_4003u32 as i32; // E_POINTER
     }
-    0x8000_4002u32 as i32
+    let own = *(this as *const usize).add(1) as *const [u8; 16];
+    let asked = *(iid as *const [u8; 16]);
+    if asked == IUNKNOWN || asked == *own {
+        *out = this;
+        return 0;
+    }
+    host::log!("sys: xgameruntime QueryInterface for {} on the object of {}", guid(iid), guid(own as *const u8));
+    host::stop!("sys: xgameruntime QueryInterface for an interface not written (named just above)");
+}
+
+/// A method table the game indexes, followed by an inaccessible page, so a call past its end
+/// faults (and the crash report names it) instead of jumping to whatever lies there.
+pub(crate) fn guarded_table(entries: &[usize]) -> usize {
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn VirtualAlloc(addr: usize, size: usize, kind: u32, protect: u32) -> usize;
+    }
+    const PAGE: usize = 0x1000;
+    let bytes = entries.len() * 8;
+    let pages = bytes.div_ceil(PAGE).max(1);
+    unsafe {
+        let base = VirtualAlloc(0, (pages + 1) * PAGE, 0x2000, 0x01); // reserved, no access
+        if base == 0 || VirtualAlloc(base, pages * PAGE, 0x1000, 0x04) == 0 {
+            host::stop!("sys: no memory for a method table");
+        }
+        let at = base + pages * PAGE - bytes;
+        std::ptr::copy_nonoverlapping(entries.as_ptr(), at as *mut usize, entries.len());
+        at
+    }
 }
 unsafe extern "system" fn add_ref(_this: usize) -> u32 {
     1
@@ -232,14 +262,14 @@ unsafe extern "system" fn unregister_change(_this: usize, _token: u64, _wait: bo
     true
 }
 
-/// Slots an unwritten interface gets; a method past them is not a stop but a wild call, so
-/// it is generous.
+/// Slots an interface object gets: past the most any interface's forwarders call (75,
+/// SYSTEM-SLOTS), with a guard page after them.
 const SLOTS: usize = 128;
 
 // exe: X-92; signature (provider GUID, interface GUID, out object) inferred, A-05
 pub(crate) unsafe extern "system" fn query_api(provider: *const u8, iface: *const u8, out: *mut *mut c_void) -> i32 {
     QUERIES.hit();
-    if out.is_null() {
+    if out.is_null() || iface.is_null() {
         return 0x8000_4003u32 as i32; // E_POINTER
     }
     static MADE: Mutex<Option<HashMap<(String, String), usize>>> = Mutex::new(None);
@@ -257,8 +287,8 @@ pub(crate) unsafe extern "system" fn query_api(provider: *const u8, iface: *cons
             Some(&(_, f)) => f,
             None => host::unwritten(&what, &format!("slot {i} (+{:#x})", 8 * i)) as usize,
         }).collect();
-        let table = Box::leak(table.into_boxed_slice());
-        Box::leak(Box::new([table.as_ptr() as usize, 0usize])) as *const _ as usize
+        let own: &'static [u8; 16] = Box::leak(Box::new(*(iface as *const [u8; 16])));
+        Box::leak(Box::new([guarded_table(&table), own as *const _ as usize])) as *const _ as usize
     });
     *out = obj as *mut c_void;
     0
@@ -266,6 +296,32 @@ pub(crate) unsafe extern "system" fn query_api(provider: *const u8, iface: *cons
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_object_answers_for_itself_and_its_table_ends_at_a_guard_page() {
+        #[link(name = "kernel32", kind = "raw-dylib")]
+        extern "system" {
+            fn VirtualQuery(addr: usize, info: *mut [usize; 6], len: usize) -> usize;
+        }
+        let iface: [u8; 16] = *b"0123456789abcdef";
+        let mut obj = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(super::query_api(iface.as_ptr(), iface.as_ptr(), &mut obj), 0);
+            let table = *(obj as *const usize);
+            type Qi = unsafe extern "system" fn(usize, *const u8, *mut usize) -> i32;
+            let qi: Qi = std::mem::transmute(*(table as *const usize));
+            let mut out = 0;
+            assert_eq!(qi(obj as usize, iface.as_ptr(), &mut out), 0);
+            assert_eq!(out, obj as usize);
+            let unknown = [0u8, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+            assert_eq!(qi(obj as usize, unknown.as_ptr(), &mut out), 0);
+            let end = table + super::SLOTS * 8;
+            assert_eq!(end % 0x1000, 0, "the table ends at a page edge");
+            let mut info = [0usize; 6];
+            assert!(VirtualQuery(end, &mut info, 48) != 0);
+            assert_eq!(info[4] as u32, 0x2000, "the page after it is reserved, never committed");
+        }
+    }
+
     #[test]
     fn the_title_id_is_read_from_the_config() {
         assert_eq!(super::title_in("<Game><Identity/>
