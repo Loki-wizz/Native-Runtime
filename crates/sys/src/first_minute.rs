@@ -363,3 +363,93 @@ fn the_audio_unit_stops_and_releases_on_the_release_path() {
         assert_eq!(hal_release(obj), 0);
     }
 }
+
+// ---- Contracts of the flows a player reaches first (scratch\port\contracts\a.md).
+
+/// Suspend and resume: the game registers (routine, context, out registration) for both kinds
+/// and takes a nonzero result as "no registration" (it zeroes its handle and goes on); its
+/// routine is (quiesced, context). Ours registers, hands back a handle, never calls it.
+#[test]
+fn lifecycle_notices_register_with_a_handle_and_refuse_no_routine() {
+    unsafe extern "system" fn routine(_quiesced: bool, _ctx: usize) {}
+    unsafe {
+        let mut h = 0usize;
+        assert_eq!(crate::register_notice(routine as *const () as usize, 0x1234, &mut h), 0, "0 = registered");
+        assert_ne!(h, 0);
+        crate::unregister_notice(h);
+        assert_ne!(crate::register_notice(0, 0, &mut h), 0, "no routine: refused, the game's other path");
+    }
+}
+
+/// GameInputCreate(out): the game reads the HRESULT's sign (a failure: no input object, it goes
+/// on), then calls the object's slot 1 (AddRef) and keeps it.
+#[test]
+fn game_input_create_hands_back_an_object_the_game_can_add_ref() {
+    let mut obj = 0usize;
+    assert!(unsafe { crate::game_input_create(&mut obj) } >= 0);
+    assert_ne!(obj, 0);
+    let add_ref: unsafe extern "system" fn(usize) -> u32 = unsafe { std::mem::transmute(*((*(obj as *const usize) + 8) as *const usize)) };
+    assert!(unsafe { add_ref(obj) } >= 1);
+}
+
+/// The user calls at sign-in: duplicate (its HRESULT kept), guest, age group, privilege check
+/// (its HRESULT's sign read, the game goes on either way) and the gamertag (copied into the
+/// game's user record).
+#[test]
+fn the_sign_in_user_calls_answer_as_the_game_reads_them() {
+    use crate::user::*;
+    unsafe {
+        let (mut u, mut guest, mut age, mut has, mut why) = (0usize, true, 0u32, false, 9u32);
+        assert_eq!(duplicate(0, 1, &mut u), S_OK);
+        assert_ne!(u, 0);
+        assert_eq!(is_guest(0, u, &mut guest), S_OK);
+        assert!(!guest);
+        assert_eq!(age_group(0, u, &mut age), S_OK);
+        assert_eq!(age, 3, "adult");
+        assert_eq!(check_privilege(0, u, 0, 254, &mut has, &mut why), S_OK);
+        assert!(has && why == 0);
+        let (mut buf, mut used) = ([0u8; 16], 0usize);
+        assert_eq!(gamertag(0, u, 0, buf.len(), buf.as_mut_ptr(), &mut used), S_OK);
+        assert!(used > 1 && buf[used - 1] == 0, "a terminated name");
+    }
+}
+
+/// Task queues: the thread check before every queue call does nothing, and a duplicated handle
+/// is the same queue (the game reads it back from its own frame after).
+#[test]
+fn task_queue_duplicates_are_the_same_queue_and_ensure_does_nothing() {
+    unsafe {
+        tasks::ensure(0);
+        let mut q = 0;
+        assert_eq!(tasks::create(0, 0, 3, &mut q), S_OK);
+        let mut d = 0;
+        assert_eq!(tasks::duplicate(0, q, &mut d), S_OK);
+        assert_eq!(d, q);
+        tasks::close(0, d);
+        assert_ne!(tasks::duplicate(0, 0, &mut d), S_OK, "no queue: refused");
+    }
+}
+
+/// Each first-flow contract broken on purpose is named (diagnostic builds and tests check the
+/// first calls at each site; this test's broken call is among them).
+#[test]
+fn a_broken_first_flow_contract_is_named() {
+    let named = |name: &str| host::contract::mismatches().iter().any(|l| l.starts_with(&format!("contract: {name}:")));
+    unsafe {
+        let _ = crate::register_notice(0, 0, std::ptr::null_mut());
+        assert!(named("lifecycle notice: a routine and an out registration"));
+        let _ = crate::game_input_create(std::ptr::null_mut());
+        assert!(named("GameInputCreate: an out object"));
+        let _ = crate::saves::initialize_result(0, block(), std::ptr::null_mut());
+        assert!(named("save initialize result: an out provider"));
+        let _ = crate::saves::container_info(0, 0, std::ptr::null(), std::ptr::null_mut(), None);
+        assert!(named("save container info: a provider of ours, a name and a callback"));
+        let _ = crate::saves::enumerate_blobs(0, 0, std::ptr::null(), std::ptr::null_mut(), None);
+        assert!(named("save blob listing: a container of ours and a callback"));
+        let _ = crate::saves::initialize_async(0, 0, std::ptr::null(), false, std::ptr::null_mut());
+        assert!(named("save initialize: a block and a configuration id"));
+        let mut d = 0;
+        let _ = tasks::duplicate(0, 0, &mut d);
+        assert!(named("task queue duplicate: a queue of ours and an out handle"));
+    }
+}

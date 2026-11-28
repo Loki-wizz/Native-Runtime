@@ -128,6 +128,32 @@ fn freed_physical_pages_leave_the_count_and_new_pages_are_zero() {
     assert_eq!(unsafe { free_physical_pages(2, q.as_ptr()) }, 1);
 }
 
+/// The first-use contract checks name a broken contract: a scatter off a 64 KiB page, into no
+/// region, with a page that is not ours; each counted under its row, the call still answered.
+#[test]
+fn a_map_that_breaks_its_contract_is_named() {
+    let _serial = crate::serial();
+    let a = va(1 << 20, 0x20402000, 0x21, 0x4);
+    let before = |r| contract::mismatches(r);
+    let (b19, b11r, b11p) = (before("1.9 a map on a 64 KiB page"), before("1.1 a map inside a region of ours"), before("1.1 a page of ours"));
+    // A clean map: nothing named.
+    let p = pages(1);
+    assert_eq!(map(a, &p), a);
+    assert_eq!((before("1.9 a map on a 64 KiB page"), before("1.1 a page of ours")), (b19, b11p));
+    // Off its page, in no region, a stranger page: each named once (each from its own call site).
+    let off = [(a + 8) as u64];
+    let _ = unsafe { map_physical_pages_scatter(off.as_ptr(), 1, std::ptr::null()) };
+    assert_eq!(before("1.9 a map on a 64 KiB page"), b19 + 1);
+    let nowhere = [0x10000u64];
+    let _ = unsafe { map_physical_pages_scatter(nowhere.as_ptr(), 1, std::ptr::null()) };
+    assert_eq!(before("1.1 a map inside a region of ours"), b11r + 1);
+    let here = [(a + PAGE) as u64];
+    let stranger = [0x1fff_fff0u64];
+    let _ = unsafe { map_physical_pages_scatter(here.as_ptr(), 1, stranger.as_ptr()) };
+    assert_eq!(before("1.1 a page of ours"), b11p + 1);
+    unsafe { map_physical_pages(a, 1, std::ptr::null()) };
+}
+
 #[test]
 fn listeners_hear_maps_and_unmaps() {
     let _serial = crate::serial();

@@ -1038,7 +1038,7 @@ mod tests {
             })
             .collect();
         std::thread::sleep(std::time::Duration::from_millis(50));
-        let mut measure = || {
+        let measure = || {
             let mut worst = 0u128;
             let mut sum = 0u128;
             for _ in 0..20 {

@@ -32,6 +32,7 @@ macro_rules! gap {
 
 mod budget;
 mod card;
+mod contract;
 mod homes;
 pub mod ledger;
 pub mod residency;
@@ -390,6 +391,10 @@ pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, f
         return 0;
     }
     host::log!("mem: {} {} MiB at {base:#x}: kind {}, {:?} (type {ty:#x} flags {flags:#x} protect {protect:#x}) from {from:#x}", c.what, size >> 20, c.kind as u8, c.home);
+    if contract::due("XMemVirtualAlloc", from) {
+        contract::check("1.9 a region on 64 KiB", from, "base and size multiples of 64 KiB (X-555)", base % PAGE == 0 && size % PAGE == 0, || format!("{} at {base:#x}, {size:#x} bytes", c.what));
+        contract::check("5.3 below 4 GiB", from, "flag bit 2: the region below 4 GiB (B-01.16)", flags & FLAG_32BIT == 0 || base + size <= 1 << 32, || format!("{} at {base:#x}", c.what));
+    }
     state().record(Region { base, size, ty, flags, protect, kind: c.kind, home: c.home, what: c.what });
     streaming::region_made(c.what, base, size);
     census::region(c.what, base, size);
@@ -401,6 +406,13 @@ pub(crate) unsafe extern "system" fn allocate_physical_pages(flags: u64, count: 
     let got = state().pages.alloc(flags, n);
     match got {
         Some(v) => {
+            if contract::on() {
+                let site = caller();
+                if contract::due("XMemAllocatePhysicalPages", site) {
+                    let bad = v.iter().find(|&&x| x & 0xf != 0 || x >= 1 << 25);
+                    contract::check("1.4 page values in the 21-bit field", site, "multiples of 16 below 2^25 (X-76)", bad.is_none(), || format!("page {:#x}", bad.unwrap()));
+                }
+            }
             if let Some(&first) = v.first() {
                 streaming::pages_made(flags, page_of(first).unwrap().0, n);
             }
@@ -424,10 +436,28 @@ unsafe extern "system" fn free_physical_pages(count: u64, pages: *const u64) -> 
     1
 }
 
+/// Contracts 1.1 and 1.9 at a map: each address on a 64 KiB page inside a region of ours, each
+/// page one of ours or 0 (an unmap). First calls per site only (`contract`).
+fn check_maps(call: &'static str, site: usize, vas: &mut dyn Iterator<Item = usize>, pages: Option<&[u64]>) {
+    if !contract::due(call, site) {
+        return;
+    }
+    let vas: Vec<usize> = vas.collect();
+    let off = vas.iter().find(|&&v| v % PAGE != 0);
+    contract::check("1.9 a map on a 64 KiB page", site, "every address a multiple of 64 KiB", off.is_none(), || format!("{call} at {:#x}", off.unwrap()));
+    let outside = vas.iter().find(|&&v| region_at(v).is_none());
+    contract::check("1.1 a map inside a region of ours", site, "every address in a region the game made", outside.is_none(), || format!("{call} at {:#x}, in no region", outside.unwrap()));
+    let stranger = pages.and_then(|p| p.iter().find(|&&x| x != 0 && page_of(x).is_none()).copied());
+    contract::check("1.1 a page of ours", site, "every page one XMemAllocatePhysicalPages gave, or 0", stranger.is_none(), || format!("{call} page {:#x}", stranger.unwrap()));
+}
+
 /// Map (or with `pages` null, unmap) `count` pages at `va`.
 unsafe extern "system" fn map_physical_pages(va: usize, count: u64, pages: *const u64) -> usize {
     MAP_CALLS.hit();
     let p = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, count as usize) });
+    if contract::on() {
+        check_maps("XMemMapPhysicalPages", caller(), &mut (0..count as usize).map(|i| va + i * PAGE), p);
+    }
     if map_as(PoolView::Cpu, va, count as usize, p) { va } else { 0 }
 }
 
@@ -510,6 +540,10 @@ fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
 unsafe extern "system" fn map_physical_pages_scatter(vas: *const u64, count: usize, pages: *const u64) -> i32 {
     SCATTER_CALLS.hit();
     let vas = unsafe { std::slice::from_raw_parts(vas, count) };
+    if contract::on() {
+        let p = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, count) });
+        check_maps("XMemMapPhysicalPagesScatter", caller(), &mut vas.iter().map(|&v| v as usize), p);
+    }
     let mut ev = Vec::new();
     let mut ok = true;
     let mut told = Vec::new();
