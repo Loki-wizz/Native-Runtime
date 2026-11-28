@@ -22,6 +22,7 @@ pub(super) fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         (Enc::Sop1, "s_wqm_b64") if s0 == EXEC && d == EXEC => return Ok(()),
         (Enc::Sop1, "s_mov_b64") if d == EXEC && c.exec_saves.contains(&s0) => return Ok(()),
         (Enc::Sop2, "s_and_b64") if d == EXEC && ((s0 == EXEC && c.exec_saves.contains(&s1)) || (s1 == EXEC && c.exec_saves.contains(&s0))) => return Ok(()),
+        (Enc::Sop1, "s_mov_b64") if views::mov64(c, d, s0)? => return Ok(()),
         (Enc::Sop1, "s_mov_b64") if d < 104 && s0 < 104 && matches!((c.sym.get(&s0), c.sym.get(&(s0 + 1))), (Some(Sym::Vb(0)), Some(Sym::Vb(1)))) => {
             set_sym(c, d, Sym::Vb(0))?;
             set_sym(c, d + 1, Sym::Vb(1))?;

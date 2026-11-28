@@ -98,6 +98,7 @@ pub(super) fn heap_load(c: &mut Ctx, name: &str, samp: bool, sdata: u32, n: u32,
 /// byte address). A descriptor loaded from a user table is lane C's raw view with its remainder;
 /// one the program builds over a root descriptor's address is the root view itself.
 pub(super) fn raw_view(c: &mut Ctx, r: u32, name: &str) -> Result<(String, String), String> {
+    views::root_w1(c, r);
     match (c.sym.get(&r).copied(), c.sym.get(&(r + 1)).copied()) {
         (Some(Sym::Desc(b, 0)), _) => table_view(c, b, name),
         (Some(Sym::Root(p, 0)), Some(Sym::RootW1(q, bits))) if p == q => {

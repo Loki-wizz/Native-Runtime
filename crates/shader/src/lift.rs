@@ -34,6 +34,8 @@ use tree::*;
 mod stage;
 use stage::*;
 mod prelude;
+/// Lane G: descriptor forms built in scalar registers (G13).
+mod views;
 use prelude::*;
 
 pub const PIXEL: u32 = 0;
