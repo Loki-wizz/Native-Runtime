@@ -109,17 +109,115 @@ fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, de
 
 /// A shader-resource view (None: the resource's default view).
 pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let d = d.map(|d| D3D12_SHADER_RESOURCE_VIEW_DESC { Format: crate::pcrange::format(d.Format, "a shader-resource view"), ..*d });
+    if let Some(v) = d.filter(|v| v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        crate::pcrange::buffer_view_flags(unsafe { v.Anonymous.Buffer }.Flags.0, "a shader-resource view");
+    }
+    let d = d.as_ref();
     let key = (0, res as usize, 0, words(d));
     view(dev, key, res, std::ptr::null_mut(), dest, |at| unsafe {
-        (Interface::vtable(dev).CreateShaderResourceView)(dev.as_raw(), res, d.map_or(std::ptr::null(), |d| d as *const _), at)
+        MAKING.set(Some((res as usize, "a shader-resource view", words(d))));
+        let null = d.filter(|d| !fits(res, d.ViewDimension.0)).map(|d| D3D12_SHADER_RESOURCE_VIEW_DESC { Format: null_format(d.Format), ..*d });
+        let (r, d) = match &null { Some(n) => (std::ptr::null_mut(), Some(n)), None => (res, d) };
+        (Interface::vtable(dev).CreateShaderResourceView)(dev.as_raw(), r, d.map_or(std::ptr::null(), |d| d as *const _), at);
+        MAKING.set(None);
     });
+}
+
+thread_local! {
+    /// The view this thread is making (real resource, kind, description words): named when the
+    /// debug layer refuses it.
+    static MAKING: std::cell::Cell<Option<(usize, &'static str, [u64; 5])>> = const { std::cell::Cell::new(None) };
+}
+
+/// What the debug layer's error was about, when this thread is making a view: the view's
+/// description words and its resource's description.
+pub(crate) fn making() -> Option<String> {
+    let (res, what, w) = MAKING.get()?;
+    let r = unsafe { ID3D12Resource::from_raw_borrowed(&(res as *mut c_void)) }.map(|r| {
+        let d = unsafe { r.GetDesc() };
+        format!("dim {} {}x{}x{} levels {} format {} flags {:#x} layout {}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, d.Layout.0)
+    });
+    Some(format!("{what}: description words {w:x?} (format, dimension, mapping, then the dimension's fields) on resource {res:#x}: {}", r.unwrap_or_else(|| "none".into())))
+}
+
+/// A null view needs a format: the view's own, or RGBA8 for none.
+fn null_format(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
+    if f.0 == 0 { windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM } else { f }
+}
+
+static MISFITS: host::Counter = host::Counter::new("gfx: views whose dimension does not fit the resource handed to the driver (made null)");
+
+/// Whether a view of dimension `view` (SRV and UAV numbering agree up to 8: 1 buffer, 2-3 1D,
+/// 4-7 2D, 8 3D; SRV 9-10 cube) fits the real resource `res` the driver gets. Checked here, where
+/// every view is made, because the resource can be another than the game's (a stream-made
+/// texture, a split resource's part): a misfit is logged once per shape and made null.
+fn fits(res: *mut c_void, view: i32) -> bool {
+    let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&res) }) else { return true };
+    let d = unsafe { r.GetDesc() };
+    let ok = match view {
+        1 => d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER,
+        2 | 3 => d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+        4..=7 => d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        8 => d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        9 | 10 => d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize >= 6,
+        _ => false,
+    };
+    if !ok {
+        MISFITS.hit();
+        static SEEN: Mutex<Vec<(i32, i32, u16)>> = Mutex::new(Vec::new());
+        let shape = (view, d.Dimension.0, d.DepthOrArraySize);
+        let mut seen = SEEN.lock().unwrap();
+        if !seen.contains(&shape) {
+            seen.push(shape);
+            host::log!("gfx: a view of dimension {view} on a resource of dimension {} ({}x{}x{} format {} flags {:#x}) made null; {}; from {}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Flags.0, making().unwrap_or_default(), host::callers(6));
+        }
+    }
+    ok
+}
+
+/// A render-target (`depth` false) or depth-stencil view of dimension `view` fits `res`: the
+/// resource lets the view kind and has the dimension the view names. A void call that fails
+/// validation removes the device, so a misfit is logged once per shape and made null instead.
+pub(crate) fn target_fits(res: *mut c_void, view: i32, depth: bool) -> bool {
+    let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&res) }) else { return true };
+    let d = unsafe { r.GetDesc() };
+    let flag = if depth { D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL } else { D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET };
+    let dim = match (depth, view) {
+        (false, 1) => D3D12_RESOURCE_DIMENSION_BUFFER,
+        (false, 2 | 3) | (true, 1 | 2) => D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+        (false, 4..=7) | (true, 3..=6) => D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        (false, 8) => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        _ => D3D12_RESOURCE_DIMENSION_UNKNOWN,
+    };
+    let ok = d.Flags.0 & flag.0 != 0 && (view == 0 || d.Dimension == dim);
+    if !ok {
+        MISFITS.hit();
+        static SEEN: Mutex<Vec<(bool, i32, i32, i32)>> = Mutex::new(Vec::new());
+        let shape = (depth, view, d.Dimension.0, d.Flags.0);
+        let mut seen = SEEN.lock().unwrap();
+        if !seen.contains(&shape) {
+            seen.push(shape);
+            host::log!("gfx: a {} view of dimension {view} on a resource of dimension {} ({}x{}x{} format {} flags {:#x}) made null; from {}", if depth { "depth-stencil" } else { "render-target" }, d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Flags.0, host::callers(6));
+        }
+    }
+    ok
 }
 
 /// An unordered-access view (None: the resource's default view).
 pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let d = d.map(|d| D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: crate::pcrange::format(d.Format, "an unordered-access view"), ..*d });
+    if let Some(v) = d.filter(|v| v.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+        crate::pcrange::buffer_view_flags(unsafe { v.Anonymous.Buffer }.Flags.0, "an unordered-access view");
+    }
+    let d = d.as_ref();
     let key = (1, res as usize, counter as usize, words(d));
     view(dev, key, res, counter, dest, |at| unsafe {
-        (Interface::vtable(dev).CreateUnorderedAccessView)(dev.as_raw(), res, counter, d.map_or(std::ptr::null(), |d| d as *const _), at)
+        MAKING.set(Some((res as usize, "an unordered-access view", words(d))));
+        let null = d.filter(|d| !(d.ViewDimension.0 <= 8 && fits(res, d.ViewDimension.0))).map(|d| D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: null_format(d.Format), ..*d });
+        let (r, c, d) = match &null { Some(n) => (std::ptr::null_mut(), std::ptr::null_mut(), Some(n)), None => (res, counter, d) };
+        (Interface::vtable(dev).CreateUnorderedAccessView)(dev.as_raw(), r, c, d.map_or(std::ptr::null(), |d| d as *const _), at);
+        MAKING.set(None);
     });
 }
 
@@ -127,6 +225,16 @@ pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d:
 pub(crate) fn cbv(dev: &ID3D12Device, res: *mut c_void, gpu: u64, bytes: u32, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let d = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: gpu, SizeInBytes: bytes.max(1).next_multiple_of(256) };
     let key = (2, res as usize, 0, [gpu, d.SizeInBytes as u64, 0, 0, 0]);
+    // A constant-buffer view off the 256-byte line or over 64 KiB fails validation, and a void
+    // call that fails removes the device: made null instead, counted and logged once.
+    let d = if gpu % 256 != 0 || d.SizeInBytes > 65536 {
+        MISFITS.hit();
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| host::log!("gfx: a constant-buffer view at {gpu:#x} of {} bytes (off the 256-byte line or over 64 KiB) made null; from {}", d.SizeInBytes, host::callers(6)));
+        D3D12_CONSTANT_BUFFER_VIEW_DESC::default()
+    } else {
+        d
+    };
     view(dev, key, res, std::ptr::null_mut(), dest, |at| unsafe { (Interface::vtable(dev).CreateConstantBufferView)(dev.as_raw(), &d, at) });
 }
 

@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 
 pub struct Warp {
-    dev: ID3D12Device,
+    pub(crate) dev: ID3D12Device,
     queue: Option<ID3D12InfoQueue>,
 }
 

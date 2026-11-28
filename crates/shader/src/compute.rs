@@ -27,6 +27,12 @@ pub(super) struct State {
     ldepth: u32,
     gdepth: u32,
     frames: Vec<u8>,
+    /// Per predicated frame (frames bit 4), the convergence state outside it: inside, the frame
+    /// is a converged scope of its own (lane A's predicated loops).
+    outside: Vec<(u32, u32, Vec<Option<(String, bool)>>)>,
+    /// Group-wide votes emitted so far (names ga{n}).
+    #[allow(dead_code)]
+    votes: u32,
     /// Enclosing constructs, innermost last: a lane if's condition and whether its else part is
     /// open, or None for anything else (a frame, a wave or uniform if).
     open: Vec<Option<(String, bool)>>,
@@ -41,6 +47,8 @@ pub(super) struct State {
     /// SCC branches (instruction index) whose condition is the same for every console wave of the
     /// group (`group_uniform_branches`); every other branch may differ between waves.
     uniform: std::collections::BTreeSet<usize>,
+    /// VGPRs the compiler keeps scalar registers in, one per lane (`spill_vgprs`).
+    spill: std::collections::BTreeSet<u32>,
 }
 
 /// Compute launch: the LDS allocation from the dispatch blob's word 6 (read as
@@ -49,7 +57,72 @@ pub(super) struct State {
 /// zero; no DS immediate offset reaches the end it gives, and 210 programs pass half of it.
 pub(super) fn setup(c: &mut Ctx, rsrc2: u32, code: &[u8]) {
     c.h.lds_words = (rsrc2 >> 15 & 0x1ff) * 128;
-    c.h.uniform = crate::isa::decode(code).map(|code| group_uniform_branches(&code, rsrc2)).unwrap_or_default();
+    let code = crate::isa::decode(code).unwrap_or_default();
+    c.h.uniform = group_uniform_branches(&code, rsrc2);
+    c.h.spill = spill_vgprs(&code);
+}
+
+/// The compiler parks scalar registers in the lanes of a VGPR it keeps for that: v_writelane
+/// into lane k (a constant) and v_readlane back from lane k, the VGPR touched by nothing else.
+/// No HLSL wave intrinsic compiles to v_writelane on the kit's compiler, at either wave size
+/// (lane H's probes, MASK-MODEL-NOTES.md). Each (VGPR, lane) is then one plain variable.
+fn spill_vgprs(code: &[Inst]) -> std::collections::BTreeSet<u32> {
+    let lane_const = |i: &Inst| i.enc == crate::isa::Enc::Vop3 && (128..=192).contains(&i.f(49, 41)) && i.f(15, 8) == 0 && i.f(63, 59) == 0;
+    let spill_op = |i: &Inst| matches!(i.name(), Some("v_writelane_b32" | "v_readlane_b32")) && lane_const(i);
+    let mut v: std::collections::BTreeSet<u32> = code.iter().filter(|i| i.name() == Some("v_writelane_b32") && lane_const(i)).map(|i| i.f(7, 0)).collect();
+    for i in code {
+        let (r, w) = crate::structure::regs::regs(i);
+        if spill_op(i) {
+            continue;
+        }
+        for x in r.into_iter().chain(w) {
+            if x >= 256 {
+                v.remove(&(x - 256));
+            }
+        }
+    }
+    v
+}
+
+/// v_writelane / v_readlane on a spill VGPR (`spill_vgprs`): the variable sp{v}_{lane}. Both
+/// act whatever exec holds (guide 12.12), as the plain assignment does for the thread.
+pub(super) fn spill(c: &mut Ctx, i: &Inst, name: &str) -> Option<Result<(), String>> {
+    if i.enc != crate::isa::Enc::Vop3 || !(128..=192).contains(&i.f(49, 41)) || i.f(15, 8) != 0 || i.f(63, 59) != 0 {
+        return None;
+    }
+    let k = i.f(49, 41) - 128;
+    let r = (|| match name {
+        "v_writelane_b32" if c.h.spill.contains(&i.f(7, 0)) => {
+            let v = i.f(7, 0);
+            let x = c.src(i.f(40, 32), i.lit)?;
+            let decl = format!("    uint sp{v}_{k} = 0u;");
+            if !c.pre.contains(&decl) {
+                writeln!(c.pre, "{decl}").unwrap();
+            }
+            writeln!(c.body, "    sp{v}_{k} = {x};").unwrap();
+            Ok(())
+        }
+        "v_readlane_b32" if i.f(40, 32) >= 256 && c.h.spill.contains(&(i.f(40, 32) - 256)) => {
+            let (v, d) = (i.f(40, 32) - 256, i.f(7, 0));
+            if d > 105 {
+                return refuse(format!("{name} into a special register"));
+            }
+            let decl = format!("    uint sp{v}_{k} = 0u;");
+            if !c.pre.contains(&decl) {
+                return refuse(format!("{name}: lane {k} of spill v{v} read before any write"));
+            }
+            clobber(c, d)?;
+            c.written_s.insert(d);
+            c.max_s = c.max_s.max(d);
+            writeln!(c.body, "    s{d} = sp{v}_{k};").unwrap();
+            Ok(())
+        }
+        _ => Err(String::new()),
+    })();
+    match r {
+        Err(e) if e.is_empty() => None,
+        r => Some(r),
+    }
 }
 
 /// The SCC branches whose condition is the same for every console wave of one group. Every wave of a group starts with the same user registers and group ids (guide 3.12);
@@ -221,7 +294,18 @@ pub(super) fn leave_if(c: &mut Ctx, k: (bool, bool)) {
 
 /// A loop in a multi-wave group may run different counts per wave; a loop holding an end may
 /// end some threads while others go round again.
-pub(super) fn enter_frame(c: &mut Ctx, is_loop: bool, body: &[crate::structure::Node]) {
+/// `live`: Some(this thread's live bit) for lane A's predicated loop, which every thread of the
+/// group runs every iteration (its exits are its own breaks and continues, which clear the live
+/// bit or skip the rest of the round; its body's nodes are guarded through `guard`). Entered
+/// converged, it is a converged scope: barriers at its body's top level and ballots in its
+/// guards (closed and reopened as lane ifs) are group-uniform.
+pub(super) fn enter_frame(c: &mut Ctx, is_loop: bool, body: &[crate::structure::Node], live: Option<&str>) {
+    if live.is_some() && c.h.ldepth == 0 && c.h.gdepth == 0 && !c.h.partial_end {
+        let open = std::mem::take(&mut c.h.open);
+        c.h.outside.push((c.h.ldepth, c.h.gdepth, open));
+        c.h.frames.push(4);
+        return;
+    }
     fn ends(ns: &[crate::structure::Node]) -> bool {
         use crate::structure::Node;
         ns.iter().any(|n| match n {
@@ -255,9 +339,46 @@ pub(super) fn enter_frame(c: &mut Ctx, is_loop: bool, body: &[crate::structure::
 
 pub(super) fn leave_frame(c: &mut Ctx) {
     let f = c.h.frames.pop().unwrap_or(0);
+    if f & 4 != 0 {
+        let (l, g, open) = c.h.outside.pop().unwrap();
+        (c.h.ldepth, c.h.gdepth, c.h.open) = (l, g, open);
+        return;
+    }
     c.h.open.pop();
     c.h.ldepth -= (f & 1) as u32;
     c.h.gdepth -= (f >> 1 & 1) as u32;
+}
+
+/// Lane A's guard around a node of a predicated loop's body (`if ({cond}) {`, cond the live
+/// bit and not continued): a lane if as far as convergence goes, so a ballot inside it closes it
+/// and asks the group with `cond` in its bit.
+#[allow(dead_code)] // until lane A's tree.rs calls it
+pub(super) fn guard(c: &mut Ctx, cond: &str) {
+    c.h.open.push(Some((cond.to_string(), false)));
+    c.h.ldepth += 1;
+}
+
+/// The end of `guard`'s if.
+#[allow(dead_code)] // until lane A's tree.rs calls it
+pub(super) fn unguard(c: &mut Ctx) {
+    c.h.open.pop();
+    c.h.ldepth -= 1;
+}
+
+/// Whether `bit` is set in any thread of the group (an HLSL bool), asked where every thread
+/// of the group is present: a predicated loop's body at its top level, at the end of a round.
+#[allow(dead_code)] // until lane A's tree.rs calls it
+pub(super) fn group_any(c: &mut Ctx, bit: &str) -> Result<String, String> {
+    converged(c, "a predicated loop's vote")?;
+    let n = c.h.votes;
+    c.h.votes += 1;
+    // bal_ is declared once a ballot is counted.
+    c.h.ballots += 1;
+    writeln!(c.pre, "    bool ga{n} = false;").unwrap();
+    writeln!(c.body, "    GroupMemoryBarrierWithGroupSync(); if ((gi & 31u) == 0u) bal_[gi >> 5] = 0u; GroupMemoryBarrierWithGroupSync();").unwrap();
+    writeln!(c.body, "    if ({bit}) InterlockedOr(bal_[gi >> 5], 1u << (gi & 31u)); GroupMemoryBarrierWithGroupSync();").unwrap();
+    writeln!(c.body, "    {{ uint a_ = 0u; for (uint w_ = 0u; w_ < {}u; w_++) a_ |= bal_[w_]; ga{n} = a_ != 0u; }}", c.group.div_ceil(32)).unwrap();
+    Ok(format!("ga{n}"))
 }
 
 /// Before node `n` of the innermost frame's body: a break or continue under a test in `n`
@@ -984,6 +1105,44 @@ fn table_slot(c: &mut Ctx, b: usize, want: Range) -> Result<String, String> {
     Ok(format!("(lane_c_start({k}) + {at}u)"))
 }
 
+/// Dword k (1 to 7) of an image descriptor read as a number: the T# words a program takes its
+/// view's size from, rebuilt from lane C's view facts (a texture: 2 width, 3 height, 4 depth or
+/// array size, 5 mip levels in the view, 6 most detailed mip). Field places as the kit's
+/// compiler reads them for GetDimensions (dword1[31:30] and dword2[13:0] width - 1, dword2[29:14]
+/// height - 1, dword3[15:12] base level, dword4[15:0] depth - 1); dword3[19:16] last level is the
+/// guide's image descriptor (inferred). Every other field reads 0: format, swizzle, tiling and
+/// type are the host view's business.
+pub(super) fn tsharp_word(c: &mut Ctx, x: Sym) -> Option<Result<String, String>> {
+    let (s, k) = match x {
+        Sym::HeapDesc(h, k @ 1..=7, false) => (format!("hd{h}"), k),
+        Sym::Desc(b, k @ 1..=7) if matches!(c.bindings[b].kind, 0x300 | 0x303) => {
+            let want = if c.bindings[b].kind == 0x300 { Range::Srv } else { Range::Uav };
+            match table_slot(c, b, want) {
+                Ok(s) => (s, k),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        _ => return None,
+    };
+    c.facts = true;
+    let mark = "// lane H: views by host slot".to_string();
+    if !c.decls.contains(&mark) {
+        c.decls.push(mark);
+    }
+    let def = "#define tsharp_f(s, w) ((s) == 0xffffffffu ? 1u : lane_c_facts.Load((s) * 32u + (w) * 4u))".to_string();
+    if !c.decls.contains(&def) {
+        c.decls.push(def);
+    }
+    let f = |w: u32| format!("tsharp_f({s}, {w}u)");
+    Some(Ok(match k {
+        1 => format!("((({} - 1u) & 3u) << 30)", f(2)),
+        2 => format!("(((({} - 1u) >> 2) & 0x3fffu) | ((({} - 1u) & 0xffffu) << 14))", f(2), f(3)),
+        3 => format!("((({} & 0xfu) << 12) | ((({} + {} - 1u) & 0xfu) << 16))", f(6), f(6), f(5)),
+        4 => format!("(({} - 1u) & 0xffffu)", f(4)),
+        _ => "0u".to_string(),
+    }))
+}
+
 /// The host slot of an image descriptor in s[r..r+7]: a table view of the given kind or a heap
 /// view (u32::MAX when the game slot holds none).
 fn image_slot(c: &mut Ctx, r: u32, uav: bool, name: &str) -> Result<String, String> {
@@ -1394,6 +1553,21 @@ mod tests {
         assert!(r.as_ref().err().is_some_and(|e| e.contains("s_barrier under a lane test")), "{:?}", r.as_ref().map(|l| l.hlsl.clone()));
         // The same code with no LDS allocation is refused by name.
         assert!(lift_with("t", &cs(&words, 0), &env).err().unwrap().contains("no LDS allocation"));
+    }
+
+    #[test]
+    fn a_scalar_spilled_to_a_vgpr_lane_is_a_variable() {
+        // s_mov_b32 s0, 7 ; v_writelane_b32 v5, s0, 3 ; s_mov_b32 s0, 0 ; v_readlane_b32 s1, v5, 3
+        let words = [0xbe80_0387, 0xd761_0005, 0x0001_0600, 0xbe80_0380, 0xd760_0001, 0x0001_0705, 0xbf81_0000, isa::S_CODE_END];
+        let env = Env { numthreads: Some([64, 1, 1]), ..Default::default() };
+        let l = lift_with("t", &cs(&words, 0), &env);
+        let h = l.as_ref().map(|l| l.hlsl.clone()).unwrap_or_else(|e| e.clone());
+        assert!(h.contains("sp5_3 = ") && h.contains("s1 = sp5_3;"), "{h}");
+        // The same VGPR also written as data (v_mov_b32 v5, 0 first): not a spill.
+        let mut w2 = vec![0x7e0a_0280];
+        w2.extend_from_slice(&words);
+        let r = lift_with("t", &cs(&w2, 0), &env).map(|l| l.hlsl);
+        assert!(r.as_ref().map_or(true, |h| !h.contains("sp5_3")), "{r:?}");
     }
 
     #[test]

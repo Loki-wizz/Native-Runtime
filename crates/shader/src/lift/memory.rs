@@ -62,13 +62,24 @@ pub(super) fn smem(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     }
     if name.starts_with("s_buffer_load_dword") {
         let (buf, rem) = raw_view(c, base, name)?;
-        let dynamic = if soff == 0x7d { String::new() } else { format!(" + ({} & ~3u)", c.src(soff, None)?) };
+        // Every dword comes from the one address (the offset register may be a destination:
+        // lane E's 832068aef2d43e1f, s_buffer_load_dwordx2 s[8:9], ..., s8), so it is read once.
+        let dynamic = if soff == 0x7d {
+            String::new()
+        } else {
+            let o = c.src(soff, None)?;
+            writeln!(c.body, "    {{ uint o_ = {o} & ~3u;").unwrap();
+            " + o_".to_string()
+        };
         for j in 0..n {
             let d = sdata + j;
             clobber(c, d)?;
             c.written_s.insert(d);
             c.max_s = c.max_s.max(d);
             writeln!(c.body, "    s{d} = {buf}.Load({}u{dynamic}{rem});", imm + 4 * j).unwrap();
+        }
+        if soff != 0x7d {
+            writeln!(c.body, "    }}").unwrap();
         }
         return Ok(());
     }
@@ -403,6 +414,10 @@ pub(super) fn mtbuf(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     c.vslots.insert(slot);
     if !idxen {
         return refuse(format!("{name} from a vertex buffer without an index"));
+    }
+    // A fixed place: no vector offset, and a null or constant-0 scalar offset.
+    if !offen && matches!(soff, 0x7d | 128) && !c.fetches.contains(&(slot, off12, dfmt)) {
+        c.fetches.push((slot, off12, dfmt));
     }
     let idx = c.src(256 + vaddr, None)?;
     let mut off = format!("{off12}u");

@@ -56,6 +56,13 @@ fn cache_matches_constants() {
             host::log!("gfx: the shader cache's index ({}) does not say rootconst=index in its first line", index.display());
             host::stop!("gfx: the shader cache reads root constants by register, gfx binds them by parameter index (convert again)");
         }
+        // Static samplers from the sampler heap's table (lane D's statics.tsv): programs converted
+        // before read them at register(s, space) and need root-signature static samplers gfx
+        // does not add.
+        if !cfg!(test) && !first.split(['\t', ' ']).any(|w| w == "samplers=heap") {
+            host::log!("gfx: the shader cache's index ({}) does not say samplers=heap in its first line", index.display());
+            host::stop!("gfx: the shader cache reads static samplers by register, gfx gives them from the sampler heap (convert again)");
+        }
         if cache_real != crate::real_constants() {
             host::log!("gfx: the shader cache's programs read constants as {} ({}), gfx binds them as {} (VICTORY_REAL_CONSTANTS)", if cache_real { "real constant buffers" } else { "raw views" }, index.display(), if crate::real_constants() { "real constant buffers" } else { "raw views" });
             host::stop!("gfx: the shader cache and gfx's constant-buffer form disagree (convert again, or set VICTORY_REAL_CONSTANTS to match)");
@@ -110,6 +117,19 @@ fn write_list(m: &[Missing]) {
     }
 }
 
+/// Bytes of a DXGI vertex format (the ones the lifter's fetch table has); None for others.
+fn format_bytes(f: u32) -> Option<u32> {
+    Some(match f {
+        2 => 16,
+        6 => 12,
+        10 | 16 => 8,
+        24 | 28 | 87 | 30 | 34 | 36 | 37 | 41 | 42 => 4,
+        49 => 2,
+        61 | 62 => 1,
+        _ => return None,
+    })
+}
+
 /// The game pipeline's own state: the work list rows of its missing programs.
 pub(crate) struct Lacks(pub Vec<usize>);
 
@@ -124,14 +144,64 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
     let mut keep = Vec::new();
     let mut lacks = Vec::new();
     let mut all = Vec::new();
-    for (off, stage) in STAGES {
-        let (p, len) = (word(&s, off + 8) as usize, word(&s, off + 16) as usize);
-        if p == 0 || len == 0 {
-            continue;
+    // Lane D: the stages are picked together (a container can stand for several compiled
+    // variants): the vertex one by the input layout's (slot, byte offset, format) per element
+    // (+0x260: {type, pointer, count}; D3D12_INPUT_ELEMENT_DESC), the others by sharing a
+    // console pipeline record with it.
+    let mut elems = Vec::new();
+    if s.len() >= 0x274 {
+        let (p, count) = (word(&s, 0x268) as usize, u32::from_le_bytes(s[0x270..0x274].try_into().unwrap()) as usize);
+        for k in 0..if p == 0 { 0 } else { count } {
+            let e = unsafe { std::slice::from_raw_parts((p + k * 32) as *const u8, 32) };
+            let u = |o: usize| u32::from_le_bytes(e[o..o + 4].try_into().unwrap());
+            elems.push((u(16), u(20), u(12)));
         }
-        let c = unsafe { std::slice::from_raw_parts(p as *const u8, len) };
+        // D3D12_APPEND_ALIGNED_ELEMENT: right after the slot's previous element (lane C's review).
+        let mut end = std::collections::HashMap::new();
+        for e in elems.iter_mut() {
+            if e.1 == u32::MAX {
+                e.1 = end.get(&e.0).copied().unwrap_or(u32::MAX);
+            }
+            let next = format_bytes(e.2).filter(|_| e.1 != u32::MAX).map_or(u32::MAX, |n| e.1 + n);
+            end.insert(e.0, next);
+        }
+    }
+    let present: Vec<(usize, &'static str, &[u8])> = STAGES.iter().filter_map(|&(off, stage)| {
+        let (p, len) = (word(&s, off + 8) as usize, word(&s, off + 16) as usize);
+        (p != 0 && len != 0).then(|| (off, stage, unsafe { std::slice::from_raw_parts(p as *const u8, len) }))
+    }).collect();
+    // VICTORY_SHADERS=engine: every stage's engine program and the engine root signature
+    // (engine.rs); the lifter's cache is not read.
+    let engine = if crate::engine::on() {
+        let every: Vec<_> = present.iter().map(|&(_, st, c)| (st, digest(c), c.len(), c)).collect();
+        match crate::engine::stream(dev, &mut s, &present, &mut keep) {
+            Ok(e) => {
+                all = every;
+                Some(e)
+            }
+            Err(why) => {
+                if MISSING_PIPELINES.hit() <= 8 {
+                    host::log!("gfx: pipeline {n}: {why}");
+                }
+                if !skip_missing() {
+                    host::stop!("gfx: a pipeline whose programs the engine does not have (diag: VICTORY_MISSING_PROGRAMS=skip)");
+                }
+                return Err(record(n, &every, Some(why)));
+            }
+        }
+    } else {
+        cache_matches_constants();
+        None
+    };
+    let keys = if engine.is_some() { vec![None::<String>; present.len()] } else { shader::cache::pipeline_keys(&present.iter().map(|x| x.2).collect::<Vec<_>>(), &elems) };
+    let mut vs_key = None;
+    for (&(off, stage, c), key) in present.iter().zip(keys).filter(|_| engine.is_none()) {
+        if stage == "VS" {
+            vs_key = key.clone();
+        }
+        let len = c.len();
         all.push((stage, digest(c), len, c));
-        match converted(c) {
+        match key.and_then(|k| shader::cache::dxil_by_key(&k)) {
             Some(dxil) => {
                 s[off + 8..off + 16].copy_from_slice(&(dxil.as_ptr() as u64).to_le_bytes());
                 s[off + 16..off + 24].copy_from_slice(&(dxil.len() as u64).to_le_bytes());
@@ -151,11 +221,39 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
         host::meter::count("gfx: pipelines with a program missing", 1, false);
         return Err(record(n, &lacks, None));
     }
-    let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: s.len(), pPipelineStateSubobjectStream: s.as_mut_ptr() as *mut _ };
+    // Every enum field the PC takes from a fixed set (pcrange). A rect-list pipeline is made as a
+    // triangle one with lane D's geometry program in the GS field (+0x70), which turns each
+    // three-vertex rect into a four-vertex strip.
+    match crate::pcrange::stream(&mut s, &elems.iter().map(|e| e.2).collect::<Vec<_>>()) {
+        Ok(false) => {}
+        Ok(true) => match if engine.is_some() { present.iter().find(|x| x.1 == "VS").and_then(|x| crate::engine::rect_gs(x.2)) } else { vs_key.as_deref().and_then(shader::cache::rect_gs) } {
+            Some(gs) => {
+                s[0x78..0x80].copy_from_slice(&(gs.as_ptr() as u64).to_le_bytes());
+                s[0x80..0x88].copy_from_slice(&(gs.len() as u64).to_le_bytes());
+                keep.push(gs);
+                RECT_GS.hit();
+            }
+            None => {
+                if RECT_NO_GS.hit() <= 4 {
+                    host::log!("gfx: pipeline {n}: a rect-list pipeline whose vertex program ({vs_key:?}) has no geometry program in rectgs.tsv: one triangle per rect");
+                }
+            }
+        },
+        Err(why) => {
+            host::log!("gfx: pipeline {n}: {why}");
+            if !skip_missing() {
+                host::stop!("gfx: a pipeline with a value the PC lacks");
+            }
+            REFUSED_PIPELINES.hit();
+            return Err(record(n, &all, Some(why)));
+        }
+    }
     let dev2: ID3D12Device2 = dev.cast().unwrap_or_else(|_| host::stop!("gfx: the device has no pipeline streams (ID3D12Device2)"));
-    match crate::errors_expected(|| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(&desc) }) {
+    // From the warm-up, the pipeline library, or made (and stored).
+    match crate::errors_expected(|| crate::pipelib::graphics(&mut s, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })) {
         Ok(p) => {
             name(&p, n);
+            LAST_ENGINE.set(engine);
             Ok(p)
         }
         Err(e) => {
@@ -175,8 +273,17 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
     }
 }
 
+static RECT_GS: host::Counter = host::Counter::new("gfx: rect-list pipelines given their geometry program (the 4th corner)");
+static RECT_NO_GS: host::Counter = host::Counter::new("gfx: rect-list pipelines with no geometry program (one triangle per rect)");
+
 thread_local! {
     static LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The engine root signature and layout of the pipeline this thread made last (None: lifter).
+    static LAST_ENGINE: std::cell::Cell<Option<(ID3D12RootSignature, std::sync::Arc<crate::engine::Layout>)>> = const { std::cell::Cell::new(None) };
+}
+/// The engine root signature and layout of the pipeline this thread made last, once.
+pub(crate) fn take_engine() -> Option<(ID3D12RootSignature, std::sync::Arc<crate::engine::Layout>)> {
+    LAST_ENGINE.take()
 }
 /// The number of the pipeline this thread made last (its labels).
 pub(crate) fn last_number() -> u64 {
@@ -303,6 +410,12 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
     LAST.set(n);
     describe_compute(n, cs, root_key);
     let entry = [("CS", digest(cs), cs.len(), cs)];
+    // ponytail: engine runs do not make compute pipelines yet (the engine's compute root
+    // signature and list side follow the graphics ones): skipped and counted.
+    if crate::engine::on() {
+        MISSING_PIPELINES.hit();
+        return Err(record(n, &entry, Some("engine run: compute not bound yet".into())));
+    }
     let Some(dxil) = converted(cs) else {
         if !skip_missing() {
             host::log!("gfx: compute pipeline {n}: CS program not converted (container {}, {} bytes)", hex(&digest(cs)), cs.len());
@@ -317,7 +430,7 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
         CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr() as *const _, BytecodeLength: dxil.len() },
         ..Default::default()
     };
-    let r = crate::errors_expected(|| unsafe { dev.CreateComputePipelineState::<ID3D12PipelineState>(&d) });
+    let r = crate::errors_expected(|| crate::pipelib::compute(&d, &dxil, |d| unsafe { dev.CreateComputePipelineState::<ID3D12PipelineState>(d) }));
     let _ = std::mem::ManuallyDrop::into_inner(d.pRootSignature);
     match r {
         Ok(p) => Ok(p),

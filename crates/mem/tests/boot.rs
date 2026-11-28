@@ -126,6 +126,9 @@ fn the_boot_sequence_is_answered_without_a_stop() {
     }
     assert!(calls > 20, "only {calls} calls in {}", path.display());
 
+    const REMAPPED: &str = "mem: shared pool window: a view mapped another page over its own (replaced, as the console does)";
+    const CLASH: &str = "mem: shared pool window: a view mapped a page other than the one the other view maps there (remapped: that view now sees it)";
+    let count = |name: &str| host::counters().into_iter().find(|c| c.0 == name).map_or(0, |c| c.1);
     // What the boot must leave: every class homed, the four kinds only, the homes as declared.
     let v = |s: &str| n.va[s];
     let kind = |s: &str| mem::region_at(v(s)).unwrap().kind;
@@ -134,8 +137,8 @@ fn the_boot_sequence_is_answered_without_a_stop() {
     let (lo, hi) = mem::WINDOW;
     assert!(v("wo") >= lo && v("wo") + size("wo") <= hi && v("wo") % (2 << 20) == 0, "write-only pool at {:#x}", v("wo"));
     assert_eq!(kind("cpu"), mem::Kind::ProcessorOnly);
-    // One view of the pool by default: the GPU window is the processor window.
-    let one = std::env::var("VICTORY_MEM_ONE_POOL_WINDOW").as_deref() != Ok("0");
+    // Two windows by default; with VICTORY_MEM_ONE_POOL_WINDOW=1 the GPU window is the processor window.
+    let one = std::env::var("VICTORY_MEM_ONE_POOL_WINDOW").as_deref() == Ok("1");
     assert_eq!(v("gpu") == v("cpu"), one);
     if !one {
         assert_eq!(kind("gpu"), mem::Kind::StaticAsset);
@@ -178,8 +181,17 @@ fn the_boot_sequence_is_answered_without_a_stop() {
         mem::unmap_pages(v("gpu") + 3 * PAGE, 1);
         assert!(POOL_EVENTS.lock().unwrap().contains(&Unmapped { view: Gpu, tile: 3, n: 1 }));
         assert_eq!(mem::page_at(cpu + 3 * PAGE), shown);
+        // The processor view maps another page over its own at tile 2: a plain replace, not a
+        // clash between the views.
+        let (remapped, clash) = (count(REMAPPED), count(CLASH));
+        assert_eq!(unsafe { map(cpu + 2 * PAGE, 1, &sp[30]) }, cpu + 2 * PAGE);
+        assert_eq!(mem::page_at(cpu + 2 * PAGE), mem::page_at(lin + 30 * PAGE));
+        assert_eq!((count(REMAPPED) - remapped, count(CLASH) - clash), (1, 0));
     }
+    let clash = count(CLASH);
     assert!(mem::map_pages(v("gpu") + 3 * PAGE, &sp[5..7]));
+    // The GPU view maps other pages where the processor view holds tiles 3 and 4: two clashes, counted.
+    assert_eq!(count(CLASH) - clash, 2 * one as u64);
     {
         let ev = POOL_EVENTS.lock().unwrap();
         let gpu: Vec<_> = ev.iter().filter_map(|e| if let mem::PoolEvent::Mapped { view: mem::PoolView::Gpu, tile, pages } = e { Some((*tile, pages.clone())) } else { None }).collect();

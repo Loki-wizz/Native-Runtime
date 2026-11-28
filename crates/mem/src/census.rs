@@ -161,9 +161,6 @@ static PAGE_SPENT: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
 static PAGES_GONE: RwLock<Option<std::collections::HashSet<usize>>> = RwLock::new(None);
 static PAGES_LET_GO: host::Counter = host::Counter::new("mem: census: written pages let go at their fault budget (counts there stop)");
 
-fn page_gone(page: usize) -> bool {
-    PAGES_GONE.read().unwrap().as_ref().is_some_and(|g| g.contains(&page))
-}
 /// (writer, range start) -> what it wrote.
 static WRITES: Mutex<Option<HashMap<(usize, usize), Writes>>> = Mutex::new(None);
 /// (instruction, object's watched start, offset from the game's pointer, write) -> count.

@@ -142,7 +142,7 @@ pub fn epilogue(st: &State, gi: &str) -> Result<String, String> {
     if st.prim {
         writeln!(e, "    if (ngg_tri && {gi} < ngg_np) {{").unwrap();
         // Inferred: three 9-bit indices at bits 0, 10, 20; bit 31 culls.
-        writeln!(e, "        ngg_tris[{gi}] = uint3(ngg_prim & 0x1ffu, (ngg_prim >> 10) & 0x1ffu, (ngg_prim >> 20) & 0x1ffu);").unwrap();
+        writeln!(e, "        ngg_tris[{gi}] = uint3(ngg_prim & 0x3ffu, (ngg_prim >> 10) & 0x3ffu, (ngg_prim >> 20) & 0x3ffu);").unwrap();
         writeln!(e, "        ngg_prims[{gi}].cull = (ngg_prim >> 31) != 0u;").unwrap();
         writeln!(e, "    }}").unwrap();
     }

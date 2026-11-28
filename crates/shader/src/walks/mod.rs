@@ -208,6 +208,24 @@ pub fn opaque_ranges(code: &[Inst]) -> Vec<(u32, u32)> {
         .collect()
 }
 
+/// Where a walk's set-up begins: the load of the structure's descriptor whose address pair the
+/// set-up shifts right by 8 (`s_lshr_b64 .., 8`: the 256-byte structure pointer, from which it
+/// reads the console structure's header), searched back from the walk loop's first instruction,
+/// not past the end of the walk before it. The ray query replaces everything from there.
+pub fn setup_start(code: &[Inst], loop_first: u32) -> Option<u32> {
+    use crate::structure::regs::regs;
+    let at = code.iter().position(|i| i.off == loop_first)?;
+    let floor = walk_loops(code).into_iter().filter(|l| l.1 < loop_first).map(|l| l.1).max().unwrap_or(0);
+    (0..at).rev().take_while(|&k| code[k].off > floor).find_map(|k| {
+        let i = &code[k];
+        if name(i) != "s_lshr_b64" || i.f(15, 8) != 136 {
+            return None;
+        }
+        let lo = i.f(7, 0);
+        (0..k).rev().take(12).find(|&j| name(&code[j]).starts_with("s_load_dwordx") && regs(&code[j]).1.first() == Some(&lo)).map(|j| code[j].off)
+    })
+}
+
 /// Scalar registers a region writes that later code reads before writing them again (in program
 /// order): the region's scalar or mask outputs, which lane A's opaque regions must be told of
 /// (masks) or which must be dead. A first reading: control flow after the region is not
@@ -469,6 +487,9 @@ mod tests {
                 let at = code.iter().position(|i| i.off == span.1).unwrap_or(0);
                 if let Some(r) = opaque_ranges(&code).into_iter().find(|r| r.0 == span.0) {
                     eprintln!("  opaque range {:#x}-{:#x} outputs {:?}", r.0, r.1, region_outputs(&code, r).iter().map(|&x| emit::name(x)).collect::<Vec<_>>());
+                    if let Some(st) = setup_start(&code, r.0) {
+                        eprintln!("  with its set-up {:#x}-{:#x} outputs {:?}", st, r.1, region_outputs(&code, (st, r.1)).iter().map(|&x| emit::name(x)).collect::<Vec<_>>());
+                    }
                 }
                 let around: Vec<String> = code[at.saturating_sub(2)..(at + 5).min(code.len())].iter().map(|i| format!("{:x} {} d{} s{}", i.off, i.name().unwrap_or("?"), i.f(22, 16), i.f(7, 0))).collect();
                 eprintln!("  at its end: {around:?}");
@@ -487,11 +508,36 @@ mod tests {
                 println!("range {at}");
                 for i in code.iter().filter(|i| (h(a)..=h(b)).contains(&i.off)) {
                     // WALK_OPS_REGS=1: the destination and sources too (registers: v as 256+n).
-                    let regs = if std::env::var_os("WALK_OPS_REGS").is_some() { format!(" d {:?} s {:?}", dest(i), sources(i)) } else { String::new() };
+                    let regs = if std::env::var_os("WALK_OPS_REGS").is_some() {
+                        let (r, w) = crate::structure::regs::regs(i);
+                        format!(" w {w:?} r {r:?}")
+                    } else {
+                        String::new()
+                    };
                     match i.lit {
                         Some(l) => println!("{:x} {} lit {l:#x}{regs}", i.off, i.name().unwrap_or("?")),
                         None => println!("{:x} {}{regs}", i.off, i.name().unwrap_or("?")),
                     }
+                }
+            }
+        }
+        // WALK_CODE=<raw code file>: the same for code from elsewhere (a container's program):
+        // its sites, and each walk region with its set-up and outputs.
+        if let Ok(path) = std::env::var("WALK_CODE") {
+            let code = crate::isa::decode(&std::fs::read(&path).unwrap()).unwrap();
+            for s in sites(&code) {
+                println!("site {s:x?}");
+            }
+            for r in opaque_ranges(&code) {
+                let st = setup_start(&code, r.0);
+                println!("region {:#x}-{:#x} set-up {st:x?} outputs {:?}", r.0, r.1, region_outputs(&code, r).iter().map(|&x| emit::name(x)).collect::<Vec<_>>());
+            }
+        }
+        // WALK_SITES=<key>: each site as `sites` finds it.
+        if let Ok(ks) = std::env::var("WALK_SITES") {
+            for (k, code) in walk_programs().into_iter().filter(|(x, _)| ks.split(',').any(|k| k == x)) {
+                for s in sites(&code) {
+                    println!("site {k} {s:x?}");
                 }
             }
         }

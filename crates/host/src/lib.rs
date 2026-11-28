@@ -19,13 +19,13 @@ pub use crash::{callers, STALL_HOOK};
 pub use bind::FREE_HOOK;
 mod listen;
 pub use crash::place;
-pub use listen::{listen, listen_table, on_write, run_name};
+pub use listen::{listen, listen_table, on_write, run_name, set_describer};
 pub mod inflate;
 pub mod meter;
 pub mod paths;
 mod overlay;
 mod pe;
-mod stills;
+pub mod stills;
 mod timer;
 
 /// One console-only import answered by a crate of ours.

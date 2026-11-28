@@ -31,6 +31,12 @@ pub struct Region {
     pub geometry: Option<Reg>,
     pub primitive: Option<Reg>,
     pub bary: Option<[Reg; 2]>,
+    /// The candidate rule of the walks that keep a "far" distance: a non-opaque candidate that
+    /// faces the ray is never committed, and the nearest such distance (f32 bits) goes to this
+    /// register, unchanged when there is none; a non-opaque candidate facing away is committed.
+    /// Like the console's walk, the distance is the nearest among the candidates met before the
+    /// committed distance shrank past them (visit order), exact when it is nearer than the hit.
+    pub far: Option<Reg>,
 }
 
 /// A register's HLSL name under the hook's terms.
@@ -56,7 +62,12 @@ pub fn emit(r: &Region, accept: Option<&str>) -> String {
     s += &format!("    RayDesc walk_ray;\n    walk_ray.Origin = {};\n    walk_ray.Direction = {};\n", f3(&r.origin), f3(&r.dir));
     s += &format!("    walk_ray.TMin = {};\n    walk_ray.TMax = asfloat({});\n", r.tmin.map_or("0.0".to_string(), |t| format!("asfloat({})", n(t))), n(r.tmax));
     s += &format!("    RayQuery<RAY_FLAG_NONE> walk_q;\n    walk_q.TraceRayInline(WALK_TLAS, {flags}, {mask}, walk_ray);\n");
-    s += &format!("    while (walk_q.Proceed()) {{\n        if ({}) walk_q.CommitNonOpaqueTriangleHit();\n    }}\n", accept.unwrap_or("true"));
+    let commit = format!("if ({}) walk_q.CommitNonOpaqueTriangleHit();", accept.unwrap_or("true"));
+    let step = match r.far {
+        Some(f) => format!("if (walk_q.CandidateTriangleFrontFace()) {0} = asuint(min(asfloat({0}), walk_q.CandidateTriangleRayT()));\n        else {commit}", n(f)),
+        None => commit,
+    };
+    s += &format!("    while (walk_q.Proceed()) {{\n        {step}\n    }}\n");
     s += "    bool walk_hit = walk_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;\n";
     s += &format!("    if (walk_hit) {} = asuint(walk_q.CommittedRayT());\n", n(r.tmax));
     let mut out = |reg: Option<Reg>, v: &str| {
@@ -95,9 +106,12 @@ mod tests {
             geometry: None,
             primitive: None,
             bary: None,
+            far: None,
         };
         let t = emit(&r, None);
         assert!(t.contains("TraceRayInline(WALK_TLAS, (s5 | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH), (s3 >> 24), walk_ray)"), "{t}");
         assert!(t.contains("v7 = walk_hit ? 1u : 0u;") && !t.contains("v8"), "{t}");
+        let t = emit(&Region { far: Some(V + 8), ..r }, None);
+        assert!(t.contains("if (walk_q.CandidateTriangleFrontFace()) v8 = asuint(min(asfloat(v8), walk_q.CandidateTriangleRayT()));\n        else if (true) walk_q.CommitNonOpaqueTriangleHit();"), "{t}");
     }
 }

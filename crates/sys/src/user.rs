@@ -40,6 +40,27 @@ unsafe fn found(yes: bool, out: *mut usize) -> i32 {
     }
 }
 
+static GAMERTAGS: host::Counter = host::Counter::new("sys: XUserGetGamertag (answered: the one local user's name)");
+
+/// The gamertag interface (cef4fac0, asked of the XUser provider), slot 3:
+/// XUserGetGamertag(user, component, size, buffer, used) (exe: X-666; the game copies the
+/// name into its user record and never stops on a failure). Components: 0 classic, 1 modern,
+/// 2 the modern suffix, 3 the unique modern name. A NUL-terminated name within `size`;
+/// `used` gets the length with its NUL.
+pub(crate) unsafe extern "system" fn gamertag(_this: usize, _u: usize, component: u32, size: usize, buf: *mut u8, used: *mut usize) -> i32 {
+    GAMERTAGS.hit();
+    let name: &[u8] = if component == 2 { b"" } else { b"Player" };
+    if buf.is_null() || size < name.len() + 1 {
+        return E_INVALIDARG;
+    }
+    std::ptr::copy_nonoverlapping(name.as_ptr(), buf, name.len());
+    *buf.add(name.len()) = 0;
+    if !used.is_null() {
+        *used = name.len() + 1;
+    }
+    S_OK
+}
+
 // Slot 3: XUserDuplicateHandle(user, out).
 pub(crate) unsafe extern "system" fn duplicate(_this: usize, _u: usize, out: *mut usize) -> i32 {
     put(out, user())
@@ -132,6 +153,18 @@ pub(crate) unsafe extern "system" fn token_result(_this: usize, block: *mut Bloc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_gamertag_is_a_terminated_name_within_the_buffer() {
+        unsafe {
+            let (mut buf, mut used) = ([0xffu8; 0x15], 0usize);
+            assert_eq!(gamertag(0, user(), 0, buf.len(), buf.as_mut_ptr(), &mut used), S_OK);
+            assert_eq!((&buf[..7], used), (&b"Player\0"[..], 7));
+            assert_eq!(gamertag(0, user(), 2, 0xf, buf.as_mut_ptr(), std::ptr::null_mut()), S_OK);
+            assert_eq!(buf[0], 0, "the suffix is empty");
+            assert_eq!(gamertag(0, user(), 0, 3, buf.as_mut_ptr(), &mut used), E_INVALIDARG);
+        }
+    }
 
     #[test]
     fn adding_a_user_gives_the_one_local_user() {

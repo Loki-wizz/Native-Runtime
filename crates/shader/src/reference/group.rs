@@ -777,3 +777,69 @@ pub fn mesh_waves(wave_lanes: u32, threads: u32, group: u32, user: &[u32]) -> Re
         })
         .collect())
 }
+
+/// A mesh group's outputs in the shape the PC mesh shader writes them (lane G's ngg/emit.rs):
+/// the GS-alloc counts, each vertex's position (export 12) and parameters (32 + n as ATTR n,
+/// components outside the export's EN mask 0), each primitive's three indices (export 20, word
+/// bits 9:0, 19:10, 29:20, X-595) and its cull bit 31. Raw bits; vertex and primitive k are
+/// group thread k (wave * wave lanes + lane).
+#[derive(Debug, Default, PartialEq)]
+pub struct MeshOut {
+    pub verts: u32,
+    pub prims: u32,
+    pub pos: Vec<[u32; 4]>,
+    pub params: std::collections::BTreeMap<u32, Vec<[u32; 4]>>,
+    pub tris: Vec<([u32; 3], bool)>,
+}
+
+/// `g`'s outputs (`MeshOut`). Refused: no GS alloc, waves asking different counts, a
+/// compressed export, or a vertex or primitive below its count that no lane exported.
+pub fn mesh_outputs(g: &GroupDone) -> Result<MeshOut, String> {
+    let (verts, prims) = match g.gs_alloc.as_slice() {
+        [] => return refuse("the group sent no GS alloc"),
+        [(_, v, p), rest @ ..] if rest.iter().all(|x| (x.1, x.2) == (*v, *p)) => (*v, *p),
+        _ => return refuse("waves of the group asked different GS-alloc counts"),
+    };
+    let mut o = MeshOut { verts, prims, pos: vec![[0; 4]; verts as usize], tris: vec![([0; 3], false); prims as usize], ..Default::default() };
+    let (mut have_pos, mut have_tri) = (vec![false; verts as usize], vec![false; prims as usize]);
+    let mut have_par: std::collections::BTreeMap<u32, Vec<bool>> = Default::default();
+    for (k, d) in g.waves.iter().enumerate() {
+        let lanes = d.wave.lanes as usize;
+        for e in &d.exports {
+            if !(e.target == 12 || e.target == 20 || (32..64).contains(&e.target)) {
+                continue;
+            }
+            if e.compr {
+                return refuse(format!("a compressed export to target {}", e.target));
+            }
+            for lane in (0..lanes).filter(|l| e.exec >> l & 1 == 1) {
+                let i = k * lanes + lane;
+                // Components outside EN are not written: 0 (as the PC side's unset fields).
+                let x: [u32; 4] = std::array::from_fn(|c| if e.en >> c & 1 == 1 { e.data[lane][c] } else { 0 });
+                match e.target {
+                    12 if i < verts as usize => (o.pos[i], have_pos[i]) = (x, true),
+                    20 if i < prims as usize => {
+                        let w = e.data[lane][0];
+                        (o.tris[i], have_tri[i]) = (([w & 0x3ff, w >> 10 & 0x3ff, w >> 20 & 0x3ff], w >> 31 != 0), true);
+                    }
+                    t @ 32..=63 if i < verts as usize => {
+                        let n = t - 32;
+                        o.params.entry(n).or_insert_with(|| vec![[0; 4]; verts as usize])[i] = x;
+                        have_par.entry(n).or_insert_with(|| vec![false; verts as usize])[i] = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let Some(i) = have_pos.iter().position(|h| !h) {
+        return refuse(format!("vertex {i} of {verts} has no position export"));
+    }
+    if let Some(i) = have_tri.iter().position(|h| !h) {
+        return refuse(format!("primitive {i} of {prims} has no primitive export"));
+    }
+    if let Some((n, i)) = have_par.iter().find_map(|(n, h)| h.iter().position(|h| !h).map(|i| (n, i))) {
+        return refuse(format!("vertex {i} of {verts} has no export of parameter {n}"));
+    }
+    Ok(o)
+}
