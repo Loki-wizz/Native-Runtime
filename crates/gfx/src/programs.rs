@@ -150,7 +150,11 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
     }).collect();
     cache_matches_constants();
     let keys = shader::cache::pipeline_keys(&present.iter().map(|x| x.2).collect::<Vec<_>>(), &elems);
+    let mut vs_key = None;
     for (&(off, stage, c), key) in present.iter().zip(keys) {
+        if stage == "VS" {
+            vs_key = key.clone();
+        }
         let len = c.len();
         all.push((stage, digest(c), len, c));
         match key.and_then(|k| shader::cache::dxil_by_key(&k)) {
@@ -173,15 +177,32 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
         host::meter::count("gfx: pipelines with a program missing", 1, false);
         return Err(record(n, &lacks, None));
     }
-    // Every enum field the PC takes from a fixed set (pcrange); a rect-list pipeline is made as a
-    // triangle one.
-    if let Err(why) = crate::pcrange::stream(&mut s, &elems.iter().map(|e| e.2).collect::<Vec<_>>()) {
-        host::log!("gfx: pipeline {n}: {why}");
-        if !skip_missing() {
-            host::stop!("gfx: a pipeline with a value the PC lacks");
+    // Every enum field the PC takes from a fixed set (pcrange). A rect-list pipeline is made as a
+    // triangle one with lane D's geometry program in the GS field (+0x70), which turns each
+    // three-vertex rect into a four-vertex strip.
+    match crate::pcrange::stream(&mut s, &elems.iter().map(|e| e.2).collect::<Vec<_>>()) {
+        Ok(false) => {}
+        Ok(true) => match vs_key.as_deref().and_then(rect_gs) {
+            Some(gs) => {
+                s[0x78..0x80].copy_from_slice(&(gs.as_ptr() as u64).to_le_bytes());
+                s[0x80..0x88].copy_from_slice(&(gs.len() as u64).to_le_bytes());
+                keep.push(gs);
+                RECT_GS.hit();
+            }
+            None => {
+                if RECT_NO_GS.hit() <= 4 {
+                    host::log!("gfx: pipeline {n}: a rect-list pipeline whose vertex program ({vs_key:?}) has no geometry program in rectgs.tsv: one triangle per rect");
+                }
+            }
+        },
+        Err(why) => {
+            host::log!("gfx: pipeline {n}: {why}");
+            if !skip_missing() {
+                host::stop!("gfx: a pipeline with a value the PC lacks");
+            }
+            REFUSED_PIPELINES.hit();
+            return Err(record(n, &all, Some(why)));
         }
-        REFUSED_PIPELINES.hit();
-        return Err(record(n, &all, Some(why)));
     }
     let dev2: ID3D12Device2 = dev.cast().unwrap_or_else(|_| host::stop!("gfx: the device has no pipeline streams (ID3D12Device2)"));
     // From the warm-up, the pipeline library, or made (and stored).
@@ -205,6 +226,30 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
             Err(record(n, &all, Some(why)))
         }
     }
+}
+
+static RECT_GS: host::Counter = host::Counter::new("gfx: rect-list pipelines given their geometry program (the 4th corner)");
+static RECT_NO_GS: host::Counter = host::Counter::new("gfx: rect-list pipelines with no geometry program (one triangle per rect)");
+
+/// Lane D's rect-list geometry program for a vertex program (`shader-tool rectgs`: rectgs.tsv
+/// maps the vertex program's key to the geometry program's, rectgs\<key>.dxil).
+fn rect_gs(vs_key: &str) -> Option<std::sync::Arc<[u8]>> {
+    use std::collections::HashMap;
+    static MAP: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+    static DXIL: Mutex<Option<HashMap<String, std::sync::Arc<[u8]>>>> = Mutex::new(None);
+    let dir = host::paths::cache_dir().join("shader");
+    let map = MAP.get_or_init(|| {
+        std::fs::read_to_string(dir.join("rectgs.tsv")).unwrap_or_default().lines().filter_map(|l| l.split_once(char::from(9))).map(|(v, g)| (v.to_string(), g.to_string())).collect()
+    });
+    let gs = map.get(vs_key)?;
+    let mut c = DXIL.lock().unwrap();
+    let c = c.get_or_insert_with(HashMap::new);
+    if let Some(d) = c.get(gs) {
+        return Some(d.clone());
+    }
+    let d: std::sync::Arc<[u8]> = std::fs::read(dir.join("rectgs").join(format!("{gs}.dxil"))).ok()?.into();
+    c.insert(gs.clone(), d.clone());
+    Some(d)
 }
 
 thread_local! {

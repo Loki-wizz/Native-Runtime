@@ -20,8 +20,8 @@ pub(crate) const RECTLIST: i32 = 17;
 /// The console's pipeline topology type for rect lists.
 const TYPE_RECT: u32 = 0x13;
 
-static RECTLISTS: host::Counter = host::Counter::new("gfx: rect lists drawn as triangle lists (one triangle of each rect; emulation pending)");
-static RECT_PIPELINES: host::Counter = host::Counter::new("gfx: rect-list pipelines made as triangle pipelines (emulation pending)");
+static RECTLISTS: host::Counter = host::Counter::new("gfx: rect-list topology (17) set as a triangle list (the rect pipeline's geometry program makes the 4th corner)");
+static RECT_PIPELINES: host::Counter = host::Counter::new("gfx: rect-list pipelines (topology type 0x13) made as triangle pipelines");
 static FEEDBACK_FORMATS: host::Counter = host::Counter::new("gfx: the console's sampler-feedback format numbers translated to the PC's");
 static NO_SYNC_QUERIES: host::Counter = host::Counter::new("gfx: the console's no-sync query heaps made as the plain kind");
 
