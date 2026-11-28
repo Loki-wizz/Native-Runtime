@@ -2327,9 +2327,37 @@ fn world(timing: bool) {
     ];
     let before: Vec<u64> = kinds.iter().map(|k| k.get()).collect();
     engine::before_draw(&mut st, &rs, &l);
-    for (k, b) in kinds.iter().zip(&before) {
+    // The check is off in release test builds and under VICTORY_CONTRACTS=0: nothing to count.
+    for (k, b) in kinds.iter().zip(&before).filter(|_| on()) {
         assert!(k.get() > *b, "named: {}", k.name);
     }
+    // R9: every root parameter a layout declares is bound (a root view has no bounds), and every
+    // table entry a bind file says the program reads holds a view of its own: the slot table (not
+    // made here), the remainder table, the ray-tracing registry (none yet), title memory (no
+    // directory), a game root view the title never bound, and a table whose entries were never
+    // written.
+    let bind9 = engine::parse(concat!(
+        "stage\tCs\nuser_dwords\t1\nuser\t0\t2\tTable\t0\n",
+        "root_srv\t255\nroot_srv\t244\nroot_srv\t249\nroot_srv\t3\nroot_srv\t254\nroot_uav\t253\n",
+        "memory\t254\t2097152\t65536\t2147483648\t253\t13194\n",
+        "view\t2\t7000\tsrv\traw\t0\t0\nview\t2\t7001\tuav\ttex2d\t0\t0\ntable\t2\t2\n",
+    )).unwrap();
+    let (rs9, l9) = engine::root_signature(&dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind9)]).unwrap();
+    let mut st9 = engine::ListState::default();
+    let t9 = ring + 32 * 6000;
+    st9.table(2, t9 as u64);
+    let holes = [0usize, 1, 7000, 7001].map(|e| t9 + e * 32);
+    assert!(holes.iter().all(|&g| views::holds_own(g) == Some(false)), "the entries start never written");
+    let filled = views::NULLS_FILLED.get();
+    let a9 = engine::before_draw(&mut st9, &rs9, &l9);
+    assert!(a9.slots.is_some_and(|s| s.1 != 0) && a9.remainders.is_some_and(|s| s.1 != 0) && a9.rt.is_some_and(|s| s.1 != 0), "t255, t244, t249 bound");
+    assert!(a9.memory.is_some_and(|m| m.1 != 0 && m.3 != 0), "title memory's directory and faults bound");
+    assert!(a9.views.iter().all(|v| v.4 != 0), "every game root view bound");
+    assert!(holes.iter().all(|&g| views::holds_own(g) == Some(true)), "each hole a null view of its own");
+    assert_eq!(views::NULLS_FILLED.get(), filled + 4);
+    engine::before_draw(&mut st9, &rs9, &l9);
+    assert_eq!(views::NULLS_FILLED.get(), filled + 4, "filled once");
+
     // Cached: a pipeline's shape of bindings is checked its first four draws, then no more (the
     // table moved, as the ring moves it each draw).
     for _ in 0..3 {
