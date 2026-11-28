@@ -24,6 +24,7 @@ fn main() {
         Some("structure") if args.len() >= 3 => structure(&args[2..]),
         Some("fssm-dump") if args.len() >= 3 => fssm_dump(&args[2..]),
         Some("fssm-check") => fssm_check(),
+        Some("rectgs") => rectgs(),
         _ => Err("usage: shader-tool extract | census <out.md> | dis <key> | lift <out.md> | ps-inputs <out.md>".into()),
     };
     if let Err(e) = r {
@@ -690,10 +691,51 @@ fn lift(out: &str) -> Result<(), String> {
         envs.insert(f[0].to_string(), shader::lift::Env::from_container(&d, tag));
         hash_of.insert(f[0].to_string(), f[6].to_string());
     }
+    // The static samplers' table, from every program's root signature (so a partial lift makes
+    // the same one): sorted distinct states, written beside the index for gfx.
+    let mut table: Vec<[u32; 10]> = envs.values().filter_map(|e| e.rootsig.as_ref()).flat_map(|r| r.samplers.iter().map(shader::lift::sampler_key)).collect();
+    table.sort();
+    table.dedup();
+    if table.len() > (shader::lift::STATIC_SAMPLER_TOP as usize + 1) / 2 {
+        return Err(format!("{} distinct static samplers: more than half the sampler heap", table.len()));
+    }
+    host::log!("static samplers: {} distinct", table.len());
+    if only.is_none() {
+        let t: String = table.iter().map(|k| k.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(&char::from(9).to_string()) + "\n").collect();
+        std::fs::write(dir.join("statics.tsv"), t).map_err(|e| e.to_string())?;
+    } else if std::fs::read_to_string(dir.join("statics.tsv")).ok().is_some_and(|t| t.lines().count() != table.len()) {
+        return Err("statics.tsv differs from this lift's static-sampler table (run a whole lift)".into());
+    }
+    shader::lift::set_static_samplers(table);
     let no_env = shader::lift::Env::default();
     for d in ["hlsl", "dxil"] {
         std::fs::create_dir_all(dir.join(d)).map_err(|e| e.to_string())?;
     }
+    // LIFT_FIRST=@file: the file's keys first (the boot programs, the scene set); the form
+    // marker is written as soon as they are done, so a run can start on them. LIFT_SKIP_DONE:
+    // a key whose DXIL this folder already holds counts as converted (a resumed lift).
+    let first_n = match std::env::var("LIFT_FIRST").ok().as_deref().and_then(|f| f.strip_prefix('@')) {
+        Some(f) => {
+            let want: std::collections::HashSet<String> = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?
+                .split(|ch: char| ch.is_whitespace() || ch == ',')
+                .filter(|w| w.len() == 16 && w.chars().all(|ch| ch.is_ascii_hexdigit()))
+                .map(String::from)
+                .collect();
+            progs.sort_by_key(|(k, _)| !want.contains(k));
+            progs.iter().take_while(|(k, _)| want.contains(k)).count()
+        }
+        None => 0,
+    };
+    let skip_done = std::env::var_os("LIFT_SKIP_DONE").is_some();
+    let first_done = AtomicUsize::new(0);
+    let note = |k: usize| {
+        if k < first_n && first_done.fetch_add(1, Ordering::Relaxed) + 1 == first_n {
+            match write_marker(&dir) {
+                Ok(()) => host::log!("lift: the first {first_n} keys are done; the form marker is written"),
+                Err(e) => host::log!("lift: the form marker: {e}"),
+            }
+        }
+    };
     let next = AtomicUsize::new(0);
     // Ok(validated): compiled by DXC; validated = signed by the dxil.dll validator (non-zero digest).
     let results: Mutex<Vec<(usize, Result<bool, String>)>> = Mutex::new(Vec::new());
@@ -707,6 +749,11 @@ fn lift(out: &str) -> Result<(), String> {
                 loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     let Some((key, p)) = progs.get(k) else { break };
+                    if skip_done && dir.join("dxil").join(format!("{key}.dxil")).exists() {
+                        results.lock().unwrap().push((k, Ok(true)));
+                        note(k);
+                        continue;
+                    }
                     let env = envs.get(key.as_str()).unwrap_or(&no_env);
                     let trace = std::env::var_os("LIFT_TRACE").is_some();
                     let t0 = std::time::Instant::now();
@@ -736,7 +783,7 @@ fn lift(out: &str) -> Result<(), String> {
                             // anisotropy, border, mip bias, min lod, max lod) and per root constant
                             // (b, register = root parameter index, space, dwords, the register its own root signature names). gfx reads it beside the DXIL.
                             let bind = dir.join("dxil").join(format!("{key}.bind"));
-                            if l.statics.is_empty() && l.root_constants.is_empty() {
+                            if l.statics.is_empty() && l.root_constants.is_empty() && l.fetches.is_empty() {
                                 let _ = std::fs::remove_file(&bind);
                             } else {
                                 let mut t = String::new();
@@ -746,6 +793,11 @@ fn lift(out: &str) -> Result<(), String> {
                                 for (r, n, i) in &l.root_constants {
                                     t.push_str(&format!("b\t{i}\t{}\t{n}\t{r}\n", shader::lift::ROOT_CONSTANT_SPACE));
                                 }
+                                // Per vertex fetch at a fixed place: f, input slot, byte offset, data format.
+                                for (s, o, f) in &l.fetches {
+                                    t.push_str(&["f".to_string(), s.to_string(), o.to_string(), f.to_string()].join(&char::from(9).to_string()));
+                                    t.push('\n');
+                                }
                                 std::fs::write(&bind, t).map_err(|e| e.to_string())?;
                             }
                         }
@@ -754,7 +806,14 @@ fn lift(out: &str) -> Result<(), String> {
                     if trace {
                         eprintln!("end {key} {} {}", t0.elapsed().as_millis(), match &r { Ok(_) => "ok".to_string(), Err(e) => e.chars().take(60).collect() });
                     }
+                    // A refused program keeps no DXIL from an earlier conversion (another form).
+                    if (only.is_none() || std::env::var_os("LIFT_WRITE").is_some()) && r.is_err() {
+                        for ext in ["dxil", "bind"] {
+                            let _ = std::fs::remove_file(dir.join("dxil").join(format!("{key}.{ext}")));
+                        }
+                    }
                     results.lock().unwrap().push((k, r));
+                    note(k);
                 }
             });
         }
@@ -802,13 +861,7 @@ fn lift(out: &str) -> Result<(), String> {
     std::fs::write(dir.join(stage_only.map_or("lift.tsv".to_string(), |s| format!("lift-s{s}.tsv"))), per).map_err(|e| e.to_string())?;
     // The constant-buffer form of the programs just written, on index.tsv's first line (gfx
     // compares it with VICTORY_REAL_CONSTANTS and stops by name on a mismatch).
-    if let Ok(t) = std::fs::read_to_string(dir.join("index.tsv")) {
-        let (first, rest) = t.split_once(char::from(10)).unwrap_or((&t, ""));
-        let first: Vec<&str> = first.split(char::from(9)).filter(|w| !w.starts_with("constants=") && !w.starts_with("rootconst=")).collect();
-        // rootconst=index: root constants at b{parameter index} in ROOT_CONSTANT_SPACE (gfx 9799feb).
-        let mode = if shader::lift::real_constants() { "constants=real\trootconst=index" } else { "constants=raw\trootconst=index" };
-        std::fs::write(dir.join("index.tsv"), format!("{}{}{mode}{}{rest}", first.join(&char::from(9).to_string()), char::from(9), char::from(10))).map_err(|e| e.to_string())?;
-    }
+    write_marker(&dir)?;
     // Runtime lookup check: a lifted program's own container must lead back to it.
     let (mut back, mut other, mut none) = (0, 0, 0);
     for (k, r) in &results {
@@ -1001,5 +1054,52 @@ fn fssm_check() -> Result<(), String> {
     for o in &odd {
         println!("{o}");
     }
+    Ok(())
+}
+
+/// The form of the programs written, on index.tsv's first line (gfx stops by name on a
+/// mismatch): the constant-buffer form, root constants by parameter index, static samplers
+/// from the sampler heap's table.
+fn write_marker(dir: &std::path::Path) -> Result<(), String> {
+    if let Ok(t) = std::fs::read_to_string(dir.join("index.tsv")) {
+        let (first, rest) = t.split_once(char::from(10)).unwrap_or((&t, ""));
+        let first: Vec<&str> = first.split(char::from(9)).filter(|w| !w.starts_with("constants=") && !w.starts_with("rootconst=") && !w.starts_with("samplers=")).collect();
+        // rootconst=index: root constants at b{parameter index} in ROOT_CONSTANT_SPACE (gfx 9799feb).
+        let mode = if shader::lift::real_constants() { "constants=real\trootconst=index\tsamplers=heap" } else { "constants=raw\trootconst=index\tsamplers=heap" };
+        std::fs::write(dir.join("index.tsv"), format!("{}{}{mode}{}{rest}", first.join(&char::from(9).to_string()), char::from(9), char::from(10))).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The rectangle-list geometry programs (shader::rectgs) for every converted vertex program in
+/// the cache: rectgs\<key>.dxil per distinct output struct, and rectgs.tsv (vertex program key,
+/// geometry program key) for gfx, which binds it when a draw's topology is 17.
+fn rectgs() -> Result<(), String> {
+    let dir = host::paths::cache_dir().join("shader");
+    let index = std::fs::read_to_string(dir.join("index.tsv")).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir.join("rectgs")).map_err(|e| e.to_string())?;
+    let d = shader::dxc::Dxc::new()?;
+    let (mut map, mut made, mut none) = (String::new(), 0, 0);
+    for l in index.lines().skip(1) {
+        let f: Vec<&str> = l.split(char::from(9)).collect();
+        if f.get(2) != Some(&"1") || !dir.join("dxil").join(format!("{}.dxil", f[0])).exists() {
+            continue;
+        }
+        let Ok(h) = std::fs::read_to_string(dir.join("hlsl").join(format!("{}.hlsl", f[0]))) else { continue };
+        let Some((k, src)) = shader::rectgs::source(&h) else {
+            none += 1;
+            continue;
+        };
+        let out = dir.join("rectgs").join(format!("{k}.dxil"));
+        if !out.exists() {
+            let obj = d.compile(&src, "gs_6_6", shader::lift::DXC_ARGS).map_err(|e| format!("{}: rect program: {e}", f[0]))?;
+            std::fs::write(&out, obj).map_err(|e| e.to_string())?;
+            std::fs::write(dir.join("rectgs").join(format!("{k}.hlsl")), &src).map_err(|e| e.to_string())?;
+            made += 1;
+        }
+        map.push_str(&format!("{}{}{k}{}", f[0], char::from(9), char::from(10)));
+    }
+    std::fs::write(dir.join("rectgs.tsv"), &map).map_err(|e| e.to_string())?;
+    host::log!("rectgs: {} vertex programs, {made} geometry programs made, {none} without a usable output struct", map.lines().count());
     Ok(())
 }

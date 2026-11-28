@@ -78,6 +78,10 @@ pub struct Lifted {
     /// game may create the pipeline with another program's root signature).
     pub statics: Vec<crate::rootsig::Sampler>,
     pub root_constants: Vec<(u32, u32, u32)>,
+    /// Vertex fetches at a fixed place: (input slot, byte offset in the vertex, buffer data
+    /// format). gfx picks among a container's store variants by matching them to the pipeline's
+    /// input layout (lane X D-04: legacy-vertex variants follow the input layout).
+    pub fetches: Vec<(u32, u32, u32)>,
 }
 
 /// A register-bound global: `name : register(<kind><reg>, space<space>)`.
@@ -112,6 +116,9 @@ pub struct Env {
     /// A mesh program's output limits (lane B, `ngg::emit::psv_mesh`): vertices, primitives,
     /// topology.
     pub mesh: Option<[u32; 3]>,
+    /// A pixel program's input enable word from its container's program blob (fssm.rs; bit 12
+    /// the front face, bits 8..11 the position components; D-12).
+    pub ps_ena: Option<u32>,
 }
 
 impl Env {
@@ -124,6 +131,7 @@ impl Env {
             psv_inputs: chunk(b"PSV0").and_then(|c| crate::sig::psv(c).ok()).map(|p| p.inputs),
             numthreads: chunk(b"PSV0").and_then(crate::sig::psv_numthreads),
             mesh: chunk(b"PSV0").and_then(crate::ngg::emit::psv_mesh),
+            ps_ena: crate::container::fssm(dxbc).and_then(|m| crate::fssm::stage(&m, 5)).and_then(|s| s.ps_ena),
             pos_read: chunk(b"ISG1").and_then(|c| crate::sig::elements(c).ok()).and_then(|e| e.iter().find(|x| x.system_value == 1).map(|x| x.rw_mask)),
         }
     }
@@ -164,6 +172,27 @@ enum Sym {
 /// The register space root constants are declared in, at b{root parameter index} (gfx roots.rs
 /// moves the game's constants parameters there).
 pub const ROOT_CONSTANT_SPACE: u32 = 901;
+
+/// Static samplers: entry k of the cache-wide table (statics.tsv) sits at the shader-visible
+/// sampler heap's slot STATIC_SAMPLER_TOP - k (gfx makes that heap 2048 slots, the most a
+/// shader-visible sampler heap may have; the game asks for 128).
+pub const STATIC_SAMPLER_TOP: u32 = 2047;
+static STATIC_TABLE: std::sync::OnceLock<Vec<[u32; 10]>> = std::sync::OnceLock::new();
+
+/// A static sampler's state without its register: filter, address u v w, compare, anisotropy,
+/// border, and the bits of mip bias, min lod and max lod.
+pub fn sampler_key(s: &crate::rootsig::Sampler) -> [u32; 10] {
+    [s.filter, s.address[0], s.address[1], s.address[2], s.compare, s.anisotropy, s.border, s.mip_bias.to_bits(), s.min_lod.to_bits(), s.max_lod.to_bits()]
+}
+
+/// Set once, before lifting: the static samplers are then read from the sampler heap's table.
+/// Without it (unit tests) they stay `register(s, space)` declarations.
+pub fn set_static_samplers(t: Vec<[u32; 10]>) {
+    let _ = STATIC_TABLE.set(t);
+}
+pub fn static_samplers() -> Option<&'static Vec<[u32; 10]>> {
+    STATIC_TABLE.get()
+}
 pub const DXC_ARGS: &[&str] = &["-Gis", "-denorm", "ftz", "-HV", "2021", "-O3"];
 /// The reference check's arguments on WARP: the same program, with the exact fused multiply-add
 /// (WARP does not fuse FMad; the card does, see the prelude's fmaf).
@@ -284,6 +313,7 @@ struct Ctx {
     /// Static samplers and root constants the program declares (Lifted::statics, root_constants).
     used_statics: Vec<crate::rootsig::Sampler>,
     used_rc: Vec<(u32, u32, u32)>,
+    fetches: Vec<(u32, u32, u32)>,
 }
 
 /// A scalar register is about to take a number: it stops being a symbol or a known constant.
@@ -518,7 +548,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
         sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), views: Vec::new(), view_list: Vec::new(), vslots: BTreeSet::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
-        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: None, iid: false, bary: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), uni: BTreeSet::new(), never_skip: false, votes: BTreeSet::new(), wave_scc: BTreeSet::new(), wave_any_at: BTreeSet::new(), w64: false, cur: 0, off: 0, low_ok: false, errs: Vec::new(), dead: BTreeSet::new(), stage: p.stage, snapped: BTreeSet::new(), f16_rtz: false, used_statics: Vec::new(), used_rc: Vec::new(), ngg: None, gl: Default::default(), h: Default::default() };
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: None, iid: false, bary: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), uni: BTreeSet::new(), never_skip: false, votes: BTreeSet::new(), wave_scc: BTreeSet::new(), wave_any_at: BTreeSet::new(), w64: false, cur: 0, off: 0, low_ok: false, errs: Vec::new(), dead: BTreeSet::new(), stage: p.stage, snapped: BTreeSet::new(), f16_rtz: false, used_statics: Vec::new(), used_rc: Vec::new(), fetches: Vec::new(), ngg: None, gl: Default::default(), h: Default::default() };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
@@ -874,6 +904,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
         heap_by_index: c.nheap > 0,
         statics: c.used_statics.clone(),
         root_constants: c.used_rc.clone(),
+        fetches: c.fetches.clone(),
     })
 }
 

@@ -53,8 +53,113 @@ pub fn keys_for(container: &[u8]) -> Vec<String> {
 
 /// The converted DXIL for a game container, or None when it is not converted (yet).
 pub fn dxil_for(container: &[u8]) -> Option<Arc<[u8]>> {
+    dxil_by_key(&key_for(container)?)
+}
+
+/// program key -> its store graphics records (index.tsv's last column).
+fn records() -> &'static HashMap<String, Vec<String>> {
+    static R: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
+    R.get_or_init(|| {
+        let path = host::paths::cache_dir().join("shader").join("index.tsv");
+        std::fs::read_to_string(path).unwrap_or_default().lines().skip(1).filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            Some((f.first()?.to_string(), f.get(7)?.split(',').map(String::from).collect()))
+        }).collect()
+    })
+}
+
+/// The buffer data format (the lifter's mtbuf table) a vertex fetch of a DXGI input element
+/// format uses; None when the table does not have it (then it decides nothing).
+fn buffer_format(dxgi: u32) -> Option<u32> {
+    Some(match dxgi {
+        2 => 77,
+        6 => 74,
+        10 => 71,
+        16 => 64,
+        24 => 50,
+        28 | 87 => 56,
+        30 => 60,
+        34 => 29,
+        36 => 27,
+        37 => 24,
+        41 => 22,
+        42 => 20,
+        49 => 14,
+        61 => 1,
+        62 => 5,
+        _ => return None,
+    })
+}
+
+/// Whether a vertex program's fetches (its `.bind` f lines: slot, offset, format) fit the
+/// pipeline's input layout (slot, byte offset, DXGI format per element): every fetch has an
+/// element at its place, of its format where the format is known.
+fn fits(key: &str, layout: &[(u32, u32, u32)]) -> bool {
+    let bind = std::fs::read_to_string(host::paths::cache_dir().join("shader").join("dxil").join(format!("{key}.bind"))).unwrap_or_default();
+    bind.lines().filter_map(|l| {
+        let f: Vec<u32> = l.strip_prefix("f\t")?.split('\t').filter_map(|x| x.parse().ok()).collect();
+        (f.len() == 3).then(|| (f[0], f[1], f[2]))
+    }).all(|(slot, off, fmt)| layout.iter().any(|&(s, o, d)| s == slot && o == off && buffer_format(d).is_none_or(|b| b == fmt)))
+}
+
+/// A pipeline's programs, one key per container (None: not converted, or still ambiguous).
+/// A container can stand for several store programs of one layout hash (compiled variants,
+/// lane X D-04: vertex variants follow the input layout, pixel ones the render-target formats).
+/// The vertex program is the variant whose fetches fit the input layout; then every stage keeps
+/// the variants that share a store graphics record (one console pipeline) with some variant of
+/// each other stage.
+pub fn pipeline_keys(containers: &[&[u8]], layout: &[(u32, u32, u32)]) -> Vec<Option<String>> {
+    let mut cands: Vec<Vec<String>> = containers.iter().map(|c| keys_for(c)).collect();
+    for (k, c) in containers.iter().enumerate() {
+        if cands[k].len() > 1 && crate::container::kind(c).is_some_and(|x| x.0 == "vs") {
+            let fit: Vec<String> = cands[k].iter().filter(|key| fits(key, layout)).cloned().collect();
+            if !fit.is_empty() {
+                cands[k] = fit;
+            }
+        }
+    }
+    let shares = |a: &str, b: &str| records().get(a).is_some_and(|ra| records().get(b).is_some_and(|rb| ra.iter().any(|r| rb.contains(r))));
+    for _ in 0..containers.len() {
+        for k in 0..cands.len() {
+            if cands[k].len() < 2 {
+                continue;
+            }
+            let keep: Vec<String> = cands[k].iter().filter(|x| (0..cands.len()).all(|j| j == k || cands[j].is_empty() || cands[j].iter().any(|y| shares(x, y)))).cloned().collect();
+            if !keep.is_empty() {
+                cands[k] = keep;
+            }
+        }
+    }
+    cands.into_iter().map(|c| if let [k] = &c[..] { Some(k.clone()) } else { None }).collect()
+}
+
+/// The rectangle-list geometry program for a converted vertex program (shader::rectgs; made by
+/// `shader-tool rectgs` into rectgs.tsv and rectgs\<key>.dxil), or None when none is made.
+pub fn rect_gs(vs_key: &str) -> Option<Arc<[u8]>> {
+    static M: OnceLock<HashMap<String, Arc<[u8]>>> = OnceLock::new();
+    let m = M.get_or_init(|| {
+        let dir = host::paths::cache_dir().join("shader");
+        let t = std::fs::read_to_string(dir.join("rectgs.tsv")).unwrap_or_default();
+        let mut by_gs: HashMap<String, Arc<[u8]>> = HashMap::new();
+        t.lines().filter_map(|l| l.split_once('\t')).filter_map(|(v, g)| {
+            let d = match by_gs.get(g) {
+                Some(d) => d.clone(),
+                None => {
+                    let d: Arc<[u8]> = std::fs::read(dir.join("rectgs").join(format!("{g}.dxil"))).ok()?.into();
+                    by_gs.insert(g.to_string(), d.clone());
+                    d
+                }
+            };
+            Some((v.to_string(), d))
+        }).collect()
+    });
+    m.get(vs_key).cloned()
+}
+
+/// The converted DXIL of a program key, or None when it is not converted (yet).
+pub fn dxil_by_key(key: &str) -> Option<Arc<[u8]>> {
     static C: OnceLock<std::sync::Mutex<HashMap<String, Arc<[u8]>>>> = OnceLock::new();
-    let key = key_for(container)?;
+    let key = key.to_string();
     let c = C.get_or_init(Default::default);
     if let Some(d) = c.lock().unwrap().get(&key) {
         return Some(d.clone());

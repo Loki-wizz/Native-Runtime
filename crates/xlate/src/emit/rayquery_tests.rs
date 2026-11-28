@@ -1,0 +1,848 @@
+//! Native ray tracing on the card (`rayquery.rs`): a host TLAS over a few triangles built
+//! here with D3D12, the images the host would write (`crate::nativert`) in the tests' title
+//! memory, a hand-built registry, and a synthetic program that walks the image the way a
+//! traversal loop does, one node test after another: R start, the T node, V_B, the
+//! triangle, R next. The lane's committed hit must be the primitive its ray was aimed at, with
+//! the console's sign and barycentric order (checked against `crate::bvh` on the same
+//! triangle), and R next must commit and find nothing more.
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::Interface;
+
+use super::host::{Dispatch, Host, Root, Stride, View, err};
+use super::lower::intersect::TEST_MEMORY;
+use super::{HostShader, lower, validator};
+use crate::bvh::{self, Ray};
+use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+use crate::nativert as img;
+use crate::{gfx10, io, ir, resource, structure};
+
+const THREADS: u32 = 32;
+/// The tests' title memory: the TLAS image here, the BLAS image 64 KiB on.
+const TLAS_AT: u64 = 0x12_3456_0000;
+const BLAS_AT: u64 = TLAS_AT + 0x1_0000;
+/// View-heap slots: records, results, title memory, the TLAS.
+const SLOT_TITLE: u32 = 2;
+const SLOT_TLAS: u32 = 3;
+
+/// Triangles of a host BLAS, by geometry, and its instances.
+pub(super) struct Scene {
+    /// Per geometry: (D3D12 geometry flags, triangle-list vertices).
+    pub geometries: Vec<(u32, Vec<[f32; 3]>)>,
+    /// Per instance: the 3x4 row-major transform and the D3D12 instance flags.
+    pub instances: Vec<([f32; 12], u32)>,
+    /// Per instance: its instance mask (none: 0xFF).
+    pub masks: Vec<u8>,
+}
+
+impl Scene {
+    fn mask(&self, i: usize) -> u32 {
+        u32::from(self.masks.get(i).copied().unwrap_or(0xFF))
+    }
+}
+
+fn translation(x: f32, y: f32, z: f32) -> [f32; 12] {
+    [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, z]
+}
+
+/// Builds the scene's BLAS and TLAS on `list` and returns the TLAS's GPU address.
+pub(super) fn build_accel(
+    dev: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    keep: &mut Vec<ID3D12Resource>,
+    scene: &Scene,
+) -> Result<u64, String> {
+    let dev5: ID3D12Device5 = dev.cast().map_err(err)?;
+    let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(err)?;
+    // SAFETY: D3D12 calls with descriptions that outlive them; `keep` holds the resources
+    // until the caller's fence.
+    unsafe {
+        let make = |heap: D3D12_HEAP_TYPE, size: u64, flags, state| -> Result<ID3D12Resource, String> {
+            let mut r: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: heap,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: size.max(256),
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: flags,
+                    ..Default::default()
+                },
+                state,
+                None,
+                &mut r,
+            )
+            .map_err(err)?;
+            r.ok_or_else(|| "no resource".to_string())
+        };
+        let upload = |bytes: &[u8]| -> Result<ID3D12Resource, String> {
+            let b = make(
+                D3D12_HEAP_TYPE_UPLOAD,
+                bytes.len() as u64,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            )?;
+            let mut p = std::ptr::null_mut();
+            b.Map(0, None, Some(&mut p)).map_err(err)?;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
+            b.Unmap(0, None);
+            Ok(b)
+        };
+        let uav_barrier = |r: &ID3D12Resource| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    // SAFETY: a borrowed pointer; the barrier never releases it.
+                    pResource: std::mem::transmute_copy(r),
+                }),
+            },
+        };
+        let build = |inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+                     keep: &mut Vec<ID3D12Resource>|
+         -> Result<ID3D12Resource, String> {
+            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            dev5.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info);
+            let dest = make(
+                D3D12_HEAP_TYPE_DEFAULT,
+                info.ResultDataMaxSizeInBytes,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            )?;
+            let scratch = make(
+                D3D12_HEAP_TYPE_DEFAULT,
+                info.ScratchDataSizeInBytes,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )?;
+            list4.BuildRaytracingAccelerationStructure(
+                &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                    DestAccelerationStructureData: dest.GetGPUVirtualAddress(),
+                    Inputs: *inputs,
+                    SourceAccelerationStructureData: 0,
+                    ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+                },
+                None,
+            );
+            list.ResourceBarrier(&[uav_barrier(&dest)]);
+            keep.push(scratch);
+            Ok(dest)
+        };
+        let mut descs = Vec::new();
+        for (flags, vertices) in &scene.geometries {
+            let bytes: Vec<u8> = vertices.iter().flatten().flat_map(|f| f.to_le_bytes()).collect();
+            let vb = upload(&bytes)?;
+            descs.push(D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(*flags as i32),
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                        Transform3x4: 0,
+                        IndexFormat: DXGI_FORMAT_UNKNOWN,
+                        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                        IndexCount: 0,
+                        VertexCount: vertices.len() as u32,
+                        IndexBuffer: 0,
+                        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                            StartAddress: vb.GetGPUVirtualAddress(),
+                            StrideInBytes: 12,
+                        },
+                    },
+                },
+            });
+            keep.push(vb);
+        }
+        let blas = build(
+            &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE,
+                NumDescs: descs.len() as u32,
+                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                    pGeometryDescs: descs.as_ptr(),
+                },
+            },
+            keep,
+        )?;
+        let instances: Vec<D3D12_RAYTRACING_INSTANCE_DESC> = scene
+            .instances
+            .iter()
+            .enumerate()
+            .map(|(i, (m, flags))| D3D12_RAYTRACING_INSTANCE_DESC {
+                Transform: *m,
+                _bitfield1: i as u32 | scene.mask(i) << 24,
+                // The host clears TRIANGLE_FRONT_COUNTERCLOCKWISE (CONTRACT.md).
+                _bitfield2: (flags & !2) << 24,
+                AccelerationStructure: blas.GetGPUVirtualAddress(),
+            })
+            .collect();
+        let bytes = std::slice::from_raw_parts(instances.as_ptr().cast::<u8>(), size_of_val(&instances[..]));
+        let ib = upload(bytes)?;
+        let tlas = build(
+            &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+                Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE,
+                NumDescs: instances.len() as u32,
+                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                    InstanceDescs: ib.GetGPUVirtualAddress(),
+                },
+            },
+            keep,
+        )?;
+        keep.push(ib);
+        let va = tlas.GetGPUVirtualAddress();
+        keep.push(blas);
+        keep.push(tlas);
+        Ok(va)
+    }
+}
+
+/// Whether the device can trace inline rays (DXR 1.1).
+fn inline_rays(host: &Host) -> bool {
+    let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    // SAFETY: a feature query with a valid out pointer.
+    unsafe {
+        host.device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut o5).cast(), size_of_val(&o5) as u32)
+            .is_ok()
+            && o5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0
+    }
+}
+
+// Machine words of the synthetic program.
+fn v_mov(d: u32, src: u32) -> u32 {
+    0x7E00_0200 | d << 17 | src
+}
+/// An inline integer constant 0-64 as a source.
+fn int(n: u32) -> u32 {
+    0x80 + n
+}
+fn vgpr(n: u32) -> u32 {
+    0x100 + n
+}
+/// `image_bvh_intersect_ray v[data:data+3], [v1, v3..v12], s[rsrc:rsrc+3]`.
+fn node_test(data: u32, rsrc: u32) -> [u32; 5] {
+    [0xF198_9F07, 0x01 | data << 8 | (rsrc >> 2) << 16, 0x0605_0403, 0x0A09_0807, 0x0000_0C0B]
+}
+/// `s_mov_b32 s<d>, lit(value)`.
+fn s_mov_lit(d: u32, value: u32) -> [u32; 2] {
+    [0xBE80_03FF | d << 16, value]
+}
+/// `buffer_store_dwordx4 v[data:data+3], v34, s[12:15], 0 offen offset:<off>`.
+fn store4(data: u32, off: u32) -> [u32; 2] {
+    [0xE078_1000 | off, 0x8003_0022 | data << 8]
+}
+
+/// The program: each thread's ray (v3-v12, as `intersect_tests.rs` lays out a record) walks
+/// the image: R start (v[13:16] -> v21, v22), the T node (-> v23), V_B (-> v24), the triangle
+/// (v[25:28]), R next with the distance found as its extent (v[29:32]). Results at 48 bytes
+/// a thread... laid out as three dwordx4 at 64 bytes a thread.
+fn program() -> Vec<u32> {
+    let mut w = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0x3428_0086, // v_lshlrev_b32 v20, 6, v0
+        0xE038_1000,
+        0x8002_0114, // buffer_load_dwordx4 v[1:4], v20, s[8:11], 0 offen
+        0xE038_1010,
+        0x8002_0514, // offset:16 -> v[5:8]
+        0xE038_1020,
+        0x8002_0914, // offset:32 -> v[9:12]
+        0x3444_0086, // v_lshlrev_b32 v34, 6, v0
+    ];
+    let tlas = (TLAS_AT >> 8) as u32;
+    let blas = (BLAS_AT >> 8) as u32;
+    w.extend(s_mov_lit(24, tlas));
+    w.extend(s_mov_lit(25, bvh::BOX_SORT | (TLAS_AT >> 40) as u32));
+    w.extend(s_mov_lit(26, 0xFFFF_FFFF));
+    w.extend(s_mov_lit(27, 0x8900_03FF));
+    w.extend(s_mov_lit(28, blas));
+    w.extend(s_mov_lit(29, bvh::BOX_SORT | (BLAS_AT >> 40) as u32));
+    w.extend(s_mov_lit(30, 0xFFFF_FFFF));
+    w.extend(s_mov_lit(31, 0x8900_03FF));
+    // R start.
+    w.push(v_mov(1, int(img::START_POINTER)));
+    w.extend(node_test(13, 24));
+    w.push(v_mov(21, vgpr(13)));
+    w.push(v_mov(22, vgpr(14)));
+    // The T node it named.
+    w.push(v_mov(1, vgpr(13)));
+    w.extend(node_test(13, 24));
+    w.push(v_mov(23, vgpr(13)));
+    // V_B (as an instance record names it).
+    w.push(v_mov(1, int(img::BLAS_POINTER)));
+    w.extend(node_test(13, 28));
+    w.push(v_mov(24, vgpr(13)));
+    // The triangle node.
+    w.push(v_mov(1, vgpr(13)));
+    w.extend(node_test(25, 28));
+    // t = numerator / denominator, the extent of R next.
+    w.push(0x7E42_5400 | vgpr(26)); // v_rcp_f32 v33, v26
+    w.push(0x1006_4319); // v_mul_f32 v3, v25, v33
+    w.push(v_mov(1, int(img::NEXT_POINTER)));
+    w.extend(node_test(29, 24));
+    w.extend(store4(21, 0));
+    w.extend(store4(25, 16));
+    w.extend(store4(29, 32));
+    w.push(0xBF81_0000); // s_endpgm
+    w
+}
+
+fn native(words: &[u32]) -> NativeProgram {
+    let table = |kind, at| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords: at,
+        lower_bound: 0,
+        stride: 4,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 40,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![table(ResourceType::Srv, 0), table(ResourceType::Uav, 8)],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [THREADS, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+/// Lowers `native` with native ray tracing on or off; validated when the validator is there.
+fn lower_with(native: &NativeProgram, on: bool) -> HostShader {
+    super::TEST_NATIVE_RT.set(Some(on));
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+    let io = io::raise(&p, native).expect("io::raise");
+    let lowered = lower::lower(&lower::Parts {
+        native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+        packing: None,
+    })
+    .expect("lowers");
+    super::TEST_NATIVE_RT.set(None);
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_indexed_views: res.root_indexed_views.clone(),
+        written_root_uavs: lowered.written_root_uavs,
+        written_table_uavs: lowered.written_table_uavs,
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    shader
+}
+
+/// The scene: one BLAS of two geometries (three and two triangles, one wound the other way),
+/// three instances of it.
+fn scene() -> Scene {
+    let tri = |cx: f32, z: f32, ccw: bool| {
+        let (a, b, c) = ([cx - 1.0, -1.0, z], [cx, 1.0, z], [cx + 1.0, -1.0, z]);
+        if ccw { vec![a, c, b] } else { vec![a, b, c] }
+    };
+    let g0: Vec<[f32; 3]> = (0..3).flat_map(|p| tri(3.0 * p as f32, 5.0 + p as f32, false)).collect();
+    let g1: Vec<[f32; 3]> = (0..2)
+        .flat_map(|p| tri(3.0 * (3 + p) as f32, 8.0 + p as f32, p == 1))
+        .collect();
+    Scene {
+        geometries: vec![(1, g0), (0, g1)],
+        instances: vec![
+            (translation(0.0, 0.0, 0.0), 0),
+            (translation(0.0, 10.0, 0.0), 0),
+            // Front counter-clockwise on the title's side: the records keep it, the host's
+            // instance does not.
+            (translation(0.0, -10.0, 20.0), 2),
+        ],
+        masks: Vec::new(),
+    }
+}
+
+/// Byte buffers of the tests' title memory: the TLAS image at `TLAS_AT`, the BLAS image at
+/// `BLAS_AT`.
+fn title_memory(scene: &Scene) -> (Vec<u32>, Vec<u32>) {
+    let n = scene.instances.len() as u32;
+    let mut tlas = vec![0u8; img::tlas_image_size(n) as usize];
+    img::write_tlas_header(&mut tlas, n);
+    for (i, (m, flags)) in scene.instances.iter().enumerate() {
+        let mut desc = [0u8; 64];
+        for (k, f) in m.iter().enumerate() {
+            desc[4 * k..4 * k + 4].copy_from_slice(&f.to_bits().to_le_bytes());
+        }
+        desc[48..52].copy_from_slice(&(i as u32 | scene.mask(i) << 24).to_le_bytes());
+        desc[52..56].copy_from_slice(&(flags << 24).to_le_bytes());
+        desc[56..64].copy_from_slice(&BLAS_AT.to_le_bytes());
+        let at = img::instance_offset(n, i as u32) as usize;
+        tlas[at..at + 128].copy_from_slice(&img::instance_record(&desc, i as u32));
+    }
+    let geoms: Vec<(u32, u32)> = scene.geometries.iter().map(|(f, v)| ((v.len() / 3) as u32, *f)).collect();
+    let prims: Vec<u32> = geoms.iter().map(|g| g.0).collect();
+    let mut blas = vec![0u8; img::blas_image_size(&prims) as usize];
+    img::write_blas_image(&mut blas, &geoms);
+    let mut memory = vec![0u8; (BLAS_AT - TLAS_AT) as usize];
+    memory[..tlas.len()].copy_from_slice(&tlas);
+    memory.extend(&blas);
+    let words = memory.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let blas_words = blas.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    (words, blas_words)
+}
+
+/// What a thread is aimed at: (instance, geometry, primitive), or nothing.
+type Aim = Option<(usize, usize, usize)>;
+
+/// The rays: one at each primitive of each instance (barycentrics u 0.5, v 0.25), and misses.
+fn rays(scene: &Scene) -> (Vec<Aim>, Vec<Ray>) {
+    let mut aims = Vec::new();
+    let mut rays = Vec::new();
+    for (i, (m, _)) in scene.instances.iter().enumerate() {
+        for (g, (_, v)) in scene.geometries.iter().enumerate() {
+            for p in 0..v.len() / 3 {
+                let t = &v[3 * p..3 * p + 3];
+                let at: [f32; 3] = std::array::from_fn(|a| 0.25 * t[0][a] + 0.5 * t[1][a] + 0.25 * t[2][a]);
+                let world = [at[0] + m[3], at[1] + m[7], at[2] + m[11]];
+                aims.push(Some((i, g, p)));
+                rays.push(Ray::new([world[0], world[1], world[2] - 3.0], [0.0, 0.0, 1.0], 100.0));
+            }
+        }
+    }
+    while rays.len() < THREADS as usize {
+        aims.push(None);
+        rays.push(Ray::new([-50.0, 0.0, 0.0], [0.0, 0.0, 1.0], 100.0));
+    }
+    (aims, rays)
+}
+
+fn word(w: &[u32], byte: u64) -> u32 {
+    w[(byte / 4) as usize]
+}
+
+#[test]
+fn the_synthetic_walk_decodes_as_written() {
+    let names: Vec<&str> = gfx10::decode(&native(&program()).code)
+        .expect("decodes")
+        .iter()
+        .map(|i| i.name().unwrap_or("?"))
+        .collect();
+    assert_eq!(names.iter().filter(|n| **n == "image_bvh_intersect_ray").count(), 5);
+    for n in ["v_rcp_f32", "v_mul_f32", "buffer_store_dwordx4", "s_endpgm"] {
+        assert!(names.contains(&n), "{n} in {names:?}");
+    }
+}
+
+#[test]
+fn the_rt_count_validates_and_binds_the_faults() {
+    // VICTORY_NATIVE_RT_COUNT: valid DXIL (`lower_with` validates), other code, the faults bound.
+    let n = native(&program());
+    let plain = lower_with(&n, true);
+    super::TEST_NATIVE_RT_COUNT.set(Some(true));
+    let counted = lower_with(&n, true);
+    super::TEST_NATIVE_RT_COUNT.set(None);
+    assert_ne!(counted.dxil, plain.dxil);
+    assert!(counted.root_uavs.contains(&super::SLOT_FAULTS));
+}
+
+#[test]
+fn native_rt_off_leaves_the_translation_unchanged() {
+    // The switch off is the translation as it was: the same bytes twice, and no ray query.
+    let n = native(&program());
+    let off = lower_with(&n, false);
+    assert_eq!(off.dxil, lower_with(&n, false).dxil);
+    assert!(!off.root_srvs.contains(&super::SLOT_RT_TABLE));
+    let on = lower_with(&n, true);
+    assert_ne!(on.dxil, off.dxil);
+    assert!(on.root_srvs.contains(&super::SLOT_RT_TABLE));
+}
+
+#[test]
+// (translator lane) on the real card: `--ignored` to run it (the module was not compiled before).
+#[ignore]
+fn a_walk_of_the_image_finds_the_primitive_each_ray_aims_at_on_the_card() {
+    let scene = scene();
+    let (memory, blas_words) = title_memory(&scene);
+    let (aims, rays) = rays(&scene);
+    let mut records = vec![0u32; (THREADS * 16) as usize];
+    for (t, r) in rays.iter().enumerate() {
+        let rec = &mut records[16 * t..16 * t + 13];
+        rec[2] = r.extent.to_bits();
+        for a in 0..3 {
+            rec[3 + a] = r.origin[a].to_bits();
+            rec[6 + a] = r.direction[a].to_bits();
+            rec[9 + a] = r.inverse[a].to_bits();
+        }
+    }
+    // The registry: one entry, the TLAS image at its title address.
+    let mut table = vec![0u32; 4 + 16];
+    table[0] = 1;
+    table[4] = TLAS_AT as u32;
+    table[5] = (TLAS_AT >> 32) as u32;
+    table[6] = SLOT_TLAS;
+    table[7] = scene.instances.len() as u32;
+    table[8] = TLAS_AT as u32;
+    table[9] = (TLAS_AT >> 32) as u32;
+
+    TEST_MEMORY.set(Some((SLOT_TITLE, TLAS_AT)));
+    let shader = lower_with(&native(&program()), true);
+    TEST_MEMORY.set(None);
+    assert!(shader.root_srvs.contains(&super::SLOT_RT_TABLE));
+
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; skipped");
+        return;
+    };
+    if !inline_rays(&host) {
+        eprintln!("no DXR 1.1 on the device; skipped");
+        return;
+    }
+    let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
+    // Root parameters: user data, then the root views by slot (the registry only).
+    assert_eq!(shader.root_srvs, vec![super::SLOT_RT_TABLE]);
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![
+                    (0, Root::Constants(vec![0; 5])),
+                    (1, Root::View { srv: true, data: table }),
+                ],
+                views: &[
+                    View::Buffer { data: &records, stride: Stride::Raw },
+                    View::RawUav(16 * THREADS),
+                    View::Buffer { data: &memory, stride: Stride::Raw },
+                    View::Accel(&scene),
+                ],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("dispatch");
+    let out = &out[0];
+    let n = scene.instances.len() as u32;
+    let prefix = |g: usize| {
+        let root = u64::from(img::BLAS_POINTER >> 3) * 64;
+        word(&blas_words, root + u64::from(word(&blas_words, root + u64::from(img::BOX_PARAM_AT))) + 4 * g as u64)
+    };
+    let mut hits = 0;
+    for (t, aim) in aims.iter().enumerate() {
+        let got = &out[16 * t..16 * t + 12];
+        let f = |k: usize| f32::from_bits(got[k]);
+        let Some((i, g, p)) = *aim else {
+            assert_eq!(got[0..2], [bvh::NONE; 2], "thread {t}: a miss starts nothing");
+            continue;
+        };
+        let ctx = format!("thread {t} aimed at {aim:?}: {got:x?}");
+        assert_eq!(got[0..2], [6 << 3 | 5, img::NEXT_POINTER], "R start: {ctx}");
+        let inst = (img::instance_offset(n, i as u32) / 8) as u32 | 6;
+        assert_eq!(got[2], inst, "T node: {ctx}");
+        assert_eq!(got[3], img::triangle_pointer(prefix(g), p as u32), "V_B: {ctx}");
+        // The console's test on the same triangle, in object space, as the reference.
+        let v = &scene.geometries[g].1[3 * p..3 * p + 3];
+        let node = bvh::tests::triangles(v, 9);
+        let m = scene.instances[i].0;
+        let ray = &rays[t];
+        let object = Ray::new([ray.origin[0] - m[3], ray.origin[1] - m[7], ray.origin[2] - m[11]], ray.direction, 100.0);
+        let want = bvh::intersect(&node, 0, &object, true).map(f32::from_bits);
+        let distance = f(4) / f(5);
+        assert!((distance - 3.0).abs() < 1e-4, "t: {ctx}");
+        assert!((distance - want[0] / want[1]).abs() < 1e-4, "t against the console: {ctx}");
+        assert_eq!(f(5).signum(), want[1].signum(), "winding against the console: {ctx}");
+        assert!((f(6) / f(5) - want[2] / want[1]).abs() < 1e-4, "I against the console: {ctx}");
+        assert!((f(7) / f(5) - want[3] / want[1]).abs() < 1e-4, "J against the console: {ctx}");
+        assert!((f(6) / f(5) - 0.5).abs() < 1e-4 && (f(7) / f(5) - 0.25).abs() < 1e-4, "u, v: {ctx}");
+        // Kind 1 of a pair: the guest reads the primitive word at +56.
+        assert_eq!(word(&blas_words, u64::from(got[3] >> 3) * 64 + 52 + 4 * u64::from(got[3] & 1)), p as u32);
+        assert_eq!(got[8..10], [bvh::NONE; 2], "R next after the commit: {ctx}");
+        hits += 1;
+    }
+    assert_eq!(hits, 15);
+}
+
+// (translator lane) VICTORY_RT_COMMIT (`scratch\port\L4-shaders.md` E3b): the same walk
+// with the trace at the walk's entry (`victory_rt_trace`, as `crate::rtverify::trace_stubs`
+// writes it) and the query in commit mode: opaque geometry (geometry 0) is committed by the
+// hardware and shown once through the candidate path, non-opaque geometry (geometry 1) comes as
+// a candidate; either way the program sees the primitive its ray was aimed at, and R next ends.
+
+/// A `victory_rt_trace` (0xF2): result `data` (one dword), NSA operands `addr`, `rsrc`.
+fn trace_pseudo(data: u32, addr: &[u32], rsrc: u32) -> Vec<u32> {
+    let (op, extra) = (0xF2u32, addr.len() - 1);
+    let nsa = extra.div_ceil(4) as u32;
+    let mut w = vec![0xF000_0000 | (op & 0x7F) << 18 | (op >> 7) | nsa << 1 | 1 << 8 | 1 << 15, addr[0] | data << 8 | (rsrc >> 2) << 16];
+    for chunk in addr[1..].chunks(4) {
+        w.push(chunk.iter().enumerate().map(|(k, &a)| a << (8 * k)).sum());
+    }
+    w
+}
+
+/// [`program`] with the walk's trace before R start: [node, node, descriptor 0-1, origin
+/// (v4-v6), direction (v7-v9), tmin 0 (v40), extent (v3), mask 0xFF << 24 (v41)].
+fn program_commit() -> Vec<u32> {
+    let w = program();
+    let at = w.iter().position(|&x| x == v_mov(1, int(img::START_POINTER))).expect("R start");
+    let mut out = w[..at + 1].to_vec();
+    out.push(v_mov(40, int(0)));
+    out.push(v_mov(41, 0xFF));
+    out.push(0xFF00_0000);
+    out.push(v_mov(42, 24));
+    out.push(v_mov(43, 25));
+    out.extend(trace_pseudo(44, &[1, 1, 42, 43, 4, 5, 6, 7, 8, 9, 40, 3, 41], 24));
+    out.extend(&w[at + 1..]);
+    out
+}
+
+#[test]
+fn committed_walks_find_the_primitive_each_ray_aims_at_on_warp() {
+    let scene = scene();
+    let (memory, blas_words) = title_memory(&scene);
+    let (aims, rays) = rays(&scene);
+    let mut records = vec![0u32; (THREADS * 16) as usize];
+    for (t, r) in rays.iter().enumerate() {
+        let rec = &mut records[16 * t..16 * t + 13];
+        rec[2] = r.extent.to_bits();
+        for a in 0..3 {
+            rec[3 + a] = r.origin[a].to_bits();
+            rec[6 + a] = r.direction[a].to_bits();
+            rec[9 + a] = r.inverse[a].to_bits();
+        }
+    }
+    // The registry: one entry, the TLAS image at its title address.
+    let mut table = vec![0u32; 4 + 16];
+    table[0] = 1;
+    table[4] = TLAS_AT as u32;
+    table[5] = (TLAS_AT >> 32) as u32;
+    table[6] = SLOT_TLAS;
+    table[7] = scene.instances.len() as u32;
+    table[8] = TLAS_AT as u32;
+    table[9] = (TLAS_AT >> 32) as u32;
+
+    TEST_MEMORY.set(Some((SLOT_TITLE, TLAS_AT)));
+    super::set_commit_here(true);
+    let shader = lower_with(&native(&program_commit()), true);
+    super::set_commit_here(false);
+    TEST_MEMORY.set(None);
+    assert!(shader.root_srvs.contains(&super::SLOT_RT_TABLE));
+
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(true) else {
+        eprintln!("no WARP device; skipped");
+        return;
+    };
+    if !inline_rays(&host) {
+        eprintln!("no DXR 1.1 on the device; skipped");
+        return;
+    }
+    let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
+    // Root parameters: user data, then the root views by slot (the registry only).
+    assert_eq!(shader.root_srvs, vec![super::SLOT_RT_TABLE]);
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![
+                    (0, Root::Constants(vec![0; 5])),
+                    (1, Root::View { srv: true, data: table }),
+                ],
+                views: &[
+                    View::Buffer { data: &records, stride: Stride::Raw },
+                    View::RawUav(16 * THREADS),
+                    View::Buffer { data: &memory, stride: Stride::Raw },
+                    View::Accel(&scene),
+                ],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("dispatch");
+    let out = &out[0];
+    let n = scene.instances.len() as u32;
+    let prefix = |g: usize| {
+        let root = u64::from(img::BLAS_POINTER >> 3) * 64;
+        word(&blas_words, root + u64::from(word(&blas_words, root + u64::from(img::BOX_PARAM_AT))) + 4 * g as u64)
+    };
+    let mut hits = 0;
+    for (t, aim) in aims.iter().enumerate() {
+        let got = &out[16 * t..16 * t + 12];
+        let f = |k: usize| f32::from_bits(got[k]);
+        let Some((i, g, p)) = *aim else {
+            assert_eq!(got[0..2], [bvh::NONE; 2], "thread {t}: a miss starts nothing");
+            continue;
+        };
+        let ctx = format!("thread {t} aimed at {aim:?}: {got:x?}");
+        assert_eq!(got[0..2], [6 << 3 | 5, img::NEXT_POINTER], "R start: {ctx}");
+        let inst = (img::instance_offset(n, i as u32) / 8) as u32 | 6;
+        assert_eq!(got[2], inst, "T node: {ctx}");
+        assert_eq!(got[3], img::triangle_pointer(prefix(g), p as u32), "V_B: {ctx}");
+        // The console's test on the same triangle, in object space, as the reference.
+        let v = &scene.geometries[g].1[3 * p..3 * p + 3];
+        let node = bvh::tests::triangles(v, 9);
+        let m = scene.instances[i].0;
+        let ray = &rays[t];
+        let object = Ray::new([ray.origin[0] - m[3], ray.origin[1] - m[7], ray.origin[2] - m[11]], ray.direction, 100.0);
+        let want = bvh::intersect(&node, 0, &object, true).map(f32::from_bits);
+        let distance = f(4) / f(5);
+        assert!((distance - 3.0).abs() < 1e-4, "t: {ctx}");
+        assert!((distance - want[0] / want[1]).abs() < 1e-4, "t against the console: {ctx}");
+        assert_eq!(f(5).signum(), want[1].signum(), "winding against the console: {ctx}");
+        assert!((f(6) / f(5) - want[2] / want[1]).abs() < 1e-4, "I against the console: {ctx}");
+        assert!((f(7) / f(5) - want[3] / want[1]).abs() < 1e-4, "J against the console: {ctx}");
+        assert!((f(6) / f(5) - 0.5).abs() < 1e-4 && (f(7) / f(5) - 0.25).abs() < 1e-4, "u, v: {ctx}");
+        // Kind 1 of a pair: the guest reads the primitive word at +56.
+        assert_eq!(word(&blas_words, u64::from(got[3] >> 3) * 64 + 52 + 4 * u64::from(got[3] & 1)), p as u32);
+        assert_eq!(got[8..10], [bvh::NONE; 2], "R next after the commit: {ctx}");
+        hits += 1;
+    }
+    assert_eq!(hits, 15);
+}
+
+/// The walk's output on the card (16 dwords a thread), the trace's instance mask `mask`
+/// (`VICTORY_RT_MASK`; none: the switch off, 0xFF), or none without a DXR 1.1 device.
+fn walk(scene: &Scene, mask: Option<u8>) -> Option<Vec<u32>> {
+    let (memory, _) = title_memory(scene);
+    let (_, rays) = rays(scene);
+    let mut records = vec![0u32; (THREADS * 16) as usize];
+    for (t, r) in rays.iter().enumerate() {
+        let rec = &mut records[16 * t..16 * t + 13];
+        rec[2] = r.extent.to_bits();
+        for a in 0..3 {
+            rec[3 + a] = r.origin[a].to_bits();
+            rec[6 + a] = r.direction[a].to_bits();
+            rec[9 + a] = r.inverse[a].to_bits();
+        }
+    }
+    let mut table = vec![0u32; 4 + 16];
+    table[0] = 1;
+    table[4] = TLAS_AT as u32;
+    table[5] = (TLAS_AT >> 32) as u32;
+    table[6] = SLOT_TLAS;
+    table[7] = scene.instances.len() as u32;
+    table[8] = TLAS_AT as u32;
+    table[9] = (TLAS_AT >> 32) as u32;
+    TEST_MEMORY.set(Some((SLOT_TITLE, TLAS_AT)));
+    super::TEST_RT_MASK.set(Some(mask.is_some()));
+    super::TEST_RT_MASK_ALL.set(mask);
+    let shader = lower_with(&native(&program()), true);
+    super::TEST_RT_MASK_ALL.set(None);
+    super::TEST_RT_MASK.set(None);
+    TEST_MEMORY.set(None);
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).ok()?;
+    if !inline_rays(&host) {
+        return None;
+    }
+    let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(vec![0; 5])), (1, Root::View { srv: true, data: table })],
+                views: &[
+                    View::Buffer { data: &records, stride: Stride::Raw },
+                    View::RawUav(16 * THREADS),
+                    View::Buffer { data: &memory, stride: Stride::Raw },
+                    View::Accel(scene),
+                ],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("dispatch");
+    Some(out[0].clone())
+}
+
+/// `VICTORY_RT_MASK`: the trace's instance mask is the one the title's code tests the
+/// record's +48 dword against. Off, the masks only off, the translation is the old one. With
+/// instance masks 0xFF, 0x01 and 0x58 and the title's mask 0x58, the second instance's
+/// candidates (the title would leave its record at once: `0x01 & 0x58 == 0`) are no longer
+/// candidates; every other ray's walk is the same, word for word, as with 0xFF (and so finds
+/// the primitive it is aimed at, as the walk test checks against `crate::bvh`). Candidates
+/// started: 15 with 0xFF, 10 with 0x58.
+#[test]
+// (translator lane) on the real card: `--ignored` to run it (the module was not compiled before).
+#[ignore]
+fn the_title_s_instance_mask_leaves_out_the_instances_it_would_not_enter_on_the_card() {
+    let n = native(&program());
+    super::TEST_RT_MASK.set(Some(false));
+    let off = lower_with(&n, true);
+    super::TEST_RT_MASK.set(None);
+    assert_eq!(off.dxil, lower_with(&n, true).dxil, "off is off");
+    let mut scene = scene();
+    scene.masks = vec![0xFF, 0x01, 0x58];
+    const TITLE: u8 = 0x58;
+    let (aims, _) = rays(&scene);
+    let (memory, _) = title_memory(&scene);
+    let (Some(all), Some(masked)) = (walk(&scene, None), walk(&scene, Some(TITLE))) else {
+        eprintln!("no DXR 1.1 hardware device; skipped");
+        return;
+    };
+    let started = |out: &[u32]| (0..THREADS as usize).filter(|&t| out[16 * t] != bvh::NONE).count();
+    assert_eq!(started(&all), 15);
+    assert_eq!(started(&masked), 10);
+    let n = scene.instances.len() as u32;
+    for (t, aim) in aims.iter().enumerate() {
+        let (a, m) = (&all[16 * t..16 * t + 12], &masked[16 * t..16 * t + 12]);
+        match *aim {
+            Some((1, _, _)) => {
+                // With 0xFF the candidate comes, and its record says what the title does.
+                let record = u64::from(img::instance_offset(n, 1));
+                assert_eq!(a[2], (record / 8) as u32 | 6, "thread {t}: the T node names its record");
+                let at48 = word(&memory, record + 48);
+                assert_eq!(at48 & u32::from(TITLE) << 24, 0, "the title leaves this instance: {at48:#x}");
+                assert_eq!(m[0..2], [bvh::NONE; 2], "thread {t}: with the mask, no candidate");
+            }
+            _ => assert_eq!(a, m, "thread {t} aimed at {aim:?}: the same walk"),
+        }
+    }
+}
