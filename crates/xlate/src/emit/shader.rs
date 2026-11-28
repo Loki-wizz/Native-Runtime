@@ -289,6 +289,11 @@ pub const USER_ROOT_MARK: u32 = 0x10a;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// (lane G) The root UAV `u<MESH_TWIN_UAV>` in [`ROOT_CBV_SPACE`] a mesh program's compute
+/// twin writes its outputs to ([`super::translate_mesh_as_compute`]): the two counts at byte 0,
+/// output row k of vertex i as 16 bytes at `16 + (i * rows + k) * 16`, primitive i's three
+/// indices at `16 + max_vertices * rows * 16 + 16 * i` and 1 at 12 bytes on where it is culled.
+pub const MESH_TWIN_UAV: u8 = 245;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
@@ -600,6 +605,9 @@ pub(crate) struct Shader {
     pub mesh: Option<Mesh>,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
+    /// (lane G) A mesh shader made as its compute twin ([`super::translate_mesh_as_compute`]):
+    /// its output ops store to the root UAV `u<MESH_TWIN_UAV>` instead.
+    pub mesh_twin: bool,
     /// Dwords of user data the shader reads (0: no user-data buffer).
     pub user_data: u32,
     /// Immediate samplers, bound as `s0..` in [`SAMPLER_SPACE`].
@@ -707,6 +715,7 @@ impl Shader {
             prims: Vec::new(),
             mesh: None,
             geometry: None,
+            mesh_twin: false,
             user_data: 0,
             samplers: 0,
             cmp_samplers: 0,
@@ -765,6 +774,9 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        if self.mesh_twin && matches!(opcode, 168 | 169 | 171 | 172) {
+            return self.twin_store(block, name, opcode, args);
+        }
         // Lane H: the host's wave and quad operations, emulated over the group.
         if let Some(slot) = self.group_lanes
             && matches!(opcode, 110..=123 | 135)
@@ -1066,7 +1078,67 @@ impl Shader {
     }
 
     /// The finished container.
+    /// (lane G) A mesh output op of the compute twin, as stores to [`MESH_TWIN_UAV`]
+    /// (`storePrimitiveOutput` is dropped: the layout has no primitive values).
+    fn twin_store(&mut self, block: usize, name: &str, opcode: u32, args: &[V]) -> V {
+        use super::bitcode::Bin;
+        let void = self.t.void;
+        let h = self.root_uav_handle(MESH_TWIN_UAV);
+        let rows = self.outputs.iter().filter_map(|e| e.row).max().map_or(0, |r| r + 1);
+        let max_vertices = self.mesh.map_or(0, |m| m.max_vertices);
+        let i32t = self.t.i32;
+        let iu = self.m.undef(i32t);
+        let align = self.m.i32(4);
+        let store = |s: &mut Self, at: V, vals: [V; 4], mask: u8, f32: bool| {
+            let mask = s.m.i8(mask);
+            let (name, ty) = if f32 { ("rawBufferStore.f32", s.t.f32) } else { ("rawBufferStore.i32", s.t.i32) };
+            let u = s.m.undef(ty);
+            let vals = vals.map(|v| if s.m.type_of(v) == ty { v } else { u });
+            s.op(block, name, super::bitcode::Attr::NoUnwind, void, 140, &[h, at, iu, vals[0], vals[1], vals[2], vals[3], mask, align]);
+        };
+        match opcode {
+            168 => {
+                let z = self.m.i32(0);
+                store(self, z, [args[0], args[1], iu, iu], 0b11, false);
+            }
+            169 => {
+                let base = self.m.i32(16 + max_vertices * rows * 16);
+                let k16 = self.m.i32(16);
+                let at = self.m.bin(block, Bin::Mul, args[0], k16);
+                let at = self.m.bin(block, Bin::Add, at, base);
+                let z = self.m.i32(0);
+                let a = self.m.bin(block, Bin::Or, args[1], args[2]);
+                let a = self.m.bin(block, Bin::Or, a, args[3]);
+                let culled = self.m.cmp(block, super::bitcode::pred::EQ, a, z);
+                let culled = self.m.cast(block, super::bitcode::Cast::ZExt, culled, i32t);
+                store(self, at, [args[1], args[2], args[3], culled], 0b1111, false);
+            }
+            171 => {
+                let id = self.m.int_value(args[0]).unwrap_or(0) as usize;
+                let col = self.m.int_value(args[2]).unwrap_or(0) as u32;
+                let row = self.outputs.get(id).and_then(|e| e.row).unwrap_or(0);
+                let n = self.m.i32(rows);
+                let at = self.m.bin(block, Bin::Mul, args[4], n);
+                let k = self.m.i32(row);
+                let at = self.m.bin(block, Bin::Add, at, k);
+                let k16 = self.m.i32(16);
+                let at = self.m.bin(block, Bin::Mul, at, k16);
+                let off = self.m.i32(16 + 4 * (u32::from(self.outputs.get(id).map_or(0, |e| e.col)) + col));
+                let at = self.m.bin(block, Bin::Add, at, off);
+                store(self, at, [args[3], iu, iu, iu], 1, name.ends_with(".f32"));
+            }
+            _ => {}
+        }
+        self.m.undef(void)
+    }
+
     pub fn finish(mut self) -> Vec<u8> {
+        if self.mesh_twin {
+            // the twin is a compute program of the mesh program's group
+            self.mesh = None;
+            self.outputs.clear();
+            self.prims.clear();
+        }
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.

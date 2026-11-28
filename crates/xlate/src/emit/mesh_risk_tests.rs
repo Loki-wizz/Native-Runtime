@@ -141,7 +141,9 @@ fn tail(first: u32) -> Vec<u32> {
 
 /// Wave 0 computes the corners and writes them to LDS, then meets the barrier; wave 1 meets the
 /// barrier in the other arm, reads them and draws the triangle (vertices 64..66). As the console
-/// runs it, the triangle is the plain one.
+/// runs it, the triangle is the plain one. This checks the hand-off's data path only: WARP draws
+/// the same with `VICTORY_GROUP_SYNC` 0 and 1 (no group wait at all), so it cannot tell whether
+/// barriers in divergent arms hold. That needs the card (lane G, 2026-11-28).
 /// `write`: wave 0 writes the corners (else it leaves LDS as it was: zeros, no triangle).
 fn handoff(write: bool) -> HostShader {
     let mut w = vec![
@@ -262,4 +264,172 @@ fn packed_halves_are_one_uint_row_of_the_console_dwords() {
         v.validate(&mut plain.dxil.clone()).unwrap();
         v.validate(&mut packed.dxil.clone()).unwrap();
     }
+}
+
+/// `VICTORY_MESHPAIRS=<xlate build's out folder>`: every made pair of its `meshpairs.tsv`,
+/// made again from the native cache's containers (`VICTORY_CACHE`), links: on WARP the mesh
+/// pipeline is created (D3D12 checks the mesh outputs against the pixel inputs); every input
+/// the pixel program declares is a mesh output of that name and register; a cut pixel program
+/// reads what the plain one reads, with the same user data and samplers.
+#[test]
+fn every_made_mesh_pair_links_on_warp() {
+    let Some(dir) = std::env::var_os("VICTORY_MESHPAIRS") else { return };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::path::PathBuf::from(dir);
+    let cache = ::host::paths::cache_dir().join("shader").join("containers");
+    let mut lh = std::collections::HashMap::new();
+    for l in std::fs::read_to_string(dir.join("index.tsv")).unwrap().lines().skip(2) {
+        let f: Vec<&str> = l.split('\t').collect();
+        lh.insert(f[0].to_string(), f[1].to_string());
+    }
+    let container = |k: &str| -> Vec<u8> {
+        let c = std::fs::read(cache.join(format!("{}.dxbc", lh[k]))).unwrap();
+        assert_eq!(crate::meshfit::key(&c), k, "the native cache's container for {k} is another digest");
+        c
+    };
+    let host = Host::new(true).unwrap();
+    let rows = |d: &[u8], f| signature(Container::parse(d).unwrap().part(f).unwrap().data).unwrap();
+    let (mut ok, mut bad) = (0, Vec::new());
+    for l in std::fs::read_to_string(dir.join("meshpairs.tsv")).unwrap().lines().skip(1) {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f[1] == "-" || f[2] == "error" {
+            continue;
+        }
+        let (m, p) = (f[0], f[1]);
+        let (fit, plain) = if p == "none" {
+            (crate::meshfit::fit_alone(&container(m)).unwrap(), super::host::stub_ps())
+        } else {
+            let ps = container(p);
+            (crate::meshfit::fit(&container(m), &ps).unwrap(), translate(&ps).unwrap())
+        };
+        let ms = fit.ms.unwrap();
+        let ps = match fit.ps {
+            Some(cut) => {
+                if input_reads(&cut.dxil) != input_reads(&plain.dxil) {
+                    bad.push(format!("{m}.{p}: the cut pixel program reads otherwise"));
+                }
+                if cut.user_data != plain.user_data || cut.static_samplers != plain.static_samplers {
+                    bad.push(format!("{m}.{p}: the cut pixel program binds otherwise"));
+                }
+                cut
+            }
+            None => plain,
+        };
+        let outs: Vec<_> = rows(&ms.dxil, FourCC::OSG1).into_iter().map(|e| (e.name.to_ascii_uppercase(), e.index, e.row)).collect();
+        if let Some(part) = Container::parse(&ps.dxil).unwrap().part(FourCC::ISG1) {
+            for e in signature(part.data).unwrap().into_iter().filter(|e| e.kind == 0) {
+                if !outs.contains(&(e.name.to_ascii_uppercase(), e.index, e.row)) {
+                    bad.push(format!("{m}.{p}: pixel input {}{} row {:?} not written", e.name, e.index, e.row));
+                }
+            }
+        }
+        let made = host
+            .root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH), (&ps, D3D12_SHADER_VISIBILITY_PIXEL)])
+            .and_then(|root| host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil));
+        match made {
+            Ok(_) => ok += 1,
+            Err(e) => {
+                // which side: the mesh program with a pixel program that reads nothing
+                let stub = super::host::stub_ps();
+                let alone = host
+                    .root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH), (&stub, D3D12_SHADER_VISIBILITY_PIXEL)])
+                    .and_then(|root| host.mesh_pipeline_with(&root, &ms.dxil, &stub.dxil));
+                let outs: Vec<String> = Container::parse(&ps.dxil).ok().and_then(|c| c.part(FourCC::OSG1).map(|p| signature(p.data).unwrap())).unwrap_or_default().iter().map(|e| format!("{}{}k{}", e.name, e.index, e.kind)).collect();
+                bad.push(format!("{m}.{p}: pipeline: {e}; with a stub pixel program: {}; pixel outputs {outs:?}", alone.map_or_else(|e| e, |_| "ok".into())));
+            }
+        }
+    }
+    eprintln!("mesh pairs: {ok} pipelines made on WARP; problems {}: {bad:#?}", bad.len());
+    assert!(bad.is_empty() && ok > 0);
+}
+
+/// `VICTORY_MESH_CENSUS=1`: per mesh program of the native cache, its `v_readfirstlane_b32`s and
+/// what wrote each one's source (the census behind the readfirstlane defect's reach).
+#[test]
+fn mesh_readfirstlane_census() {
+    if std::env::var_os("VICTORY_MESH_CENSUS").is_none() {
+        return;
+    }
+    let dir = ::host::paths::cache_dir().join("shader");
+    let (mut programs, mut with) = (0, 0);
+    let mut by_def: std::collections::BTreeMap<String, usize> = Default::default();
+    for l in std::fs::read_to_string(dir.join("containers.tsv")).unwrap().lines().skip(1) {
+        let f: Vec<&str> = l.split('\t').collect();
+        if !f[2].starts_with("ms") {
+            continue;
+        }
+        let Ok(c) = std::fs::read(dir.join("containers").join(format!("{}.dxbc", f[4]))) else { continue };
+        let Ok(c) = Container::parse(&c) else { continue };
+        let Some(d) = c.part(FourCC::DXIL) else { continue };
+        let Some(n) = crate::native_programs(d.data).ok().and_then(|v| v.into_iter().find(|p| p.stage == HwStage::Ms)) else { continue };
+        let Ok(p) = ir::build(&n.patched_code(), n.wave64, n.vgprs) else { continue };
+        programs += 1;
+        let insts: Vec<&ir::Inst> = p.blocks.iter().flat_map(|b| b.insts.iter()).collect();
+        let mut any = false;
+        for i in insts.iter().filter(|i| i.name() == "v_readfirstlane_b32") {
+            any = true;
+            let src = i.reads.iter().find(|r| matches!(r.0, ir::Reg::V(_))).map(|r| r.1);
+            let def = insts.iter().find(|j| src.is_some_and(|s| j.writes.iter().any(|w| w.1 == s))).map_or("an input or phi".to_string(), |j| j.name().to_string());
+            *by_def.entry(def).or_default() += 1;
+        }
+        with += usize::from(any);
+    }
+    eprintln!("mesh programs {programs}, with v_readfirstlane {with}; sources by writer {by_def:#?}");
+}
+
+/// The compute twin (`translate_mesh_as_compute`) of the plain triangle program stores what the
+/// mesh program outputs: the counts, each lane's position, primitive (0, 1, 2) unculled. On WARP.
+#[test]
+fn a_mesh_programs_compute_twin_stores_its_outputs() {
+    use super::host::{Dispatch, Root};
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = vec![0xD765_0001, 0x0001_00C1, 0xD766_0001, 0x0002_02C1];
+    w.extend(corner_code());
+    w.extend(tail(0));
+    let twin = with_mesh_twin(|| mesh(&w, 64, 0));
+    assert_eq!(twin.root_uavs, vec![super::shader::MESH_TWIN_UAV]);
+    if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+        v.validate(&mut twin.dxil.clone()).unwrap();
+    }
+    let host = Host::new(true).unwrap();
+    let (root, pso) = host.compute_pipeline(&twin).unwrap();
+    let prims = 16 + 64 * 16;
+    let out = host
+        .dispatch(&root, &pso, &Dispatch { roots: vec![(0, Root::Constants(vec![0])), (1, Root::Uav((prims + 64 * 16) / 4))], views: &[], samplers: &[], groups: [1, 1, 1] })
+        .unwrap();
+    let d = &out[0];
+    assert_eq!(&d[0..2], &[64, 64], "counts");
+    for i in 0..64u32 {
+        let at = (16 + 16 * i) as usize / 4;
+        let x = REACH * (i & 1) as f32 - 1.0;
+        let y = REACH / 2.0 * (i & 2) as f32 - 1.0;
+        assert_eq!(&d[at..at + 4], &[x.to_bits(), y.to_bits(), 0.5f32.to_bits(), 1.0f32.to_bits()], "vertex {i}");
+        let p = (prims + 16 * i) as usize / 4;
+        assert_eq!(&d[p..p + 4], &[0, 1, 2, 0], "primitive {i}");
+    }
+}
+
+/// `VICTORY_MESH_CENSUS=1`: every mesh program of the native cache makes a compute twin that
+/// dxil.dll takes.
+#[test]
+fn every_mesh_program_makes_a_valid_compute_twin() {
+    if std::env::var_os("VICTORY_MESH_CENSUS").is_none() {
+        return;
+    }
+    let dir = ::host::paths::cache_dir().join("shader");
+    let mut v = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()).unwrap();
+    let (mut ok, mut why): (usize, std::collections::BTreeMap<String, (usize, String)>) = (0, Default::default());
+    for l in std::fs::read_to_string(dir.join("containers.tsv")).unwrap().lines().skip(1) {
+        let f: Vec<&str> = l.split('\t').collect();
+        if !f[2].starts_with("ms") {
+            continue;
+        }
+        let Ok(c) = std::fs::read(dir.join("containers").join(format!("{}.dxbc", f[4]))) else { continue };
+        let r = translate_mesh_as_compute(&c).map_err(|e| e.to_string()).and_then(|(mut t, _)| v.validate(&mut t.dxil).map_err(|e| e.lines().next().unwrap_or("").to_string()));
+        match r {
+            Ok(()) => ok += 1,
+            Err(e) => why.entry(e).or_insert((0, f[3].to_string())).0 += 1,
+        }
+    }
+    eprintln!("compute twins: {ok} valid; not: {why:#?}");
 }

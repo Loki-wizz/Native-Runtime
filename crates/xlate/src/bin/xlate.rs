@@ -318,12 +318,21 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     let mut by_kind: std::collections::BTreeMap<String, [usize; 2]> = Default::default();
     // (lane G) mesh programs over D3D12's 32 KiB, made per pixel program (meshpairs.tsv): out of
     // the misses only when every pair the game's store gives them is made
-    let over: std::collections::BTreeMap<String, (String, Vec<u8>)> = rows
+    let mut by_lh: std::collections::HashMap<String, Vec<(String, Vec<u8>)>> = Default::default();
+    for (_, _, c) in &list {
+        if let Some(h) = shader::container::hash(c) {
+            by_lh.entry(hex(&h)).or_default().push((hex(&c[4..20]), c.clone()));
+        }
+    }
+    let over: std::collections::BTreeMap<String, (String, Vec<u8>, String)> = rows
         .iter()
         .filter(|(_, kind, _, res)| kind == "ms" && res.as_ref().is_err_and(|w| w.contains("greater than 32768")))
-        .map(|(k, _, key, _)| (key.clone(), (list[*k].1.clone(), list[*k].2.clone())))
+        .map(|(k, _, key, _)| {
+            let c = &list[*k].2;
+            (key.clone(), (list[*k].1.clone(), c.clone(), shader::container::hash(c).map_or(String::new(), |h| hex(&h))))
+        })
         .collect();
-    let (covered, pair_report) = match mesh_pairs(&host::paths::cache_dir().join("shader"), &out, &over) {
+    let (covered, pair_report) = match mesh_pairs(&host::paths::cache_dir().join("shader"), &out, &over, &by_lh) {
         Ok(r) => r,
         Err(e) => (Default::default(), format!("mesh pairs not made: {e}\n")),
     };
@@ -371,62 +380,64 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     Ok(missed)
 }
 
-/// (lane G) `xlate meshfit`: the pair step alone, on a cache `build` made.
+/// (lane G) `xlate meshfit`: the pair step alone, on a cache `build` made, the containers taken
+/// from the native cache (one per layout hash: a diagnostic, `build` is the bar).
 fn meshfit_cmd(cache: &str, out: &str) -> Result<(), String> {
     let out = std::path::PathBuf::from(out);
+    let cache = std::path::Path::new(cache);
     let t = char::from(9);
     let misses = std::fs::read_to_string(out.join("misses.tsv")).map_err(|e| e.to_string())?;
-    let over: std::collections::BTreeMap<String, String> = misses
+    let keys: std::collections::BTreeSet<String> = misses
         .lines()
         .skip(1)
         .filter_map(|l| {
             let f: Vec<&str> = l.split(t).collect();
-            (f.get(1) == Some(&"ms") && f.get(3).is_some_and(|w| w.contains("greater than 32768"))).then(|| (f[0].to_string(), f[2].to_string()))
+            (f.get(1) == Some(&"ms") && f.get(3).is_some_and(|w| w.contains("greater than 32768"))).then(|| f[0].to_string())
         })
         .collect();
-    let cache = std::path::Path::new(cache);
-    let mut found = cache_containers(cache, &over.keys().collect())?;
-    let over: std::collections::BTreeMap<String, (String, Vec<u8>)> =
-        over.into_iter().filter_map(|(k, n)| found.remove(&k).map(|c| (k, (n, c)))).collect();
-    std::fs::create_dir_all(out.join("dxil")).map_err(|e| e.to_string())?;
-    let (covered, report) = mesh_pairs(cache, &out, &over)?;
-    print!("{report}");
-    println!("covered: {} of {}", covered.len(), over.len());
-    Ok(())
-}
-
-/// (lane G) The native cache's containers (`containers.tsv`, layout hash in column 5) whose
-/// keys are in `keys`.
-fn cache_containers(cache: &std::path::Path, keys: &std::collections::BTreeSet<&String>) -> Result<std::collections::HashMap<String, Vec<u8>>, String> {
-    let t = char::from(9);
-    let mut out = std::collections::HashMap::new();
-    let list = std::fs::read_to_string(cache.join("containers.tsv")).map_err(|e| e.to_string())?;
-    for l in list.lines().skip(1) {
-        let Some(h) = l.split(t).nth(4) else { continue };
-        if let Ok(c) = std::fs::read(cache.join("containers").join(format!("{h}.dxbc"))) {
-            let k = xlate::meshfit::key(&c);
-            if keys.contains(&k) {
-                out.insert(k, c);
+    let index = std::fs::read_to_string(out.join("index.tsv")).map_err(|e| e.to_string())?;
+    let mut names = std::collections::HashMap::new();
+    let mut hashes = std::collections::BTreeSet::new();
+    for l in index.lines().skip(2) {
+        let f: Vec<&str> = l.split(t).collect();
+        if f.len() > 4 {
+            names.insert(f[0].to_string(), f[4].to_string());
+            hashes.insert(f[1].to_string());
+        }
+    }
+    let by_lh = xlate::meshfit::cache_containers(cache, &hashes);
+    let mut over = std::collections::BTreeMap::new();
+    for (lh, cs) in &by_lh {
+        for (k, c) in cs {
+            if keys.contains(k) {
+                over.insert(k.clone(), (names.get(k).cloned().unwrap_or_default(), c.clone(), lh.clone()));
             }
         }
     }
-    Ok(out)
+    std::fs::create_dir_all(out.join("dxil")).map_err(|e| e.to_string())?;
+    let (covered, report) = mesh_pairs(cache, &out, &over, &by_lh)?;
+    print!("{report}");
+    println!("covered: {} of {}", covered.len(), keys.len());
+    Ok(())
 }
 
-/// (lane G) The mesh programs `over` (key, name) made per pixel program (`xlate::meshfit`), from
-/// the native shader cache's store (`cache`): `out\meshpairs\<mesh>.<pixel>.{ms,ps}.{dxil,bind}`
-/// and `out\meshpairs.tsv` (mesh, pixel, form, bytes, fitted bytes; a `ps` file only where the
-/// pixel program is cut too). Returns the mesh programs all of whose pairs are made (with their
-/// pair count) and the report's lines.
+/// (lane G) The mesh programs `over` (key -> name, container, layout hash) made per pixel
+/// program the store's graphics records draw them with (`xlate::meshfit`), for every container
+/// of that pixel program's layout hash (`by_lh`): `out\meshpairs\<mesh>.<pixel>.{ms,ps}.{dxil,bind}`
+/// (`ps` only where the pixel program is cut too; pixel `none` for a record with no pixel
+/// program) and `out\meshpairs.tsv`. A mesh program no record names takes the packed form as
+/// its own `dxil\<key>`. Returns the mesh programs fully made (pair count; 0: packed) and the
+/// report's lines.
 fn mesh_pairs(
     cache: &std::path::Path,
     out: &std::path::Path,
-    over: &std::collections::BTreeMap<String, (String, Vec<u8>)>,
+    over: &std::collections::BTreeMap<String, (String, Vec<u8>, String)>,
+    by_lh: &std::collections::HashMap<String, Vec<(String, Vec<u8>)>>,
 ) -> Result<(std::collections::BTreeMap<String, usize>, String), String> {
-    use xlate::meshfit::{fit, pairs};
+    use xlate::meshfit::{Fit, Form, fit, fit_alone, packed, records};
     let t = char::from(9);
     let sites = Sites::load(&host::paths::sites_dir().join("shader.pack.txt"))?;
-    let (all, by_key) = pairs(cache, sites.get("store_magic")? as u32)?;
+    let rec = records(cache, sites.get("store_magic")? as u32)?;
     let dir = out.join("meshpairs");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut v = xlate::emit::validator::Validator::load(xlate::emit::validator::Validator::default_path().as_deref())?;
@@ -434,14 +445,13 @@ fn mesh_pairs(
     let mut table = String::new();
     let mut forms: std::collections::BTreeMap<String, usize> = Default::default();
     let mut covered = std::collections::BTreeMap::new();
-    for (mk, (name, ms)) in over {
-        let ps: Vec<&String> = all.iter().filter(|(m, _)| m == mk).map(|(_, p)| p).collect();
+    for (mk, (name, ms, mh)) in over {
         let mut row: std::collections::BTreeMap<String, usize> = Default::default();
-        let mut made = 0;
-        for pk in &ps {
-            let r = fit(ms, &by_key[*pk]).and_then(|mut f| {
-                if f.form == xlate::meshfit::Form::Pack {
-                    return Err(format!("needs the packed form ({} bytes cut)", f.fitted));
+        let (mut made, mut tried) = (0, 0);
+        let write = |pk: &str, r: Result<Fit, String>, v: &mut xlate::emit::validator::Validator, tsv: &mut String| -> String {
+            let r = r.and_then(|mut f| {
+                if f.form == Form::Pack {
+                    return Err(format!("needs the packed form with its pixel program ({} bytes cut)", f.fitted));
                 }
                 for (h, s) in [(&mut f.ms, "ms"), (&mut f.ps, "ps")] {
                     if let Some(h) = h {
@@ -452,23 +462,46 @@ fn mesh_pairs(
                 }
                 Ok(f)
             });
-            let form = match &r {
+            match r {
                 Ok(f) => {
-                    made += 1;
-                    tsv += &format!("{mk}{t}{pk}{t}{:?}{t}{}{t}{}\n", f.form, f.bytes, f.fitted);
+                    *tsv += &format!("{mk}{t}{pk}{t}{:?}{t}{}{t}{}\n", f.form, f.bytes, f.fitted);
                     format!("{:?}", f.form)
                 }
                 Err(e) => {
-                    tsv += &format!("{mk}{t}{pk}{t}error{t}{}{t}-\n", e.replace([t, '\n'], " "));
+                    *tsv += &format!("{mk}{t}{pk}{t}error{t}{}{t}-\n", e.replace([t, '\n'], " "));
                     "error".to_string()
                 }
-            };
-            *row.entry(form.clone()).or_default() += 1;
-            *forms.entry(form).or_default() += 1;
+            }
+        };
+        for (_, ph) in rec.pairs.iter().filter(|(m, _)| m == mh) {
+            match by_lh.get(ph) {
+                Some(cs) => {
+                    for (pk, ps) in cs {
+                        tried += 1;
+                        let form = write(pk, fit(ms, ps), &mut v, &mut tsv);
+                        made += usize::from(form != "error");
+                        *row.entry(form).or_default() += 1;
+                    }
+                }
+                None => {
+                    tried += 1;
+                    *row.entry("pixel container missing".into()).or_default() += 1;
+                }
+            }
         }
-        if ps.is_empty() {
-            // no graphics record pairs it: the packed form alone, as its own conversion
-            let r = xlate::meshfit::packed(ms).and_then(|(b, mut h)| {
+        if rec.alone.contains(mh) {
+            tried += 1;
+            let form = write("none", fit_alone(ms), &mut v, &mut tsv);
+            made += usize::from(form != "error");
+            *row.entry(format!("{form} (no pixel program)")).or_default() += 1;
+        }
+        let unjoined = rec.unjoined.get(mh).copied().unwrap_or(0);
+        if unjoined > 0 {
+            *row.entry("records whose pixel program is not indexed".into()).or_default() += unjoined;
+        }
+        if tried == 0 && unjoined == 0 {
+            // no graphics record names it: the packed form alone, as its own conversion
+            let r = packed(ms).and_then(|(b, mut h)| {
                 if b > xlate::meshfit::LIMIT {
                     return Err(format!("packed: {b} bytes"));
                 }
@@ -481,25 +514,28 @@ fn mesh_pairs(
                 Ok(b) => {
                     tsv += &format!("{mk}{t}-{t}Packed{t}-{t}{b}\n");
                     covered.insert(mk.clone(), 0);
-                    "Packed (no pair)".to_string()
+                    "Packed (no record)".to_string()
                 }
                 Err(e) => {
                     tsv += &format!("{mk}{t}-{t}error{t}{}{t}-\n", e.replace([t, '\n'], " "));
-                    "no pair, not packed".to_string()
+                    "no record, not packed".to_string()
                 }
             };
-            *row.entry(form.clone()).or_default() += 1;
-            *forms.entry(form).or_default() += 1;
-        } else if made == ps.len() {
+            *row.entry(form).or_default() += 1;
+        } else if made == tried && unjoined == 0 {
             covered.insert(mk.clone(), made);
         }
-        table += &format!("  {mk} {name}: {} pairs {row:?}\n", ps.len());
+        for (k, n) in &row {
+            *forms.entry(k.clone()).or_default() += n;
+        }
+        table += &format!("  {mk} {name}: {row:?}\n");
     }
     std::fs::write(out.join("meshpairs.tsv"), &tsv).map_err(|e| e.to_string())?;
     let report = format!(
-        "mesh programs over 32 KiB: {}, made for every pixel program the store pairs them with: {}; pairs by form {forms:?}\n{table}",
+        "mesh programs over 32 KiB: {}, made for every record of the store's that draws them (or packed, no record): {}; by form {forms:?}; records with a mesh program not indexed: {}\n{table}",
         over.len(),
-        covered.len()
+        covered.len(),
+        rec.unknown_mesh
     );
     Ok((covered, report))
 }
