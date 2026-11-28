@@ -132,7 +132,7 @@ pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, TABLE_UAVS_ALL, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_REMAP, SLOT_REMAP_BYTES, SLOT_REMAP_TWIN_BYTES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_E5_TARGETS, USER_GROUP_BASE, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_REMAP, SLOT_REMAP_BYTES, SLOT_REMAP_TWIN_BYTES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_E5_TARGETS, USER_QUAD_MASK, quad_mask, with_quad_mask, USER_GROUP_BASE, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, e5_export, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
     slot_remap, count_unmade, SLOT_UNMADE, UNMADE_BIT, bvh_census, SLOT_BVH_CENSUS, CENSUS_DWORDS, CENSUS_WHAT, CENSUS_LOOP_CAP, page_marks, SLOT_PAGE_MARKS, PAGE_MARK_BYTES, page_marks_root, PAGE_MARKS_ROOT_FLAG, USER_ROOT_MARK, read_marks, SLOT_READ_MARKS, READ_MARK_BITS,
     SLOT_RT_TABLE, RT_VERIFY_RAYS, RT_VERIFY_T, RT_VERIFY_HIT, RT_COUNT_NATIVE, RT_COUNT_CONSOLE, RT_COUNT_TRACES, RT_DWORDS,
@@ -3878,6 +3878,93 @@ mod barycentric_tests {
         let io = io::raise(&p, &native)?;
         let st = structure::structure(&p)?;
         emit(&c, &native, &p, &st, &io, &res)
+    }
+
+    /// The quad-mask form (`quad_mask`, lane C's list slot 142): a pixel program writes its
+    /// pixel's 16 bits of the draw's screen-door mask as `SV_Coverage`, so a checkerboard mask
+    /// draws pixels (even, even) and (odd, odd) and leaves the others; all ones draws all. The
+    /// plain form asks for no mask. WARP only (never the card).
+    #[test]
+    #[cfg(windows)]
+    fn the_quad_mask_form_draws_only_the_pixels_the_mask_keeps() {
+        use super::bitcode::{Attr, Term};
+        use super::host::{Draw, Host, Root};
+        use super::shader::{Shader, USER_QUAD_MASK};
+        let [e0, e1] = exp_mrt0(3);
+        // v_mov_b32 v3, 1.0; exp mrt0 v3..v6
+        let words = [0x7E06_02F2, e0, e1, 0xBF81_0000];
+        let position = container::SigElement { interp: 4, ..element("SV_Position", 3, 0) };
+        let plain = pixel_with_inputs(&words, PERSP_CENTER, &[position.clone()]).unwrap();
+        let masked = super::shader::with_quad_mask(|| pixel_with_inputs(&words, PERSP_CENTER, &[position])).unwrap();
+        let asks = |h: &HostShader| h.user_data.iter().any(|u| u.root == RootType::Other(USER_QUAD_MASK));
+        assert!(!asks(&plain) && asks(&masked));
+        validate(&masked);
+        // A vertex program passing POSITION through as SV_Position.
+        let mut s = Shader::new(false);
+        s.inputs = vec![element("POSITION", 0, 0)];
+        s.inputs[0].usage = 15;
+        s.outputs = vec![element("SV_Position", 3, 0)];
+        s.outputs[0].usage = 15;
+        s.outputs[0].interp = 4;
+        for col in 0..4 {
+            let args = [s.m.i32(0), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+            let v = s.op(s.entry, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+            let args = [s.m.i32(0), s.m.i32(0), s.m.i8(col), v];
+            s.op(s.entry, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+        }
+        s.m.terminate(s.entry, Term::Ret);
+        let vs = HostShader {
+            stage: HwStage::Vs,
+            dxil: s.finish(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            written_root_uavs: Vec::new(),
+            written_table_uavs: vec![crate::emit::TABLE_UAVS_ALL],
+            root_indexed_views: Vec::new(),
+        };
+        validate(&vs);
+        let vertices = [-1.0, 1.0, 0.5, 1.0, -1.0, -3.0, 0.5, 1.0, 3.0, 1.0, 0.5, 1.0];
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(true) else {
+            eprintln!("no WARP device; skipped");
+            return;
+        };
+        let (root, pso) = host.pipeline(&vs, &masked).expect("quad-mask pipeline");
+        // (pixel (0,0) and (1,1) of each quad kept: bits 0-15 and 48-63)
+        for (mask, keep) in [(0xFFFF_0000_0000_FFFFu64, (|x: usize, y: usize| x % 2 == y % 2) as fn(usize, usize) -> bool), (u64::MAX, |_, _| true)] {
+            let mut words = vec![0u32; masked.user_data_dwords().max(1) as usize];
+            for u in &masked.user_data {
+                if u.root == RootType::Other(USER_QUAD_MASK) {
+                    words[u.index as usize] = mask as u32;
+                } else if u.root == RootType::Other(USER_QUAD_MASK + 1) {
+                    words[u.index as usize] = (mask >> 32) as u32;
+                }
+            }
+            let out = host
+                .draw(
+                    &root,
+                    &pso,
+                    &Draw {
+                        roots: vec![(1, Root::Constants(words))],
+                        textures: &[],
+                        samplers: &[],
+                        vertices: &vertices,
+                        stride: 16,
+                        size: (4, 4),
+                        mesh_groups: 0,
+                    },
+                )
+                .expect("draw with the quad mask");
+            for (n, texel) in out.iter().enumerate() {
+                let (x, y) = (n % 4, n / 4);
+                let want = if keep(x, y) { 1.0 } else { 0.0 };
+                assert_eq!(texel[0], want, "mask {mask:#x} pixel ({x}, {y})");
+            }
+        }
     }
 
     #[test]

@@ -391,6 +391,32 @@ pub const USER_GROUP_BASE: u32 = 0x107;
 /// holds in its 16-bit float stand-in. Asked for by pixel programs only
 /// with [`e5_export`] on.
 pub const USER_E5_TARGETS: u32 = 0x108;
+/// `RootType::Other` code of a user-data dword the host sets at a draw: the low 32 bits of the
+/// draw's screen-door mask (the console's `PA_SC_AA_MASK`: 16 sample bits for each pixel of a
+/// 2x2 quad, pixel (x & 1, y & 1) at bit 16 * ((y & 1) * 2 + (x & 1)); all ones: no fade);
+/// [`USER_QUAD_MASK`] + 1: its bits from 32 up. Asked for by the quad-mask form of a pixel
+/// program ([`quad_mask`]), which writes its pixel's 16 bits as `SV_Coverage`.
+pub const USER_QUAD_MASK: u32 = 0x10c;
+
+thread_local! {
+    static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether pixel programs translated on this thread now take their quad-mask form
+/// ([`USER_QUAD_MASK`]). A second form, not a switch on every program: a pixel program that
+/// writes `SV_Coverage` loses early depth testing on the host, so only the title's faded draws
+/// should pay for it (the host picks the form where the draw's mask is not all ones).
+pub fn quad_mask() -> bool {
+    QUAD_MASK.get()
+}
+
+/// `f` with [`quad_mask`] on for this thread.
+pub fn with_quad_mask<T>(f: impl FnOnce() -> T) -> T {
+    let was = QUAD_MASK.replace(true);
+    let r = f();
+    QUAD_MASK.set(was);
+    r
+}
 // Host-computed codes that take two (lo, hi) must not meet another code.
 const _: () = assert!(
     USER_GROUP_BASE != USER_ROOT_ADDRESS + 1
