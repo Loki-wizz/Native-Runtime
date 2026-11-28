@@ -2023,10 +2023,17 @@ fn world(timing: bool) {
     pre(pool).legacy.store(0, Relaxed);
     assert!(legacy_state(pool).is_none());
     let back = COPY_DEST_BACK.get();
+    let arguments_back = indirect::ARGUMENTS_BACK.get();
     call!(list, 15, fn(P, u64, P, u64, u64), pool, 0x100, args, 48, 12);
     set(56, 1200);
     call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, pool, 0x100, std::ptr::null_mut(), 0);
     assert!(COPY_DEST_BACK.get() > back, "back to the common state after the copy into it");
+    // Copied into again after the call, in the same list (gate6a's ERROR 538 and 527: the call
+    // had promoted it to the indirect-argument state, which a copy may not write), and executed
+    // from once more.
+    assert_eq!(indirect::ARGUMENTS_BACK.get(), arguments_back + 1, "back to the common state after the call");
+    call!(list, 15, fn(P, u64, P, u64, u64), pool, 0x100, args, 48, 12);
+    call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, pool, 0x100, std::ptr::null_mut(), 0);
     call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)].as_ptr());
     call!(list, 86, fn(P, P, u32), rb_out, out, 0);
     submit(4);
@@ -2105,9 +2112,19 @@ fn world(timing: bool) {
     textures(tex([0, 0x40], [0x8000_0000, 8], [31, 2])); // taken up again
     clear();
     textures(tex([0x40, 0], [8, 0x8000_0000], [2, 31]));
+    // The same park in the target layout itself (gate6a's 1417 twice: no access, sync NONE, a
+    // layout other than common), taken up and cleared in the same submission.
+    let (in_layout, kept) = (PARKED_IN_LAYOUT.get(), NO_ACCESS_KEPT.get());
+    textures(tex([0, 0x40], [0x8000_0000, 8], [31, 2]));
+    clear();
+    textures(tex([0x40, 0], [8, 0x8000_0000], [2, 2])); // parked in the target layout
+    textures(tex([0, 0x40], [0x8000_0000, 8], [2, 2])); // taken up again
+    clear();
+    textures(tex([0x40, 0], [8, 0], [2, 0]));
     submit(5);
     wait(5);
-    assert_eq!(PARKED_COMMON.get(), parked + 4, "each no-access side in the common layout");
+    assert_eq!(PARKED_COMMON.get(), parked + 5, "each no-access side in the common layout");
+    assert_eq!((PARKED_IN_LAYOUT.get(), NO_ACCESS_KEPT.get()), (in_layout + 2, kept), "each no-access side in the target layout given its access");
 
     // Slot 85 with X-710's shape: the console's D16S8 (118, made a PC 32-bit depth with stencil)
     // copied to a staging footprint in R16_TYPELESS for its depth plane: not copied, counted.
