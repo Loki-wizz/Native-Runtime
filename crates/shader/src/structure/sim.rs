@@ -451,6 +451,9 @@ pub fn wave(code: &[Inst], lanes: u32, seed: u64, cap: usize) -> (Vec<Trace>, En
     if paths() {
         WAVE_PATH.with(|p| p.borrow_mut().clear());
     }
+    // Inside an opaque region (structure_opaque): (its first and last instruction, exec at its
+    // entry).
+    let mut region: Option<(usize, usize, u64)> = None;
     for _ in 0..cap {
         let Some(i) = code.get(pc) else { return (traces, Ending::Ended) };
         if paths() {
@@ -460,6 +463,27 @@ pub fn wave(code: &[Inst], lanes: u32, seed: u64, cap: usize) -> (Vec<Trace>, En
         let active = |r: &Regs, l: u32| bit(r, EXEC, l);
         if let Some((l, reg)) = trace_at() {
             eprintln!("W {:x} {:x} {}", i.off, if reg < 128 { r.v[reg as usize] as u64 } else { r.scc as u64 }, bit(&r, EXEC, l) as u8);
+        }
+        if let Some((first, last, ex)) = region {
+            if pc < first || pc > last {
+                let now = (0..lanes).filter(|&l| bit(&r, EXEC, l)).fold(0u64, |m, l| m | 1 << l);
+                if now != ex {
+                    super::OPAQUE_BAD.with(|b| b.set(Some(i.off)));
+                }
+                region = None;
+            }
+        }
+        if region.is_none() {
+            if let Some(last) = super::opaque_at(pc) {
+                // One record per active lane where the region starts; none inside it.
+                let ex = (0..lanes).filter(|&l| bit(&r, EXEC, l)).fold(0u64, |m, l| m | 1 << l);
+                for l in 0..lanes {
+                    if ex >> l & 1 == 1 && (helpers | dead) >> l & 1 == 0 {
+                        traces[l as usize].push((pc as u32, 2));
+                    }
+                }
+                region = Some((pc, last, ex));
+            }
         }
         if ends(i) {
             return (traces, Ending::Ended);
@@ -492,7 +516,7 @@ pub fn wave(code: &[Inst], lanes: u32, seed: u64, cap: usize) -> (Vec<Trace>, En
                 // A helper's runs are not the lane's own (the thread is off there): they get
                 // bits of their own and leave the lane's count alone.
                 let helper = (helpers | dead) >> l & 1 == 1;
-                if !helper {
+                if !helper && region.is_none() {
                     traces[l as usize].push((pc as u32, b));
                 }
                 let n = &mut runs[l as usize * code.len() + pc];

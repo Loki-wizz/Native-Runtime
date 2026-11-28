@@ -256,7 +256,22 @@ pub fn build_merged(code: &[Inst], w64: bool, merge: &std::collections::HashSet<
                 Err(("falls into data", code[k].off))
             }
         };
-        let (inst, exit) = if ends(i) {
+        let (inst, exit) = if let Some(last) = super::opaque_at(k) {
+            // An opaque region: one instruction from its start to the one after its last,
+            // activity unchanged; what it may write is data afterwards.
+            let mut b = a.clone();
+            for j in k..=last {
+                for r in may_write(&code[j]) {
+                    if r == SCC {
+                        b.scc = None;
+                    } else if r != EXEC && r != EXEC + 1 {
+                        b.bits.remove(&r);
+                        b.mixed.remove(&r);
+                    }
+                }
+            }
+            (Some((k, a.act)), IExit::Goto(next(last)?, b))
+        } else if ends(i) {
             (None, IExit::End)
         } else if let Some((op, cond)) = branch(i) {
             if !cond {
