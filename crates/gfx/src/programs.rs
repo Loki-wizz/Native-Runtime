@@ -448,11 +448,13 @@ fn describe(n: u64, stream: &[u8], root_key: u64) {
             layout += &format!("{name},{},{},{},{},{},{};", u(8), u(12), u(16), u(20), u(24), u(28));
         }
     }
+    crate::uses::stages(n, &stages); // lane H
     write_description(format!("{n}\t{root_key:016x}\t{stages}\t{layout}\t{}", hex(&s)));
 }
 
 fn describe_compute(n: u64, cs: &[u8], root_key: u64) {
     let stages = format!("CS:{}:{};", hex(&digest(cs)), shader::container::hash(cs).map_or("-".into(), |h| hex(&h)));
+    crate::uses::stages(n, &stages); // lane H
     write_description(format!("{n}\t{root_key:016x}\t{stages}\t\t"));
 }
 
