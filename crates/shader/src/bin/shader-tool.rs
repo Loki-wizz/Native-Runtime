@@ -736,7 +736,7 @@ fn lift(out: &str) -> Result<(), String> {
                             // anisotropy, border, mip bias, min lod, max lod) and per root constant
                             // (b, register = root parameter index, space, dwords, the register its own root signature names). gfx reads it beside the DXIL.
                             let bind = dir.join("dxil").join(format!("{key}.bind"));
-                            if l.statics.is_empty() && l.root_constants.is_empty() {
+                            if l.statics.is_empty() && l.root_constants.is_empty() && l.fetches.is_empty() {
                                 let _ = std::fs::remove_file(&bind);
                             } else {
                                 let mut t = String::new();
@@ -746,6 +746,11 @@ fn lift(out: &str) -> Result<(), String> {
                                 for (r, n, i) in &l.root_constants {
                                     t.push_str(&format!("b\t{i}\t{}\t{n}\t{r}\n", shader::lift::ROOT_CONSTANT_SPACE));
                                 }
+                                // Per vertex fetch at a fixed place: f, input slot, byte offset, data format.
+                                for (s, o, f) in &l.fetches {
+                                    t.push_str(&["f".to_string(), s.to_string(), o.to_string(), f.to_string()].join(&char::from(9).to_string()));
+                                    t.push('\n');
+                                }
                                 std::fs::write(&bind, t).map_err(|e| e.to_string())?;
                             }
                         }
@@ -753,6 +758,12 @@ fn lift(out: &str) -> Result<(), String> {
                     });
                     if trace {
                         eprintln!("end {key} {} {}", t0.elapsed().as_millis(), match &r { Ok(_) => "ok".to_string(), Err(e) => e.chars().take(60).collect() });
+                    }
+                    // A refused program keeps no DXIL from an earlier conversion (another form).
+                    if (only.is_none() || std::env::var_os("LIFT_WRITE").is_some()) && r.is_err() {
+                        for ext in ["dxil", "bind"] {
+                            let _ = std::fs::remove_file(dir.join("dxil").join(format!("{key}.{ext}")));
+                        }
                     }
                     results.lock().unwrap().push((k, r));
                 }
