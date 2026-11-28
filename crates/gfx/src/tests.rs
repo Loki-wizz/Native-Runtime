@@ -1135,6 +1135,18 @@ fn a_depth_twin_carries_the_bytes_at_the_games_barriers() {
     let twin = twin::make(&dev, &d).expect("the twin");
     let errors = || d3d_ledger::rows_with("").iter().filter(|r| r.0 == "ERROR").map(|r| r.2).sum::<u64>();
     let was = errors();
+    // The view the game's would be made as: all six slices, the twin's colour reading.
+    assert_eq!(twin::view_format(DXGI_FORMAT_UNKNOWN, &twin), DXGI_FORMAT_R16_UNORM);
+    assert_eq!(twin::view_format(DXGI_FORMAT_D16_UNORM, &twin), DXGI_FORMAT_R16_UNORM);
+    unsafe {
+        let heap: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default() }).unwrap();
+        let v = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: twin::view_format(DXGI_FORMAT_R16_TYPELESS, &twin),
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_UAV { ArraySize: 6, ..Default::default() } },
+        };
+        dev.CreateUnorderedAccessView(&twin, None, Some(&v), heap.GetCPUDescriptorHandleForHeapStart());
+    }
     let (rt, ua, dsw, srv) = (D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32);
     unsafe {
         let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();

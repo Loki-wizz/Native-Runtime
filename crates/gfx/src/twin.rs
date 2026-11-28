@@ -17,6 +17,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 static TWINS: Mutex<Option<HashMap<usize, ID3D12Resource>>> = Mutex::new(None);
 
 pub(crate) static MADE: host::Counter = host::Counter::new("gfx: depth textures the console lets shaders write, given a colour twin the shaders write");
+/// ponytail: the twin takes no target views (none seen, lane H); a target view on a twinned
+/// depth texture is counted, and its writes do not reach the twin.
+pub(crate) static TARGETS: host::Counter = host::Counter::new("gfx: render-target views on a depth texture with a twin (made on the depth texture as before: target writes do not reach the twin)");
 pub(crate) static VIEWS: host::Counter = host::Counter::new("gfx: unordered-access views on a depth texture, made on its colour twin");
 static ENTERED: host::Counter = host::Counter::new("gfx: depth-twin copies depth -> twin (a barrier into the unordered or target layout)");
 static LEFT: host::Counter = host::Counter::new("gfx: depth-twin copies twin -> depth (a barrier out of the unordered or target layout)");
@@ -31,12 +34,14 @@ fn family(f: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     }
 }
 
-/// A view format the twin takes for a game view format (a depth or typeless one: its colour
-/// reading, as the depth texture's shader views read it).
-pub(crate) fn view_format(f: DXGI_FORMAT) -> DXGI_FORMAT {
+/// A view format twin `t` takes for a game view format: a depth, typeless or absent one is the
+/// colour reading of the twin's family (as the depth texture's shader views read it).
+pub(crate) fn view_format(f: DXGI_FORMAT, t: &ID3D12Resource) -> DXGI_FORMAT {
     match f {
-        DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_UNKNOWN => DXGI_FORMAT_R16_UNORM,
+        DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_D16_UNORM => DXGI_FORMAT_R16_UNORM,
         DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT => DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_UNKNOWN if unsafe { t.GetDesc() }.Format == DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_UNKNOWN => DXGI_FORMAT_R16_UNORM,
         f => f,
     }
 }
@@ -155,7 +160,8 @@ fn copy(l: &ID3D12GraphicsCommandList7, dst: &ID3D12Resource, src: &ID3D12Resour
     let idx: Vec<u32> = if mips_n == 0 {
         vec![first]
     } else {
-        let (fs, ns) = (sub[1] as u32, (sub[1] >> 32) as u32);
+        // (A slice count of 0 in a ranged barrier taken as one.)
+        let (fs, ns) = (sub[1] as u32, ((sub[1] >> 32) as u32).max(1));
         (fs..fs + ns).flat_map(|s| (first..first + mips_n).map(move |m| m + s * mips)).collect()
     };
     let loc = |r: &ID3D12Resource, i: u32| D3D12_TEXTURE_COPY_LOCATION {

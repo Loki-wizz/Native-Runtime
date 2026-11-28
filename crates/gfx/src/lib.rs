@@ -2008,7 +2008,10 @@ fn uav_on_dropped(real: *mut c_void, desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_D
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_UAV { ArraySize: d.DepthOrArraySize as u32, ..Default::default() } },
             ..Default::default()
         });
-        v.Format = twin::view_format(pc_format(v.Format));
+        if twin::VIEWS.get() <= 8 {
+            host::log!("gfx: a depth twin view: game format {} dimension {} on {}x{}x{} format {}", v.Format.0, v.ViewDimension.0, d.Width, d.Height, d.DepthOrArraySize, d.Format.0);
+        }
+        v.Format = twin::view_format(pc_format(v.Format), &t);
         return Some((Some(t), v));
     }
     UAV_ON_DROPPED.hit();
@@ -2029,6 +2032,9 @@ unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, de
         let mut real = real_of(res);
         if let Some(d) = d.as_mut() {
             d.Format = packed_view(real, d.Format);
+        }
+        if !real.is_null() && kind_of(res) == Some(Kind::Resource) && twin::of(real as usize).is_some() {
+            twin::TARGETS.hit();
         }
         if !viewcache::target_fits(real, d.map_or(0, |d| d.ViewDimension.0), false) {
             // A null target needs a description with a format.
