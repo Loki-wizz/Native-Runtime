@@ -15,6 +15,10 @@ use crate::store::Program;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
+/// Lane G: the mesh stage's pieces of the lifter.
+#[path = "ngg/mesh.rs"]
+mod mesh;
+
 pub const PIXEL: u32 = 0;
 pub const VERTEX: u32 = 1;
 /// The combined vertex-and-primitive stage, lifted as a mesh shader through lane B's `ngg::emit`.
@@ -214,6 +218,8 @@ struct Ctx {
     half: BTreeSet<u32>,
     /// NGG (lane B's skeleton): what the program exported and asked for.
     ngg: Option<crate::ngg::emit::State>,
+    /// Lane G: the mesh stage's group-level state (`ngg::group`).
+    gl: crate::ngg::group::Lift,
 }
 
 /// A scalar register is about to take a number: it stops being a symbol or a known constant.
@@ -380,6 +386,9 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     // extended) and where the result goes (RDNA 2 guide, SDWA fields).
     let sdwa = i.ext == Ext::Sdwa && matches!(i.enc, Enc::Vop1 | Enc::Vop2);
     let dpp = i.ext == Ext::Dpp16 && matches!(i.enc, Enc::Vop1 | Enc::Vop2);
+    if c.ngg.is_some() && mesh::valu(c, i)? {
+        return Ok(());
+    }
     if i.ext != Ext::None && !sdwa && !dpp {
         return refuse(format!("{name} with {:?}", i.ext));
     }
@@ -411,6 +420,47 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     }
     if name.starts_with("v_cmp") && i.enc == Enc::Vop3 {
         return vopc(c, i);
+    }
+    // V_ADD_CO_CI_U32 / V_SUB_CO_CI_U32 / V_SUBREV_CO_CI_U32 and V_ADD_CO_U32 / V_SUB_CO_U32 /
+    // V_SUBREV_CO_U32 (guide 12.7 VOP2 page 133, 12.12): the carry-in is this thread's bit of VCC
+    // (VOP2) or of the SGPR pair at S2 (VOP3b); the carry-out is this thread's bit of VCC or of
+    // SDST [14:8] (VOP3b, guide 6.1 page 40 and table 84).
+    if matches!(name, "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" | "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32") && i.ext == Ext::None && c.tree {
+        let ci = name.contains("_ci_");
+        let (dst, s0, s1, cin, cout) = match i.enc {
+            Enc::Vop2 => (i.f(24, 17), i.f(8, 0), 256 + i.f(16, 9), 106, 106),
+            Enc::Vop3 => {
+                if i.f(15, 15) != 0 || i.f(63, 59) != 0 {
+                    return refuse(format!("{name} with clamp or modifiers"));
+                }
+                (i.f(7, 0), i.f(40, 32), i.f(49, 41), i.f(58, 50), i.f(14, 8))
+            }
+            _ => return refuse(format!("{name} in {:?}", i.enc)),
+        };
+        let (a, b) = (c.src(s0, i.lit)?, c.src(s1, i.lit)?);
+        let k = if ci { format!("({} ? 1u : 0u)", mask_src(c, cin, i.lit)?) } else { "0u".to_string() };
+        let (x, y) = if name.starts_with("v_subrev") { (b, a) } else { (a, b) };
+        let (val, carry) = if name.starts_with("v_add") {
+            (format!("({x} + {y} + {k})"), format!("((uint64_t){x} + (uint64_t){y} + (uint64_t){k} >= 0x100000000ull)"))
+        } else {
+            (format!("({x} - {y} - {k})"), format!("((uint64_t){y} + (uint64_t){k} > (uint64_t){x})"))
+        };
+        writeln!(c.body, "    {{ bool co_ = {carry};").unwrap();
+        let d = c.vdst(dst);
+        writeln!(c.body, "    {d} = {val};").unwrap();
+        match cout {
+            125 => {}
+            106 => {
+                use_vcc(c);
+                writeln!(c.body, "    vcc_l = co_;").unwrap();
+            }
+            r => {
+                set_mask(c, r)?;
+                writeln!(c.body, "    m{r} = co_;").unwrap();
+            }
+        }
+        writeln!(c.body, "    }}").unwrap();
+        return Ok(());
     }
     if matches!(name, "v_interp_p1ll_f16" | "v_interp_p2_f16" | "v_interp_p1lv_f16") {
         return interp_f16(c, i);
@@ -652,6 +702,11 @@ fn valu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
         // V_BFI_B32: D = (S0 & S1) | (~S0 & S2).
         "v_bfi_b32" => format!("(({0} & {1}) | (~{0} & {2}))", s[0], s[1], s[2]),
         "v_mul_lo_u32" => format!("({} * {})", s[0], s[1]),
+        // Guide 12.7 VOP2 V_MIN/MAX_I32/U32 (page 133): the smaller / larger, signed or not.
+        "v_min_u32" => format!("min({}, {})", s[0], s[1]),
+        "v_max_u32" => format!("max({}, {})", s[0], s[1]),
+        "v_min_i32" => format!("asuint(min(asint({}), asint({})))", s[0], s[1]),
+        "v_max_i32" => format!("asuint(max(asint({}), asint({})))", s[0], s[1]),
         // Guide 12.12 VOP3, PDF page 182: V_MUL_HI_U32, D.u = (S0.u * S1.u) >> 32 (the 64-bit
         // product's high half).
         "v_mul_hi_u32" => format!("(uint)(((uint64_t){} * (uint64_t){}) >> 32)", s[0], s[1]),
@@ -2208,6 +2263,10 @@ pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
 }
 
 pub fn lift_with(key: &str, p: &Program, env: &Env) -> Result<Lifted, String> {
+    // Mesh programs are cut at their barriers on the structurer's tree (lane G).
+    if p.stage == NGG {
+        return lift_mode(key, p, env, true);
+    }
     match lift_mode(key, p, env, false) {
         Ok(l) => Ok(l),
         Err(e) => {
@@ -2238,7 +2297,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     let code = isa::decode(&p.code).map_err(|e| format!("decode: {}", e.why))?;
     let mut c = Ctx { body: String::new(), written_v: BTreeSet::new(), written_s: BTreeSet::new(), outs: Vec::new(), max_v: 0, max_s: 0, exec_saves: BTreeSet::new(),
         sym: HashMap::new(), bindings: Vec::new(), tables: Vec::new(), decls: Vec::new(), cb_tables: Vec::new(), views: Vec::new(), view_list: Vec::new(), vslots: BTreeSet::new(), attrs: Default::default(), p1: HashMap::new(), scc: false,
-        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: None, iid: false, bary: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), w64: false, cur: 0, off: 0, ngg: None };
+        konst: HashMap::new(), cond: Vec::new(), params: Vec::new(), pre: String::new(), nheap: 0, slot_remap: false, vparams: BTreeSet::new(), half: BTreeSet::new(), exchange: false, statics: Vec::new(), group: 0, wave: 0, vcc: false, draw: false, scc_junk: false, fixed: None, iid: false, bary: false, word_ok: false, pos_used: false, tree: false, lane_depth: 0, facts: false, depth: 0, masks: BTreeSet::new(), lane_scc: BTreeSet::new(), w64: false, cur: 0, off: 0, ngg: None, gl: Default::default() };
     let lay = layout::parse(&p.layout);
     if let Some(rs) = &env.rootsig {
         c.tables = rs.params.iter().filter_map(|x| if let Param::Table { space, ranges } = x { Some((*space, ranges.clone())) } else { None }).collect();
@@ -2558,6 +2617,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     let void = c.outs.is_empty();
     if let Some(st) = &c.ngg {
         h.push_str(&crate::ngg::emit::header(st));
+        mesh::decls(&c, &mut h);
         let [x, y, z] = env.numthreads.unwrap();
         writeln!(h, "[numthreads({x}, {y}, {z})]").unwrap();
     }
@@ -2671,6 +2731,7 @@ fn step(c: &mut Ctx, i: &Inst, stage: u32, weights_ok: bool) -> Result<(), Strin
         Enc::Mimg if name == "image_store" => mimg_store(c, i)?,
         Enc::Mimg if name == "image_load" => mimg_load(c, i)?,
         Enc::Mimg => mimg(c, i, stage)?,
+        Enc::Ds if c.ngg.is_some() => mesh::ds(c, i)?,
         Enc::Ds | Enc::Flat | Enc::Global | Enc::Scratch => return refuse(format!("memory: {name} (resource layout not lifted yet)")),
         Enc::Vop3p if name.starts_with("v_fma_mix") => fma_mix(c, i)?,
         Enc::Vop3p => return refuse(format!("{name} (packed math not lifted yet)")),
@@ -2863,7 +2924,9 @@ fn tree_body(c: &mut Ctx, code: &[Inst], stage: u32, weights_ok: bool) -> Result
         let [w64] = widths.iter().copied().collect::<Vec<_>>()[..] else { return refuse(format!("structure: exec writes of {} widths", widths.len())) };
         c.w64 = w64;
     }
-    let st = structured(code, c.w64, SEEDS)?;
+    // Lane G: in a mesh program each barrier is one place in the tree (activity decided at run
+    // time there), so the group cut can put it at the top level.
+    let st = if stage == NGG { crate::structure::structure_with(code, c.w64, SEEDS, crate::ngg::group::meets(code)).map_err(|e| format!("structure: {}", e.why))? } else { structured(code, c.w64, SEEDS)? };
     c.tree = true;
     c.lane_scc = st.lane_scc.clone();
     // Lane tests read a register as it stood after an instruction: a copy taken there.
@@ -2888,7 +2951,7 @@ fn tree_body(c: &mut Ctx, code: &[Inst], stage: u32, weights_ok: bool) -> Result
         }
         Node::If { test: Test::Wave(k), .. } => {
             conds.entry(k.at).or_default().insert(k.reg);
-            if !(stage == COMPUTE && !c.w64 && c.group % 32 == 0) && !(stage == NGG && std::env::var("NGG_PROBE").is_ok()) {
+            if !(stage == COMPUTE && !c.w64 && c.group % 32 == 0) && stage != NGG {
                 bad = bad.clone().or(Some("a wave-level branch outside wave32 compute (not lifted yet)".into()));
             }
         }
@@ -2907,6 +2970,9 @@ fn tree_body(c: &mut Ctx, code: &[Inst], stage: u32, weights_ok: bool) -> Result
         }
     }
     let mut frames: Vec<Frame> = Vec::new();
+    if stage == NGG {
+        return mesh::tree(c, code, &st.body, &mut frames, weights_ok, &conds);
+    }
     tnodes(c, code, &st.body, &mut frames, stage, weights_ok, &conds)?;
     Ok(())
 }
@@ -2937,6 +3003,9 @@ fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], frames: &mu
         match n {
             Node::Code(v) => {
                 for &(k, act) in v {
+                    if stage == NGG && mesh::flag(c, code, k) {
+                        continue;
+                    }
                     tinst(c, code, k, act, stage, weights_ok)?;
                     if let Some(regs) = conds.get(&k) {
                         for &r in regs {
@@ -2951,18 +3020,22 @@ fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], frames: &mu
                     Test::Lane(k) => format!("t{}_{}", k.at, k.reg),
                     Test::Uniform(k) => {
                         let b = &code[*k];
-                        if !c.scc || c.scc_junk {
-                            return refuse("a uniform branch on scc that is not known data");
-                        }
-                        match ops::branch(b).map(|x| x.0) {
-                            Some(ops::SCC0) => "(scc == 0u)".to_string(),
-                            Some(ops::SCC1) => "(scc != 0u)".to_string(),
-                            _ => return refuse(format!("uniform branch {} (not lifted yet)", ops::name(b))),
-                        }
+                        let mut e = |c: &mut Ctx| -> Result<String, String> {
+                            if !c.scc || c.scc_junk {
+                                return refuse("a uniform branch on scc that is not known data");
+                            }
+                            match ops::branch(b).map(|x| x.0) {
+                                Some(ops::SCC0) => Ok("(scc == 0u)".to_string()),
+                                Some(ops::SCC1) => Ok("(scc != 0u)".to_string()),
+                                _ => refuse(format!("uniform branch {} (not lifted yet)", ops::name(b))),
+                            }
+                        };
+                        if stage == NGG { mesh::uniform(c, *k, &mut e)? } else { e(c)? }
                     }
                     // The console wave's answer (any thread present has its bit): wave32 compute on
                     // a 32-lane PC wave, lanes the flat index mod 32 (inferred, as for exchange).
                     // ponytail: assumes the card's waves are 32 lanes in flat order (RTX 3080).
+                    Test::Wave(k) if stage == NGG => mesh::wave(k.at, k.reg),
                     Test::Wave(k) => format!("WaveActiveAnyTrue(t{}_{})", k.at, k.reg),
                 };
                 let s0 = snap(c);
@@ -3113,6 +3186,7 @@ fn mask_src(c: &mut Ctx, code: u32, lit: Option<u32>) -> Result<String, String> 
     match code {
         126 | 106 => mask_bit(c, code),
         r if r < 106 && c.masks.contains(&r) => Ok(format!("m{r}")),
+        x if c.ngg.is_some() && c.w64 && mesh::mask_const(x).is_some() => Ok(mesh::mask_const(x).unwrap()),
         128 => Ok("false".to_string()),
         193 => Ok("true".to_string()),
         255 if !c.w64 && lit == Some(u32::MAX) => Ok("true".to_string()),
@@ -3252,7 +3326,7 @@ fn tinst(c: &mut Ctx, code: &[Inst], k: usize, act: crate::structure::Act, stage
         return match name {
             "s_endpgm" | "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_setprio" | "s_waitcnt_depctr" => Ok(()),
             "s_sendmsg" if stage == NGG => ngg_msg(c, i),
-            "s_barrier" if stage == NGG && std::env::var("NGG_PROBE").is_ok() => Ok(()),
+            "s_barrier" if stage == NGG => refuse("s_barrier outside the group cut"),
             _ if ops::branch(i).is_some() => Ok(()),
             _ => refuse(name.to_string()),
         };
@@ -3265,6 +3339,9 @@ fn tinst(c: &mut Ctx, code: &[Inst], k: usize, act: crate::structure::Act, stage
             Act::Run => "act_",
         };
         return readfirstlane(c, i, Some(a));
+    }
+    if stage == NGG && mesh::inst(c, i, stage, weights_ok)? {
+        return Ok(());
     }
     if sim::vector(i) {
         if act == Act::Off {
