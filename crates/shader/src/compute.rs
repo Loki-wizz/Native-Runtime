@@ -27,6 +27,9 @@ pub(super) struct State {
     ldepth: u32,
     gdepth: u32,
     frames: Vec<u8>,
+    /// Enclosing constructs, innermost last: a lane if's condition and whether its else part is
+    /// open, or None for anything else (a frame, a wave or uniform if).
+    open: Vec<Option<(String, bool)>>,
     /// HLSL helper functions (typed image access), in order of first use.
     helpers: Vec<String>,
     /// A typed buffer load through a RW view: amd_fmt and vb_bytes for RWByteAddressBuffer.
@@ -120,13 +123,25 @@ fn multi(c: &Ctx) -> bool {
 
 pub(super) fn enter_if(c: &mut Ctx, t: &crate::structure::Test) -> (bool, bool) {
     let lane = matches!(t, crate::structure::Test::Lane(_));
+    c.h.open.push(match t {
+        crate::structure::Test::Lane(k) => Some((format!("t{}_{}", k.at, k.reg), false)),
+        _ => None,
+    });
     let group = !lane && multi(c);
     c.h.ldepth += lane as u32;
     c.h.gdepth += group as u32;
     (lane, group)
 }
 
+/// The if's else part begins.
+pub(super) fn else_part(c: &mut Ctx) {
+    if let Some(Some(x)) = c.h.open.last_mut() {
+        x.1 = true;
+    }
+}
+
 pub(super) fn leave_if(c: &mut Ctx, k: (bool, bool)) {
+    c.h.open.pop();
     c.h.ldepth -= k.0 as u32;
     c.h.gdepth -= k.1 as u32;
 }
@@ -150,6 +165,7 @@ pub(super) fn enter_frame(c: &mut Ctx, is_loop: bool, body: &[crate::structure::
     let g = is_loop && m;
     c.h.gdepth += g as u32;
     c.h.frames.push(if g { 4 } else { 0 });
+    c.h.open.push(None);
     // A loop left by a break (or continued) under a splitting test runs its whole body on fewer
     // threads from the second iteration on, not only after the jump.
     if is_loop {
@@ -167,6 +183,7 @@ pub(super) fn enter_frame(c: &mut Ctx, is_loop: bool, body: &[crate::structure::
 
 pub(super) fn leave_frame(c: &mut Ctx) {
     let f = c.h.frames.pop().unwrap_or(0);
+    c.h.open.pop();
     c.h.ldepth -= (f & 1) as u32;
     c.h.gdepth -= (f >> 1 & 1) as u32 + (f >> 2 & 1) as u32;
 }
@@ -223,7 +240,44 @@ pub(super) fn barrier(c: &mut Ctx) -> Result<(), String> {
 /// word is "0u" in wave32. Every thread sets its bit in its 32-lane word of bal_ between barriers.
 fn ballot(c: &mut Ctx, bit: &str) -> Result<(String, String), String> {
     let what = format!("{} (the console wave's mask of {bit})", c.h.what);
-    converged(c, &what)?;
+    // Inside lane ifs only, of an exec bit: asked with the ifs closed (see split).
+    let exec = bit == "act_" || bit.starts_with('t') && bit.ends_with("_126");
+    let (bit, reopen) = match split(c, exec)? {
+        Some((conds, reopen)) => (format!("({conds} && {bit})"), reopen),
+        None => {
+            converged(c, &what)?;
+            (bit.to_string(), String::new())
+        }
+    };
+    let r = ballot_here(c, &bit);
+    c.body.push_str(&reopen);
+    Ok(r)
+}
+
+/// Inside nothing but lane ifs (no frame, loop or other if between the converged group and
+/// here, no early end), the group is converged again once those ifs are closed: closes them and
+/// returns (this thread's being inside them, the text that reopens them). The statements and
+/// the threads that run them are unchanged. A question about a bit asked this way is exact only
+/// for bits that are 0 for threads outside the ifs, as exec bits are (`exec_bit`).
+fn split(c: &mut Ctx, exec_bit: bool) -> Result<Option<(String, String)>, String> {
+    if c.h.ldepth == 0 || !exec_bit || c.h.partial_end || c.h.gdepth > 0 || c.group == 0 {
+        return Ok(None);
+    }
+    let lanes: Option<Vec<(String, bool)>> = c.h.open.iter().cloned().collect();
+    let Some(lanes) = lanes.filter(|l| l.len() as u32 == c.h.ldepth) else { return Ok(None) };
+    let conds: Vec<String> = lanes.iter().map(|(t, e)| if *e { format!("!{t}") } else { t.clone() }).collect();
+    for _ in &lanes {
+        writeln!(c.body, "    }}").unwrap();
+    }
+    let mut reopen = String::new();
+    for k in &conds {
+        writeln!(reopen, "    if ({k}) {{").unwrap();
+    }
+    Ok(Some((format!("({})", conds.join(" && ")), reopen)))
+}
+
+/// The ballot itself, at a point the whole group reaches.
+fn ballot_here(c: &mut Ctx, bit: &str) -> (String, String) {
     let n = c.h.ballots;
     c.h.ballots += 1;
     let lo = format!("b{n}_lo");
@@ -234,10 +288,10 @@ fn ballot(c: &mut Ctx, bit: &str) -> Result<(String, String), String> {
         let hi = format!("b{n}_hi");
         writeln!(c.pre, "    uint {hi} = 0u;").unwrap();
         writeln!(c.body, "    {lo} = bal_[(gi >> 5) & ~1u]; {hi} = bal_[(gi >> 5) | 1u];").unwrap();
-        Ok((lo, hi))
+        (lo, hi)
     } else {
         writeln!(c.body, "    {lo} = bal_[gi >> 5];").unwrap();
-        Ok((lo, "0u".to_string()))
+        (lo, "0u".to_string())
     }
 }
 
@@ -361,9 +415,17 @@ pub(super) fn wave_inst(c: &mut Ctx, i: &Inst, act: Act) -> Result<bool, String>
 /// Every thread of the group writes `val` to lane_x at its flat index; lane_x then holds the
 /// group's values until the next exchange.
 fn exchange_all(c: &mut Ctx, val: &str) -> Result<(), String> {
-    converged(c, "a lane exchange")?;
+    // Inside lane ifs every thread may write (only the reader's choice of lane matters).
+    let reopen = match split(c, true)? {
+        Some((_, r)) => r,
+        None => {
+            converged(c, "a lane exchange")?;
+            String::new()
+        }
+    };
     c.exchange = true;
     writeln!(c.body, "    GroupMemoryBarrierWithGroupSync(); lane_x[gi] = {val}; GroupMemoryBarrierWithGroupSync();").unwrap();
+    c.body.push_str(&reopen);
     Ok(())
 }
 

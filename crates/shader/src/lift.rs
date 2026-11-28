@@ -2490,6 +2490,7 @@ fn tnodes(c: &mut Ctx, code: &[Inst], ns: &[crate::structure::Node], frames: &mu
                 let s1 = snap(c);
                 restore(c, &s0);
                 writeln!(c.body, "    }} else {{").unwrap();
+                compute::else_part(c);
                 let r2 = tnodes(c, code, els, frames, stage, weights_ok, conds)?;
                 let s2 = snap(c);
                 writeln!(c.body, "    }}").unwrap();
