@@ -841,6 +841,7 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
 
 /// One instruction other than a scalar branch or stop (SOPP), as either walk runs it.
 fn step(c: &mut Ctx, i: &Inst, stage: u32, weights_ok: bool) -> Result<(), String> {
+    let uni_load = uniform_load(c, i);
     let name = i.name().unwrap();
     match i.enc {
         Enc::Smem => smem(c, i)?,
@@ -869,8 +870,9 @@ fn step(c: &mut Ctx, i: &Inst, stage: u32, weights_ok: bool) -> Result<(), Strin
         Enc::Vop3p if name.starts_with("v_fma_mix") => fma_mix(c, i)?,
         Enc::Vop3p => compute::vop3p(c, i)?,
     }
-    // Any other vector write (loads, interpolation, compares into VGPRs): not known uniform.
-    uniform_after(c, i, false);
+    // Any other vector write (interpolation, compares into VGPRs, loads from per-thread
+    // addresses): not known uniform.
+    uniform_after(c, i, uni_load);
     Ok(())
 }
 

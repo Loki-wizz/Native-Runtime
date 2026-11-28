@@ -13,10 +13,18 @@ pub(super) fn uniform_inputs(c: &Ctx, i: &Inst) -> bool {
     crate::structure::regs::regs(i).0.iter().all(|&r| match r {
         106 | 107 | 126 | 127 | 253 => false,
         // A lane mask held per thread (tree mode's m{r}).
-        r if c.masks.contains(&r) || r > 0 && c.masks.contains(&(r - 1)) => false,
+        r if c.masks.contains(&r) || r > 0 && c.masks.contains(&(r - 1)) && !(c.tree && !c.w64) => false,
         r if r >= 256 => c.uni.contains(&(r - 256)),
         _ => true,
     })
+}
+
+/// A buffer or image load whose address is uniform (scalar registers, constants, VGPRs known
+/// uniform), run in every thread present: every thread reads the same memory, so the value is
+/// uniform (the console compiler then reads it with v_readfirstlane_b32, a copy here).
+pub(super) fn uniform_load(c: &Ctx, i: &Inst) -> bool {
+    let name = i.name().unwrap_or("");
+    matches!(i.enc, Enc::Mubuf | Enc::Mtbuf | Enc::Mimg) && name.contains("load") && !name.contains("atomic") && uniform_inputs(c, i)
 }
 
 /// Record which VGPRs `i` wrote as uniform (`u`) or not.
