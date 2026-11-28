@@ -105,6 +105,11 @@ impl Stamps {
         Some((s.begin.as_raw(), s.end.as_raw()))
     }
 
+    /// The timed submissions the card has not finished: (the value each signals, what it is).
+    pub(crate) fn in_flight(&self, completed: u64) -> Vec<(u64, String)> {
+        self.slots.iter().filter(|s| s.value != 0 && s.value > completed).map(|s| (s.value, s.what.clone())).collect()
+    }
+
     /// The submission `bracket` timed signals `value`.
     pub(crate) fn submitted(&mut self, value: u64, what: String) {
         if let Some(i) = self.open.take() {

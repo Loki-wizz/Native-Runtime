@@ -417,6 +417,15 @@ fn queues_report(prefix: &str) {
             Err(_) => vec!["(lock held)".into()],
         };
         host::log!("{prefix}: {}: signalled {}, done {done:?}, held work {}, waits next {waits:?}", object_name(real_of(q as *mut c_void)), p.signalled.load(Relaxed), queued_work(q as *mut c_void));
+        // What the card has not finished on this queue (gate6t2: a submission stood unfinished
+        // for 20 s and everything else waited on it; this names its lists).
+        if let (Ok(st), Some(done)) = (p.stamps.try_lock(), done) {
+            if let Some(st) = st.as_ref() {
+                for (value, what) in st.in_flight(done) {
+                    host::log!("{prefix}:   not finished by the card: signal {value}: {what}");
+                }
+            }
+        }
     }
     drop(qs);
     if let Ok(rs) = REPORTS.try_lock() {
@@ -4878,7 +4887,7 @@ fn submit(this: usize, game: &[usize]) {
         }
         let value = q.signalled.load(Relaxed) + 1;
         if let Some(st) = stamps.as_mut() {
-            st.submitted(value, format!("queue {this:p}, {} lists {:x?}", game.len(), &game[..game.len().min(8)]));
+            st.submitted(value, format!("queue {this:p}, {} lists {:x?}", game.len(), game.iter().map(|&l| object_name(real_of(l))).take(40).collect::<Vec<_>>()));
         }
         let hr = (v.Signal)(r, fence.as_raw(), value);
         if hr.is_err() {
