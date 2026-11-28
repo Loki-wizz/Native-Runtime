@@ -286,6 +286,15 @@ pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, f
         host::log!("mem: XMemVirtualAlloc at {addr:#x} for a {} from {from:#x}", c.what);
         host::stop!("mem: XMemVirtualAlloc: a new region at a given address");
     }
+    // The streaming GPU window shares the processor window's view (`streaming::one_window`).
+    if c.what == "streaming GPU window" {
+        if let Some(b) = streaming::twin(size) {
+            host::log!("mem: {} {} MiB answered with the processor window at {b:#x}: one view of the pool (VICTORY_MEM_ONE_POOL_WINDOW=0 keeps two), from {from:#x}", c.what, size >> 20);
+            streaming::region_made(c.what, b, size);
+            census::region(c.what, b, size);
+            return b;
+        }
+    }
     if ty & 0x2000_0000 != 0 && c.home != Placeholder && c.home != Part {
         PAGE_SIZE_ASKED.hit();
     }
@@ -348,7 +357,30 @@ unsafe extern "system" fn free_physical_pages(count: u64, pages: *const u64) -> 
 unsafe extern "system" fn map_physical_pages(va: usize, count: u64, pages: *const u64) -> usize {
     MAP_CALLS.hit();
     let p = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, count as usize) });
-    if map_pages_inner(va, count as usize, p) { va } else { 0 }
+    if map_as(PoolView::Cpu, va, count as usize, p) { va } else { 0 }
+}
+
+/// A map or unmap through one view: in the shared streaming window page by page (`streaming::
+/// shared_step`), elsewhere as it is.
+fn map_as(view: PoolView, va: usize, count: usize, pages: Option<&[u64]>) -> bool {
+    let shared = streaming::pool_windows().is_some_and(|w| w.cpu == w.gpu && va >= w.cpu && va < w.cpu + w.window);
+    if !shared {
+        return map_pages_inner(va, count, pages);
+    }
+    let mut told = Vec::new();
+    let ok = streaming::serving(view, || {
+        let mut ok = true;
+        for i in 0..count {
+            let at = va + i * PAGE;
+            let p = pages.map(|p| &p[i..i + 1]);
+            if streaming::shared_step(at, p.map(|p| p[0]), view, &mut told) {
+                ok &= map_pages_inner(at, 1, p);
+            }
+        }
+        ok
+    });
+    streaming::tell(told);
+    ok
 }
 
 fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
@@ -409,10 +441,16 @@ unsafe extern "system" fn map_physical_pages_scatter(vas: *const u64, count: u32
     let vas = unsafe { std::slice::from_raw_parts(vas, count as usize) };
     let mut ev = Vec::new();
     let mut ok = true;
+    let mut told = Vec::new();
+    let w = streaming::pool_windows().filter(|w| w.cpu == w.gpu);
     {
         let mut s = state();
         for (i, &va) in vas.iter().enumerate() {
             let page = if pages.is_null() { 0 } else { unsafe { *pages.add(i) } };
+            let shared = w.is_some_and(|w| va as usize >= w.cpu && (va as usize) < w.cpu + w.window);
+            if shared && !streaming::shared_step(va as usize, (page != 0).then_some(page), PoolView::Cpu, &mut told) {
+                continue;
+            }
             if resources::on_card(va as usize, PAGE) {
                 drop(s);
                 if page == 0 {
@@ -429,7 +467,8 @@ unsafe extern "system" fn map_physical_pages_scatter(vas: *const u64, count: u32
             }
         }
     }
-    fire(ev);
+    streaming::serving(PoolView::Cpu, || fire(ev));
+    streaming::tell(told);
     ok as i32
 }
 
@@ -595,11 +634,11 @@ pub fn on_map(f: fn(&MapEvent)) {
 /// Map `pages` (numbers from XMemAllocatePhysicalPages) at `va`, as the game's own call does.
 /// For `stream` answering CopyPageMappings into the GPU window.
 pub fn map_pages(va: usize, pages: &[u64]) -> bool {
-    map_pages_inner(va, pages.len(), Some(pages))
+    map_as(PoolView::Gpu, va, pages.len(), Some(pages))
 }
 
 pub fn unmap_pages(va: usize, count: usize) {
-    map_pages_inner(va, count, None);
+    map_as(PoolView::Gpu, va, count, None);
 }
 
 /// The section and byte offset showing at `va`, if a page is mapped there.
