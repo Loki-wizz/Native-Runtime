@@ -121,16 +121,23 @@ pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void
     // An argument buffer in a legacy state other than indirect arguments (the game made it in
     // the copy state and copies its records in; the console needs no barrier, the PC refuses:
     // ERROR 538, gate5i): moved there for the call and back after.
-    let moved = crate::legacy_state(args).filter(|&s| s != 0 && s & D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0 == 0);
+    // The count buffer the same (the PC reads it as an indirect argument too).
+    let away = |o: *mut c_void| crate::legacy_state(o).filter(|&s| s != 0 && s & D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0 == 0);
+    let moved = away(args);
+    let count_moved = (!count.is_null() && c != a).then(|| away(count)).flatten();
     unsafe {
         let (v, r) = crate::pc::<crate::List>(this);
-        if let Some(s) = moved {
-            ARGUMENT_STATES.hit();
-            crate::legacy_transition(v, r, a, s, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0);
+        for (res, m) in [(a, moved), (c, count_moved)] {
+            if let Some(s) = m {
+                ARGUMENT_STATES.hit();
+                crate::legacy_transition(v, r, res, s, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0);
+            }
         }
         (v.ExecuteIndirect)(r, crate::real_of(sig), max, a, a_off, c, c_off);
-        if let Some(s) = moved {
-            crate::legacy_transition(v, r, a, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0, s);
+        for (res, m) in [(a, moved), (c, count_moved)] {
+            if let Some(s) = m {
+                crate::legacy_transition(v, r, res, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0, s);
+            }
         }
     }
 }

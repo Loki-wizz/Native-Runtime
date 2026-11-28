@@ -2001,14 +2001,17 @@ fn world(timing: bool) {
     open();
     call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)].as_ptr());
     call!(list, 15, fn(P, u64, P, u64, u64), ab, 0, args, 48, 12);
+    // Its count from a buffer made and filled the same way (the count read as an indirect argument too).
+    let cb = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf(256, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST);
+    call!(list, 15, fn(P, u64, P, u64, u64), cb, 0, args, 20, 4);
     compute_binds(0);
     set(52, 1100);
-    call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, ab, 0, std::ptr::null_mut(), 0);
+    call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, ab, 0, cb, 0);
     call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)].as_ptr());
     call!(list, 86, fn(P, P, u32), rb_out, out, 0);
     submit(4);
     wait(4);
-    assert_eq!(indirect::ARGUMENT_STATES.get(), moved + 1);
+    assert_eq!(indirect::ARGUMENT_STATES.get(), moved + 2, "the argument and the count buffer");
     assert_eq!(read(rb_out, 64)[52..56], [1100, 1101, 1102, 1103], "dispatched from the copied records");
 
     // Device slots 18 and 19: buffer views past their buffer's end, gate5g's shapes (the console
