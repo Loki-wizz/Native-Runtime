@@ -503,7 +503,9 @@ fn buffer(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, len: u64, state: D3D12_R
     };
     let mut r: Option<ID3D12Resource> = None;
     unsafe { device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r)? };
-    Ok(r.unwrap())
+    let r = r.unwrap();
+    mem::ledger::resource("stream: buffers", &r);
+    Ok(r)
 }
 
 static COPY_FENCE: std::sync::OnceLock<ID3D12Fence> = std::sync::OnceLock::new();
@@ -665,7 +667,10 @@ impl D3dCard {
         // view across homes" stop, X-416).
         // ponytail: an eighth of 8 GiB (1 GiB); a game buffer larger than that across a boundary
         // still stops; widen the overlap if one shows.
-        let mut part = (size.min(1u64 << (bits - 1)).min(8 << 30) / tile).max(1) * tile;
+        // 4 GiB, not 8: the card's limit is the view's first BYTE in 32 bits, whatever the element
+        // (gate4x: a structured view, stride 16, first element 293,625,856 = byte 4.7 GiB of an
+        // 8 GiB part: error 31, 279 times, then the device was removed).
+        let mut part = (size.min(1u64 << (bits - 1)).min(4 << 30) / tile).max(1) * tile;
         let spans = |part: u64| -> Vec<(u64, u64)> {
             if size <= part {
                 return vec![(0, size)];
@@ -1169,7 +1174,9 @@ impl D3dCard {
         let dev: ID3D12Device10 = self.device.cast()?;
         let mut r: Option<ID3D12Resource> = None;
         unsafe { dev.CreateCommittedResource3(&props, D3D12_HEAP_FLAG_NONE, &d1, D3D12_BARRIER_LAYOUT_COMMON, None, None, (!cast.is_empty()).then_some(&cast[..]), &mut r)? };
-        Ok(r.unwrap())
+        let r = r.unwrap();
+        mem::ledger::resource("stream: textures", &r);
+        Ok(r)
     }
 
     /// A reserved card texture (memory per level), castable as `committed`.
@@ -1240,7 +1247,9 @@ impl D3dCard {
         };
         let mut h: Option<ID3D12Heap> = None;
         unsafe { self.device.CreateHeap(&d, &mut h)? };
-        Ok(h.unwrap())
+        let h = h.unwrap();
+        mem::ledger::heap("stream: tile heaps", &h);
+        Ok(h)
     }
 
     /// Gives a reserved texture's subresource card memory if it has none (the packed levels

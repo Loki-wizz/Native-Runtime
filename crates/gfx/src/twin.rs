@@ -66,7 +66,9 @@ pub(crate) fn make(dev: &ID3D12Device10, d: &D3D12_RESOURCE_DESC1) -> Option<ID3
         return None;
     }
     MADE.hit();
-    Some(unsafe { ID3D12Resource::from_raw(r) })
+    let r = unsafe { ID3D12Resource::from_raw(r) };
+    mem::ledger::resource("gfx: depth twins", &r);
+    Some(r)
 }
 
 pub(crate) fn add(depth: usize, twin: ID3D12Resource) {
