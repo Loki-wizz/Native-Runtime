@@ -46,6 +46,31 @@ fn main() {
         }
         return;
     }
+    // `xlate one <container.dxbc> <out stem>`: one container as `build` translates it (wave 32,
+    // the slot remap, VICTORY_PORT_CBV as set), validated: <stem>.dxil and <stem>.bind, or why not.
+    if args.get(1).map(String::as_str) == Some("one") && args.len() == 4 {
+        xlate::emit::set_host_max_wave(32);
+        // SAFETY: set before any thread starts; the translator reads it once.
+        unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
+        if xlate::emit::constants_raw() {
+            xlate::emit::set_raw_views(xlate::emit::SLOT_STRIDES_COUNT);
+        }
+        let r = std::fs::read(&args[2]).map_err(|e| e.to_string()).and_then(|c| {
+            let mut h = xlate::emit::translate(&c).map_err(|e| e.to_string())?;
+            let mut v = xlate::emit::validator::Validator::load(xlate::emit::validator::Validator::default_path().as_deref())?;
+            v.validate(&mut h.dxil).map_err(|e| format!("validator: {e}"))?;
+            std::fs::write(format!("{}.dxil", args[3]), &h.dxil).map_err(|e| e.to_string())?;
+            std::fs::write(format!("{}.bind", args[3]), bind(&h, &h.dxil)).map_err(|e| e.to_string())
+        });
+        match r {
+            Ok(()) => println!("ok"),
+            Err(e) => {
+                println!("not converted: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     // `xlate dump <shaders.rpf> <dir>`: every container found, a digest seen before included,
     // as <dir>\<n>.dxbc, with dump.tsv (n, digest, bytes, source, name).
     if args.get(1).map(String::as_str) == Some("dump") && args.len() == 4 {
