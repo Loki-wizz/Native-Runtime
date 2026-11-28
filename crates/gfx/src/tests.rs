@@ -1109,3 +1109,76 @@ fn engine_buffer_views_keep_the_titles_form_on_their_line() {
     assert_eq!(title_buffer_form(DXGI_FORMAT_R8G8B8A8_UNORM, 16), (DXGI_FORMAT_UNKNOWN, 16));
     assert_eq!(title_buffer_form(DXGI_FORMAT_UNKNOWN, 24), (DXGI_FORMAT_UNKNOWN, 24));
 }
+
+/// The depth twin (twin.rs) on an R16 depth cube: the game's barriers into the unordered layout,
+/// between unordered and target, and out to shader reads, whole and for one slice, rewritten and
+/// carried by the twin's copies, raise no error on the debug layer.
+#[test]
+fn a_depth_twin_carries_the_bytes_at_the_games_barriers() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| make_device().unwrap()).unwrap().join().unwrap();
+    if !debug_layer_on() {
+        println!("no debug layer here: not checked");
+        return;
+    }
+    let dev: ID3D12Device10 = dev.cast().unwrap();
+    let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 6, MipLevels: 1, Format: DXGI_FORMAT_R16_TYPELESS, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..Default::default() };
+    assert!(twin::wanted(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0, &d));
+    assert!(!twin::wanted(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0, &d));
+    let depth: ID3D12Resource = unsafe {
+        let mut r = std::ptr::null_mut();
+        let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut r).unwrap();
+        ID3D12Resource::from_raw(r)
+    };
+    let twin = twin::make(&dev, &d).expect("the twin");
+    let errors = || d3d_ledger::rows_with("").iter().filter(|r| r.0 == "ERROR").map(|r| r.2).sum::<u64>();
+    let was = errors();
+    let (rt, ua, dsw, srv) = (D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32);
+    unsafe {
+        let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let a: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let l: ID3D12GraphicsCommandList7 = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+        let w = |lo: i32, hi: i32| lo as u32 as u64 | (hi as u32 as u64) << 32;
+        let acc = |l: u32| match l as i32 {
+            x if x == D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 => D3D12_BARRIER_ACCESS_RENDER_TARGET.0,
+            x if x == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 => D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+            x if x == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 => D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0,
+            _ => D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+        };
+        // A game barrier as list_enhanced_barriers rewrites and sends it, with the twin's copies.
+        let game = |before: u32, after: u32, sub: [u64; 3]| {
+            let mut e = [w(D3D12_BARRIER_SYNC_ALL.0, D3D12_BARRIER_SYNC_ALL.0), w(acc(before), acc(after)), 0, depth.as_raw() as u64, sub[0], sub[1], sub[2], 0];
+            let (mut b, mut af) = (before, after);
+            let op = twin::rewrite(&mut e, &twin, &mut b, &mut af);
+            e[2] = b as u64 | (af as u64) << 32;
+            if op == Some(twin::Op::Leave) {
+                twin::leave(&l, &depth, &twin, sub);
+            }
+            let g = [1u64 | 1 << 32, e.as_ptr() as u64];
+            (Interface::vtable(&l).Barrier)(l.as_raw(), 1, g.as_ptr() as *const D3D12_BARRIER_GROUP);
+            if op == Some(twin::Op::Enter) {
+                twin::enter(&l, &depth, &twin, sub);
+            }
+            op
+        };
+        let all = [u32::MAX as u64, 0, 0];
+        // Mips 0..1, slices 2..3, plane 0..1.
+        let slice2 = [1u64 << 32, 2 | 1 << 32, 1 << 32];
+        assert_eq!(game(dsw, ua, all), Some(twin::Op::Enter));
+        assert_eq!(game(ua, rt, all), None);
+        assert_eq!(game(rt, srv, all), Some(twin::Op::Leave));
+        assert_eq!(game(srv, ua, slice2), Some(twin::Op::Enter));
+        assert_eq!(game(ua, dsw, slice2), Some(twin::Op::Leave));
+        assert_eq!(game(dsw, srv, slice2), None);
+        l.Close().unwrap();
+        q.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+        let f: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        q.Signal(&f, 1).unwrap();
+        while f.GetCompletedValue() < 1 {
+            std::thread::yield_now();
+        }
+    }
+    assert_eq!(errors(), was, "the twin's barriers and copies raised errors: {:?}", d3d_ledger::rows_with(""));
+}
