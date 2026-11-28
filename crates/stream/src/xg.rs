@@ -183,20 +183,22 @@ extern "system" fn copy_into(p: *mut c_void, base: *mut u8, plane: u32, sub: u32
     S_OK
 }
 
-/// +0x48 (X-391, X-598): (linear destination, plane 0, subresource, box (0: the whole level),
+/// +0x48 (X-391, X-598; the kit's xg_xs.h CopyFromSubresource): (linear destination, plane 0,
+/// subresource, sample (a 32-bit UINT32: the slot's upper half is not the game's; 0, single
+/// sample),
 /// the texture's console bytes, row pitch, slice pitch): the level read out of its place in the
 /// texture as rows at those pitches. The game reads them on the processor (FUN_140979e30 copies
 /// them on into its own buffer). The source is the texture's base, as +0x40's destination is
 /// (inferred from +0x40 and XG's pair of copies).
-extern "system" fn copy_level(p: *mut c_void, dst: *mut u8, plane: u32, sub: u32, region: usize, src: *const u8, row_pitch: u32, slice_pitch: u32) -> Hr {
+extern "system" fn copy_level(p: *mut c_void, dst: *mut u8, plane: u32, sub: u32, sample: u32, src: *const u8, row_pitch: u32, slice_pitch: u32) -> Hr {
     let c = unsafe { this(p) };
     let Some((level, off)) = place(&c.shape, sub).filter(|_| plane == 0) else {
         host::log!("xg: read of plane {plane} subresource {sub} from a texture of {} levels x {} slices", c.shape.mips, c.shape.arrays);
         host::stop!("xg: a read of a plane or subresource the texture does not have");
     };
-    if region != 0 {
-        host::log!("xg: read of subresource {sub} with a box at {region:#x}");
-        host::stop!("xg: a read of part of a level (a box; only whole levels are read)");
+    if sample != 0 {
+        host::log!("xg: read of subresource {sub} sample {sample}");
+        host::stop!("xg: a read of one sample of a multisampled texture (not read yet)");
     }
     let s = &c.shape;
     let l = &s.levels[level];
