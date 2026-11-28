@@ -417,6 +417,12 @@ mod tests {
                 (code.len(), k.clone(), stage(&k), s.len(), c(Hit::Closest), c(Hit::First), c(Hit::Other), unknown)
             })
             .collect();
+        // WALK_SPANS=<key>,...: each walk region's loop span and set-up offsets.
+        for (k, code) in walk_programs().into_iter().filter(|(k, _)| std::env::var("WALK_SPANS").is_ok_and(|o| o.split(',').any(|x| x == k))) {
+            for (span, setup, alone) in lds::walk_setups(&code) {
+                eprintln!("walk region {k} loop {:#x}..={:#x} set-up {setup:x?} stack-only {alone}", span.0, span.1);
+            }
+        }
         rows.sort();
         for r in rows.iter().rev() {
             eprintln!("walk program {} stage {} instructions {} sites {} closest {} first {} other {} mask unknown {}", r.1, r.2, r.0, r.3, r.4, r.5, r.6, r.7);
