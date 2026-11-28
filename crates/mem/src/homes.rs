@@ -151,6 +151,32 @@ pub fn slow_line() -> String {
 }
 static OPEN_FAILED: host::Counter = host::Counter::new("mem: PC memory refused as a Direct3D 12 heap");
 
+// lane H: who hears that homes changed (gfx's title-memory directory names pages from them).
+static CHANGED: RwLock<Vec<fn(usize, usize)>> = RwLock::new(Vec::new());
+
+/// Call `f(va, len)` after every change to the registered or enclosing homes over `[va, va+len)`
+/// (set, replaced, cleared, given back), outside mem's locks.
+pub fn on_homes_changed(f: fn(usize, usize)) {
+    CHANGED.write().unwrap().push(f);
+}
+
+fn changed(ranges: &[(usize, usize)]) {
+    let l = CHANGED.read().unwrap().clone();
+    for f in l {
+        for &(va, len) in ranges {
+            f(va, len);
+        }
+    }
+}
+
+/// The ranges of every registered and enclosing home that is a buffer (textures have no address
+/// a program reads through), for naming them ahead.
+pub fn buffer_homes() -> Vec<(usize, usize)> {
+    let mut v: Vec<(usize, usize)> = INNER.read().unwrap().iter().filter(|(_, e)| e.gpu != 0).map(|(&b, e)| (b, e.len)).collect();
+    v.extend(OUTER.read().unwrap().iter().filter(|(_, e)| e.gpu != 0).map(|(b, e)| (*b, e.len)));
+    v
+}
+
 /// Register `[va, va+len)` as living in `resource` from `offset`. Replaces the homes registered
 /// with `set_home` that overlap it; enclosing homes (`set_outer_home`) stay.
 pub fn set_home(va: usize, len: usize, resource: &ID3D12Resource, offset: u64) {
@@ -163,6 +189,7 @@ pub fn set_home(va: usize, len: usize, resource: &ID3D12Resource, offset: u64) {
         gone.extend(g.insert(va, e));
     }
     drop(gone); // outside the lock: a dropped home's resource goes to gfx's deferred release
+    changed(&[(va, len)]);
 }
 
 /// Register an enclosing home: `[va, va+len)` lives in `resource` from `offset` wherever no home
@@ -190,7 +217,10 @@ pub fn set_outer_homes_filled(parts: &[(usize, usize, ID3D12Resource)], filled: 
         g.extend(parts.iter().map(|(va, len, r)| (*va, Entry { filled: Some(filled), ..Entry::new(*len, r, 0) })));
         gone
     };
+    let mut ranges: Vec<(usize, usize)> = gone.iter().map(|(b, e)| (*b, e.len)).collect();
     drop(gone);
+    ranges.extend(parts.iter().map(|(va, len, _)| (*va, *len)));
+    changed(&ranges);
 }
 
 fn set_outer(va: usize, e: Entry) {
@@ -202,19 +232,24 @@ fn set_outer(va: usize, e: Entry) {
         g.push((va, e));
         gone
     };
+    let mut ranges: Vec<(usize, usize)> = gone.iter().map(|(b, e)| (*b, e.len)).collect();
     drop(gone);
+    ranges.push((va, len));
+    changed(&ranges);
 }
 
 /// Forget the homes of `set_home` starting inside `[va, va+len)` (an unmap, a release).
 /// Enclosing homes stay: a resource released at a window's first page must not take the
 /// window's home with it (`clear_outer_home` removes one).
 pub fn clear_home(va: usize, len: usize) {
-    let gone: Vec<Entry> = {
+    let gone: Vec<(usize, Entry)> = {
         let mut g = INNER.write().unwrap();
         let keys: Vec<usize> = g.range(va..va.saturating_add(len)).map(|(&b, _)| b).collect();
-        keys.into_iter().filter_map(|b| g.remove(&b)).collect()
+        keys.into_iter().filter_map(|b| g.remove(&b).map(|e| (b, e))).collect()
     };
+    let ranges: Vec<(usize, usize)> = gone.iter().map(|(b, e)| (*b, e.len)).collect();
     drop(gone);
+    changed(&ranges);
 }
 
 /// Forget the enclosing home that starts at `va`.
@@ -225,7 +260,9 @@ pub fn clear_outer_home(va: usize) {
         *g = keep;
         gone
     };
+    let ranges: Vec<(usize, usize)> = gone.iter().map(|(b, e)| (*b, e.len)).collect();
     drop(gone);
+    changed(&ranges);
 }
 
 /// The game gave `[va, va+len)` back to Windows: every home over it goes (registered homes that
@@ -233,10 +270,10 @@ pub fn clear_outer_home(va: usize) {
 /// it (their card buffers go to gfx's deferred release, outside the locks).
 pub(crate) fn forget_range(va: usize, len: usize) -> usize {
     let end = va.saturating_add(len);
-    let inner: Vec<Entry> = {
+    let inner: Vec<(usize, Entry)> = {
         let mut g = INNER.write().unwrap();
         let keys: Vec<usize> = g.range(..end).filter(|(&b, e)| b + e.len > va).map(|(&b, _)| b).collect();
-        keys.into_iter().filter_map(|b| g.remove(&b)).collect()
+        keys.into_iter().filter_map(|b| g.remove(&b).map(|e| (b, e))).collect()
     };
     let outer: Vec<(usize, Entry)> = {
         let mut g = OUTER.write().unwrap();
@@ -255,7 +292,9 @@ pub(crate) fn forget_range(va: usize, len: usize) -> usize {
         }
     };
     let n = inner.len() + outer.len() + opened.len();
+    let ranges: Vec<(usize, usize)> = inner.iter().chain(outer.iter()).map(|(b, e)| (*b, e.len)).collect();
     drop((inner, outer, opened));
+    changed(&ranges);
     n
 }
 
@@ -268,7 +307,9 @@ pub(crate) fn any_over(va: usize, len: usize) -> bool {
 /// Forget the registered home that starts exactly at `va`.
 pub(crate) fn clear_home_at(va: usize) {
     let gone = INNER.write().unwrap().remove(&va);
+    let range = gone.as_ref().map(|e| (va, e.len));
     drop(gone);
+    changed(range.as_slice());
 }
 
 /// The home of game GPU address `game`, or `None` (counted).
@@ -378,20 +419,32 @@ static COVERING_OVER_INNER: host::Counter = host::Counter::new("mem: homes cover
 /// start (one allocation on the console) is one real resource this way, not parts. One lock at a
 /// time (INNER, then OUTER, then the state's in `region_home`).
 pub fn home_covering(game: u64, len: u64, access: Access) -> Option<GpuHome> {
+    covering(game, len, Some(access))
+}
+
+/// `home_covering` among the registered and enclosing homes only: no PC memory is opened for the
+/// card (the slow form), nothing counted as a bind (lane H: naming pages ahead).
+pub fn registered_covering(game: u64, len: u64) -> Option<GpuHome> {
+    covering(game, len, None)
+}
+
+fn covering(game: u64, len: u64, access: Option<Access>) -> Option<GpuHome> {
     let va = game as usize;
     let inner = INNER.read().unwrap().range(..=va).next_back().filter(|(b, e)| va < *b + e.len).map(|(&b, e)| e.at(b, va));
     if let Some(h) = &inner {
         // A texture's home is no buffer's: a buffer the game places in the rest of a texture's
         // allocation (gate4g: 0xd600 into a 128x72 R32 texture's home) is the memory under it.
         if !h.is_buffer() {
-            TEXTURE_UNDER_BUFFER.hit();
+            if access.is_some() {
+                TEXTURE_UNDER_BUFFER.hit();
+            }
         } else if h.contiguous >= len {
             return inner;
         }
     }
     let outer = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va as u64 + len <= (b + e.len) as u64).map(|(b, e)| e.at(*b, va)).filter(GpuHome::is_buffer);
-    let found = outer.or_else(|| region_home(va, access).filter(|h| h.contiguous >= len));
-    if found.is_some() && inner.is_some() {
+    let found = outer.or_else(|| access.and_then(|a| region_home(va, a)).filter(|h| h.contiguous >= len));
+    if found.is_some() && inner.is_some() && access.is_some() {
         COVERING_OVER_INNER.hit();
     }
     found
