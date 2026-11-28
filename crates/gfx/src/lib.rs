@@ -6102,8 +6102,9 @@ unsafe extern "system" fn list_resolve_query(this: *mut c_void, heap: *mut c_voi
     unsafe {
         let (v, r) = pc::<List>(this);
         let Some(ty) = pcrange::query_type(ty) else { return };
+        let back = copying_into(v, r, dst, d);
         (v.ResolveQueryData)(r, real_of(heap), ty, start, n, d, doff);
-        copied_into(v, r, dst, d);
+        copied_back(v, r, dst, d, back);
     }
 }
 // exe: X-462
@@ -6234,6 +6235,31 @@ static COPY_DEST_BACK: host::Counter = host::Counter::new("gfx: buffers returned
 /// PC promotes a common buffer to the copy-destination state at the write and keeps it there for
 /// the rest of the list, so a later read in the same list (indirect arguments, a view, a copy
 /// source) is refused: ERROR 538's class (the console needs no barrier there).
+static COPY_DEST_MOVED: host::Counter = host::Counter::new("gfx: copies into a buffer the game keeps in a state that is not a copy destination (moved there for the copy and back: the console needs no barrier)");
+
+/// Before a copy-class write into the buffer `game`/`real`: a buffer whose state the game tracks
+/// and that is not a copy destination there (the game keeps its indirect-argument buffer in that
+/// state and copies its records in with no barrier, as the console allows: ERROR 538, and the
+/// refused copy leaves the arguments stale, gate6u2) is moved to the copy state for the write.
+/// The state to give back to `copied_back`.
+pub(crate) unsafe fn copying_into(v: &<List as Interface>::Vtable, r: *mut c_void, game: *mut c_void, real: *mut c_void) -> Option<i32> {
+    let s = legacy_state(game).filter(|&s| s != 0 && s & D3D12_RESOURCE_STATE_COPY_DEST.0 == 0)?;
+    if unsafe { ID3D12Resource::from_raw_borrowed(&real) }.is_none_or(|x| unsafe { x.GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        return None;
+    }
+    COPY_DEST_MOVED.hit();
+    unsafe { legacy_transition(v, r, real, s, D3D12_RESOURCE_STATE_COPY_DEST.0) };
+    Some(s)
+}
+
+/// After the write: back to the state `copying_into` moved it from, or `copied_into`'s rule.
+pub(crate) unsafe fn copied_back(v: &<List as Interface>::Vtable, r: *mut c_void, game: *mut c_void, real: *mut c_void, back: Option<i32>) {
+    match back {
+        Some(s) => unsafe { legacy_transition(v, r, real, D3D12_RESOURCE_STATE_COPY_DEST.0, s) },
+        None => unsafe { copied_into(v, r, game, real) },
+    }
+}
+
 pub(crate) unsafe fn copied_into(v: &<List as Interface>::Vtable, r: *mut c_void, game: *mut c_void, real: *mut c_void) {
     if legacy_state(game).is_some() || unsafe { ID3D12Resource::from_raw_borrowed(&real) }.is_none_or(|x| unsafe { x.GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
         return;
@@ -6253,6 +6279,7 @@ unsafe extern "system" fn list_copy_buffer_region(this: *mut c_void, dst: *mut c
             let (d, doff, dl) = part_at(dst, dst_off + done);
             let (s, soff, sl) = part_at(src, src_off + done);
             let k = n.min(dl).min(sl);
+            let back = copying_into(v, r, dst, d);
             (v.CopyBufferRegion)(r, d, doff, s, soff, k);
             // The PC promotes a COMMON buffer to the copy-destination state at this copy and keeps
             // it there for the rest of the list, so any later read of it in the same list (as
@@ -6260,7 +6287,7 @@ unsafe extern "system" fn list_copy_buffer_region(this: *mut c_void, dst: *mut c
             // (gate5i to gate5v: the game copies its indirect records into the pool and executes
             // from it, with no barrier, as the console allows). Back to COMMON at once, for every
             // buffer whose state gfx does not itself track, so each later use promotes afresh.
-            copied_into(v, r, dst, d);
+            copied_back(v, r, dst, d, back);
 
             done += k;
             n -= k;
@@ -6292,8 +6319,10 @@ unsafe extern "system" fn list_copy_texture_region(this: *mut c_void, dst: *cons
             return;
         }
         let (v, r) = pc::<List>(this);
+        let (dg, dr) = (*(dst as *const *mut c_void), d.pResource.as_ref().map_or(std::ptr::null_mut(), |p| p.as_raw()));
+        let back = copying_into(v, r, dg, dr);
         (v.CopyTextureRegion)(r, &d, x, y, z, &s, bx);
-        copied_into(v, r, *(dst as *const *mut c_void), d.pResource.as_ref().map_or(std::ptr::null_mut(), |p| p.as_raw()));
+        copied_back(v, r, dg, dr, back);
     }
 }
 unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void, src: *mut c_void) {
@@ -6308,8 +6337,9 @@ unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void
             return;
         }
         let (v, r) = pc::<List>(this);
+        let back = copying_into(v, r, dst, real_of(dst));
         (v.CopyResource)(r, real_of(dst), real_of(src));
-        copied_into(v, r, dst, real_of(dst));
+        copied_back(v, r, dst, real_of(dst), back);
     }
 }
 // exe: X-699 (list slot 19, +0x98)

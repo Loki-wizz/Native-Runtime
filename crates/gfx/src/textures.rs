@@ -158,8 +158,9 @@ pub(crate) unsafe extern "system" fn list_copy_resource_86(this: *mut c_void, ds
     }
     unsafe {
         let (v, r) = pc::<List>(this);
+        let back = crate::copying_into(v, r, dst, real_of(dst));
         (v.CopyResource)(r, real_of(dst), real_of(src));
-        crate::copied_into(v, r, dst, real_of(dst));
+        crate::copied_back(v, r, dst, real_of(dst), back);
     }
 }
 
