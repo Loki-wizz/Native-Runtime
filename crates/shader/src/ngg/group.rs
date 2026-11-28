@@ -32,7 +32,9 @@ pub enum Op {
     /// the tests (and sides) that lead to the read, one list per copy of it; with `ballot`
     /// (a first-lane read whose exec is not known at lift time) the threads on a path that are
     /// active also publish their bit, and the first one set is the lane read.
-    Read { at: usize, src: u32, paths: Vec<Vec<(Test, bool)>>, ballot: bool },
+    /// `occ`: which copy of the read this is, when copies stand at different points (each has
+    /// its own ballot).
+    Read { at: usize, src: u32, paths: Vec<Vec<(Test, bool)>>, ballot: bool, occ: usize },
     /// After instruction `at`: publish this thread's bit of `reg` (its copy `t{at}_{reg}`).
     Vote { at: usize, reg: u32 },
 }
@@ -41,6 +43,11 @@ pub enum Op {
 pub enum Point {
     Barrier,
     Sync(Vec<Op>),
+    /// A group loop opens (`group_loops`): `run` is its flag (this thread still iterates);
+    /// `ops` the votes and balloted reads inside, cleared each iteration.
+    LoopStart { run: usize, ops: Vec<Op> },
+    /// A group loop's iteration ends: it goes on while any thread of the group still runs.
+    LoopEnd { run: usize },
 }
 
 /// The program cut at its group-level points: (segment, the point after it).
@@ -63,6 +70,128 @@ fn lane_read(i: &Inst) -> Option<u32> {
 /// (`t{at}_{FLAG}` in the lifter), and a `Code` entry whose index is `at` (past the program's
 /// last instruction) sets it.
 pub const FLAG: u32 = 4096;
+
+/// A `Code` entry `f | CLEAR` (past the program) sets flag `f` false.
+pub const CLEAR: usize = 1 << 40;
+/// The first `Code` entry of a group loop's body: `run | LOOP` names the loop by its flag.
+pub const LOOP: usize = 1 << 41;
+
+/// A loop holding group-level points runs for the whole group: every thread takes each
+/// iteration's points; one that has left runs them with nothing to do. Its jumps become flags
+/// (on the console each thread leaves at the same jumps; only the waiting is new):
+/// `loop { b }` becomes `run = true; loop { mark; stop = false; if (run) { b'; if (!stop)
+/// run = false; } }` (the group's end test at the loop's end, `Point::LoopEnd`), where in `b'`
+/// a continue sets `stop`, a break sets `stop` and clears `run`, a jump further out also sets
+/// its exit flag, and what follows a jump runs under `if (!stop)`. After the loop each exit
+/// flag takes its jump. Bottom-up, so inner group loops are flags before the outer one is.
+fn group_loops(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>, next: &mut usize) -> Result<Vec<Node>, String> {
+    use crate::structure::{Act, Cond};
+    let flag = |f: usize| Test::Lane(Cond { reg: FLAG, at: f });
+    let mut out = Vec::new();
+    for x in ns {
+        match x {
+            Node::Loop(b) => {
+                let b = group_loops(b, code, votes, next)?;
+                if !has_point(&b, code, votes) {
+                    out.push(Node::Loop(b));
+                    continue;
+                }
+                if points(&b, code, &BTreeSet::new()).contains("barrier") {
+                    return Err("a console barrier inside a loop".into());
+                }
+                let (run, stop) = (*next, *next + 1);
+                *next += 2;
+                let mut ex: Vec<(bool, u32, usize)> = Vec::new();
+                let mut body = exits(&b, 0, run, stop, &mut ex, next)?;
+                body.push(Node::If { test: flag(stop), then: Vec::new(), els: vec![Node::Code(vec![(run | CLEAR, Act::On)])] });
+                let mut pre: Vec<(usize, Act)> = ex.iter().map(|e| (e.2 | CLEAR, Act::On)).collect();
+                pre.push((run, Act::On));
+                out.push(Node::Code(pre));
+                out.push(Node::Loop(vec![Node::Code(vec![(run | LOOP, Act::On), (stop | CLEAR, Act::On)]), Node::If { test: flag(run), then: body, els: Vec::new() }]));
+                for (cont, n, f) in ex {
+                    out.push(Node::If { test: flag(f), then: vec![if cont { Node::Continue(n) } else { Node::Break(n) }], els: Vec::new() });
+                }
+            }
+            Node::If { test, then, els } => out.push(Node::If { test: *test, then: group_loops(then, code, votes, next)?, els: group_loops(els, code, votes, next)? }),
+            Node::Block(b) => out.push(Node::Block(group_loops(b, code, votes, next)?)),
+            o => out.push(o.clone()),
+        }
+    }
+    Ok(out)
+}
+
+/// A group loop's body with its jumps as flags (`group_loops`). `ex`: the exit flags, by jump
+/// (continue?, depth past the loop). `d`: the frames (blocks, loops) inside the group loop the
+/// list is in; a jump to the group loop or past it from there sets its flags and leaves those
+/// frames (`Break(d - 1)`), and at the body's own level what follows runs under `if (!stop)`.
+fn exits(ns: &[Node], d: u32, run: usize, stop: usize, ex: &mut Vec<(bool, u32, usize)>, next: &mut usize) -> Result<Vec<Node>, String> {
+    use crate::structure::{Act, Cond};
+    let guard = Test::Lane(Cond { reg: FLAG, at: stop });
+    let mut out = Vec::new();
+    for (i, x) in ns.iter().enumerate() {
+        match x {
+            Node::Break(n) | Node::Continue(n) if *n >= d => {
+                let (cont, n) = (matches!(x, Node::Continue(_)), n - d);
+                let mut c = vec![(stop, Act::On)];
+                if !(cont && n == 0) {
+                    c.push((run | CLEAR, Act::On));
+                }
+                if n > 0 {
+                    let f = match ex.iter().find(|e| e.0 == cont && e.1 == n - 1) {
+                        Some(e) => e.2,
+                        None => {
+                            *next += 1;
+                            ex.push((cont, n - 1, *next - 1));
+                            *next - 1
+                        }
+                    };
+                    c.push((f, Act::On));
+                }
+                out.push(Node::Code(c));
+                if d > 0 {
+                    out.push(Node::Break(d - 1));
+                }
+                return Ok(out);
+            }
+            Node::Break(_) | Node::Continue(_) => {
+                out.push(x.clone());
+                return Ok(out);
+            }
+            Node::End => return Err("an end inside a group loop".into()),
+            Node::If { test, then, els } if escapes(then, d) || escapes(els, d) => {
+                out.push(Node::If { test: *test, then: exits(then, d, run, stop, ex, next)?, els: exits(els, d, run, stop, ex, next)? });
+                let rest = exits(&ns[i + 1..], d, run, stop, ex, next)?;
+                if d > 0 {
+                    out.extend(rest);
+                } else if !rest.is_empty() {
+                    out.push(Node::If { test: guard, then: Vec::new(), els: rest });
+                }
+                return Ok(out);
+            }
+            Node::Block(b) | Node::Loop(b) if escapes(b, d + 1) => {
+                let b = exits(b, d + 1, run, stop, ex, next)?;
+                out.push(if matches!(x, Node::Loop(_)) { Node::Loop(b) } else { Node::Block(b) });
+                let rest = exits(&ns[i + 1..], d, run, stop, ex, next)?;
+                if d > 0 {
+                    out.extend(rest);
+                } else if !rest.is_empty() {
+                    out.push(Node::If { test: guard, then: Vec::new(), els: rest });
+                }
+                return Ok(out);
+            }
+            o => out.push(o.clone()),
+        }
+    }
+    Ok(out)
+}
+
+/// A group loop's flag, from the marker heading its body.
+fn group_mark(b: &[Node]) -> Option<usize> {
+    match b.first() {
+        Some(Node::Code(v)) => v.first().filter(|e| e.0 & LOOP != 0).map(|e| e.0 & !LOOP),
+        _ => None,
+    }
+}
 
 /// Drop jumps that change nothing (a break or end in tail position of what it leaves), then
 /// flatten blocks no jump leaves. `base`: the program's instruction count (flags are numbered
@@ -272,6 +401,35 @@ fn has_point(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>) -> bool
     })
 }
 
+/// The kinds of group-level point in a node list (for refusals).
+fn points(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for n in ns {
+        match n {
+            Node::Code(v) => {
+                for &(k, _) in v {
+                    let Some(i) = code.get(k) else { continue };
+                    if name(i) == "s_barrier" {
+                        out.insert("barrier".to_string());
+                    } else if lane_read(i).is_some() {
+                        out.insert(name(i).to_string());
+                    }
+                    for &(_, r) in votes.iter().filter(|x| x.0 == k) {
+                        out.insert(format!("vote on {r} after {}", name(i)));
+                    }
+                }
+            }
+            Node::If { then, els, .. } => {
+                out.extend(points(then, code, votes));
+                out.extend(points(els, code, votes));
+            }
+            Node::Block(b) | Node::Loop(b) => out.extend(points(b, code, votes)),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// A group-level point inside a loop, at any depth.
 fn in_loop(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>) -> bool {
     ns.iter().any(|n| match n {
@@ -318,7 +476,7 @@ fn split(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>, path: &[(Te
                         }
                         push(&mut segs, Node::Code(std::mem::take(&mut run)));
                         let ballot = name(i) == "v_readfirstlane_b32" && exec_at(code, k).is_none();
-                        close(&mut segs, Point::Sync(vec![Op::Read { at: k, src: src - 256, paths: vec![path.to_vec()], ballot }]));
+                        close(&mut segs, Point::Sync(vec![Op::Read { at: k, src: src - 256, paths: vec![path.to_vec()], ballot, occ: 0 }]));
                     }
                     run.push((k, act));
                     for &(a, reg) in votes.iter().filter(|v| v.0 == k) {
@@ -358,9 +516,43 @@ fn split(ns: &[Node], code: &[Inst], votes: &BTreeSet<(usize, u32)>, path: &[(Te
                     }
                 }
             }
+            Node::Loop(b) if group_mark(b).is_some() => {
+                let run = group_mark(b).unwrap();
+                let mut body = b.clone();
+                if let Node::Code(v) = &mut body[0] {
+                    v.remove(0);
+                }
+                let inner = split(&body, code, votes, path)?;
+                let mut ops = Vec::new();
+                for (_, p) in &inner {
+                    match p {
+                        Some(Point::Barrier) => return Err("a console barrier inside a group loop".into()),
+                        Some(Point::Sync(o)) | Some(Point::LoopStart { ops: o, .. }) => {
+                            for o in o {
+                                if matches!(o, Op::Vote { .. } | Op::Read { ballot: true, .. }) && !ops.contains(o) {
+                                    ops.push(o.clone());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                close(&mut segs, Point::LoopStart { run, ops });
+                let n = inner.len();
+                for (k, (seg, p)) in inner.into_iter().enumerate() {
+                    for x in seg {
+                        push(&mut segs, x);
+                    }
+                    if k + 1 < n {
+                        close(&mut segs, p.unwrap());
+                    }
+                }
+                close(&mut segs, Point::LoopEnd { run });
+            }
             Node::Block(b) | Node::Loop(b) => {
                 if has_point(b, code, votes) {
-                    return Err(format!("a group-level point inside a {}", if in_loop(std::slice::from_ref(x), code, votes) { "loop" } else { "block left by a jump" }));
+                    let what = if in_loop(std::slice::from_ref(x), code, votes) { "loop" } else { "block left by a jump" };
+                    return Err(format!("a group-level point inside a {what} ({})", points(b, code, votes).into_iter().collect::<Vec<_>>().join(", ")));
                 }
                 push(&mut segs, x.clone());
             }
@@ -391,7 +583,7 @@ fn merge_op(ops: &mut Vec<Op>, o: Op) {
 
 fn join(a: Segments, b: Segments) -> Result<Vec<(Vec<Node>, Vec<Node>, Option<Point>)>, String> {
     // Group each arm by console barriers: intervals of (segment, sync after it).
-    fn intervals(s: Segments) -> Vec<Vec<(Vec<Node>, Option<Vec<Op>>)>> {
+    fn intervals(s: Segments) -> Vec<Vec<(Vec<Node>, Option<Point>)>> {
         let mut out = vec![Vec::new()];
         for (seg, p) in s {
             match p {
@@ -399,8 +591,7 @@ fn join(a: Segments, b: Segments) -> Result<Vec<(Vec<Node>, Vec<Node>, Option<Po
                     out.last_mut().unwrap().push((seg, None));
                     out.push(Vec::new());
                 }
-                Some(Point::Sync(o)) => out.last_mut().unwrap().push((seg, Some(o))),
-                None => out.last_mut().unwrap().push((seg, None)),
+                p => out.last_mut().unwrap().push((seg, p)),
             }
         }
         out
@@ -412,27 +603,61 @@ fn join(a: Segments, b: Segments) -> Result<Vec<(Vec<Node>, Vec<Node>, Option<Po
     let mut out = Vec::new();
     let n = ia.len();
     // The reads a sync publishes, by instruction.
-    fn reads(o: &Option<Vec<Op>>) -> BTreeSet<usize> {
-        o.iter().flatten().filter_map(|x| if let Op::Read { at, .. } = x { Some(*at) } else { None }).collect()
+    fn reads(o: &Option<Point>) -> BTreeSet<usize> {
+        match o {
+            Some(Point::Sync(o)) => o.iter().filter_map(|x| if let Op::Read { at, .. } = x { Some(*at) } else { None }).collect(),
+            _ => BTreeSet::new(),
+        }
+    }
+    type Queue = std::collections::VecDeque<(Vec<Node>, Option<Point>)>;
+    // A group loop in one arm runs whole while the other arm waits (each thread is idle in the
+    // loop of the arm it did not take).
+    fn take_loop(x: &mut Queue, a_side: bool, out: &mut Vec<(Vec<Node>, Vec<Node>, Option<Point>)>) {
+        let mut depth = 0;
+        loop {
+            let (s, p) = x.pop_front().unwrap();
+            match p {
+                Some(Point::LoopStart { .. }) => depth += 1,
+                Some(Point::LoopEnd { .. }) => depth -= 1,
+                _ => {}
+            }
+            out.push(if a_side { (s, Vec::new(), p) } else { (Vec::new(), s, p) });
+            if depth == 0 {
+                return;
+            }
+        }
     }
     for (j, (xa, xb)) in ia.into_iter().zip(ib).enumerate() {
         // Each arm's syncs in order; a lane read's two copies (one per arm) must meet at one
         // sync, so an arm whose next sync holds a read the other arm reaches later waits (an
         // empty segment) while the other goes on.
-        let (mut xa, mut xb) = (std::collections::VecDeque::from(xa), std::collections::VecDeque::from(xb));
+        let (mut xa, mut xb) = (Queue::from(xa), Queue::from(xb));
         loop {
             let (more_a, more_b) = (xa.len() > 1, xb.len() > 1);
             if !more_a && !more_b {
                 break;
             }
-            let later = |x: &std::collections::VecDeque<(Vec<Node>, Option<Vec<Op>>)>, r: &BTreeSet<usize>| x.iter().skip(1).any(|e| !reads(&e.1).is_disjoint(r));
+            let starts = |x: &Queue| matches!(x.front(), Some((_, Some(Point::LoopStart { .. }))));
+            if more_a && starts(&xa) {
+                take_loop(&mut xa, true, &mut out);
+                continue;
+            }
+            if more_b && starts(&xb) {
+                take_loop(&mut xb, false, &mut out);
+                continue;
+            }
+            let later = |x: &Queue, r: &BTreeSet<usize>| x.iter().skip(1).any(|e| !reads(&e.1).is_disjoint(r));
             let (ra, rb) = (xa.front().map(|e| reads(&e.1)).unwrap_or_default(), xb.front().map(|e| reads(&e.1)).unwrap_or_default());
             let wait_a = !more_a || more_b && !ra.is_empty() && ra.is_disjoint(&rb) && later(&xb, &ra);
             let wait_b = !more_b || more_a && !rb.is_empty() && ra.is_disjoint(&rb) && later(&xa, &rb) && !wait_a;
             let (sa, pa) = if wait_a { Default::default() } else { xa.pop_front().unwrap() };
             let (sb, pb) = if wait_b { Default::default() } else { xb.pop_front().unwrap() };
-            let mut ops = pa.unwrap_or_default();
-            for o in pb.unwrap_or_default() {
+            let ops_of = |p: Option<Point>| match p {
+                Some(Point::Sync(o)) => o,
+                _ => Vec::new(),
+            };
+            let mut ops = ops_of(pa);
+            for o in ops_of(pb) {
                 merge_op(&mut ops, o);
             }
             out.push((sa, sb, Some(Point::Sync(ops))));
@@ -458,20 +683,42 @@ pub fn cut(code: &[Inst], body: &[Node]) -> Result<Segments, String> {
 
 /// `cut`, with the structurer's lane-scc instructions (`scc_votes`).
 pub fn cut_with(code: &[Inst], body: &[Node], lane_scc: &BTreeSet<usize>) -> Result<Segments, String> {
-    let b = simplify(&branch_copies(code, &known_waves(code, body)), code.len());
+    let b = branch_copies(code, &known_waves(code, body));
     let mut votes = wave_tests(&b);
     votes.extend(scc_votes(code, lane_scc).into_iter().map(|k| (k, 253)));
-    let segs = split(&b, code, &votes, &[])?;
-    // Copies of one lane read padded to different syncs would publish twice: refused.
-    let mut seen = BTreeSet::new();
-    for (_, p) in &segs {
+    let b = simplify(&group_loops(&b, code, &votes, &mut (code.len() + (1 << 20)))?, code.len());
+    let mut segs = split(&b, code, &votes, &[])?;
+    // Copies of one lane read at different points (an if's arms, a loop copied into both):
+    // each publishes the source again (its readers take it right after) and has its own
+    // ballot, so the other copy's bits are not in it.
+    let mut seen: std::collections::BTreeMap<usize, usize> = Default::default();
+    for (_, p) in segs.iter_mut() {
         if let Some(Point::Sync(ops)) = p {
             for o in ops {
-                if let Op::Read { at, .. } = o {
-                    if !seen.insert(*at) {
-                        return Err("copies of one lane read at different sync points".into());
-                    }
+                if let Op::Read { at, occ, .. } = o {
+                    let n = seen.entry(*at).or_default();
+                    *occ = *n;
+                    *n += 1;
                 }
+            }
+        }
+    }
+    // A group loop clears the votes and ballots inside it each iteration.
+    for k in 0..segs.len() {
+        if let Some(Point::LoopStart { .. }) = segs[k].1 {
+            let mut ops = Vec::new();
+            let mut depth = 0;
+            for (_, p) in &segs[k + 1..] {
+                match p {
+                    Some(Point::LoopStart { .. }) => depth += 1,
+                    Some(Point::LoopEnd { .. }) if depth == 0 => break,
+                    Some(Point::LoopEnd { .. }) => depth -= 1,
+                    Some(Point::Sync(o)) => ops.extend(o.iter().filter(|o| matches!(o, Op::Vote { .. } | Op::Read { ballot: true, .. })).cloned()),
+                    _ => {}
+                }
+            }
+            if let Some(Point::LoopStart { ops: o, .. }) = &mut segs[k].1 {
+                *o = ops;
             }
         }
     }
@@ -824,10 +1071,10 @@ pub fn decls(segs: &Segments, threads: u32) -> String {
         if let Some(Point::Sync(ops)) = p {
             for o in ops {
                 let d = match o {
-                    Op::Read { at, ballot, .. } => {
+                    Op::Read { at, ballot, occ, .. } => {
                         let mut d = format!("groupshared uint ngg_x{at}[{threads}];\n");
                         if *ballot {
-                            d += &format!("groupshared uint ngg_b{at}[{}];\n", 2 * threads.div_ceil(64));
+                            d += &format!("groupshared uint ngg_b{at}_{occ}[{}];\n", 2 * threads.div_ceil(64));
                         }
                         d
                     }
@@ -837,6 +1084,9 @@ pub fn decls(segs: &Segments, threads: u32) -> String {
                     h += &d;
                 }
             }
+        }
+        if let Some(Point::LoopStart { run, .. }) = p {
+            h += &format!("groupshared uint ngg_l{run}[1];\n");
         }
     }
     h
@@ -868,10 +1118,13 @@ pub fn clear(segs: &Segments, gi: &str) -> String {
             for o in ops {
                 match o {
                     Op::Vote { at, reg } => h += &format!("    if ({gi} < 2u) ngg_w{at}_{reg}[{gi}] = 0u;\n"),
-                    Op::Read { at, ballot: true, .. } => h += &format!("    if ({gi} < 4u) ngg_b{at}[{gi}] = 0u;\n"),
+                    Op::Read { at, ballot: true, occ, .. } => h += &format!("    if ({gi} < 4u) ngg_b{at}_{occ}[{gi}] = 0u;\n"),
                     _ => {}
                 }
             }
+        }
+        if let Some(Point::LoopStart { run, .. }) = p {
+            h += &format!("    if ({gi} == 0u) ngg_l{run}[0] = 0u;\n");
         }
     }
     h
@@ -885,12 +1138,27 @@ pub fn point(p: &Point, gi: &str, act: &str, vreg: &mut dyn FnMut(u32) -> Option
     let bar = "    GroupMemoryBarrierWithGroupSync();\n";
     match p {
         Point::Barrier => bar.to_string(),
+        // Each iteration starts with its votes and ballots cleared (every thread is past the
+        // previous iteration's last barrier, so no reader is left); a vote's copy is false
+        // unless the thread ran its instruction in this iteration.
+        Point::LoopStart { ops, .. } => {
+            let mut h = String::from("    [loop] for (;;) {\n");
+            for o in ops {
+                match o {
+                    Op::Vote { at, reg } => h += &format!("    if ({gi} < 2u) ngg_w{at}_{reg}[{gi}] = 0u;\n    t{at}_{reg} = false;\n"),
+                    Op::Read { at, occ, .. } => h += &format!("    if ({gi} < 4u) ngg_b{at}_{occ}[{gi}] = 0u;\n"),
+                }
+            }
+            h
+        }
+        // Go on while any thread still runs; the word is zeroed after everyone read it.
+        Point::LoopEnd { run } => format!("{bar}    if (t{run}_{FLAG}) InterlockedOr(ngg_l{run}[0], 1u);\n{bar}    if (ngg_l{run}[0] == 0u) break;\n{bar}    if ({gi} == 0u) ngg_l{run}[0] = 0u;\n    }}\n"),
         Point::Sync(ops) => {
             let mut h = String::from(bar);
             let mut after = String::new();
             for o in ops {
                 match o {
-                    Op::Read { at, src, paths, ballot } => {
+                    Op::Read { at, src, paths, ballot, occ } => {
                         h += &format!("    ngg_x{at}[{gi}] = {};\n", vreg(*src).unwrap_or_else(|| "0u".into()));
                         if *ballot {
                             let on: Vec<String> = paths
@@ -900,9 +1168,9 @@ pub fn point(p: &Point, gi: &str, act: &str, vreg: &mut dyn FnMut(u32) -> Option
                                     if t.is_empty() { "true".to_string() } else { format!("({})", t.join(" && ")) }
                                 })
                                 .collect();
-                            h += &format!("    if ({act} && ({})) InterlockedOr(ngg_b{at}[(({gi} >> 6u) << 1u) | (({gi} >> 5u) & 1u)], 1u << ({gi} & 31u));\n", on.join(" || "));
+                            h += &format!("    if ({act} && ({})) InterlockedOr(ngg_b{at}_{occ}[(({gi} >> 6u) << 1u) | (({gi} >> 5u) & 1u)], 1u << ({gi} & 31u));\n", on.join(" || "));
                             // Guide 12.8 VOP1: the first lane set in exec, lane 0 when none is.
-                            after += &format!("    {{ uint lo_ = ngg_b{at}[({gi} >> 6u) << 1u], hi_ = ngg_b{at}[(({gi} >> 6u) << 1u) | 1u]; ngg_f{at} = lo_ != 0u ? firstbitlow(lo_) : (hi_ != 0u ? 32u + firstbitlow(hi_) : 0u); }}\n");
+                            after += &format!("    {{ uint lo_ = ngg_b{at}_{occ}[({gi} >> 6u) << 1u], hi_ = ngg_b{at}_{occ}[(({gi} >> 6u) << 1u) | 1u]; ngg_f{at} = lo_ != 0u ? firstbitlow(lo_) : (hi_ != 0u ? 32u + firstbitlow(hi_) : 0u); }}\n");
                         }
                     }
                     Op::Vote { at, reg } => h += &format!("    if (t{at}_{reg}) InterlockedOr(ngg_w{at}_{reg}[{gi} >> 6u], 1u);\n"),
@@ -1011,7 +1279,107 @@ mod tests {
         assert!(matches!(&s[0].1, Some(Point::Sync(o)) if matches!(&o[..], [Op::Read { at: 1, src: 5, .. }])));
         assert_eq!(repeated_uniform(&s), BTreeSet::from([2]));
         let looped = vec![Node::Loop(vec![on(&[0]), Node::Break(0)])];
-        assert!(cut(&c, &looped).unwrap_err().contains("loop"));
+        let r = cut(&c, &looped);
+        assert!(r.as_ref().is_err_and(|e| e.contains("loop")), "{r:?}");
+    }
+
+    /// A loop holding a lane read runs for the group: its point sits between the loop's start
+    /// and end, and its jumps are flags (a continue, and a break out of the enclosing block,
+    /// taken after the loop).
+    #[test]
+    fn a_loop_with_a_point_runs_for_the_group() {
+        let c = code(&["v_readfirstlane_b32", "s_cbranch_scc1", "s_cbranch_scc0", "v_mov_b32", "s_endpgm"]);
+        let body = vec![
+            Node::Block(vec![
+                Node::Loop(vec![
+                    on(&[0]),
+                    Node::If { test: Test::Uniform(1), then: vec![Node::Continue(0)], els: Vec::new() },
+                    Node::If { test: Test::Uniform(2), then: vec![Node::Break(1)], els: Vec::new() },
+                ]),
+                on(&[3]),
+            ]),
+            on(&[4]),
+        ];
+        let s = cut(&c, &body).unwrap();
+        let kinds: Vec<&str> = s.iter().filter_map(|x| x.1.as_ref()).map(|p| match p {
+            Point::LoopStart { .. } => "start",
+            Point::LoopEnd { .. } => "end",
+            Point::Sync(_) => "sync",
+            Point::Barrier => "barrier",
+        }).collect();
+        assert_eq!(kinds, ["start", "sync", "end"]);
+        // No jump is left anywhere; v_mov (after the loop, in the block the break leaves) runs
+        // under the exit flag.
+        assert!(s.iter().all(|x| !escapes(&x.0, 0)));
+        let last = &s.last().unwrap().0;
+        assert!(format!("{last:?}").contains("reg: 4096"), "{last:?}");
+    }
+
+    /// A group loop as the lifter emits it (the cut's points, its flags, a lane read and a
+    /// uniform test rendered by hand) compiles and validates as a mesh shader.
+    #[test]
+    fn a_group_loop_compiles_as_a_mesh_shader() {
+        use crate::ngg::emit::*;
+        let c = code(&["v_readfirstlane_b32", "s_cbranch_scc1", "s_endpgm"]);
+        let body = vec![Node::Loop(vec![on(&[0]), Node::If { test: Test::Uniform(1), then: vec![Node::Continue(0)], els: Vec::new() }]), on(&[2])];
+        let segs = cut(&c, &body).unwrap();
+        fn render(ns: &[Node], n: usize, out: &mut String) {
+            for x in ns {
+                match x {
+                    Node::Code(v) => {
+                        for &(k, _) in v {
+                            if k & LOOP != 0 {
+                            } else if k & CLEAR != 0 {
+                                *out += &format!("    t{}_{FLAG} = false;\n", k & !CLEAR);
+                            } else if k >= n {
+                                *out += &format!("    t{k}_{FLAG} = true;\n");
+                            } else if k == 0 {
+                                *out += &format!("    s0 = {}; it_ += 1u;\n", read_lane(0, "gi", "0u"));
+                            }
+                        }
+                    }
+                    Node::If { test, then, els } => {
+                        let t = match test {
+                            Test::Lane(c) => format!("t{}_{}", c.at, c.reg),
+                            _ => "(it_ < 3u + (s0 & 1u))".to_string(),
+                        };
+                        *out += &format!("    if ({t}) {{\n");
+                        render(then, n, out);
+                        *out += "    } else {\n";
+                        render(els, n, out);
+                        *out += "    }\n";
+                    }
+                    o => panic!("{o:?} left in a cut"),
+                }
+            }
+        }
+        let mut b = String::from("    uint s0 = 0u, it_ = 0u, v5 = gi;\n") + &locals(&segs);
+        for f in flags(&segs) {
+            b += &format!("    bool t{f}_{FLAG} = false;\n");
+        }
+        b += &clear(&segs, "gi");
+        b += "    GroupMemoryBarrierWithGroupSync();\n";
+        for (seg, p) in &segs {
+            render(seg, c.len(), &mut b);
+            if let Some(p) = p {
+                b += &point(p, "gi", "true", &mut |v| Some(format!("v{v}")), &mut |t| match t {
+                    Test::Lane(c) => format!("t{}_{}", c.at, c.reg),
+                    _ => "(it_ < 3u + (s0 & 1u))".to_string(),
+                });
+            }
+        }
+        let mut st = State::new(128, 128, 128, 2).unwrap();
+        b += "    if (gi < 64u) {\n";
+        b += &alloc(&mut st, "(1u | (3u << 12))").unwrap();
+        b += "    }\n    if (gi < 3u) {\n";
+        b += &export(&mut st, 12, 0xf, false, true, ["asuint(float(s0))".into(), "0u".into(), "0u".into(), "asuint(1.0f)".into()]).unwrap();
+        b += "    }\n";
+        let hlsl = format!("{}{}[numthreads(128, 1, 1)]\nvoid main(uint gi : SV_GroupIndex, {}) {{\n{}{}{}}}\n", decls(&segs, 128), header(&st), params(&st), prologue(&st, "gi"), b, epilogue(&st, "gi").unwrap());
+        assert!(hlsl.contains("[loop] for (;;)") && hlsl.contains("InterlockedOr(ngg_l"), "{hlsl}");
+        let dxc = crate::dxc::Dxc::new().expect("DXC (VICTORY_DXC)");
+        if let Err(e) = dxc.compile(&hlsl, "ms_6_6", &[]) {
+            panic!("{e}\n{hlsl}");
+        }
     }
 
     /// An exec a compare narrows is not known at lift time; a saved constant restored is.
