@@ -248,7 +248,8 @@ fn clobber(c: &mut Ctx, r: u32) -> Result<(), String> {
     c.sym.remove(&r);
     c.konst.remove(&r);
     c.masks.remove(&r);
-    if r > 0 {
+    // Lane H: in wave32 compute r is not the high half of a mask in r - 1.
+    if r > 0 && c.wave != 32 {
         c.masks.remove(&(r - 1));
     }
     Ok(())
@@ -349,7 +350,7 @@ impl Ctx {
                 if let Some(x) = self.sym.get(&code) {
                     return refuse(format!("s{code} holds {x:?}, used as a number"));
                 }
-                if self.masks.contains(&code) || code > 0 && self.masks.contains(&(code - 1)) {
+                if self.masks.contains(&code) || code > 0 && self.wave != 32 && self.masks.contains(&(code - 1)) {
                     // Lane H: the console wave's mask, asked of the group.
                     return compute::mask_value(self, code);
                 }
@@ -1123,6 +1124,15 @@ fn salu(c: &mut Ctx, i: &Inst) -> Result<(), String> {
                     let o = old(c)?;
                     (Some(format!("(scc != 0u ? {a} : {o})")), None)
                 }
+                // Lane H (guide 12.3 SOP1): one bit of D, at S0[4:0], set to 0 or 1; SCC kept.
+                "s_bitset0_b32" => {
+                    let o = old(c)?;
+                    (Some(format!("({o} & ~(1u << ({a} & 31u)))")), None)
+                }
+                "s_bitset1_b32" => {
+                    let o = old(c)?;
+                    (Some(format!("({o} | (1u << ({a} & 31u)))")), None)
+                }
                 _ => return refuse(format!("{name} not lifted yet")),
             }
         }
@@ -1894,6 +1904,9 @@ fn vopc(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     if parts.len() != 4 || !(parts[1] == "cmp" || cmpx && c.tree) {
         return refuse(format!("{name} not lifted yet"));
     }
+    // Lane H: the sources are read before the destination becomes a mask (it may be one of them).
+    let (a, b) = (c.src(s0, i.lit)?, c.src(s1, i.lit)?);
+    let (a, b) = if sd { (sdwa_sel(&a, i.f(50, 48), i.f(51, 51) == 1)?, sdwa_sel(&b, i.f(58, 56), i.f(59, 59) == 1)?) } else { (a, b) };
     let dst = if cmpx {
         "act_".to_string()
     } else if sd && i.f(47, 47) == 1 && i.f(46, 40) != 106 {
@@ -1911,8 +1924,6 @@ fn vopc(c: &mut Ctx, i: &Inst) -> Result<(), String> {
     if ty == "f16" && op == "class" && matches!(s0, 240..=248) {
         return refuse(format!("{name} with an inline float constant (f16 value)"));
     }
-    let (a, b) = (c.src(s0, i.lit)?, c.src(s1, i.lit)?);
-    let (a, b) = if sd { (sdwa_sel(&a, i.f(50, 48), i.f(51, 51) == 1)?, sdwa_sel(&b, i.f(58, 56), i.f(59, 59) == 1)?) } else { (a, b) };
     if (abs | neg) != 0 && ty != "f32" {
         return refuse(format!("{name} with modifiers"));
     }
@@ -1972,15 +1983,19 @@ fn set_mask(c: &mut Ctx, r: u32) -> Result<(), String> {
     }
     // The pair's high half too (wave64; in straight-line code the size may be unknown).
     clobber(c, r)?;
-    clobber(c, r + 1)?;
     c.written_s.remove(&r);
-    c.written_s.remove(&(r + 1));
+    // Lane H: a wave32 compute program's mask is one register; the next keeps its value.
+    if c.wave != 32 {
+        clobber(c, r + 1)?;
+        c.written_s.remove(&(r + 1));
+    }
     if c.masks.insert(r) {
         let decl = format!("    bool m{r} = false;");
         if !c.pre.contains(&decl) {
             writeln!(c.pre, "{decl}").unwrap();
         }
     }
+    compute::mask_written(c, r);
     Ok(())
 }
 
