@@ -1722,6 +1722,24 @@ pub fn emit(
                 }
             }
         }
+        // Lane H: and two console lanes per host lane, whatever `VICTORY_WAVE_TWO_PER_LANE` says
+        // (exact), on the program and its forms without skips: the only other outcome here is
+        // a wave size of 64, which a 32-lane card refuses (error 622: the pass does not run).
+        // Groups of several console waves reach this point (the forms above take one wave).
+        // (the program itself only where no level tried it already)
+        {
+            let deep = ir::without_skips(p, true);
+            let tries = [(level == 0).then_some(p), forms[1].1.as_ref().map(|f| &f.0), deep.as_ref()];
+            for (k, q) in tries.into_iter().enumerate() {
+                let Some(q) = q else { continue };
+                let again = two_per_lane_try(c, native, q);
+                report(["two lanes per host lane (last resort)", "two lanes per host lane (last resort), without skips", "two lanes per host lane (last resort), without skips, scalars followed"][k], &again);
+                if done(&again) {
+                    return again.map(|(shader, _)| shader);
+                }
+                lower::take_needs();
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
@@ -1791,7 +1809,17 @@ pub(super) fn two_per_lane_try(
             .collect();
         if more.is_empty() {
             let io = io::raise(p, native)?;
-            let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+            // (which descriptor a console wave reads does not depend on how its branches are
+            // lowered: where the wave-wide paths leave a join open, the console lanes' own paths
+            // say which edge the lanes that read it came by; a sampler built inside an `execz`
+            // skip, CS_AlphTransmissionPrefilterMip)
+            let res = match resource::track(p, &native.layout, native.stage, Some(&st)) {
+                Ok(res) => res,
+                Err(e) => structure::structure(p)
+                    .ok()
+                    .and_then(|own| resource::track(p, &native.layout, native.stage, Some(&own)).ok())
+                    .ok_or(e)?,
+            };
             if !res.waterfall.compares.is_empty() || !res.waterfall.reads.is_empty() {
                 return Err(ShaderError::Unsupported { offset: 0, what: "a waterfall loop with two console lanes per host lane" });
             }
@@ -1862,6 +1890,9 @@ fn widen(
         // a hard cap on its widening, refused by name, so a program it cannot take costs a
         // bounded amount of work.
         if lower::group_lanes_on() && (wide.len() + more.len() > GROUP_WIDE_CAP || p.blocks.len() > GROUP_BLOCK_CAP) {
+            if why {
+                eprintln!("WAVE64-GROUP over its cap: {} + {} branches wave-wide, {} blocks", wide.len(), more.len(), p.blocks.len());
+            }
             return Err(ShaderError::Unsupported { offset: 0, what: "the group form: more branches wave-wide than its cap" });
         }
         if why && lower::group_lanes_on() {
