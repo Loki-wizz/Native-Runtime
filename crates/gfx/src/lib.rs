@@ -4993,7 +4993,11 @@ fn submit(this: usize, game: &[usize]) {
             let names: Vec<String> = parts.iter().map(|p| object_name(p.list)).collect();
             host::log!("gfx: submit on {} (signal {}, done {}): lists {names:?}, waits {waits:?}", object_name(real_of(this)), q.signalled.load(Relaxed) + 1, fence.GetCompletedValue());
         }
+        let mut waited = Vec::new(); // lane I2 (diag): named on the idle before these lists
         for (f, value) in std::mem::take(&mut *q.waits.lock().unwrap()) {
+            if passes::times_on() {
+                waited.push(worldpasses::wait_label(f.as_raw(), value));
+            }
             let hr = (v.Wait)(r, f.as_raw(), value);
             if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&r) {
                 layouts::waited(q, &f, value);
@@ -5009,7 +5013,7 @@ fn submit(this: usize, game: &[usize]) {
         let upto = submits_upto();
         // Lane I2 (diag): these lists' pass records go with the value signalled below; done ones
         // are read first, before a list run again here can write over its last results.
-        passes::submitted(real_of(this), fence, q.signalled.load(Relaxed) + 1, game);
+        passes::submitted(real_of(this), fence, q.signalled.load(Relaxed) + 1, game, waited);
         let run = EXECUTED.fetch_add(1, Relaxed) < upto;
         if !run && first(&EXECUTED_NOT, 8) {
             host::log!("gfx: a submission's lists left out (VICTORY_SUBMITS_UPTO={upto})");
@@ -5155,6 +5159,7 @@ unsafe extern "system" fn queue_signal(this: *mut c_void, fence: *mut c_void, va
             host::log!("gfx: the game signals a fence with all ones on a queue (callers {})", host::callers(6));
         }
         views::signalled(fence, value);
+        worldpasses::signalled(real_of(fence), r); // lane I2 (diag)
         let hr = (v.Signal)(r, real_of(fence), value);
         if hr.is_err() {
             host::log!("gfx: a queue signal failed {hr:?}");
