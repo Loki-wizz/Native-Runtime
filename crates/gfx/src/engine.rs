@@ -1456,7 +1456,37 @@ fn zero_va() -> u64 {
 
 static HOLES: host::Counter = host::Counter::new("gfx: engine draws whose programs read a table entry with no view of its own (given a null view)");
 pub(crate) static NULLS_ZERO_RECORD: host::Counter = host::Counter::new("gfx: null views given at entries whose game record is zero (the console reads a null descriptor there too)");
-pub(crate) static NULLS_GAME_RECORD: host::Counter = host::Counter::new("gfx: null views given at entries whose game record holds bytes gfx never saw made (the game wrote it itself, or another slot's)");
+pub(crate) static NULLS_READS_ZERO: host::Counter = host::Counter::new("gfx: null views given at entries whose game record is not zero but reads as a null descriptor on the console (a buffer of 0 records, or only its first dword set: the game's free-list link)");
+pub(crate) static NULLS_GAME_RECORD: host::Counter = host::Counter::new("gfx: null views given at entries whose game record is a console descriptor gfx never saw made (decoded in the log: a lost view)");
+
+/// What the console reads through a game record gfx made no view for (`fill_holes`), by the
+/// GFX10 descriptor rules (RDNA 2 ISA): 0 a zero record; 1 a record that reads as null there
+/// too; 2 a descriptor that reads memory. A buffer descriptor's dword 2 is its record count: 0
+/// puts every access out of range (0). An image descriptor needs its format and size (dword 1
+/// up): a record with only dword 0 set (all 10 non-zero records among run 32's 32 logged fills:
+/// 0x1f40, 0xe60c, 0x10f1f..., in shape the game's free-list links of X-548) has format 0 and
+/// type 0, and reads 0 as either kind.
+pub(crate) fn console_record(rec: [u64; 4], buffer: bool) -> u8 {
+    let d = |i: usize| (rec[i / 2] >> (32 * (i % 2))) as u32;
+    if rec == [0; 4] {
+        0
+    } else if (1..8).all(|i| d(i) == 0) || (buffer && d(2) == 0) {
+        1
+    } else {
+        2
+    }
+}
+
+/// A console descriptor's fields for the log (`console_record` 2): a buffer's base, stride,
+/// record count and dword 3; an image's base (256-byte units), format, width, height and type.
+fn decoded(rec: [u64; 4], buffer: bool) -> String {
+    let d = |i: usize| (rec[i / 2] >> (32 * (i % 2))) as u32;
+    if buffer {
+        format!("buffer base {:#x} stride {} records {} dword3 {:#x}", d(0) as u64 | (d(1) as u64 & 0xffff) << 32, d(1) >> 16 & 0x3fff, d(2), d(3))
+    } else {
+        format!("image base {:#x} format {} width {} height {} type {}", (d(0) as u64 | (d(1) as u64 & 0xff) << 32) << 8, d(1) >> 20 & 0x1ff, (d(1) >> 30 | (d(2) & 0xfff) << 2) + 1, (d(2) >> 14 & 0x3fff) + 1, d(3) >> 28)
+    }
+}
 
 /// Every table entry the stages' bind files say their programs read (`view` lines and `table`
 /// counts) holds a view of its own; one that does not (never written, or its host slot since
@@ -1477,10 +1507,13 @@ fn fill_holes(st: &ListState, layout: &Layout) {
                 // a record gfx never saw made (the game wrote it itself) or another slot's.
                 // SAFETY: a slot of the view table (holds_own answered), the game's own memory.
                 let rec: [u64; 4] = unsafe { std::ptr::read_unaligned(game as *const [u64; 4]) };
-                if rec == [0; 4] {
-                    NULLS_ZERO_RECORD.hit();
-                } else {
-                    NULLS_GAME_RECORD.hit();
+                let buffer = dim <= 1;
+                let kind = console_record(rec, buffer);
+                [&NULLS_ZERO_RECORD, &NULLS_READS_ZERO, &NULLS_GAME_RECORD][kind as usize].hit();
+                // A lost view: what the console's descriptor names (the first 32).
+                static LOST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if kind == 2 && LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                    host::log!("gfx: a console descriptor gfx never saw made at table {param} entry {i} of program {}: {} (record {rec:x?})", b.key, decoded(rec, buffer));
                 }
                 // Which programs and entries (the next run names the passes): the first 32.
                 static NAMED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

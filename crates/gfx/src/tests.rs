@@ -2495,13 +2495,23 @@ fn world(timing: bool) {
     st9.table(2, t9 as u64);
     let holes = [0usize, 1, 7000, 7001].map(|e| t9 + e * 32);
     assert!(holes.iter().all(|&g| views::holds_own(g) == Some(false)), "the entries start never written");
-    // What the console reads at a hole: the game's own record there. Entry 7001's holds bytes the
-    // game wrote itself (no call made a view there); the others are zero (a null descriptor).
+    // What the console reads at a hole: the game's own record there. Entry 7001's holds an image
+    // descriptor the game wrote itself (no call made a view there); entry 7000's only a first
+    // dword (the game's free-list link, run 32): a null descriptor on the console, as the zeros.
     unsafe { std::ptr::write_unaligned(holes[3] as *mut [u64; 4], [0x1234_5600, 0x2403c, 0, 0]) };
-    let (zero0, game0) = (engine::NULLS_ZERO_RECORD.get(), engine::NULLS_GAME_RECORD.get());
+    unsafe { std::ptr::write_unaligned(holes[2] as *mut [u64; 4], [0x1f40, 0, 0, 0]) };
+    let counts = || [engine::NULLS_ZERO_RECORD.get(), engine::NULLS_READS_ZERO.get(), engine::NULLS_GAME_RECORD.get()];
+    let c0 = counts();
     let filled = views::NULLS_FILLED.get();
     let a9 = engine::before_draw(&mut st9, &rs9, &l9);
-    assert_eq!((engine::NULLS_ZERO_RECORD.get() - zero0, engine::NULLS_GAME_RECORD.get() - game0), (3, 1), "three zero records, one the game wrote");
+    let c1 = counts();
+    assert_eq!([c1[0] - c0[0], c1[1] - c0[1], c1[2] - c0[2]], [2, 1, 1], "two zero records, a free-list link, one descriptor the game wrote");
+    // The console's rules: a buffer of 0 records reads 0 whatever its base; an image with a
+    // format and size does not.
+    assert_eq!(engine::console_record([0x1234_5600, 0, 0, 0], true), 1);
+    assert_eq!(engine::console_record([0x1234_5600 | 0x10 << 32, 0x2403c, 0, 0], true), 2, "a buffer of 0x2403c records");
+    assert_eq!(engine::console_record([0x1234_5600 | 0x10 << 32, 0x0, 0, 0], true), 1, "a buffer of 0 records");
+    assert_eq!(engine::console_record([0x1234_5600 | 0x10 << 32, 0x0, 0, 0], false), 2, "an image with dword 1 set");
     assert!(a9.slots.is_some_and(|s| s.1 != 0) && a9.remainders.is_some_and(|s| s.1 != 0) && a9.rt.is_some_and(|s| s.1 != 0), "t255, t244, t249 bound");
     assert!(a9.memory.is_some_and(|m| m.1 != 0 && m.3 != 0), "title memory's directory and faults bound");
     assert!(a9.views.iter().all(|v| v.4 != 0), "every game root view bound");
