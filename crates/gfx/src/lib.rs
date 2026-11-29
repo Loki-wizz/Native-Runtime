@@ -34,6 +34,7 @@ mod places;
 mod writewatch;
 mod present;
 mod output; // lane I1 r3l: VICTORY_OUTPUT
+mod pix; // diag: VICTORY_PIX_CAPTURE
 mod card;
 mod engine;
 mod later;
@@ -520,6 +521,8 @@ pub(crate) fn debug_first() {
 }
 
 fn make_device() -> windows::core::Result<ID3D12Device> {
+    // PIX's capturer must be in the process before the first Direct3D 12 call (debug_first's).
+    pix::before_device();
     let _ = host::STALL_HOOK.set(stall_report);
     #[cfg(test)]
     removal_on_panic();
