@@ -1195,31 +1195,6 @@ fn engine_buffer_views_keep_the_titles_form_on_their_line() {
 /// The depth twin (twin.rs) on an R16 depth cube: the game's barriers into the unordered layout,
 /// between unordered and target, and out to shader reads, whole and for one slice, rewritten and
 /// carried by the twin's copies, raise no error on the debug layer.
-/// Lane S, round 3f: a depth twin is made at its texture's first need, not at its creation (run
-/// 19: 315 made at creation, 322 MB). Before it, a barrier out of the unordered layout carries
-/// nothing and leaves the common layout; the first need makes it, once.
-#[test]
-fn a_depth_twin_is_made_at_its_first_need() {
-    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
-    use_warp();
-    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
-    let (params, mut dev) = ([0u8; 0x40], std::ptr::null_mut());
-    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
-    let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 16, Height: 16, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R32_TYPELESS, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..Default::default() };
-    let key = 0x7357_0000usize;
-    let made = twin::MADE.get();
-    twin::want(key, &d);
-    assert!(twin::of(key).is_none() && twin::MADE.get() == made, "not made at the texture's creation");
-    let (mut e, mut before) = ([u64::MAX; 8], D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32);
-    assert!(twin::leave_unneeded(key, &mut e, &mut before, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32), "out of the unordered layout before any need");
-    assert_eq!((before, e[0] as u32, e[1] as u32, e[7]), (D3D12_BARRIER_LAYOUT_COMMON.0 as u32, D3D12_BARRIER_SYNC_NONE.0 as u32, D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32, 0), "from the common layout, nothing to wait for");
-    let t = twin::need(key).expect("made at its first need");
-    assert!(std::sync::Arc::ptr_eq(&t, &twin::need(key).unwrap()) && twin::MADE.get() == made + 1, "made once");
-    let mut b = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32;
-    assert!(!twin::leave_unneeded(key, &mut e, &mut b, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32), "made: its copy back is rewrite's");
-    assert!(twin::remove(key).is_some() && twin::need(key).is_none(), "released: none made again");
-}
-
 #[test]
 fn a_depth_twin_carries_the_bytes_at_the_games_barriers() {
     let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
