@@ -3054,7 +3054,7 @@ fn layout_of_state(s: i32) -> D3D12_BARRIER_LAYOUT {
         D3D12_RESOURCE_STATE_GENERIC_READ => D3D12_BARRIER_LAYOUT_GENERIC_READ,
         D3D12_RESOURCE_STATE_COMMON => D3D12_BARRIER_LAYOUT_COMMON,
         _ if s.0 & !(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0) == 0 => D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
-        // Off (`VICTORY_LAYOUTS` not 1): as before the layout model.
+        // Off (`VICTORY_LAYOUTS=0`): as before the layout model.
         _ if !layouts::on() => D3D12_BARRIER_LAYOUT_COMMON,
         // Combined read states (Enhanced Barriers spec, "Equivalent D3D12_BARRIER_LAYOUT for each
         // D3D12_RESOURCE_STATES bit"): with the depth read, the depth-read layout (it allows
@@ -7138,10 +7138,10 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 // LayoutBefore and LayoutAfter: word 2's halves. 31 on either side is the same
                 // substitution (`layout31`), so the game's "into 31" and its later "out of 31"
                 // name one real layout by construction. The layouts the layer holds are
-                // `layouts`' (fed below, after every rewrite here). Off (`VICTORY_LAYOUTS` not
-                // 1): the whole texture's "after" is recorded (in recording order, which the
-                // card's order may differ from: so it is not used to translate, only checked and
-                // read by the present).
+                // `layouts`' (fed below, after every rewrite here). Off (`VICTORY_LAYOUTS=0`):
+                // the whole texture's "after" is kept per list and given to the texture at the
+                // list's submission (`whole_layouts`, `submitted_layouts`), read by the present,
+                // the read-backs and the out-of-31 check.
                 let (gb, ga) = (e[2] as u32, (e[2] >> 32) as u32);
                 let (mut before, mut after) = (console_layout(gb), console_layout(ga));
                 // The same depth textures: a barrier into or out of the unordered or target layout
