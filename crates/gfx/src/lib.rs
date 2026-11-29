@@ -57,6 +57,7 @@ mod writers;
 mod subchain;
 pub use writers::last_write;
 mod watch; // lane I2 (diag)
+mod worldpasses; // lane I2 (diag)
 pub use roots::CONSTANT_SPACE;
 pub use views::{copy_descriptor, host_slot_of, set_view_ring, FACT_WORDS, REMAINDER_SPACE};
 #[cfg(test)]
@@ -986,8 +987,16 @@ struct Held {
     then: Option<Box<dyn FnOnce() + Send>>,
 }
 
+/// Deferred releases let go, and card marks passed: set beside `HELD` and the marks made, they
+/// show whether held memory comes back (a list made or reset and never submitted holds every
+/// release and mark made while it is open).
+pub static RELEASED: host::Counter = host::Counter::new("gfx: resources released at a fence (of those held for release)");
+pub static MARKS_MADE: host::Counter = host::Counter::new("gfx: card marks made (stream's tile and window runs wait for them)");
+pub static MARKS_PASSED: host::Counter = host::Counter::new("gfx: card marks passed (every list and queue before them has run)");
+
 impl Drop for Held {
     fn drop(&mut self) {
+        RELEASED.add(self.objs.len() as u64);
         self.objs.clear();
         if let Some(f) = self.then.take() {
             f();
@@ -1008,10 +1017,23 @@ impl CardMark {
 /// A mark now: for memory a list may reach through something other than a held object (tile
 /// runs remapped to another texture).
 pub fn card_mark() -> CardMark {
+    MARKS_MADE.hit();
     let done = Arc::new(AtomicBool::new(false));
     let d = done.clone();
-    release_later(Vec::new(), Some(Box::new(move || d.store(true, Release))));
+    release_later(Vec::new(), Some(Box::new(move || {
+        MARKS_PASSED.hit();
+        d.store(true, Release)
+    })));
     CardMark(done)
+}
+
+/// A mark that passes when its passer is called: for tests of what waits for marks (stream's
+/// retire queues), with no list of the game's to hold it.
+#[doc(hidden)]
+pub fn card_mark_until() -> (CardMark, impl FnOnce()) {
+    let done = Arc::new(AtomicBool::new(false));
+    let d = done.clone();
+    (CardMark(done), move || d.store(true, Release))
 }
 
 static OPEN_LISTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -4976,7 +4998,11 @@ fn submit(this: usize, game: &[usize]) {
             let names: Vec<String> = parts.iter().map(|p| object_name(p.list)).collect();
             host::log!("gfx: submit on {} (signal {}, done {}): lists {names:?}, waits {waits:?}", object_name(real_of(this)), q.signalled.load(Relaxed) + 1, fence.GetCompletedValue());
         }
+        let mut waited = Vec::new(); // lane I2 (diag): named on the idle before these lists
         for (f, value) in std::mem::take(&mut *q.waits.lock().unwrap()) {
+            if passes::times_on() {
+                waited.push(worldpasses::wait_label(f.as_raw(), value));
+            }
             let hr = (v.Wait)(r, f.as_raw(), value);
             if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&r) {
                 layouts::waited(q, &f, value);
@@ -4992,7 +5018,7 @@ fn submit(this: usize, game: &[usize]) {
         let upto = submits_upto();
         // Lane I2 (diag): these lists' pass records go with the value signalled below; done ones
         // are read first, before a list run again here can write over its last results.
-        passes::submitted(real_of(this), fence, q.signalled.load(Relaxed) + 1, game);
+        passes::submitted(real_of(this), fence, q.signalled.load(Relaxed) + 1, game, waited);
         let run = EXECUTED.fetch_add(1, Relaxed) < upto;
         if !run && first(&EXECUTED_NOT, 8) {
             host::log!("gfx: a submission's lists left out (VICTORY_SUBMITS_UPTO={upto})");
@@ -5030,6 +5056,9 @@ fn submit(this: usize, game: &[usize]) {
         let mut waiting = q.waiting.lock().unwrap();
         for &l in game {
             open.retain(|&o| o != l as usize);
+        }
+        host::meter::gauge("gfx: lists open (made or reset, not yet submitted: each holds every release and card mark made meanwhile)", open.len() as f64);
+        for &l in game {
             waiting.extend(std::mem::take(&mut *pre(l).held.lock().unwrap()).into_iter().map(|h| (value, h)));
             let moved: Vec<(u64, StampPage)> = std::mem::take(&mut *pre(l).stamp_pages.lock().unwrap()).into_iter().map(|(_, s)| (value, s)).collect();
             static NV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -5145,6 +5174,7 @@ unsafe extern "system" fn queue_signal(this: *mut c_void, fence: *mut c_void, va
             host::log!("gfx: the game signals a fence with all ones on a queue (callers {})", host::callers(6));
         }
         views::signalled(fence, value);
+        worldpasses::signalled(real_of(fence), r); // lane I2 (diag)
         let hr = (v.Signal)(r, real_of(fence), value);
         if hr.is_err() {
             host::log!("gfx: a queue signal failed {hr:?}");
