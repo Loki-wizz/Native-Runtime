@@ -578,7 +578,7 @@ pub(crate) fn bound(_list: *mut std::ffi::c_void, game: u64) {
 
 /// The game addresses gfx reads at run time, from `gfx.sites.txt` beside the patch lists (outside
 /// the tree): one per line, `<name> <address> # <ledger id>`.
-fn site(name: &str) -> Option<usize> {
+pub(crate) fn site(name: &str) -> Option<usize> {
     let text = std::fs::read_to_string(host::paths::sites_dir().join("gfx.sites.txt")).ok()?;
     let line = text.lines().find(|l| l.split_whitespace().next() == Some(name))?;
     usize::from_str_radix(line.split_whitespace().nth(1)?.trim_start_matches("0x"), 16).ok()
