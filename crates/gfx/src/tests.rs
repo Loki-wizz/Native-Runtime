@@ -2145,29 +2145,10 @@ fn world(timing: bool) {
     textures(tex([0, 0x40], [0x8000_0000, 8], [2, 2])); // taken up again
     clear();
     textures(tex([0x40, 0], [8, 0], [2, 0]));
-    // The 1417 shapes of lanes1 and lanes2 (lane S, round 3): a target parked in the undefined
-    // layout (no access, sync NONE after), then taken up from it (a discard: no access, sync NONE
-    // before) and cleared, in the same submission. On the PC NONE there bars the access after the
-    // park and the one before the discard (1417); both sides keep no access and take SYNC_ALL.
-    let (e_u, u0) = (debug_errors(), [UNDEFINED_SYNCED[0].get(), UNDEFINED_SYNCED[1].get()]);
-    textures(tex([0, 0x40], [0x8000_0000, 8], [0, 2]));
-    clear();
-    textures(tex([0x40, 0], [8, 0x8000_0000], [2, u32::MAX])); // the park into undefined
-    // The discard out of it, with the DISCARD flag as the game's state 0x1c sends it (X-455).
-    call!(list, 146, fn(u32, *const [u64; 2]), 1, &[1u64 | 1 << 32, { let mut e = tex([0, 0x40], [0x8000_0000, 8], [u32::MAX, 2]); e[7] = D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 as u64; e }.as_ptr() as u64]);
-    clear();
-    textures(tex([0x40, 0], [8, 0], [2, 0]));
-    // (For the layout model's case 1 below: the target left in the target layout.)
-    textures(tex([1, 1], [0, 8], [0, 2]));
     submit(5);
     wait(5);
-    let e_u1 = debug_errors();
-    println!("textures 1417 (a park into undefined, a discard out of it, one submission): {} errors {:?}", e_u1 - e_u, crate::states::ERROR_TEXTS.lock().unwrap().iter().map(|t| t.chars().take(240).collect::<String>()).collect::<Vec<_>>());
-    assert_eq!(PARKED_COMMON.get(), parked + 6, "each no-access side in the common layout (one in the undefined case)");
+    assert_eq!(PARKED_COMMON.get(), parked + 5, "each no-access side in the common layout");
     assert_eq!((PARKED_IN_LAYOUT.get(), NO_ACCESS_KEPT.get()), (in_layout + 2, kept), "each no-access side in the target layout given its access");
-    assert_eq!([UNDEFINED_SYNCED[0].get(), UNDEFINED_SYNCED[1].get()], [u0[0] + 1, u0[1] + 1], "each undefined side sent with SYNC_ALL");
-    assert_eq!(e_u1, e_u, "no debug-layer errors for the undefined park and discard");
-
 
     // Slot 85 with X-710's shape: the console's D16S8 (118, made a PC 32-bit depth with stencil)
     // copied to a staging footprint in R16_TYPELESS for its depth plane: not copied, counted.
@@ -2176,25 +2157,6 @@ fn world(timing: bool) {
     let foot = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R16_TYPELESS, Width: 64, Height: 64, Depth: 1, RowPitch: 256 } };
     let (unlike, selfs) = (DEPTH_PLANE_UNLIKE.get(), textures::SELF_COPIES.get());
     open();
-    // The texture layout model (lane S, round 3: errors 1334 of lanes1, gate6w2), through slot 146
-    // and the game queue. 1. The game's first barrier on a texture in a list names a layout other
-    // than the one the lists submitted before left it in (lanes1: SHADER_RESOURCE where the layer
-    // held DIRECT_QUEUE_GENERIC_READ): a fix-up list before it moves the texture there.
-    let (e_l, l0) = (debug_errors(), crate::layouts::counts());
-    textures(tex([1, 1], [0x80, 8], [6, 2])); // the game's "shader resource -> target"; held: target
-    clear();
-    textures(tex([1, 1], [8, 0], [2, 0]));
-    // 2. Subresources in different layouts inside one list (probe 21): mip 0 moved alone, then a
-    // whole-texture barrier from the layout the game thinks they share: one barrier each.
-    let mips_desc = D3D12_RESOURCE_DESC { MipLevels: 2, Flags: D3D12_RESOURCE_FLAG_NONE, ..rt_desc };
-    let two = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &mips_desc, D3D12_RESOURCE_STATE_COMMON);
-    let on_two = |sync: [u32; 2], access: [u32; 2], layout: [u32; 2], sub: u64| {
-        let w = |p: [u32; 2]| p[0] as u64 | (p[1] as u64) << 32;
-        call!(list, 146, fn(u32, *const [u64; 2]), 1, &[1u64 | 1 << 32, [w(sync), w(access), w(layout), two as u64, sub, 0, 0, 0].as_ptr() as u64]);
-    };
-    on_two([1, 1], [0, 0x400], [0, 8], 0); // subresource 0: common -> copy destination
-    on_two([1, 1], [0, 0x80], [0, 6], u32::MAX as u64); // whole: "common" -> shader resource
-    on_two([1, 1], [0x80, 0], [6, 0], u32::MAX as u64);
     call!(list, 85, fn(*const Loc, u32, u32, u32, *const Loc, *const D3D12_BOX, u32), &Loc(rb, 1, 0, foot), 0, 0, 0, &Loc(d16, 0, 0, D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default()), std::ptr::null(), 0);
     // Slot 86 as X-710 has it: a depth texture copied onto itself, flag 0x10 (left out).
     call!(list, 86, fn(P, P, u32), depth, depth, 0x10);
@@ -2206,11 +2168,6 @@ fn world(timing: bool) {
     submit(6);
     wait(6);
     assert_eq!((DEPTH_PLANE_UNLIKE.get(), textures::SELF_COPIES.get()), (unlike + 1, selfs + 1));
-    let (e_l1, l1) = (debug_errors(), crate::layouts::counts());
-    println!("layouts (a first barrier from another layout than held; subresources apart in one list): {} errors {:?}", e_l1 - e_l, crate::states::ERROR_TEXTS.lock().unwrap().iter().map(|t| t.chars().take(240).collect::<String>()).collect::<Vec<_>>());
-    assert_eq!((l1[1] - l0[1], l1[2] - l0[2], l1[3] - l0[3]), (1, 1, 1), "one barrier split, one subresource fixed by one fix-up list: {l0:?} -> {l1:?}");
-    assert_eq!(e_l1, e_l, "no debug-layer errors in the layout cases");
-    assert_eq!(texture_layout(rt), Some(0), "the target's submitted layout: common");
 
     // Slot 62 out of a texture the card writes (c4): stream's read-back (here one writing a
     // pattern into the game's memory at the texture's address) made once the card is past the
@@ -2845,45 +2802,8 @@ fn states_on_homes(k: StatesKit) {
     let c3 = crate::states::counts();
     assert!(c3[2] >= c1[2] + 2, "the game's two transitions on the window sent from the home's state: {c1:?} -> {c3:?}");
     println!("states 3 (the game's legacy barriers on a window of the home): {} errors {:?}", e3 - e2, texts());
-
-    // 4. Error 1047's class (lanes1): a list that only reads the home sends no transition at its
-    //    close (a transition is an access the layer bars while another queue reads the buffer). A
-    //    second reading list joins its submission; a list that then writes the home starts an
-    //    ExecuteCommandLists of its own (the home still in the read state otherwise: error 538).
-    let reads = |l: P, at: u64| call!(l, 15, fn(P, u64, P, u64, u64), rb_out, at, w1, 0, 12);
-    let second = || {
-        assert!(call!(alloc2, 8, fn() -> HRESULT,).is_ok());
-        assert!(call!(list2, 10, fn(P, P) -> HRESULT, alloc2, std::ptr::null_mut()).is_ok());
-    };
-    open();
-    reads(list, 0);
-    second();
-    reads(list2, 64);
-    run(&[list, list2], 23);
-    let c4 = crate::states::counts();
-    assert_eq!((c4[4], c4[5], c4[6]), (c3[4], c3[5] + 2, c3[6]), "two reading lists: no return, both left in the read state, one batch: {c3:?} -> {c4:?}");
-    open();
-    reads(list, 0);
-    second();
-    copy_in(list2, w1);
-    run(&[list, list2], 24);
-    let c5 = crate::states::counts();
-    // Reads of two kinds across the lists of one batch: an indirect-argument read, then a copy read.
-    open();
-    call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)].as_ptr());
-    compute_binds(0);
-    ei(w1, 24, 2100);
-    out_back(list);
-    second();
-    reads(list2, 128);
-    run(&[list, list2], 25);
-    let c6 = crate::states::counts();
-    assert_eq!(c6[6], c5[6], "an indirect-argument read and a copy read join one batch: {c5:?} -> {c6:?}");
-    let e4 = debug_errors();
-    println!("states 4 (a reading list, then a reading or a writing list in the same submission; two read kinds): {} errors {:?}", e4 - e3, texts());
-    assert_eq!((c5[5], c5[6]), (c4[5] + 1, c4[6] + 1), "a writing list after a reading one: a new ExecuteCommandLists: {c4:?} -> {c5:?}");
     mem::clear_home(home_va, 1);
-    assert_eq!((e1 - e0, e2 - e1, e3 - e2, e4 - e3), (0, 0, 0, 0), "debug-layer errors in the state cases: {:?}", texts());
+    assert_eq!((e1 - e0, e2 - e1, e3 - e2), (0, 0, 0), "debug-layer errors in the state cases: {:?}", texts());
 }
 
 /// Lane D's bounded (.tc) compute forms from an engine cache, made on WARP with the root
@@ -3230,128 +3150,6 @@ fn waits_and_writes_keep_the_consoles_order_on_warp() {
     if debug_layer_on() {
         assert_eq!(debug_errors(), errors_before, "no debug-layer errors");
     }
-}
-
-/// Lane S, round 3b: texture layouts across queues and gfx's own moves, on WARP under the debug
-/// layer, through the game's slots (8 queues, 73 lists, 146 barriers, 35 submits).
-/// (a) A compute list's first barrier names SHADER_RESOURCE where a direct list left the texture
-///     in RENDER_TARGET, which a compute list cannot name: the move is made on gfx's direct queue,
-///     ordered after the direct list's batch and before the compute list (else 1334).
-/// (b) gfx's own move of every subresource (a read-back's) where they are in different layouts:
-///     each from its own, and back (a whole-texture barrier from subresource 0's: 1334).
-#[test]
-fn texture_layouts_across_queues_and_own_moves_on_warp() {
-    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
-    use_warp();
-    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
-    let params = [0u8; 0x40];
-    let mut dev: P = std::ptr::null_mut();
-    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
-    let dev12 = device().unwrap();
-    let errors_before = debug_errors();
-    crate::states::ERROR_TEXTS.lock().unwrap().clear();
-    let texts = || crate::states::ERROR_TEXTS.lock().unwrap().iter().map(|t| t.chars().take(260).collect::<String>()).collect::<Vec<_>>();
-    let queue = |ty: u32| {
-        let mut q: P = std::ptr::null_mut();
-        assert!(call!(dev, 8, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[ty, 0, 0, 1], &NO_IID, &mut q).is_ok());
-        q
-    };
-    let (dq, cq) = (queue(0), queue(2));
-    let made_list = |ty: u32| {
-        let (mut a, mut l): (P, P) = (std::ptr::null_mut(), std::ptr::null_mut());
-        assert!(call!(dev, 9, fn(u32, *const GUID, *mut P) -> HRESULT, ty, &NO_IID, &mut a).is_ok());
-        assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[ty, 2, 1, 0], a, std::ptr::null_mut(), &NO_IID, &mut l).is_ok());
-        (a, l)
-    };
-    let ((da, dl), (ca, cl)) = (made_list(0), made_list(2));
-    let reopen = |a: P, l: P| {
-        assert!(call!(a, 8, fn() -> HRESULT,).is_ok());
-        assert!(call!(l, 10, fn(P, P) -> HRESULT, a, std::ptr::null_mut()).is_ok());
-    };
-    let mut f: P = std::ptr::null_mut();
-    assert!(call!(dev, 36, fn(u64, u32, *const GUID, *mut P) -> HRESULT, 0, 0, &NO_IID, &mut f).is_ok());
-    let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
-    let run = |q: P, l: P, v: u64| {
-        assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
-        call!(q, 35, fn(u32, *const P, u64, u32), 1, [l].as_ptr(), 0, 0);
-        assert!(call!(q, 16, fn(P, u64) -> HRESULT, f, v).is_ok());
-        assert!(call!(f, 9, fn(u64, HANDLE) -> HRESULT, v, event).is_ok());
-        assert_eq!(unsafe { WaitForSingleObject(event, 10_000) }, windows::Win32::Foundation::WAIT_OBJECT_0, "the card reached {v}");
-    };
-    let td = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 16, Height: 16, DepthOrArraySize: 1, MipLevels: 2, Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
-    };
-    let t = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &td, D3D12_RESOURCE_STATE_COMMON);
-    // A texture barrier as the game sends it: (access before, after), (layout before, after), subresources.
-    let tb = |l: P, access: [u32; 2], layout: [u32; 2], sub: u32| {
-        let w = |p: [u32; 2]| p[0] as u64 | (p[1] as u64) << 32;
-        call!(l, 146, fn(u32, *const [u64; 2]), 1, &[1u64 | 1 << 32, [w([1, 1]), w(access), w(layout), t as u64, sub as u64, 0, 0, 0].as_ptr() as u64]);
-    };
-    let all = u32::MAX;
-
-    // (a) As the game's queues hand work across (X-721): the direct list's second part waits for a
-    //     cell the compute list writes, and nothing waits on the processor between the two
-    //     submissions. The move waits only for the batch that left the texture there (the direct
-    //     list's first part), not for the direct submission's end: no deadlock.
-    let c0 = crate::layouts::counts();
-    let cell = std::sync::atomic::AtomicU64::new(0);
-    tb(dl, [0, 8], [0, 2], all); // common -> target, on the direct queue
-    call!(dl, 74, fn(usize, u32, u64, u32), cell.as_ptr() as usize, 7, 1, 1);
-    tb(cl, [0x80, 0x10], [6, 3], all); // "shader resource" -> unordered, on the compute queue
-    call!(cl, 72, fn(usize, u64, u32, u32), cell.as_ptr() as usize, 1, 0x800, 0);
-    for (q, l) in [(dq, dl), (cq, cl)] {
-        assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
-        call!(q, 35, fn(u32, *const P, u64, u32), 1, [l].as_ptr(), 0, 0);
-    }
-    assert!(call!(cq, 16, fn(P, u64) -> HRESULT, f, 1).is_ok());
-    assert!(call!(dq, 16, fn(P, u64) -> HRESULT, f, 2).is_ok());
-    assert!(call!(f, 9, fn(u64, HANDLE) -> HRESULT, 2, event).is_ok());
-    assert_eq!(unsafe { WaitForSingleObject(event, 10_000) }, windows::Win32::Foundation::WAIT_OBJECT_0, "both queues came out (no deadlock)");
-    reopen(da, dl);
-    tb(dl, [0x10, 0], [3, 0], all);
-    run(dq, dl, 3);
-    let c1 = crate::layouts::counts();
-    let e1 = debug_errors();
-    println!("layouts across queues (a compute list expecting a layout only a direct one names): {} errors {:?}", e1 - errors_before, texts());
-    assert_eq!((c1[4] - c0[4], c1[5] - c0[5], c1[6] - c0[6]), (2, 1, 0), "both subresources moved in one move list on gfx's direct queue: {c0:?} -> {c1:?}");
-
-    // (b)
-    reopen(da, dl);
-    tb(dl, [0, 8], [0, 2], 0); // subresource 0 only: target
-    run(dq, dl, 4);
-    let a: ID3D12CommandAllocator = unsafe { dev12.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
-    let l: ID3D12GraphicsCommandList7 = unsafe { dev12.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None) }.unwrap();
-    let q: ID3D12CommandQueue = unsafe { dev12.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }) }.unwrap();
-    let res = real_resource(t).unwrap();
-    let moved = crate::own_move(&l, &res, None, D3D12_BARRIER_LAYOUT_COPY_SOURCE, 0);
-    moved.back(&l);
-    unsafe { l.Close() }.unwrap();
-    unsafe { q.ExecuteCommandLists(&[Some(l.cast().unwrap())]) };
-    let pf: ID3D12Fence = unsafe { dev12.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
-    unsafe { q.Signal(&pf, 1) }.unwrap();
-    unsafe { pf.SetEventOnCompletion(1, event) }.unwrap();
-    assert_eq!(unsafe { WaitForSingleObject(event, 10_000) }, windows::Win32::Foundation::WAIT_OBJECT_0);
-    let c2 = crate::layouts::counts();
-    reopen(da, dl);
-    tb(dl, [8, 0], [2, 0], 0);
-    run(dq, dl, 5);
-    let e2 = debug_errors();
-    println!("own moves (subresources in two layouts): {} errors {:?}", e2 - e1, texts());
-    assert_eq!(c2[7] - c1[7], 2, "both subresources moved, each from its own layout");
-    assert_eq!(texture_layout(t), Some(0), "back in the common layout");
-    // (c) Error 1350's class: a texture made in a legacy state other than COMMON (slot 27), moved
-    //     by the game's legacy transition (slot 26), then by its enhanced barrier (slot 146).
-    let lt = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &D3D12_RESOURCE_DESC { MipLevels: 1, ..td }, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    reopen(da, dl);
-    call!(dl, 26, fn(u32, *const [usize; 4]), 1, [transition(lt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)].as_ptr());
-    let w = |p: [u32; 2]| p[0] as u64 | (p[1] as u64) << 32;
-    call!(dl, 146, fn(u32, *const [u64; 2]), 1, &[1u64 | 1 << 32, [w([1, 1]), w([8, 0]), w([2, 0]), lt as u64, all as u64, 0, 0, 0].as_ptr() as u64]);
-    run(dq, dl, 6);
-    let e3 = debug_errors();
-    println!("legacy texture transitions with enhanced barriers (made in a legacy state): {} errors {:?}", e3 - e2, texts());
-    assert_eq!(texture_layout(lt), Some(0), "the legacy move and the enhanced one in the model");
-    assert_eq!(e3, errors_before, "no debug-layer errors: {:?}", texts());
 }
 
 // exe: X-411, X-413

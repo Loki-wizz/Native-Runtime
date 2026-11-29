@@ -195,19 +195,21 @@ fn write_from(dev: &ID3D12Device, queue: &ID3D12CommandQueue, res: &ID3D12Resour
     unsafe {
         kit.alloc.Reset().map_err(e)?;
         kit.list.Reset(&kit.alloc, None).map_err(e)?;
-        // Every subresource from the layout the game's submitted lists left it in (gfx's layout
-        // model; `at_layout`: the one it was made in, for one gfx has not seen), and back.
-        let order = gfx::layout_order();
-        let moved = gfx::own_move(&kit.list, res, None, D3D12_BARRIER_LAYOUT_COPY_DEST, at_layout);
+        let from = D3D12_BARRIER_LAYOUT(at_layout as i32);
+        let moves = from != D3D12_BARRIER_LAYOUT_COPY_DEST;
+        if moves {
+            barrier(&kit.list, res, from, D3D12_BARRIER_LAYOUT_COPY_DEST);
+        }
         for (sub, fp) in fps.iter().enumerate() {
             let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(res), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub as u32 } };
             let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&up), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *fp } };
             kit.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
         }
-        moved.back(&kit.list);
+        if moves {
+            barrier(&kit.list, res, D3D12_BARRIER_LAYOUT_COPY_DEST, from);
+        }
         kit.list.Close().map_err(e)?;
         queue.ExecuteCommandLists(&[Some(kit.list.cast().map_err(e)?)]);
-        drop(order);
         kit.value += 1;
         queue.Signal(&kit.fence, kit.value).map_err(e)?;
     }
@@ -277,17 +279,21 @@ fn read_into(dev: &ID3D12Device, queue: &ID3D12CommandQueue, res: &ID3D12Resourc
     unsafe {
         kit.alloc.Reset().map_err(e)?;
         kit.list.Reset(&kit.alloc, None).map_err(e)?;
-        let order = gfx::layout_order();
-        let moved = gfx::own_move(&kit.list, res, None, D3D12_BARRIER_LAYOUT_COPY_SOURCE, at_layout);
+        let from = D3D12_BARRIER_LAYOUT(at_layout as i32);
+        let moves = from != D3D12_BARRIER_LAYOUT_COPY_SOURCE;
+        if moves {
+            barrier(&kit.list, res, from, D3D12_BARRIER_LAYOUT_COPY_SOURCE);
+        }
         for (sub, fp) in fps.iter().enumerate() {
             let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&buf), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *fp } };
             let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(res), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub as u32 } };
             kit.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
         }
-        moved.back(&kit.list);
+        if moves {
+            barrier(&kit.list, res, D3D12_BARRIER_LAYOUT_COPY_SOURCE, from);
+        }
         kit.list.Close().map_err(e)?;
         queue.ExecuteCommandLists(&[Some(kit.list.cast().map_err(e)?)]);
-        drop(order);
         kit.value += 1;
         queue.Signal(&kit.fence, kit.value).map_err(e)?;
         if kit.fence.GetCompletedValue() < kit.value {
@@ -315,6 +321,31 @@ fn read_into(dev: &ID3D12Device, queue: &ID3D12CommandQueue, res: &ID3D12Resourc
         return Err(format!("a subresource's console layout is not read (layout {:#x} format {})", game.Layout.0, game.Format.0));
     }
     Ok(((t1 - t0).as_micros() as u64, (t2 - t1).as_micros() as u64))
+}
+
+/// The texture moved between `from` and `to` (all of it), the copy's sync and access on the
+/// copy side.
+unsafe fn barrier(list: &ID3D12GraphicsCommandList7, res: &ID3D12Resource, from: D3D12_BARRIER_LAYOUT, to: D3D12_BARRIER_LAYOUT) {
+    let sync = |l: D3D12_BARRIER_LAYOUT| if l == D3D12_BARRIER_LAYOUT_COPY_SOURCE || l == D3D12_BARRIER_LAYOUT_COPY_DEST { D3D12_BARRIER_SYNC_COPY } else { D3D12_BARRIER_SYNC_ALL };
+    let access = |l: D3D12_BARRIER_LAYOUT| match l {
+        D3D12_BARRIER_LAYOUT_COPY_SOURCE => D3D12_BARRIER_ACCESS_COPY_SOURCE,
+        D3D12_BARRIER_LAYOUT_COPY_DEST => D3D12_BARRIER_ACCESS_COPY_DEST,
+        _ => D3D12_BARRIER_ACCESS_COMMON,
+    };
+    let b = [D3D12_TEXTURE_BARRIER {
+        SyncBefore: sync(from),
+        SyncAfter: sync(to),
+        AccessBefore: access(from),
+        AccessAfter: access(to),
+        LayoutBefore: from,
+        LayoutAfter: to,
+        pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+        Flags: D3D12_TEXTURE_BARRIER_FLAGS(0),
+    }];
+    let g = [D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: b.as_ptr() } }];
+    unsafe { list.Barrier(&g) };
+    drop(b.into_iter().map(|b| std::mem::ManuallyDrop::into_inner(b.pResource)).collect::<Vec<_>>());
 }
 
 #[cfg(test)]
