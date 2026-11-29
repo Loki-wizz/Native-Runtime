@@ -3094,7 +3094,12 @@ fn states_on_homes(k: StatesKit) {
         call!(l, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)].as_ptr());
         call!(l, 86, fn(P, P, u32), rb_out, out, 0);
     };
+    // (lane S, r3j) Each case's fence value must be above the last: a value already passed makes
+    // `wait` return before the card has run the case, and its read-back is the last case's.
+    let last = std::cell::Cell::new(0u64);
     let run = |lists: &[P], value: u64| {
+        assert!(value > last.get(), "fence value {value} after {}: the wait would not wait", last.get());
+        last.set(value);
         for &l in lists {
             assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
         }
@@ -3298,7 +3303,7 @@ fn states_on_homes(k: StatesKit) {
     set(40, 3000);
     call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, record, at, std::ptr::null_mut(), 0);
     out_back(list);
-    run(&[list], 26);
+    run(&[list], 28);
     assert_eq!(read(rb_out, 44)[40..44], [3000, 3001, 3002, 3003], "dispatched from the record the compute pass wrote past the first page");
     let e7 = debug_errors();
     println!("states 7 (a compute write past the first page, read by an indirect call through the object): {} errors {:?}", e7 - e6, texts());
