@@ -122,7 +122,43 @@ pub(crate) fn at_present(n: u64) {
     }
     match capture_next(&a.file, a.frames) {
         None => host::log!("gfx: PIX capture: no capturer in the process at present {n}: no capture"),
-        Some(hr) => host::log!("gfx: PIX capture: CaptureNextFrame({}, {}) at present {n}: {hr:?} (attached to PIX: {:?})", a.file.display(), a.frames, attached()),
+        Some(hr) => {
+            host::log!("gfx: PIX capture: CaptureNextFrame({}, {}) at present {n}: {hr:?} (attached to PIX: {:?})", a.file.display(), a.frames, attached());
+            if hr.is_ok() && !ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                host::on_trap(hold);
+            }
+        }
+    }
+}
+
+static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A crash after the capture was asked (run 43: the watchdog ended the process while the
+/// capturer's threads were still writing, the file cut short): the process stays until the
+/// capturer has closed the file. Deliberately not quick: the game is over, the file is the product.
+fn hold(_: usize, _: usize) {
+    let Some(a) = ask() else { return };
+    let t = std::time::Instant::now();
+    let done = held_until_closed(&a.file, std::time::Duration::from_secs(15), std::time::Duration::from_secs(600));
+    let bytes = std::fs::metadata(&a.file).map(|m| m.len()).unwrap_or(0);
+    host::log!("gfx: PIX capture: held the process {:.1} s at the crash: {} ({bytes} bytes)", t.elapsed().as_secs_f32(), if done { "the capturer closed the file: complete" } else { "NOT closed in time: the file is cut short" });
+}
+
+/// True once `file` exists, is not empty and opens with no sharing (its writer has closed it).
+/// `appear`: how long to wait for the file to exist at all; `limit`: for the whole wait.
+fn held_until_closed(file: &std::path::Path, appear: std::time::Duration, limit: std::time::Duration) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    let t = std::time::Instant::now();
+    loop {
+        match std::fs::OpenOptions::new().read(true).share_mode(0).open(file) {
+            Ok(f) if f.metadata().map(|m| m.len() > 0).unwrap_or(false) => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && t.elapsed() > appear => return false,
+            _ => {}
+        }
+        if t.elapsed() > limit {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
 }
 
@@ -197,6 +233,21 @@ mod tests {
     }
 
     /// Off (the switch unset): the device step and every present load nothing and call nothing.
+    #[test]
+    fn the_hold_waits_for_the_writer_to_close_the_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let ms = std::time::Duration::from_millis;
+        let f = std::env::temp_dir().join(format!("victory-pix-hold-{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&f);
+        assert!(!held_until_closed(&f, ms(0), ms(300)), "no file: not complete");
+        let w = std::fs::OpenOptions::new().write(true).create(true).share_mode(1).open(&f).unwrap();
+        std::io::Write::write_all(&mut &w, b"x").unwrap();
+        assert!(!held_until_closed(&f, ms(0), ms(600)), "the writer still has it open");
+        drop(w);
+        assert!(held_until_closed(&f, ms(0), ms(600)), "closed and not empty");
+        let _ = std::fs::remove_file(&f);
+    }
+
     #[test]
     fn the_switch_off_loads_and_calls_nothing() {
         if std::env::var_os("VICTORY_PIX_CAPTURE").is_some() {
