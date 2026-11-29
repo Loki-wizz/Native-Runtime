@@ -57,6 +57,7 @@ mod writers;
 mod subchain;
 pub use writers::last_write;
 mod watch; // lane I2 (diag)
+mod rangewatch; // lane I2 (diag)
 mod worldpasses; // lane I2 (diag)
 pub use roots::CONSTANT_SPACE;
 pub use views::{copy_descriptor, host_slot_of, set_view_ring, FACT_WORDS, REMAINDER_SPACE};
@@ -6108,6 +6109,7 @@ static MEMORY_COPIES: host::Counter = host::Counter::new("gfx: memory-to-memory 
 static TEXTURE_BYTES_COPIES: host::Counter = host::Counter::new("gfx: memory copies out of a texture's home (from the game's bytes under it)");
 unsafe extern "system" fn list_copy_memory(this: *mut c_void, dst: u64, src: u64, bytes: u64, flags: u32) {
     let _ours = crate::ours_at(68, "list_copy_memory");
+    rangewatch::before(this, "copy"); // lane I2 (diag)
     if bytes == 0 {
         return;
     }
@@ -6430,6 +6432,7 @@ unsafe extern "system" fn list_slot128(_this: *mut c_void, rec: *const [u32; 2])
 
 unsafe extern "system" fn list_copy_buffer_region(this: *mut c_void, dst: *mut c_void, dst_off: u64, src: *mut c_void, src_off: u64, n: u64) {
     let _ours = crate::ours_at(78, "list_copy_buffer_region");
+    rangewatch::before(this, "copy"); // lane I2 (diag)
     still_home(dst, "a buffer copy into");
     still_home(src, "a buffer copy from");
     unsafe {
@@ -6468,6 +6471,7 @@ unsafe fn location(l: *const D3D12_TEXTURE_COPY_LOCATION) -> D3D12_TEXTURE_COPY_
 }
 unsafe extern "system" fn list_copy_texture_region(this: *mut c_void, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX) {
     let _ours = crate::ours_at(79, "list_copy_texture_region");
+    rangewatch::before(this, "copy"); // lane I2 (diag)
     // The location's resource pointer is its first word.
     still_home(unsafe { *(dst as *const *mut c_void) }, "a texture copy into");
     still_home(unsafe { *(src as *const *mut c_void) }, "a texture copy from");
@@ -6486,6 +6490,7 @@ unsafe extern "system" fn list_copy_texture_region(this: *mut c_void, dst: *cons
 }
 unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void, src: *mut c_void) {
     let _ours = crate::ours_at(80, "list_copy_resource");
+    rangewatch::before(this, "copy"); // lane I2 (diag)
     still_home(dst, "a resource copy into");
     still_home(src, "a resource copy from");
     unsafe {
