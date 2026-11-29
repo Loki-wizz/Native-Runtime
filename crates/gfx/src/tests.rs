@@ -778,7 +778,7 @@ fn the_unversioned_serializer_and_the_device_id() {
 #[test]
 fn every_unwritten_slot_is_a_distinct_named_stop() {
     // The entries under the recording thunks (`record_table`): each slot's own function.
-    let t: Vec<usize> = (0..SLOTS).map(|s| if s < RECORDING_FROM { unsafe { *table(Kind::List).add(s) } } else { under_record(s) }).collect();
+    let t: Vec<usize> = (0..SLOTS).map(|s| if under_record(s) == 0 { unsafe { *table(Kind::List).add(s) } } else { under_record(s) }).collect();
     // Unwritten slots are all different functions (each knows its table and slot).
     let mut seen: Vec<usize> = t.to_vec();
     seen.sort();
@@ -4004,8 +4004,9 @@ fn every_recording_slot_of_the_list_table_makes_its_list_a_holder() {
         // A thunk: `mov r11, info` (49 bb, 8 bytes), `jmp [rip]` (ff 25 0), the common entry.
         let code = unsafe { std::slice::from_raw_parts(e as *const u8, 24) };
         let thunk = code[..2] == [0x49, 0xbb] && code[10..16] == [0xff, 0x25, 0, 0, 0, 0] && u64::from_le_bytes(code[16..].try_into().unwrap()) as usize == common;
-        if s < RECORDING_FROM {
+        if s < RECORDING_FROM || NOT_RECORDING.contains(&s) {
             assert!(!thunk, "list slot {s} (not a recording call) has no thunk");
+            assert_eq!(under_record(s), 0);
             continue;
         }
         assert!(thunk, "list slot {s} goes through the recording thunk");
@@ -4030,12 +4031,22 @@ fn a_release_waits_only_for_lists_that_recorded() {
     assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
     let mut queue: P = std::ptr::null_mut();
     assert!(call!(dev, 8, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[0u32, 0, 0, 1], &NO_IID, &mut queue).is_ok());
-    // Each list its own allocator (one recording list an allocator), made open and left idle.
+    // Each list its own allocator (one recording list an allocator), made as the game's setup
+    // makes them (slot 73, then the list's cache controls 132 and 131, and Close), left idle; a
+    // third of them reset (slot 10) and left idle open, a third left open from creation.
     let (allocs, lists): (Vec<P>, Vec<P>) = (0..600)
-        .map(|_| {
+        .map(|i| {
             let (mut a, mut l): (P, P) = (std::ptr::null_mut(), std::ptr::null_mut());
             assert!(call!(dev, 9, fn(u32, *const GUID, *mut P) -> HRESULT, 0, &NO_IID, &mut a).is_ok());
             assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[0u32, 2, 1, 0], a, std::ptr::null_mut(), &NO_IID, &mut l).is_ok());
+            if i % 3 != 2 {
+                call!(l, 132, fn(u32, u32, u64, u64), 0x700000, 0, 0, 0xffff_ffff_ff00);
+                call!(l, 131, fn(u32, u32, u64, u64), 0xc3c0, 0x8002_0000, 0, 0xffff_ffff_ff00);
+                assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
+            }
+            if i % 3 == 1 {
+                assert!(call!(l, 10, fn(P, P) -> HRESULT, a, std::ptr::null_mut()).is_ok());
+            }
             (a, l)
         })
         .unzip();

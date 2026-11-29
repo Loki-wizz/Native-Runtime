@@ -5208,6 +5208,11 @@ extern "C" fn list_first(list: *mut c_void) {
 /// information; the caller's 16 stack arguments copied, as host's listener does) and calls the
 /// entry from it.
 const RECORDING_FROM: usize = 11;
+/// The slots from 11 whose entries put nothing on the PC list and take no resource: the
+/// console's cache controls (131, 132: the game calls them on every list it makes, then leaves it
+/// idle), markers (71), the Z-order flag (75), the clear bracket (101) and the shading-rate group
+/// record (128). They make no list a holder.
+const NOT_RECORDING: [usize; 6] = [71, 75, 101, 128, 131, 132];
 std::arch::global_asm!(
     ".globl victory_list_record",
     ".p2align 4",
@@ -5246,10 +5251,10 @@ extern "C" {
     fn victory_list_record();
 }
 
-/// The entry under each list slot's thunk (0 below `RECORDING_FROM`).
+/// The entry under each list slot's thunk (0 where it has none).
 static UNDER_RECORD: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
 
-/// The entry under list slot `slot`'s thunk, or the slot's own entry below `RECORDING_FROM`.
+/// The entry under list slot `slot`'s thunk (0 where it has none).
 #[cfg(test)]
 pub(crate) fn under_record(slot: usize) -> usize {
     UNDER_RECORD[slot].load(Relaxed)
@@ -5257,7 +5262,7 @@ pub(crate) fn under_record(slot: usize) -> usize {
 
 /// The list table's recording slots through `victory_list_record`.
 fn record_table(t: &mut [usize]) {
-    for (s, e) in t.iter_mut().enumerate().skip(RECORDING_FROM) {
+    for (s, e) in t.iter_mut().enumerate().skip(RECORDING_FROM).filter(|(s, _)| !NOT_RECORDING.contains(s)) {
         UNDER_RECORD[s].store(*e, Relaxed);
         let at: &'static usize = Box::leak(Box::new(*e));
         *e = host::emit_thunk(at as *const usize as usize, victory_list_record as *const () as usize);
