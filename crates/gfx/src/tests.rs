@@ -2573,6 +2573,15 @@ fn buffer_views_in_the_programs_form() {
     make(&srv(DXGI_FORMAT_R32_UINT, 8, 4, 0, none), at(10));
     assert_eq!(views::SPARES_TAKEN.get(), taken + 1, "taken three presents later");
     assert_eq!(engine::slot_entries(views::get().unwrap().game_slot(at(10)).unwrap()).unwrap().1, typed_twin, "the given-back twin slot");
+    // 11: a typed unordered view of 32-bit words from byte 20 (4 bytes past a 16-byte line): a
+    // counter cleared by typed stores through the slot's own view and added to through its raw
+    // twin, as the clear passes and the passes that count do (runs 6, 8, 9).
+    let u32v = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R32_UINT, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: 5, NumElements: 8, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_NONE } }, ..u };
+    call!(dev, 19, fn(P, P, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, usize), b, std::ptr::null_mut(), &u32v, at(11));
+    let counter = engine::slot_entries(views::get().unwrap().game_slot(at(11)).unwrap()).unwrap();
+    assert_ne!(counter.0, counter.1, "a typed view: a raw twin of its own");
+    assert_eq!(views::twin_facts(at(11)), Some([0x101, 4, 9, 36, 39, 0x1688, 1, 0]), "its twin from byte 16 (the 16-byte line below byte 20), 9 words");
+    assert_eq!(views::remainder(at(11)), 0, "the typed view itself has no remainder (it starts at its own first element)");
 
     // The contract check: two programs read slot 0, one raw and one structured, and others read
     // the rest in the forms their bind files say; nothing is named. A structured read of another
@@ -2627,7 +2636,7 @@ fn buffer_views_in_the_programs_form() {
         let o = mk(D3D12_HEAP_TYPE_DEFAULT, 256, uav, D3D12_RESOURCE_STATE_COMMON);
         let rb = mk(D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
         let ps = [
-            D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 6 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+            D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 9 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
             D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV, Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 0, RegisterSpace: 0, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
         ];
         let rs = D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_1, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: 2, pParameters: ps.as_ptr(), Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, ..Default::default() } } };
@@ -2636,10 +2645,14 @@ fn buffer_views_in_the_programs_form() {
         let blob = blob.unwrap();
         let root: ID3D12RootSignature = dev12.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())).unwrap();
         // As the translated programs read: bytes through the twin, at remainder + i x stride + offset.
-        const CS: &str = r#"cbuffer C : register(b0) { uint mode; uint twin; uint own; uint utwin; uint u28; uint rem; } RWByteAddressBuffer o : register(u0);
+        const CS: &str = r#"cbuffer C : register(b0) { uint mode; uint twin; uint own; uint utwin; uint u28; uint rem; uint cown; uint ctwin; uint crem; } RWByteAddressBuffer o : register(u0);
             [numthreads(1, 1, 1)] void main() {
                 if (mode == 0) { ByteAddressBuffer t = ResourceDescriptorHeap[twin]; ByteAddressBuffer s = ResourceDescriptorHeap[own];
                     o.Store(0, t.Load(0)); o.Store(4, s.Load(0)); o.Store(8, t.Load(4)); o.Store(12, s.Load(16)); }
+                else if (mode == 2) { RWBuffer<uint> c = ResourceDescriptorHeap[cown]; for (uint i = 0; i < 4; i++) { c[i] = 0; } }
+                else if (mode == 3) { RWByteAddressBuffer w = ResourceDescriptorHeap[ctwin]; for (uint i = 0; i < 4; i++) { w.InterlockedAdd(crem + 4 * i, i + 1); } }
+                else if (mode == 4) { RWBuffer<uint> c = ResourceDescriptorHeap[cown]; RWByteAddressBuffer w = ResourceDescriptorHeap[ctwin];
+                    for (uint i = 0; i < 4; i++) { o.Store(32 + 4 * i, c[i]); } o.Store(48, w.Load(crem - 4)); o.Store(52, w.Load(crem + 16)); }
                 else { RWByteAddressBuffer u = ResourceDescriptorHeap[utwin]; o.Store(16, u.Load(0));
                     RWByteAddressBuffer w = ResourceDescriptorHeap[u28];
                     o.Store(20, w.Load(rem + 2 * 28 + 4)); o.Store(24, w.Load(rem));
@@ -2661,12 +2674,25 @@ fn buffer_views_in_the_programs_form() {
         l.SetComputeRootSignature(&root);
         l.SetPipelineState(&pipe);
         l.SetComputeRootUnorderedAccessView(1, o.GetGPUVirtualAddress());
-        let k = [0u32, runs[0].1, runs[0].0, runs[3].1, runs[7].1, views::remainder(at(7))];
-        l.SetComputeRoot32BitConstants(0, 6, k.as_ptr() as _, 0);
+        // The twin's remainder is the one the programs read by the twin's host slot (t244).
+        let crem = views::twin_remainder(at(11)).unwrap();
+        let k = [0u32, runs[0].1, runs[0].0, runs[3].1, runs[7].1, views::remainder(at(7)), counter.0, counter.1, crem];
+        l.SetComputeRoot32BitConstants(0, 9, k.as_ptr() as _, 0);
         l.Dispatch(1, 1, 1);
         tr(&real, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         l.SetComputeRoot32BitConstant(0, 1, 0);
         l.Dispatch(1, 1, 1);
+        // The counter: a typed clear, then atomic adds through the twin, then both read (a UAV
+        // barrier between passes, as the game's).
+        let uavb = |r: &ID3D12Resource| {
+            let w = [2usize, r.as_raw() as usize, 0, 0]; // D3D12_RESOURCE_BARRIER_TYPE_UAV
+            l.ResourceBarrier(std::slice::from_raw_parts(w.as_ptr() as *const D3D12_RESOURCE_BARRIER, 1));
+        };
+        for m in 2..5u32 {
+            uavb(&real);
+            l.SetComputeRoot32BitConstant(0, m, 0);
+            l.Dispatch(1, 1, 1);
+        }
         tr(&o, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         tr(&real, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
         l.CopyBufferRegion(&rb, 0, &o, 0, 256);
@@ -2679,10 +2705,13 @@ fn buffer_views_in_the_programs_form() {
         }
         let mut r = std::ptr::null_mut();
         rb.Map(0, None, Some(&mut r)).unwrap();
-        let got = std::slice::from_raw_parts(r as *const u32, 8).to_vec();
+        let got = std::slice::from_raw_parts(r as *const u32, 14).to_vec();
         // Slot 7: element 2's word 1 at byte 28 + 56 + 4 (word 22), element 0 at byte 28 (word 7),
         // and element 3 written and read back where the title's element is.
-        assert_eq!(got, [12, 12, 13, 16, 256, 22, 7, 0xABCD], "slot 0 (structured, raw in its own slot) at byte 48; the unordered slot 3 at byte 1024; the 28-byte slot 7 by element");
+        assert_eq!(got[..8], [12, 12, 13, 16, 256, 22, 7, 0xABCD], "slot 0 (structured, raw in its own slot) at byte 48; the unordered slot 3 at byte 1024; the 28-byte slot 7 by element");
+        // Slot 11: the typed clear and the twin's adds meet on the same four words (bytes 20-35);
+        // the words beside them (4 and 9) keep the buffer's i.
+        assert_eq!(got[8..], [1, 2, 3, 4, 4, 9], "a typed clear and raw-twin atomic adds on the same bytes");
     }
 
     if on() {

@@ -518,6 +518,17 @@ pub(crate) fn twin_facts(game: usize) -> Option<[u32; FACT_WORDS]> {
     get()?.twin_facts(game)
 }
 
+/// The remainder of the raw twin behind game handle `game` (what a program reading the twin's
+/// host slot adds), for the tests.
+#[cfg(test)]
+pub(crate) fn twin_remainder(game: usize) -> Option<u32> {
+    let v = get()?;
+    let s = v.slot_of(game)?;
+    let h = v.in_ring(s).or_else(|| v.map[s].load(Acquire).checked_sub(1))?;
+    let th = v.twins[h as usize].load(Acquire).checked_sub(1)?;
+    REMAINDERS.get().map(|r| unsafe { *(r.ptr as *const u32).add(th as usize) })
+}
+
 /// A view of gfx's own in a persistent host slot (lane D's heap-indexed programs read it): its
 /// host slot. No resource for a ray-tracing structure's view (its address is in `d`).
 pub(crate) fn own_view(res: Option<&ID3D12Resource>, d: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Option<u32> {
