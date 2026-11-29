@@ -18,6 +18,54 @@ fn map(at: usize, p: &[u64]) -> usize {
     unsafe { map_physical_pages(at, p.len() as u64, p.as_ptr()) }
 }
 
+/// w-r3m: a view at an address in the write-only placeholder area is turned into (section,
+/// offset) when it is made. The game maps another page there: mem's lookup at a later use names the
+/// new page (it is resolved per lookup), and the remap under the earlier view is counted (that
+/// view still reads the old page).
+#[test]
+fn a_page_remapped_under_a_view_is_counted_and_a_lookup_names_the_new_page() {
+    let _serial = crate::serial();
+    let a = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    let p = pages(2);
+    assert_eq!(map(a, &p[..1]), a);
+    let old = page_at(a + 8);
+    assert_eq!(old, page_of(p[0]).map(|(s, o)| (s, o + 8)));
+    crate::viewed(a as u64 + 8, 64);
+    let stale = crate::viewed::stale();
+    unmap_pages(a, 1);
+    assert_eq!(map(a, &p[1..2]), a);
+    assert_eq!(crate::viewed::stale(), stale + 1, "the unmap under the view is counted, once");
+    assert_eq!(page_at(a + 8), page_of(p[1]).map(|(s, o)| (s, o + 8)), "a lookup now names the new page");
+    assert_ne!(page_at(a + 8), old);
+}
+
+/// w-r3m form (a): a buffer the card writes over pages that are not one run in the section (the
+/// game's own order) gets a card home of its whole length; one over a single run, one the card
+/// does not write, one under a registered home, and the PC-memory form off, do not.
+#[test]
+fn a_card_written_buffer_over_scattered_pages_gets_a_card_home() {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    let _serial = crate::serial();
+    let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let p = pages(3);
+    let (s0, o0) = page_of(p[0]).unwrap();
+    assert_eq!(page_of(p[2]), Some((s0, o0 + 2 * PAGE as u64)), "the pages lie in order in their section");
+    // Scattered: p0 then p2 at adjacent addresses.
+    let a = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    assert_eq!(map(a, &p[..1]), a);
+    assert_eq!(map(a + PAGE, &p[2..3]), a + PAGE);
+    assert!(resources::wants_card_home(uav, true, a, 2 * PAGE), "card-written, scattered: a card home");
+    assert!(!resources::wants_card_home(D3D12_RESOURCE_FLAGS(0), true, a, 2 * PAGE), "not card-written: the area's window");
+    assert!(!resources::wants_card_home(uav, false, a, 2 * PAGE), "the area on the card: its pieces are one memory already");
+    assert!(!resources::wants_card_home(uav, true, a, PAGE), "inside one page run: the area's window (X-703)");
+    // One run: p0, p1 in order.
+    let b = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    assert_eq!(map(b, &p[..2]), b);
+    assert!(!resources::wants_card_home(uav, true, b, 2 * PAGE), "one run of pages: the area's window");
+    unmap_pages(a, 2);
+    unmap_pages(b, 2);
+}
+
 #[test]
 fn page_numbers_fit_the_games_field() {
     let _serial = crate::serial();

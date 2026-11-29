@@ -3412,6 +3412,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
             let elem = srv_elem(&v);
             let (off, left) = (home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem));
             views::set_address(game, addr + b.FirstElement * elem);
+            mem::viewed(addr + b.FirstElement * elem, b.NumElements as u64 * elem);
             if engine::on() && !structured_on_host_raw(buffer_format(v.Format, b.StructureByteStride), b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0) {
                     raw_twin(game, home.resource.as_raw(), off, b.NumElements as u64 * elem, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, false);
@@ -3420,6 +3421,9 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
                     return viewcache::srv(dev, home.resource.as_raw(), Some(&d), h);
                 }
                 ENGINE_RAW_VIEWS.hit();
+            }
+            if b.NumElements as u64 * elem > left {
+                cut_note(false, &r, addr + b.FirstElement * elem, b.NumElements as u64 * elem);
             }
             let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem, addr + b.FirstElement * elem);
             set_view_remainder(game, rem);
@@ -3438,6 +3442,23 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
             viewcache::srv(dev, t.as_raw(), Some(&v), h)
         }
         _ => viewcache::srv(dev, std::ptr::null_mut(), Some(&null_srv(&v)), h),
+    }
+}
+
+static CUT_UAVS: host::Counter = host::Counter::new("gfx: unordered-access views at a GPU address cut to their home (the card's writes past the cut are lost)");
+static CUT_SRVS: host::Counter = host::Counter::new("gfx: shader-resource views at a GPU address cut to their home (reads past the cut give nothing)");
+
+/// A view at a GPU address cut to its home (C21): which kind, what the game says lies there,
+/// and whether the card writes it (an unordered-access view, or a resource that allows one).
+fn cut_note(uav: bool, r: &D3D12_RESOURCE_DESC, at: u64, bytes: u64) {
+    let n = if uav { CUT_UAVS.hit() } else { CUT_SRVS.hit() };
+    if n <= 32 {
+        let writes = uav || r.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
+        let live = match mem::live_resource_at(at) {
+            Some((b, l, card)) => format!("inside the live resource at {b:#x} ({l} bytes{})", if card { ", homed on the card" } else { "" }),
+            None => "under no live resource (a view at a bare address)".into(),
+        };
+        host::log!("gfx: the cut view at {at:#x} ({bytes} bytes) is {}; what lies there is described as {} bytes, flags {:#x}: the card {}; {live}", if uav { "an unordered-access view" } else { "a shader-resource view" }, r.Width, r.Flags.0, if writes { "writes it" } else { "only reads it" });
     }
 }
 
@@ -3475,6 +3496,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             let elem = uav_elem(&v);
             let (off, left) = (home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem));
             views::set_address(game, addr + b.FirstElement * elem);
+            mem::viewed(addr + b.FirstElement * elem, b.NumElements as u64 * elem);
             if engine::on() && !structured_on_host_raw(buffer_format(v.Format, b.StructureByteStride), b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0) {
                     raw_twin(game, home.resource.as_raw(), off, b.NumElements as u64 * elem, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, true);
@@ -3483,6 +3505,9 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
                     return viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&d), h);
                 }
                 ENGINE_RAW_VIEWS.hit();
+            }
+            if b.NumElements as u64 * elem > left {
+                cut_note(true, &r, addr + b.FirstElement * elem, b.NumElements as u64 * elem);
             }
             let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem, addr + b.FirstElement * elem);
             set_view_remainder(game, rem);
