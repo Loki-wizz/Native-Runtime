@@ -2434,10 +2434,11 @@ fn world(timing: bool) {
     let not_known = LAYOUT_NOT_KNOWN.get();
     engine::before_draw(&mut st, &rs, &l);
     // The check is off in release test builds and under VICTORY_CONTRACTS=0: nothing to count.
-    // `rt`'s layout is the submitted one (the layout model's); with the model off no list here
-    // moved it, so its layout at the draw is not known and not judged (run 16's 9 of 33).
+    // No list here moved `rt`, so its layout at the draw is not known and not judged, with the
+    // layout model on or off: the submitted layout is not the draw's (run 16's 9 of 33; run 25's
+    // 7,517 judged that way with the model on).
     for (k, b) in kinds.iter().zip(&before).filter(|_| on()) {
-        if std::ptr::eq(*k, &ENTRY_LAYOUT) && !crate::layouts::on() {
+        if std::ptr::eq(*k, &ENTRY_LAYOUT) {
             assert_eq!(k.get(), *b, "not judged from another list's layout");
             assert!(LAYOUT_NOT_KNOWN.get() > not_known, "counted as not known");
             continue;
@@ -3119,8 +3120,29 @@ fn states_on_homes(k: StatesKit) {
         assert_eq!((c5[5], c5[6]), (c4[5] + 1, c4[6] + 1), "a writing list after a reading one: a new ExecuteCommandLists: {c4:?} -> {c5:?}");
     }
     let e4 = if model_on { debug_errors() } else { e3 };
+
+    // 5. Lane S, round 3g: the game's enhanced buffer barriers (slot 146) on windows of the home,
+    //    which now reach it: two windows of the one home in one group with different state pairs
+    //    (the game batches up to 1,024: its copy-dest -> indirect-argument and its shader-resource
+    //    -> unordered forms), after gfx's own legacy move of the home for a copy in the same list,
+    //    then an ExecuteIndirect from the window (gfx's legacy move to INDIRECT_ARGUMENT).
+    open();
+    call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)].as_ptr());
+    compute_binds(0);
+    copy_in(list, w1);
+    let sent = crate::BUFFER_BARRIERS_PC.get();
+    let bb = |w: P, sync: [u64; 2], access: [u64; 2]| [sync[0] | sync[1] << 32, access[0] | access[1] << 32, w as u64, 0, u64::MAX];
+    let group = [bb(w1, [0x200, 0x800], [0x400, 0x200]), bb(w2, [0x80, 0x1000], [0x80, 0x10])].concat();
+    call!(list, 146, fn(u32, *const [u64; 2]), 1, &[2u64 | 2 << 32, group.as_ptr() as u64]);
+    assert_eq!(crate::BUFFER_BARRIERS_PC.get(), sent + 2, "both of the game's barriers reached the home");
+    ei(w1, 28, 2200);
+    out_back(list);
+    run(&[list], 26);
+    assert_eq!(read(rb_out, 32)[28..32], [2200, 2201, 2202, 2203], "dispatched from the copied records after the game's barriers");
+    let e5 = debug_errors();
+    println!("states 5 (the game's enhanced buffer barriers on two windows of one home, beside gfx's legacy moves): {} errors {:?}", e5 - e4, texts());
     mem::clear_home(home_va, 1);
-    assert_eq!((e1 - e0, e2 - e1, e3 - e2, e4 - e3), (0, 0, 0, 0), "debug-layer errors in the state cases: {:?}", texts());
+    assert_eq!((e1 - e0, e2 - e1, e3 - e2, e4 - e3, e5 - e4), (0, 0, 0, 0, 0), "debug-layer errors in the state cases: {:?}", texts());
 }
 
 /// Run 16's screen-door draws drawn solid (139, every one with a fade form made later) and the
@@ -3488,6 +3510,66 @@ fn waits_and_writes_keep_the_consoles_order_on_warp() {
     finished(fc, 6);
     assert_eq!(read(p9.1)[1], 2, "(b) the closed list ran twice");
 
+    if debug_layer_on() {
+        assert_eq!(debug_errors(), errors_before, "no debug-layer errors");
+    }
+}
+
+/// Lane S, round 3g: the game's buffer barrier on a buffer whose home is game memory opened for
+/// the card (a window of one home, slot 133: the game's pools, mem's pieces) reaches the card's
+/// list. Before, a split buffer's barriers went only to its card parts, so a dispatch's writes
+/// there met the next ExecuteIndirect with no barrier (the garbage-size families). The barrier is
+/// the game's own UAV -> indirect-argument form (its state 5 -> 6: ALL_SHADING, UNORDERED_ACCESS
+/// -> EXECUTE_INDIRECT, INDIRECT_ARGUMENT), and the debug layer takes it on that home.
+#[test]
+fn a_buffer_barrier_on_a_home_in_pc_memory_reaches_the_card_on_warp() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let dev12 = device().unwrap();
+    let errors_before = debug_errors();
+    let mut q: P = std::ptr::null_mut();
+    assert!(call!(dev, 8, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[0, 0, 0, 1], &NO_IID, &mut q).is_ok());
+    let (mut a, mut l): (P, P) = (std::ptr::null_mut(), std::ptr::null_mut());
+    assert!(call!(dev, 9, fn(u32, *const GUID, *mut P) -> HRESULT, 0, &NO_IID, &mut a).is_ok());
+    assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[0, 2, 1, 0], a, std::ptr::null_mut(), &NO_IID, &mut l).is_ok());
+    // The home: game memory opened as a heap, one buffer over it (as mem's `buffer_over`).
+    let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let buf = |w: u64, f: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: w, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: f, ..Default::default() };
+    let len = 1usize << 16;
+    let mem_at = unsafe { windows::Win32::System::Memory::VirtualAlloc(None, len, windows::Win32::System::Memory::MEM_RESERVE | windows::Win32::System::Memory::MEM_COMMIT, windows::Win32::System::Memory::PAGE_READWRITE) };
+    let heap: ID3D12Heap = unsafe { dev12.cast::<ID3D12Device3>().unwrap().OpenExistingHeapFromAddress(mem_at) }.expect("game memory opened as a heap");
+    let home: ID3D12Resource = {
+        let d = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | uav, ..buf(len as u64, uav) };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev12.CreatePlacedResource(&heap, 0, &d, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let home_va = 0x5310_0000_0000usize;
+    mem::set_home(home_va, len, &home, 0);
+    // The game's records buffer: a window of the home (slot 133).
+    let d = buf(256, uav);
+    let d1 = D3D12_RESOURCE_DESC1 { Dimension: d.Dimension, Width: d.Width, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: d.SampleDesc, Layout: d.Layout, Flags: d.Flags, ..Default::default() };
+    let mut w: P = std::ptr::null_mut();
+    assert!(call!(dev, 133, fn(u64, *const D3D12_RESOURCE_DESC1, i32, *const c_void, *const GUID, *mut P) -> HRESULT, (home_va + 0x100) as u64, &d1, -1, std::ptr::null(), &NO_IID, &mut w).is_ok());
+    assert_eq!(real_of(w), home.as_raw(), "a window of the home");
+    assert!(crate::is_split(w), "a window has its home as its one part");
+    // The game's barrier (slot 146, one buffer group): state 5 -> 6.
+    let sent = crate::BUFFER_BARRIERS_PC.get();
+    let e = [0x1000u64 | 0x800 << 32, 0x10u64 | 0x200 << 32, w as u64, 0, u64::MAX];
+    call!(l, 146, fn(u32, *const [u64; 2]), 1, &[2u64 | 1 << 32, e.as_ptr() as u64]);
+    assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
+    assert_eq!(crate::BUFFER_BARRIERS_PC.get(), sent + 1, "the game's barrier reached the home in PC memory");
+    call!(q, 35, fn(u32, *const P, u64, u32), 1, [l].as_ptr(), 0, 0);
+    let mut f: P = std::ptr::null_mut();
+    assert!(call!(dev, 36, fn(u64, u32, *const GUID, *mut P) -> HRESULT, 0, 0, &NO_IID, &mut f).is_ok());
+    let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+    assert!(call!(q, 16, fn(P, u64) -> HRESULT, f, 1).is_ok());
+    assert!(call!(f, 9, fn(u64, HANDLE) -> HRESULT, 1, event).is_ok());
+    assert_eq!(unsafe { WaitForSingleObject(event, 10_000) }, windows::Win32::Foundation::WAIT_OBJECT_0, "the card reached 1");
     if debug_layer_on() {
         assert_eq!(debug_errors(), errors_before, "no debug-layer errors");
     }
