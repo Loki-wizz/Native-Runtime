@@ -319,6 +319,14 @@ fn panics_stop() {
         let before = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             host::log!("gfx: PANIC {info}");
+            // The test harness captures the line above, and the stop below ends the binary before
+            // it prints it: write it past the capture, so an aborted suite names its test.
+            #[cfg(test)]
+            {
+                use std::io::Write;
+                let t = std::thread::current();
+                let _ = writeln!(std::io::stderr(), "gfx: PANIC in {}: {info}", t.name().unwrap_or("?"));
+            }
             before(info);
             host::stop_now("gfx: a panic in our code");
         }));
