@@ -2642,6 +2642,11 @@ fn buffer_views_in_the_programs_form() {
     assert_ne!(counter.0, counter.1, "a typed view: a raw twin of its own");
     assert_eq!(views::twin_facts(at(11)), Some([0x101, 4, 9, 36, 39, 0x1688, 1, 0]), "its twin from byte 16 (the 16-byte line below byte 20), 9 words");
     assert_eq!(views::remainder(at(11)), 0, "the typed view itself has no remainder (it starts at its own first element)");
+    // 12: a structured view of 4-byte elements (format unknown, stride 4) from byte 8, read typed
+    // (`buffer_load_format_x`, as the light probes' GenerateArgs reads its counters): R32_UINT, the
+    // word whole, not R8G8B8A8_UNORM (a 0xFF byte read as 1.0).
+    make(&srv(DXGI_FORMAT_UNKNOWN, 2, 8, 4, none), at(12));
+    let words = engine::slot_entries(views::get().unwrap().game_slot(at(12)).unwrap()).unwrap();
 
     // The contract check: two programs read slot 0, one raw and one structured, and others read
     // the rest in the forms their bind files say; nothing is named. A structured read of another
@@ -2696,7 +2701,7 @@ fn buffer_views_in_the_programs_form() {
         let o = mk(D3D12_HEAP_TYPE_DEFAULT, 256, uav, D3D12_RESOURCE_STATE_COMMON);
         let rb = mk(D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
         let ps = [
-            D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 9 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+            D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 10 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
             D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV, Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 0, RegisterSpace: 0, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
         ];
         let rs = D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_1, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: 2, pParameters: ps.as_ptr(), Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, ..Default::default() } } };
@@ -2705,10 +2710,11 @@ fn buffer_views_in_the_programs_form() {
         let blob = blob.unwrap();
         let root: ID3D12RootSignature = dev12.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())).unwrap();
         // As the translated programs read: bytes through the twin, at remainder + i x stride + offset.
-        const CS: &str = r#"cbuffer C : register(b0) { uint mode; uint twin; uint own; uint utwin; uint u28; uint rem; uint cown; uint ctwin; uint crem; } RWByteAddressBuffer o : register(u0);
+        const CS: &str = r#"cbuffer C : register(b0) { uint mode; uint twin; uint own; uint utwin; uint u28; uint rem; uint cown; uint ctwin; uint crem; uint sown; } RWByteAddressBuffer o : register(u0);
             [numthreads(1, 1, 1)] void main() {
                 if (mode == 0) { ByteAddressBuffer t = ResourceDescriptorHeap[twin]; ByteAddressBuffer s = ResourceDescriptorHeap[own];
                     o.Store(0, t.Load(0)); o.Store(4, s.Load(0)); o.Store(8, t.Load(4)); o.Store(12, s.Load(16)); }
+                else if (mode == 5) { Buffer<uint> t = ResourceDescriptorHeap[sown]; o.Store(56, t[5]); }
                 else if (mode == 2) { RWBuffer<uint> c = ResourceDescriptorHeap[cown]; for (uint i = 0; i < 4; i++) { c[i] = 0; } }
                 else if (mode == 3) { RWByteAddressBuffer w = ResourceDescriptorHeap[ctwin]; for (uint i = 0; i < 4; i++) { w.InterlockedAdd(crem + 4 * i, i + 1); } }
                 else if (mode == 4) { RWBuffer<uint> c = ResourceDescriptorHeap[cown]; RWByteAddressBuffer w = ResourceDescriptorHeap[ctwin];
@@ -2736,8 +2742,10 @@ fn buffer_views_in_the_programs_form() {
         l.SetComputeRootUnorderedAccessView(1, o.GetGPUVirtualAddress());
         // The twin's remainder is the one the programs read by the twin's host slot (t244).
         let crem = views::twin_remainder(at(11)).unwrap();
-        let k = [0u32, runs[0].1, runs[0].0, runs[3].1, runs[7].1, views::remainder(at(7)), counter.0, counter.1, crem];
-        l.SetComputeRoot32BitConstants(0, 9, k.as_ptr() as _, 0);
+        let k = [0u32, runs[0].1, runs[0].0, runs[3].1, runs[7].1, views::remainder(at(7)), counter.0, counter.1, crem, words.0];
+        l.SetComputeRoot32BitConstants(0, 10, k.as_ptr() as _, 0);
+        l.Dispatch(1, 1, 1);
+        l.SetComputeRoot32BitConstant(0, 5, 0);
         l.Dispatch(1, 1, 1);
         tr(&real, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         l.SetComputeRoot32BitConstant(0, 1, 0);
@@ -2765,13 +2773,15 @@ fn buffer_views_in_the_programs_form() {
         }
         let mut r = std::ptr::null_mut();
         rb.Map(0, None, Some(&mut r)).unwrap();
-        let got = std::slice::from_raw_parts(r as *const u32, 14).to_vec();
+        let got = std::slice::from_raw_parts(r as *const u32, 15).to_vec();
         // Slot 7: element 2's word 1 at byte 28 + 56 + 4 (word 22), element 0 at byte 28 (word 7),
         // and element 3 written and read back where the title's element is.
         assert_eq!(got[..8], [12, 12, 13, 16, 256, 22, 7, 0xABCD], "slot 0 (structured, raw in its own slot) at byte 48; the unordered slot 3 at byte 1024; the 28-byte slot 7 by element");
         // Slot 11: the typed clear and the twin's adds meet on the same four words (bytes 20-35);
         // the words beside them (4 and 9) keep the buffer's i.
-        assert_eq!(got[8..], [1, 2, 3, 4, 4, 9], "a typed clear and raw-twin atomic adds on the same bytes");
+        assert_eq!(got[8..14], [1, 2, 3, 4, 4, 9], "a typed clear and raw-twin atomic adds on the same bytes");
+        // Slot 12: element 5 from byte 8 is word 7, read whole by a typed load.
+        assert_eq!(got[14], 7, "a typed read of a 4-byte structured view takes the word");
     }
 
     if on() {
