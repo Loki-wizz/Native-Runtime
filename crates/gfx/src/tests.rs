@@ -2786,7 +2786,9 @@ fn buffer_views_in_the_programs_form() {
 
     // The contract check: two programs read slot 0, one raw and one structured, and others read
     // the rest in the forms their bind files say; nothing is named. A structured read of another
-    // element size than the title's view is (no twin can meet it) is named.
+    // element size than the title's structured view is not named (xlate steps by the view's own
+    // stride, as the console does: run 19's ped materials); a typed read of another element size
+    // than the title's typed view is (no twin can meet it).
     use engine::contract::*;
     let check = |views_: &str| {
         let bind = engine::parse(&format!("stage\tCs\nuser_dwords\t1\nuser\t0\t1\tTable\t0\n{views_}")).unwrap();
@@ -2801,20 +2803,27 @@ fn buffer_views_in_the_programs_form() {
         check("view\t1\t0\tsrv\traw\t0\t0\nview\t1\t1\tsrv\traw\t0\t0\nview\t1\t3\tuav\traw\t0\t0\nview\t1\t4\tsrv\traw\t0\t0\nview\t1\t5\tsrv\traw\t0\t0\nview\t1\t2\tsrv\traw\t0\t0\n"),
         check("view\t1\t0\tsrv\tstructured\t16\t0\nview\t1\t1\tsrv\ttyped\t16\t0\nview\t1\t3\tuav\tstructured\t8\t0\nview\t1\t5\tsrv\tstructured\t32\t0\n"),
         check("view\t1\t0\tsrv\tstructured\t8\t0\n"),
+        check("view\t1\t1\tsrv\ttyped\t8\t0\n"),
     ];
     println!("ENTRY_FORM per check (raw readers, the title's form, another element size): {red:?}");
-    // Row C2: a read past a view's end counted by the view's form. Slot 0 is structured (160
-    // bytes), slot 2 raw (64): both short, only slot 0 strided (the console reads past it).
+    // Row C2: a read past a view's end counted by the game's view's form. Slot 0 is structured
+    // (160 bytes), slot 2 raw (64), slot 1 typed (64): each short, counted structured, neither,
+    // typed. A raw read of slot 1 goes through its raw twin and is still counted typed.
     let short = |views_: &str| {
         let bind = engine::parse(&format!("stage\tCs\nuser_dwords\t1\nuser\t0\t1\tTable\t0\n{views_}")).unwrap();
         let (rs, l) = engine::root_signature(&dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind)]).unwrap();
         let mut st = engine::ListState::default();
         st.table(1, at(0) as u64);
-        let before = (ENTRY_SHORT.get(), SHORT_STRIDED.get());
+        let before = [ENTRY_SHORT.get(), SHORT_STRUCTURED.get(), SHORT_TYPED.get()];
         engine::before_draw(&mut st, &rs, &l);
-        (ENTRY_SHORT.get() - before.0, SHORT_STRIDED.get() - before.1)
+        [ENTRY_SHORT.get() - before[0], SHORT_STRUCTURED.get() - before[1], SHORT_TYPED.get() - before[2]]
     };
-    let shorts = [short("view\t1\t0\tsrv\tstructured\t16\t200\n"), short("view\t1\t2\tsrv\traw\t0\t100\n")];
+    let shorts = [
+        short("view\t1\t0\tsrv\tstructured\t16\t200\n"),
+        short("view\t1\t2\tsrv\traw\t0\t100\n"),
+        short("view\t1\t1\tsrv\ttyped\t16\t100\n"),
+        short("view\t1\t1\tsrv\traw\t0\t100\n"),
+    ];
     // The slot table: each slot's own host slot, and the twin a raw reader reads.
     let v = views::get().unwrap();
     let runs: Vec<(u32, u32)> = (0..9).map(|k| engine::slot_entries(v.game_slot(at(k)).unwrap()).unwrap()).collect();
@@ -2933,8 +2942,8 @@ fn buffer_views_in_the_programs_form() {
     }
 
     if on() {
-        assert_eq!(red, [0, 0, 1], "ENTRY_FORM per check: raw readers, the title's form, another element size");
-        assert_eq!(shorts, [(1, 1), (1, 0)], "short entries: a structured view counted as strided, a raw one not");
+        assert_eq!(red, [0, 0, 0, 1], "ENTRY_FORM per check: raw readers, the title's form, a structured read of another element size, a typed one");
+        assert_eq!(shorts, [[1, 1, 0], [1, 0, 0], [1, 0, 1], [1, 0, 1]], "short entries by the game's view's form: structured, raw, typed, typed read raw through its twin");
     }
     engine::TEST_ENGINE.set(false);
     if debug_layer_on() {
