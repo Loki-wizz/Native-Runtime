@@ -14,12 +14,15 @@ use crate::pages::PAGE;
 use crate::MapEvent;
 
 static VIEWED: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
-static STALE: host::Counter = host::Counter::new("mem: pages of a placeholder region unmapped or remapped after a view was made at their address (an upper bound: a view still live there reads the old page)");
+static STALE: host::Counter = host::Counter::new("mem: pages of the write-only placeholder area unmapped or remapped after a view was made at their address (an upper bound: a view still live there reads the old page)");
 
 /// A view at a GPU address over `[va, va+len)`: its pages in placeholder regions are noted.
 pub fn viewed(va: u64, len: u64) {
     let (va, len) = (va as usize, len.max(1) as usize);
-    if !crate::region_at(va).is_some_and(|r| matches!(r.home, crate::Home::Placeholder | crate::Home::Part)) {
+    // The write-only placeholder area only (row G's region): the streaming windows remap their
+    // pages all the time by design, and stream follows those maps itself.
+    // ponytail: a global lock and a region lookup per view made at an address; drop once a run shows 0.
+    if !crate::region_at(va).is_some_and(|r| r.what == "write-only placeholder area") {
         return;
     }
     let mut g = VIEWED.lock().unwrap_or_else(|e| e.into_inner());
