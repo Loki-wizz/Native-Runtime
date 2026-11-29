@@ -4063,7 +4063,8 @@ fn every_recording_slot_of_the_list_table_makes_its_list_a_holder() {
 }
 
 /// Run 21b's release rows on WARP: with 600 lists made and idle a release is let go and a card
-/// mark passes at once; one list that recorded a use holds both until its submission has run;
+/// mark passes at once; one list that recorded a use holds both until its submission has run,
+/// and what is released between its runs until it has run again (r3i);
 /// a reset through slot 139 (the thunk first, then the reset) leaves the list holding nothing.
 #[test]
 fn a_release_waits_only_for_lists_that_recorded() {
@@ -4127,19 +4128,39 @@ fn a_release_waits_only_for_lists_that_recorded() {
     // Its submission, run to the end; the next drain lets both go.
     assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
     call!(queue, 35, fn(u32, *const P, u64, u32), 1, &l, 0, 0);
-    assert_eq!(holders(), 0, "a submitted list holds nothing (its holds are the queue's)");
+    assert_eq!(holders(), 1, "a submitted list still holds (it may run again until its reset)");
+    assert!(pre(l).held.lock().unwrap().is_empty(), "what it held went with the run");
     let q = pre(queue);
-    while unsafe { q.fence.get().unwrap().GetCompletedValue() } < q.signalled.load(Acquire) {
-        std::thread::yield_now();
-    }
-    drain();
+    let ran = || {
+        while unsafe { q.fence.get().unwrap().GetCompletedValue() } < q.signalled.load(Acquire) {
+            std::thread::yield_now();
+        }
+        drain();
+    };
+    ran();
     assert_eq!(refs(&r), before, "let go once the list ran");
     assert!(mark.passed(), "the mark passed once the list ran");
 
+    // r3i (gate6q): the game runs a closed list again without a reset. A release between its
+    // runs is held by the list, the first run done, until the second has run.
+    release_after_recorded(vec![r.clone()]);
+    let mark = card_mark();
+    assert_eq!(refs(&r), before + 1, "held for the list's next run");
+    assert!(!mark.passed());
+    call!(queue, 35, fn(u32, *const P, u64, u32), 1, &l, 0, 0);
+    ran();
+    assert_eq!(refs(&r), before, "let go once the list ran again");
+    assert!(mark.passed(), "the mark passed once the list ran again");
+
     // Slot 139 (a reset with console flags 0) goes through the thunk, then resets: not holding.
     assert!(call!(allocs[7], 8, fn() -> HRESULT,).is_ok());
+    // Held across the reset only by the queue, if its last run is still on the card.
+    release_after_recorded(vec![r.clone()]);
     assert!(call!(l, 139, fn(P, P, u32) -> HRESULT, allocs[7], std::ptr::null_mut(), 0).is_ok());
     assert_eq!(holders(), 0, "a reset list holds nothing until it records");
+    assert_eq!(refs(&r), before, "a release held for the next run is let go at the reset (its runs done)");
+    release_after_recorded(vec![r.clone()]);
+    assert_eq!(refs(&r), before, "and the next release is let go at once");
     call!(l, 20, fn(u32), 4);
     assert_eq!(holders(), 1, "its first recorded call makes it a holder");
     // A list released while holding leaves the holders (release_later must never reach it).
