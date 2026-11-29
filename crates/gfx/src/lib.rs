@@ -7033,6 +7033,9 @@ fn layout_access(l: u32) -> Option<D3D12_BARRIER_ACCESS> {
 static LEGACY_SIMULTANEOUS: host::Counter = host::Counter::new("gfx layouts: legacy transitions sent as enhanced on a simultaneous-access texture (it no longer decays to COMMON at the submission's end)");
 static LEGACY_TEXTURE: host::Counter = host::Counter::new("gfx: the game's legacy texture transitions (slot 26) sent as enhanced texture barriers, as the console does (error 1350's class)");
 static LEGACY_TEXTURE_BEGINS: host::Counter = host::Counter::new("gfx: the game's legacy texture transitions that only begin a split barrier (the move made at its end)");
+static BUFFER_BARRIER_LINES: AtomicU32 = AtomicU32::new(0);
+pub(crate) static BUFFER_BARRIERS_PC: host::Counter = host::Counter::new("gfx: the game's enhanced buffer barriers sent on a home in PC memory (the card writes and reads it there)");
+static BUFFER_BARRIERS_LEFT: host::Counter = host::Counter::new("gfx: the game's enhanced buffer barriers left out on an upload or read-back part (its state is fixed for life)");
 static ENHANCED_BARRIERS: host::Counter =host::Counter::new("gfx: enhanced barriers (list slot 146)");
 
 /// Diag: once per resource and direction, a barrier with layout 31 on either side, as the game
@@ -7097,7 +7100,32 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 continue;
             }
             if ty == 2 && is_split(o) {
-                for p in pre(o).parts.get().unwrap().iter().filter(|p| p.card) {
+                // Every part the card can write: its card buffers and the homes in PC memory it
+                // reads and writes (the game's pools opened for the card, mem's pieces). Lane S,
+                // round 3g: only card parts took the game's buffer barriers, so a dispatch's
+                // writes into a buffer in PC memory met the next ExecuteIndirect, or the next
+                // program reading them, with no barrier between (the garbage-size families: the
+                // cascade records and the ptfx draw records live there, lane I2's F21, F23). An
+                // upload or read-back part keeps its state for life and takes none.
+                let parts = pre(o).parts.get().unwrap();
+                if BUFFER_BARRIER_LINES.fetch_add(1, Relaxed) < 32 {
+                    let ps: Vec<String> = parts.iter().map(|p| format!("+{:#x} {} bytes {} {:p}", p.offset, p.len, if p.card { "card" } else if states::tracked(p.res.as_raw()) { "PC home" } else { "upload/read-back" }, p.res.as_raw())).collect();
+                    host::log!("gfx: the game's buffer barrier on {:#x} (list {}): sync {:#x} -> {:#x}, access {:#x} -> {:#x}; parts {ps:?}", pre(o).at.load(Relaxed), object_name(real_of(this)), e[0] as u32, (e[0] >> 32) as u32, e[1] as u32, (e[1] >> 32) as u32);
+                }
+                // One entry per real resource (two parts can share one home).
+                let mut sent: Vec<usize> = Vec::new();
+                for p in parts.iter() {
+                    if !p.card && !states::tracked(p.res.as_raw()) {
+                        BUFFER_BARRIERS_LEFT.hit();
+                        continue;
+                    }
+                    if sent.contains(&(p.res.as_raw() as usize)) {
+                        continue;
+                    }
+                    sent.push(p.res.as_raw() as usize);
+                    if !p.card {
+                        BUFFER_BARRIERS_PC.hit();
+                    }
                     let mut e = e.to_vec();
                     (e[2], e[3], e[4]) = (p.res.as_raw() as u64, 0, u64::MAX);
                     v.extend_from_slice(&e);
