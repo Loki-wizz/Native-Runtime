@@ -726,7 +726,8 @@ struct Pre {
     /// Lists: what must outlive this list's next submission.
     held: Mutex<Vec<Arc<Held>>>,
     /// Lists: in `OPEN_LISTS` (holds releases and card marks): set at its first recorded call
-    /// since its creation or reset (`victory_list_record`), cleared at its reset and submission.
+    /// since its creation or reset (`victory_list_record`), cleared at its reset and at its
+    /// submission (unless it `reruns`).
     holder: AtomicBool,
     /// Queues: our fence, signalled after each of the game's submissions, and what waits on it.
     fence: OnceLock<ID3D12Fence>,
@@ -743,6 +744,11 @@ struct Pre {
     /// Lists: submitted since the last reset (a second submit without a reset runs the same
     /// recording again).
     submitted_once: std::sync::atomic::AtomicBool,
+    /// Lists: seen to run a recording again without a reset (gate6q). From then on a submission
+    /// leaves it a holder until its reset (its holds go with each run). Kept across resets: the
+    /// game takes lists from a pool and resets them only at the take (X-435), so a list
+    /// submitted once may sit unreset; only lists that really run again keep holding.
+    reruns: std::sync::atomic::AtomicBool,
     /// Queues: fences this queue waits on before its next execute (`wait_before_next_submits`).
     waits: Mutex<Vec<(ID3D12Fence, u64)>>,
     /// Queues: the timestamps that time each submission (lane A's meter).
@@ -1058,8 +1064,10 @@ pub fn card_mark_until() -> (CardMark, impl FnOnce()) {
 }
 
 /// The lists that hold releases and card marks: those that recorded a call since their creation
-/// or reset and are not yet submitted. A list made or reset and idle references nothing on the
-/// card, so it holds nothing (run 21b: the game keeps about 600 such lists).
+/// or reset and are not yet submitted, and those seen to run again without a reset (until their
+/// reset). A list made or reset and idle references nothing on the card, so it holds nothing
+/// (run 21b: the game keeps about 600 such lists). At each submission a list's holds go to the
+/// queue with that run.
 static OPEN_LISTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static QUEUES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 pub static HELD: host::Counter = host::Counter::new("gfx: resources held for release at a fence");
@@ -1076,8 +1084,9 @@ pub(crate) fn hold_with_list(list: *mut c_void, r: ID3D12Resource) {
 /// The one deferred release for card memory (rt's retired structures, stream's dropped
 /// textures and copies, mem's replaced homes, gfx's released objects): the objects are released
 /// when every list that had recorded before this call (since its creation or reset) has been
-/// submitted and completed (or discarded) and every queue has finished what it was given before
-/// this call. The cost is one push for each such list and each busy queue.
+/// submitted and completed (or discarded), every list that runs again without a reset has run
+/// once more or been reset, and every queue has finished what it was given before this call.
+/// The cost is one push for each such list and each busy queue.
 pub fn release_after_recorded<T: Into<windows::core::IUnknown>>(items: Vec<T>) {
     if items.is_empty() {
         return;
@@ -3083,7 +3092,8 @@ fn home_parts(va: u64, len: u64) -> Option<Vec<Part>> {
     let mut ps = Vec::new();
     let mut at = 0;
     while at < len {
-        let h = mem::home(va + at).filter(|h| h.contiguous > 0)?;
+        // A texture's home is no buffer's: the bytes under it, or none (mem::buffer_home).
+        let h = mem::buffer_home(va + at, mem::Access::Unknown).filter(|h| h.contiguous > 0)?;
         let n = h.contiguous.min(len - at);
         ps.push(Part { offset: at, len: n, res: h.resource, res_off: h.offset, card: false });
         at += n;
@@ -5005,6 +5015,7 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
     static RUN_TWICE: host::Counter = host::Counter::new("gfx: lists executed again without a reset since their last execute (the same recording run twice)");
     for &l in &game {
         if pre(l as *mut c_void).submitted_once.swap(true, Relaxed) {
+            pre(l as *mut c_void).reruns.store(true, Relaxed);
             if RUN_TWICE.hit() <= 8 {
                 host::log!("gfx: list {:#x} executed again without a reset", l);
             }
@@ -5097,11 +5108,24 @@ fn submit(this: usize, game: &[usize]) {
         }
         let mut open = OPEN_LISTS.lock().unwrap();
         let mut waiting = q.waiting.lock().unwrap();
+        // (lane I1, r3i) A submission takes a list out of the holders, unless it is one seen to
+        // run again without a reset (gate6q: Direct3D lets a closed list run again): that one
+        // holds on until its reset, what it held going with each run. Not every submitted list:
+        // the game resets a list only when it takes it from its pool again (X-435), so a list
+        // submitted once may sit unreset there, and holding it would keep every release.
         for &l in game {
-            open.retain(|&o| o != l as usize);
-            pre(l).holder.store(false, Relaxed);
+            let p = pre(l);
+            if !p.reruns.load(Relaxed) {
+                open.retain(|&o| o != l as usize);
+                p.holder.store(false, Relaxed);
+            } else if !p.holder.load(Relaxed) {
+                open.push(l as usize);
+                p.holder.store(true, Relaxed);
+            }
         }
-        host::meter::gauge("gfx: lists holding releases (recorded since made or reset, not yet submitted: each holds every release and card mark made meanwhile)", open.len() as f64);
+        let rerun = open.iter().filter(|&&o| pre(o as *mut c_void).reruns.load(Relaxed)).count();
+        host::meter::gauge("gfx: lists holding releases (recorded since made or reset and not submitted, or run again without a reset: each holds every release and card mark made meanwhile)", open.len() as f64);
+        host::meter::gauge("gfx: lists holding releases that run again without a reset (held until their reset, their holds going with each run)", rerun as f64);
         for &l in game {
             waiting.extend(std::mem::take(&mut *pre(l).held.lock().unwrap()).into_iter().map(|h| (value, h)));
             let moved: Vec<(u64, StampPage)> = std::mem::take(&mut *pre(l).stamp_pages.lock().unwrap()).into_iter().map(|(_, s)| (value, s)).collect();
@@ -5198,7 +5222,8 @@ fn map_regions(regions: Vec<(u64, Vec<[u32; 3]>)>) {
 }
 
 /// A list holds releases and card marks from its first recorded call (or a reset or creation
-/// with a pipeline: the PC list references it) until its submission or next reset.
+/// with a pipeline: the PC list references it) until its submission (or, one that runs again,
+/// its reset) or its release.
 fn holding(list: *mut c_void) {
     let mut open = OPEN_LISTS.lock().unwrap_or_else(|e| e.into_inner());
     let p = pre(list);

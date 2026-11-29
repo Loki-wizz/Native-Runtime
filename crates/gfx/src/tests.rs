@@ -2494,8 +2494,13 @@ fn world(timing: bool) {
     st9.table(2, t9 as u64);
     let holes = [0usize, 1, 7000, 7001].map(|e| t9 + e * 32);
     assert!(holes.iter().all(|&g| views::holds_own(g) == Some(false)), "the entries start never written");
+    // What the console reads at a hole: the game's own record there. Entry 7001's holds bytes the
+    // game wrote itself (no call made a view there); the others are zero (a null descriptor).
+    unsafe { std::ptr::write_unaligned(holes[3] as *mut [u64; 4], [0x1234_5600, 0x2403c, 0, 0]) };
+    let (zero0, game0) = (engine::NULLS_ZERO_RECORD.get(), engine::NULLS_GAME_RECORD.get());
     let filled = views::NULLS_FILLED.get();
     let a9 = engine::before_draw(&mut st9, &rs9, &l9);
+    assert_eq!((engine::NULLS_ZERO_RECORD.get() - zero0, engine::NULLS_GAME_RECORD.get() - game0), (3, 1), "three zero records, one the game wrote");
     assert!(a9.slots.is_some_and(|s| s.1 != 0) && a9.remainders.is_some_and(|s| s.1 != 0) && a9.rt.is_some_and(|s| s.1 != 0), "t255, t244, t249 bound");
     assert!(a9.memory.is_some_and(|m| m.1 != 0 && m.3 != 0), "title memory's directory and faults bound");
     assert!(a9.views.iter().all(|v| v.4 != 0), "every game root view bound");
@@ -4063,7 +4068,8 @@ fn every_recording_slot_of_the_list_table_makes_its_list_a_holder() {
 }
 
 /// Run 21b's release rows on WARP: with 600 lists made and idle a release is let go and a card
-/// mark passes at once; one list that recorded a use holds both until its submission has run;
+/// mark passes at once; one list that recorded a use holds both until its submission has run,
+/// and what is released between its runs until it has run again (r3i);
 /// a reset through slot 139 (the thunk first, then the reset) leaves the list holding nothing.
 #[test]
 fn a_release_waits_only_for_lists_that_recorded() {
@@ -4127,19 +4133,51 @@ fn a_release_waits_only_for_lists_that_recorded() {
     // Its submission, run to the end; the next drain lets both go.
     assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
     call!(queue, 35, fn(u32, *const P, u64, u32), 1, &l, 0, 0);
-    assert_eq!(holders(), 0, "a submitted list holds nothing (its holds are the queue's)");
+    assert_eq!(holders(), 0, "a list submitted once holds nothing (its holds are the queue's)");
+    assert!(pre(l).held.lock().unwrap().is_empty(), "what it held went with the run");
     let q = pre(queue);
-    while unsafe { q.fence.get().unwrap().GetCompletedValue() } < q.signalled.load(Acquire) {
-        std::thread::yield_now();
-    }
-    drain();
+    let ran = || {
+        while unsafe { q.fence.get().unwrap().GetCompletedValue() } < q.signalled.load(Acquire) {
+            std::thread::yield_now();
+        }
+        drain();
+    };
+    ran();
     assert_eq!(refs(&r), before, "let go once the list ran");
     assert!(mark.passed(), "the mark passed once the list ran");
 
+    // r3i (gate6q): the game runs a closed list again without a reset. Known only at its second
+    // submission; from there it holds until its reset, what it held going with each run.
+    call!(queue, 35, fn(u32, *const P, u64, u32), 1, &l, 0, 0);
+    assert_eq!(holders(), 1, "a list run again holds on (until its reset)");
+    ran();
+    release_after_recorded(vec![r.clone()]);
+    let mark = card_mark();
+    assert_eq!(refs(&r), before + 1, "held for the list's next run");
+    assert!(!mark.passed());
+    call!(queue, 35, fn(u32, *const P, u64, u32), 1, &l, 0, 0);
+    ran();
+    assert_eq!(refs(&r), before, "let go once the list ran again");
+    assert!(mark.passed(), "the mark passed once the list ran again");
+
     // Slot 139 (a reset with console flags 0) goes through the thunk, then resets: not holding.
     assert!(call!(allocs[7], 8, fn() -> HRESULT,).is_ok());
+    // Held across the reset only by the queue, if its last run is still on the card.
+    release_after_recorded(vec![r.clone()]);
     assert!(call!(l, 139, fn(P, P, u32) -> HRESULT, allocs[7], std::ptr::null_mut(), 0).is_ok());
     assert_eq!(holders(), 0, "a reset list holds nothing until it records");
+    assert_eq!(refs(&r), before, "a release held for the next run is let go at the reset (its runs done)");
+    release_after_recorded(vec![r.clone()]);
+    assert_eq!(refs(&r), before, "and the next release is let go at once");
+    // A list submitted once of another kind (lists[8]: recorded, submitted, never run again or
+    // reset, as the game's pool leaves them): it holds nothing after its run.
+    let once = lists[8];
+    call!(once, 20, fn(u32), 4);
+    assert!(call!(once, 9, fn() -> HRESULT,).is_ok());
+    call!(queue, 35, fn(u32, *const P, u64, u32), 1, &once, 0, 0);
+    ran();
+    release_after_recorded(vec![r.clone()]);
+    assert_eq!(refs(&r), before, "a list submitted once and left unreset holds nothing");
     call!(l, 20, fn(u32), 4);
     assert_eq!(holders(), 1, "its first recorded call makes it a holder");
     // A list released while holding leaves the holders (release_later must never reach it).

@@ -27,6 +27,8 @@ const ROWS: &[Row] = &[
     ("gfx: contract: a root view with no home or under 16 bytes behind it (limit 0: reads give 0)", CHECKS),
     ("gfx: acceleration-structure views (the structure's title address kept for the view-address words rt's registry is keyed by; the PC slot a null view)", VIEWS),
     ("gfx: view slots holding a texture view at address 0 made again with an address (the game's streamer placed it, or the slot was reused)", VIEWS),
+    ("gfx: null views given at entries whose game record is zero (the console reads a null descriptor there too)", DRAWS),
+    ("gfx: null views given at entries whose game record holds bytes gfx never saw made (the game wrote it itself, or another slot's)", DRAWS),
     ("gfx: buffer views off the 16-byte line in a CPU-only heap (the remainder kept by handle; a copy into the view table carries it)", VIEWS),
     ("gfx: contract: a root view with fewer bytes behind it than the program reads", CHECKS),
     ("gfx: contract: a program reading a texture through a root view (a root view is a buffer)", CHECKS),

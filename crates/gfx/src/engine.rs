@@ -1455,6 +1455,8 @@ fn zero_va() -> u64 {
 }
 
 static HOLES: host::Counter = host::Counter::new("gfx: engine draws whose programs read a table entry with no view of its own (given a null view)");
+pub(crate) static NULLS_ZERO_RECORD: host::Counter = host::Counter::new("gfx: null views given at entries whose game record is zero (the console reads a null descriptor there too)");
+pub(crate) static NULLS_GAME_RECORD: host::Counter = host::Counter::new("gfx: null views given at entries whose game record holds bytes gfx never saw made (the game wrote it itself, or another slot's)");
 
 /// Every table entry the stages' bind files say their programs read (`view` lines and `table`
 /// counts) holds a view of its own; one that does not (never written, or its host slot since
@@ -1470,10 +1472,20 @@ fn fill_holes(st: &ListState, layout: &Layout) {
             // A texture view made null before its texture was there, made again once it is.
             crate::remake_pending(game, now);
             if crate::views::holds_own(game) == Some(false) {
+                // What the console reads there: the game's own 32-byte record at the slot. Zero is
+                // a null descriptor on the console too (reads give 0, as our null view); bytes are
+                // a record gfx never saw made (the game wrote it itself) or another slot's.
+                // SAFETY: a slot of the view table (holds_own answered), the game's own memory.
+                let rec: [u64; 4] = unsafe { std::ptr::read_unaligned(game as *const [u64; 4]) };
+                if rec == [0; 4] {
+                    NULLS_ZERO_RECORD.hit();
+                } else {
+                    NULLS_GAME_RECORD.hit();
+                }
                 // Which programs and entries (the next run names the passes): the first 32.
                 static NAMED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if NAMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
-                    host::log!("gfx: a null view given at table {param} entry {i} ({}) of program {}", if crate::views::written(game) == Some(true) { "its host slot taken by another game slot" } else { "never written" }, b.key);
+                    host::log!("gfx: a null view given at table {param} entry {i} ({}; game slot {:?}, the game's record {rec:x?}) of program {}", if crate::views::written(game) == Some(true) { "its host slot taken by another game slot" } else { "never written" }, crate::views::get().and_then(|v| v.game_slot(game)), b.key);
                 }
                 crate::views::fill_null(&dev, game, uav, dim);
                 filled = true;
