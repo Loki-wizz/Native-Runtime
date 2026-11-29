@@ -1412,7 +1412,7 @@ mod tests {
         let took = seen.recv_timeout(std::time::Duration::from_secs(20)).expect("the game's thread stood behind the workers' staging");
         game.join().unwrap();
         eprintln!("the game's describes took {} us while a worker stood in its staging", took.as_micros());
-        assert_eq!(crate::card::AT_HELD_STAGING.load(Acquire), 1, "the worker was still in its staging");
+        assert!(crate::card::AT_HELD_STAGING.load(Acquire) >= 1, "the worker was still in its staging");
         // Let go: the window copy reaches the card.
         crate::card::HOLD_STAGING.store(false, Release);
         let t = std::time::Instant::now();

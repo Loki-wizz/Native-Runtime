@@ -524,8 +524,10 @@ pub(crate) static AT_HELD_STAGING: std::sync::atomic::AtomicUsize = std::sync::a
 
 /// `len` bytes of staging, from an upload chunk (made if none has room), placed at the
 /// alignment texture footprints need. A new chunk (the driver's create and map, which can take
-/// milliseconds) is made with no lock of ours held but the caller's; two takers may both make
-/// one (the allocator grows; the spare room is used by later jobs).
+/// milliseconds) is made without the staging lock, one at a time (`MAKING`): a taker that finds
+/// none free waits for the chunk being made and takes from it.
+// ponytail: upload chunks are never given back (as before the split); release empty ones if the
+// staging high-water mark ever matters.
 fn stage(device: &ID3D12Device, staging: &SharedStaging, orphans: &Orphans, len: u64, mut fps: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, rows: Vec<u32>) -> windows::core::Result<Upload> {
     // A test stands in for a driver that blocks while staging is made, on stream's workers only.
     #[cfg(test)]
@@ -536,8 +538,10 @@ fn stage(device: &ID3D12Device, staging: &SharedStaging, orphans: &Orphans, len:
         }
         AT_HELD_STAGING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
+    static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let n = len.max(1);
     let align = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
+    let mut making = None;
     loop {
         let size = {
             let mut s = staging.lock().unwrap_or_else(|e| e.into_inner());
@@ -551,6 +555,12 @@ fn stage(device: &ID3D12Device, staging: &SharedStaging, orphans: &Orphans, len:
             }
             s.uploads.chunk_for(n)
         };
+        // None free: the maker's turn first, then a look again (the chunk another taker was
+        // making may hold this run).
+        if making.is_none() {
+            making = Some(MAKING.lock().unwrap_or_else(|e| e.into_inner()));
+            continue;
+        }
         let buf = buffer(device, D3D12_HEAP_TYPE_UPLOAD, size, D3D12_RESOURCE_STATE_GENERIC_READ)?;
         let mut p = std::ptr::null_mut();
         unsafe { buf.Map(0, None, Some(&mut p))? };
