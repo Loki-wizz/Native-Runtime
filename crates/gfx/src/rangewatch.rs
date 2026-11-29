@@ -201,7 +201,11 @@ fn snap(list: *mut c_void, what: &'static str) {
     let ty = ty_of(list).0;
     let all_writes = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_RENDER_TARGET | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE | D3D12_BARRIER_ACCESS_RESOLVE_DEST;
     let compute = ty == D3D12_COMMAND_LIST_TYPE_COMPUTE.0;
-    let writes = if compute { D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST } else { all_writes };
+    // (orchestrator, run 31) A global barrier cannot name an access that needs a texture layout (target, depth
+    // write, resolve): Direct3D 12 error 1331 on the card, the list's Close fails and the game traps at boot.
+    // The watched range is a buffer: its writers are unordered-access views and copies, on any list.
+    let _ = (compute, all_writes);
+    let writes = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST;
     unsafe { barrier(&l7, &global(D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, writes, D3D12_BARRIER_ACCESS_COPY_SOURCE)) };
     let (v, r) = unsafe { crate::pc::<crate::List>(list) };
     for (i, res, off, n) in plan {
