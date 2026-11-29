@@ -1642,8 +1642,8 @@ pub(crate) fn slot_mapped(game: usize, host: u32, twin: Option<u32>) {
     }
 }
 
-/// The slot table's two runs for game slot `game`: (its host slot, its twin's), for tests.
-#[cfg(test)]
+/// The slot table's two runs for game slot `game`: (its host slot, its twin's), for tests and
+/// the slot truth's table leg.
 pub(crate) fn slot_entries(game: usize) -> Option<(u32, u32)> {
     let t = slot_table().filter(|_| game < ENTRIES && twin_run())?;
     Some(unsafe { (*((t.1 + REMAP) as *const u32).add(game), *((t.1 + TWIN) as *const u32).add(game)) })
