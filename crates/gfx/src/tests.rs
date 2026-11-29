@@ -2430,9 +2430,17 @@ fn world(timing: bool) {
         &ENTRY_DIMENSION, &ENTRY_SHORT, &ENTRY_LAYOUT, &SLOTS_UNSET, &RT_UNSET,
     ];
     let before: Vec<u64> = kinds.iter().map(|k| k.get()).collect();
+    let not_known = LAYOUT_NOT_KNOWN.get();
     engine::before_draw(&mut st, &rs, &l);
     // The check is off in release test builds and under VICTORY_CONTRACTS=0: nothing to count.
+    // `rt`'s layout is the submitted one (the layout model's); with the model off no list here
+    // moved it, so its layout at the draw is not known and not judged (run 16's 9 of 33).
     for (k, b) in kinds.iter().zip(&before).filter(|_| on()) {
+        if std::ptr::eq(*k, &ENTRY_LAYOUT) && !crate::layouts::on() {
+            assert_eq!(k.get(), *b, "not judged from another list's layout");
+            assert!(LAYOUT_NOT_KNOWN.get() > not_known, "counted as not known");
+            continue;
+        }
         assert!(k.get() > *b, "named: {}", k.name);
     }
     // Lane I1: a table in the view table outside the ring is right in the engine path (it reaches
@@ -3067,6 +3075,24 @@ fn states_on_homes(k: StatesKit) {
     let e4 = if model_on { debug_errors() } else { e3 };
     mem::clear_home(home_va, 1);
     assert_eq!((e1 - e0, e2 - e1, e3 - e2, e4 - e3), (0, 0, 0, 0), "debug-layer errors in the state cases: {:?}", texts());
+}
+
+/// Run 16's screen-door draws drawn solid (139, every one with a fade form made later) and the
+/// bounded compute form's same class: a program's second form made on a worker was "not made
+/// yet" at its first draw or dispatch, which went on with the plain program. Its first ask now
+/// decides it (made, or refused and counted) before the draw goes on.
+#[test]
+fn a_programs_second_form_is_decided_at_its_first_ask() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    assert!(later::on(), "pipelines made on workers (the run's default)");
+    let b = engine::Bounded::raw(b"DXBC not a program", engine::Bind::default());
+    let _ = b.pipeline();
+    assert!(b.decided(), "the form is decided before the dispatch goes on, not queued");
 }
 
 /// Lane D's bounded (.tc) compute forms from an engine cache, made on WARP with the root
