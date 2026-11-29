@@ -564,6 +564,11 @@ static COVERING_OVER_INNER: host::Counter = host::Counter::new("mem: homes cover
 /// heap when it does. A buffer the game places over a range with a smaller resource's home at its
 /// start (one allocation on the console) is one real resource this way, not parts. One lock at a
 /// time (INNER, then OUTER, then the state's in `region_home`).
+/// Whether any registered home lies in `[va, va+len)`.
+pub(crate) fn any_inner(va: usize, len: usize) -> bool {
+    INNER.read().unwrap().range(..va + len).next_back().is_some_and(|(&b, e)| b + e.len > va)
+}
+
 pub fn home_covering(game: u64, len: u64, access: Access) -> Option<GpuHome> {
     covering(game, len, Some(access))
 }
