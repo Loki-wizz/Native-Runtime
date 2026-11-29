@@ -3974,3 +3974,17 @@ fn card_loads_across_a_views_end() {
         println!("CARD words: {w:x?}");
     }
 }
+
+/// Run 21: a render target made at an address does not take stream's texture of its shape there
+/// (stream makes its textures with no flags): its view would be null, and a clear on it removes
+/// the device. Without the flag asked, or with it held, the texture is the game's.
+#[test]
+fn a_target_does_not_take_a_streamed_texture_of_its_shape() {
+    let t = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1024, Height: 1024, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+    let d = D3D12_RESOURCE_DESC1 { Dimension: t.Dimension, Width: 1024, Height: 1024, DepthOrArraySize: 1, MipLevels: 1, Format: t.Format, SampleDesc: t.SampleDesc, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default() };
+    assert!(!adopts(&t, &d), "a target over a texture made without the flag");
+    assert!(!adopts(&t, &D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..d }), "nor a shader-written one");
+    assert!(adopts(&t, &D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAG_NONE, ..d }), "a streamed texture's own description");
+    assert!(adopts(&D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..t }, &d), "a texture that has the flag");
+    assert!(!adopts(&t, &D3D12_RESOURCE_DESC1 { Width: 512, Flags: D3D12_RESOURCE_FLAG_NONE, ..d }), "another shape");
+}

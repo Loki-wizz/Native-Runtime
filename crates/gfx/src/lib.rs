@@ -4662,6 +4662,15 @@ fn gfx_home(real: *mut c_void) -> bool {
 }
 static MADE_AT: host::Counter = host::Counter::new("gfx: resources made at a game address (slot 133)");
 
+/// Whether stream's texture `t` at an address is the game's resource `d` made there: the same
+/// shape, and every target, depth or unordered flag `d` asks for (stream makes its textures with
+/// none). Run 21: a render target took a streamed texture of its shape, its view was made null,
+/// and a clear on it removed the run.
+pub(crate) fn adopts(t: &D3D12_RESOURCE_DESC, d: &D3D12_RESOURCE_DESC1) -> bool {
+    let kinds = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+    t.Dimension == d.Dimension && (t.Width, t.Height, t.DepthOrArraySize, t.Format) == (d.Width, d.Height, d.DepthOrArraySize, d.Format) && d.Flags.0 & kinds & !t.Flags.0 == 0
+}
+
 // exe: X-210, X-212, X-214, X-216, X-217
 /// Slot 133: (GPU address, description 1, layout, clear, riid, out): a resource at a game address.
 /// Its home comes from `mem` by its flags (plan section 5): a target or shader-written resource is
@@ -4698,10 +4707,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
         // slices on a twin of three (error 345, then the device was removed).
         // Only stream's own: a texture gfx made there for an earlier creation is the game's old
         // texture (its barriers are the game's, its twin its own), not a streamed one.
-        Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && !gfx_home(h.resource.as_raw()) && {
-            let t = unsafe { h.resource.GetDesc() };
-            t.Dimension == d.Dimension && (t.Width, t.Height, t.DepthOrArraySize, t.Format) == (d.Width, d.Height, d.DepthOrArraySize, d.Format)
-        } => Some(h.resource),
+        Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && !gfx_home(h.resource.as_raw()) && adopts(&unsafe { h.resource.GetDesc() }, &d) => Some(h.resource),
         Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == d.Dimension => {
             OTHER_SHAPE.hit();
             None

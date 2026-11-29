@@ -466,6 +466,7 @@ static SPARES_GIVEN: host::Counter = host::Counter::new("stream: bytes of wholly
 /// for 2 s after.
 pub static OVER_BUDGET: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 static STAGING_GIVEN_BACK: host::Counter = host::Counter::new("stream: staging chunks given back once wholly free (one spare kept)");
+static GAVE_WAY: host::Counter = host::Counter::new("stream: textures of ours dropped where the game made a target, depth or shader-written texture (its memory reused)");
 static HEAPS_GIVEN_UP: host::Counter = host::Counter::new("stream: card tile heaps released once wholly free (one spare kept)");
 static UPLOAD_CHUNKS: host::Counter = host::Counter::new("stream: upload buffers made for staging (64 MiB, more as needed)");
 
@@ -1504,6 +1505,7 @@ impl D3dCard {
     pub fn texture(&mut self, va: u64, d: &D3D12_RESOURCE_DESC1, id: &mut dyn FnMut(u64, u64) -> u64) -> Vec<(u64, u64, u64)> {
         if d.Flags.0 & 7 != 0 {
             crate::ledger::made(va, crate::ledger::Route::CardWritten, desc_tuple(d), 0, crate::ledger::Proof::None);
+            self.give_way(va);
             return Vec::new();
         }
         let game = (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1));
@@ -1646,6 +1648,18 @@ impl D3dCard {
         let mut r: Option<ID3D12Resource> = None;
         unsafe { dev.CreateReservedResource2(&d, D3D12_BARRIER_LAYOUT_COMMON, None, None, (!cast.is_empty()).then_some(&cast[..]), &mut r)? };
         Ok(r.unwrap())
+    }
+
+    /// The game makes a target, depth or shader-written texture at `va`, where a texture of
+    /// ours is (the game reused the memory): ours goes, and with it the address's home, so gfx
+    /// makes the game's resource with its flags. Run 21: gfx took our 1024x1024 format 28
+    /// texture (no target flag) for the game's render target there; its view was made null and a
+    /// clear on it removed the run (Direct3D 646).
+    fn give_way(&mut self, va: u64) {
+        if self.textures.contains_key(&va) {
+            GAVE_WAY.hit();
+            self.drop_texture(va);
+        }
     }
 
     /// A texture at `va` replaced by another: its ranges are forgotten (`take_forgotten`), its
@@ -1875,6 +1889,7 @@ impl D3dCard {
     pub fn texture_written(&mut self, va: u64, d: &D3D12_RESOURCE_DESC1) -> bool {
         if d.Flags.0 & 7 != 0 {
             crate::ledger::made(va, crate::ledger::Route::CardWritten, desc_tuple(d), 0, crate::ledger::Proof::None);
+            self.give_way(va);
             return false;
         }
         if self.textures.get(&va).is_some_and(|t| t.game == (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1))) {
@@ -2428,6 +2443,30 @@ mod tests {
         pass();
         card.reclaim();
         assert_eq!(card.tiles.free_units(), card.tiles.total(), "the tile is back once the mark passed");
+    }
+
+    /// Run 21: the game makes a render target where a streamed texture of ours (same shape, no
+    /// flags) is: ours goes with its home, so gfx makes the game's resource with its flags; its
+    /// ranges are forgotten (DirectStorage bytes there are the game's target's now).
+    #[test]
+    fn a_game_target_made_over_a_streamed_texture_takes_its_address() {
+        let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
+        let (_, va) = game_memory();
+        let va = va.next_multiple_of(65536);
+        let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1024, Height: 1024, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default() };
+        let mut next = 0;
+        let ranges = card.texture(va, &d, &mut |_, _| {
+            next += 1;
+            next
+        });
+        assert!(!ranges.is_empty() && card.textures.contains_key(&va), "a streamed texture of ours");
+        let ours = card.textures[&va].res.clone();
+        assert!(mem::home(va).is_some_and(|h| h.resource.as_raw() == ours.as_raw()), "and the address's home");
+        let target = D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..d };
+        assert!(card.texture(va, &target, &mut |_, _| 0).is_empty());
+        assert!(!card.textures.contains_key(&va), "ours went");
+        assert!(mem::home(va).is_none_or(|h| h.resource.as_raw() != ours.as_raw()), "and its home: gfx makes the game's");
+        assert_eq!(card.take_forgotten().len(), ranges.len(), "its ranges are forgotten");
     }
 
     /// w-r3j: 1,000 sends of 8 MiB in sequence, the copy queue passing every 16 of them: the
