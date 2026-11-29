@@ -170,6 +170,8 @@ struct Snap {
 /// A record block of an argument buffer, and the present it was last used in.
 struct Block {
     res: ID3D12Resource,
+    /// Its device: a block is copied only on that device's queues.
+    dev: usize,
     base: u64,
     len: u64,
     last: u64,
@@ -301,14 +303,24 @@ pub(crate) fn record(real: *mut c_void, off: u64, dispatch: bool) {
             continue;
         }
         let Some(res) = (unsafe { ID3D12Resource::from_raw_borrowed(&real) }).cloned() else { return };
+        // A read-back heap cannot be a copy source.
+        let mut hp = D3D12_HEAP_PROPERTIES::default();
+        if unsafe { res.GetHeapProperties(Some(&mut hp), None) }.is_ok() && hp.Type == D3D12_HEAP_TYPE_READBACK {
+            return;
+        }
         let width = unsafe { res.GetDesc() }.Width;
         if base >= width {
             continue;
         }
+        let mut dev: Option<ID3D12Device> = None;
+        if unsafe { res.GetDevice(&mut dev) }.is_err() {
+            return;
+        }
+        let dev = dev.map_or(0, |d| d.as_raw() as usize);
         // ponytail: a block holds its buffer alive for the run (a released record buffer is still
         // copied, harmlessly); a weak hold if a run ever shows the memory.
         s.blocks.insert((real as usize, base), s.block_info.len());
-        s.block_info.push(Block { res, base, len: BLOCK.min(width - base) & !3, last: now });
+        s.block_info.push(Block { res, dev, base, len: BLOCK.min(width - base) & !3, last: now });
     }
 }
 
@@ -422,7 +434,8 @@ pub(crate) fn executed(queue: &ID3D12CommandQueue, value: u64, lists: &[*mut c_v
     let s = g.get_or_insert_with(Default::default);
     let mut plan = if fixed { resolve(s, ranges()) } else { Vec::new() };
     let now = host::meter::presents();
-    plan.extend(s.block_info.iter().enumerate().filter(|(_, b)| b.last + LIVE_PRESENTS >= now && b.len > 0).map(|(id, b)| (MAX_RANGES + id, b.res.clone(), b.base, b.len)));
+    let on = dev.as_raw() as usize;
+    plan.extend(s.block_info.iter().enumerate().filter(|(_, b)| b.dev == on && b.last + LIVE_PRESENTS >= now && b.len > 0).map(|(id, b)| (MAX_RANGES + id, b.res.clone(), b.base, b.len)));
     if plan.is_empty() {
         return;
     }
@@ -652,7 +665,7 @@ pub(crate) fn report(prefix: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! On WARP with the debug layer, through gfx's wrapped list and its close: a record block in
     //! game memory opened for the card (as the write-only pool kept in PC memory is), written by
     //! two dispatches and one copy, each change named by its call, a processor write between two
@@ -662,6 +675,13 @@ mod tests {
     use super::*;
     use crate::passes::tests::compute;
     use crate::{wrap, Kind, List};
+
+    /// (for argcensus's test, which drives the game's slot 61 and submit) `VICTORY_WATCH_RECORDS`
+    /// as `m` (0 off, 2 dispatch), from a fresh state.
+    pub(crate) fn records_on(m: u8) {
+        *STATE.lock().unwrap() = None;
+        TEST_RECORDS.store(m, Relaxed);
+    }
 
     #[test]
     fn parse_takes_ranges() {
