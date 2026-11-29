@@ -120,7 +120,7 @@ pub(crate) fn check(st: &ListState, layout: &Layout, views: &[(u8, u32, u8, u64,
         *n += 1;
     }
     CHECKS.hit();
-    let lay = layout as *const Layout as usize;
+    let lay = layout.id as usize;
     if layout.slots.is_some() && super::slot_table().is_none() {
         let c = Ctx { program: st.program, bind: &layout.binds[0], layout: lay, list: st.list };
         c.fail(&SLOTS_UNSET, "t255", "the slot table", "none");

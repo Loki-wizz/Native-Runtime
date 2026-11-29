@@ -2875,6 +2875,26 @@ fn buffer_views_in_the_programs_form() {
         short("view\t1\t1\tsrv\ttyped\t16\t100\n"),
         short("view\t1\t1\tsrv\traw\t0\t100\n"),
     ];
+    // (lane S) The check samples the first few draws of each shape. A layout made in the place of
+    // a dropped one (the same address) is another pipeline's: its draws are checked as a new shape.
+    let same_place = {
+        let make = |views_: &str| {
+            let bind = engine::parse(&format!("stage\tCs\nuser_dwords\t1\nuser\t0\t1\tTable\t0\n{views_}")).unwrap();
+            let (rs, l) = engine::root_signature(&dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind)]).unwrap();
+            (rs, std::sync::Arc::try_unwrap(l).unwrap())
+        };
+        let mut st = engine::ListState::default();
+        st.table(1, at(0) as u64);
+        let (rs, mut l) = make("view\t1\t2\tsrv\traw\t0\t16\n");
+        for _ in 0..8 {
+            engine::before_draw(&mut st, &rs, &l);
+        }
+        let (rs, second) = make("view\t1\t1\tsrv\ttyped\t16\t100\n");
+        l = second;
+        let before = SHORT_TYPED.get();
+        engine::before_draw(&mut st, &rs, &l);
+        SHORT_TYPED.get() - before
+    };
     // The slot table: each slot's own host slot, and the twin a raw reader reads.
     let v = views::get().unwrap();
     let runs: Vec<(u32, u32)> = (0..9).map(|k| engine::slot_entries(v.game_slot(at(k)).unwrap()).unwrap()).collect();
@@ -2995,6 +3015,7 @@ fn buffer_views_in_the_programs_form() {
     if on() {
         assert_eq!(red, [0, 0, 0, 1], "ENTRY_FORM per check: raw readers, the title's form, a structured read of another element size, a typed one");
         assert_eq!(shorts, [[1, 1, 0], [1, 0, 0], [1, 0, 1], [1, 0, 1]], "short entries by the game's view's form: structured, raw, typed, typed read raw through its twin");
+        assert_eq!(same_place, 1, "a layout made where a dropped one was is checked as a new shape");
     }
     engine::TEST_ENGINE.set(false);
     if debug_layer_on() {
@@ -3073,7 +3094,12 @@ fn states_on_homes(k: StatesKit) {
         call!(l, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)].as_ptr());
         call!(l, 86, fn(P, P, u32), rb_out, out, 0);
     };
+    // (lane S, r3j) Each case's fence value must be above the last: a value already passed makes
+    // `wait` return before the card has run the case, and its read-back is the last case's.
+    let last = std::cell::Cell::new(0u64);
     let run = |lists: &[P], value: u64| {
+        assert!(value > last.get(), "fence value {value} after {}: the wait would not wait", last.get());
+        last.set(value);
         for &l in lists {
             assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
         }
@@ -3702,6 +3728,13 @@ fn a_buffer_barrier_on_a_home_in_pc_memory_reaches_the_card_on_warp() {
     let e = [0x1000u64 | 0x800 << 32, 0x10u64 | 0x200 << 32, w as u64, 0, u64::MAX];
     call!(l, 146, fn(u32, *const [u64; 2]), 1, &[2u64 | 1 << 32, e.as_ptr() as u64]);
     assert_eq!(crate::BUFFER_BARRIERS_PC.get(), sent + 1, "the game's barrier reached the card (a global barrier for a home in PC memory)");
+    // Round 3i's diag: the same barrier again with no work between is what joining would save;
+    // both calls are sync points of their own (no other barrier in them).
+    let (only, joinable) = (crate::GLOBAL_ONLY.get(), crate::GLOBAL_JOINABLE.get());
+    call!(l, 146, fn(u32, *const [u64; 2]), 1, &[2u64 | 1 << 32, e.as_ptr() as u64]);
+    if cfg!(debug_assertions) {
+        assert_eq!((crate::GLOBAL_ONLY.get() - only, crate::GLOBAL_JOINABLE.get() - joinable), (1, 1), "a second global with the same words and no work between");
+    }
     // A reserved buffer as a home (stream's window is one): the game's barrier on a window of it
     // asks nothing of its heap (901: GetHeapProperties on a reserved resource, run 33).
     let reserved: ID3D12Resource = {
