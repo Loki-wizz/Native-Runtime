@@ -3618,6 +3618,13 @@ fn a_buffer_barrier_on_a_home_in_pc_memory_reaches_the_card_on_warp() {
     let e = [0x1000u64 | 0x800 << 32, 0x10u64 | 0x200 << 32, w as u64, 0, u64::MAX];
     call!(l, 146, fn(u32, *const [u64; 2]), 1, &[2u64 | 1 << 32, e.as_ptr() as u64]);
     assert_eq!(crate::BUFFER_BARRIERS_PC.get(), sent + 1, "the game's barrier reached the card (a global barrier for a home in PC memory)");
+    // Round 3i's diag: the same barrier again with no work between is what joining would save;
+    // both calls are sync points of their own (no other barrier in them).
+    let (only, joinable) = (crate::GLOBAL_ONLY.get(), crate::GLOBAL_JOINABLE.get());
+    call!(l, 146, fn(u32, *const [u64; 2]), 1, &[2u64 | 1 << 32, e.as_ptr() as u64]);
+    if cfg!(debug_assertions) {
+        assert_eq!((crate::GLOBAL_ONLY.get() - only, crate::GLOBAL_JOINABLE.get() - joinable), (1, 1), "a second global with the same words and no work between");
+    }
     // A reserved buffer as a home (stream's window is one): the game's barrier on a window of it
     // asks nothing of its heap (901: GetHeapProperties on a reserved resource, run 33).
     let reserved: ID3D12Resource = {

@@ -7035,6 +7035,8 @@ fn layout_access(l: u32) -> Option<D3D12_BARRIER_ACCESS> {
 static LEGACY_SIMULTANEOUS: host::Counter = host::Counter::new("gfx layouts: legacy transitions sent as enhanced on a simultaneous-access texture (it no longer decays to COMMON at the submission's end)");
 static LEGACY_TEXTURE: host::Counter = host::Counter::new("gfx: the game's legacy texture transitions (slot 26) sent as enhanced texture barriers, as the console does (error 1350's class)");
 static LEGACY_TEXTURE_BEGINS: host::Counter = host::Counter::new("gfx: the game's legacy texture transitions that only begin a split barrier (the move made at its end)");
+pub(crate) static GLOBAL_ONLY: host::Counter = host::Counter::new("gfx: slot-146 calls whose only barriers are global ones for the game's buffer barriers in PC memory (a sync point the calls did not make before round 3g)");
+pub(crate) static GLOBAL_JOINABLE: host::Counter = host::Counter::new("gfx: global barriers with the same sync and access as their list's last one and no draw, dispatch or indirect call between (what joining them would save; copies are not traced: an upper bound)");
 static BUFFER_BARRIER_LINES: AtomicU32 = AtomicU32::new(0);
 pub(crate) static BUFFER_BARRIERS_PC: host::Counter = host::Counter::new("gfx: the game's enhanced buffer barriers on a home in PC memory, sent as global barriers with their sync and access (the home is shared by many game buffers and by gfx's legacy moves)");
 static ENHANCED_BARRIERS: host::Counter =host::Counter::new("gfx: enhanced barriers (list slot 146)");
@@ -7305,6 +7307,15 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
         }
     }
     if !globals.is_empty() {
+        // Diag (lane S, round 3i): the sync points these add, and those joining could save.
+        if lists.is_empty() {
+            GLOBAL_ONLY.hit();
+        }
+        for g in globals.chunks(2) {
+            if trace::global(this, g[0], g[1]) {
+                GLOBAL_JOINABLE.hit();
+            }
+        }
         let k = (globals.len() / 2) as u32;
         lists.push((0, k, globals));
     }
