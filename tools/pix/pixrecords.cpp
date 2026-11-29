@@ -281,12 +281,19 @@ int main(int argc, char** argv) {
         if (r == bs.end()) { fprintf(stderr, "pixrecords: no resource %s\n", args[3].c_str()); return 2; }
         UINT32 queue = (UINT32)atoi(args[4].c_str()), from = (UINT32)atoi(args[5].c_str()), to = (UINT32)atoi(args[6].c_str());
         CreateDirectoryA(args[7].c_str(), nullptr);
+        // The same index as a dump's, so compare.py diffs two watches (the card's and WARP's).
+        FILE* index = fopen((args[7] + "\\index.tsv").c_str(), "w");
+        if (!index) { fprintf(stderr, "pixrecords: cannot write the index\n"); return 2; }
+        fprintf(index, "queue\tevent\tgpu id\tbuffer\toffset\tbytes\tfile\tcall\n");
         for (auto& e : events(doc.Get(), false)) {
             if (e.queue != queue || e.index < from || e.index > to) continue;
             auto v = bytes(a.Get(), r->second.Get(), e.info, false);
-            write(args[7] + "\\e" + std::to_string(e.index) + ".bin", v);
+            std::string file = "e" + std::to_string(e.index) + ".bin";
+            write(args[7] + "\\" + file, v);
+            fprintf(index, "%u\t%u\t%u\t%s\t0\t%zu\t%s\t%s\n", e.queue, e.index, e.info.GpuId, args[3].c_str(), v.size(), file.c_str(), e.name.c_str());
             printf("e%u\t%zu bytes\t%s\n", e.index, v.size(), e.name.c_str());
         }
+        fclose(index);
         a->StopAnalysis();
         return 0;
     }
