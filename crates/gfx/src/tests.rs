@@ -3303,7 +3303,7 @@ fn states_on_homes(k: StatesKit) {
     set(40, 3000);
     call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, record, at, std::ptr::null_mut(), 0);
     out_back(list);
-    run(&[list], 26);
+    run(&[list], 28); // (orchestrator) 28: cases 5 and 6 used 26 and 27; a value already passed made this wait return at once (the suite aborted in 4 runs of 6)
     assert_eq!(read(rb_out, 44)[40..44], [3000, 3001, 3002, 3003], "dispatched from the record the compute pass wrote past the first page");
     let e7 = debug_errors();
     println!("states 7 (a compute write past the first page, read by an indirect call through the object): {} errors {:?}", e7 - e6, texts());
@@ -4502,7 +4502,7 @@ fn the_slot_truth_finds_a_game_slot_rewritten_behind_gfx() {
     view_at(a + 0x200, at(2));
     view_at(b + 0x100, at(3));
     call!(dev, 24, fn(u32, usize, usize, u32), 1, at(4), at(1), 0);
-    assert_eq!(record(at(1))[7], truth::MAGIC, "a view made through the API leaves its tag");
+    assert!(truth::is_tag(&record(at(1))), "a view made through the API leaves its tag");
     assert_eq!(record(at(4)), record(at(1)), "an API copy carries the record");
     let check = |entries: &[u32]| {
         let views: String = entries.iter().map(|e| format!("view\t1\t{e}\tsrv\traw\t0\t0\n")).collect();
@@ -4526,6 +4526,11 @@ fn the_slot_truth_finds_a_game_slot_rewritten_behind_gfx() {
     // the old resource.
     mem::set_home(a, 1 << 16, &real_resource(c).unwrap(), 0);
     assert_eq!(check(&[3, 4]), [2, 0, 1, 0], "the home replaced under entry 4's view");
+    // The game frees a slot: its free-list link over dword 0 only (X-548), the rest the old tag.
+    view_at(b + 0x100, at(5));
+    unsafe { std::ptr::write_unaligned(at(5) as *mut u32, 0x1f40) };
+    assert!(!truth::is_tag(&record(at(5))), "a link over a tag unmakes it");
+    assert_eq!(check(&[5]), [1, 1, 0, 0], "a freed slot read: its record is no longer the published view, no home judged from a link");
     // A host slot written again between the call and the submission.
     truth::reset(0);
     let seen = truth::LATER_OFF.get();
@@ -4533,6 +4538,21 @@ fn the_slot_truth_finds_a_game_slot_rewritten_behind_gfx() {
     view_at(b + 0x100, at(3));
     truth::submitted(0);
     assert_eq!(truth::LATER_OFF.get(), seen + 1, "written again before the submission");
+    // At the card: the latest call's entries (an indirect call's pass record keeps them), against
+    // the host slot's generation when a stall report reads them.
+    check(&[3]);
+    let kept = truth::at_call(0);
+    assert_eq!(kept.len(), 1, "the latest call's one watched entry");
+    let off = truth::AT_CARD_OFF.get();
+    truth::at_card("test", &kept);
+    assert_eq!(truth::AT_CARD_OFF.get(), off, "unchanged since the call");
+    view_at(b + 0x100, at(3));
+    truth::at_card("test", &kept);
+    assert_eq!(truth::AT_CARD_OFF.get(), off + 1, "written again after the call");
+    // Not judged: the view at record 0 was made with the switch off (no tag, no serial).
+    let untagged = truth::UNTAGGED.get();
+    assert_eq!(check(&[0])[0], 1);
+    assert_eq!(truth::UNTAGGED.get(), untagged + 1, "an entry made before the switch is counted as not judged");
     truth::TEST_ON.with(|t| t.set(false));
     engine::TEST_ENGINE.set(false);
 }

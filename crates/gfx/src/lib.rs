@@ -33,6 +33,8 @@ mod pending;
 mod places;
 mod writewatch;
 mod present;
+mod output; // lane I1 r3l: VICTORY_OUTPUT
+mod pix; // diag: VICTORY_PIX_CAPTURE
 mod card;
 mod engine;
 mod later;
@@ -87,6 +89,10 @@ static EXPORTS: &[host::Export] = &[
     // exe: X-442. The frame gate's writer hook (sched.rs; its site is the orchestrator's to add).
     host::Export { dll: "site", name: "gfx_gate_written", addr: sched::gate_written as *const c_void },
     host::Export { dll: "site", name: "gfx_chunk_retired", addr: views::chunk_retired as *const c_void },
+    // exe: X-727, X-728 (lane I1 r3l): the output size (the display option at start, the size at an apply) and the render scale.
+    host::Export { dll: "site", name: "gfx_output_option", addr: output::option as *const c_void },
+    host::Export { dll: "site", name: "gfx_output_size", addr: output::size as *const c_void },
+    host::Export { dll: "site", name: "gfx_output_scale", addr: output::render_scale as *const c_void },
 ];
 
 static WARP: AtomicBool = AtomicBool::new(false);
@@ -515,6 +521,8 @@ pub(crate) fn debug_first() {
 }
 
 fn make_device() -> windows::core::Result<ID3D12Device> {
+    // PIX's capturer must be in the process before the first Direct3D 12 call (debug_first's).
+    pix::before_device();
     let _ = host::STALL_HOOK.set(stall_report);
     #[cfg(test)]
     removal_on_panic();
