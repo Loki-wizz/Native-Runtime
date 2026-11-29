@@ -166,6 +166,16 @@ fn run(sites: Option<(usize, usize)>, luid: LUID) {
         for (name, v) in gauges(&f, streamed, &info, w) {
             host::meter::gauge(name, v);
         }
+        // (lane I2) The shared segment each second: system memory the card reaches. Ours there is
+        // the PC memory mem opened for the card; the rest is the runtime's and driver's own (upload
+        // and read-back heaps among them) and what Windows demoted from the card over its budget.
+        let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let shared = unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared) }.is_ok().then_some(shared);
+        if let Some(s) = &shared {
+            for (name, v) in shared_gauges(s.CurrentUsage, crate::homes::opened_bytes()) {
+                host::meter::gauge(name, v);
+            }
+        }
         // The gauges reach the meter's line each second; the whole line goes to the log each minute.
         if minute.is_none_or(|m| m.elapsed().as_secs() >= 60) {
             minute = Some(std::time::Instant::now());
@@ -173,10 +183,8 @@ fn run(sites: Option<(usize, usize)>, luid: LUID) {
             host::log!("{}", line(&f, streamed, SYSTEM.load(Ordering::Relaxed), &info, w));
             // The shared segment: system memory the card reaches (the opened PC memory, what Windows
             // demotes over the local budget). A create fails for memory only when both are spent.
-            let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-            if unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared) }.is_ok() {
+            if let Some(shared) = &shared {
                 host::log!("mem: the card's shared segment {} of {} MB budget (local {} of {} MB)", shared.CurrentUsage >> 20, shared.Budget >> 20, info.CurrentUsage >> 20, info.Budget >> 20);
-                host::meter::gauge("mem: card shared segment in use MB", (shared.CurrentUsage >> 20) as f64);
             }
             // Over the budget: the largest committed resources, to set beside the console's sizes.
             if info.CurrentUsage > info.Budget {
@@ -202,6 +210,7 @@ fn gauges(f: &crate::Figures, streamed_on_card: u64, info: &DXGI_QUERY_VIDEO_MEM
         // (orchestrator, run 19) The machine's free commit: the run's process ended with no crash line while
         // three compilers died of out-of-memory in the same second. A run that ends near 0 here died of it.
         ("mem: system commit free MB", mb(crate::status().ullAvailPageFile)),
+        ("mem: process commit MB", mb(crate::process_commit())),
         ("mem: 1 static assets PC MB", mb(f.pc[0] as u64)),
         ("mem: 1 static assets card copies MB", mb(streamed_on_card)),
         ("mem: 2 per-frame PC MB", mb(f.pc[1] as u64)),
@@ -222,6 +231,26 @@ fn gauges(f: &crate::Figures, streamed_on_card: u64, info: &DXGI_QUERY_VIDEO_MEM
         g.push(("mem: loader total MB", mb(total)));
     }
     g
+}
+
+/// (lane I2) The shared segment's gauges (MB): in use, the PC memory mem opened for the card,
+/// and the rest (the runtime's and driver's system-memory heaps, and what Windows demoted from
+/// the card: over the local budget this is the figure that grows with demotion).
+fn shared_gauges(in_use: u64, opened: u64) -> [(&'static str, f64); 3] {
+    let mb = |b: u64| (b >> 20) as f64;
+    [
+        ("mem: card shared segment in use MB", mb(in_use)),
+        ("mem: card shared segment: PC memory opened for the card MB", mb(opened)),
+        ("mem: card shared segment beyond the PC memory opened MB", mb(in_use.saturating_sub(opened))),
+    ]
+}
+
+#[cfg(test)]
+#[test]
+fn the_shared_segment_splits_into_opened_and_the_rest() {
+    let g = shared_gauges(11_589 << 20, 9_000 << 20);
+    assert_eq!(g.map(|x| x.1), [11_589.0, 9_000.0, 2_589.0]);
+    assert_eq!(shared_gauges(5 << 20, 9 << 20)[2].1, 0.0, "opened over in use (a release between the reads) gives 0, never a wrap");
 }
 
 /// The gauge name of an owner's card bytes (made once per owner).
@@ -278,5 +307,15 @@ mod tests {
         assert_eq!(word_for(start, 0, 500 * M, 2000 * M, 5000 * M, 2000 * M), 500 * M);
         // Never below what the loader already holds.
         assert_eq!(word_for(start, 4000 * M, 500 * M, 6000 * M, 5000 * M, 2000 * M), 4000 * M);
+    }
+}
+
+#[cfg(test)]
+mod commit_tests {
+    /// The process's commit charge is read (a running test process holds more than 1 MB and less than 1 TB).
+    #[test]
+    fn the_process_commit_is_read() {
+        let b = crate::process_commit();
+        assert!(b > 1 << 20 && b < 1 << 40, "{b}");
     }
 }

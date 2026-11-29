@@ -57,6 +57,7 @@ mod writers;
 mod subchain;
 pub use writers::last_write;
 mod watch; // lane I2 (diag)
+mod worldpasses; // lane I2 (diag)
 pub use roots::CONSTANT_SPACE;
 pub use views::{copy_descriptor, host_slot_of, set_view_ring, FACT_WORDS, REMAINDER_SPACE};
 #[cfg(test)]
@@ -1014,12 +1015,27 @@ impl CardMark {
 pub fn card_mark() -> CardMark {
     MARKS_MADE.hit();
     let done = Arc::new(AtomicBool::new(false));
+    MARKS.lock().unwrap_or_else(|e| e.into_inner()).push_back((std::time::Instant::now(), done.clone()));
     let d = done.clone();
     release_later(Vec::new(), Some(Box::new(move || {
         MARKS_PASSED.hit();
         d.store(true, Release)
     })));
     CardMark(done)
+}
+
+/// Marks made, oldest first, for the age of the oldest not passed (passed ones leave from the
+/// front when it is read).
+static MARKS: Mutex<std::collections::VecDeque<(std::time::Instant, Arc<AtomicBool>)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// Seconds since the oldest card mark not passed was made (0 with none): a mark that never
+/// passes is a list of the game's made or reset and never submitted (it holds every mark).
+pub fn oldest_unpassed_mark_secs() -> f64 {
+    let mut m = MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    while m.front().is_some_and(|x| x.1.load(Acquire)) {
+        m.pop_front();
+    }
+    m.front().map_or(0.0, |x| x.0.elapsed().as_secs_f64())
 }
 
 /// A mark that passes when its passer is called: for tests of what waits for marks (stream's
