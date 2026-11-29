@@ -3113,8 +3113,29 @@ fn states_on_homes(k: StatesKit) {
         assert_eq!((c5[5], c5[6]), (c4[5] + 1, c4[6] + 1), "a writing list after a reading one: a new ExecuteCommandLists: {c4:?} -> {c5:?}");
     }
     let e4 = if model_on { debug_errors() } else { e3 };
+
+    // 5. Lane S, round 3g: the game's enhanced buffer barriers (slot 146) on windows of the home,
+    //    which now reach it: two windows of the one home in one group with different state pairs
+    //    (the game batches up to 1,024: its copy-dest -> indirect-argument and its shader-resource
+    //    -> unordered forms), after gfx's own legacy move of the home for a copy in the same list,
+    //    then an ExecuteIndirect from the window (gfx's legacy move to INDIRECT_ARGUMENT).
+    open();
+    call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)].as_ptr());
+    compute_binds(0);
+    copy_in(list, w1);
+    let sent = crate::BUFFER_BARRIERS_PC.get();
+    let bb = |w: P, sync: [u64; 2], access: [u64; 2]| [sync[0] | sync[1] << 32, access[0] | access[1] << 32, w as u64, 0, u64::MAX];
+    let group = [bb(w1, [0x200, 0x800], [0x400, 0x200]), bb(w2, [0x80, 0x1000], [0x80, 0x10])].concat();
+    call!(list, 146, fn(u32, *const [u64; 2]), 1, &[2u64 | 2 << 32, group.as_ptr() as u64]);
+    assert_eq!(crate::BUFFER_BARRIERS_PC.get(), sent + 2, "both of the game's barriers reached the home");
+    ei(w1, 28, 2200);
+    out_back(list);
+    run(&[list], 26);
+    assert_eq!(read(rb_out, 32)[28..32], [2200, 2201, 2202, 2203], "dispatched from the copied records after the game's barriers");
+    let e5 = debug_errors();
+    println!("states 5 (the game's enhanced buffer barriers on two windows of one home, beside gfx's legacy moves): {} errors {:?}", e5 - e4, texts());
     mem::clear_home(home_va, 1);
-    assert_eq!((e1 - e0, e2 - e1, e3 - e2, e4 - e3), (0, 0, 0, 0), "debug-layer errors in the state cases: {:?}", texts());
+    assert_eq!((e1 - e0, e2 - e1, e3 - e2, e4 - e3, e5 - e4), (0, 0, 0, 0, 0), "debug-layer errors in the state cases: {:?}", texts());
 }
 
 /// Run 16's screen-door draws drawn solid (139, every one with a fade form made later) and the
