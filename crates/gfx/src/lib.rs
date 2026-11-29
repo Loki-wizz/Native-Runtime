@@ -3200,6 +3200,26 @@ static NULL_TEXTURE_VIEWS: host::Counter = host::Counter::new("gfx: texture view
 
 /// The home of a view at a game address, given the description of what lies there (lane E is
 /// told first for the streaming window).
+pub(crate) static AT_ZERO_PLACED: host::Counter = host::Counter::new("gfx: view slots holding a texture view at address 0 made again with an address (the game's streamer placed it, or the slot was reused)");
+
+// exe: FUN_14555eb70, FUN_144ecc8f0 (round 3e)
+/// Slot 70's texture views at address 0 (a streaming texture the game has not placed: the console
+/// driver composes a descriptor at base 0, only -1 is "no address"): when the same slot is made
+/// again with an address, counted, the first 16 logged with how many presents it took.
+fn zero_watch(game: usize, addr: u64, texture: bool) {
+    static AT: Mutex<Option<std::collections::HashMap<usize, u64>>> = Mutex::new(None);
+    let now = host::meter::presents();
+    let mut g = AT.lock().unwrap();
+    let m = g.get_or_insert_with(Default::default);
+    if texture && addr == 0 {
+        m.entry(game).or_insert(now);
+    } else if let Some(then) = m.remove(&game) {
+        if addr != 0 && AT_ZERO_PLACED.hit() <= 16 {
+            host::log!("gfx: a view slot at address 0 since present {then} made again at {addr:#x}, present {now}");
+        }
+    }
+}
+
 static ACROSS_LOGGED: AtomicU32 = AtomicU32::new(0);
 fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64, access: mem::Access) -> AtHome {
     if VIEWS_AT_LOGGED.fetch_add(1, Relaxed) < 16 {
@@ -3293,6 +3313,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
     views::set_facts(game, srv_facts(Some(r), Some(&v)));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
     views::set_owner(game, OWNER_AT | addr as usize, v.ViewDimension.0 as u32);
+    zero_watch(game, addr, r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
     let at = home_at(&r, addr, mem::Access::Read);
     // A texture not there yet: the null view made below is kept, to be made again once one is
     // (pending.rs). Address 0 is no texture on the console either.
@@ -5517,8 +5538,9 @@ fn engine_apply(list: *mut c_void, compute: bool) {
             (&f.root, &f.layout)
         }
         None => {
-            if fade != 0 {
-                FADED_SOLID.hit();
+            if fade != 0 && FADED_SOLID.hit() <= 16 {
+                // Which passes: their programs (the next run names them from the cache index).
+                host::log!("gfx: a screen-door draw drawn solid: pipeline {p:p} ({}): {}", pre(p).programs.get().map_or("-", |s| s.as_str()), if pre(p).fade_form.get().is_some() { "its fade form has no pipeline" } else { "its pixel program has no fade form" });
             }
             if pre(list).fade_on.swap(false, Relaxed) {
                 // Back to the pipeline, or its variant in the bound target formats.
