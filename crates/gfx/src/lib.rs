@@ -3075,7 +3075,7 @@ fn layout_of_state(s: i32) -> D3D12_BARRIER_LAYOUT {
         D3D12_RESOURCE_STATE_GENERIC_READ => D3D12_BARRIER_LAYOUT_GENERIC_READ,
         D3D12_RESOURCE_STATE_COMMON => D3D12_BARRIER_LAYOUT_COMMON,
         _ if s.0 & !(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0) == 0 => D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
-        // Off (`VICTORY_LAYOUTS` not 1): as before the layout model.
+        // Off (`VICTORY_LAYOUTS=0`): as before the layout model.
         _ if !layouts::on() => D3D12_BARRIER_LAYOUT_COMMON,
         // Combined read states (Enhanced Barriers spec, "Equivalent D3D12_BARRIER_LAYOUT for each
         // D3D12_RESOURCE_STATES bit"): with the depth read, the depth-read layout (it allows
@@ -3432,7 +3432,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
         return title_structure_view(dev, game, if va != 0 { va } else { addr }, h);
     }
     zero_watch(game, addr, r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
-    let at = home_at(&r, addr, mem::Access::Read);
+    let at = outside_class_at_remake(home_at(&r, addr, mem::Access::Read), v.Format, true);
     // A texture not there yet: the null view made below is kept, to be made again once one is
     // (pending.rs). Address 0 is no texture on the console either.
     if matches!(at, AtHome::NoTexture) && addr != 0 && r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -3471,7 +3471,8 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
                 }
                 _ => v,
             };
-            viewcache::srv(dev, t.as_raw(), Some(&v), h)
+            viewcache::srv(dev, t.as_raw(), Some(&v), h);
+            pending::made_over(game, r, unsafe { std::ptr::read_unaligned(view as *const [u64; 6]) }, false);
         }
         _ => viewcache::srv(dev, std::ptr::null_mut(), Some(&null_srv(&v)), h),
     }
@@ -3515,7 +3516,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
     views::set_facts(game, uav_facts(Some(r), Some(&v)));
     views::set_owner(game, OWNER_AT | unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) } as usize, v.ViewDimension.0 as u32);
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
-    let at = home_at(&r, addr, mem::Access::Write);
+    let at = outside_class_at_remake(home_at(&r, addr, mem::Access::Write), v.Format, false);
     if matches!(at, AtHome::NoTexture) && addr != 0 && r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
         pending::keep(game, r, unsafe { std::ptr::read_unaligned(view as *const [u64; 6]) }, true);
     }
@@ -3545,10 +3546,13 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             set_view_remainder(game, rem);
             viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&raw_uav(first, n)), h)
         }
-        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, true, addr) => match uav_on_dropped(t.as_raw(), Some(&v)) {
-            Some((r, v)) => viewcache::uav(dev, r.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()), std::ptr::null_mut(), Some(&v), h),
-            None => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
-        },
+        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, true, addr) => {
+            match uav_on_dropped(t.as_raw(), Some(&v)) {
+                Some((r, v)) => viewcache::uav(dev, r.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()), std::ptr::null_mut(), Some(&v), h),
+                None => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
+            }
+            pending::made_over(game, r, unsafe { std::ptr::read_unaligned(view as *const [u64; 6]) }, true);
+        }
         _ => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null_uav(&v)), h),
     }
 }
@@ -3557,14 +3561,39 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
 /// A texture view kept at game handle `game` (pending.rs), made again at its slot once a texture's
 /// home starts at its address; checked once a present (`now`). Called where every draw's table
 /// entries pass (engine.rs `fill_holes`).
+thread_local! {
+    /// A kept view is being made again (`remake_pending`).
+    static REMAKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+static REMADE_OUTSIDE: host::Counter = host::Counter::new("gfx: views made again over a texture whose format family is not the view's (made null and kept: the PC refuses the view)");
+
+/// A view made again (`remake_pending`) over a texture whose cast class does not hold the view's
+/// format: as no texture there (a null view, kept). Stream makes a texture anew at an address
+/// for another format family, so the old view's format is outside the new one's class as a rule
+/// (lane I1, r3j section 3). A first making keeps today's path (counted in the view cache).
+fn outside_class_at_remake(at: AtHome, f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, srv: bool) -> AtHome {
+    match at {
+        AtHome::Texture(t) if REMAKING.get() && !viewcache::in_class(t.as_raw(), f, srv) => {
+            if REMADE_OUTSIDE.hit() <= 16 {
+                host::log!("gfx: a {} view in format {} made again over a texture in format {}: null, kept", if srv { "shader-resource" } else { "unordered-access" }, f.0, unsafe { t.GetDesc() }.Format.0);
+            }
+            AtHome::NoTexture
+        }
+        at => at,
+    }
+}
+
 pub(crate) fn remake_pending(game: usize, now: u64) -> bool {
     let Some(p) = pending::due(game, now) else { return false };
     let access = if p.uav { mem::Access::Write } else { mem::Access::Read };
     let there = mem::home_for(p.addr(), access).is_some_and(|h| h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == p.res.Dimension);
     let dev = DEVICE.load(Acquire);
-    if !there || dev.is_null() {
+    // A view over a texture replaced at its address is made again whatever lies there now: over
+    // the new texture, or null (and kept) until one is there, never left naming the old one.
+    if !(there || p.replaced) || dev.is_null() {
         return false;
     }
+    REMAKING.set(true);
     let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: game };
     unsafe {
         if p.uav {
@@ -3573,6 +3602,7 @@ pub(crate) fn remake_pending(game: usize, now: u64) -> bool {
             dev_view_at(dev as *mut c_void, &p.res, p.view.as_ptr() as *const D3D12_SHADER_RESOURCE_VIEW_DESC, h);
         }
     }
+    REMAKING.set(false);
     pending::REMADE.hit();
     true
 }
@@ -7059,8 +7089,7 @@ static LEGACY_SIMULTANEOUS: host::Counter = host::Counter::new("gfx layouts: leg
 static LEGACY_TEXTURE: host::Counter = host::Counter::new("gfx: the game's legacy texture transitions (slot 26) sent as enhanced texture barriers, as the console does (error 1350's class)");
 static LEGACY_TEXTURE_BEGINS: host::Counter = host::Counter::new("gfx: the game's legacy texture transitions that only begin a split barrier (the move made at its end)");
 static BUFFER_BARRIER_LINES: AtomicU32 = AtomicU32::new(0);
-pub(crate) static BUFFER_BARRIERS_PC: host::Counter = host::Counter::new("gfx: the game's enhanced buffer barriers sent on a home in PC memory (the card writes and reads it there)");
-static BUFFER_BARRIERS_LEFT: host::Counter = host::Counter::new("gfx: the game's enhanced buffer barriers left out on an upload or read-back part (its state is fixed for life)");
+pub(crate) static BUFFER_BARRIERS_PC: host::Counter = host::Counter::new("gfx: the game's enhanced buffer barriers on a home in PC memory, sent as global barriers with their sync and access (the home is shared by many game buffers and by gfx's legacy moves)");
 static ENHANCED_BARRIERS: host::Counter =host::Counter::new("gfx: enhanced barriers (list slot 146)");
 
 /// Diag: once per resource and direction, a barrier with layout 31 on either side, as the game
@@ -7091,6 +7120,8 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
     // offset and size); a group is {u32 type, u32 count, pointer}.
     let groups = unsafe { std::slice::from_raw_parts(groups, n as usize) };
     let mut lists: Vec<(u32, u32, Vec<u64>)> = Vec::new();
+    // The game's buffer barriers on homes in PC memory, as global barriers (sync, access words).
+    let mut globals: Vec<u64> = Vec::new();
     // Depth twins' copies (twin.rs): before the batch, after it.
     let mut twin_ops: Vec<(twin::Op, ID3D12Resource, Arc<twin::Twin>, [u64; 3])> = Vec::new();
     for g in groups {
@@ -7125,35 +7156,45 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 continue;
             }
             if ty == 2 && is_split(o) {
-                // Every part the card can write: its card buffers and the homes in PC memory it
-                // reads and writes (the game's pools opened for the card, mem's pieces). Lane S,
-                // round 3g: only card parts took the game's buffer barriers, so a dispatch's
-                // writes into a buffer in PC memory met the next ExecuteIndirect, or the next
-                // program reading them, with no barrier between (the garbage-size families: the
-                // cascade records and the ptfx draw records live there, lane I2's F21, F23). An
-                // upload or read-back part keeps its state for life and takes none.
+                // A card part takes the game's buffer barrier as given. A part in PC memory (the
+                // game's pools opened for the card, mem's pieces; lane I2's F21, F23: where the
+                // argument and record buffers live) is a window of a home many game buffers
+                // share, which gfx's own legacy moves (states.rs) also name: the game's barrier
+                // there is sent as a global one with its own sync and access (lane S, round 3h).
+                // Round 3g sent it on the home itself, and run 33 had 1351 (the home in a legacy
+                // state from states.rs's moves), 1417 (two windows' different pairs on the one
+                // home in one submission) and 901 (a reserved home asked for its heap). Before
+                // round 3g these barriers were dropped: the order the console's ExecuteIndirect
+                // relies on (it adds no wait of its own) never reached the card.
                 let parts = pre(o).parts.get().unwrap();
                 if BUFFER_BARRIER_LINES.fetch_add(1, Relaxed) < 32 {
-                    let ps: Vec<String> = parts.iter().map(|p| format!("+{:#x} {} bytes {} {:p}", p.offset, p.len, if p.card { "card" } else if states::tracked(p.res.as_raw()) { "PC home" } else { "upload/read-back" }, p.res.as_raw())).collect();
+                    let ps: Vec<String> = parts.iter().map(|p| format!("+{:#x} {} bytes {} {:p}", p.offset, p.len, if p.card { "card" } else { "PC home" }, p.res.as_raw())).collect();
                     host::log!("gfx: the game's buffer barrier on {:#x} (list {}): sync {:#x} -> {:#x}, access {:#x} -> {:#x}; parts {ps:?}", pre(o).at.load(Relaxed), object_name(real_of(this)), e[0] as u32, (e[0] >> 32) as u32, e[1] as u32, (e[1] >> 32) as u32);
                 }
-                // One entry per real resource (two parts can share one home).
+                // One entry per real card resource (two parts can share one).
                 let mut sent: Vec<usize> = Vec::new();
-                for p in parts.iter() {
-                    if !p.card && !states::tracked(p.res.as_raw()) {
-                        BUFFER_BARRIERS_LEFT.hit();
-                        continue;
-                    }
+                for p in parts.iter().filter(|p| p.card) {
                     if sent.contains(&(p.res.as_raw() as usize)) {
                         continue;
                     }
                     sent.push(p.res.as_raw() as usize);
-                    if !p.card {
-                        BUFFER_BARRIERS_PC.hit();
-                    }
                     let mut e = e.to_vec();
                     (e[2], e[3], e[4]) = (p.res.as_raw() as u64, 0, u64::MAX);
                     v.extend_from_slice(&e);
+                }
+                if parts.iter().any(|p| !p.card) {
+                    BUFFER_BARRIERS_PC.hit();
+                    // A side with sync NONE takes SYNC_ALL, its access as given (as a buffer's
+                    // below): the home was accessed earlier in the submission through other windows.
+                    let mut g = [e[0], e[1]];
+                    for side in [0, 32] {
+                        if (g[0] >> side) as u32 == 0 {
+                            g[0] |= (D3D12_BARRIER_SYNC_ALL.0 as u32 as u64) << side;
+                        }
+                    }
+                    if !globals.chunks(2).any(|x| x == g) {
+                        globals.extend_from_slice(&g);
+                    }
                 }
                 continue;
             }
@@ -7163,10 +7204,10 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 // LayoutBefore and LayoutAfter: word 2's halves. 31 on either side is the same
                 // substitution (`layout31`), so the game's "into 31" and its later "out of 31"
                 // name one real layout by construction. The layouts the layer holds are
-                // `layouts`' (fed below, after every rewrite here). Off (`VICTORY_LAYOUTS` not
-                // 1): the whole texture's "after" is recorded (in recording order, which the
-                // card's order may differ from: so it is not used to translate, only checked and
-                // read by the present).
+                // `layouts`' (fed below, after every rewrite here). Off (`VICTORY_LAYOUTS=0`):
+                // the whole texture's "after" is kept per list and given to the texture at the
+                // list's submission (`whole_layouts`, `submitted_layouts`), read by the present,
+                // the read-backs and the out-of-31 check.
                 let (gb, ga) = (e[2] as u32, (e[2] >> 32) as u32);
                 let (mut before, mut after) = (console_layout(gb), console_layout(ga));
                 // The same depth textures: a barrier into or out of the unordered or target layout
@@ -7315,6 +7356,10 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
         if k > 0 {
             lists.push((ty, k, v));
         }
+    }
+    if !globals.is_empty() {
+        let k = (globals.len() / 2) as u32;
+        lists.push((0, k, globals));
     }
     let out: Vec<[u64; 2]> = lists.iter().map(|(ty, k, v)| [*ty as u64 | (*k as u64) << 32, v.as_ptr() as u64]).collect();
     ENHANCED_BARRIERS.add(lists.iter().map(|l| l.1 as u64).sum());
