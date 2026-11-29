@@ -5276,6 +5276,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     opened(this);
     let p = pre(this);
     p.submitted_once.store(false, Relaxed);
+    views::list_reset(this);
     // A reset ends the last recording: submitted (its holds and copies out went to the queue)
     // or discarded.
     p.held.lock().unwrap().clear();
@@ -6981,6 +6982,7 @@ unsafe extern "system" fn list_compute_table(this: *mut c_void, root: u32, h: u6
     let _ours = crate::ours_at(92, "list_compute_table");
     trace::note(this, trace::What::Table { compute: true }, root as u64, h, 0);
     writewatch::table_bound(h);
+    views::bound(this, h);
     if engine::on() {
         return pre(this).ceng.lock().unwrap().table(root, h);
     }
@@ -6996,6 +6998,7 @@ unsafe extern "system" fn list_graphics_table(this: *mut c_void, root: u32, h: u
     let _ours = crate::ours_at(93, "list_graphics_table");
     trace::note(this, trace::What::Table { compute: false }, root as u64, h, 0);
     writewatch::table_bound(h);
+    views::bound(this, h);
     unsafe {
         let (v, r) = pc::<List>(this);
         if let Some(t) = pre(this).tables.get(root as usize) {
