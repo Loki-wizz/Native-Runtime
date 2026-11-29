@@ -5554,7 +5554,9 @@ unsafe extern "system" fn list_close(this: *mut c_void) -> HRESULT {
     let _ours = crate::ours_at(57, "list_close");
     cursor_unmoved(this);
     passes::closing(this); // lane I2
+    rangewatch::before(this, "our timestamp writes into game memory"); // lane I2 (diag)
     resolve_stamps(this);
+    rangewatch::closing(this); // lane I2 (diag)
     states::close(this);
     unsafe {
         let (v, r) = pc::<List>(this);

@@ -440,7 +440,6 @@ pub(crate) fn groups(list: *mut c_void, n: u64) {
 
 /// At the list's close, before the PC list's: the end timestamp and the pages resolved.
 pub(crate) fn closing(list: *mut c_void) {
-    crate::rangewatch::closing(list);
     if !any() {
         return;
     }
