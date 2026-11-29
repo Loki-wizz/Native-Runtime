@@ -2434,10 +2434,11 @@ fn world(timing: bool) {
     let not_known = LAYOUT_NOT_KNOWN.get();
     engine::before_draw(&mut st, &rs, &l);
     // The check is off in release test builds and under VICTORY_CONTRACTS=0: nothing to count.
-    // `rt`'s layout is the submitted one (the layout model's); with the model off no list here
-    // moved it, so its layout at the draw is not known and not judged (run 16's 9 of 33).
+    // No list here moved `rt`, so its layout at the draw is not known and not judged, with the
+    // layout model on or off: the submitted layout is not the draw's (run 16's 9 of 33; run 25's
+    // 7,517 judged that way with the model on).
     for (k, b) in kinds.iter().zip(&before).filter(|_| on()) {
-        if std::ptr::eq(*k, &ENTRY_LAYOUT) && !crate::layouts::on() {
+        if std::ptr::eq(*k, &ENTRY_LAYOUT) {
             assert_eq!(k.get(), *b, "not judged from another list's layout");
             assert!(LAYOUT_NOT_KNOWN.get() > not_known, "counted as not known");
             continue;
