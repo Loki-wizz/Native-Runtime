@@ -3084,7 +3084,8 @@ fn home_parts(va: u64, len: u64) -> Option<Vec<Part>> {
     let mut ps = Vec::new();
     let mut at = 0;
     while at < len {
-        let h = mem::home(va + at).filter(|h| h.contiguous > 0)?;
+        // A texture's home is no buffer's: the bytes under it, or none (mem::buffer_home).
+        let h = mem::buffer_home(va + at, mem::Access::Unknown).filter(|h| h.contiguous > 0)?;
         let n = h.contiguous.min(len - at);
         ps.push(Part { offset: at, len: n, res: h.resource, res_off: h.offset, card: false });
         at += n;

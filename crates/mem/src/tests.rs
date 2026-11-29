@@ -631,6 +631,49 @@ fn virtual_query_answers_the_consoles_shape() {
     assert_eq!(crate::virtual_query(usize::MAX, a, std::ptr::null_mut()), 0);
 }
 
+/// (lane I1, run 19's 1,120 views made null) A buffer's part at an address a texture's home holds
+/// is never the texture: `buffer_home` answers an enclosing buffer home there, an inner buffer
+/// home as itself, and none where no buffer holds the bytes (no enclosing home, no region).
+#[test]
+fn a_buffers_home_under_a_texture_is_never_the_texture() {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    let make = |desc: D3D12_RESOURCE_DESC| {
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let buf = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 1 << 20, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+    let tex = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE1D, Width: 32, Height: 1, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+    let (big, t, small) = (make(buf), make(tex), make(D3D12_RESOURCE_DESC { Width: 65536, ..buf }));
+    let at = 0x7ffd_0000_0000usize; // a game address no other test uses
+    set_home(at, 65536, &t, 0);
+    set_home(at + 65536, 65536, &small, 0);
+    // No enclosing home and no region: no buffer holds the texture's bytes.
+    assert!(home(at as u64 + 0x700).is_some_and(|h| !h.is_buffer()), "the address's own home is the texture");
+    assert!(buffer_home(at as u64 + 0x700, Access::Read).is_none(), "never the texture");
+    // An enclosing buffer home: the bytes under the texture are its.
+    set_outer_home(at, 1 << 20, &big, 0);
+    let h = buffer_home(at as u64 + 0x700, Access::Read).expect("the enclosing buffer");
+    assert_eq!((h.resource.as_raw(), h.offset), (big.as_raw(), 0x700));
+    // An inner buffer home answers itself.
+    let h = buffer_home(at as u64 + 65536 + 0x40, Access::Read).expect("the inner buffer");
+    assert_eq!((h.resource.as_raw(), h.offset), (small.as_raw(), 0x40));
+    clear_home(at, 65536);
+    clear_home(at + 65536, 65536);
+    clear_outer_home(at);
+}
+
 /// A small resource's home at the start of a bigger buffer's range (one allocation on the
 /// console): a lookup of the whole range answers the enclosing home, one of the small range the
 /// small home.
