@@ -25,6 +25,9 @@ const CAPTURER: &str = "WinPixGpuCapturer.dll";
 pub(crate) struct Ask {
     /// The present after which the capture is asked for.
     pub at: u64,
+    /// (orchestrator) `world+N` in place of a present: the Nth present whose frame had over 100 draws
+    /// (the door's present number differs from run to run by hundreds).
+    pub world: Option<u32>,
     pub frames: u32,
     pub file: std::path::PathBuf,
 }
@@ -32,10 +35,14 @@ pub(crate) struct Ask {
 /// The switch's value, read: `<present>,<frames>[,<file>]`; anything else is no capture.
 pub(crate) fn parse(v: &str, cache: &std::path::Path) -> Option<Ask> {
     let mut p = v.splitn(3, ',');
-    let at = p.next()?.trim().parse().ok()?;
+    let first = p.next()?.trim();
+    let (at, world) = match first.strip_prefix("world") {
+        Some(k) => (u64::MAX, Some(k.trim_start_matches('+').parse().ok().filter(|&k| k > 0).or((k.is_empty()).then_some(1))?)),
+        None => (first.parse().ok()?, None),
+    };
     let frames = p.next()?.trim().parse().ok().filter(|&f| f > 0)?;
-    let file = p.next().map(|f| f.trim().into()).unwrap_or_else(|| cache.join("pix").join(format!("present-{at}.wpix")));
-    Some(Ask { at, frames, file })
+    let file = p.next().map(|f| f.trim().into()).unwrap_or_else(|| cache.join("pix").join(if world.is_some() { "world.wpix".to_string() } else { format!("present-{at}.wpix") }));
+    Some(Ask { at, world, frames, file })
 }
 
 fn ask() -> Option<&'static Ask> {
@@ -101,7 +108,18 @@ fn export(name: &[u8]) -> Option<unsafe extern "system" fn() -> isize> {
 
 /// At each present (gfx's count): the capture asked for at the switch's present.
 pub(crate) fn at_present(n: u64) {
-    let Some(a) = ask().filter(|a| a.at == n) else { return };
+    let Some(a) = ask() else { return };
+    if let Some(k) = a.world {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        static WORLD: AtomicU32 = AtomicU32::new(0);
+        let d = crate::TALLIED[crate::DRAW].get();
+        if d - LAST.swap(d, Relaxed) <= 100 || WORLD.fetch_add(1, Relaxed) + 1 != k {
+            return;
+        }
+    } else if a.at != n {
+        return;
+    }
     match capture_next(&a.file, a.frames) {
         None => host::log!("gfx: PIX capture: no capturer in the process at present {n}: no capture"),
         Some(hr) => host::log!("gfx: PIX capture: CaptureNextFrame({}, {}) at present {n}: {hr:?} (attached to PIX: {:?})", a.file.display(), a.frames, attached()),
@@ -168,8 +186,11 @@ mod tests {
     #[test]
     fn the_switch_reads_present_frames_and_file() {
         let c = std::path::Path::new("C:\\cache");
-        assert_eq!(parse("120,1", c), Some(Ask { at: 120, frames: 1, file: c.join("pix").join("present-120.wpix") }));
-        assert_eq!(parse(" 7 , 2 ,D:\\x.wpix", c), Some(Ask { at: 7, frames: 2, file: "D:\\x.wpix".into() }));
+        assert_eq!(parse("120,1", c), Some(Ask { at: 120, world: None, frames: 1, file: c.join("pix").join("present-120.wpix") }));
+        assert_eq!(parse(" 7 , 2 ,D:\\x.wpix", c), Some(Ask { at: 7, world: None, frames: 2, file: "D:\\x.wpix".into() }));
+        assert_eq!(parse("world+3,1", c).map(|a| (a.at, a.world, a.frames)), Some((u64::MAX, Some(3), 1)), "the third world frame");
+        assert_eq!(parse("world,1", c).map(|a| a.world), Some(Some(1)));
+        assert_eq!(parse("world+0,1", c), None);
         for bad in ["", "120", "120,0", "a,1", "120,b", "-1,1"] {
             assert_eq!(parse(bad, c), None, "{bad:?}");
         }
