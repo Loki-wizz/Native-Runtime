@@ -642,6 +642,9 @@ pub(crate) struct Layout {
     pub remainders: Option<u32>,
     /// The stages' bindings, for the contract check.
     pub binds: Vec<Arc<Bind>>,
+    /// This layout's own number, never reused (the contract keys its samples by it: an address is
+    /// reused once a layout is dropped).
+    pub id: u64,
 }
 
 /// The engine root signature for a pipeline's stages (visibility, bind), made once per distinct
@@ -649,7 +652,8 @@ pub(crate) struct Layout {
 pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBILITY, &Bind)]) -> Result<(ID3D12RootSignature, Arc<Layout>), String> {
     let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
     let mut statics: Vec<D3D12_STATIC_SAMPLER_DESC> = Vec::new();
-    let mut layout = Layout::default();
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut layout = Layout { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ..Layout::default() };
     let mut dwords = 0;
     for &(vis, b) in stages {
         if b.user_dwords > 0 {

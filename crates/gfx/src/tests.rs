@@ -2875,6 +2875,26 @@ fn buffer_views_in_the_programs_form() {
         short("view\t1\t1\tsrv\ttyped\t16\t100\n"),
         short("view\t1\t1\tsrv\traw\t0\t100\n"),
     ];
+    // (lane S) The check samples the first few draws of each shape. A layout made in the place of
+    // a dropped one (the same address) is another pipeline's: its draws are checked as a new shape.
+    let same_place = {
+        let make = |views_: &str| {
+            let bind = engine::parse(&format!("stage\tCs\nuser_dwords\t1\nuser\t0\t1\tTable\t0\n{views_}")).unwrap();
+            let (rs, l) = engine::root_signature(&dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind)]).unwrap();
+            (rs, std::sync::Arc::try_unwrap(l).unwrap())
+        };
+        let mut st = engine::ListState::default();
+        st.table(1, at(0) as u64);
+        let (rs, mut l) = make("view\t1\t2\tsrv\traw\t0\t16\n");
+        for _ in 0..8 {
+            engine::before_draw(&mut st, &rs, &l);
+        }
+        let (rs, second) = make("view\t1\t1\tsrv\ttyped\t16\t100\n");
+        l = second;
+        let before = SHORT_TYPED.get();
+        engine::before_draw(&mut st, &rs, &l);
+        SHORT_TYPED.get() - before
+    };
     // The slot table: each slot's own host slot, and the twin a raw reader reads.
     let v = views::get().unwrap();
     let runs: Vec<(u32, u32)> = (0..9).map(|k| engine::slot_entries(v.game_slot(at(k)).unwrap()).unwrap()).collect();
@@ -2995,6 +3015,7 @@ fn buffer_views_in_the_programs_form() {
     if on() {
         assert_eq!(red, [0, 0, 0, 1], "ENTRY_FORM per check: raw readers, the title's form, a structured read of another element size, a typed one");
         assert_eq!(shorts, [[1, 1, 0], [1, 0, 0], [1, 0, 1], [1, 0, 1]], "short entries by the game's view's form: structured, raw, typed, typed read raw through its twin");
+        assert_eq!(same_place, 1, "a layout made where a dropped one was is checked as a new shape");
     }
     engine::TEST_ENGINE.set(false);
     if debug_layer_on() {

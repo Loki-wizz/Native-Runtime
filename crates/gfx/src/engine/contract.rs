@@ -67,7 +67,7 @@ const TRACES: usize = 60;
 /// an earlier signature's place or another kind's.
 fn shape(st: &ListState, layout: &Layout) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (layout as *const Layout as usize, st.tables.set, st.views.set, st.memory.is_some(), st.carried_bits(), st.other_bits()).hash(&mut h);
+    (layout.id, st.tables.set, st.views.set, st.memory.is_some(), st.carried_bits(), st.other_bits()).hash(&mut h);
     h.finish()
 }
 
@@ -120,7 +120,7 @@ pub(crate) fn check(st: &ListState, layout: &Layout, views: &[(u8, u32, u8, u64,
         *n += 1;
     }
     CHECKS.hit();
-    let lay = layout as *const Layout as usize;
+    let lay = layout.id as usize;
     if layout.slots.is_some() && super::slot_table().is_none() {
         let c = Ctx { program: st.program, bind: &layout.binds[0], layout: lay, list: st.list };
         c.fail(&SLOTS_UNSET, "t255", "the slot table", "none");
