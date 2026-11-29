@@ -93,6 +93,7 @@ static EXPORTS: &[host::Export] = &[
     host::Export { dll: "site", name: "gfx_output_option", addr: output::option as *const c_void },
     host::Export { dll: "site", name: "gfx_output_size", addr: output::size as *const c_void },
     host::Export { dll: "site", name: "gfx_output_scale", addr: output::render_scale as *const c_void },
+    host::Export { dll: "site", name: "gfx_output_block", addr: output::block as *const c_void },
 ];
 
 static WARP: AtomicBool = AtomicBool::new(false);
@@ -2532,22 +2533,39 @@ static ALLOCATION_INFO: host::Counter = host::Counter::new("gfx: resource alloca
 unsafe extern "system" fn dev_allocation_info(out: *mut D3D12_RESOURCE_ALLOCATION_INFO, this: *mut c_void, _mask: u32, n: u32, descs: *const D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
     let _ours = crate::ours_at(18, "dev_allocation_info");
     ALLOCATION_INFO.hit();
+    let given = unsafe { params(descs, n) };
+    unsafe { *out = allocation_answer(typed::<ID3D12Device>(this), &given) };
+    if ALLOCATION_INFO.get() <= 16 {
+        let a = unsafe { *out };
+        let d = given.first().map(|g| GameDesc::of1(&pc_desc1(&desc1_of(g))).0).unwrap_or_default();
+        host::log!("gfx: allocation of dim {} {}x{}x{} levels {} format {} flags {:#x}: {} bytes, alignment {:#x}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, a.SizeInBytes, a.Alignment);
+    }
+    out
+}
+
+fn desc1_of(d: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC1 {
+    D3D12_RESOURCE_DESC1 { Dimension: d.Dimension, Alignment: d.Alignment, Width: d.Width, Height: d.Height, DepthOrArraySize: d.DepthOrArraySize, MipLevels: d.MipLevels, Format: d.Format, SampleDesc: d.SampleDesc, Layout: d.Layout, Flags: d.Flags, ..Default::default() }
+}
+
+/// Slot 25's answer for the game's descriptions `given` on `dev` (output.rs asks it too, for the
+/// surfaces the game is about to make).
+pub(crate) fn allocation_answer(dev: &ID3D12Device, given: &[D3D12_RESOURCE_DESC]) -> D3D12_RESOURCE_ALLOCATION_INFO {
+    let (descs, n) = (given.as_ptr(), given.len() as u32);
     let ds1: Vec<D3D12_RESOURCE_DESC1> = unsafe { params(descs, n) }
         .into_iter()
         .map(|d| pc_desc1(&D3D12_RESOURCE_DESC1 { Dimension: d.Dimension, Alignment: d.Alignment, Width: d.Width, Height: d.Height, DepthOrArraySize: d.DepthOrArraySize, MipLevels: d.MipLevels, Format: d.Format, SampleDesc: d.SampleDesc, Layout: d.Layout, Flags: d.Flags, ..Default::default() }))
         .collect();
-    let ds: Vec<D3D12_RESOURCE_DESC> = ds1.iter().map(|d| GameDesc::of1(d).0).collect();
-    unsafe { *out = allocation_of(typed::<ID3D12Device>(this), &ds1) };
+    let mut out = allocation_of(dev, &ds1);
     // The game packs its own fixed pools by these sizes. A texture we make larger than the
     // console's (D16S8 as D32S8, a packed 16-bit target as R8G8B8A8) is still answered at the
     // console's size, or the pool overflows and the game traps (gate5c, +0x2473e88: a 33 MB
     // target past the end of a 712 MB pool). Our real texture is a resource of its own.
     if let ([g], [pc]) = (unsafe { params(descs, n) }.as_slice(), ds1.as_slice()) {
         if let Some(sd) = size_desc(g.Format, pc) {
-            let a = allocation_of(unsafe { typed::<ID3D12Device>(this) }, &[sd]);
-            if a.SizeInBytes != u64::MAX && a.SizeInBytes < unsafe { (*out).SizeInBytes } {
+            let a = allocation_of(dev, &[sd]);
+            if a.SizeInBytes != u64::MAX && a.SizeInBytes < out.SizeInBytes {
                 CONSOLE_SIZED.hit();
-                unsafe { *out = a };
+                out = a;
             }
         }
     }
@@ -2560,13 +2578,8 @@ unsafe extern "system" fn dev_allocation_info(out: *mut D3D12_RESOURCE_ALLOCATIO
         };
         if let Some((bytes, align)) = f(&d1) {
             CONSOLE_SIZES.hit();
-            unsafe { *out = D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: bytes, Alignment: align } };
+            out = D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: bytes, Alignment: align };
         }
-    }
-    if ALLOCATION_INFO.get() <= 16 {
-        let a = unsafe { *out };
-        let d = ds.first().copied().unwrap_or_default();
-        host::log!("gfx: allocation of dim {} {}x{}x{} levels {} format {} flags {:#x}: {} bytes, alignment {:#x}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, a.SizeInBytes, a.Alignment);
     }
     out
 }

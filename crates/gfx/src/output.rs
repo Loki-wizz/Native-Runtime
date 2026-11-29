@@ -10,10 +10,14 @@
 //! table at start, pushed again at each settings apply through the one function that writes the
 //! output size; the window, the presented surface, so our swap chain and the stills, and the
 //! upscaler's output follow it); X-728 (render = output x the upscaler's scale word, set to 2/3
-//! before each render-size computation). Three sites in gfx.patches.txt and the output size's
-//! address in gfx.sites.txt (`output_size`), outside the tree.
+//! before each render-size computation); X-730 (the presented surfaces' block, a fixed size
+//! planned for two 3840x2160 surfaces and checked to be used within 2 MiB: sized here for the
+//! surfaces at the output). Four sites in gfx.patches.txt and the addresses in gfx.sites.txt
+//! (`output_size`, `output_buffers`, `output_format`), outside the tree.
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
 
 static FITTED: host::Counter = host::Counter::new("gfx: output sizes the game chose fitted to VICTORY_OUTPUT's lines (its display option at start, its output size at an apply)");
 static SCALED: host::Counter = host::Counter::new("gfx: render scale words set to keep the render at the game's own output's size (VICTORY_OUTPUT)");
@@ -27,6 +31,7 @@ static CHOSEN: AtomicU32 = AtomicU32::new(0);
 thread_local! {
     pub(crate) static TEST_SWITCH: std::cell::Cell<(u32, bool)> = const { std::cell::Cell::new((0, false)) };
     pub(crate) static TEST_SIZE_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TEST_SURFACES: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
 }
 
 /// (lines, the game's render scale kept).
@@ -113,6 +118,75 @@ fn size_at() -> usize {
         static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         *AT.get_or_init(|| crate::views::site("output_size").unwrap_or_else(|| host::stop!("gfx: no output_size in sites gfx.sites.txt with the output sites on: the output size is not written (X-727)", 0)))
     }
+}
+
+/// The presented surfaces' count (a word) and format (a byte), from the start's settings copy
+/// (`output_buffers`, `output_format` in gfx.sites.txt; X-730).
+fn surfaces() -> Option<(u32, u32)> {
+    #[cfg(test)]
+    return TEST_SURFACES.with(|t| t.get());
+    #[cfg(not(test))]
+    {
+        static AT: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+        let (n, f) = (*AT.get_or_init(|| {
+            let at = crate::views::site("output_buffers").zip(crate::views::site("output_format"));
+            if at.is_none() {
+                host::log!("gfx: no output_buffers or output_format in sites gfx.sites.txt: the presented surfaces' block keeps the game's size (X-730)");
+            }
+            at
+        }))?;
+        Some(unsafe { (*(n as *const u32), *(f as *const u8) as u32) })
+    }
+}
+
+/// The block the game reserves for its presented surfaces, planned for two at 3840x2160 (X-730).
+const PLANNED: (u32, u32) = (3840, 2160);
+/// Its size on Series X.
+const BLOCK_X: u64 = 0x400_0000;
+
+static BLOCKS: host::Counter = host::Counter::new("gfx: presented surfaces' blocks sized for the output (the game's own slack kept)");
+
+/// One presented surface's bytes as slot 25 answers them, as the game's carve rounds them (64 KiB).
+fn surface_bytes(w: u32, h: u32, format: u32) -> Option<u64> {
+    let d = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: w as u64, Height: h, DepthOrArraySize: 1, MipLevels: 1,
+        Format: DXGI_FORMAT(format as i32), SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+    };
+    let a = crate::allocation_answer(&crate::device()?, &[d]);
+    (a.SizeInBytes != u64::MAX).then(|| (a.SizeInBytes + 0xffff) & !0xffff)
+}
+
+/// The block for `count` surfaces at the output (w, h) in `format`: the game's `block`, less what
+/// the planned surfaces take beyond these (so its own slack is kept, and its check holds).
+fn block_for(block: u64, count: u32, (w, h): (u32, u32), format: u32, bytes: impl Fn(u32, u32, u32) -> Option<u64>) -> u64 {
+    if block != BLOCK_X || (w, h) == PLANNED || w == 0 || h == 0 {
+        return block;
+    }
+    match (bytes(PLANNED.0, PLANNED.1, format), bytes(w, h, format)) {
+        (Some(planned), Some(now)) => (block as i64 - count as i64 * (planned as i64 - now as i64)) as u64,
+        _ => block,
+    }
+}
+
+/// Site `gfx_output_block` (X-730: the presented surfaces' set-up, at its choice and store of the
+/// block's size: `cmovnz rcx,rax; mov [rdi+8],rcx`, registers rdi rcx rax flags): the same choice,
+/// the block sized for the output's surfaces.
+///
+/// # Safety
+/// Called by the site only, with its registers.
+pub(crate) unsafe extern "system" fn block(scope: usize, x: usize, s: usize, flags: usize) {
+    let chosen = if flags & 0x40 == 0 { s } else { x } as u64;
+    let at = size_at();
+    let out = if at == 0 { (0, 0) } else { unsafe { (*(at as *const u32), *((at + 4) as *const u32)) } };
+    let sized = match surfaces() {
+        Some((count, format)) => block_for(chosen, count, out, format, surface_bytes),
+        None => chosen,
+    };
+    if sized != chosen && BLOCKS.hit() <= 4 {
+        host::log!("gfx: output: the presented surfaces' block {chosen} bytes sized {sized} for {}x{}", out.0, out.1);
+    }
+    unsafe { *((scope + 8) as *mut u64) = sized };
 }
 
 /// Site `gfx_output_scale` (X-728: the upscaler's set-up, at its store of the scale word;
