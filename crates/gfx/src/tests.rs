@@ -4650,3 +4650,12 @@ fn the_presented_surfaces_block_holds_the_output_at_each_size_of_the_games_table
     unsafe { block(scope.as_mut_ptr() as usize, x, s, 0x40) };
     assert_eq!(scope[1], x as u64);
 }
+
+/// The game's hang handler's trap (site gfx_hang_trap): the export returns, counted; no write to 0.
+#[test]
+fn the_games_hang_trap_is_not_taken() {
+    let trap: unsafe extern "system" fn() = unsafe { transmute(exports().iter().find(|e| e.dll == "site" && e.name == "gfx_hang_trap").unwrap().addr) };
+    let before = HANG_TRAPS.get();
+    unsafe { trap() };
+    assert_eq!(HANG_TRAPS.get(), before + 1);
+}

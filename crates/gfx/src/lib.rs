@@ -94,6 +94,8 @@ static EXPORTS: &[host::Export] = &[
     host::Export { dll: "site", name: "gfx_output_size", addr: output::size as *const c_void },
     host::Export { dll: "site", name: "gfx_output_scale", addr: output::render_scale as *const c_void },
     host::Export { dll: "site", name: "gfx_output_block", addr: output::block as *const c_void },
+    // exe: FUN_1423cf620, the hang handler the main loop sets while it waits for the render thread (X-716).
+    host::Export { dll: "site", name: "gfx_hang_trap", addr: hang_trap as *const c_void },
 ];
 
 static WARP: AtomicBool = AtomicBool::new(false);
@@ -4186,6 +4188,26 @@ fn ready(list: *mut c_void) -> bool {
         }
     }
     true
+}
+
+static HANG_TRAPS: host::Counter = host::Counter::new("gfx: the game's hang handler ran and its trap was not taken (the render thread took over 30 s: a first-use pipeline compile; a PC game hitches there, it does not end)");
+
+/// Site `gfx_hang_trap` (the game's hang handler `FUN_1423cf620` at its deliberate write to
+/// address 0, +0x23cf683; run 46: two render workers waited in `ready` for a pipeline the driver
+/// was compiling, 30 s passed and the handler ended the run): the console's hang detector is not
+/// a PC game's; the write is not made, the handler returns and the game goes on waiting.
+/// `VICTORY_HANG_TRAP=1`: the game's own trap.
+///
+/// # Safety
+/// Called by the site only.
+pub(crate) unsafe extern "system" fn hang_trap() {
+    if std::env::var_os("VICTORY_HANG_TRAP").is_some_and(|v| v == "1") {
+        unsafe { std::ptr::write_volatile(std::ptr::null_mut::<u32>(), 0x4d8b_d421) };
+    }
+    HANG_TRAPS.hit();
+    if HANG_TRAPS.get() <= 4 {
+        host::log!("gfx: the game's hang handler ran (draws that waited for a pipeline so far: {}): its trap is not taken", WAITED.get());
+    }
 }
 
 /// A draw waited `t` for pipeline `p` (`queued`: no worker had started it): counted, the longest
