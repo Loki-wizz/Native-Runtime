@@ -2142,7 +2142,7 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
                 }
                 ENGINE_RAW_VIEWS.hit();
             }
-            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
+            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem, pre(res).at.load(Relaxed) + b.FirstElement * elem);
             set_view_remainder(game, rem);
             return viewcache::srv(dev, real, Some(&raw_srv(first, n)), h);
         }
@@ -2228,7 +2228,7 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
                 }
                 ENGINE_RAW_VIEWS.hit();
             }
-            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
+            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem, pre(res).at.load(Relaxed) + b.FirstElement * elem);
             set_view_remainder(game, rem);
             return viewcache::uav(dev, real, std::ptr::null_mut(), Some(&raw_uav(first, n)), h);
         }
@@ -3381,7 +3381,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
                 }
                 ENGINE_RAW_VIEWS.hit();
             }
-            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
+            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem, addr + b.FirstElement * elem);
             set_view_remainder(game, rem);
             viewcache::srv(dev, home.resource.as_raw(), Some(&raw_srv(first, n)), h)
         }
@@ -3444,7 +3444,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
                 }
                 ENGINE_RAW_VIEWS.hit();
             }
-            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
+            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem, addr + b.FirstElement * elem);
             set_view_remainder(game, rem);
             viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&raw_uav(first, n)), h)
         }
@@ -4561,7 +4561,8 @@ fn uav_elem(v: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> u64 {
 
 /// The raw view over `bytes` from byte `off` of a real buffer with `left` bytes from there: its
 /// first 4-byte element, element count and remainder. A view past `left` is a named stop.
-fn raw_span(off: u64, left: u64, bytes: u64) -> (u64, u32, u32) {
+/// `at`: the view's game address (named in the cut's line).
+fn raw_span(off: u64, left: u64, bytes: u64, at: u64) -> (u64, u32, u32) {
     // X-506..508 watch: views over the whole graphics heap (X-416), counted; the first logged.
     if bytes >= 1 << 28 && HEAP_WIDE_VIEWS.hit() <= 2 {
         host::log!("gfx: a heap-wide buffer view: {} MiB at byte {off:#x} of its home", bytes >> 20);
@@ -4574,7 +4575,8 @@ fn raw_span(off: u64, left: u64, bytes: u64) -> (u64, u32, u32) {
     // exe: X-416. The game addresses its whole graphics-heap buffer by view offset (81 sites) and
     // hands those offsets to shaders: a view cut short would be wrong on every draw.
     let bytes = if bytes > left {
-        host::log!("gfx: a buffer view of {bytes} bytes over a home that holds {left}");
+        // C21: the address and what mem knows of it, so a run names the region the homes end in.
+        host::log!("gfx: a buffer view of {bytes} bytes at {at:#x} over a home that holds {left} (byte {off:#x} of it); {}", mem::describe(at as usize));
         host::stop!("gfx: a buffer view across homes (its buffer must be one real resource: X-416; cut to its home)", left)
     } else {
         bytes
