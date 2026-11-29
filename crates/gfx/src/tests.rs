@@ -3277,7 +3277,7 @@ fn states_on_homes(k: StatesKit) {
     set(40, 3000);
     call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, record, at, std::ptr::null_mut(), 0);
     out_back(list);
-    run(&[list], 26);
+    run(&[list], 28); // (orchestrator) 28: cases 5 and 6 used 26 and 27; a value already passed made this wait return at once (the suite aborted in 4 runs of 6)
     assert_eq!(read(rb_out, 44)[40..44], [3000, 3001, 3002, 3003], "dispatched from the record the compute pass wrote past the first page");
     let e7 = debug_errors();
     println!("states 7 (a compute write past the first page, read by an indirect call through the object): {} errors {:?}", e7 - e6, texts());
