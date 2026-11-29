@@ -1956,6 +1956,14 @@ impl D3dCard {
         }
     }
 
+    /// Before a take that may give up to `n` window tiles card memory (a DirectStorage arrival, a
+    /// map into the GPU view): the device and a heap's tiles when fewer are free, for wire to make
+    /// the heap without the lock and add it (`add_heap`), so `page_run` makes none inline.
+    pub fn window_heap_wanted(&self, n: u64) -> Option<(ID3D12Device, u64)> {
+        let free = self.page_tiles.free_now();
+        (self.window.is_some() && free < n).then(|| (self.device.clone(), self.page_tiles.chunk_for(n - free)))
+    }
+
     /// A heap made ahead joins the tile heaps (`pages`: the window's).
     pub fn add_heap(&mut self, h: ID3D12Heap, tiles: u64, pages: bool) {
         HEAPS_AHEAD.hit();
@@ -2651,6 +2659,21 @@ mod tests {
         card.finish(job);
         assert_eq!(card.tile_heaps.len(), 1, "the worker's heap, none made inline");
         assert!(card.tiles_held(va) > 0, "the level got its tiles from it");
+    }
+
+    /// w-r3l: a take that may give more window tiles card memory than are free asks for a window
+    /// heap first (made without the lock by wire); once added, it asks for none.
+    #[test]
+    fn a_window_heap_is_asked_for_ahead_of_a_take_that_needs_it() {
+        let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
+        assert!(card.window_heap_wanted(4).is_none(), "no window, no heap");
+        let (_, va) = game_memory();
+        card.make_window(va.next_multiple_of(1 << 20), 64 << 20).unwrap();
+        let (dev, tiles) = card.window_heap_wanted(4).expect("no window tiles free: a heap asked for");
+        assert!(tiles >= 4);
+        card.add_heap(make_heap(&dev, tiles, WINDOW_HEAP).unwrap(), tiles, true);
+        assert!(card.window_heap_wanted(4).is_none(), "enough free now");
+        assert_eq!(card.window_heap_wanted(tiles + 1).map(|w| w.1), Some(card.page_tiles.chunk_for(1)), "only the shortfall");
     }
 
     /// w-r3j: 1,000 sends of 8 MiB in sequence, the copy queue passing every 16 of them: the
