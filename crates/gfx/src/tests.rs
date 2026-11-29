@@ -4530,3 +4530,63 @@ fn the_slot_truth_finds_a_game_slot_rewritten_behind_gfx() {
     truth::TEST_ON.with(|t| t.set(false));
     engine::TEST_ENGINE.set(false);
 }
+
+/// (lane I1 r3m, X-730) The presented surfaces' block at every size of the game's own display
+/// table: the game carves its surfaces out of one block of a fixed size planned for two at
+/// 3840x2160, each as slot 25 answers it rounded to 64 KiB, and traps unless the block holds them
+/// and is used within 2 MiB. Run 41 trapped at 2560x1440 with 34 MiB left; sized by the site, the
+/// game's own slack (its 4K remainder) is kept at each size, and 4K is as the game has it.
+#[test]
+fn the_presented_surfaces_block_holds_the_output_at_each_size_of_the_games_table() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let vm: unsafe extern "system" fn(*const u32) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
+    assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let info: unsafe extern "system" fn(*mut D3D12_RESOURCE_ALLOCATION_INFO, P, u32, u32, *const D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_ALLOCATION_INFO = unsafe { transmute(slot(dev, 25)) };
+    let block: unsafe extern "system" fn(usize, usize, usize, usize) = unsafe { transmute(exports().iter().find(|e| e.dll == "site" && e.name == "gfx_output_block").unwrap().addr) };
+    let (x, s) = (0x400_0000usize, 0x520_0000usize);
+    let mut words = [0u32; 2];
+    output::TEST_SIZE_AT.with(|t| t.set(words.as_mut_ptr() as usize));
+    output::TEST_SURFACES.with(|t| t.set(Some((2, 28))));
+    let mut remainders = Vec::new();
+    for (w, h) in [(3840u32, 2160u32), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720)] {
+        words = [w, h];
+        // The site: the game's choice of block (flags ZF set: Series X's), then its store.
+        let mut scope = [0u64; 2];
+        unsafe { block(scope.as_mut_ptr() as usize, x, s, 0x40) };
+        let budget = scope[1];
+        // The game's carve (its allocation hook): each surface as slot 25 answers, rounded to 64 KiB.
+        let d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: w as u64, Height: h, DepthOrArraySize: 1, MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28), SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+        };
+        let mut a = D3D12_RESOURCE_ALLOCATION_INFO::default();
+        unsafe { info(&mut a, dev, 1, 1, &d) };
+        let mut cursor = 0u64;
+        for _ in 0..2 {
+            cursor += (a.SizeInBytes + 0xffff) & !0xffff;
+            assert!(cursor <= budget, "{w}x{h}: a surface past the block's end ({cursor} > {budget}): the game's hook traps");
+        }
+        let left = budget - cursor;
+        assert!(left < 0x20_0000, "{w}x{h}: {left} bytes of the block unused: the game's check traps (run 41: 2560x1440, 0x2200000)");
+        remainders.push(left);
+        if (w, h) == (3840, 2160) {
+            assert_eq!(budget, x as u64, "4K: the game's own block");
+        }
+        // Series S's block is the game's, whatever the size (that profile is not run).
+        unsafe { block(scope.as_mut_ptr() as usize, x, s, 0) };
+        assert_eq!(scope[1], s as u64);
+    }
+    assert!(remainders.iter().all(|&r| r == remainders[0]), "the game's own 4K slack at every size: {remainders:?}");
+    // Without the addresses the block stays the game's (and the check would trap: named in the log).
+    output::TEST_SURFACES.with(|t| t.set(None));
+    words = [2560, 1440];
+    let mut scope = [0u64; 2];
+    unsafe { block(scope.as_mut_ptr() as usize, x, s, 0x40) };
+    assert_eq!(scope[1], x as u64);
+}
