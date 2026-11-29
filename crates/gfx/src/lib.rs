@@ -6680,6 +6680,9 @@ fn console_layout(l: u32) -> u32 {
 /// The layout list `list`'s own last barrier on texture `o`'s subresource 0 left it in (None:
 /// the list has not moved it).
 pub(crate) fn own_layout(list: *mut c_void, o: *mut c_void) -> Option<u32> {
+    if list.is_null() || kind_of(list) != Some(Kind::List) {
+        return None;
+    }
     pre(list).own_layouts.lock().unwrap().iter().rev().find(|t| t.0 == o as usize).map(|t| t.1)
 }
 

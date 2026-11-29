@@ -3130,7 +3130,13 @@ fn a_programs_second_form_is_decided_at_its_first_ask() {
     let mut dev: P = std::ptr::null_mut();
     assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
     assert!(later::on(), "pipelines made on workers (the run's default)");
-    let b = engine::Bounded::raw(b"DXBC not a program", engine::Bind::default());
+    // A well-formed empty container (no parts: no program), which Direct3D 12 refuses cleanly.
+    let mut empty = b"DXBC".to_vec();
+    empty.extend([0u8; 16]);
+    empty.extend([1u8, 0, 0, 0]);
+    empty.extend(32u32.to_le_bytes());
+    empty.extend(0u32.to_le_bytes());
+    let b = engine::Bounded::raw(&empty, engine::Bind::default());
     let _ = b.pipeline();
     assert!(b.decided(), "the form is decided before the dispatch goes on, not queued");
 }
