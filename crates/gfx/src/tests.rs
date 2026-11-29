@@ -1219,12 +1219,13 @@ fn engine_buffer_views_keep_the_titles_form_on_their_line() {
     assert_eq!(title_first(32, u64::MAX, 4, 8, true), Some(8));
     assert_eq!(title_first(36, u64::MAX, 4, 8, true), None);
     // the console's views carry a format and a stride: typed where they agree, else structured
-    // The host ring: the game's (X-715: 108 chunks of 8,192 slots) where it fits; on the 3080's
-    // 1,000,000 beside the game's 360,448 other slots, 54 chunks (game chunk k on host chunk k mod
-    // 54); a ring that is no whole number of chunks and does not fit has none.
-    assert_eq!(views::ring_size(884_736, 360_448, 1 << 21), Some(884_736));
-    assert_eq!(views::ring_size(884_736, 360_448, 1_000_000), Some(54 * 8192));
-    assert_eq!(views::ring_size(884_736 + 1, 360_448, 1_000_000), None);
+    // The host ring (the fixed fold, VICTORY_RING_FOLD=1): the game's (X-715: 216 chunks of 4,096
+    // slots, read from the game) where it fits; on the 3080's 1,000,000 beside the game's 360,448
+    // other slots, 108 chunks (the most that divide 216 in 574,016 slots); a ring that is no whole
+    // number of chunks and does not fit has none.
+    assert_eq!(views::ring_size(884_736, 4096, 360_448, 1 << 21), Some(884_736));
+    assert_eq!(views::ring_size(884_736, 4096, 360_448, 1_000_000), Some(108 * 4096));
+    assert_eq!(views::ring_size(884_736 + 1, 4096, 360_448, 1_000_000), None);
     assert_eq!(title_buffer_form(DXGI_FORMAT_R8G8B8A8_UNORM, 4), (DXGI_FORMAT_R8G8B8A8_UNORM, 0));
     assert_eq!(title_buffer_form(DXGI_FORMAT_R8G8B8A8_UNORM, 16), (DXGI_FORMAT_UNKNOWN, 16));
     assert_eq!(title_buffer_form(DXGI_FORMAT_UNKNOWN, 24), (DXGI_FORMAT_UNKNOWN, 24));

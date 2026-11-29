@@ -424,3 +424,16 @@ fn every_contract_kind_is_a_verdict_row() {
         assert!(host::verdict::has_row(k.name), "host verdict.rs has no row {:?}", k.name);
     }
 }
+
+/// (lane I2, F31) A layout made where a freed one lived is a new shape: its checks run (the key was
+/// the layout's address once; `tests::buffer_views_in_the_programs_form` lost its counts when its
+/// layouts, made and freed in turn, landed on one address).
+#[cfg(test)]
+#[test]
+fn a_layout_at_a_freed_layouts_address_is_a_new_shape() {
+    let st = ListState::default();
+    let mut l = Box::new(Layout { id: 1, ..Layout::default() });
+    let first = shape(&st, &l);
+    *l = Layout { id: 2, ..Layout::default() };
+    assert_ne!(first, shape(&st, &l), "the same address, another layout");
+}
