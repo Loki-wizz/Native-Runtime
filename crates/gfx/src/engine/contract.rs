@@ -100,6 +100,7 @@ impl Ctx<'_> {
 /// The check at one draw (before_draw's resolved root views: title parameter, our parameter,
 /// kind, title address, card address, bytes behind it).
 pub(crate) fn check(st: &ListState, layout: &Layout, views: &[(u8, u32, u8, u64, u64, u32)]) {
+    watch(st, layout);
     if !on() {
         return;
     }
@@ -134,6 +135,27 @@ pub(crate) fn check(st: &ListState, layout: &Layout, views: &[(u8, u32, u8, u64,
         users(&c, st, views);
         roots(&c, st, b, views);
         entries(&c, st, b);
+    }
+}
+
+/// (lane I2) `VICTORY_WATCH_PROGRAM` (watch.rs): a watched program's table entries (title address
+/// and bytes of each view its bind file says it reads) and root constants, kept at every use.
+fn watch(st: &ListState, layout: &Layout) {
+    if crate::watch::keys().is_empty() {
+        return;
+    }
+    for b in layout.binds.iter().filter(|b| crate::watch::watched(&b.key)) {
+        let entries = b
+            .expects
+            .iter()
+            .filter_map(|e| {
+                let Entry::Table(i) = e.entry else { return None };
+                let game = get(&st.tables, e.param as u32)? as usize + i as usize * crate::views::RECORD;
+                let f = crate::views::facts(game);
+                Some(crate::watch::Seen { at: format!("table {} entry {i} ({:?} {:?} of {})", e.param, e.access, e.form, e.elem), va: crate::views::address(game), bytes: f[3] as u64 })
+            })
+            .collect();
+        crate::watch::keep(&b.key, st.program, entries, st.consts.clone());
     }
 }
 
