@@ -2571,15 +2571,46 @@ fn world(timing: bool) {
     }
 }
 
-/// Buffer views in the form each program reads them (engine runs with the cache's raw twins): the
-/// console's buffer descriptor is an address, a stride, a count and a format, and the instruction
-/// decides how it is read, so one game slot is read raw by one program and structured or typed by
-/// another. xlate reads raw and structured buffers as bytes through the slot's twin (the slot
-/// table's second run) and typed ones through the slot's own view. So (lane I2) a structured title
-/// view is raw in its own slot, which is its twin too (no extra host slot); a typed one keeps its
-/// typed view and gets a raw twin of the same bytes, at view making (slots 18, 19), carried by
-/// descriptor copies (slot 24) from the table and from a CPU-only heap of the game's; a twin is given
-/// back when its slot's view needs none, and taken again three presents later.
+/// An acceleration-structure view (slot 18, and slot 70 with the address after the description)
+/// keeps the structure's title address for the view-address words rt's registry is keyed by; the
+/// PC slot gets a null view, never a PC structure view at a title address.
+#[test]
+fn an_acceleration_structure_view_keeps_the_structures_title_address() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    engine::TEST_ENGINE.set(true);
+    let vm: unsafe extern "system" fn(*const u32) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
+    assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let (table, ring, _) = view_table(dev);
+    let tlas = 0x1f9a_0040_0000u64;
+    let rtas = |va: u64| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN, ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: va } },
+    };
+    let n = STRUCTURE_VIEWS.get();
+    let slot = table + 32 * 50;
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), std::ptr::null_mut(), &rtas(tlas), slot);
+    assert_eq!(views::address(slot), tlas, "slot 18: the top level's title address");
+    // Slot 70: (resource description, view description + the address).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SrvAt(D3D12_SHADER_RESOURCE_VIEW_DESC, u64, u32, u64, u32);
+    let buf = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 0x10000, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+    let slot70 = table + 32 * 51;
+    call!(dev, 70, fn(*const D3D12_RESOURCE_DESC, *const SrvAt, usize), &buf, &SrvAt(rtas(0), tlas + 0x1000, 0, 0, 0), slot70);
+    assert_eq!(views::address(slot70), tlas + 0x1000, "slot 70: the address after the description when the view names none");
+    assert_eq!(STRUCTURE_VIEWS.get(), n + 2);
+    // A copy into the ring carries it, as the game stages its tables.
+    let r = ring + 32 * 31_000;
+    call!(dev, 24, fn(u32, usize, usize, D3D12_DESCRIPTOR_HEAP_TYPE), 1, r, slot, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    assert_eq!(views::address(r), tlas, "carried by a copy");
+    engine::TEST_ENGINE.set(false);
+}
+
 /// A slot holding a texture view at address 0 (an unplaced streaming texture) made again with an
 /// address is counted; one made again at 0, a buffer view, or a slot never at 0 is not.
 #[test]
@@ -2658,6 +2689,15 @@ fn a_view_staged_through_cpu_only_heaps_keeps_its_remainder_and_address() {
     engine::TEST_ENGINE.set(false);
 }
 
+/// Buffer views in the form each program reads them (engine runs with the cache's raw twins): the
+/// console's buffer descriptor is an address, a stride, a count and a format, and the instruction
+/// decides how it is read, so one game slot is read raw by one program and structured or typed by
+/// another. xlate reads raw and structured buffers as bytes through the slot's twin (the slot
+/// table's second run) and typed ones through the slot's own view. So (lane I2) a structured title
+/// view is raw in its own slot, which is its twin too (no extra host slot); a typed one keeps its
+/// typed view and gets a raw twin of the same bytes, at view making (slots 18, 19), carried by
+/// descriptor copies (slot 24) from the table and from a CPU-only heap of the game's; a twin is given
+/// back when its slot's view needs none, and taken again three presents later.
 #[test]
 fn buffer_views_in_the_programs_form() {
     let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());

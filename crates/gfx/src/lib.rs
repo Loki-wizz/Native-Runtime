@@ -2095,6 +2095,9 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
     let Some(h) = dest(h) else { return };
     unsafe {
         let dev = typed::<ID3D12Device>(this);
+        if !desc.is_null() && (*desc).ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE {
+            return title_structure_view(dev, game, (*desc).Anonymous.RaytracingAccelerationStructure.Location, h);
+        }
         if !desc.is_null() && (*desc).ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
             if res.is_null() {
                 return viewcache::srv(dev, res, Some(&raw_srv(0, 0)), h);
@@ -3203,6 +3206,21 @@ static NULL_TEXTURE_VIEWS: host::Counter = host::Counter::new("gfx: texture view
 
 /// The home of a view at a game address, given the description of what lies there (lane E is
 /// told first for the streaming window).
+pub(crate) static STRUCTURE_VIEWS: host::Counter = host::Counter::new("gfx: acceleration-structure views (the structure's title address kept for the view-address words rt's registry is keyed by; the PC slot a null view)");
+
+// kit: d3d12_xs.h D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE = 11 (the PC's number);
+// scratch\nativedxr\FINDINGS.md section 3 and CONTRACT.md "Descriptors".
+/// An acceleration-structure view (slots 18 and 70) names the game's top level by its title
+/// address. The title's tracing programs read that address out of the table entry; xlate gives it
+/// to them as the view-address words (0x101, 0x102), and its redirect looks the address up in
+/// rt's registry, which holds our structure's own view. So the slot keeps the address. The PC
+/// slot gets a null raw view: a PC structure view at a title address names no PC memory.
+fn title_structure_view(dev: &ID3D12Device, game: usize, va: u64, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    STRUCTURE_VIEWS.hit();
+    views::set_address(game, va);
+    viewcache::srv(dev, std::ptr::null_mut(), Some(&raw_srv(0, 0)), h)
+}
+
 pub(crate) static AT_ZERO_PLACED: host::Counter = host::Counter::new("gfx: view slots holding a texture view at address 0 made again with an address (the game's streamer placed it, or the slot was reused)");
 
 // exe: FUN_14555eb70, FUN_144ecc8f0 (round 3e)
@@ -3316,6 +3334,10 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
     views::set_facts(game, srv_facts(Some(r), Some(&v)));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
     views::set_owner(game, OWNER_AT | addr as usize, v.ViewDimension.0 as u32);
+    if v.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE {
+        let va = unsafe { v.Anonymous.RaytracingAccelerationStructure.Location };
+        return title_structure_view(dev, game, if va != 0 { va } else { addr }, h);
+    }
     zero_watch(game, addr, r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
     let at = home_at(&r, addr, mem::Access::Read);
     // A texture not there yet: the null view made below is kept, to be made again once one is
