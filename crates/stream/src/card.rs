@@ -562,6 +562,8 @@ unsafe impl Send for Staging {}
 type SharedStaging = std::sync::Arc<std::sync::Mutex<Staging>>;
 
 #[cfg(test)]
+pub(crate) static WHILE_MAKING: std::sync::Mutex<Option<(std::thread::ThreadId, Box<dyn FnOnce() + Send>)>> = std::sync::Mutex::new(None);
+#[cfg(test)]
 pub(crate) static HOLD_PREMAKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
 pub(crate) static AT_HELD_PREMAKE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -613,6 +615,16 @@ fn stage(device: &ID3D12Device, staging: &SharedStaging, orphans: &Orphans, len:
         let mut p = std::ptr::null_mut();
         unsafe { buf.Map(0, None, Some(&mut p))? };
         UPLOAD_CHUNKS.hit();
+        // A test stands in for what may happen while the chunk is made: a run coming back.
+        #[cfg(test)]
+        {
+            let mut w = WHILE_MAKING.lock().unwrap_or_else(|e| e.into_inner());
+            if w.as_ref().is_some_and(|x| x.0 == std::thread::current().id()) {
+                let f = w.take().unwrap().1;
+                drop(w);
+                f();
+            }
+        }
         let mut s = staging.lock().unwrap_or_else(|e| e.into_inner());
         s.chunks.push(Some((buf.clone(), p as usize)));
         let c = s.uploads.add(size);
@@ -2678,6 +2690,39 @@ mod tests {
         card.add_heap(make_heap(&dev, tiles, WINDOW_HEAP).unwrap(), tiles, true);
         assert!(card.window_heap_wanted(4).is_none(), "enough free now");
         assert_eq!(card.window_heap_wanted(tiles + 1).map(|w| w.1), Some(card.page_tiles.chunk_for(1)), "only the shortfall");
+    }
+
+    /// Run 23's panic, by class: a staging run comes back (into chunk 0) while a taker that found
+    /// none free is making chunk 1. The taker gets a run (the first that fits, chunk 0's), the
+    /// new chunk stays free, and every run is accounted for: given back, all of both chunks is
+    /// free again.
+    #[test]
+    fn a_run_given_back_while_a_chunk_is_made_is_taken_and_none_is_lost() {
+        let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
+        let whole = UPLOAD_CHUNK;
+        let mut a = card.upload_buffer(whole, Vec::new(), Vec::new()).unwrap();
+        a.submitted();
+        let run_a = a.run;
+        drop(a);
+        assert_eq!(card.staging.lock().unwrap().uploads.chunk_counts(), (1, 0), "chunk 0 wholly taken");
+        // While the next taker makes chunk 1, chunk 0's run comes back (a reclaim's give).
+        let staging = card.staging.clone();
+        *WHILE_MAKING.lock().unwrap() = Some((std::thread::current().id(), Box::new(move || {
+            staging.lock().unwrap().uploads.give(run_a.0, run_a.1, run_a.2);
+        })));
+        let mut b = card.upload_buffer(whole, Vec::new(), Vec::new()).expect("the taker gets a run");
+        assert!(WHILE_MAKING.lock().unwrap().is_none(), "the run came back while the chunk was made");
+        assert_eq!(b.run.0, run_a.0, "the first run that fits: chunk 0's");
+        assert_eq!(card.staging.lock().unwrap().uploads.chunk_counts(), (2, 1), "chunk 1 made and left free");
+        // Writing through the taker's mapping lands in its own chunk's bytes.
+        unsafe { std::ptr::write_bytes(b.at, 0xab, 16) };
+        b.submitted();
+        let run_b = b.run;
+        drop(b);
+        let s = card.staging.clone();
+        let mut s = s.lock().unwrap();
+        s.uploads.give(run_b.0, run_b.1, run_b.2);
+        assert_eq!(s.uploads.free_units(), s.uploads.total(), "no run lost: both chunks wholly free");
     }
 
     /// w-r3j: 1,000 sends of 8 MiB in sequence, the copy queue passing every 16 of them: the
