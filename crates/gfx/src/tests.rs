@@ -4476,7 +4476,7 @@ fn the_slot_truth_finds_a_game_slot_rewritten_behind_gfx() {
     view_at(a + 0x200, at(2));
     view_at(b + 0x100, at(3));
     call!(dev, 24, fn(u32, usize, usize, u32), 1, at(4), at(1), 0);
-    assert_eq!(record(at(1))[7], truth::MAGIC, "a view made through the API leaves its tag");
+    assert!(truth::is_tag(&record(at(1))), "a view made through the API leaves its tag");
     assert_eq!(record(at(4)), record(at(1)), "an API copy carries the record");
     let check = |entries: &[u32]| {
         let views: String = entries.iter().map(|e| format!("view\t1\t{e}\tsrv\traw\t0\t0\n")).collect();
@@ -4500,6 +4500,11 @@ fn the_slot_truth_finds_a_game_slot_rewritten_behind_gfx() {
     // the old resource.
     mem::set_home(a, 1 << 16, &real_resource(c).unwrap(), 0);
     assert_eq!(check(&[3, 4]), [2, 0, 1, 0], "the home replaced under entry 4's view");
+    // The game frees a slot: its free-list link over dword 0 only (X-548), the rest the old tag.
+    view_at(b + 0x100, at(5));
+    unsafe { std::ptr::write_unaligned(at(5) as *mut u32, 0x1f40) };
+    assert!(!truth::is_tag(&record(at(5))), "a link over a tag unmakes it");
+    assert_eq!(check(&[5]), [1, 1, 0, 0], "a freed slot read: its record is no longer the published view, no home judged from a link");
     // A host slot written again between the call and the submission.
     truth::reset(0);
     let seen = truth::LATER_OFF.get();

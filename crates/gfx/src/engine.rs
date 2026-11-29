@@ -1517,7 +1517,7 @@ fn fill_holes(st: &ListState, layout: &Layout) {
                 // through the API (this handle has one on record, or a tag with VICTORY_SLOT_TRUTH)
                 // the record is zero here but the console's holds that view's descriptor: a lost
                 // view, whatever the bytes say. Only the rest are judged by the record.
-                let made_here = crate::views::dim(game).is_some() || (rec[3] >> 32) as u32 == crate::views::truth::MAGIC;
+                let made_here = crate::views::dim(game).is_some() || crate::views::truth::is_tag(&unsafe { std::mem::transmute::<[u64; 4], [u32; 8]>(rec) });
                 let kind = if made_here { 3 } else { console_record(rec, buffer) };
                 [&NULLS_ZERO_RECORD, &NULLS_READS_ZERO, &NULLS_GAME_RECORD, &NULLS_MADE_HERE][kind as usize].hit();
                 // A lost view: what the console's descriptor names (the first 32).

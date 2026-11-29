@@ -4,7 +4,7 @@
 //! gfx writes nothing into the game's 32-byte records (its views live on the host side), so a
 //! record by itself says nothing. With the switch on, every view the game makes through the API
 //! leaves a **tag** in its record, as the console's driver leaves a descriptor there: the view's
-//! title address, bytes and form words, a serial and `MAGIC`. A copy carries the record as the
+//! title address, bytes and form words, a serial and `MAGIC` sealed with the other seven words. A copy carries the record as the
 //! console's does (the API copies copy the 32 bytes; the six inlined sites already do; a view in
 //! one of the game's CPU-only heaps keeps its tag beside it, `SIDE`). gfx's own null fills write
 //! nothing. **The switch changes game memory**: the records of views made through the API hold
@@ -35,8 +35,8 @@ use super::*;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-/// The tag's last word (`VCI1`).
-pub(crate) const MAGIC: u32 = 0x5643_4931;
+/// The tag's seal's start (`VCI1`).
+const MAGIC: u32 = 0x5643_4931;
 
 static SERIAL: AtomicU32 = AtomicU32::new(1);
 /// Tags of views at handles in the game's CPU-only heaps (no game record there).
@@ -116,8 +116,14 @@ pub(crate) fn watched(key: &str) -> bool {
     keys().iter().any(|k| k == "all" || k == key)
 }
 
-fn is_tag(r: &[u32; 8]) -> bool {
-    r[7] == MAGIC
+/// A tag's last word: `MAGIC` sealed with the other seven, so any later write over the record
+/// (the game's free-list link over dword 0 of a freed slot, X-548, leaves the rest) unmakes it.
+fn seal(r: &[u32; 8]) -> u32 {
+    r[..7].iter().fold(MAGIC, |h, &w| (h ^ w).wrapping_mul(0x0100_0193))
+}
+/// Whether a record holds a whole tag.
+pub(crate) fn is_tag(r: &[u32; 8]) -> bool {
+    r[7] == seal(r)
 }
 /// The 32 bytes at a game handle: its record in the view table, or the tag beside a CPU-only
 /// heap's handle (zeros: none).
@@ -147,7 +153,9 @@ pub(crate) fn made(game: usize) {
         return;
     }
     let (a, f) = (address(game), facts(game));
-    put(game, [a as u32, (a >> 32) as u32, f[3], f[0], f[6], f[1], SERIAL.fetch_add(1, Relaxed), MAGIC]);
+    let mut r = [a as u32, (a >> 32) as u32, f[3], f[0], f[6], f[1], SERIAL.fetch_add(1, Relaxed), 0];
+    r[7] = seal(&r);
+    put(game, r);
 }
 /// A descriptor copy `src` -> `dst` (the API's, or an inlined site's after its own 32-byte copy):
 /// the record goes with it, as the console's copy copies it.
