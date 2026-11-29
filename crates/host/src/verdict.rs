@@ -46,6 +46,7 @@ const ROWS: &[Row] = &[
     ("gfx: contract: a buffer entry of another form than the program's (raw, typed, structured, element size)", CHECKS),
     ("gfx: contract: a texture entry of another dimension than the program's", CHECKS),
     ("gfx: contract: a buffer entry with fewer bytes than the program reads", CHECKS),
+    ("gfx: contract: buffer entries with fewer bytes than the program reads whose view is structured or typed (the console checks only the index there: it reads the bytes after the view, ours 0)", CHECKS),
     ("gfx: contract: a texture entry in a layout the program's access does not allow", CHECKS),
     ("gfx: contract: a heap-indexing program with no slot table", CHECKS),
     ("gfx: contract: a program reading the remainder table (t244) with none made", CHECKS),

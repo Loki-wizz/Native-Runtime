@@ -50,6 +50,9 @@ kinds! {
 }
 
 pub(crate) static LAYOUT_NOT_KNOWN: host::Counter = host::Counter::new("gfx: contract: texture entries whose layout at the draw is not known (no barrier on them in their own list): not judged");
+/// The short entries (`ENTRY_SHORT`) whose view is structured or typed: the console reads the
+/// bytes after such a view where ours reads 0.
+pub(crate) static SHORT_STRIDED: host::Counter = host::Counter::new("gfx: contract: buffer entries with fewer bytes than the program reads whose view is structured or typed (the console checks only the index there: it reads the bytes after the view, ours 0)");
 static CHECKS: host::Counter = host::Counter::new("gfx: contract: pipelines and binding sets checked");
 static SEEN: Mutex<Option<HashMap<u64, u8>>> = Mutex::new(None);
 static LOGGED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
@@ -328,15 +331,22 @@ fn entry(c: &Ctx, table: (usize, u32), i: u32, at: &str, e: Option<&super::Expec
         Form::Typed => flags & 3 == 0 && (e.elem == 0 || elem == e.elem),
         Form::Texture => true,
     };
+    let form = if flags & 1 != 0 { "raw".to_string() } else if flags & 2 != 0 { format!("structured of {elem} bytes") } else { format!("typed of {elem} bytes") };
     if !form_ok && e.access != Access::Cbv {
-        let found = if flags & 1 != 0 { "raw".to_string() } else if flags & 2 != 0 { format!("structured of {elem} bytes") } else { format!("typed of {elem} bytes") };
+        let found = form.clone();
         // Where the view starts (its element line decides whether the program's form can be made
         // over the same bytes) and whether its slot has a raw twin's source and a twin (lane S).
         let found = format!("{found} (view at {:#x}, twin source {}, twin {})", crate::views::address(game), crate::views::twin_src(game), twin.is_some());
         c.fail(&ENTRY_FORM, at, &format!("{:?} of {} bytes", e.form, e.elem), &found);
     }
     if e.reach != 0 && bytes < e.reach {
-        c.fail(&ENTRY_SHORT, at, &format!("{} bytes", e.reach), &format!("{bytes}"));
+        // (lane I1, row C2) The view's form: the console checks a raw view per dword (0 past
+        // its end, as the card does) but a strided one by index only, so a read past such a
+        // view's last element reads the bytes after it there, and 0 here.
+        if flags & 1 == 0 {
+            SHORT_STRIDED.hit();
+        }
+        c.fail(&ENTRY_SHORT, at, &format!("{} bytes", e.reach), &format!("{bytes} ({form} view)"));
     }
 }
 
