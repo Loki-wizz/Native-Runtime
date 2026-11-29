@@ -1408,6 +1408,32 @@ fn planar_depth_reads_are_views_of_their_texture() {
     }
 }
 
+/// w-r3o: an unordered-access view of a texture in a format outside its cast class is made null,
+/// as a shader-resource view is (the unordered path made it: an invalid view on the PC); one in
+/// its class is made. Both on the debug layer with no error.
+#[test]
+fn an_unordered_view_outside_its_textures_class_is_null() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| make_device().unwrap()).unwrap().join().unwrap();
+    let errors = || d3d_ledger::rows_with("").iter().filter(|r| r.0 == "ERROR").map(|r| r.2).sum::<u64>();
+    let d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R32_TYPELESS, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() };
+    let mut r: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+    let r = r.unwrap();
+    let heap: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default() }) }.unwrap();
+    let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    let view = |f: DXGI_FORMAT| D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: f, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } } };
+    let (e0, other0) = (errors(), viewcache::OTHER_FAMILY.get());
+    viewcache::uav(&dev, r.as_raw(), std::ptr::null_mut(), Some(&view(DXGI_FORMAT_R32_UINT)), at);
+    assert_eq!(viewcache::OTHER_FAMILY.get(), other0, "R32_UINT on R32_TYPELESS: in its class, made");
+    viewcache::uav(&dev, r.as_raw(), std::ptr::null_mut(), Some(&view(DXGI_FORMAT_R16_FLOAT)), at);
+    assert_eq!(viewcache::OTHER_FAMILY.get(), other0 + 1, "R16_FLOAT on R32_TYPELESS: another class, null");
+    if debug_layer_on() {
+        assert_eq!(errors(), e0, "no debug-layer error: {:?}", d3d_ledger::rows_with(""));
+    }
+}
+
 /// lane H: the depth twin's bytes, compared both ways on WARP's debug layer, for the two-plane
 /// formats the game's 1440p targets use (D32S8 made 19: depth R32 and stencil R8 twins; the
 /// console's D16S8 made 45: the stencil twin). Depth -> twin: each slice cleared to its own depth
