@@ -23,6 +23,9 @@ static SENT: host::Counter = host::Counter::new("stream: ranges copied to the ca
 static SENT_BYTES: host::Counter = host::Counter::new("stream: bytes copied to the card");
 static FREED: host::Counter = host::Counter::new("stream: card copies freed");
 static FAILED: host::Counter = host::Counter::new("stream: card copies refused by Direct3D 12");
+static HEAPS_BY_WORKERS: host::Counter = host::Counter::new("stream: tile heaps made by a send's worker without the wire lock (its levels needed more tiles than were free)");
+static PREMADE: host::Counter = host::Counter::new("stream: card textures of a texture description made without the wire lock");
+static PREMADE_UNUSED: host::Counter = host::Counter::new("stream: card textures made without the wire lock and not used (the address described otherwise meanwhile)");
 static TEX_MADE: host::Counter = host::Counter::new("stream: streamed textures made on the card (reserved: memory per level)");
 static TEX_WHOLE: host::Counter = host::Counter::new("stream: streamed textures made whole (arrays, or reserved refused: memory for every level at once)");
 /// What reached the card for each texture address, by route: gfx's question at a black frame
@@ -200,6 +203,27 @@ static GFX_ROWS: host::Counter = host::Counter::new("stream: XG row copies into 
 /// same texture with its own mips and a format of its family (typeless, X-349). Another size, a
 /// format of another family (gate4y: a BC1 texture described where a BC7 one of the same size
 /// was, error 28 then device removal) or more levels than were made is a new texture.
+/// The tiles subresources `subs` of reserved texture `t` still need (none for one that is not
+/// reserved): each standard level without memory, and the packed levels once if they have none.
+fn tiles_needed(t: &Tex, subs: &[u32]) -> u64 {
+    if !t.reserved {
+        return 0;
+    }
+    let mut packed = t.packed_heap.is_none();
+    subs.iter()
+        .map(|&sub| {
+            if sub % t.desc.MipLevels as u32 >= t.packed.NumStandardMips as u32 {
+                std::mem::take(&mut packed).then_some(t.packed.NumTilesForPackedMips as u64).unwrap_or(0)
+            } else if t.heaps.contains_key(&sub) {
+                0
+            } else {
+                let s = t.tiling[sub as usize];
+                s.WidthInTiles as u64 * s.HeightInTiles as u64 * s.DepthInTiles as u64
+            }
+        })
+        .sum()
+}
+
 fn same_texture(old: &D3D12_RESOURCE_DESC, game: (u64, u32, i32, u16), new_game: (u64, u32, i32, u16), d: &D3D12_RESOURCE_DESC1) -> bool {
     let family = d.Format == old.Format || gfx::castable_formats(old.Format, false).contains(&d.Format);
     game == new_game && family && (d.MipLevels == 0 || d.MipLevels <= old.MipLevels)
@@ -303,9 +327,9 @@ pub struct D3dCard {
     tiles: Runs,
     /// None: given up once wholly free (`Runs::release_empty`).
     tile_heaps: Vec<Option<ID3D12Heap>>,
-    /// Staging: byte runs from a few large upload buffers, mapped for good.
-    uploads: Runs,
-    upload_chunks: Vec<(ID3D12Resource, usize)>,
+    /// Staging: byte runs from a few large upload buffers, mapped for good, behind a lock of
+    /// their own (a stream worker takes a job's staging without the wire lock).
+    staging: SharedStaging,
     /// Runs given back once the copy queue passes a value: (value, tiles or uploads, run).
     retire: VecDeque<(u64, gfx::CardMark, bool, Run)>,
     /// Staging runs given back once the copy queue passes a value: (value, run). Only stream's
@@ -465,6 +489,8 @@ static SPARES_GIVEN: host::Counter = host::Counter::new("stream: bytes of wholly
 /// When mem last asked for card memory back (over Windows' budget): no heap is made ahead
 /// for 2 s after.
 pub static OVER_BUDGET: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+static STAGING_GIVEN_BACK: host::Counter = host::Counter::new("stream: staging chunks given back once wholly free (one spare kept)");
+static GAVE_WAY: host::Counter = host::Counter::new("stream: textures of ours dropped where the game made a target, depth or shader-written texture (its memory reused)");
 static HEAPS_GIVEN_UP: host::Counter = host::Counter::new("stream: card tile heaps released once wholly free (one spare kept)");
 static UPLOAD_CHUNKS: host::Counter = host::Counter::new("stream: upload buffers made for staging (64 MiB, more as needed)");
 
@@ -492,7 +518,9 @@ pub struct Job {
 }
 
 enum What {
-    Levels { va: u64, subs: Vec<u32>, res: ID3D12Resource, desc: D3D12_RESOURCE_DESC, pattern: &'static Pattern, levels: Vec<Level> },
+    /// `heap`: a tile heap the worker made without the lock when the levels need more tiles than
+    /// were free at the plan (added at the finish, before the levels get memory).
+    Levels { va: u64, subs: Vec<u32>, res: ID3D12Resource, desc: D3D12_RESOURCE_DESC, pattern: &'static Pattern, levels: Vec<Level>, heap: Option<(ID3D12Heap, u64)> },
     Buffer { gpu: u64, dst: ID3D12Resource },
     /// Bytes of a window tile, copied into the window buffer at the tile's place.
     Page { tile: u32, gen: u64, lo: u64 },
@@ -517,6 +545,250 @@ struct Upload {
 }
 
 type Orphans = std::sync::Arc<std::sync::Mutex<Vec<Run>>>;
+
+/// The staging allocator: upload chunks and the byte runs in them. Its lock is taken alone (a
+/// worker making a job's staging) or inside the wire lock (reclaim, the game threads' uploads),
+/// never the other way round, and only for the runs' bookkeeping: a chunk is made without it.
+struct Staging {
+    uploads: Runs,
+    /// None: given back once wholly free (`Runs::release_empties`).
+    chunks: Vec<Option<(ID3D12Resource, usize)>>,
+}
+
+// SAFETY: the chunks' mappings are addresses written by one job at a time (its run); Direct3D 12
+// objects may be used from any thread.
+unsafe impl Send for Staging {}
+
+type SharedStaging = std::sync::Arc<std::sync::Mutex<Staging>>;
+
+#[cfg(test)]
+pub(crate) static HOLD_PREMAKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static AT_HELD_PREMAKE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static HOLD_STAGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static AT_HELD_STAGING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `len` bytes of staging, from an upload chunk (made if none has room), placed at the
+/// alignment texture footprints need. A new chunk (the driver's create and map, which can take
+/// milliseconds) is made without the staging lock, one at a time (`MAKING`): a taker that finds
+/// none free waits for the chunk being made and takes from it.
+// ponytail: upload chunks are never given back (as before the split); release empty ones if the
+// staging high-water mark ever matters.
+fn stage(device: &ID3D12Device, staging: &SharedStaging, orphans: &Orphans, len: u64, mut fps: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, rows: Vec<u32>) -> windows::core::Result<Upload> {
+    // A test stands in for a driver that blocks while staging is made, on stream's workers only.
+    #[cfg(test)]
+    if HOLD_STAGING.load(std::sync::atomic::Ordering::Acquire) && std::thread::current().name().is_some_and(|n| n.starts_with("stream worker")) {
+        AT_HELD_STAGING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        while HOLD_STAGING.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        AT_HELD_STAGING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let n = len.max(1);
+    let align = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
+    let mut making = None;
+    loop {
+        let size = {
+            let mut s = staging.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((c, start)) = s.uploads.take(n, align) {
+                let (buf, p) = s.chunks[c].clone().expect("a run's chunk is held while the run is");
+                drop(s);
+                for fp in &mut fps {
+                    fp.Offset += start;
+                }
+                return Ok(Upload { buf, run: (c, start, n), at: (p + start as usize) as *mut u8, len: len as usize, fps, rows, back: Some(orphans.clone()) });
+            }
+            s.uploads.chunk_for(n)
+        };
+        // None free: the maker's turn first, then a look again (the chunk another taker was
+        // making may hold this run).
+        if making.is_none() {
+            making = Some(MAKING.lock().unwrap_or_else(|e| e.into_inner()));
+            continue;
+        }
+        let buf = buffer(device, D3D12_HEAP_TYPE_UPLOAD, size, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        let mut p = std::ptr::null_mut();
+        unsafe { buf.Map(0, None, Some(&mut p))? };
+        UPLOAD_CHUNKS.hit();
+        let mut s = staging.lock().unwrap_or_else(|e| e.into_inner());
+        s.chunks.push(Some((buf.clone(), p as usize)));
+        let c = s.uploads.add(size);
+        debug_assert_eq!(c + 1, s.chunks.len(), "a chunk's run index is its place in the chunks");
+        // Taken in the same hold: a reclaim between would find the new chunk wholly free and give
+        // it back.
+        let (_, start) = s.uploads.take(n, align).filter(|r| r.0 == c).expect("a new chunk holds the run");
+        drop(s);
+        for fp in &mut fps {
+            fp.Offset += start;
+        }
+        return Ok(Upload { buf, run: (c, start, n), at: (p as usize + start as usize) as *mut u8, len: len as usize, fps, rows, back: Some(orphans.clone()) });
+    }
+}
+
+/// A committed card texture, castable to every format of its size class (the console views a
+/// texture in any format of the same size: gfx::castable_formats).
+fn make_committed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> windows::core::Result<ID3D12Resource> {
+    let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let cast = gfx::castable_formats(desc.Format, desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0);
+    let d1 = D3D12_RESOURCE_DESC1 {
+        Dimension: desc.Dimension, Alignment: desc.Alignment, Width: desc.Width, Height: desc.Height, DepthOrArraySize: desc.DepthOrArraySize, MipLevels: desc.MipLevels,
+        Format: desc.Format, SampleDesc: desc.SampleDesc, Layout: desc.Layout, Flags: desc.Flags, ..Default::default()
+    };
+    let dev: ID3D12Device10 = device.cast()?;
+    let mut r: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateCommittedResource3(&props, D3D12_HEAP_FLAG_NONE, &d1, D3D12_BARRIER_LAYOUT_COMMON, None, None, (!cast.is_empty()).then_some(&cast[..]), &mut r)? };
+    let r = r.unwrap();
+    Ok(r)
+}
+
+fn make_reserved(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> windows::core::Result<ID3D12Resource> {
+    let d = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..*desc };
+    let cast = gfx::castable_formats(desc.Format, desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0);
+    let dev: ID3D12Device12 = device.cast()?;
+    let mut r: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateReservedResource2(&d, D3D12_BARRIER_LAYOUT_COMMON, None, None, (!cast.is_empty()).then_some(&cast[..]), &mut r)? };
+    Ok(r.unwrap())
+}
+
+/// The card's description of a game texture description (stream's textures: no flags, the
+/// layout the card chooses, every level when the game gives 0).
+fn card_desc(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC {
+    let (w, h) = (d.Width as usize, d.Height as usize);
+    let mips = if d.MipLevels == 0 { w.max(h).max(1).ilog2() + 1 } else { d.MipLevels as u32 };
+    D3D12_RESOURCE_DESC {
+        Dimension: d.Dimension,
+        Width: d.Width,
+        Height: d.Height,
+        DepthOrArraySize: d.DepthOrArraySize.max(1),
+        MipLevels: mips as u16,
+        Format: d.Format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: d.SampleDesc.Count.max(1), Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        ..Default::default()
+    }
+}
+
+/// What a texture description needs (`D3dCard::texture_premake`).
+pub enum Pre {
+    /// Nothing: the texture is there.
+    Nothing,
+    /// All of it under the lock (a target the game makes; a small texture placed in a shared
+    /// heap, which takes a run of the heap's).
+    Here,
+    /// A card texture to make without the lock first.
+    Make(PreMake),
+}
+
+pub struct PreMake {
+    device: ID3D12Device,
+    desc: D3D12_RESOURCE_DESC,
+    reserved: bool,
+}
+
+/// A card texture made without the lock, for `D3dCard::texture_with`.
+pub struct Premade {
+    res: ID3D12Resource,
+    desc: D3D12_RESOURCE_DESC,
+    reserved: bool,
+}
+
+// SAFETY: Direct3D 12 objects may be used from any thread.
+unsafe impl Send for PreMake {}
+unsafe impl Send for Premade {}
+
+impl PreMake {
+    /// The card texture made, with no lock of ours held. None when Direct3D refused (made again
+    /// under the lock, where a refusal is logged).
+    pub fn make(self) -> Option<Premade> {
+        // A test stands in for a driver that blocks while it makes the texture.
+        #[cfg(test)]
+        if HOLD_PREMAKE.load(std::sync::atomic::Ordering::Acquire) && std::thread::current().name() == Some("held premake") {
+            AT_HELD_PREMAKE.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            while HOLD_PREMAKE.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            AT_HELD_PREMAKE.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        let t = std::time::Instant::now();
+        let res = if self.reserved { make_reserved(&self.device, &self.desc) } else { make_committed(&self.device, &self.desc) };
+        host::meter::count("stream: microseconds making card textures of descriptions (outside the wire lock)", t.elapsed().as_micros() as u64, false);
+        res.ok().map(|res| Premade { res, desc: self.desc, reserved: self.reserved })
+    }
+}
+
+/// A send's plan, made under the wire lock (its ticket or tile generation checked, its
+/// texture's description read): its staging and card buffer are made from it without the lock
+/// (`make`). `finish` and `finish_page` check the ticket and generation again, as they do for
+/// the fill.
+pub struct Plan {
+    range: u64,
+    ticket: u64,
+    len: u64,
+    device: ID3D12Device,
+    staging: SharedStaging,
+    orphans: Orphans,
+    kind: Kind,
+}
+
+enum Kind {
+    /// `heap_tiles`: a tile heap of this many tiles to make (the levels need more than are free).
+    Levels { desc: D3D12_RESOURCE_DESC, subs: Vec<u32>, what: What, heap_tiles: Option<u64> },
+    Buffer { gpu: u64 },
+    Page(What),
+}
+
+// SAFETY: as Job's.
+unsafe impl Send for Plan {}
+
+impl Plan {
+    /// The job's staging (and a buffer's card copy) made, with no lock of ours held. None when
+    /// Direct3D 12 refused.
+    pub fn make(self) -> Option<Job> {
+        let t = std::time::Instant::now();
+        let Plan { range, ticket, len, device, staging, orphans, kind } = self;
+        let made = match kind {
+            Kind::Levels { desc, subs, mut what, heap_tiles } => {
+                // A heap the levels' tiles need, made here and not inline under the lock
+                // (CreateHeap of 64 MiB takes milliseconds; the game's takes would wait behind it).
+                if let (Some(n), What::Levels { heap, .. }) = (heap_tiles, &mut what) {
+                    *heap = make_heap(&device, n, TEXTURE_TILES).ok().map(|h| (h, n));
+                    HEAPS_BY_WORKERS.hit();
+                }
+                let (fps, rows, total) = footprints_of(&device, &desc, &subs);
+                stage(&device, &staging, &orphans, total, fps, rows).map(|up| (up, what))
+            }
+            Kind::Buffer { gpu } => buffer(&device, D3D12_HEAP_TYPE_DEFAULT, len, D3D12_RESOURCE_STATE_COMMON).and_then(|dst| Ok((stage(&device, &staging, &orphans, len, Vec::new(), Vec::new())?, What::Buffer { gpu, dst }))),
+            Kind::Page(what) => stage(&device, &staging, &orphans, len, Vec::new(), Vec::new()).map(|up| (up, what)),
+        };
+        host::meter::count("stream: microseconds making sends' staging (workers, outside the wire lock)", t.elapsed().as_micros() as u64, false);
+        match made {
+            Ok((up, what)) => Some(Job { range, ticket, len, up, what }),
+            Err(e) => {
+                FAILED.hit();
+                host::log!("stream: staging or a card copy of {len} bytes refused: {e}");
+                None
+            }
+        }
+    }
+}
+
+/// Footprints of subresources `subs` of `desc` in one upload buffer, and its size.
+fn footprints_of(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, subs: &[u32]) -> (Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, Vec<u32>, u64) {
+    let mut fps = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); subs.len()];
+    let mut rows = vec![0u32; subs.len()];
+    let mut total = 0u64;
+    for (k, &sub) in subs.iter().enumerate() {
+        let mut size = 0u64;
+        unsafe { device.GetCopyableFootprints(desc, sub, 1, 0, Some(&mut fps[k]), Some(&mut rows[k]), None, Some(&mut size)) };
+        total = total.next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64);
+        fps[k].Offset = total;
+        total += size;
+    }
+    (fps, rows, total)
+}
 
 impl Upload {
     /// Submitted: its run is retired with the submission instead.
@@ -716,7 +988,7 @@ impl D3dCard {
             let _ = fence.SetName(windows::core::w!("stream copy fence"));
         }
         let _ = COPY_FENCE.set(fence.clone());
-        Ok(D3dCard { sub: crate::submit::Submitter::new(queue), open: None, batched: 0, open_since: None, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], stale_jobs: 0, retire_small: VecDeque::new() })
+        Ok(D3dCard { sub: crate::submit::Submitter::new(queue), open: None, batched: 0, open_since: None, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], stale_jobs: 0, retire_small: VecDeque::new() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
@@ -834,49 +1106,19 @@ impl D3dCard {
 
     /// Footprints of subresources `subs` of `desc` in one upload buffer, and its size.
     fn footprints(&self, desc: &D3D12_RESOURCE_DESC, subs: &[u32]) -> (Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, Vec<u32>, u64) {
-        let mut fps = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); subs.len()];
-        let mut rows = vec![0u32; subs.len()];
-        let mut total = 0u64;
-        for (k, &sub) in subs.iter().enumerate() {
-            let mut size = 0u64;
-            unsafe { self.device.GetCopyableFootprints(desc, sub, 1, 0, Some(&mut fps[k]), Some(&mut rows[k]), None, Some(&mut size)) };
-            total = total.next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64);
-            fps[k].Offset = total;
-            total += size;
-        }
-        (fps, rows, total)
+        footprints_of(&self.device, desc, subs)
     }
 
-    /// `len` bytes of staging, from an upload chunk (made if none has room), placed at the
-    /// alignment texture footprints need.
+    /// `len` bytes of staging (`stage`), for the callers that make it under the wire lock.
     fn upload_buffer(&mut self, len: u64, fps: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, rows: Vec<u32>) -> windows::core::Result<Upload> {
         let t = std::time::Instant::now();
-        let r = self.upload_buffer_now(len, fps, rows);
+        let r = stage(&self.device, &self.staging, &self.orphans, len, fps, rows);
         host::meter::count("stream: microseconds making uploads (under the wire lock)", t.elapsed().as_micros() as u64, false);
         r
     }
 
-    fn upload_buffer_now(&mut self, len: u64, mut fps: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, rows: Vec<u32>) -> windows::core::Result<Upload> {
-        let n = len.max(1);
-        let align = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
-        let (c, start) = match self.uploads.take(n, align) {
-            Some(r) => r,
-            None => {
-                let size = self.uploads.chunk_for(n);
-                let buf = buffer(&self.device, D3D12_HEAP_TYPE_UPLOAD, size, D3D12_RESOURCE_STATE_GENERIC_READ)?;
-                let mut p = std::ptr::null_mut();
-                unsafe { buf.Map(0, None, Some(&mut p))? };
-                UPLOAD_CHUNKS.hit();
-                self.upload_chunks.push((buf, p as usize));
-                let c = self.uploads.add(size);
-                self.uploads.take(n, align).filter(|r| r.0 == c).expect("a new chunk holds the run")
-            }
-        };
-        for fp in &mut fps {
-            fp.Offset += start;
-        }
-        let (buf, p) = &self.upload_chunks[c];
-        Ok(Upload { buf: buf.clone(), run: (c, start, n), at: (*p + start as usize) as *mut u8, len: len as usize, fps, rows, back: Some(self.orphans.clone()) })
+    fn plan_of(&self, range: u64, ticket: u64, len: u64, kind: Kind) -> Plan {
+        Plan { range, ticket, len, device: self.device.clone(), staging: self.staging.clone(), orphans: self.orphans.clone(), kind }
     }
 
     /// Makes the window buffer over the streaming GPU window `[base, base+size)` and registers
@@ -980,19 +1222,18 @@ impl D3dCard {
     /// The pool's lock held: staging for bytes `lo..hi` of window tile `tile`, at generation
     /// `gen`. None when the tile has moved on.
     pub fn begin_page(&mut self, tile: u32, gen: u64, lo: u64, hi: u64) -> Option<Job> {
+        self.plan_page(tile, gen, lo, hi)?.make()
+    }
+
+    /// The pool's lock held: `begin_page`'s check, its staging left to `Plan::make` (on the
+    /// worker, without the lock).
+    pub fn plan_page(&mut self, tile: u32, gen: u64, lo: u64, hi: u64) -> Option<Plan> {
         let w = self.window.as_ref()?;
         if *w.gens.get(&tile).unwrap_or(&0) != gen || !w.runs.contains_key(&tile) {
             self.stale_job();
             return None;
         }
-        match self.upload_buffer(hi - lo, Vec::new(), Vec::new()) {
-            Ok(up) => Some(Job { range: 0, ticket: 0, len: hi - lo, up, what: What::Page { tile, gen, lo } }),
-            Err(e) => {
-                FAILED.hit();
-                host::log!("stream: staging for window tile {tile} refused: {e}");
-                None
-            }
-        }
+        Some(self.plan_of(0, 0, hi - lo, Kind::Page(What::Page { tile, gen, lo })))
     }
 
     /// The pool's lock held again: filled bytes copied into the window buffer at the tile's
@@ -1027,8 +1268,10 @@ impl D3dCard {
 
     /// Runs of tiles and staging whose last use the copy queue has passed go back.
     fn reclaim(&mut self) {
-        for (c, s, n) in std::mem::take(&mut *self.orphans.lock().unwrap()) {
-            self.uploads.give(c, s, n);
+        let orphaned = std::mem::take(&mut *self.orphans.lock().unwrap());
+        let mut staging = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+        for (c, s, n) in orphaned {
+            staging.uploads.give(c, s, n);
         }
         let done = unsafe { self.fence.GetCompletedValue() };
         while self.retire_pages.front().is_some_and(|r| r.0 <= done && r.1.passed()) {
@@ -1037,16 +1280,27 @@ impl D3dCard {
         }
         while self.retire_uploads.front().is_some_and(|r| r.0 <= done) {
             let (_, (c, s, n)) = self.retire_uploads.pop_front().unwrap();
-            self.uploads.give(c, s, n);
+            staging.uploads.give(c, s, n);
         }
         while self.retire.front().is_some_and(|r| r.0 <= done && r.1.passed()) {
             let (_, _, tile, (c, s, n)) = self.retire.pop_front().unwrap();
             if tile {
                 self.tiles.give(c, s, n);
             } else {
-                self.uploads.give(c, s, n);
+                staging.uploads.give(c, s, n);
             }
         }
+        // Staging chunks wholly free go back but one: what is held follows what is in flight, and
+        // shrinks when a burst is over (run 20: 183 chunks of 64 MiB kept, the machine out of
+        // commit). Every run in them came back at its copy's fence: the copy queue is done with
+        // them, and a job's own reference keeps a chunk until the job drops.
+        // ponytail: a burst that empties and refills one chunk makes it again; keep more spares if
+        // "staging chunks given back" climbs with the made count.
+        for (c, _) in staging.uploads.release_empties(1) {
+            staging.chunks[c] = None;
+            STAGING_GIVEN_BACK.hit();
+        }
+        drop(staging);
         // Heaps wholly free go (their tiles were mapped away and the card is past every use).
         for c in self.tiles.release_empty() {
             self.tile_heaps[c] = None;
@@ -1066,18 +1320,22 @@ impl D3dCard {
         }
     }
 
-    /// A placed texture at 4 KiB alignment in a small-texture heap, when the card allows the
-    /// small alignment for it (all of it in 64 KiB): the resource and its run.
-    fn small(&mut self, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Resource, Run)> {
+    /// The 4 KiB units a small texture takes, when the card allows the small alignment for it
+    /// (all of it in 64 KiB).
+    fn small_fits(&self, desc: &D3D12_RESOURCE_DESC) -> Option<u64> {
         if !self.small_ok {
             return None;
         }
         let d = D3D12_RESOURCE_DESC { Alignment: 4096, Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, ..*desc };
         let info = unsafe { self.device.GetResourceAllocationInfo(0, &[d]) };
-        if info.Alignment != 4096 || info.SizeInBytes == u64::MAX || info.SizeInBytes > 65536 {
-            return None;
-        }
-        let units = info.SizeInBytes.div_ceil(4096);
+        (info.Alignment == 4096 && info.SizeInBytes != u64::MAX && info.SizeInBytes <= 65536).then(|| info.SizeInBytes.div_ceil(4096))
+    }
+
+    /// A placed texture at 4 KiB alignment in a small-texture heap, when the card allows the
+    /// small alignment for it (all of it in 64 KiB): the resource and its run.
+    fn small(&mut self, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Resource, Run)> {
+        let units = self.small_fits(desc)?;
+        let d = D3D12_RESOURCE_DESC { Alignment: 4096, Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, ..*desc };
         let (c, at) = match self.small_tiles.take(units, 1) {
             Some(r) => r,
             None => {
@@ -1139,27 +1397,27 @@ impl D3dCard {
     /// buffer, the upload buffer, the texture's description). None when the range is gone or
     /// was sent again since (the later send's job has it), or Direct3D 12 refused.
     pub fn begin(&mut self, range: u64, gpu: u64, len: u64, ticket: u64) -> Option<Job> {
+        self.plan(range, gpu, len, ticket)?.make()
+    }
+
+    /// The pool's lock held: `begin`'s check and the texture's description read; the footprints,
+    /// staging and a buffer's card copy are left to `Plan::make` (on the worker, without the lock).
+    pub fn plan(&mut self, range: u64, gpu: u64, len: u64, ticket: u64) -> Option<Plan> {
         if self.tickets.get(&range) != Some(&ticket) {
             self.stale_job();
             return None;
         }
-        let made = match self.tex_ranges.get(&range) {
+        let kind = match self.tex_ranges.get(&range) {
             Some(r) => {
                 let t = &self.textures[&r.tex];
-                let (fps, rows, total) = self.footprints(&t.desc, &r.subs);
-                let what = What::Levels { va: r.tex, subs: r.subs.clone(), res: t.res.clone(), desc: t.desc, pattern: t.pattern, levels: t.levels.clone() };
-                self.upload_buffer(total, fps, rows).map(|up| (up, what))
+                let need = tiles_needed(t, &r.subs);
+                let free = self.tiles.free_now();
+                let heap_tiles = (need > free).then(|| self.tiles.chunk_for(need - free));
+                Kind::Levels { desc: t.desc, subs: r.subs.clone(), what: What::Levels { va: r.tex, subs: r.subs.clone(), res: t.res.clone(), desc: t.desc, pattern: t.pattern, levels: t.levels.clone(), heap: None }, heap_tiles }
             }
-            None => buffer(&self.device, D3D12_HEAP_TYPE_DEFAULT, len, D3D12_RESOURCE_STATE_COMMON).and_then(|dst| Ok((self.upload_buffer(len, Vec::new(), Vec::new())?, What::Buffer { gpu, dst }))),
+            None => Kind::Buffer { gpu },
         };
-        match made {
-            Ok((up, what)) => Some(Job { range, ticket, len, up, what }),
-            Err(e) => {
-                FAILED.hit();
-                host::log!("stream: a card copy of {len} bytes at {gpu:#x} refused: {e}");
-                None
-            }
-        }
+        Some(self.plan_of(range, ticket, len, kind))
     }
 
     /// The pool's lock held again: a filled job goes on the copy queue, unless its range was
@@ -1170,7 +1428,12 @@ impl D3dCard {
             return;
         }
         let r = match j.what {
-            What::Levels { va, subs, res, .. } => self.finish_levels(j.range, va, &subs, &res, j.up),
+            What::Levels { va, subs, res, heap, .. } => {
+                if let Some((h, n)) = heap {
+                    self.add_heap(h, n, false);
+                }
+                self.finish_levels(j.range, va, &subs, &res, j.up)
+            }
             What::Buffer { gpu, dst } => self.finish_buffer(j.range, gpu, j.len, dst, j.up),
             What::Whole { .. } | What::Rows { .. } | What::Page { .. } => unreachable!("finished by finish_whole, finish_rows and finish_page"),
         };
@@ -1380,8 +1643,35 @@ impl D3dCard {
     /// tail block. Nothing for a texture gfx makes itself (render target, depth, unordered
     /// access) or one already made.
     pub fn texture(&mut self, va: u64, d: &D3D12_RESOURCE_DESC1, id: &mut dyn FnMut(u64, u64) -> u64) -> Vec<(u64, u64, u64)> {
+        self.texture_with(va, d, id, None)
+    }
+
+    /// The wire lock held, for a texture description at `va`: what `texture` will do. Nothing
+    /// (the texture is there already), a card texture to make without the lock first (`Make`:
+    /// its creation, CreateReservedResource or CreateCommittedResource, is what held the lock
+    /// in a game thread's description: run 17, 13.8 s at that site), or all of it here.
+    pub fn texture_premake(&self, va: u64, d: &D3D12_RESOURCE_DESC1) -> Pre {
+        if d.Flags.0 & 7 != 0 {
+            return Pre::Here;
+        }
+        let game = (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1));
+        if self.textures.get(&va).is_some_and(|t| same_texture(&t.desc, t.game, game, d) || sub_chain(t, game, d).is_some()) {
+            return Pre::Nothing;
+        }
+        let desc = card_desc(d);
+        if self.small_fits(&desc).is_some() {
+            return Pre::Here;
+        }
+        let reserved = desc.DepthOrArraySize == 1 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        Pre::Make(PreMake { device: self.device.clone(), desc, reserved })
+    }
+
+    /// `texture`, with a card texture made without the lock (`premade`), used if it is what
+    /// this description needs here and now (else let go, and made here).
+    pub fn texture_with(&mut self, va: u64, d: &D3D12_RESOURCE_DESC1, id: &mut dyn FnMut(u64, u64) -> u64, premade: Option<Premade>) -> Vec<(u64, u64, u64)> {
         if d.Flags.0 & 7 != 0 {
             crate::ledger::made(va, crate::ledger::Route::CardWritten, desc_tuple(d), 0, crate::ledger::Proof::None);
+            self.give_way(va);
             return Vec::new();
         }
         let game = (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1));
@@ -1414,17 +1704,8 @@ impl D3dCard {
             let p = proof(&s);
             (s.pattern, (s.levels, s.slice), s.arrays, p)
         });
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: d.Dimension,
-            Width: d.Width,
-            Height: d.Height,
-            DepthOrArraySize: arrays,
-            MipLevels: mips as u16,
-            Format: d.Format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: d.SampleDesc.Count.max(1), Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            ..Default::default()
-        };
+        let desc = card_desc(d);
+        debug_assert_eq!((desc.DepthOrArraySize, desc.MipLevels as u32), (arrays, mips));
         let Some((pattern, (levels, slice), slices, proven)) = read else {
             crate::ledger::made(va, crate::ledger::Route::Streamed, desc_tuple(d), 0, crate::ledger::Proof::NotRead);
             host::log!("stream: texture at {va:#x} not read: dim {} {}x{}x{} levels {} format {} layout {:#x} samples {}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0, d.SampleDesc.Count);
@@ -1440,12 +1721,26 @@ impl D3dCard {
         // pools its small textures: reserved, each level would take a 64 KiB tile of its own
         // (gate5j: 13,341 filled streamed textures of 256 MB in about 1.2 GB of tiles).
         let small = self.small(&desc);
-        let reserved = if small.is_none() && slices == 1 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D { self.reserved(&desc).ok() } else { None };
+        let want_reserved = small.is_none() && slices == 1 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        // The texture made without the lock, if it is the one wanted here (the same description
+        // and kind); else it goes unused.
+        let offered = premade.is_some();
+        let mut premade = premade.filter(|p| p.desc == desc && small.is_none() && p.reserved == want_reserved);
+        if premade.is_some() {
+            PREMADE.hit();
+        } else if offered {
+            PREMADE_UNUSED.hit();
+        }
+        let reserved = if want_reserved { premade.take().map(|p| p.res).or_else(|| self.reserved(&desc).ok()) } else { None };
         let small_run = small.as_ref().map(|s| s.1);
+        let committed = premade.take().map(|p| {
+            mem::ledger::resource("stream: textures", &p.res);
+            Ok(p.res)
+        });
         let (res, reserved) = match (small, reserved) {
             (Some((r, _)), _) => (r, false),
             (None, Some(r)) => (r, true),
-            (None, None) => match self.committed(&desc) {
+            (None, None) => match committed.unwrap_or_else(|| self.committed(&desc)) {
                 Ok(r) => (r, false),
                 Err(e) => {
                     FAILED.hit();
@@ -1502,28 +1797,26 @@ impl D3dCard {
     /// A card texture, castable to every format of its size class (the console views a texture
     /// in any format of the same size: gfx::castable_formats).
     fn committed(&self, desc: &D3D12_RESOURCE_DESC) -> windows::core::Result<ID3D12Resource> {
-        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let cast = gfx::castable_formats(desc.Format, desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0);
-        let d1 = D3D12_RESOURCE_DESC1 {
-            Dimension: desc.Dimension, Alignment: desc.Alignment, Width: desc.Width, Height: desc.Height, DepthOrArraySize: desc.DepthOrArraySize, MipLevels: desc.MipLevels,
-            Format: desc.Format, SampleDesc: desc.SampleDesc, Layout: desc.Layout, Flags: desc.Flags, ..Default::default()
-        };
-        let dev: ID3D12Device10 = self.device.cast()?;
-        let mut r: Option<ID3D12Resource> = None;
-        unsafe { dev.CreateCommittedResource3(&props, D3D12_HEAP_FLAG_NONE, &d1, D3D12_BARRIER_LAYOUT_COMMON, None, None, (!cast.is_empty()).then_some(&cast[..]), &mut r)? };
-        let r = r.unwrap();
+        let r = make_committed(&self.device, desc)?;
         mem::ledger::resource("stream: textures", &r);
         Ok(r)
     }
 
     /// A reserved card texture (memory per level), castable as `committed`.
     fn reserved(&self, desc: &D3D12_RESOURCE_DESC) -> windows::core::Result<ID3D12Resource> {
-        let d = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..*desc };
-        let cast = gfx::castable_formats(desc.Format, desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0);
-        let dev: ID3D12Device12 = self.device.cast()?;
-        let mut r: Option<ID3D12Resource> = None;
-        unsafe { dev.CreateReservedResource2(&d, D3D12_BARRIER_LAYOUT_COMMON, None, None, (!cast.is_empty()).then_some(&cast[..]), &mut r)? };
-        Ok(r.unwrap())
+        make_reserved(&self.device, desc)
+    }
+
+    /// The game makes a target, depth or shader-written texture at `va`, where a texture of
+    /// ours is (the game reused the memory): ours goes, and with it the address's home, so gfx
+    /// makes the game's resource with its flags. Run 21: gfx took our 1024x1024 format 28
+    /// texture (no target flag) for the game's render target there; its view was made null and a
+    /// clear on it removed the run (Direct3D 646).
+    fn give_way(&mut self, va: u64) {
+        if self.textures.contains_key(&va) {
+            GAVE_WAY.hit();
+            self.drop_texture(va);
+        }
     }
 
     /// A texture at `va` replaced by another: its ranges are forgotten (`take_forgotten`), its
@@ -1638,6 +1931,11 @@ impl D3dCard {
     /// used, by heap kind, and the runs waiting to come back, split by what they wait for.
     pub fn gauge_heaps(&self) {
         let done = unsafe { self.fence.GetCompletedValue() };
+        let staging = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+        let (held, empty) = staging.uploads.chunk_counts();
+        host::meter::gauge("stream: staging chunks held (64 MiB, more for a larger run)", held as f64);
+        host::meter::gauge("stream: staging chunks in flight (a run in them not back)", (held - empty) as f64);
+        host::meter::gauge("gfx: oldest card mark not passed, seconds (stream's tile runs wait for marks)", gfx::oldest_unpassed_mark_secs());
         let mb = |units: u64, unit: u64| (units * unit >> 20) as f64;
         let tile = crate::pool::TILE;
         // (held, free) of a kind; (waiting, of them past the copy fence: on a card mark) of its queue.
@@ -1645,7 +1943,7 @@ impl D3dCard {
             ("textures", &self.tiles, tile, self.retire.iter().fold((0, 0), |a, r| (a.0 + r.3 .2, a.1 + if r.0 <= done && !r.1.passed() { r.3 .2 } else { 0 }))),
             ("window", &self.page_tiles, tile, self.retire_pages.iter().fold((0, 0), |a, r| (a.0 + r.2 .2, a.1 + if r.0 <= done && !r.1.passed() { r.2 .2 } else { 0 }))),
             ("small textures", &self.small_tiles, 4096, self.retire_small.iter().fold((0, 0), |a, r| (a.0 + r.2 .2, a.1 + if r.0 <= done && !r.1.passed() { r.2 .2 } else { 0 }))),
-            ("staging", &self.uploads, 1, (self.retire_uploads.iter().map(|r| r.1 .2).sum(), 0)),
+            ("staging", &staging.uploads, 1, (self.retire_uploads.iter().map(|r| r.1 .2).sum(), 0)),
         ];
         for (kind, runs, unit, (waiting, on_mark)) in kinds {
             let (held, free) = (runs.held(), runs.free_now());
@@ -1748,6 +2046,7 @@ impl D3dCard {
     pub fn texture_written(&mut self, va: u64, d: &D3D12_RESOURCE_DESC1) -> bool {
         if d.Flags.0 & 7 != 0 {
             crate::ledger::made(va, crate::ledger::Route::CardWritten, desc_tuple(d), 0, crate::ledger::Proof::None);
+            self.give_way(va);
             return false;
         }
         if self.textures.get(&va).is_some_and(|t| t.game == (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1))) {
@@ -2295,12 +2594,102 @@ mod tests {
         card.signal_after(&card.fence.clone(), card.value);
         wait_idle(&mut card);
         card.reclaim();
-        assert_eq!(card.uploads.free_units(), card.uploads.total(), "the staging is back at the copy fence");
+        { let s = card.staging.lock().unwrap(); assert_eq!(s.uploads.free_units(), s.uploads.total(), "the staging is back at the copy fence"); }
         assert!(card.tiles.free_units() < card.tiles.total(), "the tile waits for its card mark");
         card.gauge_heaps();
         pass();
         card.reclaim();
         assert_eq!(card.tiles.free_units(), card.tiles.total(), "the tile is back once the mark passed");
+    }
+
+    /// Run 21: the game makes a render target where a streamed texture of ours (same shape, no
+    /// flags) is: ours goes with its home, so gfx makes the game's resource with its flags; its
+    /// ranges are forgotten (DirectStorage bytes there are the game's target's now).
+    #[test]
+    fn a_game_target_made_over_a_streamed_texture_takes_its_address() {
+        let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
+        let (_, va) = game_memory();
+        let va = va.next_multiple_of(65536);
+        let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1024, Height: 1024, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default() };
+        let mut next = 0;
+        let ranges = card.texture(va, &d, &mut |_, _| {
+            next += 1;
+            next
+        });
+        assert!(!ranges.is_empty() && card.textures.contains_key(&va), "a streamed texture of ours");
+        let ours = card.textures[&va].res.clone();
+        assert!(mem::home(va).is_some_and(|h| h.resource.as_raw() == ours.as_raw()), "and the address's home");
+        let target = D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..d };
+        assert!(card.texture(va, &target, &mut |_, _| 0).is_empty());
+        assert!(!card.textures.contains_key(&va), "ours went");
+        assert!(mem::home(va).is_none_or(|h| h.resource.as_raw() != ours.as_raw()), "and its home: gfx makes the game's");
+        assert_eq!(card.take_forgotten().len(), ranges.len(), "its ranges are forgotten");
+    }
+
+    /// w-r3k: a send whose levels need more tiles than are free makes the tile heap on its
+    /// worker (in `Plan::make`, without the lock), and the finish adds it before the levels get
+    /// memory: no heap is made inline under the lock.
+    #[test]
+    fn a_sends_worker_makes_the_tile_heap_its_levels_need() {
+        let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
+        let (_, va) = game_memory();
+        let va = va.next_multiple_of(65536);
+        let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1024, Height: 1024, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default() };
+        let mut next = 0;
+        let ranges = card.texture(va, &d, &mut |_, _| {
+            next += 1;
+            next
+        });
+        assert!(card.textures[&va].reserved, "a reserved texture (memory per level)");
+        let (gpu, len, id) = ranges[0];
+        card.send(id, gpu, &vec![0u8; len as usize]);
+        let (range, gpu, len, ticket) = card.take_queued()[0];
+        assert!(card.tile_heaps.is_empty(), "no tile heap yet");
+        let job = card.begin(range, gpu, len, ticket).unwrap();
+        assert!(matches!(&job.what, What::Levels { heap: Some(_), .. }), "the worker made the heap");
+        assert!(card.tile_heaps.is_empty(), "none made under the lock");
+        card.finish(job);
+        assert_eq!(card.tile_heaps.len(), 1, "the worker's heap, none made inline");
+        assert!(card.tiles_held(va) > 0, "the level got its tiles from it");
+    }
+
+    /// w-r3j: 1,000 sends of 8 MiB in sequence, the copy queue passing every 16 of them: the
+    /// staging chunks held never pass those in flight and one spare. Then a burst of 64 with the
+    /// queue held (8 chunks in flight): once it has run, the chunks go back to one (run 20 kept
+    /// 183 of 64 MiB).
+    #[test]
+    fn staging_chunks_held_follow_those_in_flight_and_go_back_after_a_burst() {
+        let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
+        let send = |card: &mut D3dCard| {
+            let mut up = card.upload_buffer(8 << 20, Vec::new(), Vec::new()).unwrap();
+            up.submitted();
+            card.retire_run(false, up.run);
+        };
+        let pass = |card: &mut D3dCard| {
+            card.value += 1;
+            card.signal_after(&card.fence.clone(), card.value);
+            wait_idle(card);
+            card.reclaim();
+        };
+        let counts = |card: &D3dCard| card.staging.lock().unwrap().uploads.chunk_counts();
+        let mut most = 0;
+        for k in 0..1000 {
+            send(&mut card);
+            let (held, empty) = counts(&card);
+            assert!(held <= (held - empty) + 1, "send {k}: {held} chunks held, {} in flight", held - empty);
+            most = most.max(held);
+            if k % 16 == 15 {
+                pass(&mut card);
+            }
+        }
+        assert!(most <= 3, "16 sends of 8 MiB in flight fit in 2 chunks and a spare: {most}");
+        for _ in 0..64 {
+            send(&mut card);
+        }
+        assert!(counts(&card).0 >= 8, "the burst held its chunks while in flight");
+        pass(&mut card);
+        assert_eq!(counts(&card).0, 1, "after the burst, one spare chunk");
+        card.gauge_heaps();
     }
 
     /// What wire's workers do with the queued sends, here at once (each range's bytes at `view`).
@@ -2466,13 +2855,13 @@ mod tests {
         assert_eq!(card.on_card, 0);
         // Sub-allocated: one heap held every texture's tiles, one upload buffer the staging, and
         // every run comes back once the queue has passed the next submission.
-        assert_eq!((card.tile_heaps.len(), card.upload_chunks.len()), (1, 1));
+        assert_eq!((card.tile_heaps.len(), card.staging.lock().unwrap().chunks.iter().flatten().count()), (1, 1));
         card.value += 1;
         card.signal_after(&card.fence.clone(), card.value);
         wait_idle(&mut card);
         card.reclaim();
         assert_eq!(card.tiles.free_units(), card.tiles.total(), "every tile run back");
-        assert_eq!(card.uploads.free_units(), card.uploads.total(), "every staging run back");
+        { let s = card.staging.lock().unwrap(); assert_eq!(s.uploads.free_units(), s.uploads.total(), "every staging run back"); }
         // A job dropped anywhere without its finish gives its staging back.
         let (gpu, len, _) = all_ranges[0][0];
         pool.map(0, &(0..16).collect::<Vec<u32>>(), View::Gpu, &view, &mut card);
@@ -2480,7 +2869,7 @@ mod tests {
         let (range, gpu, len, ticket) = card.take_queued()[0];
         drop(card.begin(range, gpu, len, ticket).unwrap());
         card.reclaim();
-        assert_eq!(card.uploads.free_units(), card.uploads.total(), "a dropped job's staging back");
+        { let s = card.staging.lock().unwrap(); assert_eq!(s.uploads.free_units(), s.uploads.total(), "a dropped job's staging back"); }
         pool.unmap(0, 16, View::Gpu, &mut card);
         card.take_queued();
         // Bytes before the description: the description converts nothing on its own thread;
