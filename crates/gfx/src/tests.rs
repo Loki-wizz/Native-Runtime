@@ -2901,6 +2901,26 @@ fn buffer_views_in_the_programs_form() {
         short("view\t1\t1\tsrv\ttyped\t16\t100\n"),
         short("view\t1\t1\tsrv\traw\t0\t100\n"),
     ];
+    // (lane S) The check samples the first few draws of each shape. A layout made in the place of
+    // a dropped one (the same address) is another pipeline's: its draws are checked as a new shape.
+    let same_place = {
+        let make = |views_: &str| {
+            let bind = engine::parse(&format!("stage\tCs\nuser_dwords\t1\nuser\t0\t1\tTable\t0\n{views_}")).unwrap();
+            let (rs, l) = engine::root_signature(&dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind)]).unwrap();
+            (rs, std::sync::Arc::try_unwrap(l).unwrap())
+        };
+        let mut st = engine::ListState::default();
+        st.table(1, at(0) as u64);
+        let (rs, mut l) = make("view\t1\t2\tsrv\traw\t0\t16\n");
+        for _ in 0..8 {
+            engine::before_draw(&mut st, &rs, &l);
+        }
+        let (rs, second) = make("view\t1\t1\tsrv\ttyped\t16\t100\n");
+        l = second;
+        let before = SHORT_TYPED.get();
+        engine::before_draw(&mut st, &rs, &l);
+        SHORT_TYPED.get() - before
+    };
     // The slot table: each slot's own host slot, and the twin a raw reader reads.
     let v = views::get().unwrap();
     let runs: Vec<(u32, u32)> = (0..9).map(|k| engine::slot_entries(v.game_slot(at(k)).unwrap()).unwrap()).collect();
@@ -3021,6 +3041,7 @@ fn buffer_views_in_the_programs_form() {
     if on() {
         assert_eq!(red, [0, 0, 0, 1], "ENTRY_FORM per check: raw readers, the title's form, a structured read of another element size, a typed one");
         assert_eq!(shorts, [[1, 1, 0], [1, 0, 0], [1, 0, 1], [1, 0, 1]], "short entries by the game's view's form: structured, raw, typed, typed read raw through its twin");
+        assert_eq!(same_place, 1, "a layout made where a dropped one was is checked as a new shape");
     }
     engine::TEST_ENGINE.set(false);
     if debug_layer_on() {
@@ -3099,7 +3120,12 @@ fn states_on_homes(k: StatesKit) {
         call!(l, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)].as_ptr());
         call!(l, 86, fn(P, P, u32), rb_out, out, 0);
     };
+    // (lane S, r3j) Each case's fence value must be above the last: a value already passed makes
+    // `wait` return before the card has run the case, and its read-back is the last case's.
+    let last = std::cell::Cell::new(0u64);
     let run = |lists: &[P], value: u64| {
+        assert!(value > last.get(), "fence value {value} after {}: the wait would not wait", last.get());
+        last.set(value);
         for &l in lists {
             assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
         }
@@ -3728,6 +3754,13 @@ fn a_buffer_barrier_on_a_home_in_pc_memory_reaches_the_card_on_warp() {
     let e = [0x1000u64 | 0x800 << 32, 0x10u64 | 0x200 << 32, w as u64, 0, u64::MAX];
     call!(l, 146, fn(u32, *const [u64; 2]), 1, &[2u64 | 1 << 32, e.as_ptr() as u64]);
     assert_eq!(crate::BUFFER_BARRIERS_PC.get(), sent + 1, "the game's barrier reached the card (a global barrier for a home in PC memory)");
+    // Round 3i's diag: the same barrier again with no work between is what joining would save;
+    // both calls are sync points of their own (no other barrier in them).
+    let (only, joinable) = (crate::GLOBAL_ONLY.get(), crate::GLOBAL_JOINABLE.get());
+    call!(l, 146, fn(u32, *const [u64; 2]), 1, &[2u64 | 1 << 32, e.as_ptr() as u64]);
+    if cfg!(debug_assertions) {
+        assert_eq!((crate::GLOBAL_ONLY.get() - only, crate::GLOBAL_JOINABLE.get() - joinable), (1, 1), "a second global with the same words and no work between");
+    }
     // A reserved buffer as a home (stream's window is one): the game's barrier on a window of it
     // asks nothing of its heap (901: GetHeapProperties on a reserved resource, run 33).
     let reserved: ID3D12Resource = {
@@ -4555,4 +4588,64 @@ fn the_slot_truth_finds_a_game_slot_rewritten_behind_gfx() {
     assert_eq!(truth::UNTAGGED.get(), untagged + 1, "an entry made before the switch is counted as not judged");
     truth::TEST_ON.with(|t| t.set(false));
     engine::TEST_ENGINE.set(false);
+}
+
+/// (lane I1 r3m, X-730) The presented surfaces' block at every size of the game's own display
+/// table: the game carves its surfaces out of one block of a fixed size planned for two at
+/// 3840x2160, each as slot 25 answers it rounded to 64 KiB, and traps unless the block holds them
+/// and is used within 2 MiB. Run 41 trapped at 2560x1440 with 34 MiB left; sized by the site, the
+/// game's own slack (its 4K remainder) is kept at each size, and 4K is as the game has it.
+#[test]
+fn the_presented_surfaces_block_holds_the_output_at_each_size_of_the_games_table() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let vm: unsafe extern "system" fn(*const u32) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
+    assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let info: unsafe extern "system" fn(*mut D3D12_RESOURCE_ALLOCATION_INFO, P, u32, u32, *const D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_ALLOCATION_INFO = unsafe { transmute(slot(dev, 25)) };
+    let block: unsafe extern "system" fn(usize, usize, usize, usize) = unsafe { transmute(exports().iter().find(|e| e.dll == "site" && e.name == "gfx_output_block").unwrap().addr) };
+    let (x, s) = (0x400_0000usize, 0x520_0000usize);
+    let mut words = [0u32; 2];
+    output::TEST_SIZE_AT.with(|t| t.set(words.as_mut_ptr() as usize));
+    output::TEST_SURFACES.with(|t| t.set(Some((2, 28))));
+    let mut remainders = Vec::new();
+    for (w, h) in [(3840u32, 2160u32), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720)] {
+        words = [w, h];
+        // The site: the game's choice of block (flags ZF set: Series X's), then its store.
+        let mut scope = [0u64; 2];
+        unsafe { block(scope.as_mut_ptr() as usize, x, s, 0x40) };
+        let budget = scope[1];
+        // The game's carve (its allocation hook): each surface as slot 25 answers, rounded to 64 KiB.
+        let d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: w as u64, Height: h, DepthOrArraySize: 1, MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28), SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+        };
+        let mut a = D3D12_RESOURCE_ALLOCATION_INFO::default();
+        unsafe { info(&mut a, dev, 1, 1, &d) };
+        let mut cursor = 0u64;
+        for _ in 0..2 {
+            cursor += (a.SizeInBytes + 0xffff) & !0xffff;
+            assert!(cursor <= budget, "{w}x{h}: a surface past the block's end ({cursor} > {budget}): the game's hook traps");
+        }
+        let left = budget - cursor;
+        assert!(left < 0x20_0000, "{w}x{h}: {left} bytes of the block unused: the game's check traps (run 41: 2560x1440, 0x2200000)");
+        remainders.push(left);
+        if (w, h) == (3840, 2160) {
+            assert_eq!(budget, x as u64, "4K: the game's own block");
+        }
+        // Series S's block is the game's, whatever the size (that profile is not run).
+        unsafe { block(scope.as_mut_ptr() as usize, x, s, 0) };
+        assert_eq!(scope[1], s as u64);
+    }
+    assert!(remainders.iter().all(|&r| r == remainders[0]), "the game's own 4K slack at every size: {remainders:?}");
+    // Without the addresses the block stays the game's (and the check would trap: named in the log).
+    output::TEST_SURFACES.with(|t| t.set(None));
+    words = [2560, 1440];
+    let mut scope = [0u64; 2];
+    unsafe { block(scope.as_mut_ptr() as usize, x, s, 0x40) };
+    assert_eq!(scope[1], x as u64);
 }
