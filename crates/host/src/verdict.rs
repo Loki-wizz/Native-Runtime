@@ -21,6 +21,10 @@ const CELLS: &str = "gfx: cells the card waits on or writes (list slots 74, 72),
 const SENDS: &str = "stream: sends converted and copied on a stream worker, outside the pool's lock";
 
 const ROWS: &[Row] = &[
+    // First-use pipeline compiles (P1: zero; the hang-trap stand-in X-731 must not hide them).
+    ("gfx: draws and dispatches that waited for their pipeline (made at first use: neither the prebuild nor the library held it)", DRAWS),
+    ("gfx: the longest one draw or dispatch waited for its pipeline (ms)", DRAWS),
+    ("gfx: the game's hang handler ran and its trap was not taken (the render thread took over 30 s: a first-use pipeline compile; a PC game hitches there, it does not end)", ""),
     // The contract check at engine draws (gfx engine/contract.rs): what a program's .bind says it
     // reads against what gfx bound. Each kind's meaning and false causes: lanes/i1-handback.md.
     ("gfx: contract: a root view the program reads at a place nothing on the list wrote (the sink buffer: reads give 0)", CHECKS),
