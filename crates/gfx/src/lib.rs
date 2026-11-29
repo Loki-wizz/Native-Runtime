@@ -3450,7 +3450,8 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
                 }
                 _ => v,
             };
-            viewcache::srv(dev, t.as_raw(), Some(&v), h)
+            viewcache::srv(dev, t.as_raw(), Some(&v), h);
+            pending::made_over(game, r, unsafe { std::ptr::read_unaligned(view as *const [u64; 6]) }, false);
         }
         _ => viewcache::srv(dev, std::ptr::null_mut(), Some(&null_srv(&v)), h),
     }
@@ -3524,10 +3525,13 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             set_view_remainder(game, rem);
             viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&raw_uav(first, n)), h)
         }
-        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, true, addr) => match uav_on_dropped(t.as_raw(), Some(&v)) {
-            Some((r, v)) => viewcache::uav(dev, r.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()), std::ptr::null_mut(), Some(&v), h),
-            None => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
-        },
+        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, true, addr) => {
+            match uav_on_dropped(t.as_raw(), Some(&v)) {
+                Some((r, v)) => viewcache::uav(dev, r.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()), std::ptr::null_mut(), Some(&v), h),
+                None => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
+            }
+            pending::made_over(game, r, unsafe { std::ptr::read_unaligned(view as *const [u64; 6]) }, true);
+        }
         _ => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null_uav(&v)), h),
     }
 }
@@ -3541,7 +3545,9 @@ pub(crate) fn remake_pending(game: usize, now: u64) -> bool {
     let access = if p.uav { mem::Access::Write } else { mem::Access::Read };
     let there = mem::home_for(p.addr(), access).is_some_and(|h| h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == p.res.Dimension);
     let dev = DEVICE.load(Acquire);
-    if !there || dev.is_null() {
+    // A view over a texture replaced at its address is made again whatever lies there now: over
+    // the new texture, or null (and kept) until one is there, never left naming the old one.
+    if !(there || p.replaced) || dev.is_null() {
         return false;
     }
     let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: game };
