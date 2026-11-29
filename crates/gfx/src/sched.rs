@@ -459,6 +459,7 @@ unsafe fn execute(_q: *mut c_void, queue: &ID3D12CommandQueue, lists: &[*mut c_v
     let _part = crate::part(206, "part the driver's execute");
     unsafe { (Interface::vtable(queue).ExecuteCommandLists)(queue.as_raw(), lists.len() as u32, lists.as_ptr()) };
     crate::layouts::executed(queue);
+    crate::rangewatch::executed(queue, crate::pre(_q).signalled.load(Relaxed) + 1, lists); // lane I2 (diag)
 }
 
 fn wait_cell(q: *mut c_void, queue: &ID3D12CommandQueue, at: usize, value: u64) {
