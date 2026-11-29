@@ -9,8 +9,9 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-/// Words printed at each watched address.
-const WORDS: usize = 64;
+/// Words printed at each watched address (512: a 2 KiB constant buffer whole, the light probes' N at
+/// byte 0x588).
+const WORDS: usize = 512;
 
 /// One table entry a watched program read: where (its label), its title address, its bytes.
 pub(crate) struct Seen {
@@ -79,7 +80,7 @@ mod tests {
         let data: Vec<u32> = (0..100).map(|i| 0x1000 + i).collect();
         keep("feedbeef", 585, vec![Seen { at: "table 1 entry 1".into(), va: data.as_ptr() as u64, bytes: 16 }, Seen { at: "table 0 entry 36".into(), va: 0, bytes: 64 }], vec![vec![1, 2, 3]]);
         assert_eq!(words(data.as_ptr() as u64, 16), Some(vec![0x1000, 0x1001, 0x1002, 0x1003]));
-        assert_eq!(words(data.as_ptr() as u64, 1 << 20).map(|w| w.len()), Some(WORDS), "at most 64 words");
+        assert_eq!(words(data.as_ptr() as u64, 1 << 20).map(|w| w.len()), Some(WORDS), "at most 512 words");
         assert_eq!(words(0, 64), None);
         assert!(report("test") >= 1);
     }
