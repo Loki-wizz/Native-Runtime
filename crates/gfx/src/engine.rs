@@ -1456,6 +1456,7 @@ fn zero_va() -> u64 {
 
 static HOLES: host::Counter = host::Counter::new("gfx: engine draws whose programs read a table entry with no view of its own (given a null view)");
 pub(crate) static NULLS_ZERO_RECORD: host::Counter = host::Counter::new("gfx: null views given at entries whose game record is zero (the console reads a null descriptor there too)");
+pub(crate) static NULLS_MADE_HERE: host::Counter = host::Counter::new("gfx: null views given at entries where the game made a view through the API (its host slot another's since, or a retaken ring chunk: the console reads that view there, a lost view)");
 pub(crate) static NULLS_READS_ZERO: host::Counter = host::Counter::new("gfx: null views given at entries whose game record is not zero but reads as a null descriptor on the console (a buffer of 0 records, or only its first dword set: the game's free-list link)");
 pub(crate) static NULLS_GAME_RECORD: host::Counter = host::Counter::new("gfx: null views given at entries whose game record is a console descriptor gfx never saw made (decoded in the log: a lost view)");
 
@@ -1508,8 +1509,13 @@ fn fill_holes(st: &ListState, layout: &Layout) {
                 // SAFETY: a slot of the view table (holds_own answered), the game's own memory.
                 let rec: [u64; 4] = unsafe { std::ptr::read_unaligned(game as *const [u64; 4]) };
                 let buffer = dim <= 1;
-                let kind = console_record(rec, buffer);
-                [&NULLS_ZERO_RECORD, &NULLS_READS_ZERO, &NULLS_GAME_RECORD][kind as usize].hit();
+                // (r3k) gfx writes nothing into the game's records, so where the game made a view
+                // through the API (this handle has one on record, or a tag with VICTORY_SLOT_TRUTH)
+                // the record is zero here but the console's holds that view's descriptor: a lost
+                // view, whatever the bytes say. Only the rest are judged by the record.
+                let made_here = crate::views::dim(game).is_some() || (rec[3] >> 32) as u32 == crate::views::truth::MAGIC;
+                let kind = if made_here { 3 } else { console_record(rec, buffer) };
+                [&NULLS_ZERO_RECORD, &NULLS_READS_ZERO, &NULLS_GAME_RECORD, &NULLS_MADE_HERE][kind as usize].hit();
                 // A lost view: what the console's descriptor names (the first 32).
                 static LOST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if kind == 2 && LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
