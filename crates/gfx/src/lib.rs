@@ -7319,6 +7319,13 @@ unsafe extern "system" fn list_clear_target(this: *mut c_void, h: D3D12_CPU_DESC
     unsafe {
         let (v, r) = pc::<List>(this);
         let Some(h) = dest(h) else { return };
+        // (orchestrator, run 21) A null target view's writes go nowhere, and Direct3D 12 forbids clearing one
+        // (error 646; the debug layer raises an exception that ends the run). The fault is the null
+        // view, counted where it is made; the clear of it is not sent.
+        if RTV_FORMATS.lock().unwrap().as_ref().and_then(|m| m.get(&h.ptr)) == Some(&0) {
+            NULL_TARGET_CLEARS.hit();
+            return;
+        }
         writers::through(r, &[h.ptr]);
         for (k, at) in clear_rects(n, rects) {
             (v.ClearRenderTargetView)(r, h, colour as *const f32, k, at)
@@ -7326,6 +7333,7 @@ unsafe extern "system" fn list_clear_target(this: *mut c_void, h: D3D12_CPU_DESC
     }
 }
 
+static NULL_TARGET_CLEARS: host::Counter = host::Counter::new("gfx: clears of a null render-target view (not sent: Direct3D 12 forbids them; the null view is the fault)");
 static CLEAR_SPLITS: host::Counter = host::Counter::new("gfx: clears with more than 16 rects, made as several clears of at most 16");
 
 /// A clear's rects in calls of at most 16 (NVIDIA ends the process at 64 or more; the console
