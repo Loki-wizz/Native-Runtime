@@ -4133,7 +4133,7 @@ fn a_release_waits_only_for_lists_that_recorded() {
     // Its submission, run to the end; the next drain lets both go.
     assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
     call!(queue, 35, fn(u32, *const P, u64, u32), 1, &l, 0, 0);
-    assert_eq!(holders(), 1, "a submitted list still holds (it may run again until its reset)");
+    assert_eq!(holders(), 0, "a list submitted once holds nothing (its holds are the queue's)");
     assert!(pre(l).held.lock().unwrap().is_empty(), "what it held went with the run");
     let q = pre(queue);
     let ran = || {
@@ -4146,8 +4146,11 @@ fn a_release_waits_only_for_lists_that_recorded() {
     assert_eq!(refs(&r), before, "let go once the list ran");
     assert!(mark.passed(), "the mark passed once the list ran");
 
-    // r3i (gate6q): the game runs a closed list again without a reset. A release between its
-    // runs is held by the list, the first run done, until the second has run.
+    // r3i (gate6q): the game runs a closed list again without a reset. Known only at its second
+    // submission; from there it holds until its reset, what it held going with each run.
+    call!(queue, 35, fn(u32, *const P, u64, u32), 1, &l, 0, 0);
+    assert_eq!(holders(), 1, "a list run again holds on (until its reset)");
+    ran();
     release_after_recorded(vec![r.clone()]);
     let mark = card_mark();
     assert_eq!(refs(&r), before + 1, "held for the list's next run");
@@ -4166,6 +4169,15 @@ fn a_release_waits_only_for_lists_that_recorded() {
     assert_eq!(refs(&r), before, "a release held for the next run is let go at the reset (its runs done)");
     release_after_recorded(vec![r.clone()]);
     assert_eq!(refs(&r), before, "and the next release is let go at once");
+    // A list submitted once of another kind (lists[8]: recorded, submitted, never run again or
+    // reset, as the game's pool leaves them): it holds nothing after its run.
+    let once = lists[8];
+    call!(once, 20, fn(u32), 4);
+    assert!(call!(once, 9, fn() -> HRESULT,).is_ok());
+    call!(queue, 35, fn(u32, *const P, u64, u32), 1, &once, 0, 0);
+    ran();
+    release_after_recorded(vec![r.clone()]);
+    assert_eq!(refs(&r), before, "a list submitted once and left unreset holds nothing");
     call!(l, 20, fn(u32), 4);
     assert_eq!(holders(), 1, "its first recorded call makes it a holder");
     // A list released while holding leaves the holders (release_later must never reach it).
