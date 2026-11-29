@@ -41,12 +41,13 @@ def main():
     only = sorted(set(ia) ^ set(ib))
     if only:
         print(f'{len(only)} calls in one dump only (first: {only[:4]})')
-    differ = 0
+    differ, lengths = 0, []
     for k in keys:
         wa, wb = words(o.a, ia[k]), words(o.b, ib[k])
+        # Words both dumps hold (dumps made with other windows hold more or fewer).
         diff = [i for i in range(min(len(wa), len(wb))) if wa[i] != wb[i]]
         if len(wa) != len(wb):
-            diff.append(min(len(wa), len(wb)))
+            lengths.append(k)
         if not diff:
             continue
         differ += 1
@@ -55,7 +56,9 @@ def main():
             print(f'  call: {ia[k]["call"]}')
             for i in diff[:o.words]:
                 print(f'  word {i} (+{i * 4:#x}): {wa[i] if i < len(wa) else None!r:>12} | {wb[i] if i < len(wb) else None!r:>12}')
-    print(f'{differ} of {len(keys)} calls differ')
+    print(f'{differ} of {len(keys)} calls differ in the words both hold')
+    if lengths:
+        print(f'{len(lengths)} calls hold a different number of bytes in the two dumps (first: {lengths[0]}): dumps made with other --window values or buffers of other sizes')
     if o.limit_check is not None:
         for k in sorted(ia):
             w = words(o.a, ia[k])

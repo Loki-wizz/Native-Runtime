@@ -14,6 +14,9 @@
 //       the bytes of one buffer after each event <from>..<to> of a queue (where a word first
 //       goes wrong between two indirect calls).
 //
+// Option --window=N (dump): keep N bytes of each argument buffer from the call's
+// ArgumentBufferOffset (default 4096: a game's argument buffer can be megabytes, and a frame has
+// thousands of calls); 0 keeps the whole buffer. index.tsv names the offset kept from.
 // Option --no-gpuva: the replay does not recreate heaps and buffers at their capture-time GPU
 // addresses (records that hold addresses then point elsewhere; for an adapter that cannot).
 // Option --capture-time-args (dump/watch): ExecuteIndirect consumes the argument buffers PIX
@@ -55,6 +58,7 @@ public:
 };
 static bool noGpuva = false;
 static int rawFlags = -1; // --flags=N: PIX_ANALYSIS_FLAGS as given
+static size_t window = 4096; // --window=N: bytes kept from each call's ArgumentBufferOffset (0: the whole buffer)
 
 static void check(HRESULT hr, const char* what) {
     if (FAILED(hr)) {
@@ -180,6 +184,13 @@ static bool argumentBuffer(const std::string& call, PIX_API_OBJECT_ID* id) {
     return true;
 }
 
+/// A number PIX writes in a call's text as <tag>number</tag>; 0 if absent.
+static unsigned long long field(const std::string& call, const char* tag) {
+    std::string open = std::string("<") + tag + ">";
+    size_t at = call.find(open);
+    return at == std::string::npos ? 0 : strtoull(call.c_str() + at + open.size(), nullptr, 0);
+}
+
 static std::vector<BYTE> bytes(IPixGpuCaptureAnalysis* a, IPixD3D12Resource* r, const PIX_EVENT_INFO& e, bool before) {
     PIX_GET_BUFFER_BYTES_PARAMETERS p = {before, FALSE};
     ComPtr<IPixBlob> b;
@@ -203,6 +214,7 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--capture-time-args") captureTime = true;
         else if (std::string(argv[i]) == "--no-gpuva") noGpuva = true;
         else if (std::string(argv[i]).rfind("--flags=", 0) == 0) rawFlags = atoi(argv[i] + 8);
+        else if (std::string(argv[i]).rfind("--window=", 0) == 0) window = (size_t)strtoull(argv[i] + 9, nullptr, 0);
         else args.push_back(argv[i]);
     }
     if (args.size() < 2) {
@@ -242,16 +254,19 @@ int main(int argc, char** argv) {
         CreateDirectoryA(args[3].c_str(), nullptr);
         FILE* index = fopen((args[3] + "\\index.tsv").c_str(), "w");
         if (!index) { fprintf(stderr, "pixrecords: cannot write the index\n"); return 2; }
-        fprintf(index, "queue\tevent\tgpu id\tbuffer\tbytes\tfile\tcall\n");
+        fprintf(index, "queue\tevent\tgpu id\tbuffer\toffset\tbytes\tfile\tcall\n");
         size_t n = 0, missing = 0;
         for (auto& e : events(doc.Get(), true)) {
             PIX_API_OBJECT_ID id{};
             auto r = argumentBuffer(e.call, &id) ? bs.find(id) : bs.end();
             if (r == bs.end()) { missing++; continue; }
             auto v = bytes(a.Get(), r->second.Get(), e.info, true);
+            // The records the call reads start at its offset; keep a window from there.
+            size_t off = (size_t)field(e.call, "ArgumentBufferOffset");
+            if (window) v = off < v.size() ? std::vector<BYTE>(v.begin() + off, v.begin() + (std::min)(v.size(), off + window)) : std::vector<BYTE>();
             std::string file = "q" + std::to_string(e.queue) + "-e" + std::to_string(e.index) + ".bin";
             write(args[3] + "\\" + file, v);
-            fprintf(index, "%u\t%u\t%u\t%llu\t%zu\t%s\t%s\n", e.queue, e.index, e.info.GpuId, (unsigned long long)id, v.size(), file.c_str(), e.call.c_str());
+            fprintf(index, "%u\t%u\t%u\t%llu\t%zu\t%zu\t%s\t%s\n", e.queue, e.index, e.info.GpuId, (unsigned long long)id, window ? off : 0, v.size(), file.c_str(), e.call.c_str());
             n++;
         }
         fclose(index);
