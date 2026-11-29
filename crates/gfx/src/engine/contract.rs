@@ -296,6 +296,9 @@ fn entry(c: &Ctx, table: (usize, u32), i: u32, at: &str, e: Option<&super::Expec
     };
     if !form_ok && e.access != Access::Cbv {
         let found = if flags & 1 != 0 { "raw".to_string() } else if flags & 2 != 0 { format!("structured of {elem} bytes") } else { format!("typed of {elem} bytes") };
+        // Where the view starts (its element line decides whether the program's form can be made
+        // over the same bytes) and whether its slot has a raw twin's source and a twin (lane S).
+        let found = format!("{found} (view at {:#x}, twin source {}, twin {})", crate::views::address(game), crate::views::twin_src(game), twin.is_some());
         c.fail(&ENTRY_FORM, at, &format!("{:?} of {} bytes", e.form, e.elem), &found);
     }
     if e.reach != 0 && bytes < e.reach {

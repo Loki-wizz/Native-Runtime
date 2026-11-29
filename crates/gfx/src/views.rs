@@ -462,6 +462,11 @@ pub(crate) fn carry_twin(dst: usize, src: usize) {
 }
 
 /// The facts of the raw twin behind game handle `game`, for the contract check (None: none).
+/// Whether a raw twin's source is recorded for game handle `game` (diag: the contract's form line).
+pub(crate) fn twin_src(game: usize) -> bool {
+    TWIN_SRC.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&game))
+}
+
 pub(crate) fn twin_facts(game: usize) -> Option<[u32; FACT_WORDS]> {
     get()?.twin_facts(game)
 }

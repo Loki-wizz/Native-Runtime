@@ -379,6 +379,8 @@ pub(crate) fn ran_before(parts: &[Part]) {
 /// out (`VICTORY_SUBMITS_UPTO`), the waits and writes still go.
 pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_void>, end: Option<*mut c_void>, run: bool) {
     let queue = unsafe { ID3D12CommandQueue::from_raw_borrowed(&(*(q as *const Obj)).real) }.unwrap();
+    // The layout model's order is the layer's (layouts.rs `ORDER`).
+    let _order = crate::layouts::layout_order();
     let mut batch: Vec<*mut c_void> = begin.into_iter().collect();
     // Buffers the batch's lists left in a read state (states.rs): a list that needs one in COMMON
     // starts a new batch.
@@ -408,7 +410,18 @@ pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_vo
             batch.clear();
         }
         if let Some(f) = done.filter(|_| run).and_then(|d| crate::layouts::fixup(ty, p.list, d)) {
-            batch.push(f);
+            if let Some((fence, value)) = f.wait.clone() {
+                // Moves this queue's type cannot make, on gfx's direct queue: the lists before
+                // go first, the rest wait for the moves.
+                if !batch.is_empty() {
+                    unsafe { execute(q, queue, &batch) };
+                }
+                batch.clear();
+                if let Err(e) = unsafe { queue.Wait(&fence, value) } {
+                    host::log!("gfx: a wait for layout moves failed: {e}");
+                }
+            }
+            batch.extend(f.joins(queue));
         }
         batch.push(p.list);
         if !p.writes.is_empty() {
@@ -428,6 +441,7 @@ pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_vo
 unsafe fn execute(_q: *mut c_void, queue: &ID3D12CommandQueue, lists: &[*mut c_void]) {
     let _part = crate::part(206, "part the driver's execute");
     unsafe { (Interface::vtable(queue).ExecuteCommandLists)(queue.as_raw(), lists.len() as u32, lists.as_ptr()) };
+    crate::layouts::executed(queue);
 }
 
 fn wait_cell(q: *mut c_void, queue: &ID3D12CommandQueue, at: usize, value: u64) {

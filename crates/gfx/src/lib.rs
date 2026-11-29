@@ -50,6 +50,7 @@ mod textures;
 mod twin;
 mod uses;
 pub use textures::{castable_formats, on_processor_textures, on_texture_read_back, on_texture_write_back};
+pub use layouts::{layout_order, own_move, OwnMove};
 mod views;
 pub use roots::CONSTANT_SPACE;
 pub use views::{copy_descriptor, host_slot_of, set_view_ring, FACT_WORDS, REMAINDER_SPACE};
@@ -2612,9 +2613,20 @@ unsafe extern "system" fn dev_create_committed(this: *mut c_void, props: *const 
     // console allows: that flag went in `pc_desc1`).
     let state = D3D12_RESOURCE_STATES(pcrange::legal_for(pcrange::state(state.0), pd.Flags.0, pd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER));
     let desc = &pd as *const D3D12_RESOURCE_DESC;
-    let hr = unsafe {
-        let (v, r) = pc::<ID3D12Device>(this);
-        (v.CreateCommittedResource)(r, props, pcrange::heap_flags(flags), desc, state, clear, &ID3D12Resource::IID, &mut real)
+    // A texture is made in the layout of its legacy state (Enhanced Barriers spec, "Initial
+    // Resource State"): one made in a legacy state other than COMMON takes no enhanced barrier
+    // (error 1350, lane S's probes 14 and 15), and the game's are enhanced (slot 146).
+    let hr = if pd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        let d1 = D3D12_RESOURCE_DESC1 { Dimension: pd.Dimension, Alignment: pd.Alignment, Width: pd.Width, Height: pd.Height, DepthOrArraySize: pd.DepthOrArraySize, MipLevels: pd.MipLevels, Format: pd.Format, SampleDesc: pd.SampleDesc, Layout: pd.Layout, Flags: pd.Flags, ..Default::default() };
+        match unsafe { typed::<ID3D12Device>(this) }.cast::<ID3D12Device10>() {
+            Ok(dev) => unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), props, pcrange::heap_flags(flags), &d1, layout_of_state(state.0), clear, std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut real) },
+            Err(e) => e.code(),
+        }
+    } else {
+        unsafe {
+            let (v, r) = pc::<ID3D12Device>(this);
+            (v.CreateCommittedResource)(r, props, pcrange::heap_flags(flags), desc, state, clear, &ID3D12Resource::IID, &mut real)
+        }
     };
     if hr.is_ok() {
         card_owned("the game's resources", real);
@@ -2952,10 +2964,23 @@ fn layout_of_state(s: i32) -> D3D12_BARRIER_LAYOUT {
         D3D12_RESOURCE_STATE_RESOLVE_DEST => D3D12_BARRIER_LAYOUT_RESOLVE_DEST,
         D3D12_RESOURCE_STATE_RESOLVE_SOURCE => D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE,
         D3D12_RESOURCE_STATE_GENERIC_READ => D3D12_BARRIER_LAYOUT_GENERIC_READ,
-        _ if s.0 & !(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0) == 0 && s.0 != 0 => D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
-        _ => D3D12_BARRIER_LAYOUT_COMMON,
+        D3D12_RESOURCE_STATE_COMMON => D3D12_BARRIER_LAYOUT_COMMON,
+        _ if s.0 & !(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0) == 0 => D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+        // Combined read states (Enhanced Barriers spec, "Equivalent D3D12_BARRIER_LAYOUT for each
+        // D3D12_RESOURCE_STATES bit"): with the depth read, the depth-read layout (it allows
+        // shader reads); else the generic read one.
+        _ if s.0 & !D3D12_RESOURCE_STATE_GENERIC_READ.0 & !D3D12_RESOURCE_STATE_DEPTH_READ.0 == 0 => {
+            if s.0 & D3D12_RESOURCE_STATE_DEPTH_READ.0 != 0 { D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ } else { D3D12_BARRIER_LAYOUT_GENERIC_READ }
+        }
+        _ => {
+            if STATES_UNMAPPED.hit() <= 8 {
+                host::log!("gfx: a texture state with no layout of its own: {:#x} (the common layout)", s.0);
+            }
+            D3D12_BARRIER_LAYOUT_COMMON
+        }
     }
 }
+static STATES_UNMAPPED: host::Counter = host::Counter::new("gfx: texture states with no layout of their own (a write with other bits): the common layout");
 
 /// exe: X-216
 /// The game makes one buffer over its graphics heap from the view table's ring onward (flag
@@ -6331,6 +6356,7 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
     // A split resource's barrier is one per part, a UAV barrier or a transition: each part is a
     // buffer with one state in the model (states.rs), its home's for a window of one.
     let mut raw: Vec<[usize; 4]> = Vec::with_capacity(n as usize);
+    let mut enhanced: Vec<[u64; 8]> = Vec::new();
     for &w in unsafe { std::slice::from_raw_parts(b as *const [usize; 4], n as usize) } {
         let mut w = w;
         // Flags (+4) and, for a transition, its states (+20, +24) as the PC's (pcrange).
@@ -6359,6 +6385,29 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
                 }
                 raw.push(w);
             }
+            continue;
+        }
+        // A game texture's legacy transition: sent as the enhanced barrier the console's driver
+        // makes of every legacy one (lane S's round-3 hand-back), through slot 146's path and the
+        // layout model. On the PC a texture moved by a legacy transition takes
+        // no enhanced barrier after unless it is back in COMMON, nor one in an enhanced layout a
+        // legacy one (error 1350, lane S's probes 11-15). UAV barriers stay legacy (probes 140, 141).
+        let o = w[1] as *mut c_void;
+        let game_texture = kind_of(o) == Some(Kind::Resource) && pre(o).game_desc.get().is_some_and(|d| d.0.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
+        if game_texture && w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION.0 as u32 {
+            if (w[0] >> 32) as u32 & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 as u32 != 0 {
+                // A split barrier's start: the move is made at its end.
+                LEGACY_TEXTURE_BEGINS.hit();
+                continue;
+            }
+            LEGACY_TEXTURE.hit();
+            // The states the texture's flags allow (as slot 26 does for the others), then their layouts.
+            let fl = unsafe { ID3D12Resource::from_raw_borrowed(&real_of(o)) }.map_or(0, |r| unsafe { r.GetDesc() }.Flags.0);
+            let st = |x: i32| layout_of_state(pcrange::legal_for(x, fl, false)).0 as u32;
+            let (b, a) = (st((w[2] >> 32) as u32 as i32), st(w[3] as u32 as i32));
+            let access = |l: u32| layout_access(l).unwrap_or(D3D12_BARRIER_ACCESS_COMMON).0 as u32 as u64;
+            let all = D3D12_BARRIER_SYNC_ALL.0 as u32 as u64;
+            enhanced.push([all | all << 32, access(b) | access(a) << 32, b as u64 | (a as u64) << 32, o as u64, w[2] as u32 as u64, 0, 0, 0]);
             continue;
         }
         let game_buffer = kind_of(w[1] as *mut c_void) == Some(Kind::Resource) && pre(w[1] as *mut c_void).game_desc.get().is_some_and(|d| d.0.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
@@ -6395,12 +6444,15 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
         }
         raw.push(w);
     }
-    if raw.is_empty() {
-        return 0;
+    if !raw.is_empty() {
+        unsafe {
+            let (v, r) = pc::<List>(this);
+            (v.ResourceBarrier)(r, raw.len() as u32, raw.as_ptr() as *const D3D12_RESOURCE_BARRIER)
+        }
     }
-    unsafe {
-        let (v, r) = pc::<List>(this);
-        (v.ResourceBarrier)(r, raw.len() as u32, raw.as_ptr() as *const D3D12_RESOURCE_BARRIER)
+    if !enhanced.is_empty() {
+        let g = [1u64 | (enhanced.len() as u64) << 32, enhanced.as_ptr() as u64];
+        unsafe { list_enhanced_barriers(this, 1, &g) };
     }
     // The console's barrier actions the call took (D3D12XBOX_RESOURCE_BARRIER_ACTIONS): none of
     // the console's cache actions on the PC.
@@ -6535,6 +6587,8 @@ fn layout_access(l: u32) -> Option<D3D12_BARRIER_ACCESS> {
         _ => return None,
     })
 }
+static LEGACY_TEXTURE: host::Counter = host::Counter::new("gfx: the game's legacy texture transitions (slot 26) sent as enhanced texture barriers, as the console does (error 1350's class)");
+static LEGACY_TEXTURE_BEGINS: host::Counter = host::Counter::new("gfx: the game's legacy texture transitions that only begin a split barrier (the move made at its end)");
 static ENHANCED_BARRIERS: host::Counter =host::Counter::new("gfx: enhanced barriers (list slot 146)");
 
 /// Diag: once per resource and direction, a barrier with layout 31 on either side, as the game

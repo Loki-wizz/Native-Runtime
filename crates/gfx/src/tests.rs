@@ -2153,7 +2153,8 @@ fn world(timing: bool) {
     textures(tex([0, 0x40], [0x8000_0000, 8], [0, 2]));
     clear();
     textures(tex([0x40, 0], [8, 0x8000_0000], [2, u32::MAX])); // the park into undefined
-    textures(tex([0, 0x40], [0x8000_0000, 8], [u32::MAX, 2])); // the discard out of it
+    // The discard out of it, with the DISCARD flag as the game's state 0x1c sends it (X-455).
+    call!(list, 146, fn(u32, *const [u64; 2]), 1, &[1u64 | 1 << 32, { let mut e = tex([0, 0x40], [0x8000_0000, 8], [u32::MAX, 2]); e[7] = D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 as u64; e }.as_ptr() as u64]);
     clear();
     textures(tex([0x40, 0], [8, 0], [2, 0]));
     // (For the layout model's case 1 below: the target left in the target layout.)
@@ -2867,8 +2868,19 @@ fn states_on_homes(k: StatesKit) {
     copy_in(list2, w1);
     run(&[list, list2], 24);
     let c5 = crate::states::counts();
+    // Reads of two kinds across the lists of one batch: an indirect-argument read, then a copy read.
+    open();
+    call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)].as_ptr());
+    compute_binds(0);
+    ei(w1, 24, 2100);
+    out_back(list);
+    second();
+    reads(list2, 128);
+    run(&[list, list2], 25);
+    let c6 = crate::states::counts();
+    assert_eq!(c6[6], c5[6], "an indirect-argument read and a copy read join one batch: {c5:?} -> {c6:?}");
     let e4 = debug_errors();
-    println!("states 4 (a reading list, then a reading or a writing list in the same submission): {} errors {:?}", e4 - e3, texts());
+    println!("states 4 (a reading list, then a reading or a writing list in the same submission; two read kinds): {} errors {:?}", e4 - e3, texts());
     assert_eq!((c5[5], c5[6]), (c4[5] + 1, c4[6] + 1), "a writing list after a reading one: a new ExecuteCommandLists: {c4:?} -> {c5:?}");
     mem::clear_home(home_va, 1);
     assert_eq!((e1 - e0, e2 - e1, e3 - e2, e4 - e3), (0, 0, 0, 0), "debug-layer errors in the state cases: {:?}", texts());
@@ -3218,6 +3230,128 @@ fn waits_and_writes_keep_the_consoles_order_on_warp() {
     if debug_layer_on() {
         assert_eq!(debug_errors(), errors_before, "no debug-layer errors");
     }
+}
+
+/// Lane S, round 3b: texture layouts across queues and gfx's own moves, on WARP under the debug
+/// layer, through the game's slots (8 queues, 73 lists, 146 barriers, 35 submits).
+/// (a) A compute list's first barrier names SHADER_RESOURCE where a direct list left the texture
+///     in RENDER_TARGET, which a compute list cannot name: the move is made on gfx's direct queue,
+///     ordered after the direct list's batch and before the compute list (else 1334).
+/// (b) gfx's own move of every subresource (a read-back's) where they are in different layouts:
+///     each from its own, and back (a whole-texture barrier from subresource 0's: 1334).
+#[test]
+fn texture_layouts_across_queues_and_own_moves_on_warp() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let dev12 = device().unwrap();
+    let errors_before = debug_errors();
+    crate::states::ERROR_TEXTS.lock().unwrap().clear();
+    let texts = || crate::states::ERROR_TEXTS.lock().unwrap().iter().map(|t| t.chars().take(260).collect::<String>()).collect::<Vec<_>>();
+    let queue = |ty: u32| {
+        let mut q: P = std::ptr::null_mut();
+        assert!(call!(dev, 8, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[ty, 0, 0, 1], &NO_IID, &mut q).is_ok());
+        q
+    };
+    let (dq, cq) = (queue(0), queue(2));
+    let made_list = |ty: u32| {
+        let (mut a, mut l): (P, P) = (std::ptr::null_mut(), std::ptr::null_mut());
+        assert!(call!(dev, 9, fn(u32, *const GUID, *mut P) -> HRESULT, ty, &NO_IID, &mut a).is_ok());
+        assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[ty, 2, 1, 0], a, std::ptr::null_mut(), &NO_IID, &mut l).is_ok());
+        (a, l)
+    };
+    let ((da, dl), (ca, cl)) = (made_list(0), made_list(2));
+    let reopen = |a: P, l: P| {
+        assert!(call!(a, 8, fn() -> HRESULT,).is_ok());
+        assert!(call!(l, 10, fn(P, P) -> HRESULT, a, std::ptr::null_mut()).is_ok());
+    };
+    let mut f: P = std::ptr::null_mut();
+    assert!(call!(dev, 36, fn(u64, u32, *const GUID, *mut P) -> HRESULT, 0, 0, &NO_IID, &mut f).is_ok());
+    let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+    let run = |q: P, l: P, v: u64| {
+        assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
+        call!(q, 35, fn(u32, *const P, u64, u32), 1, [l].as_ptr(), 0, 0);
+        assert!(call!(q, 16, fn(P, u64) -> HRESULT, f, v).is_ok());
+        assert!(call!(f, 9, fn(u64, HANDLE) -> HRESULT, v, event).is_ok());
+        assert_eq!(unsafe { WaitForSingleObject(event, 10_000) }, windows::Win32::Foundation::WAIT_OBJECT_0, "the card reached {v}");
+    };
+    let td = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 16, Height: 16, DepthOrArraySize: 1, MipLevels: 2, Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+    };
+    let t = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &td, D3D12_RESOURCE_STATE_COMMON);
+    // A texture barrier as the game sends it: (access before, after), (layout before, after), subresources.
+    let tb = |l: P, access: [u32; 2], layout: [u32; 2], sub: u32| {
+        let w = |p: [u32; 2]| p[0] as u64 | (p[1] as u64) << 32;
+        call!(l, 146, fn(u32, *const [u64; 2]), 1, &[1u64 | 1 << 32, [w([1, 1]), w(access), w(layout), t as u64, sub as u64, 0, 0, 0].as_ptr() as u64]);
+    };
+    let all = u32::MAX;
+
+    // (a) As the game's queues hand work across (X-721): the direct list's second part waits for a
+    //     cell the compute list writes, and nothing waits on the processor between the two
+    //     submissions. The move waits only for the batch that left the texture there (the direct
+    //     list's first part), not for the direct submission's end: no deadlock.
+    let c0 = crate::layouts::counts();
+    let cell = std::sync::atomic::AtomicU64::new(0);
+    tb(dl, [0, 8], [0, 2], all); // common -> target, on the direct queue
+    call!(dl, 74, fn(usize, u32, u64, u32), cell.as_ptr() as usize, 7, 1, 1);
+    tb(cl, [0x80, 0x10], [6, 3], all); // "shader resource" -> unordered, on the compute queue
+    call!(cl, 72, fn(usize, u64, u32, u32), cell.as_ptr() as usize, 1, 0x800, 0);
+    for (q, l) in [(dq, dl), (cq, cl)] {
+        assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
+        call!(q, 35, fn(u32, *const P, u64, u32), 1, [l].as_ptr(), 0, 0);
+    }
+    assert!(call!(cq, 16, fn(P, u64) -> HRESULT, f, 1).is_ok());
+    assert!(call!(dq, 16, fn(P, u64) -> HRESULT, f, 2).is_ok());
+    assert!(call!(f, 9, fn(u64, HANDLE) -> HRESULT, 2, event).is_ok());
+    assert_eq!(unsafe { WaitForSingleObject(event, 10_000) }, windows::Win32::Foundation::WAIT_OBJECT_0, "both queues came out (no deadlock)");
+    reopen(da, dl);
+    tb(dl, [0x10, 0], [3, 0], all);
+    run(dq, dl, 3);
+    let c1 = crate::layouts::counts();
+    let e1 = debug_errors();
+    println!("layouts across queues (a compute list expecting a layout only a direct one names): {} errors {:?}", e1 - errors_before, texts());
+    assert_eq!((c1[4] - c0[4], c1[5] - c0[5], c1[6] - c0[6]), (2, 1, 0), "both subresources moved in one move list on gfx's direct queue: {c0:?} -> {c1:?}");
+
+    // (b)
+    reopen(da, dl);
+    tb(dl, [0, 8], [0, 2], 0); // subresource 0 only: target
+    run(dq, dl, 4);
+    let a: ID3D12CommandAllocator = unsafe { dev12.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+    let l: ID3D12GraphicsCommandList7 = unsafe { dev12.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None) }.unwrap();
+    let q: ID3D12CommandQueue = unsafe { dev12.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }) }.unwrap();
+    let res = real_resource(t).unwrap();
+    let moved = crate::own_move(&l, &res, None, D3D12_BARRIER_LAYOUT_COPY_SOURCE, 0);
+    moved.back(&l);
+    unsafe { l.Close() }.unwrap();
+    unsafe { q.ExecuteCommandLists(&[Some(l.cast().unwrap())]) };
+    let pf: ID3D12Fence = unsafe { dev12.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { q.Signal(&pf, 1) }.unwrap();
+    unsafe { pf.SetEventOnCompletion(1, event) }.unwrap();
+    assert_eq!(unsafe { WaitForSingleObject(event, 10_000) }, windows::Win32::Foundation::WAIT_OBJECT_0);
+    let c2 = crate::layouts::counts();
+    reopen(da, dl);
+    tb(dl, [8, 0], [2, 0], 0);
+    run(dq, dl, 5);
+    let e2 = debug_errors();
+    println!("own moves (subresources in two layouts): {} errors {:?}", e2 - e1, texts());
+    assert_eq!(c2[7] - c1[7], 2, "both subresources moved, each from its own layout");
+    assert_eq!(texture_layout(t), Some(0), "back in the common layout");
+    // (c) Error 1350's class: a texture made in a legacy state other than COMMON (slot 27), moved
+    //     by the game's legacy transition (slot 26), then by its enhanced barrier (slot 146).
+    let lt = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &D3D12_RESOURCE_DESC { MipLevels: 1, ..td }, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    reopen(da, dl);
+    call!(dl, 26, fn(u32, *const [usize; 4]), 1, [transition(lt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)].as_ptr());
+    let w = |p: [u32; 2]| p[0] as u64 | (p[1] as u64) << 32;
+    call!(dl, 146, fn(u32, *const [u64; 2]), 1, &[1u64 | 1 << 32, [w([1, 1]), w([8, 0]), w([2, 0]), lt as u64, all as u64, 0, 0, 0].as_ptr() as u64]);
+    run(dq, dl, 6);
+    let e3 = debug_errors();
+    println!("legacy texture transitions with enhanced barriers (made in a legacy state): {} errors {:?}", e3 - e2, texts());
+    assert_eq!(texture_layout(lt), Some(0), "the legacy move and the enhanced one in the model");
+    assert_eq!(e3, errors_before, "no debug-layer errors: {:?}", texts());
 }
 
 // exe: X-411, X-413
