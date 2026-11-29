@@ -4507,6 +4507,21 @@ fn the_slot_truth_finds_a_game_slot_rewritten_behind_gfx() {
     view_at(b + 0x100, at(3));
     truth::submitted(0);
     assert_eq!(truth::LATER_OFF.get(), seen + 1, "written again before the submission");
+    // At the card: the latest call's entries (an indirect call's pass record keeps them), against
+    // the host slot's generation when a stall report reads them.
+    check(&[3]);
+    let kept = truth::at_call(0);
+    assert_eq!(kept.len(), 1, "the latest call's one watched entry");
+    let off = truth::AT_CARD_OFF.get();
+    truth::at_card("test", &kept);
+    assert_eq!(truth::AT_CARD_OFF.get(), off, "unchanged since the call");
+    view_at(b + 0x100, at(3));
+    truth::at_card("test", &kept);
+    assert_eq!(truth::AT_CARD_OFF.get(), off + 1, "written again after the call");
+    // Not judged: the view at record 0 was made with the switch off (no tag, no serial).
+    let untagged = truth::UNTAGGED.get();
+    assert_eq!(check(&[0])[0], 1);
+    assert_eq!(truth::UNTAGGED.get(), untagged + 1, "an entry made before the switch is counted as not judged");
     truth::TEST_ON.with(|t| t.set(false));
     engine::TEST_ENGINE.set(false);
 }

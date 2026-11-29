@@ -172,6 +172,7 @@ fn truth(st: &ListState, layout: &Layout) {
     if !crate::views::truth::on() {
         return;
     }
+    crate::views::truth::call_begins(st.list as usize);
     for b in layout.binds.iter().filter(|b| crate::views::truth::watched(&b.key)) {
         for e in &b.expects {
             let Entry::Table(i) = e.entry else { continue };
