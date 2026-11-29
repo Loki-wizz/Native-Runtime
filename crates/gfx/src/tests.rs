@@ -388,6 +388,43 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert!(!pending::kept(ring + 6 * 32) && pending::kept(table + 15 * 32), "the slot made again is done; the other still waits");
     call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), std::ptr::null_mut(), &srv, table + 15 * 32);
     assert!(!pending::kept(table + 15 * 32), "a view made at the slot replaces it");
+    // w-r3n: the view made over the texture is noted by its address; a copy is noted with it. The
+    // texture there replaced (stream drops it, the home goes): both are kept, made again null at
+    // the next check (never left naming the old texture), and over the new one once it is there.
+    assert!(pending::noted(ring + 6 * 32), "made over the texture at its address: noted");
+    call!(dev, 24, fn(u32, usize, usize, u32), 1, table + 16 * 32, ring + 6 * 32, 0);
+    assert!(pending::noted(table + 16 * 32), "a copy of it: noted too");
+    let replaced0 = pending::REPLACED.get();
+    mem::clear_home(tex_va, 0x10000);
+    assert_eq!(pending::REPLACED.get(), replaced0 + 2, "the home at the address changed: both views");
+    assert!(pending::kept(ring + 6 * 32) && pending::kept(table + 16 * 32) && !pending::noted(ring + 6 * 32));
+    let (null1, remade1) = (NULL_TEXTURE_VIEWS.get(), pending::REMADE.get());
+    assert!(remake_pending(table + 16 * 32, now + 2), "no texture there now: made again, null");
+    assert_eq!((NULL_TEXTURE_VIEWS.get(), pending::REMADE.get()), (null1 + 1, remade1 + 1));
+    assert!(pending::kept(table + 16 * 32), "null: kept for the texture to come");
+    let real4b = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &t4, D3D12_RESOURCE_STATE_COMMON);
+    mem::set_home(tex_va, 0x10000, &real_resource(real4b).unwrap(), 0);
+    assert!(remake_pending(table + 16 * 32, now + 3) && remake_pending(ring + 6 * 32, now + 3), "the new texture there: both made over it");
+    assert_eq!(NULL_TEXTURE_VIEWS.get(), null1 + 1, "over the new texture, not null");
+    assert!(pending::noted(table + 16 * 32) && pending::noted(ring + 6 * 32) && !pending::kept(ring + 6 * 32));
+    // Lane I1 (r3j section 3): replaced by a texture of another format family, the old view's
+    // format (R8G8B8A8_UNORM_SRGB, 32 bits) outside the new texture's cast class (R16_FLOAT, 16
+    // bits): made null and kept, not made with the stale format (an invalid view on the PC).
+    let e_family = debug_errors();
+    mem::clear_home(tex_va, 0x10000);
+    let t4f = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16_FLOAT, Flags: D3D12_RESOURCE_FLAG_NONE, ..t4 };
+    let real4f = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &t4f, D3D12_RESOURCE_STATE_COMMON);
+    let fmt = |o: P| unsafe { real_resource(o).unwrap().GetDesc() }.Format.0;
+    assert!(viewcache::in_class(real_of(real4b), t4.Format, true), "the same family: in class ({} over {})", t4.Format.0, fmt(real4b));
+    assert!(!viewcache::in_class(real_of(real4f), t4.Format, true), "another family: out of class ({} over {})", t4.Format.0, fmt(real4f));
+    mem::set_home(tex_va, 0x10000, &real_resource(real4f).unwrap(), 0);
+    let (null2, outside2) = (pending::MADE_NULL.get(), REMADE_OUTSIDE.get());
+    assert!(remake_pending(table + 16 * 32, now + 4), "made again");
+    assert_eq!((pending::MADE_NULL.get(), REMADE_OUTSIDE.get()), (null2 + 1, outside2 + 1), "outside the new texture's class: null, kept");
+    assert!(pending::kept(table + 16 * 32) && !pending::noted(table + 16 * 32), "kept for a texture it fits");
+    if debug_layer_on() {
+        assert_eq!(debug_errors(), e_family, "no debug-layer error from the view made again over another format family");
+    }
     mem::clear_home(tex_va, 0x10000);
     // Slot 61 (X-350..X-352): the console's sampler description, as the WARP run's first one:
     // linear everywhere, wrap, LOD 0..12, anisotropy 1, no comparison.
@@ -3198,7 +3235,50 @@ fn states_on_homes(k: StatesKit) {
     let e6 = debug_errors();
     println!("states 6 (the game's barrier on a home a legacy move left explicit; another window's from no access after the home was used, across lists): {} errors {:?}", e6 - e5, texts());
     mem::clear_home(home_va, 1);
-    assert_eq!((e1 - e0, e2 - e1, e3 - e2, e4 - e3, e5 - e4, e6 - e5), (0, 0, 0, 0, 0, 0), "debug-layer errors in the state cases: {:?}", texts());
+
+    // 7. w-r3n, row G: a buffer over two pages that are one home (the area's record once its pages
+    //    are one run, site mem_area_pages): the game's object over it is one part, and an indirect
+    //    call through that object reads the record a compute pass wrote through the address past
+    //    the first page (where a home cut at the page ended: the old cut).
+    let len2 = 2usize << 16;
+    let mem2 = unsafe { windows::Win32::System::Memory::VirtualAlloc(None, len2, windows::Win32::System::Memory::MEM_RESERVE | windows::Win32::System::Memory::MEM_COMMIT, windows::Win32::System::Memory::PAGE_READWRITE) };
+    let heap2: ID3D12Heap = unsafe { dev12.cast::<ID3D12Device3>().unwrap().OpenExistingHeapFromAddress(mem2) }.expect("two pages opened as a heap");
+    let home2: ID3D12Resource = {
+        let d = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | uav, ..buf(len2 as u64, uav) };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev12.CreatePlacedResource(&heap2, 0, &d, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let home2_va = 0x5310_0000_0000usize;
+    mem::set_home(home2_va, len2, &home2, 0);
+    let record = {
+        let d = buf(len2 as u64, uav);
+        let d1 = D3D12_RESOURCE_DESC1 { Dimension: d.Dimension, Width: d.Width, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: d.SampleDesc, Layout: d.Layout, Flags: d.Flags, ..Default::default() };
+        let mut o: P = std::ptr::null_mut();
+        assert!(call!(dev, 133, fn(u64, *const D3D12_RESOURCE_DESC1, i32, *const c_void, *const GUID, *mut P) -> HRESULT, home2_va as u64, &d1, -1, std::ptr::null(), &NO_IID, &mut o).is_ok());
+        assert_eq!(real_of(o), home2.as_raw(), "the record over both pages: the home's one buffer");
+        assert_eq!(pre(o).parts.get().map_or(1, |p| p.len()), 1, "one part, not one per page");
+        o
+    };
+    let at = 0x10010u64;
+    open();
+    call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)].as_ptr());
+    compute_binds(0);
+    // The compute pass: dst.Store(t * 4, 1 + t) at the record's byte 0x10010, through the address:
+    // the dispatch record (1, 2, 3).
+    call!(list, 45, fn(u32, u64), 2, home2_va as u64 + at);
+    set(0, 1);
+    call!(list, 14, fn(u32, u32, u32), 1, 1, 1);
+    compute_binds(0);
+    set(40, 3000);
+    call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, record, at, std::ptr::null_mut(), 0);
+    out_back(list);
+    run(&[list], 26);
+    assert_eq!(read(rb_out, 44)[40..44], [3000, 3001, 3002, 3003], "dispatched from the record the compute pass wrote past the first page");
+    let e7 = debug_errors();
+    println!("states 7 (a compute write past the first page, read by an indirect call through the object): {} errors {:?}", e7 - e6, texts());
+    mem::clear_home(home2_va, 1);
+    assert_eq!((e1 - e0, e2 - e1, e3 - e2, e4 - e3, e5 - e4, e6 - e5, e7 - e6), (0, 0, 0, 0, 0, 0, 0), "debug-layer errors in the state cases: {:?}", texts());
 }
 
 /// Run 16's screen-door draws drawn solid (139, every one with a fade form made later) and the

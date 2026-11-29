@@ -3411,7 +3411,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
         return title_structure_view(dev, game, if va != 0 { va } else { addr }, h);
     }
     zero_watch(game, addr, r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
-    let at = home_at(&r, addr, mem::Access::Read);
+    let at = outside_class_at_remake(home_at(&r, addr, mem::Access::Read), v.Format, true);
     // A texture not there yet: the null view made below is kept, to be made again once one is
     // (pending.rs). Address 0 is no texture on the console either.
     if matches!(at, AtHome::NoTexture) && addr != 0 && r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -3450,7 +3450,8 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
                 }
                 _ => v,
             };
-            viewcache::srv(dev, t.as_raw(), Some(&v), h)
+            viewcache::srv(dev, t.as_raw(), Some(&v), h);
+            pending::made_over(game, r, unsafe { std::ptr::read_unaligned(view as *const [u64; 6]) }, false);
         }
         _ => viewcache::srv(dev, std::ptr::null_mut(), Some(&null_srv(&v)), h),
     }
@@ -3494,7 +3495,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
     views::set_facts(game, uav_facts(Some(r), Some(&v)));
     views::set_owner(game, OWNER_AT | unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) } as usize, v.ViewDimension.0 as u32);
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
-    let at = home_at(&r, addr, mem::Access::Write);
+    let at = outside_class_at_remake(home_at(&r, addr, mem::Access::Write), v.Format, false);
     if matches!(at, AtHome::NoTexture) && addr != 0 && r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
         pending::keep(game, r, unsafe { std::ptr::read_unaligned(view as *const [u64; 6]) }, true);
     }
@@ -3524,10 +3525,13 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             set_view_remainder(game, rem);
             viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&raw_uav(first, n)), h)
         }
-        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, true, addr) => match uav_on_dropped(t.as_raw(), Some(&v)) {
-            Some((r, v)) => viewcache::uav(dev, r.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()), std::ptr::null_mut(), Some(&v), h),
-            None => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
-        },
+        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, true, addr) => {
+            match uav_on_dropped(t.as_raw(), Some(&v)) {
+                Some((r, v)) => viewcache::uav(dev, r.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()), std::ptr::null_mut(), Some(&v), h),
+                None => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
+            }
+            pending::made_over(game, r, unsafe { std::ptr::read_unaligned(view as *const [u64; 6]) }, true);
+        }
         _ => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null_uav(&v)), h),
     }
 }
@@ -3536,14 +3540,39 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
 /// A texture view kept at game handle `game` (pending.rs), made again at its slot once a texture's
 /// home starts at its address; checked once a present (`now`). Called where every draw's table
 /// entries pass (engine.rs `fill_holes`).
+thread_local! {
+    /// A kept view is being made again (`remake_pending`).
+    static REMAKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+static REMADE_OUTSIDE: host::Counter = host::Counter::new("gfx: views made again over a texture whose format family is not the view's (made null and kept: the PC refuses the view)");
+
+/// A view made again (`remake_pending`) over a texture whose cast class does not hold the view's
+/// format: as no texture there (a null view, kept). Stream makes a texture anew at an address
+/// for another format family, so the old view's format is outside the new one's class as a rule
+/// (lane I1, r3j section 3). A first making keeps today's path (counted in the view cache).
+fn outside_class_at_remake(at: AtHome, f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, srv: bool) -> AtHome {
+    match at {
+        AtHome::Texture(t) if REMAKING.get() && !viewcache::in_class(t.as_raw(), f, srv) => {
+            if REMADE_OUTSIDE.hit() <= 16 {
+                host::log!("gfx: a {} view in format {} made again over a texture in format {}: null, kept", if srv { "shader-resource" } else { "unordered-access" }, f.0, unsafe { t.GetDesc() }.Format.0);
+            }
+            AtHome::NoTexture
+        }
+        at => at,
+    }
+}
+
 pub(crate) fn remake_pending(game: usize, now: u64) -> bool {
     let Some(p) = pending::due(game, now) else { return false };
     let access = if p.uav { mem::Access::Write } else { mem::Access::Read };
     let there = mem::home_for(p.addr(), access).is_some_and(|h| h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == p.res.Dimension);
     let dev = DEVICE.load(Acquire);
-    if !there || dev.is_null() {
+    // A view over a texture replaced at its address is made again whatever lies there now: over
+    // the new texture, or null (and kept) until one is there, never left naming the old one.
+    if !(there || p.replaced) || dev.is_null() {
         return false;
     }
+    REMAKING.set(true);
     let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: game };
     unsafe {
         if p.uav {
@@ -3552,6 +3581,7 @@ pub(crate) fn remake_pending(game: usize, now: u64) -> bool {
             dev_view_at(dev as *mut c_void, &p.res, p.view.as_ptr() as *const D3D12_SHADER_RESOURCE_VIEW_DESC, h);
         }
     }
+    REMAKING.set(false);
     pending::REMADE.hit();
     true
 }
