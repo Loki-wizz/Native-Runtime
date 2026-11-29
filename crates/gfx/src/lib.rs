@@ -5773,6 +5773,7 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
         if cbwatch::on() {
             cbwatch::dispatch(real_of(pre(this).pipeline.load(Relaxed)) as usize, &pre(this).ceng.lock().unwrap());
         }
+        crate::watch::dispatching(x, y, z); // lane I2 (diag)
         let mut base = 0;
         loop {
             let n = (x - base).min(65535);
