@@ -350,18 +350,24 @@ fn read_into(dev: &ID3D12Device, res: &ID3D12Resource, game: &D3D12_RESOURCE_DES
 }
 
 /// The texture moved into `to` for a copy of stream's own: through gfx's layout model when it is
-/// on, else (off, as before it) all of it from `at_layout`; `Back::back` returns it.
+/// on, else (off) all of it from `at_layout`, the layout the lists submitted so far left it in;
+/// `Back::back` returns it. Either way under the order lock gfx's submissions take, so no list
+/// moving it is submitted between that layout and this copy's ExecuteCommandLists.
 unsafe fn own_or_old(list: &ID3D12GraphicsCommandList7, res: &ID3D12Resource, to: D3D12_BARRIER_LAYOUT, at_layout: u32) -> (Option<std::sync::MutexGuard<'static, ()>>, Back) {
     if gfx::layouts_on() {
         let order = gfx::layout_order();
         return (Some(order), Back::Own(gfx::own_move(list, res, None, to, at_layout)));
     }
+    // ponytail: gfx read `at_layout` just before this lock; a list moving the texture submitted
+    // on another thread in between (the game's own lock of it in flight) is not seen. Read it
+    // under the lock (a gfx lookup by real resource) if a run counts a 1334 on a read-back list.
+    let order = gfx::layout_order();
     let from = D3D12_BARRIER_LAYOUT(at_layout as i32);
     if from == to {
-        return (None, Back::None);
+        return (Some(order), Back::None);
     }
     unsafe { barrier(list, res, from, to) };
-    (None, Back::Old(res.clone(), to, from))
+    (Some(order), Back::Old(res.clone(), to, from))
 }
 
 enum Back {

@@ -801,6 +801,10 @@ struct Pre {
     /// Lists: the layout this recording's own last texture barrier on subresource 0 left each game
     /// texture in (the contract's layout check: exact at the draw, whatever other lists did).
     own_layouts: Mutex<Vec<(usize, u32)>>,
+    /// Lists, with the layout model off: the layout this recording's own last whole-texture
+    /// barrier left each game texture in, given to the texture's `layout` at the list's submission
+    /// (the layer's order), never at its recording.
+    whole_layouts: Mutex<Vec<(usize, u32)>>,
     /// Lists (diag): the game handle of each graphics root table bound (roots 0..8).
     tables: [AtomicU64; 8],
     /// Pipelines (diag): draws whose bound views were logged (the first three).
@@ -2240,7 +2244,7 @@ fn uav_on_dropped(real: *mut c_void, desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_D
     if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 {
         return None;
     }
-    if let Some(t) = twin::of(real as usize) {
+    if let Some(t) = twin::need(real as usize) {
         twin::VIEWS.hit();
         let mut v = desc.copied().unwrap_or(D3D12_UNORDERED_ACCESS_VIEW_DESC {
             ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
@@ -4677,7 +4681,8 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     let layout = if cpu_fed { D3D12_BARRIER_LAYOUT_COMMON } else { layout };
     // A depth texture the console also lets shaders write (its unordered flag went in `pc_desc1`):
     // a colour twin the shaders write (twin.rs).
-    let twin = twin::wanted(unsafe { (*desc).Flags.0 }, &d).then(|| twin::make(&dev, &d)).flatten();
+    // Made at its first need (twin.rs `need`); wanted now.
+    let twin = twin::wanted(unsafe { (*desc).Flags.0 }, &d).then_some(d);
     if twin.is_some() && first(&TWIN_LINES, 400) {
         host::log!("gfx: a depth twin for {va:#x}: {}x{}x{} format {} ({} levels), game layout {}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.MipLevels, layout.0);
     }
@@ -4806,8 +4811,8 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
         let k = HEAP_WIDE.hit();
         host::log!("gfx: heap-wide buffer {k} at {va:#x}, {} MiB", d.Width >> 20);
     }
-    if let Some(t) = twin {
-        twin::add(real as usize, t);
+    if let Some(d) = twin {
+        twin::want(real as usize, &d);
     }
     let o = wrap(Kind::Resource, unsafe { ID3D12Resource::from_raw(real) });
     pre(o as *mut c_void).at.store(va, Relaxed);
@@ -4992,7 +4997,17 @@ fn submit(this: usize, game: &[usize]) {
         if !run && first(&EXECUTED_NOT, 8) {
             host::log!("gfx: a submission's lists left out (VICTORY_SUBMITS_UPTO={upto})");
         }
+        // With the layout model off, the layouts these lists' whole-texture barriers left reach
+        // their textures here, under the order lock stream's read-backs take: a read-back's
+        // before is then the layout the lists submitted ahead of it left, never one a list
+        // recorded and not yet submitted set (run 19's RT/SR pair). With the model on, sched::run
+        // takes the lock and the model keeps the layouts.
+        let off = (!layouts::on()).then(layouts::layout_order);
         sched::run(this, &parts, bracket.map(|b| b.0), bracket.map(|b| b.1), run);
+        if off.is_some() {
+            submitted_layouts(game);
+        }
+        drop(off);
         let value = q.signalled.load(Relaxed) + 1;
         if let Some(st) = stamps.as_mut() {
             st.submitted(value, format!("queue {this:p}, {} lists {:x?}", game.len(), game.iter().map(|&l| object_name(real_of(l))).take(40).collect::<Vec<_>>()), game.iter().map(|&l| l as usize).collect());
@@ -5371,6 +5386,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     p.ceng.lock().unwrap().reset();
     trace::note(this, trace::What::Reset, 0, 0, 0);
     pre(this).own_layouts.lock().unwrap().clear();
+    pre(this).whole_layouts.lock().unwrap().clear();
     p.marked.store(0, Relaxed);
     p.rt_dirty.store(true, Relaxed);
     p.variant.store(std::ptr::null_mut(), Relaxed);
@@ -6271,8 +6287,9 @@ static QUAD_MASKS: host::Counter = host::Counter::new("gfx: per-quad sample mask
 
 // exe: X-528
 /// List slot 75: the console's SetPixelShaderDepthForceZOrderX(BOOL), from bit 46 of the pixel
-/// program object's flags. 0 (the default order) needs nothing; 1 forces the late-Z order, which
-/// Direct3D 12 does not offer per draw: a named stop until seen.
+/// program object's flags. 0 (the default order) needs nothing; 1 makes the depth unit take the
+/// bound pixel program's own Z order. Direct3D 12 has no per-draw order: nothing to do for a
+/// program with no view writes, else counted and named (the default order kept).
 unsafe extern "system" fn list_slot75(this: *mut c_void, flag: u32) {
     SLOT75.hit();
     if flag & 0xff != 0 {
@@ -6280,6 +6297,15 @@ unsafe extern "system" fn list_slot75(this: *mut c_void, flag: u32) {
         // the depth unit takes the pixel program's own Z order. Named with the pipeline bound now
         // (the game sends it when the bound pixel program's flag changes, X-528).
         let p = pre(this).pipeline.load(Relaxed);
+        // The order decides only when a pixel program's side effects run against the depth
+        // test: depth, stencil and targets come out the same early or late. A bound pixel
+        // program that writes no view has none (run 19: all 32 logged calls are one impostor
+        // program, RE_Z with a conservative depth export, no view stores).
+        let ps_writes = (!p.is_null()).then(|| pre(p).engine.get()).flatten().map(|(_, l)| l.binds.iter().any(|b| b.stage == "Ps" && b.writes_views));
+        if ps_writes == Some(false) {
+            ZORDER_NO_RESULT.hit();
+            return;
+        }
         // (go_on is true only at its first: the count and the lines are this counter's.)
         let _ = host::go_on("gfx: a pixel program forcing its Z order (list slot 75 = 1; the default order kept)");
         if FORCED_Z.hit() <= 32 {
@@ -6287,6 +6313,7 @@ unsafe extern "system" fn list_slot75(this: *mut c_void, flag: u32) {
         }
     }
 }
+static ZORDER_NO_RESULT: host::Counter = host::Counter::new("gfx: list slot 75 calls with 1 whose bound pixel program writes no views: the forced Z order changes no result (nothing to do)");
 static FORCED_Z: host::Counter = host::Counter::new("gfx: list slot 75 calls with 1 (the first 32 logged with their pipeline)");
 // exe: X-529
 /// List slot 101: (2, 1) before and (2, 0) after a batch of three or more clears: the console's
@@ -6700,6 +6727,19 @@ fn layout31() -> u32 {
     })
 }
 
+/// The model off: each submitted game list's whole-texture layouts given to its textures, in the
+/// submission's order. An undefined layout after (u32::MAX) is recorded as not known (0): gate4z
+/// panicked on it.
+fn submitted_layouts(game: &[*mut c_void]) {
+    for &l in game {
+        for &(o, after) in pre(l).whole_layouts.lock().unwrap().iter() {
+            if kind_of(o as *mut c_void) == Some(Kind::Resource) {
+                pre(o as *mut c_void).layout.store(after.wrapping_add(1), Relaxed);
+            }
+        }
+    }
+}
+
 /// The layout texture `o` is in after the lists submitted so far, its subresource 0 (`layouts`),
 /// else the one it was made in (None: not known, or undefined).
 pub(crate) fn texture_layout(o: *mut c_void) -> Option<u32> {
@@ -6845,7 +6885,13 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 // names depth-write on that side (sync all, access and layout depth-stencil write).
                 // ponytail: the shader writes the console makes there do not reach the texture; the
                 // PC form is a twin colour texture copied into the depth one (lane C).
-                let twinned = [before, after].iter().any(|&l| l == 2 || l == 3).then(|| twin::of(real_of(o) as usize)).flatten();
+                // Into those layouts (or between them) the twin is made if it is not yet; out of
+                // them, a twin never made carries nothing (twin.rs `leave_unneeded`).
+                let into = [2, 3].contains(&after);
+                let twinned = [before, after].iter().any(|&l| l == 2 || l == 3).then(|| if into { twin::need(real_of(o) as usize) } else { twin::of(real_of(o) as usize) }).flatten();
+                if twinned.is_none() && twin::ANY.load(Relaxed) {
+                    twin::leave_unneeded(real_of(o) as usize, &mut e, &mut before, after);
+                }
                 if let Some(t) = twinned {
                     let sub = [e[4], e[5], e[6]];
                     if let Some(op) = twin::rewrite(&mut e, &t, &mut before, &mut after) {
@@ -6896,8 +6942,9 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 }
                 // Subresources word 4: IndexOrFirstMipLevel u32::MAX with no count is the whole texture.
                 if !layouts::on() && e[4] as u32 == u32::MAX && kind_of(o) == Some(Kind::Resource) {
-                    // An undefined layout after (u32::MAX) is recorded as not known (0): gate4z panicked here.
-                    pre(o).layout.store(after.wrapping_add(1), Relaxed);
+                    let mut whole = pre(this).whole_layouts.lock().unwrap();
+                    whole.retain(|t| t.0 != o as usize);
+                    whole.push((o as usize, after));
                 }
                 if gb == 31 || ga == 31 {
                     layout31_log(o, &e, gb, ga);

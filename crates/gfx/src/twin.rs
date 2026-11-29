@@ -6,6 +6,12 @@
 //! barrier. Out of them: twin -> depth, before it. While the game holds it there, the depth
 //! texture rests in the common layout and the twin is the live one; the twin rests in the
 //! unordered layout except around its copies.
+//!
+//! A twin is made at its texture's first need, not at the texture's creation: the first
+//! unordered-access view on it, or the first barrier into the unordered or target layout. Run 19
+//! made 315 at creation (322 MB) for 316 unordered views. The console holds no second copy: its
+//! depth texture takes the shader writes itself. A barrier out of those layouts on a texture
+//! whose twin was never needed carries nothing (no shader wrote it).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -15,6 +21,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// Real depth texture -> its twin.
 static TWINS: Mutex<Option<HashMap<usize, Arc<Twin>>>> = Mutex::new(None);
+/// Real depth textures that get a twin at their first need: their PC description.
+static WANTED: Mutex<Option<HashMap<usize, D3D12_RESOURCE_DESC1>>> = Mutex::new(None);
+static NOT_NEEDED: host::Counter = host::Counter::new("gfx: barriers out of the unordered or target layout on a depth texture whose twin was never needed (no copy: no shader wrote it)");
 
 pub(crate) static MADE: host::Counter = host::Counter::new("gfx: depth textures the console lets shaders write, given a colour twin the shaders write");
 /// ponytail: the twin takes no target views (none seen, lane H); a target view on a twinned
@@ -130,12 +139,52 @@ pub(crate) fn add(depth: usize, twin: Twin) {
     TWINS.lock().unwrap().get_or_insert_with(HashMap::new).insert(depth, Arc::new(twin));
 }
 
+/// Real depth texture `depth` (PC description `d`) gets its twin at its first need (`need`).
+pub(crate) fn want(depth: usize, d: &D3D12_RESOURCE_DESC1) {
+    ANY.store(true, std::sync::atomic::Ordering::Relaxed);
+    WANTED.lock().unwrap().get_or_insert_with(HashMap::new).insert(depth, *d);
+}
+
+/// The twin of `depth`, made now if it is wanted and not made yet (None: it gets none, or
+/// Direct3D 12 refused it, logged by `make`).
+pub(crate) fn need(depth: usize) -> Option<Arc<Twin>> {
+    let mut g = TWINS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    if let Some(t) = m.get(&depth) {
+        return Some(t.clone());
+    }
+    let d = WANTED.lock().unwrap().as_mut()?.remove(&depth)?;
+    let dev: ID3D12Device10 = crate::device()?.cast().ok()?;
+    let t = Arc::new(make(&dev, &d)?);
+    m.insert(depth, t.clone());
+    Some(t)
+}
+
+/// A barrier out of the unordered or target layout on `depth` whose twin was never made: the
+/// depth texture rests in the common layout there (as with a twin), and nothing was written to
+/// carry. The entry's before side is made the common layout with no access (true), as `rewrite`
+/// would make it without its copy.
+pub(crate) fn leave_unneeded(depth: usize, e: &mut [u64], before: &mut u32, after: u32) -> bool {
+    if !IN.contains(before) || IN.contains(&after) || !WANTED.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&depth)) {
+        return false;
+    }
+    NOT_NEEDED.hit();
+    e[7] = 0;
+    set(&mut e[0], 0, D3D12_BARRIER_SYNC_NONE.0);
+    set(&mut e[1], 0, D3D12_BARRIER_ACCESS_NO_ACCESS.0);
+    *before = D3D12_BARRIER_LAYOUT_COMMON.0 as u32;
+    true
+}
+
 pub(crate) fn of(depth: usize) -> Option<Arc<Twin>> {
     TWINS.lock().unwrap().as_ref()?.get(&depth).cloned()
 }
 
 /// At the depth texture's release: the twin, to be held until the card is past.
 pub(crate) fn remove(depth: usize) -> Option<Arc<Twin>> {
+    if let Some(m) = WANTED.lock().unwrap().as_mut() {
+        m.remove(&depth);
+    }
     TWINS.lock().unwrap().as_mut()?.remove(&depth)
 }
 
