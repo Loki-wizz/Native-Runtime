@@ -25,6 +25,7 @@ static FREED_UNUSED: host::Counter = host::Counter::new("gfx: host ring chunks g
 pub(super) static RETIRED: host::Counter = host::Counter::new("gfx: game ring chunk retirements seen (gfx_chunk_retired)");
 static RETAKEN: host::Counter = host::Counter::new("gfx: retired game ring chunks taken again by the game before their token was seen complete (they keep their host chunk)");
 static WAITED: host::Counter = host::Counter::new("gfx: host ring chunk takes that waited for a retired chunk's token (no host chunk free)");
+static STRAYS: host::Counter = host::Counter::new("gfx: host ring chunks given to a game chunk the game has not taken again since its host chunk came back (a look-up of a dead chunk: given back at the next sweep)");
 pub(super) static LOST_BOUND: host::Counter = host::Counter::new("gfx: tables bound in a game ring chunk whose host chunk was given back since its views were written (they read another chunk's views)");
 
 /// What the game's records and fences say (the game's memory and its fences in a run; a model in
@@ -57,6 +58,9 @@ pub(crate) struct Chunks {
     live: AtomicUsize,
     peak: AtomicUsize,
     take: Mutex<Vec<Pending>>,
+    /// Per game chunk: the record, takes and token it was last given back at (a give with the
+    /// takes unchanged is a stray: the game has not taken the chunk again).
+    back: Mutex<std::collections::HashMap<usize, (usize, u32, u64)>>,
 }
 
 impl Chunks {
@@ -68,6 +72,7 @@ impl Chunks {
             live: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             take: Mutex::new(Vec::new()),
+            back: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -109,7 +114,7 @@ impl Chunks {
             }
             // Every host chunk holds a live game chunk, or one retired with a token not yet
             // handed to a queue: more live than fit (the game takes at most 106 at once, X-249).
-            host::log!("gfx: no host ring chunk for game chunk {g}: {} of {} host chunks live, {} retired not complete ({} coming)", self.live.load(Relaxed), self.owner.len(), pending.len(), pending.iter().filter(|p| t.coming(p.token)).count());
+            host::log!("gfx: no host ring chunk for game chunk {g}: {} of {} host chunks live, {} retired not complete ({} coming), {} strays given so far", self.live.load(Relaxed), self.owner.len(), pending.len(), pending.iter().filter(|p| t.coming(p.token)).count(), STRAYS.get());
             host::stop!("gfx: more live game ring chunks than host ring chunks (counts in the log line before)");
         };
         GIVEN.hit();
@@ -120,6 +125,14 @@ impl Chunks {
         }
         given(g, h);
         self.of_game[g].store(h as u32 + 1, Release);
+        // A give to a chunk the game has not taken again since its host chunk came back: a look-up
+        // of a dead chunk. It goes back at the next sweep (its old token has completed).
+        if let Some(&(rec, takes, token)) = self.back.lock().unwrap_or_else(|e| e.into_inner()).get(&g) {
+            if t.takes(rec) == Some(takes) {
+                STRAYS.hit();
+                pending.push(Pending { g, rec, takes, token });
+            }
+        }
         h
     }
 
@@ -157,6 +170,7 @@ impl Chunks {
         self.lost[p.g].store(true, Relaxed);
         self.owner[h as usize].store(0, Release);
         self.live.fetch_sub(1, Relaxed);
+        self.back.lock().unwrap_or_else(|e| e.into_inner()).insert(p.g, (p.rec, p.takes, p.token));
         true
     }
 
@@ -263,6 +277,23 @@ mod tests {
         assert!(c.lost(1));
         c.written(1);
         assert!(!c.lost(1), "written again: its views are its own");
+    }
+
+    /// A look-up of a chunk the game has not taken again since its host chunk came back gives one
+    /// (a stray); the next sweep takes it back. Taken again by the game, it is the game's.
+    #[test]
+    fn a_stray_give_goes_back_at_the_next_sweep() {
+        let (c, m) = (Chunks::new(8, 2), Model::default());
+        c.host_of(0, &m, &|_, _| {});
+        c.retired(&[(0, 100, 1, u64::MAX)], &m);
+        assert_eq!(c.mapped(0), None);
+        c.host_of(0, &m, &|_, _| {});
+        c.retired(&[], &m);
+        assert_eq!(c.mapped(0), None, "a stray: back at the sweep");
+        m.takes.borrow_mut().insert(100, 2);
+        let h = c.host_of(0, &m, &|_, _| {});
+        c.retired(&[], &m);
+        assert_eq!(c.mapped(0), Some(h), "taken again by the game: kept");
     }
 
     /// A record the game takes again before its token was seen complete keeps its host chunk.
