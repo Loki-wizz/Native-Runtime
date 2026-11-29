@@ -622,24 +622,32 @@ pub(crate) fn record_lines(off: u64) -> Vec<String> {
     for (id, b) in s.block_info.iter().enumerate().filter(|(_, b)| off >= b.base && off < b.base + b.len) {
         let at = ((off - b.base) / 4) as usize;
         let k = (8usize).min(((b.len - (off - b.base)) / 4) as usize);
-        let (mut lines, mut prev, mut copies, mut stopped) = (Vec::new(), None::<Vec<u32>>, 0u64, false);
+        // A copy runs on its own queue after that queue's lists; another queue's work running on
+        // the card at the same time may be the writer. So each change line names the copy that
+        // first saw it, and the submissions whose copies the card had not made (any queue: a list
+        // still running, the stalled one too) are named together, every one, not only the first.
+        let (mut lines, mut prev, mut copies, mut pending) = (Vec::new(), None::<Vec<u32>>, 0u64, Vec::<String>::new());
+        let flush = |lines: &mut Vec<String>, pending: &mut Vec<String>| {
+            if !pending.is_empty() {
+                lines.push(format!("not copied yet by the card after {} submission(s): {}", pending.len(), pending.join("; ")));
+                pending.clear();
+            }
+        };
         for sn in s.snaps.iter().filter(|x| x.range == MAX_RANGES + id) {
             match words(s, sn, b.len) {
-                None if !stopped => {
-                    stopped = true;
-                    lines.push(format!("not copied yet by the card after queue {}'s submission up to value {} (lists {}) at present {}", sn.name, sn.value, sn.note, sn.present));
-                }
-                None => {}
+                None => pending.push(format!("queue {}'s up to value {} (lists {}) at present {}", sn.name, sn.value, sn.note, sn.present)),
                 Some(w) => {
                     copies += 1;
                     let r = w[at..at + k].to_vec();
                     if prev.as_ref() != Some(&r) {
-                        lines.push(format!("after queue {}'s submission up to value {} (lists {}) at present {}: {:x?}", sn.name, sn.value, sn.note, sn.present, r));
+                        flush(&mut lines, &mut pending);
+                        lines.push(format!("first seen changed by the copy after queue {}'s submission up to value {} (lists {}) at present {} (the writer: this submission or any queue's work on the card before this copy): {:x?}", sn.name, sn.value, sn.note, sn.present, r));
                     }
                     prev = Some(r);
                 }
             }
         }
+        flush(&mut lines, &mut pending);
         out.push(format!("gfx: watch records: the record at +{off:#x} of {:p} (block +{:#x}): {copies} copies after submissions in the ring, {} lines where its words changed{}", b.res.as_raw(), b.base, lines.len(), if lines.len() > RECORD_LINES { format!(" (the last {RECORD_LINES} shown)") } else { String::new() }));
         let skip = lines.len().saturating_sub(RECORD_LINES);
         out.extend(lines.into_iter().skip(skip).map(|l| format!("gfx: watch records: +{off:#x}: {l}")));
@@ -829,6 +837,18 @@ pub(crate) mod tests {
         }
         executed(&qd, 3, &[real.as_raw()]);
         crate::passes::tests::wait(&qd, &fd, 1);
+        // Two submissions on two more compute queues held at a wait the card cannot pass (the
+        // stalled list's form): their copies are never made, and both are named, not only the first.
+        let (q1, q2) = (queue(D3D12_COMMAND_LIST_TYPE_COMPUTE), queue(D3D12_COMMAND_LIST_TYPE_COMPUTE));
+        // (A gate each, opened one at a time after: two queues' copies reading the home at once
+        // are error 1047.)
+        let (g1, g2): (ID3D12Fence, ID3D12Fence) = unsafe { (dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap(), dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap()) };
+        unsafe {
+            q1.Wait(&g1, 1).unwrap();
+            q2.Wait(&g2, 1).unwrap();
+        }
+        executed(&q1, 21, &[]);
+        executed(&q2, 22, &[]);
         // The processor writes the float into the record's x, then the compute queue's copy, then
         // the direct queue's (no change).
         unsafe { std::ptr::write_volatile((mem_at + 0x100) as *mut u32, 0x3E70_2000) };
@@ -839,7 +859,14 @@ pub(crate) mod tests {
         let l = record_lines(0x100);
         let none = record_lines(0x400);
         TEST_RECORDS.store(0, Relaxed);
-        assert!(l[0].contains("3 copies after submissions") && l[0].contains("2 lines where its words changed"), "{l:#?}");
+        let (f1, f2): (ID3D12Fence, ID3D12Fence) = unsafe { (dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap(), dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap()) };
+        unsafe { g1.Signal(1) }.unwrap();
+        crate::passes::tests::wait(&q1, &f1, 1);
+        unsafe { g2.Signal(1) }.unwrap();
+        crate::passes::tests::wait(&q2, &f2, 1);
+        assert!(l[0].contains("3 copies after submissions") && l[0].contains("3 lines"), "{l:#?}");
+        assert!(l.iter().any(|x| x.contains("not copied yet by the card after 2 submission(s)") && x.contains("up to value 21") && x.contains("up to value 22")), "every uncopied submission named: {l:#?}");
+        assert!(l.iter().any(|x| x.contains("first seen changed by the copy after") && x.contains("any queue's work")), "a change names the copy that saw it, not a writer: {l:#?}");
         assert!(l.iter().any(|x| x.contains("up to value 3") && x.contains("[2, 1, 1, 0, 0, 0, 0, 0]")), "{l:#?}");
         assert!(l.iter().any(|x| x.contains("up to value 9") && x.contains("[3e702000, 1, 1, 0")), "the first copy with the float names the compute queue's submission: {l:#?}");
         assert!(!l.iter().any(|x| x.contains("up to value 4")), "no change after the direct queue's second: {l:#?}");
