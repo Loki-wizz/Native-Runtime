@@ -67,7 +67,7 @@ const TRACES: usize = 60;
 /// an earlier signature's place or another kind's.
 fn shape(st: &ListState, layout: &Layout) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (layout as *const Layout as usize, st.tables.set, st.views.set, st.memory.is_some(), st.carried_bits(), st.other_bits()).hash(&mut h);
+    (layout.id, st.tables.set, st.views.set, st.memory.is_some(), st.carried_bits(), st.other_bits()).hash(&mut h);
     h.finish()
 }
 
