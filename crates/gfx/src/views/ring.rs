@@ -112,8 +112,8 @@ impl Chunks {
             }
         }
         GIVEN.hit();
+        // (`lost[g]` stays as it is: only a write makes the chunk's views its own again.)
         self.owner[h].store(g as u32 + 1, Release);
-        self.lost[g].store(false, Relaxed);
         self.clock.fetch_add(1, Relaxed);
         self.touch(h, present);
         given(g, h);
@@ -134,6 +134,11 @@ impl Chunks {
         if self.lost[g].load(Relaxed) {
             self.lost[g].store(false, Relaxed);
         }
+    }
+
+    /// Whether host chunk `h` is game chunk `g`'s.
+    pub(crate) fn owns(&self, h: usize, g: usize) -> bool {
+        self.owner[h].load(Acquire) == g as u32 + 1
     }
 
     /// Whether game chunk `g`'s host chunk was taken since it was written.
@@ -199,6 +204,10 @@ mod tests {
         assert_eq!(c.host_of(2, 1, &NOW, &|g, h| given.set(Some((g, h)))), b, "the free one, not the held one");
         assert_eq!(given.get(), Some((2, b)), "the slot table's entries written for the new owner");
         assert!(c.lost(1) && !c.lost(0));
+        // A bind of the lost chunk gives it a host chunk again, and it stays lost (its views went
+        // with the old one) until written.
+        assert!(c.bound(a, 100) == false && c.host_of(1, 1, &NOW, &|_, _| {}) != usize::MAX);
+        assert!(c.lost(1), "still lost after a bind gave it a chunk");
         c.written(1);
         assert!(!c.lost(1));
         // The hold goes with the list's completion: the chunk can be taken again.

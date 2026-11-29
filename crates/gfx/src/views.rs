@@ -563,11 +563,32 @@ pub(crate) fn bound(list: *mut std::ffi::c_void, game: u64) {
     if c.lost(g) && ring::LOST_BOUND.hit() <= 8 {
         host::log!("gfx: a table bound at game slot {s} (game ring chunk {g}) whose host chunk was taken since its views were written");
     }
-    if c.bound(h, list as usize) {
-        let l = list as usize;
-        crate::pre(list).held.lock().unwrap().push(std::sync::Arc::new(crate::Held { objs: Vec::new(), then: Some(Box::new(move || c.done(h, l))) }));
+    let l = list as usize;
+    let mut h = h;
+    // A take between the lookup and the hold: let that hold go and hold the chunk g has now.
+    for _ in 0..4 {
+        if !c.bound(h, l) {
+            break;
+        }
+        HOLDS.hit();
+        if !c.owns(h, g) {
+            c.done(h, l);
+            HOLDS_GONE.hit();
+            h = v.host_chunk(c, g);
+            continue;
+        }
+        crate::pre(list).held.lock().unwrap().push(std::sync::Arc::new(crate::Held {
+            objs: Vec::new(),
+            then: Some(Box::new(move || {
+                c.done(h, l);
+                HOLDS_GONE.hit();
+            })),
+        }));
+        break;
     }
 }
+static HOLDS: host::Counter = host::Counter::new("gfx: host ring chunk holds taken by lists (a table bound in a folded ring)");
+static HOLDS_GONE: host::Counter = host::Counter::new("gfx: host ring chunk holds let go (the list's submission completed, or it was reset)");
 
 /// (lane I2) Game list `list` reset: its next recording holds its tables' host chunks anew.
 pub(crate) fn list_reset(list: *mut std::ffi::c_void) {
