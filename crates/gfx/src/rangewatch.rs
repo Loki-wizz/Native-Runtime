@@ -9,9 +9,12 @@
 //! by another list (another queue's), the processor, or a copy of ours that is not a game call.
 //!
 //! The stall report (once a present) walks the slots in recording order and prints every change:
-//! the list (its name, as the stall lines print it), its type, the call index, the call's kind
-//! and pipeline, the present, and the words that changed (old -> new). Then where the card
-//! stopped copying (the first slot still holding the sentinel) and the last words it copied.
+//! the list (its name, as the stall lines print it), its type, the call index, the call's kind,
+//! pipeline and programs (as the pass records name them, `VICTORY_PASS_TIMES`), the present, and
+//! the words that changed (old -> new). Then where the card stopped copying (the first slot still
+//! holding the sentinel) and the last words it copied. Our own timestamp writes into game memory
+//! at a list's close have a slot of their own; our other deliveries (copy outs, stream
+//! write-backs) are not in a game list, so they show as a change between lists.
 //!
 //! The home is the game's own memory under the address, opened for the card if it is not yet
 //! (`mem::home_covering`, for a read), so a range in the write-only pool kept in PC memory
@@ -199,12 +202,9 @@ fn snap(list: *mut c_void, what: &'static str) {
     let pipeline = if p.is_null() { 0 } else { crate::pre(p).number.load(Relaxed) };
     let name = crate::object_name(crate::real_of(list));
     let ty = ty_of(list).0;
-    let all_writes = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_RENDER_TARGET | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE | D3D12_BARRIER_ACCESS_RESOLVE_DEST;
-    let compute = ty == D3D12_COMMAND_LIST_TYPE_COMPUTE.0;
-    // (orchestrator, run 31) A global barrier cannot name an access that needs a texture layout (target, depth
-    // write, resolve): Direct3D 12 error 1331 on the card, the list's Close fails and the game traps at boot.
-    // The watched range is a buffer: its writers are unordered-access views and copies, on any list.
-    let _ = (compute, all_writes);
+    // A buffer is written only as an unordered-access view or a copy destination (query resolves
+    // too); a global barrier may not name render-target or depth accesses (error 1331: a layout
+    // transition), on either list type.
     let writes = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST;
     unsafe { barrier(&l7, &global(D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, writes, D3D12_BARRIER_ACCESS_COPY_SOURCE)) };
     let (v, r) = unsafe { crate::pc::<crate::List>(list) };
@@ -279,7 +279,7 @@ pub(crate) fn lines() -> Vec<String> {
                     // A game list cut at a memory wait (sched.rs) is several PC lists: between
                     // them the lists it waited for on other queues run.
                     let cut = if p.name != sn.name { format!(" (across the cut to {}: the lists it waited for on other queues may have written it)", sn.name) } else { String::new() };
-                    format!("changed by call {} ({}, pipeline {}) of list {} (type {}, recording {}) at present {}{cut}: {}", p.call, p.what, p.pipeline, p.name, p.ty, p.serial, p.present, diff(pw, &w))
+                    format!("changed by call {} ({}, pipeline {} [{}]) of list {} (type {}, recording {}) at present {}{cut}: {}", p.call, p.what, p.pipeline, crate::passes::programs_of(p.pipeline), p.name, p.ty, p.serial, p.present, diff(pw, &w))
                 }),
                 None => {
                     if let Some((pw, p)) = &last {
@@ -332,14 +332,22 @@ mod tests {
         assert!(parse("").is_empty());
     }
 
+    /// On a direct list (the stopped lists are direct: its barriers carry the render-target,
+    /// depth and resolve accesses) and on a compute list.
     #[test]
     fn the_card_names_the_call_that_changed_a_watched_range_on_warp() {
         let _one = crate::tests::DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
         crate::use_warp();
         let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| crate::make_device().unwrap()).unwrap().join().unwrap();
+        body(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT, 0x5400_0000_0000);
+        body(&dev, D3D12_COMMAND_LIST_TYPE_COMPUTE, 0x5500_0000_0000);
+    }
+
+    fn body(dev: &ID3D12Device, ty: D3D12_COMMAND_LIST_TYPE, home_va: u64) {
+        let dev = dev.clone();
+        *STATE.lock().unwrap() = None;
         let errors = || crate::d3d_ledger::rows_with("").iter().filter(|r| r.0 == "ERROR").map(|r| r.2).sum::<u64>();
         let was = errors();
-        let ty = D3D12_COMMAND_LIST_TYPE_COMPUTE;
         let q: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: ty, ..Default::default() }) }.unwrap();
         let f: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
         let alloc: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(ty) }.unwrap();
@@ -357,7 +365,6 @@ mod tests {
             dev.CreatePlacedResource(&heap, 0, &d, D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
             r.unwrap()
         };
-        let home_va = 0x5400_0000_0000u64;
         mem::set_home(home_va as usize, len, &home, 0);
         // The block: 16 bytes at +0x100 (words 0..3), and one range with no home.
         *TEST.lock().unwrap() = Some(vec![(home_va + 0x100, 16), (0x10, 4)]);
@@ -396,7 +403,8 @@ mod tests {
         let l = lines();
         *TEST.lock().unwrap() = None;
         let at = |s: &str| l.iter().filter(|x| x.contains(s)).count();
-        assert!(l[0].contains("5 copies by the card") && l[0].contains("3 changes"), "{l:#?}");
+        assert!(l[0].contains("6 copies by the card") && l[0].contains("3 changes"), "{ty:?} {l:#?}");
+        assert!(l.iter().any(|x| x.contains(&format!("type {}", ty.0))), "{l:#?}");
         assert_eq!(at("changed by call 1 (dispatch") , 1, "{l:#?}");
         assert!(l.iter().any(|x| x.contains("changed by call 1 (dispatch") && x.contains("w1 0x0->0x1") && x.contains("w2 0x0->0x1")), "{l:#?}");
         assert!(l.iter().any(|x| x.contains("changed by call 2 (dispatch") && x.contains("w1 0x1->0x3e701fc0")), "{l:#?}");
