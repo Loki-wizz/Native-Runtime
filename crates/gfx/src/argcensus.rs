@@ -208,7 +208,7 @@ unsafe fn census(list: *mut c_void, sites: [usize; 2], kind: Shape, real: *mut c
     let taken = crate::passes::with_open(list, |rec| {
         if last {
             let (v, r) = unsafe { crate::pc::<crate::List>(list) };
-            rec.last_call(v, r, kind, sites[1], real, off, words as u64 * 4);
+            rec.last_call(list, v, r, kind, sites[1], real, off, words as u64 * 4);
         }
         if !take {
             return Some(());
