@@ -773,10 +773,11 @@ macro_rules! export {
 
 type SiteFn = unsafe extern "system" fn(usize, usize, usize, usize, usize);
 
-static EXPORTS: [host::Export; 15] = [
+static EXPORTS: [host::Export; 16] = [
     // Patch sites of `sites\mem.patches.txt`, called by host after the original call.
     host::Export { dll: "site", name: "mem_chunk_pop_a", addr: ring::chunk_popped as SiteFn as *const c_void },
     host::Export { dll: "site", name: "mem_chunk_pop_b", addr: ring::chunk_popped as SiteFn as *const c_void },
+    host::Export { dll: "site", name: "mem_area_pages", addr: resources::area_pages_picked as unsafe extern "system" fn(usize, usize, usize, usize) as *const c_void },
     export!("XMemAlloc", alloc as AllocFn),
     export!("XMemAllocDefault", alloc_default as AllocFn),
     export!("XMemAllocatePhysicalPages", allocate_physical_pages as unsafe extern "system" fn(u64, *mut u64, *mut u64) -> i32),

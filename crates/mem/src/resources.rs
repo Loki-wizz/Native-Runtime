@@ -275,6 +275,78 @@ pub fn resource_released(va: u64) {
     }
 }
 
+static AREA_RUNS: host::Counter = host::Counter::new("mem: placeholder-area records given one contiguous run of the pool's pages (the game's planner, patched: one memory run under one address run)");
+static AREA_SCATTERED: host::Counter = host::Counter::new("mem: placeholder-area records given scattered pages (no free run long enough: the game's own pick; their views are cut in PC memory)");
+
+/// Patch site `mem_area_pages` (`sites\mem.patches.txt`, inline-call with r13 r14 rsi rbx;
+/// exe: B-01.14, X-71): the placeholder area's planner gives each record (a transient
+/// resource with an address range of its own) `count` of the pool's pages, marking them in its
+/// table of `total` bytes (1 = in use in this lifetime group), and writes their indices to `out`.
+/// The game takes the first free page after a turning cursor, page by page, so a record's pages
+/// lie scattered in the pool's one section and a view over it is cut in PC memory (row G, C21).
+/// Here a record takes the shortest free run that holds it (best fit), so its address run is one
+/// run of the section; with none, the game's own way (free pages in order, index 0 when none is
+/// free, unmarked). The pages are the same pool's, aliased across lifetime groups as the game
+/// plans, so the memory used is the console's. The cursor is not moved (it only speeds the
+/// game's search).
+pub(crate) unsafe extern "system" fn area_pages_picked(out: usize, table: usize, count: usize, total: usize) {
+    let (out, t) = unsafe { (std::slice::from_raw_parts_mut(out as *mut u64, count), std::slice::from_raw_parts_mut(table as *mut u8, total)) };
+    pick_run(out, t);
+}
+
+fn pick_run(out: &mut [u64], t: &mut [u8]) {
+    let count = out.len();
+    let mut best: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i < t.len() {
+        if t[i] != 0 {
+            i += 1;
+            continue;
+        }
+        let s = i;
+        while i < t.len() && t[i] == 0 {
+            i += 1;
+        }
+        if i - s >= count && best.is_none_or(|b| i - s < b.1) {
+            best = Some((s, i - s));
+            if i - s == count {
+                break;
+            }
+        }
+    }
+    match best {
+        Some((s, _)) => {
+            AREA_RUNS.hit();
+            for (k, o) in out.iter_mut().enumerate() {
+                t[s + k] = 1;
+                *o = (s + k) as u64;
+            }
+        }
+        None => {
+            if AREA_SCATTERED.hit() <= 8 {
+                host::log!("mem: a placeholder-area record of {count} pages found no free run in {} (taking scattered pages)", t.len());
+            }
+            let mut j = 0;
+            for o in out.iter_mut() {
+                while j < t.len() && t[j] != 0 {
+                    j += 1;
+                }
+                *o = if j < t.len() {
+                    t[j] = 1;
+                    j as u64
+                } else {
+                    0
+                };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn pick_run_for_test(out: &mut [u64], t: &mut [u8]) {
+    pick_run(out, t)
+}
+
 /// Round 3m form (a), row G: `[va, va+len)` does not lie in one run of contiguous section pages
 /// (the game maps the area's physical pages in an order of its own), so in PC memory it is
 /// several homes: a view over it is cut to the first (C21), and its resource is split into parts.

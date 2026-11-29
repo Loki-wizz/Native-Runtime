@@ -66,6 +66,43 @@ fn a_card_written_buffer_over_scattered_pages_gets_a_card_home() {
     unmap_pages(b, 2);
 }
 
+/// w-r3m (i): the placeholder area's planner, patched, gives a record the shortest free run of
+/// the pool's pages that holds it; with none, free pages in order. Mapped page by page at the
+/// record's addresses as the game does, a record from a run is one home over all its bytes; the
+/// game's own rotating pick gave pages out of order, and the home ended at the first break.
+#[test]
+fn an_area_record_takes_one_run_of_pool_pages_and_is_one_home() {
+    let _serial = crate::serial();
+    // The table: 0 free, 1 in use. Free runs: [1,3) of 2, [4,8) of 4.
+    let mut t = [1u8, 0, 0, 1, 0, 0, 0, 0];
+    let mut out = [0u64; 3];
+    resources::pick_run_for_test(&mut out, &mut t);
+    assert_eq!(out, [4, 5, 6], "the shortest run that holds 3: [4, 8)");
+    let mut two = [0u64; 2];
+    resources::pick_run_for_test(&mut two, &mut t);
+    assert_eq!(two, [1, 2], "the run of exactly 2");
+    assert_eq!(t, [1, 1, 1, 1, 1, 1, 1, 0]);
+    let mut t = [0u8, 1, 0, 1, 0, 1];
+    let mut out = [9u64; 4];
+    resources::pick_run_for_test(&mut out, &mut t);
+    assert_eq!(out, [0, 2, 4, 0], "no run of 4: free pages in order, then index 0 (the game's own way)");
+    // The pool: one allocation, one section; a record's pages mapped one by one at its addresses.
+    let pool = pages(4);
+    let a = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    for (k, &i) in [1usize, 2, 3].iter().enumerate() {
+        assert_eq!(map(a + k * PAGE, &pool[i..i + 1]), a + k * PAGE);
+    }
+    assert_eq!(crate::state().pages.view_at(a + 8).map(|v| v.2), Some(3 * PAGE - 8), "a run of the pool: one home over the record");
+    // The game's rotating pick: pages 3, 0, 1 at the record's addresses.
+    let b = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    for (k, &i) in [3usize, 0, 1].iter().enumerate() {
+        assert_eq!(map(b + k * PAGE, &pool[i..i + 1]), b + k * PAGE);
+    }
+    assert_eq!(crate::state().pages.view_at(b).map(|v| v.2), Some(PAGE), "out of order: the home ends at the first page");
+    unmap_pages(a, 3);
+    unmap_pages(b, 3);
+}
+
 #[test]
 fn page_numbers_fit_the_games_field() {
     let _serial = crate::serial();
