@@ -131,6 +131,14 @@ pub(crate) fn format_fits(res: *mut c_void, f: windows::Win32::Graphics::Dxgi::C
     ok
 }
 
+/// Whether a view in the game's format `f` over texture `res` can be made, the format taken as
+/// the view paths take it (`format_fits`). For a view made again over a texture replaced at its
+/// address (w-r3n): the unordered path does not check the format itself.
+pub(crate) fn in_class(res: *mut c_void, f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, srv: bool) -> bool {
+    let f = crate::packed_view(res, crate::pcrange::format(f, if srv { "a shader-resource view" } else { "an unordered-access view" }));
+    format_fits(res, texture_view_format(res, f, srv))
+}
+
 /// Whether real resource `res` is a texture with a single plane, or no resource at all (a null
 /// view has one plane: the game's stencil-plane view of a texture gfx answers null).
 fn one_plane(res: *mut c_void) -> bool {

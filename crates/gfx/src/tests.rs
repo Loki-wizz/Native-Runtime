@@ -407,6 +407,24 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert!(remake_pending(table + 16 * 32, now + 3) && remake_pending(ring + 6 * 32, now + 3), "the new texture there: both made over it");
     assert_eq!(NULL_TEXTURE_VIEWS.get(), null1 + 1, "over the new texture, not null");
     assert!(pending::noted(table + 16 * 32) && pending::noted(ring + 6 * 32) && !pending::kept(ring + 6 * 32));
+    // Lane I1 (r3j section 3): replaced by a texture of another format family, the old view's
+    // format (R8G8B8A8_UNORM_SRGB, 32 bits) outside the new texture's cast class (R16_FLOAT, 16
+    // bits): made null and kept, not made with the stale format (an invalid view on the PC).
+    let e_family = debug_errors();
+    mem::clear_home(tex_va, 0x10000);
+    let t4f = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16_FLOAT, Flags: D3D12_RESOURCE_FLAG_NONE, ..t4 };
+    let real4f = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &t4f, D3D12_RESOURCE_STATE_COMMON);
+    let fmt = |o: P| unsafe { real_resource(o).unwrap().GetDesc() }.Format.0;
+    assert!(viewcache::in_class(real_of(real4b), t4.Format, true), "the same family: in class ({} over {})", t4.Format.0, fmt(real4b));
+    assert!(!viewcache::in_class(real_of(real4f), t4.Format, true), "another family: out of class ({} over {})", t4.Format.0, fmt(real4f));
+    mem::set_home(tex_va, 0x10000, &real_resource(real4f).unwrap(), 0);
+    let (null2, outside2) = (pending::MADE_NULL.get(), REMADE_OUTSIDE.get());
+    assert!(remake_pending(table + 16 * 32, now + 4), "made again");
+    assert_eq!((pending::MADE_NULL.get(), REMADE_OUTSIDE.get()), (null2 + 1, outside2 + 1), "outside the new texture's class: null, kept");
+    assert!(pending::kept(table + 16 * 32) && !pending::noted(table + 16 * 32), "kept for a texture it fits");
+    if debug_layer_on() {
+        assert_eq!(debug_errors(), e_family, "no debug-layer error from the view made again over another format family");
+    }
     mem::clear_home(tex_va, 0x10000);
     // Slot 61 (X-350..X-352): the console's sampler description, as the WARP run's first one:
     // linear everywhere, wrap, LOD 0..12, anisotropy 1, no comparison.
