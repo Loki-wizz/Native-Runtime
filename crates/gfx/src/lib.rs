@@ -5303,7 +5303,6 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     opened(this);
     let p = pre(this);
     p.submitted_once.store(false, Relaxed);
-    views::list_reset(this);
     // A reset ends the last recording: submitted (its holds and copies out went to the queue)
     // or discarded.
     p.held.lock().unwrap().clear();
